@@ -637,7 +637,9 @@ reloadstall <n_peers> <total_prefixes> <daemon_port> <daemon_pid> \
   start only after the daemon's End-of-RIB on each session. The wait runs from
   the tick, immediately before the source writes the UPDATE, to the witness's
   receipt: the quantity rrharness's cold-join marker train reports (stamped at
-  its FIFO admission), so a stalled socket shows as wait.
+  its FIFO admission), so a stalled socket shows as wait. Both sessions run
+  on a dedicated thread with its own runtime, so the witness never waits
+  behind the fleet's readers while they drain reload envelopes.
 
   The pair's own route-server policy isolates it. The witness's export chain
   admits only the probe prefix and the source's admits nothing, so neither
