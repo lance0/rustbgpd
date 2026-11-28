@@ -891,7 +891,6 @@ impl PeerSession {
             // Behind held messages a timeout would only be queued again for
             // every frame, so the last frames of a closed connection are
             // counted without that correction.
-            let held = self.rib_backlog.len();
             if (!all || self.rib_backlog.is_empty())
                 && self.expire_refresh_accounting_windows().is_err()
             {
@@ -899,9 +898,23 @@ impl PeerSession {
             }
             // A timeout held behind a full channel sweeps its window only
             // once admitted; the next PDU waits for that correction.
-            if !all
-                && !self.rib_backlog.is_empty()
-                && (!past_hold || self.rib_backlog.len() != held)
+            if !all && !self.rib_backlog.is_empty() && !past_hold {
+                return;
+            }
+            // Past a fleet-only hold the expiry still admits a liveness
+            // frame (KEEPALIVE, NOTIFICATION), which touches no route
+            // accounting. Any other frame waits in the read buffer while a
+            // timed-out window's correction is queued, so its prefixes are
+            // counted only after the sweep, exactly as in stream order.
+            if past_hold
+                && self.refresh_correction_held()
+                && !matches!(
+                    self.read_buf.next_frame_type(),
+                    Some(
+                        rustbgpd_wire::constants::message_type::NOTIFICATION
+                            | rustbgpd_wire::constants::message_type::KEEPALIVE
+                    )
+                )
             {
                 return;
             }

@@ -626,6 +626,7 @@ impl PeerSession {
             }
         };
         if pending {
+            let read_before = self.read_buf.buf.len();
             if self.ingest_gate_closed || fleet_only {
                 // The live budget, not the stored gate: a budget the RIB has
                 // just returned is not a stall.
@@ -643,6 +644,15 @@ impl PeerSession {
             }
             self.process_buffered_input(super::io::Admit::OnePastGate)
                 .await;
+            // Past a fleet-only hold, an expiry that admitted nothing (the
+            // next frame waits for a queued refresh correction) proves no
+            // liveness and spends no admission: it takes the bounded
+            // full-channel policy instead.
+            if fleet_only && self.read_buf.buf.len() == read_before && self.read_half.is_some() {
+                self.gate_hold_admissions = self.gate_hold_admissions.saturating_sub(1);
+                self.renew_parked_hold_or_close().await;
+                return;
+            }
             // Processing may have torn the session down (the pending
             // frame was a NOTIFICATION, or failed decode): the FSM has
             // already stopped the hold timer and closed the connection

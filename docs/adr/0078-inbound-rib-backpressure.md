@@ -380,7 +380,14 @@ two rules of a full channel do not apply to it:
   held messages (its RIB messages queue behind them), up to eight
   consecutive expiries without the hold ending, then the full-channel
   policy. Closing such a session after three hold times was rejected for the
-  reason given above for a bound near three.
+  reason given above for a bound near three. If an enhanced-refresh window
+  times out during the hold, its `RouteRefreshTimeout` is queued once, behind
+  the held messages, and the window is not timed out again while it waits.
+  An expiry still admits a KEEPALIVE or NOTIFICATION, which touch no route
+  accounting. An UPDATE stays in the read buffer until the correction is
+  admitted, so its prefixes are counted after the sweep, as in stream order.
+  An expiry that admits nothing proves no liveness, so it takes the
+  full-channel policy without spending an admission.
 - Import-policy, export-policy, graceful-shutdown and runtime-config changes
   are applied rather than refused. Import policy and runtime limits act at
   decode, and nothing more is decoded while input is held. An export-policy
