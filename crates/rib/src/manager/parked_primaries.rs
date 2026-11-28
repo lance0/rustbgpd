@@ -80,7 +80,10 @@ pub(super) const PARK_LIMIT: usize = 1024;
 pub(super) const PARK_ROW_LIMIT: usize = 65_536;
 
 // Sessions bypass the fleet bound with exactly the messages this lane
-// passes, and the bound keeps everything queued within one seam's reach.
+// passes, and the bound keeps bulk input within one seam's reach. Bypassing
+// messages add at most FLEET_BYPASS_ROWS per session outside the bound
+// (about 11,200 rows at 700 sessions), which the lane's 65,536-row reach
+// still covers together with the bound.
 const _: () = assert!(
     OVERTAKE_ROWS == crate::ingest_budget::FLEET_BYPASS_ROWS
         && crate::ingest_budget::FLEET_INGEST_ROUTES <= INSPECT_WORK_PER_SEAM

@@ -200,6 +200,15 @@ pub type FleetAcquire =
 /// session with more unfinished rows than that, holds its rows (at most
 /// [`FLEET_BATCH_SHARE_ROUTES`]) from admission to the RIB until the RIB
 /// finishes it. Waiting sessions are served in arrival order.
+///
+/// The bound is exact for bulk input only. Rows queued outside it are at
+/// most [`FLEET_BYPASS_ROWS`] per session in bypassing small messages, about
+/// 11,200 rows at 700 sessions, plus the excess of each oversized message in
+/// flight over its share, at most one such message per session. The worst
+/// case ahead of a small UPDATE at 700 sessions with standard UPDATEs is
+/// therefore about 16,384 + 11,200 rows, still within the overtake lane's
+/// 65,536-row reach, and in practice far less: a bypassing session sends one
+/// small message at a time.
 #[derive(Clone, Debug, Default)]
 pub struct FleetIngest {
     rows: Option<Arc<Semaphore>>,

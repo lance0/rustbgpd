@@ -604,7 +604,12 @@ impl PeerSession {
     /// [`MAX_GATE_HOLD_ADMISSIONS`] consecutive ones with the gate never
     /// reopening, the wait continues under the bounded full-channel policy.
     pub(super) async fn handle_hold_timer_expiry(&mut self) {
-        if !self.rib_backlog.is_empty() {
+        // Held only for the fleet-wide bound, with channel room, the session
+        // waits for the RIB's pace like one behind its own spent budget, and
+        // takes the gate's rule below; only a full channel is the bounded
+        // overload policy.
+        let fleet_only = self.held_for_fleet_only();
+        if !self.rib_backlog.is_empty() && !fleet_only {
             self.renew_parked_hold_or_close().await;
             return;
         }
@@ -621,14 +626,15 @@ impl PeerSession {
             }
         };
         if pending {
-            if self.ingest_gate_closed {
+            if self.ingest_gate_closed || fleet_only {
                 // The live budget, not the stored gate: a budget the RIB has
                 // just returned is not a stall.
                 if self.gate_hold_admissions >= MAX_GATE_HOLD_ADMISSIONS
-                    && self
-                        .ingest_budget
-                        .as_ref()
-                        .is_some_and(|budget| budget.gate_closed(true))
+                    && (fleet_only
+                        || self
+                            .ingest_budget
+                            .as_ref()
+                            .is_some_and(|budget| budget.gate_closed(true)))
                 {
                     self.renew_parked_hold_or_close().await;
                     return;

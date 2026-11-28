@@ -1397,3 +1397,42 @@ async fn read_error_found_at_hold_expiry_is_a_tcp_failure() {
         );
     }
 }
+
+/// A session held only for the fleet-wide bound (the RIB channel has room,
+/// the session's own gate is open) waits for the RIB's pace, like a session
+/// behind its own spent budget: three hold expiries with the peer still
+/// sending KEEPALIVEs do not close it as a local overload, where the
+/// full-channel policy would close it on the third.
+#[tokio::test]
+async fn fleet_hold_alone_survives_three_hold_expiries() {
+    let Metered {
+        mut session,
+        rib_rx: _rib_rx,
+        mut server,
+        commands: _commands,
+        ..
+    } = metered_session().await;
+    // Other sessions' messages, still in the RIB, hold the whole bound.
+    let fleet = rustbgpd_rib::ingest_budget::FleetIngest::with_rows(BLOCK);
+    let _others = fleet.acquire(u32::try_from(BLOCK).unwrap()).await.unwrap();
+    session.set_fleet_ingest(fleet);
+    buffer_and_process(&mut session, &[burst_pdu(10)]).await;
+    assert!(
+        !session.ingest_gate_closed,
+        "the session's own budget has room"
+    );
+    assert!(
+        session.fleet_acquire.is_some(),
+        "held for the fleet bound only"
+    );
+    assert_eq!(session.rib_backlog.len(), 1);
+
+    for expiry in 1..=3 {
+        peer_sends(&mut server, &mut session, &keepalive_pdu()).await;
+        assert!(
+            hold_expiry(&mut session).await,
+            "expiry {expiry}: a live peer behind the fleet bound is closed"
+        );
+    }
+    assert_eq!(notifications_sent(&session, "6"), 0.0);
+}

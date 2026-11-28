@@ -376,11 +376,12 @@ async fn a_session_end_keeps_its_place_behind_a_held_route_message() {
 }
 
 /// A reload's policy changes still apply to a session whose input is held
-/// only for the fleet bound: the import change at once, the export change
-/// queued behind the held input in session order and acknowledged when the
-/// RIB admits it. (A session parked for a full RIB channel still refuses
-/// them; see `rib_park.rs`.)
-#[tokio::test]
+/// only for the fleet bound: the import change at once, and the export
+/// change within the peer manager's 500 ms policy-update deadline while the
+/// fleet stays exhausted, because it goes ahead of the session's own held
+/// route input. (A session whose channel is also full still refuses them;
+/// see below and `rib_park.rs`.)
+#[tokio::test(start_paused = true)]
 async fn policy_changes_apply_to_a_session_held_for_the_fleet_bound() {
     let fleet = FleetIngest::with_rows(BULK);
     let (rib_tx, mut rib_rx) = mpsc::channel(64);
@@ -391,7 +392,7 @@ async fn policy_changes_apply_to_a_session_held_for_the_fleet_bound() {
     let bulk = rows_message(&sessions[0], 2, BULK);
     sessions[0].deliver_routes_to_rib(bulk).unwrap();
     assert!(
-        sessions[0].fleet_acquire.is_some(),
+        sessions[0].held_for_fleet_only(),
         "held for the fleet bound"
     );
 
@@ -409,7 +410,8 @@ async fn policy_changes_apply_to_a_session_held_for_the_fleet_bound() {
         "applied at once"
     );
 
-    let (reply, mut export_reply) = oneshot::channel();
+    // Sustained load: nothing the fleet holds returns meanwhile.
+    let (reply, export_reply) = oneshot::channel();
     let flow = sessions[0]
         .handle_command(PeerCommand::UpdateExportPolicy {
             policy: None,
@@ -417,24 +419,111 @@ async fn policy_changes_apply_to_a_session_held_for_the_fleet_bound() {
         })
         .await;
     assert!(flow.is_continue());
+    let acked = tokio::time::timeout(Duration::from_millis(500), export_reply).await;
     assert!(
-        export_reply.try_recv().is_err(),
-        "acknowledged on admission, not refused"
+        matches!(acked, Ok(Ok(Ok(())))),
+        "acknowledged within the deadline"
     );
-    assert_eq!(sessions[0].rib_backlog.len(), 2);
+    assert!(
+        sessions[0].held_for_fleet_only(),
+        "the route input is still held"
+    );
+    assert_eq!(sessions[0].rib_backlog.len(), 1);
 
-    drop(rib_rx.try_recv().unwrap());
-    pump(&mut sessions).await;
-    assert!(matches!(export_reply.try_recv(), Ok(Ok(()))));
-    assert_eq!(
-        tag_rows(&rib_rx.try_recv().unwrap()).0,
-        2,
-        "held input first"
-    );
+    assert_eq!(tag_rows(&rib_rx.try_recv().unwrap()).0, 1);
     assert!(matches!(
         rib_rx.try_recv().unwrap(),
         RibUpdate::SetPeerSessionExportPolicy { .. }
     ));
+    drop(holder);
+}
+
+/// A session whose head waits for fleet rows while the RIB channel is also
+/// full is overloaded as ADR-0078 defines it, and refuses policy changes as
+/// before.
+#[tokio::test]
+async fn policy_changes_are_refused_when_the_channel_is_also_full() {
+    let fleet = FleetIngest::with_rows(BULK);
+    let (rib_tx, _rib_rx) = mpsc::channel(2);
+    let mut holder = fleet_session(1, &rib_tx, &fleet);
+    let first = rows_message(&holder, 1, BULK);
+    holder.deliver_routes_to_rib(first).unwrap();
+    rib_tx.try_send(placeholder_routes_received()).unwrap();
+    let mut session = fleet_session(2, &rib_tx, &fleet);
+    let bulk = rows_message(&session, 2, BULK);
+    session.deliver_routes_to_rib(bulk).unwrap();
+    assert!(session.fleet_acquire.is_some(), "waiting for fleet rows");
+    assert!(!session.held_for_fleet_only(), "and the channel is full");
+
+    let (reply, mut export_reply) = oneshot::channel();
+    let flow = session
+        .handle_command(PeerCommand::UpdateExportPolicy {
+            policy: None,
+            reply,
+        })
+        .await;
+    assert!(flow.is_continue());
+    assert!(
+        matches!(
+            export_reply.try_recv(),
+            Ok(Err(PeerCommandError::CommandFailed(_)))
+        ),
+        "refused while overloaded"
+    );
+    drop(holder);
+}
+
+/// An acquisition armed for one held message is never reused by a later,
+/// larger one. A one-row message waits for its row (its session has a bulk
+/// message unfinished); the session's end replaces its budget, so that
+/// message no longer needs a row; the session task ends and hands its
+/// backlog off. The bulk message behind it is still charged its own share.
+#[tokio::test]
+async fn an_acquisition_armed_for_one_message_is_not_reused_by_the_next() {
+    let cap = 2 * BULK;
+    let fleet = FleetIngest::with_rows(cap);
+    let (rib_tx, mut rib_rx) = mpsc::channel(64);
+    let mut session = fleet_session(1, &rib_tx, &fleet);
+    let first = rows_message(&session, 1, BULK);
+    session.deliver_routes_to_rib(first).unwrap();
+    let mut holder = fleet_session(2, &rib_tx, &fleet);
+    let other = rows_message(&holder, 2, BULK);
+    holder.deliver_routes_to_rib(other).unwrap();
+    assert_eq!(fleet.available(), Some(0));
+
+    let small = rows_message(&session, 3, 1);
+    session.deliver_routes_to_rib(small).unwrap();
+    assert!(
+        session.fleet_acquire.is_some(),
+        "armed for the one-row message"
+    );
+    let bulk = rows_message(&session, 4, BULK);
+    session.deliver_routes_to_rib(bulk).unwrap();
+    let peer = session.rib_peer();
+    let session_id = session.session_identity.id;
+    session
+        .send_to_rib(RibUpdate::PeerDown { peer, session_id })
+        .unwrap();
+    session.hand_off_rib_backlog();
+    drop(session);
+
+    // The RIB finishes both earlier bulk messages; the hand-off delivers.
+    drop(rib_rx.try_recv().unwrap());
+    drop(rib_rx.try_recv().unwrap());
+    let mut delivered = Vec::new();
+    while delivered.len() < 3 {
+        let update = tokio::time::timeout(Duration::from_secs(5), rib_rx.recv())
+            .await
+            .expect("the hand-off delivers")
+            .unwrap();
+        delivered.push(update);
+    }
+    assert_eq!(tag_rows(&delivered[1]), (4, BULK));
+    assert_eq!(
+        fleet.available(),
+        Some(cap - BULK),
+        "the bulk message holds its own share"
+    );
     drop(holder);
 }
 
