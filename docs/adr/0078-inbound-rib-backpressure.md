@@ -345,3 +345,52 @@ Consequences:
 - Route input that does not come from a session (injection, local
   origination, MRT replay) carries no permit and is bounded only by the
   shared channel.
+
+### 2026-11-28 — A fleet-wide bound covers bulk input from many sessions at once
+
+The per-session budget bounds each source, not their sum. When hundreds of
+sessions send at once, each stays below its own budget and the RIB still
+queues all of them: after an import-policy reload on a 700-member route
+server, every member answering its Route Refresh queued about 320,000 route
+entries, and an unrelated peer's one-route UPDATE waited about 300 ms behind
+them.
+
+Sessions therefore share one bound of 16,384 route entries on bulk input
+queued for the RIB. A route-bearing message takes its entries from the bound
+before it is sent, at most 1,536 for one message, so an oversized Extended
+Message never needs the whole bound free or holds it. The entries travel in
+the same permit as the session budget and return on the same paths. A
+message that cannot take them waits at the head of its session's held
+messages, in session order and in the bound's arrival order, and the session
+reads nothing more meanwhile, as for a full channel. A message of at most 16
+entries from a session with at most 16 unfinished takes none, so a small
+UPDATE from an otherwise quiet peer never waits for other sessions' bulk
+input to be admitted. The excess this allows is at most 16 entries per
+session, and each oversized message in flight may exceed its 1,536-entry
+charge, at most one per session. `bgp_inbound_rib_backpressure_total` counts
+these holds as `cause="fleet_budget"`; the full channel is
+`cause="channel_full"`.
+
+A hold for the bound alone, with room in the channel, is the RIB's ordinary
+pace during a burst, not the overload the 2026-11-03 amendment handles, so
+two rules of a full channel do not apply to it:
+
+- Hold expiries follow the 2026-11-18 rule for a spent budget, not the
+  full-channel policy: an expiry admits one complete pending frame past the
+  held messages (its RIB messages queue behind them), up to eight
+  consecutive expiries without the hold ending, then the full-channel
+  policy. Closing such a session after three hold times was rejected for the
+  reason given above for a bound near three.
+- Import-policy, export-policy, graceful-shutdown and runtime-config changes
+  are applied rather than refused. Import policy and runtime limits act at
+  decode, and nothing more is decoded while input is held. An export-policy
+  change or an IPv6 export unlock goes to the RIB ahead of held messages
+  when all of them are the session's own route input, which is never sent
+  back to the session's peer, so the change is acknowledged at once while
+  the channel has room; behind anything else (a held `PeerUp`, a session
+  end, a refresh marker) it keeps its order and is acknowledged on
+  admission. TCP-AO changes, new outbound replay requests and conditional
+  retirements are still refused while anything is held, so an operator
+  replay returns `ReplayUnavailable` more often during a burst.
+
+When the channel is also full, the full-channel rules apply unchanged.
