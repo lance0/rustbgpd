@@ -222,6 +222,7 @@ impl PeerManager {
             gshut,
             SessionIdentity::primary(new_session_id),
             tcp_ao_generation,
+            self.fleet_ingest.clone(),
         );
         let (aborted, _) = self
             .peers
@@ -1083,6 +1084,7 @@ impl PeerManager {
             managed.advertise_graceful_shutdown,
             SessionIdentity::primary(session_id),
             managed.tcp_ao_rotation.applied,
+            self.fleet_ingest.clone(),
         );
         managed.enabled = false;
         self.peers
@@ -1629,6 +1631,7 @@ impl PeerManager {
                 managed.advertise_graceful_shutdown,
                 SessionIdentity::primary(session_id),
                 managed.tcp_ao_rotation.applied,
+                self.fleet_ingest.clone(),
             );
             managed.enabled = false;
             self.peers.insert(

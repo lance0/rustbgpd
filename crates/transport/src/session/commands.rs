@@ -1512,22 +1512,33 @@ impl PeerSession {
             let kept = state == SessionState::Established
                 || (matches!(cmd, PeerCommand::ShutdownUnlessConnected { .. })
                     && matches!(state, SessionState::OpenSent | SessionState::OpenConfirm));
+            // Input held only for the fleet-wide ingest bound is ordinary
+            // pacing while many peers send at once, not an overloaded RIB:
+            // a reload's policy and runtime-config changes still apply. Any
+            // RIB message they produce queues behind the held input, and an
+            // export-policy change is acknowledged once the RIB admits it.
+            let fleet_paced = self.fleet_acquire.is_some();
             match cmd {
                 PeerCommand::UpdateImportPolicy { reply, .. }
                 | PeerCommand::UpdateExportPolicy { reply, .. }
-                | PeerCommand::ApplyTcpAoAddOnly { reply, .. }
+                | PeerCommand::UpdateGracefulShutdown { reply, .. }
+                    if !fleet_paced =>
+                {
+                    let _ = reply.send(Err(refused()));
+                    return ControlFlow::Continue(());
+                }
+                PeerCommand::ApplyTcpAoAddOnly { reply, .. }
                 | PeerCommand::PreflightTcpAoAddOnly { reply, .. }
                 | PeerCommand::PreflightTcpAoSelection { reply, .. }
                 | PeerCommand::ApplyTcpAoSelection { reply, .. }
                 | PeerCommand::ObserveTcpAoSelection { reply, .. }
                 | PeerCommand::CommitTcpAoSelection { reply, .. }
                 | PeerCommand::PreflightTcpAoDelete { reply, .. }
-                | PeerCommand::ApplyTcpAoDelete { reply, .. }
-                | PeerCommand::UpdateGracefulShutdown { reply, .. } => {
+                | PeerCommand::ApplyTcpAoDelete { reply, .. } => {
                     let _ = reply.send(Err(refused()));
                     return ControlFlow::Continue(());
                 }
-                PeerCommand::UpdateRuntimeConfig { reply, .. } => {
+                PeerCommand::UpdateRuntimeConfig { reply, .. } if !fleet_paced => {
                     let _ = reply.send(Err(refused()));
                     return ControlFlow::Continue(());
                 }

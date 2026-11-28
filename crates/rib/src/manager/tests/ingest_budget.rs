@@ -7,7 +7,7 @@ use super::timer_cutoffs::{
     connect_peer, followed, followed_trace, received, restart, run_until, trace_of,
 };
 use super::*;
-use crate::ingest_budget::{INGEST_BUDGET_ROUTES, IngestBudget};
+use crate::ingest_budget::{FleetIngest, INGEST_BUDGET_ROUTES, IngestBudget};
 use crate::test_support::peer_v4;
 use std::future::Future;
 use std::task::{Context, Waker};
@@ -495,4 +495,150 @@ async fn stale_sweep_does_not_wait_for_input_behind_a_spent_budget() {
     tx.try_send(RibUpdate::QueryLocRibCount { reply }).unwrap();
     run_until(&mut actor, &mut barrier);
     assert_eq!(followed_trace(&mut observer_rx), vec!["announce"]);
+}
+
+/// A metered message that has taken its fleet rows, as transport admits a
+/// bulk message.
+fn fleet_metered(update: RibUpdate, budget: &Arc<IngestBudget>, fleet: &FleetIngest) -> RibUpdate {
+    let mut update = metered(update, budget);
+    let rows = fleet.rows_needed(&update, usize::MAX);
+    assert!(rows > 0, "a fleet-paced message");
+    assert!(
+        fleet.admit_or_queue(&mut update, rows).is_none(),
+        "fleet rows available"
+    );
+    update
+}
+
+/// No deadlock: every RIB holder of a route message's permit that tests can
+/// reach finishes it without any further input, so fleet rows taken up to
+/// the whole bound all return. Each case exhausts the fleet first, then
+/// sends nothing more. A holder that waited for new route input would
+/// leave the fleet short, and transport would hold that input for rows that
+/// never return.
+/// Red proof: keeping the fleet rows outside the permit (or leaking them)
+/// leaves `available` below the bound.
+#[tokio::test]
+async fn fleet_rows_return_from_every_reachable_holder_without_new_input() {
+    // A queued multi-chunk batch: its last chunk and pass return the rows.
+    let rows = 2 * ROUTES_RECEIVED_CHUNK_SIZE + 1;
+    // It is larger than one message's fleet share, so it charges the share.
+    let share = crate::ingest_budget::FLEET_BATCH_SHARE_ROUTES;
+    let fleet = FleetIngest::with_rows(share);
+    let (_tx, mut manager) = test_manager();
+    let _source_rx = connect_peer(&mut manager, SOURCE, 1, false, false);
+    let budget = IngestBudget::new();
+    manager.handle_update(fleet_metered(
+        received(SOURCE, 1, host_routes(SOURCE, 0, rows)),
+        &budget,
+        &fleet,
+    ));
+    assert_eq!(fleet.available(), Some(0), "pending batch: exhausted");
+    while manager.process_next_route_chunk() {}
+    assert_eq!(fleet.available(), Some(share), "pending batch");
+
+    // A distribution window over a coalesced second message.
+    let fleet = FleetIngest::with_rows(5);
+    let (tx, mut manager) = test_manager();
+    super::distribution_window::untimed_window(&mut manager);
+    let _source_rx = connect_peer(&mut manager, SOURCE, 1, false, false);
+    let _observer_rx = connect_peer(&mut manager, OBSERVER, 1, false, false);
+    let budget = IngestBudget::new();
+    let session_rows = |update, budget: &Arc<IngestBudget>| {
+        let mut update = metered(update, budget);
+        let rows = fleet.rows_needed(&update, usize::MAX);
+        assert!(fleet.admit_or_queue(&mut update, rows).is_none());
+        update
+    };
+    manager.handle_update(session_rows(
+        received(SOURCE, 1, host_routes(SOURCE, 0, 2)),
+        &budget,
+    ));
+    tx.try_send(session_rows(
+        received(SOURCE, 1, host_routes(SOURCE, 2, 3)),
+        &budget,
+    ))
+    .unwrap();
+    assert_eq!(fleet.available(), Some(0), "window: exhausted");
+    while manager.process_next_route_chunk() {}
+    assert_eq!(fleet.available(), Some(5), "distribution window");
+
+    // A parked EVPN fan-out across actor turns.
+    let fleet = FleetIngest::with_rows(1);
+    let (mut manager, _peers) = zero_budget_evpn_fanout(3);
+    let source = Ipv4Addr::new(10, 0, 3, 1);
+    register_test_peer(&mut manager, peer_v4(source), 0);
+    let budget = IngestBudget::new();
+    manager.handle_update(fleet_metered(
+        evpn_update(source, vec![make_evpn_imet(source, 1)], vec![]),
+        &budget,
+        &fleet,
+    ));
+    assert_eq!(fleet.available(), Some(0), "evpn fan-out: exhausted");
+    while manager.process_next_route_chunk() {}
+    assert_eq!(fleet.available(), Some(1), "parked EVPN fan-out");
+
+    // Selection deferral: the rows return at ingest, so the End-of-RIB that
+    // ends the deferral is never held behind them.
+    let fleet = FleetIngest::with_rows(INGEST_BUDGET_ROUTES);
+    let (_tx, rx) = mpsc::channel(16);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_selection_deferral(SelectionDeferralConfig {
+            timeout: Duration::from_secs(60),
+            waiters: vec![SelectionDeferralWaiterConfig {
+                peer: peer_v4(SOURCE).into(),
+                families: vec![(Afi::Ipv4, Safi::Unicast)],
+            }],
+        });
+    let _source_rx = connect_peer(&mut manager, SOURCE, 1, false, false);
+    let budget = IngestBudget::new();
+    manager.handle_update(fleet_metered(
+        received(SOURCE, 1, host_routes(SOURCE, 0, INGEST_BUDGET_ROUTES)),
+        &budget,
+        &fleet,
+    ));
+    while manager.process_next_route_chunk() {}
+    assert!(manager.selection_deferred((Afi::Ipv4, Safi::Unicast)));
+    assert_eq!(
+        fleet.available(),
+        Some(INGEST_BUDGET_ROUTES),
+        "selection deferral"
+    );
+}
+
+/// The no-deadlock property through the actor's own loop.
+#[tokio::test]
+async fn fleet_rows_return_through_the_actor_loop_without_new_input() {
+    // The actor's own loop: messages queued in its channel, received into
+    // the parked deque by the overtake lane's read-ahead, coalesced into
+    // windows, then a small unmetered UPDATE from another source behind
+    // them. The loop drains all of it with nothing more sent.
+    let per_message = 600;
+    let messages = 6;
+    let fleet = FleetIngest::with_rows(per_message * messages);
+    let (tx, mut manager) = test_manager();
+    let _source_rx = connect_peer(&mut manager, SOURCE, 1, false, false);
+    let _other_rx = connect_peer(&mut manager, OBSERVER, 1, false, false);
+    let budget = IngestBudget::new();
+    for index in 0..messages {
+        let first = u32::try_from(index * per_message).unwrap();
+        tx.try_send(fleet_metered(
+            received(SOURCE, 1, host_routes(SOURCE, first, per_message)),
+            &budget,
+            &fleet,
+        ))
+        .unwrap();
+    }
+    tx.try_send(received(OBSERVER, 1, host_routes(OBSERVER, 90_000, 1)))
+        .unwrap();
+    assert_eq!(fleet.available(), Some(0), "actor loop: exhausted");
+    let (reply, mut barrier) = oneshot::channel();
+    tx.try_send(RibUpdate::QueryLocRibCount { reply }).unwrap();
+    let mut actor = Box::pin(manager.run());
+    run_until(&mut actor, &mut barrier);
+    assert_eq!(
+        fleet.available(),
+        Some(per_message * messages),
+        "channel, parked deque and windows"
+    );
 }

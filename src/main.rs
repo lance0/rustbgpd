@@ -5483,6 +5483,10 @@ async fn run<T>(
     // Spawn RIB manager.
     let cluster_id = config.cluster_id();
     let (rib_tx, rib_rx) = mpsc::channel::<RibUpdate>(resolve_rib_channel_capacity());
+    // Every session's bulk route input shares one bound on rows queued for
+    // the RIB, so peers answering at once cannot hold an unrelated UPDATE
+    // behind all of their routes.
+    let fleet_ingest = rustbgpd_rib::ingest_budget::FleetIngest::new();
     let (rib_query_tx, rib_query_rx) = mpsc::channel::<RibUpdate>(256);
     let (rib_summary_tx, rib_summary_rx) = mpsc::channel::<rustbgpd_rib::RibSummaryQuery>(256);
     let (rib_readiness_tx, rib_readiness_rx) = mpsc::channel::<rustbgpd_rib::RibReadinessQuery>(64);
@@ -6048,6 +6052,7 @@ async fn run<T>(
         config.clone(),
     )
     .with_local_forwarding_state(local_forwarding_state.clone())
+    .with_fleet_ingest(fleet_ingest)
     .with_readiness_queries(peer_mgr_readiness_rx)
     .with_operator_queries(peer_mgr_operator_rx)
     .with_rib_peers(peer_configs.iter().map(|neighbor| {

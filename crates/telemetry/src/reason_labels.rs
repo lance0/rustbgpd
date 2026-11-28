@@ -104,6 +104,30 @@ impl UpdateGroupRecoveryFallbackCause {
     }
 }
 
+/// Why an inbound route message was held before the RIB admitted it, the
+/// `cause` of `bgp_inbound_rib_backpressure_total`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboundRibBackpressureCause {
+    /// The RIB's input channel was full (ADR-0078).
+    ChannelFull,
+    /// Bulk route input queued across all sessions had reached its bound.
+    FleetBudget,
+}
+
+impl InboundRibBackpressureCause {
+    /// Every cause label.
+    pub const ALL: [Self; 2] = [Self::ChannelFull, Self::FleetBudget];
+
+    /// Canonical cause label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ChannelFull => "channel_full",
+            Self::FleetBudget => "fleet_budget",
+        }
+    }
+}
+
 /// Paced RIB jobs whose fallbacks `bgp_rib_paced_fallback_total` counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PacedJob {

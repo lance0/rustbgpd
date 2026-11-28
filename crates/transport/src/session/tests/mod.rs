@@ -2329,6 +2329,7 @@ mod denied_replacements;
 mod exact_export;
 mod export_policy;
 mod family_max_prefix;
+mod fleet_ingest;
 mod forwarding_state;
 mod import_policy;
 mod inbound_update;
