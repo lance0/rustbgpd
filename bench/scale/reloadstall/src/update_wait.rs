@@ -9,6 +9,8 @@
 //! sample is stamped when the 20 ms ticker fires, immediately before the
 //! source writes it (rrharness stamps at its FIFO admission), so a stalled
 //! socket lengthens the wait rather than delaying the stamp.
+//! The pair runs on its own thread and runtime, apart from the fleet's
+//! readers, so the harness's own scheduling does not enter the wait.
 //!
 //! The scenario generator (`GEN_UPDATE_WAIT=1`) isolates the pair by its own
 //! route-server policy. The witness's export chain admits only the probe
@@ -260,7 +262,11 @@ pub(crate) fn set_phase(ctx: &Ctx, label: impl Into<String>) {
     }
 }
 
-pub(crate) struct Sessions {
+/// The pair's own OS thread, which returns the summary once both sessions
+/// have drained.
+pub(crate) struct Sessions(std::thread::JoinHandle<(String, Option<String>)>);
+
+struct Tasks {
     writers: Vec<tokio::task::JoinHandle<Result<OwnedWriteHalf, String>>>,
     readers: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -350,9 +356,43 @@ async fn write_loop(
 }
 
 /// Establish the source and witness sessions and start the train.
+///
+/// The pair runs on its own OS thread with a current-thread runtime, so the
+/// witness reader and the source's ticker never queue behind fleet readers on
+/// the shared runtime. During a reload those readers drain one large envelope
+/// per member, and a witness sharing their workers received the probe tens of
+/// milliseconds after the daemon wrote it; the probe charged that harness
+/// scheduling delay to the daemon. Send and receipt stamps are taken on the
+/// pair's thread.
 pub(crate) async fn start(ctx: &Arc<Ctx>) -> Option<Sessions> {
-    let probe = ctx.wait_probe.as_ref()?;
-    let mut sessions = Sessions {
+    ctx.wait_probe.as_ref()?;
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let ctx = Arc::clone(ctx);
+    let thread = std::thread::Builder::new()
+        .name("update-wait".into())
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(run_pair(&ctx, ready_tx))
+        })
+        .unwrap();
+    ready_rx
+        .await
+        .expect("the update-wait thread exits only after the pair is up");
+    Some(Sessions(thread))
+}
+
+/// The pair's whole life on its own thread: open both sessions, signal
+/// `ready`, run until [`finish`] sets the stop flag, then drain and close.
+async fn run_pair(
+    ctx: &Arc<Ctx>,
+    ready: tokio::sync::oneshot::Sender<()>,
+) -> (String, Option<String>) {
+    let probe = ctx.wait_probe.as_ref().unwrap();
+    let mut stop = probe.stop.subscribe();
+    let mut tasks = Tasks {
         writers: Vec::new(),
         readers: Vec::new(),
     };
@@ -369,7 +409,7 @@ pub(crate) async fn start(ctx: &Arc<Ctx>) -> Option<Sessions> {
         let rctx = Arc::clone(ctx);
         let (eor_tx, eor_rx) = tokio::sync::oneshot::channel();
         let mut eor_tx = Some(eor_tx);
-        sessions.readers.push(tokio::spawn(async move {
+        tasks.readers.push(tokio::spawn(async move {
             let probe = rctx.wait_probe.as_ref().unwrap();
             let result = read_updates(reader, |update| {
                 if update.withdrawn_routes.is_empty()
@@ -408,23 +448,15 @@ pub(crate) async fn start(ctx: &Arc<Ctx>) -> Option<Sessions> {
             eprintln!("FAIL: update-wait probe session: stub {index} sent no End-of-RIB");
             std::process::exit(1);
         }
-        sessions
+        tasks
             .writers
             .push(tokio::spawn(write_loop(Arc::clone(ctx), writer, train)));
     }
-    Some(sessions)
-}
-
-/// Stop the train, let recorded samples land, print the summary line, then
-/// close both sessions.
-pub(crate) async fn finish(ctx: &Ctx, sessions: Option<Sessions>) {
-    let (Some(probe), Some(sessions)) = (ctx.wait_probe.as_ref(), sessions) else {
-        return;
-    };
-    probe.stop.send_replace(true);
+    let _ = ready.send(());
+    let _ = stop.wait_for(|stopped| *stopped).await;
     let deadline = Instant::now() + DRAIN_TIMEOUT;
     let mut writers = Vec::new();
-    for mut task in sessions.writers {
+    for mut task in tasks.writers {
         match tokio::time::timeout_at(deadline.into(), &mut task).await {
             Ok(Ok(Ok(writer))) => writers.push(writer),
             Ok(Ok(Err(error))) => probe.session_error(format!("writer: {error}")),
@@ -438,8 +470,7 @@ pub(crate) async fn finish(ctx: &Ctx, sessions: Option<Sessions>) {
     while probe.outstanding() > 0 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let (json, error) = probe.summary();
-    println!("update_wait_summary {json}");
+    let summary = probe.summary();
     let cease = encode_message(&Message::Notification(NotificationMessage::new(
         NotificationCode::Cease,
         cease_subcode::ADMINISTRATIVE_SHUTDOWN,
@@ -450,9 +481,24 @@ pub(crate) async fn finish(ctx: &Ctx, sessions: Option<Sessions>) {
         let _ = writer.write_all(&cease).await;
         let _ = writer.shutdown().await;
     }
-    for reader in sessions.readers {
+    for reader in tasks.readers {
         reader.abort();
     }
+    summary
+}
+
+/// Stop the train, let recorded samples land, print the summary line, then
+/// close both sessions.
+pub(crate) async fn finish(ctx: &Ctx, sessions: Option<Sessions>) {
+    let (Some(probe), Some(Sessions(thread))) = (ctx.wait_probe.as_ref(), sessions) else {
+        return;
+    };
+    probe.stop.send_replace(true);
+    let (json, error) = tokio::task::spawn_blocking(move || thread.join())
+        .await
+        .unwrap()
+        .expect("update-wait thread panicked");
+    println!("update_wait_summary {json}");
     if let Some(error) = error {
         eprintln!("FAIL: update-wait probe: {error}");
         std::process::exit(1);
