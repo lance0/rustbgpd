@@ -985,7 +985,8 @@ impl AdjRibOut {
         self.routes.get(self.handle(prefix, path_id)?)
     }
 
-    fn handle(&self, prefix: &Prefix, path_id: u32) -> Option<u32> {
+    /// The current table-local slab slot. A withdrawal makes the slot reusable.
+    pub(crate) fn handle(&self, prefix: &Prefix, path_id: u32) -> Option<u32> {
         match self.prefix_path_ids.get(prefix)?.route() {
             Ok(handle) => (self.routes.get(handle)?.path_id == path_id).then_some(handle),
             Err(slot) => {
