@@ -2160,9 +2160,10 @@ before the next episode.
 The RIB splits large unicast work into bounded turns: a cold group's first
 table, a per-client-best founder's table, an export-policy reload's destination
 table, a member's initial table, a source departure, a selection-release
-fan-out, and the resync of a group member that fell behind. When one of these jobs cannot continue, it hands its work to a
-one-turn path: the member's dirty resync, a one-turn initial table, or a
-synchronous group build. The table stays exact, but that turn's work grows with
+fan-out, the resync of a group member that fell behind, and the release of
+the old group's table after a clean export-policy reload. When one of these jobs cannot continue, it hands its work to a
+one-turn path: the member's dirty resync, a one-turn initial table, a
+synchronous group build, or a synchronous table release. The table stays exact, but that turn's work grows with
 the table and other peers wait behind it. See the
 [RIB lifecycle matrix](rib-lifecycle.md) for which shapes are paced.
 
@@ -2186,6 +2187,7 @@ routes that are exempt from the hold.
 | `source_departure` | Withdrawals and replacements after a source session ends |
 | `release_fanout` | Rows released by RFC 4724 selection deferral |
 | `grouped_resync` | The resync of a group member that fell behind, from 10,000 routes |
+| `source_retirement` | The old group's table after a clean export-policy reload commits, released in turns after the commit |
 
 | `cause` | Meaning |
 |---------|---------|
@@ -2201,7 +2203,7 @@ routes that are exempt from the hold.
 | `release_fanout` | A selection-release fan-out reached a replaying member |
 | `forced_resync` | An operator outbound refresh or an ORF IMMEDIATE change forced a resync of a replaying member |
 | `selection_release` | A family selection release, or a partial one, was pending |
-| `ineligible_shape` | For `initial_replay`, the registration's shape is not paced (see the lifecycle matrix). For `reload_build`, the batch cannot be built privately: its members are ungrouped, in different groups, take different policies or send more than one family, the source group is per-client-best or not plain unicast, or the destination group already exists |
+| `ineligible_shape` | For `initial_replay`, the registration's shape is not paced (see the lifecycle matrix). For `reload_build`, the batch cannot be built privately: its members are ungrouped, in different groups, take different policies or send more than one family, the source group is per-client-best or not plain unicast, or the destination group already exists. For `source_retirement`, the old table is per-client-best, stages VPN or EVPN routes, or holds denial or OTC entries, so it was released inside the commit |
 | `ungrouped` | The member has no update group |
 | `replay_cap` | Every one of the 64 replay slots was taken |
 | `unpublished_table` | The member's group table was not published yet |
@@ -2213,8 +2215,8 @@ routes that are exempt from the hold.
 | `policy_evaluation` | The export policy could not be evaluated privately, page by page |
 | `source_changed` | A session or RPKI/ASPA snapshot the reload depends on changed |
 | `lag` | Ingest kept the reload behind for 64 turns, or rewound its scan 64 times. For `initial_replay` and `grouped_resync`, the replay rewound more than 8 times: churn overflowed its repair log, or dirty marks, forced refreshes or releases arrived faster than its rescan could finish |
-| `slot_busy` | Another paced build held the build slot |
-| `clean_transition` | A clean policy transition was in progress |
+| `slot_busy` | Another paced build held the build slot. For `source_retirement`, the slot already held another table, so the old table was released inside the commit |
+| `clean_transition` | A clean policy transition was in progress. For `source_retirement`, the next destination preparation, clean reload or authoritative batch arrived while the old table was still being released, and finished the release in one turn first |
 | `owed_row_cap` | The receiver fell behind the owed-row list cap during the job and was evicted to a whole-table resync; `bgp_rib_outbound_owing_fallback_total` counts the same eviction |
 
 An `initial_replay` that loses track of its member's changes is not counted

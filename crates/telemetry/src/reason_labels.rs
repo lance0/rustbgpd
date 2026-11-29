@@ -145,11 +145,14 @@ pub enum PacedJob {
     ReleaseFanout,
     /// A grouped member's resync after it fell behind, reconciled in pages.
     GroupedResync,
+    /// The emptied source group of a clean export-policy transition,
+    /// retired in pages after the commit.
+    SourceRetirement,
 }
 
 impl PacedJob {
     /// Every job label.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::FirstGroupBuild,
         Self::PerClientBestBuild,
         Self::ReloadBuild,
@@ -157,6 +160,7 @@ impl PacedJob {
         Self::SourceDeparture,
         Self::ReleaseFanout,
         Self::GroupedResync,
+        Self::SourceRetirement,
     ];
 
     /// Canonical job label shared by metrics and diagnostics.
@@ -170,6 +174,7 @@ impl PacedJob {
             Self::SourceDeparture => "source_departure",
             Self::ReleaseFanout => "release_fanout",
             Self::GroupedResync => "grouped_resync",
+            Self::SourceRetirement => "source_retirement",
         }
     }
 }

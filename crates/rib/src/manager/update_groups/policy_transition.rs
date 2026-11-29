@@ -1208,8 +1208,28 @@ impl RibManager {
         peer: PeerId,
         source: usize,
         destination: usize,
+        page_source_retirement: bool,
     ) {
-        self.leave_group_without_gauge_refresh(source, peer);
+        // The last member's leave empties the source. A fenced commit pages
+        // its table's retirement after the fence; only its logical removal
+        // happens here. The one-turn batch retires it synchronously.
+        if self.leave_group_keeping_table(source, peer) {
+            let paged = page_source_retirement
+                && match self.detach_transition_source(source) {
+                    Ok(()) => true,
+                    Err(cause) => {
+                        self.note_paced_fallback(
+                            crate::manager::initial_member_replay::PacedJob::SourceRetirement,
+                            cause,
+                            peer,
+                        );
+                        false
+                    }
+                };
+            if !paged {
+                self.remove_group_with_readiness(source);
+            }
+        }
         self.update_groups
             .members
             .insert(peer, GroupMembership::Grouped(destination));

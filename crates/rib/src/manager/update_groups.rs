@@ -901,6 +901,8 @@ impl GroupRibOut {
 
     fn retire_with(&mut self, checkpoint: &mut impl FnMut()) {
         use crate::adj_rib_out::release_hash_map;
+        #[cfg(test)]
+        super::slice_timing::record_work("group_table_retired_rows", self.table.len());
         self.table.retire_with(checkpoint);
         release_hash_map(&mut self.evpn_inputs, checkpoint);
         release_hash_map(&mut self.evpn_policy_denied, checkpoint);
@@ -1615,6 +1617,17 @@ impl GroupRibOut {
         if self.rs_members.is_empty() {
             self.clear_rs_index(checkpoint);
         }
+    }
+
+    /// Whether the slot's paged retirement
+    /// ([`OptionalGroupRetirement::retire_page`]) can take this memberless
+    /// table: single-best plain unicast with no denial or OTC residue.
+    pub(in crate::manager) fn retires_in_pages(&self) -> bool {
+        !self.per_client_best
+            && !self.stages_vpn()
+            && !self.owns_evpn_routes()
+            && self.otc_blocked.is_empty()
+            && self.policy_filtered.is_empty()
     }
 
     /// Whether any member enforces RFC 7947 control communities.
@@ -4805,6 +4818,14 @@ impl RibManager {
     }
 
     fn leave_group_without_gauge_refresh(&mut self, gid: usize, peer: PeerId) {
+        if self.leave_group_keeping_table(gid, peer) {
+            self.remove_group_with_readiness(gid);
+        }
+    }
+
+    /// Leave `gid` and return whether its table is now memberless. The caller
+    /// owns the empty table's removal.
+    fn leave_group_keeping_table(&mut self, gid: usize, peer: PeerId) -> bool {
         self.forget_peer_frozen_group_locals(peer);
         // A withdrawal the group queued to this member may not have
         // reached it; the member's own hold ledger keeps it for a flap after
@@ -4827,9 +4848,9 @@ impl RibManager {
             );
         }
         if !self.group_ribs.contains_key(&gid) {
-            return;
+            return false;
         }
-        let empty = self.with_staged_group(gid, |group, readiness, live| {
+        self.with_staged_group(gid, |group, readiness, live| {
             let mut checkpoint =
                 || super::checkpoint_with_summary_reader(readiness, None, false, live);
             group.members.remove(&peer);
@@ -4842,10 +4863,7 @@ impl RibManager {
                 super::retire_hash_set(&mut group.vpn_tombstones, &mut checkpoint);
             }
             group.members.is_empty()
-        });
-        if empty {
-            self.remove_group_with_readiness(gid);
-        }
+        })
     }
 
     fn remove_group_with_readiness(&mut self, gid: usize) {

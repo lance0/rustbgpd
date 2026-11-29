@@ -508,6 +508,30 @@ continue to count every pending peer. A content-equal single-peer replacement
 that leaves the peer's update-group membership unchanged is a no-op; an
 ungrouped peer no longer takes a full resync for it.
 
+**Amended:** 2026-11-29 — `CommitMembers` commits batches of eight members
+(`COMMIT_MEMBERS_PER_POLL`) repeatedly until the poll's 25 ms flush budget is
+spent, checking the budget only between batches. One poll therefore commits
+many batches, and the terminal poll also runs the commit tail. Section 3's
+"at most eight members per poll" and the matching lines in the evidence review
+and consequences describe the design before this stride.
+
+The old source group's physical retirement now happens after the fence. The
+last member's leave still removes the source logically inside the terminal
+commit: its update-group entry, membership and hold-exempt ledger go before the
+reply, so no reader, refresh, departure or registration can reach the table.
+The emptied table then passes to the build slot's paged retirement, the owner
+that already retires the adopted destination's prestaged inventory, which
+retires one slot with its prefix-index entry per unit, 1,024 units per turn,
+after queued updates and with the slot owner's existing starvation bound. A
+shape that owner cannot page (per-client-best, VPN or EVPN staging, denial or
+OTC residue) or an occupied slot keeps the synchronous retirement and counts
+`bgp_rib_paced_fallback_total{job="source_retirement"}` with cause
+`ineligible_shape` or `slot_busy`. A destination preparation, clean cohort or
+authoritative batch that arrives while a source is still retiring finishes it
+first, in its own turn, with cause `clean_transition`, rather than being
+refused the build slot or sent to a one-turn path. The one-turn authoritative
+batch keeps its synchronous retirement.
+
 ## Context
 
 A live policy reload can move hundreds of route-reflector or route-server

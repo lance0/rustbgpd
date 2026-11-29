@@ -6331,6 +6331,22 @@ fn direct_clean_transition_manager_with_policy(
     Vec<PeerId>,
     Vec<mpsc::Receiver<OutboundRouteUpdate>>,
 ) {
+    direct_clean_transition_fixture(old_policy, member_count, route_count, readiness_rx, None)
+}
+
+/// [`direct_clean_transition_manager_with_policy`] whose members enforce
+/// RFC 7947 control communities for `rs_control_asn` when it is set.
+fn direct_clean_transition_fixture(
+    old_policy: &PolicyChain,
+    member_count: usize,
+    route_count: usize,
+    readiness_rx: Option<mpsc::Receiver<crate::update::RibReadinessQuery>>,
+    rs_control_asn: Option<u32>,
+) -> (
+    RibManager,
+    Vec<PeerId>,
+    Vec<mpsc::Receiver<OutboundRouteUpdate>>,
+) {
     let (ingress_tx, rx) = mpsc::channel(1);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
     // Zero flush budget parks the commit poll after every stride, making the
@@ -6346,6 +6362,13 @@ fn direct_clean_transition_manager_with_policy(
     for index in 0..member_count {
         let peer = peer_v4(Ipv4Addr::new(10, 42, 0, u8::try_from(index + 1).unwrap()));
         peers.push(peer);
+        if rs_control_asn.is_some() {
+            manager.handle_update(RibUpdate::SetPeerRsControl {
+                peer,
+                session_id: 0,
+                rs_control_asn,
+            });
+        }
         manager.handle_update(RibUpdate::SetPeerExportEncoder {
             peer,
             session_id: 0,
@@ -21297,6 +21320,7 @@ async fn discarding_a_paced_preparation_retires_its_hold_withdrawals() {
 
 mod cancelled_prestage;
 mod cohort_mover_retry;
+mod commit_source_retirement;
 mod competing_policy_destination;
 mod distinct_reload_controls;
 mod distinct_reload_scope_receipt;
