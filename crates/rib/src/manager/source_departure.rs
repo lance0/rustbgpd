@@ -109,7 +109,7 @@ enum Page {
 }
 
 pub(super) struct SourceDeparture {
-    source: PeerId,
+    pub(super) source: PeerId,
     peers: Vec<PeerId>,
     // Retain the identities independently of the consuming iterator. FIFO
     // lookahead can prove a new unicast message independent in O(message rows).
@@ -582,6 +582,7 @@ impl RibManager {
             page
         });
         let Some(mut page) = page else {
+            let source = work.source;
             self.source_departure = None;
             // The last admitted export can release the final strong reference
             // to a departed route's attributes. Use the same retirement owner
@@ -593,6 +594,7 @@ impl RibManager {
                 });
             });
             self.finish_source_departure_markers();
+            super::slice_timing::source_departure_finished(source);
             return;
         };
         let done = match &mut page {

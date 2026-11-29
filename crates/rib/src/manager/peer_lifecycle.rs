@@ -1014,6 +1014,14 @@ impl RibManager {
                 }
             });
         });
+        if pace_departure
+            && self
+                .source_departure
+                .as_ref()
+                .is_none_or(|work| work.source != peer)
+        {
+            super::slice_timing::source_departure_finished(peer);
+        }
     }
 
     /// Reclaim dead interned sets after the peer's last export stage retires.

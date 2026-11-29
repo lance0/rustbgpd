@@ -822,6 +822,108 @@ async fn departure_under_a_small_stream(
     )
 }
 
+/// The daemon reports each actual source disposal at the end of the poll which
+/// owns it. Multiple small sources may finish together. A large source must
+/// finish retiring its conflict index before the stamp can appear.
+#[tokio::test(start_paused = true)]
+async fn source_departure_terminal_event_covers_sync_and_paced_disposal() {
+    use crate::manager::slice_timing::TimedActor;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tracing::instrument::WithSubscriber;
+
+    let (_tx, mut manager, _log) = fleet(3, 0);
+    for (peer, base, n) in [
+        (source(0), 0, 2049),
+        (source(1), 2049, 1),
+        (source(2), 2050, 1),
+    ] {
+        manager.handle_update(rows(peer, base, n));
+        drain_route_chunks(&mut manager);
+    }
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let terminals = || {
+        captured
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e: &&super::CapturedFields| {
+                e.0.get("message")
+                    .is_some_and(|msg| msg == "physical source departure setup poll")
+            })
+            .map(|e| {
+                for field in ["multiple", "elapsed_ns", "remaining_rows", "end_epoch_us"] {
+                    assert!(
+                        e.1.contains(field),
+                        "{field} must be an unquoted JSON primitive"
+                    );
+                }
+                e.0.clone()
+            })
+            .collect::<Vec<_>>()
+    };
+    let epoch_us = || {
+        u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_micros(),
+        )
+        .unwrap()
+    };
+    let before = epoch_us();
+    let recorder = manager.metrics.rib_actor_slice_recorder();
+    let actor = async {
+        tracing::callsite::rebuild_interest_cache();
+        for i in 1..3 {
+            manager.handle_update(down(source(i)));
+            assert!(manager.source_departure.is_none());
+        }
+        // A duplicate session notification has no source inventory to retire.
+        manager.handle_update(down(source(2)));
+        assert_eq!(terminals(), []);
+        tokio::task::yield_now().await;
+        let synchronous = terminals();
+        assert_eq!(synchronous.len(), 2);
+        assert_eq!(synchronous[0]["peer"], source(1).to_string());
+        assert_eq!(synchronous[1]["peer"], source(2).to_string());
+        assert_eq!(
+            synchronous[0]["end_epoch_us"],
+            synchronous[1]["end_epoch_us"]
+        );
+        assert_eq!(synchronous[0]["multiple"], "true");
+
+        manager.handle_update(down(source(0)));
+        assert!(manager.source_departure.is_some());
+        let mut saw_partial_index = false;
+        while manager.source_departure.is_some() {
+            tokio::task::yield_now().await;
+            assert_eq!(terminals().len(), 2, "source still owns its teardown");
+            saw_partial_index |= manager.retired_source_prefixes() != 0;
+            manager.poll_source_departure_turn();
+        }
+        assert!(saw_partial_index);
+        assert_eq!(terminals().len(), 2, "owner's poll is still running");
+    };
+    TimedActor::new(actor, recorder, Arc::default())
+        .with_subscriber(super::CaptureSubscriber {
+            level: tracing::Level::INFO,
+            events: Arc::clone(&captured),
+        })
+        .await;
+    let finished = terminals();
+    assert_eq!(finished.len(), 3);
+    assert_eq!(finished[2]["peer"], source(0).to_string());
+    assert_eq!(finished[2]["multiple"], "false");
+    let after = epoch_us();
+    for fields in finished {
+        eprintln!("source terminal in epoch interval {before}..={after}: {fields:?}");
+        assert_eq!(fields["phase"], "finish");
+        assert_eq!(fields["remaining_rows"], "0");
+        assert!(fields["elapsed_ns"].parse::<u64>().unwrap() > 0);
+        assert!((before..=after).contains(&fields["end_epoch_us"].parse::<u64>().unwrap()));
+    }
+}
+
 /// A sparse physical slab also earns service for a disjoint UPDATE behind
 /// a session end. There are no receiver-keys to earn this overtake.
 #[tokio::test(start_paused = true)]

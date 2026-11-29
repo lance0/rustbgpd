@@ -210,12 +210,18 @@ fn bgpls_sendable() -> Vec<(Afi, Safi)> {
 }
 
 /// Field capture for one tracing event: `str` and `u64` values keep their
-/// own rendering, everything else falls back to `Debug`.
+/// own rendering, everything else falls back to `Debug`. The set preserves
+/// the primitive numeric/boolean fields, which JSON writers serialize unquoted.
 #[derive(Debug, Default)]
-struct CapturedFields(BTreeMap<String, String>);
+struct CapturedFields(BTreeMap<String, String>, BTreeSet<&'static str>);
 
 impl tracing::field::Visit for CapturedFields {
     fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.1.insert(field.name());
+        self.0.insert(field.name().to_string(), value.to_string());
+    }
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        self.1.insert(field.name());
         self.0.insert(field.name().to_string(), value.to_string());
     }
     fn record_str(&mut self, field: &tracing::field::Field, value: &str) {

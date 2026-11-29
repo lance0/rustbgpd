@@ -1121,6 +1121,15 @@ prefix index identifies conflicting UPDATEs until delivery completes, then
 retires in pages as well. Ordinary route reads, session changes, and End-of-RIB
 stay ordered behind the departure.
 
+After an ordinary teardown retires the source’s Adj-RIB-In, the actor writes
+an INFO event, `physical source departure setup poll`, with `phase="finish"`
+once synchronous cleanup or the final paged cleanup has completed. The `peer` identifies the retired source.
+`end_epoch_us` timestamps the end of the owning actor poll in Unix
+microseconds. `elapsed_ns` measures the entire poll. `remaining_rows`
+is zero and `multiple` reports whether several sources completed in that
+poll. Receivers observe their final withdrawals and negotiated markers on
+their own session writers.
+
 Mixed-family sources (including retained VPN, labeled or EVPN storage),
 selection deferral, conditional advertisement, FlowSpec validation and
 outbound prefix limits retain synchronous selection. During cleanup of 1,230,000 keys on a hosted VM,
