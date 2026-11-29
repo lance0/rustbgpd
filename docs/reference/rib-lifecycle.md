@@ -463,7 +463,11 @@ holds under [Restart](#restart)).
   group with no export policy, joining a table of at least 10,000 routes
   receives it in pages of about 1,024 keys, with other peers' updates
   between pages. End-of-RIB follows the last page, at a route-batch
-  boundary. A per-client-best member's slot also follows its runner-up, and
+  boundary. A plain single-best member receives queued changes in order.
+  If it spends eight consecutive writer turns on those changes, new changes
+  use the scan's key repairs. The existing queue drains first, then the
+  member resumes discovery and receives the current rows for repaired keys.
+  A per-client-best member's slot also follows its runner-up, and
   a route-server client's slot follows its own RFC 7947 view of the
   candidates: suppression and the prepend and scrub rewrite. Both can change
   without a new best path, for example when an export policy hides a
