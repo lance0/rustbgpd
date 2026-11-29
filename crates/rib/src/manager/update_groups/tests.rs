@@ -2667,9 +2667,16 @@ fn member_emission(out: &GroupStageOutput, member: PeerId) -> (Vec<Route>, Vec<(
                 "source-excluded shared/walk announce diverged for {member}"
             );
         }
+        // The fanout's own-row exclusion, against the independent walk.
+        let mut excluded = Vec::new();
+        let served = if out.copy_withdrawals_without_own(member, &mut excluded, &mut || {}) {
+            excluded.as_slice()
+        } else {
+            out.shared_withdraw.as_slice()
+        };
         assert_eq!(
             withdraw.as_slice(),
-            out.shared_withdraw.as_slice(),
+            served,
             "source-excluded shared/walk withdraw diverged for {member}"
         );
     }
@@ -5558,6 +5565,58 @@ fn plain_best_source_flip_keeps_old_source_on_shared_encoding() {
     assert!(stage.shared_applies_with_source_exclusion(OTHER1));
     assert_eq!(stage.shared_announce.len(), 1);
     assert_eq!(stage.shared_announce[0].peer, OTHER2);
+}
+
+/// Every three-delta plain pass over sources {MEMBER, OTHER1, OTHER2}: a
+/// member that withdraws some of its own routes rides the shared emission,
+/// minus exactly those rows, whenever its matrix output allows it. The
+/// [`member_emission`] oracle compares that against the matrix walk.
+#[test]
+fn withdraw_sources_share_the_emission_minus_own_rows() {
+    let sources = [MEMBER, OTHER1, OTHER2];
+    let olds = [None, Some(MEMBER), Some(OTHER1), Some(OTHER2)];
+    let kinds: Vec<(Option<PeerId>, Option<PeerId>)> = sources
+        .iter()
+        .map(|&old| (None, Some(old)))
+        .chain(
+            sources
+                .iter()
+                .flat_map(|&new| olds.iter().map(move |&old| (Some(new), old))),
+        )
+        .collect();
+    let mut shared_sources = 0;
+    for a in &kinds {
+        for b in &kinds {
+            for c in &kinds {
+                let mut out = GroupStageOutput::default();
+                for (index, &(new, old)) in [a, b, c].into_iter().enumerate() {
+                    let p = prefix(u8::try_from(index + 1).unwrap());
+                    out.deltas.push(match new {
+                        Some(source) => announce_delta(p, source, old),
+                        None => withdraw_delta(p, old),
+                    });
+                }
+                out.build_shared_emit(&mut |_| {});
+                for member in [MEMBER, OTHER1, OTHER2, FOURTH] {
+                    let withdraws_own = out
+                        .deltas
+                        .iter()
+                        .any(|delta| delta.new.is_none() && delta.old_source == Some(member));
+                    let (announce, withdraw) = member_emission(&out, member);
+                    if withdraws_own && out.shared_applies_with_source_exclusion(member) {
+                        shared_sources += 1;
+                        assert!(!out.shared_applies_to(member));
+                        assert_eq!(
+                            out.shared_has_payload_after_source_exclusion(member),
+                            !announce.is_empty() || !withdraw.is_empty(),
+                            "an all-own pass must stay a no-op for {member}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(shared_sources > 0);
 }
 
 /// The lane-stale shape from the `OpenBGPD` issue-#21 family: the
