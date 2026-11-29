@@ -95,6 +95,11 @@ impl ReadBuffer {
         }
     }
 
+    /// The type octet of the next buffered message, once its header is in.
+    pub(crate) fn next_frame_type(&self) -> Option<u8> {
+        self.buf.get(18).copied()
+    }
+
     /// Clear all buffered data (e.g., after TCP disconnect).
     pub fn clear(&mut self) {
         self.buf.clear();

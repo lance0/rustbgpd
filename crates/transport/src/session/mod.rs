@@ -338,6 +338,13 @@ pub(crate) struct PeerSession {
     /// Reservation for the head of `rib_backlog`. It keeps its place in the
     /// channel's FIFO of waiting senders across run-loop turns.
     rib_reserve: Option<tokio_util::sync::PollSender<RibUpdate>>,
+    /// The daemon-wide bound on bulk route input queued for the RIB, shared
+    /// with every other session. A held message waits for it in
+    /// `rib_backlog` exactly as for channel room, so session order holds.
+    fleet_ingest: rustbgpd_rib::ingest_budget::FleetIngest,
+    /// Fleet rows the head of `rib_backlog` waits for. It keeps its place in
+    /// the fleet's FIFO of waiting sessions across run-loop turns.
+    fleet_acquire: Option<rustbgpd_rib::ingest_budget::FleetAcquire>,
     /// The RIB peer of an Established epoch whose `PeerUp` this session
     /// emitted and whose `PeerDown` or `PeerGracefulRestart` it has not. A
     /// session dropped inside one closes it (see the `Drop` impl).
@@ -2561,6 +2568,8 @@ impl PeerSession {
             ingest_budget: Some(rustbgpd_rib::ingest_budget::IngestBudget::new()),
             ingest_gate_closed: false,
             rib_reserve: None,
+            fleet_ingest: rustbgpd_rib::ingest_budget::FleetIngest::disabled(),
+            fleet_acquire: None,
             rib_epoch: None,
             parked_hold_renewals: 0,
             gate_hold_admissions: 0,
@@ -2727,6 +2736,11 @@ impl PeerSession {
         // the local generation before publication and command acknowledgement.
         self.import_policy_generation = self.import_policy_generation.saturating_add(1);
         self.publish_import_policy_counters();
+    }
+
+    /// Pace this session's bulk route input by the daemon-wide bound.
+    pub(crate) fn set_fleet_ingest(&mut self, fleet: rustbgpd_rib::ingest_budget::FleetIngest) {
+        self.fleet_ingest = fleet;
     }
 
     pub(crate) fn set_import_policy_counters(
@@ -3332,6 +3346,7 @@ impl PeerSession {
                 outbound_admission_timer,
                 admission_progress,
                 rib_reserve,
+                fleet_acquire,
                 ingest_budget,
                 ..
             } = self;
@@ -3372,6 +3387,12 @@ impl PeerSession {
                 // resume the peer input parked behind them.
                 reserved = inbound::poll_rib_reserve(rib_reserve), if rib_reserve.is_some() => {
                     self.advance_rib_backlog(reserved).await;
+                }
+
+                // The fleet-wide ingest bound has room for the held head.
+                acquired = inbound::poll_fleet_acquire(fleet_acquire), if fleet_acquire.is_some() => {
+                    self.admit_fleet_head(acquired);
+                    self.advance_rib_backlog(Err(())).await;
                 }
 
                 // The RIB returned ingest budget: the next turn reopens the

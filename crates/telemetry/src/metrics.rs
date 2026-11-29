@@ -1832,11 +1832,13 @@ impl BgpMetrics {
         let inbound_rib_backpressure = IntCounterVec::new(
             Opts::new(
                 "bgp_inbound_rib_backpressure_total",
-                "Park episodes started by an inbound route batch that found the RIB channel \
-                 full: the session holds it, stops reading its socket until the RIB admits it, \
-                 and TCP receive-window backpressure paces the sender (ADR-0078).",
+                "Park episodes started by an inbound route batch the session had to hold: the \
+                 RIB channel was full (cause=channel_full, ADR-0078), or bulk route input queued \
+                 across all sessions had reached its bound (cause=fleet_budget). The session \
+                 stops reading its socket until the RIB admits it, and TCP receive-window \
+                 backpressure paces the sender.",
             ),
-            &["peer"],
+            &["peer", "cause"],
         )
         .expect("valid metric definition");
 
@@ -6071,13 +6073,17 @@ impl BgpMetrics {
             .inc();
     }
 
-    /// Record a park episode: an inbound route batch found the RIB channel
-    /// full and is held (ADR-0078: the session parks input instead of
-    /// dropping).
-    pub fn record_inbound_rib_backpressure(&self, peer: &str) {
+    /// Record a park episode: an inbound route batch is held, for a full
+    /// RIB channel or the fleet-wide ingest bound (ADR-0078: the session
+    /// parks input instead of dropping).
+    pub fn record_inbound_rib_backpressure(
+        &self,
+        peer: &str,
+        cause: crate::reason_labels::InboundRibBackpressureCause,
+    ) {
         self.0
             .inbound_rib_backpressure
-            .with_label_values(&[peer])
+            .with_label_values(&[peer, cause.as_str()])
             .inc();
     }
 
@@ -11694,7 +11700,10 @@ mod tests {
             peer,
             crate::reason_labels::OutboundCommitRefusal::SelectionGate,
         );
-        m.record_inbound_rib_backpressure(peer);
+        m.record_inbound_rib_backpressure(
+            peer,
+            crate::reason_labels::InboundRibBackpressureCause::FleetBudget,
+        );
         m.record_hold_timer_rearmed_pending_input(peer);
         m.record_send_hold_expiration(peer);
         m.record_exact_export_rejection(

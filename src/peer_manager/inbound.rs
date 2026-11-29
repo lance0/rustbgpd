@@ -258,6 +258,7 @@ impl PeerManager {
             tcp_ao_info,
             tcp_ao_selected_owner,
             tcp_ao_generation,
+            self.fleet_ingest.clone(),
         );
 
         if let Err(e) = handle.start_timeout(PEER_LIFECYCLE_COMMAND_TIMEOUT).await {
@@ -670,6 +671,7 @@ impl PeerManager {
                     tcp_ao_info,
                     tcp_ao_selected_owner,
                     accepted_generation,
+                    self.fleet_ingest.clone(),
                 );
 
                 let Ok(handle) = self
@@ -1593,6 +1595,7 @@ impl PeerManager {
                 tcp_ao_info,
                 tcp_ao_selected_owner,
                 tcp_ao_generation,
+                self.fleet_ingest.clone(),
             )
         };
         let Some((old_handle, old_session_id)) =

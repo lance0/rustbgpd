@@ -78,6 +78,17 @@ pub(super) const PARK_LIMIT: usize = 1024;
 /// most one message's rows are buffered beyond it. The prefix index holds a
 /// subset of the parked rows.
 pub(super) const PARK_ROW_LIMIT: usize = 65_536;
+
+// Sessions bypass the fleet bound with exactly the messages this lane
+// passes, and the bound keeps bulk input within one seam's reach. Bypassing
+// messages add at most FLEET_BYPASS_ROWS per session outside the bound
+// (about 11,200 rows at 700 sessions), which the lane's 65,536-row reach
+// still covers together with the bound.
+const _: () = assert!(
+    OVERTAKE_ROWS == crate::ingest_budget::FLEET_BYPASS_ROWS
+        && crate::ingest_budget::FLEET_INGEST_ROUTES <= INSPECT_WORK_PER_SEAM
+        && crate::ingest_budget::FLEET_INGEST_ROUTES <= PARK_ROW_LIMIT
+);
 /// Sessions with a parked `PeerUp` or `PeerDown` that a candidate is checked
 /// against, at [`OVERTAKE_ROWS`] lookups each. With more of them parked,
 /// nothing passes until they drain.

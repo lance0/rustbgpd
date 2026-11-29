@@ -864,10 +864,16 @@ impl PeerSession {
         // is processed, its RIB messages joining any held ones in order.
         let all = admit == Admit::All;
         loop {
+            // A hold expiry behind a fleet-only hold admits one frame past
+            // the held messages, as past a closed gate: its RIB messages
+            // queue behind them in order.
+            let past_hold = admit == Admit::OnePastGate && self.held_for_fleet_only();
             // The OPEN just processed may have parked a collision candidate;
             // input behind it waits for the verdict. Input behind a message
             // held for the RIB waits until the run loop delivers it.
-            if self.collision_verdict_pending() || (!all && !self.rib_backlog.is_empty()) {
+            if self.collision_verdict_pending()
+                || (!all && !past_hold && !self.rib_backlog.is_empty())
+            {
                 return;
             }
             // Input behind a spent ingest budget waits until the run loop
@@ -892,7 +898,24 @@ impl PeerSession {
             }
             // A timeout held behind a full channel sweeps its window only
             // once admitted; the next PDU waits for that correction.
-            if !all && !self.rib_backlog.is_empty() {
+            if !all && !self.rib_backlog.is_empty() && !past_hold {
+                return;
+            }
+            // Past a fleet-only hold the expiry still admits a liveness
+            // frame (KEEPALIVE, NOTIFICATION), which touches no route
+            // accounting. Any other frame waits in the read buffer while a
+            // timed-out window's correction is queued, so its prefixes are
+            // counted only after the sweep, exactly as in stream order.
+            if past_hold
+                && self.refresh_correction_held()
+                && !matches!(
+                    self.read_buf.next_frame_type(),
+                    Some(
+                        rustbgpd_wire::constants::message_type::NOTIFICATION
+                            | rustbgpd_wire::constants::message_type::KEEPALIVE
+                    )
+                )
+            {
                 return;
             }
             let raw_pdu = match self.read_buf.try_frame() {

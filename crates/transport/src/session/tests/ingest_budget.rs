@@ -1397,3 +1397,147 @@ async fn read_error_found_at_hold_expiry_is_a_tcp_failure() {
         );
     }
 }
+
+/// A session held only for the fleet-wide bound (the RIB channel has room,
+/// the session's own gate is open) waits for the RIB's pace, like a session
+/// behind its own spent budget: three hold expiries with the peer still
+/// sending KEEPALIVEs do not close it as a local overload, where the
+/// full-channel policy would close it on the third.
+#[tokio::test]
+async fn fleet_hold_alone_survives_three_hold_expiries() {
+    let Metered {
+        mut session,
+        rib_rx: _rib_rx,
+        mut server,
+        commands: _commands,
+        ..
+    } = metered_session().await;
+    // Other sessions' messages, still in the RIB, hold the whole bound.
+    let fleet = rustbgpd_rib::ingest_budget::FleetIngest::with_rows(BLOCK);
+    let _others = fleet.acquire(u32::try_from(BLOCK).unwrap()).await.unwrap();
+    session.set_fleet_ingest(fleet);
+    buffer_and_process(&mut session, &[burst_pdu(10)]).await;
+    assert!(
+        !session.ingest_gate_closed,
+        "the session's own budget has room"
+    );
+    assert!(
+        session.fleet_acquire.is_some(),
+        "held for the fleet bound only"
+    );
+    assert_eq!(session.rib_backlog.len(), 1);
+
+    for expiry in 1..=3 {
+        peer_sends(&mut server, &mut session, &keepalive_pdu()).await;
+        assert!(
+            hold_expiry(&mut session).await,
+            "expiry {expiry}: a live peer behind the fleet bound is closed"
+        );
+    }
+    assert_eq!(notifications_sent(&session, "6"), 0.0);
+}
+
+/// A fleet-only hold whose session has an enhanced-refresh window open: the
+/// session's held burst, then the window's deadline passes.
+async fn fleet_hold_with_an_expired_refresh_window(
+    max_prefixes: Option<u32>,
+) -> (
+    Metered,
+    rustbgpd_rib::ingest_budget::FleetIngest,
+    tokio::sync::OwnedSemaphorePermit,
+    Prefix,
+) {
+    let mut metered = metered_session().await;
+    let session = &mut metered.session;
+    session.config.max_prefixes = max_prefixes;
+    // Announced before the refresh began and not re-announced in it: the
+    // window's correction sweeps it.
+    let stale = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24));
+    session.remember_known_path(stale, 0);
+    session.begin_refresh_accounting(Afi::Ipv4, Safi::Unicast);
+    let fleet = rustbgpd_rib::ingest_budget::FleetIngest::with_rows(BLOCK);
+    let others = fleet.acquire(u32::try_from(BLOCK).unwrap()).await.unwrap();
+    session.set_fleet_ingest(fleet.clone());
+    buffer_and_process(session, &[burst_pdu(10)]).await;
+    assert!(session.held_for_fleet_only());
+    session.elapse_refresh_windows_for_test();
+    (metered, fleet, others, stale)
+}
+
+fn held_refresh_timeouts(session: &PeerSession) -> usize {
+    session
+        .rib_backlog
+        .iter()
+        .filter(|(update, _)| matches!(update, RibUpdate::RouteRefreshTimeout { .. }))
+        .count()
+}
+
+/// A refresh window that times out during a fleet-only hold queues one
+/// timeout marker, however many hold expiries follow, and each expiry still
+/// admits the peer's KEEPALIVE: ten hold times behind the bound leave a
+/// live peer Established (from the eleventh the bounded policy applies, as
+/// behind a gate that never reopens).
+/// Red proofs: without the dedupe every expiry queues another marker;
+/// without the liveness admission no KEEPALIVE is processed and the
+/// bounded policy closes the session on the third expiry.
+#[tokio::test]
+async fn fleet_hold_with_a_timed_out_refresh_window_admits_keepalives() {
+    let (mut metered, _fleet, _others, _stale) =
+        fleet_hold_with_an_expired_refresh_window(None).await;
+    for expiry in 1..=10 {
+        peer_sends(&mut metered.server, &mut metered.session, &keepalive_pdu()).await;
+        assert!(
+            hold_expiry(&mut metered.session).await,
+            "expiry {expiry}: a live peer behind the fleet bound is closed"
+        );
+        assert_eq!(
+            held_refresh_timeouts(&metered.session),
+            1,
+            "expiry {expiry}"
+        );
+    }
+    assert_eq!(notifications_sent(&metered.session, "6"), 0.0);
+}
+
+/// An UPDATE behind a queued refresh correction stays unread past a
+/// fleet-only hold, and is counted after the correction is admitted, as in
+/// stream order: with the limit one above the corrected count it is
+/// accepted, where counting it before the sweep would exceed the limit.
+/// Red proof: admitting it on the hold expiry counts the stale prefix and
+/// trips max-prefix.
+#[tokio::test]
+async fn an_update_behind_a_queued_refresh_correction_is_counted_after_it() {
+    let limit = u32::try_from(BLOCK).unwrap() + 2;
+    let (mut metered, _fleet, others, stale) =
+        fleet_hold_with_an_expired_refresh_window(Some(limit)).await;
+    // Two prefixes the session has not seen.
+    let pdu = block_pdu(30, 2, 24);
+    peer_sends(&mut metered.server, &mut metered.session, &pdu).await;
+    assert!(
+        hold_expiry(&mut metered.session).await,
+        "a pending frame is not silence"
+    );
+    assert_eq!(held_refresh_timeouts(&metered.session), 1);
+    assert_eq!(
+        metered.session.known_prefix_count(),
+        BLOCK + 1,
+        "the UPDATE is not counted before its correction"
+    );
+
+    // The fleet returns rows: the held burst and the timeout are admitted,
+    // the window is swept, then the UPDATE is read.
+    drop(others);
+    let acquired = super::inbound::poll_fleet_acquire(&mut metered.session.fleet_acquire).await;
+    metered.session.admit_fleet_head(acquired);
+    metered.session.advance_rib_backlog(Err(())).await;
+    assert!(
+        !metered.session.known_plain_prefixes.contains(&stale),
+        "swept"
+    );
+    assert_eq!(metered.session.known_prefix_count(), BLOCK + 2);
+    assert_eq!(
+        notifications_sent(&metered.session, "6"),
+        0.0,
+        "within the limit"
+    );
+}

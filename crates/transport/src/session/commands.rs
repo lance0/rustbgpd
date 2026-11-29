@@ -1512,22 +1512,33 @@ impl PeerSession {
             let kept = state == SessionState::Established
                 || (matches!(cmd, PeerCommand::ShutdownUnlessConnected { .. })
                     && matches!(state, SessionState::OpenSent | SessionState::OpenConfirm));
+            // Input held only for the fleet-wide ingest bound is ordinary
+            // pacing while many peers send at once, not an overloaded RIB:
+            // a reload's policy and runtime-config changes still apply. Any
+            // RIB message they produce queues behind the held input, and an
+            // export-policy change is acknowledged once the RIB admits it.
+            let fleet_paced = self.held_for_fleet_only();
             match cmd {
                 PeerCommand::UpdateImportPolicy { reply, .. }
                 | PeerCommand::UpdateExportPolicy { reply, .. }
-                | PeerCommand::ApplyTcpAoAddOnly { reply, .. }
+                | PeerCommand::UpdateGracefulShutdown { reply, .. }
+                    if !fleet_paced =>
+                {
+                    let _ = reply.send(Err(refused()));
+                    return ControlFlow::Continue(());
+                }
+                PeerCommand::ApplyTcpAoAddOnly { reply, .. }
                 | PeerCommand::PreflightTcpAoAddOnly { reply, .. }
                 | PeerCommand::PreflightTcpAoSelection { reply, .. }
                 | PeerCommand::ApplyTcpAoSelection { reply, .. }
                 | PeerCommand::ObserveTcpAoSelection { reply, .. }
                 | PeerCommand::CommitTcpAoSelection { reply, .. }
                 | PeerCommand::PreflightTcpAoDelete { reply, .. }
-                | PeerCommand::ApplyTcpAoDelete { reply, .. }
-                | PeerCommand::UpdateGracefulShutdown { reply, .. } => {
+                | PeerCommand::ApplyTcpAoDelete { reply, .. } => {
                     let _ = reply.send(Err(refused()));
                     return ControlFlow::Continue(());
                 }
-                PeerCommand::UpdateRuntimeConfig { reply, .. } => {
+                PeerCommand::UpdateRuntimeConfig { reply, .. } if !fleet_paced => {
                     let _ = reply.send(Err(refused()));
                     return ControlFlow::Continue(());
                 }
@@ -1890,7 +1901,7 @@ impl PeerSession {
                 // so the run loop keeps reading commands meanwhile. A RIB
                 // that is gone first restores the previous policy and fails.
                 let previous = std::mem::replace(&mut self.export_policy, policy.map(|p| *p));
-                let _ = self.send_to_rib_then(
+                let _ = self.send_to_rib_ahead_of_held_routes(
                     RibUpdate::SetPeerSessionExportPolicy {
                         peer: self.rib_peer(),
                         session_id: self.session_identity.id,
@@ -2000,7 +2011,7 @@ impl PeerSession {
                     // holds it while the run loop keeps reading commands.
                     let ipv6_unlock_only = !ipv4_next_hop_changes;
                     info!(peer = %self.peer_label, "hot-applied runtime config knobs");
-                    let _ = self.send_to_rib_then(
+                    let _ = self.send_to_rib_ahead_of_held_routes(
                         RibUpdate::PeerFamilySendable {
                             peer: self.rib_peer(),
                             session_id: self.session_identity.id,

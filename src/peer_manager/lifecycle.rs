@@ -1267,6 +1267,7 @@ impl PeerManager {
             false,
             SessionIdentity::primary(session_id),
             self.tcp_ao_generation,
+            self.fleet_ingest.clone(),
         );
 
         // ADR-0067 step 4b — strict BFD: create/store the peer but withhold BGP

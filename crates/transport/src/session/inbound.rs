@@ -1271,8 +1271,13 @@ impl PeerSession {
         let parked = !self.rib_backlog.is_empty();
         let delivered = self.send_to_rib(update);
         if !parked && !self.rib_backlog.is_empty() {
+            let cause = if self.fleet_acquire.is_some() {
+                rustbgpd_telemetry::reason_labels::InboundRibBackpressureCause::FleetBudget
+            } else {
+                rustbgpd_telemetry::reason_labels::InboundRibBackpressureCause::ChannelFull
+            };
             self.metrics
-                .record_inbound_rib_backpressure(&self.peer_label);
+                .record_inbound_rib_backpressure(&self.peer_label, cause);
         }
         delivered
     }
@@ -1315,6 +1320,15 @@ impl PeerSession {
             self.rib_backlog.push_back((update, then));
             return Ok(());
         }
+        let mut update = update;
+        if !self.take_fleet_rows(&mut update) {
+            debug!(
+                peer = %self.peer_label,
+                "fleet-wide RIB ingest bound reached; input parks until the RIB finishes queued routes"
+            );
+            self.rib_backlog.push_back((update, then));
+            return Ok(());
+        }
         match self.rib_tx.try_send(update) {
             Ok(()) => {
                 self.on_rib_admission(then);
@@ -1334,6 +1348,138 @@ impl PeerSession {
                 Err(())
             }
         }
+    }
+
+    /// Input is held only for the fleet-wide ingest bound: the backlog head
+    /// waits for fleet rows and the RIB channel has room. That is ordinary
+    /// pacing while many peers send at once, not the full-channel overload
+    /// of ADR-0078, so hold expiries follow the ingest gate's rule and a
+    /// reload's policy changes still apply.
+    pub(super) fn held_for_fleet_only(&self) -> bool {
+        self.fleet_acquire.is_some() && self.rib_tx.capacity() > 0
+    }
+
+    /// Send a message about what this peer is sent (its export policy, a
+    /// family becoming sendable) ahead of held input when everything held
+    /// is this session's own inbound route input; anything else held (a
+    /// `PeerUp` carrying the old policy, a session end, a refresh marker,
+    /// session context) keeps the message in order behind it. Acknowledged
+    /// on admission as before, which is then immediate while the channel has
+    /// room, so the peer manager's policy-update deadline is met during a
+    /// burst.
+    ///
+    /// The held routes are never sent back to this peer, but they can change
+    /// the best path for a prefix the command re-exports to it. Going ahead
+    /// then gives this peer the transient that its input still unread in the
+    /// socket (behind its own budget) already produces: the competing path is
+    /// sent under the new policy, or in the unlocked family's table before
+    /// its End-of-RIB, and withdrawn once the held route is applied. The
+    /// peer's final Adj-RIB-Out is the same as in strict order.
+    /// `tests/held_route_overtake.rs` compares all three orders.
+    pub(super) fn send_to_rib_ahead_of_held_routes(
+        &mut self,
+        update: RibUpdate,
+        then: OnRibAdmission,
+    ) -> Result<(), ()> {
+        let only_routes = !self.rib_backlog.is_empty()
+            && self.rib_backlog.iter().all(|(held, _)| {
+                matches!(
+                    held.unmetered(),
+                    RibUpdate::RoutesReceived { .. } | RibUpdate::WireRoutesReceived(_)
+                )
+            });
+        if !only_routes {
+            return self.send_to_rib_then(update, then);
+        }
+        match self.rib_tx.try_send(update) {
+            Ok(()) => {
+                self.on_rib_admission(then);
+                Ok(())
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(update)) => {
+                self.send_to_rib_then(update, then)
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                self.on_rib_refusal(then);
+                Err(())
+            }
+        }
+    }
+
+    /// Routes this session has sent toward the RIB and the RIB has not
+    /// finished, held messages included.
+    fn session_unfinished_routes(&self) -> usize {
+        self.ingest_budget
+            .as_ref()
+            .map_or(0, |budget| budget.unfinished())
+    }
+
+    /// Give `update` the fleet rows it needs before it may be sent, without
+    /// waiting. `false` means it must wait: the caller holds it at the head
+    /// of `rib_backlog`, and the acquisition is armed in arrival order for
+    /// the run loop.
+    fn take_fleet_rows(&mut self, update: &mut RibUpdate) -> bool {
+        let rows = self
+            .fleet_ingest
+            .rows_needed(update, self.session_unfinished_routes());
+        if rows == 0 {
+            // An acquisition armed for this message, before the session's
+            // budget was replaced or its earlier routes finished, belongs to
+            // no other message: drop it rather than let a later, larger one
+            // reuse its count.
+            self.fleet_acquire = None;
+            return true;
+        }
+        if self.fleet_acquire.is_some() {
+            // Armed for this same head: a message needing rows keeps the
+            // same count (`min(rows, share)`) whatever its budget.
+            return false;
+        }
+        match self.fleet_ingest.admit_or_queue(update, rows) {
+            None => true,
+            Some(acquire) => {
+                self.fleet_acquire = Some(acquire);
+                false
+            }
+        }
+    }
+
+    /// The armed acquisition completed: hand its rows to the held head.
+    pub(super) fn admit_fleet_head(
+        &mut self,
+        acquired: Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError>,
+    ) {
+        self.fleet_acquire = None;
+        if let (Ok(held), Some((head, _))) = (acquired, self.rib_backlog.front_mut()) {
+            rustbgpd_rib::ingest_budget::FleetIngest::attach(head, held);
+            // The fleet hold ended: hold expiries behind it start counting
+            // again, as when the ingest gate reopens.
+            if !self.ingest_gate_closed {
+                self.gate_hold_admissions = 0;
+            }
+        }
+    }
+
+    /// Wait for the fleet rows the backlog head needs, keeping the armed
+    /// acquisition's place if there is one.
+    async fn await_fleet_head(&mut self) {
+        let Some((head, _)) = self.rib_backlog.front() else {
+            return;
+        };
+        let rows = self
+            .fleet_ingest
+            .rows_needed(head, self.session_unfinished_routes());
+        if rows == 0 {
+            self.fleet_acquire = None;
+            return;
+        }
+        if self.fleet_acquire.is_none() {
+            self.fleet_acquire = Some(self.fleet_ingest.acquire(rows));
+        }
+        // Awaited in place, so a flush cancelled here keeps its place in
+        // the fleet's queue.
+        let acquired = poll_fleet_acquire(&mut self.fleet_acquire).await;
+        self.admit_fleet_head(acquired);
     }
 
     /// The RIB is gone before admitting a message: undo the local state
@@ -1372,6 +1518,7 @@ impl PeerSession {
         // in the backlog until its slot is reserved, so a task cancelled
         // mid-flush still holds whatever was not admitted.
         while !self.rib_backlog.is_empty() {
+            self.await_fleet_head().await;
             let reserve = self
                 .rib_reserve
                 .get_or_insert_with(|| tokio_util::sync::PollSender::new(self.rib_tx.clone()));
@@ -1422,6 +1569,7 @@ impl PeerSession {
             self.rib_epoch = None;
             if self.rib_backlog.is_empty() {
                 self.rib_reserve = None;
+                self.fleet_acquire = None;
             }
         }
         if let Some(peer) = self.rib_epoch.take() {
@@ -1438,9 +1586,22 @@ impl PeerSession {
             .rib_reserve
             .take()
             .unwrap_or_else(|| tokio_util::sync::PollSender::new(self.rib_tx.clone()));
+        let fleet = self.fleet_ingest.clone();
+        // Armed for the first held message only; no later one reuses it.
+        let mut armed = self.fleet_acquire.take();
+        let budget = self.ingest_budget.clone();
         tokio::spawn(async move {
             for (update, _) in backlog {
-                let update = late_session_end(update);
+                let mut update = late_session_end(update);
+                let unfinished = budget.as_ref().map_or(0, |budget| budget.unfinished());
+                let rows = fleet.rows_needed(&update, unfinished);
+                let own = armed.take();
+                if rows > 0 {
+                    let acquire = own.unwrap_or_else(|| fleet.acquire(rows));
+                    if let Ok(held) = acquire.await {
+                        rustbgpd_rib::ingest_budget::FleetIngest::attach(&mut update, held);
+                    }
+                }
                 let reserved = std::future::poll_fn(|cx| reserve.poll_reserve(cx))
                     .await
                     .is_ok();
@@ -1460,6 +1621,7 @@ impl PeerSession {
             "RIB manager unavailable; held RIB-bound messages dropped"
         );
         self.rib_reserve = None;
+        self.fleet_acquire = None;
         self.on_rib_refusal(head);
         for (_, then) in std::mem::take(&mut self.rib_backlog) {
             self.on_rib_refusal(then);
@@ -1471,7 +1633,14 @@ impl PeerSession {
     /// peer input parked behind it resumes in order.
     pub(super) async fn advance_rib_backlog(&mut self, reserved: Result<(), ()>) {
         let mut reserved = reserved.is_ok();
-        while let Some((update, then)) = self.rib_backlog.pop_front() {
+        while let Some((mut update, then)) = self.rib_backlog.pop_front() {
+            if !self.take_fleet_rows(&mut update) {
+                // Wait for fleet rows first; an unused channel reservation
+                // would hold room other sessions can use meanwhile.
+                self.rib_backlog.push_front((update, then));
+                self.rib_reserve = None;
+                return;
+            }
             let sent = if std::mem::take(&mut reserved) {
                 self.rib_reserve
                     .as_mut()
@@ -1482,6 +1651,9 @@ impl PeerSession {
                     Err(tokio::sync::mpsc::error::TrySendError::Full(update)) => {
                         // Wait for the next reservation.
                         self.rib_backlog.push_front((update, then));
+                        self.rib_reserve.get_or_insert_with(|| {
+                            tokio_util::sync::PollSender::new(self.rib_tx.clone())
+                        });
                         return;
                     }
                     Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(()),
@@ -4399,6 +4571,18 @@ pub(super) async fn ingest_budget_resumed(
 ) {
     match budget {
         Some(budget) => budget.resumed().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Poll the backlog head's fleet acquisition. Cancel-safe: the acquisition
+/// keeps its place in the fleet's queue of waiting sessions when this future
+/// drops.
+pub(super) async fn poll_fleet_acquire(
+    acquire: &mut Option<rustbgpd_rib::ingest_budget::FleetAcquire>,
+) -> Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError> {
+    match acquire {
+        Some(acquire) => acquire.as_mut().await,
         None => std::future::pending().await,
     }
 }

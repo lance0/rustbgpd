@@ -36,6 +36,11 @@ struct RefreshMaxPrefixWindow {
     /// so they leave the store with the accepted stale set. An identity
     /// accepted or withdrawn in the window already left the store.
     stale_retained: HashSet<ImportDecisionKey>,
+    /// The window's `RouteRefreshTimeout` is queued behind held messages and
+    /// the RIB has not admitted it: its correction is pending, and the
+    /// window is not timed out again until the RIB admits it (which closes
+    /// the window).
+    timeout_held: bool,
 }
 
 enum RefreshStaleIdentities {
@@ -151,6 +156,7 @@ impl PeerSession {
                 stale,
                 stale_rejected,
                 stale_retained,
+                timeout_held: false,
             },
         );
         self.arm_refresh_accounting_timer();
@@ -239,7 +245,7 @@ impl PeerSession {
                 .refresh_accounting
                 .windows
                 .iter()
-                .filter(|&(_, window)| window.deadline <= now)
+                .filter(|&(_, window)| window.deadline <= now && !window.timeout_held)
                 .min_by_key(|&(&(afi, safi), window)| (window.deadline, afi as u16, safi as u8))
                 .map(|(&family, _)| family);
             let Some((afi, safi)) = next_due else {
@@ -281,9 +287,33 @@ impl PeerSession {
             );
             if !self.rib_backlog.is_empty() {
                 // Held: the window closes, and the timer re-arms, once the RIB
-                // admits the timeout.
+                // admits the timeout. Until then it is not timed out again, so
+                // repeated expiries behind a long hold queue one marker.
+                if let Some(window) = self.refresh_accounting.windows.get_mut(&(afi, safi)) {
+                    window.timeout_held = true;
+                }
+                self.arm_refresh_accounting_timer();
                 return Ok(());
             }
+        }
+    }
+
+    /// A timed-out window's correction is queued and not yet admitted: an
+    /// UPDATE decoded now would be counted against identities the correction
+    /// is about to sweep.
+    pub(super) fn refresh_correction_held(&self) -> bool {
+        self.refresh_accounting
+            .windows
+            .values()
+            .any(|window| window.timeout_held)
+    }
+
+    /// Test-only: every open window's deadline has passed.
+    #[cfg(test)]
+    pub(super) fn elapse_refresh_windows_for_test(&mut self) {
+        let now = Instant::now();
+        for window in self.refresh_accounting.windows.values_mut() {
+            window.deadline = now;
         }
     }
 
@@ -309,6 +339,7 @@ impl PeerSession {
             .refresh_accounting
             .windows
             .values()
+            .filter(|window| !window.timeout_held)
             .map(|window| window.deadline)
             .min()
             .map(|deadline| Box::pin(tokio::time::sleep_until(deadline)) as Pin<Box<Sleep>>);

@@ -21,7 +21,15 @@ Policy, runtime-config, and TCP-AO mutations, new explicit replay requests, and
 a conditional retirement that would end the session return explicit refusal
 before changing state. An export-policy update or IPv6 export unlock that
 finds the mailbox full is held like peer input and acknowledged once the RIB
-admits it. An accepted start uses the existing reconnect timer until held RIB
+admits it.
+
+Bulk route input also waits for the daemon-wide ingest bound shared by every
+session (ADR-0078, 2026-11-28 amendment). A session held only for that bound,
+with mailbox room, is pacing rather than overloaded: it still applies
+import-policy, export-policy, graceful-shutdown and runtime-config changes,
+sends an export-policy update or IPv6 unlock ahead of its own held route
+input, and its hold expiries follow the ingest-gate rule. TCP-AO mutations,
+new replay requests and conditional retirements are refused as above. An accepted start uses the existing reconnect timer until held RIB
 messages are admitted; a later Stop or BFD-down cancels it. Held messages keep
 their original order ahead of any session end.
 

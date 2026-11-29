@@ -1998,6 +1998,7 @@ impl PeerHandle {
             advertise_graceful_shutdown,
             session_identity,
             crate::TcpAoRotationGeneration::STARTUP,
+            rustbgpd_rib::ingest_budget::FleetIngest::disabled(),
         )
     }
 
@@ -2023,6 +2024,7 @@ impl PeerHandle {
         advertise_graceful_shutdown: bool,
         session_identity: SessionIdentity,
         tcp_ao_generation: crate::TcpAoRotationGeneration,
+        fleet_ingest: rustbgpd_rib::ingest_budget::FleetIngest,
     ) -> Self {
         let (tx, rx) = mpsc::channel(COMMAND_BUFFER);
         let (import_publication, import_policy_counters) = watch::channel(None);
@@ -2058,6 +2060,7 @@ impl PeerHandle {
                     tcp_ao_generation,
                 );
                 session.set_import_policy_counters(import_publication);
+                session.set_fleet_ingest(fleet_ingest);
                 session.gr_retained_connection = retained_connection;
                 session.established = publisher;
                 let result = session.run().await;
@@ -2189,6 +2192,7 @@ impl PeerHandle {
             None,
             None,
             crate::TcpAoRotationGeneration::STARTUP,
+            rustbgpd_rib::ingest_budget::FleetIngest::disabled(),
         )
     }
 
@@ -2216,6 +2220,7 @@ impl PeerHandle {
         tcp_ao_info: Option<crate::TcpAoInfoSnapshot>,
         tcp_ao_selected_owner: Option<crate::listener::TcpAoSelectedOwner>,
         tcp_ao_generation: crate::TcpAoRotationGeneration,
+        fleet_ingest: rustbgpd_rib::ingest_budget::FleetIngest,
     ) -> Self {
         let (tx, rx) = mpsc::channel(COMMAND_BUFFER);
         let (import_publication, import_policy_counters) = watch::channel(None);
@@ -2254,6 +2259,7 @@ impl PeerHandle {
                     tcp_ao_generation,
                 );
                 session.set_import_policy_counters(import_publication);
+                session.set_fleet_ingest(fleet_ingest);
                 session.gr_retained_connection = retained_connection;
                 session.established = publisher;
                 let result = session.run().await;

@@ -4573,6 +4573,123 @@ async fn clean_policy_transition_finishes_after_reply_and_channels_close() {
     handle.await.unwrap();
 }
 
+/// `count` withdrawals of host routes numbered from `block`.
+fn fleet_withdrawals(block: u32, count: usize) -> Vec<(Prefix, u32)> {
+    (0..count)
+        .map(|index| {
+            let host = Ipv4Addr::from(0xc633_0000 + block * 1_000 + u32::try_from(index).unwrap());
+            (Prefix::V4(Ipv4Prefix::new(host, 32)), 0)
+        })
+        .collect()
+}
+
+/// No deadlock under the transition fence: route messages queued behind an
+/// accepted clean transition hold every fleet row while the fence admits no
+/// primary update. The transition commits with nothing more sent, the queued
+/// messages are applied, and every row returns.
+#[tokio::test]
+async fn clean_policy_transition_fence_returns_exhausted_fleet_rows_without_new_input() {
+    let (tx, rx) = mpsc::channel(32);
+    let (_query_tx, query_rx) = mpsc::channel(8);
+    let manager = RibManager::new(rx, query_rx, None, None, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+    let old_policy = community_chain(0xFDE8_2101);
+    let next_policy = community_chain(0xFDE8_2102);
+    let peers = [
+        IpAddr::V4(Ipv4Addr::new(10, 27, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(10, 27, 0, 2)),
+    ];
+    let mut receivers = Vec::new();
+    for (index, peer) in peers.iter().copied().enumerate() {
+        let mut spec = PeerUpSpec::ibgp(PeerId::from_addr(peer));
+        spec.route_reflector_client = true;
+        spec.export_policy = Some(old_policy.clone());
+        receivers.push(
+            peer_up_with_cohort_encoder(
+                &tx,
+                spec,
+                Arc::new(CohortExactEncoder {
+                    owner: u64::try_from(index + 1).unwrap(),
+                    profile: 31,
+                    max_len: 4_096,
+                    generation: AtomicUsize::new(0),
+                    advance_generation: false,
+                    probes: Arc::default(),
+                    reuses: Arc::default(),
+                }),
+            )
+            .await,
+        );
+    }
+    let source = Ipv4Addr::new(192, 0, 2, 16);
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 118, 0), 24);
+    tx.send(registering_peer_up(peer_v4(source), 0))
+        .await
+        .unwrap();
+    let routes = |announced: Vec<Route>, withdrawn: Vec<(Prefix, u32)>| RibUpdate::RoutesReceived {
+        session_id: 0,
+        peer: peer_v4(source),
+        announced,
+        withdrawn,
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    };
+    tx.send(routes(
+        vec![crate::test_support::make_route(prefix, source)],
+        vec![],
+    ))
+    .await
+    .unwrap();
+    for receiver in &mut receivers {
+        assert_eq!(fixture_update(receiver.recv()).await.announce.len(), 1);
+    }
+
+    let (reply, reply_rx) = oneshot::channel();
+    tx.send(RibUpdate::ReplacePeerExportPolicies {
+        replacements: peers
+            .iter()
+            .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                peer: PeerId::from_addr(peer),
+                export_policy: Some(next_policy.clone()),
+            })
+            .collect(),
+        reply,
+    })
+    .await
+    .unwrap();
+    // Two bulk messages queued behind the accepted cohort take the whole
+    // fleet: transport would now hold any further bulk input.
+    let per_message = 300;
+    let fleet = crate::ingest_budget::FleetIngest::with_rows(2 * per_message);
+    let budget = crate::ingest_budget::IngestBudget::new();
+    for block in 0..2_u32 {
+        let mut update = routes(vec![], fleet_withdrawals(block, per_message)).metered(&budget);
+        let rows = fleet.rows_needed(&update, usize::MAX);
+        assert!(fleet.admit_or_queue(&mut update, rows).is_none());
+        tx.send(update).await.unwrap();
+    }
+    assert_eq!(
+        fleet.available(),
+        Some(0),
+        "fleet exhausted under the fence"
+    );
+    assert!(matches!(reply_rx.await, Ok(Ok(_))), "the cohort commits");
+    drop(tx);
+    for receiver in &mut receivers {
+        let update = fixture_update(receiver.recv()).await;
+        assert_eq!(update.announce.len(), 1);
+    }
+    handle.await.unwrap();
+    assert_eq!(
+        fleet.available(),
+        Some(2 * per_message),
+        "every row returned"
+    );
+}
+
 #[tokio::test]
 async fn clean_policy_transition_matches_force_ungrouped_member_views() {
     let shared = run_clean_transition_equivalence(false).await;

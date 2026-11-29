@@ -1001,6 +1001,9 @@ pub struct PeerManager {
     planned_restart_peers: HashSet<PeerKey>,
     metrics: BgpMetrics,
     rib_tx: mpsc::Sender<RibUpdate>,
+    /// The daemon-wide bound on bulk route input queued for the RIB, handed
+    /// to every session it spawns beside `rib_tx`.
+    fleet_ingest: rustbgpd_rib::ingest_budget::FleetIngest,
     /// Optional BMP event sender (None when BMP not configured).
     bmp_tx: Option<mpsc::Sender<BmpEvent>>,
     /// RPKI/ASPA validation snapshot receiver, cloned to each peer session.
@@ -1284,6 +1287,16 @@ impl PeerManager {
                 inbound_admission: crate::config::InboundAdmissionConfig::default(),
             },
         )
+    }
+
+    /// Pace every spawned session's bulk route input by `fleet`, the bound
+    /// created beside the RIB channel.
+    pub(crate) fn with_fleet_ingest(
+        mut self,
+        fleet: rustbgpd_rib::ingest_budget::FleetIngest,
+    ) -> Self {
+        self.fleet_ingest = fleet;
+        self
     }
 
     pub(crate) fn with_local_forwarding_state(
@@ -2234,6 +2247,7 @@ impl PeerManager {
             planned_restart_peers: HashSet::new(),
             metrics,
             rib_tx,
+            fleet_ingest: rustbgpd_rib::ingest_budget::FleetIngest::disabled(),
             bmp_tx,
             validation_rx,
             session_notify_tx,
