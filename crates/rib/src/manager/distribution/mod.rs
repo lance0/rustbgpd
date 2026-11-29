@@ -1187,14 +1187,8 @@ pub(in crate::manager) fn reprobe_prestaged_transition_rows(
 }
 
 /// An in-progress unfenced staging walk for a prospective clean-transition
-/// destination group (`RibUpdate::PrepareExportPolicyDestination`). Unlike
-/// [`PendingCleanPolicyTransition`], this holds no fence: the run loop
-/// advances one budgeted slice only when no ordinary mutation traffic is
-/// queued, and interleaved churn keeps the already-staged prefixes current
-/// through the ordinary all-groups staging pass. The prefix snapshot only
-/// drives walk coverage — every staged prefix is computed from live state
-/// at its staging instant, so a prefix that churns after its slice is
-/// restaged by the churn pass itself.
+/// destination group (`RibUpdate::PrepareExportPolicyDestination`). Ordinary
+/// distribution keeps the memberless table current between discovery pages.
 pub(super) struct DestinationPrestage {
     pub(super) destination: usize,
     /// The current group of the preparing peer: the transition's source.
@@ -1211,6 +1205,11 @@ pub(super) struct DestinationPrestage {
 }
 
 impl DestinationPrestage {
+    #[cfg(test)]
+    pub(super) fn buffered_prefixes(&self) -> usize {
+        self.prefixes.len()
+    }
+
     pub(super) fn retire_with(&mut self, checkpoint: &mut impl FnMut()) {
         super::retire_vec(&mut self.prefixes, checkpoint);
         self.memo.retire_with(checkpoint);
@@ -2770,9 +2769,9 @@ impl RibManager {
                                 inventory: super::update_groups::CleanPolicyTransitionInventoryBuilder::default(),
                             });
                         }
-                        super::update_groups::PolicyTransitionGroupStart::Created(snapshot) => {
+                        super::update_groups::PolicyTransitionGroupStart::Created => {
                             pending.created_destination = Some(destination);
-                            prefixes = Some(snapshot);
+                            prefixes = Some(Vec::new());
                             pending.phase = Some(CleanPolicyTransitionPhase::StageDestination {
                                 source,
                                 destination,
@@ -2785,30 +2784,9 @@ impl RibManager {
                     return CleanPolicyTransitionAdvance::Continue(pending);
                 }
 
-                let snapshot = prefixes.as_ref().expect("initialized above");
-                // Budgeted stride loop (see the probe phase): stage
-                // route-slices until the poll budget elapses.
-                let poll_start = std::time::Instant::now();
-                loop {
-                    checkpoint();
-                    let end = super::policy_transition_slice_end(
-                        cursor,
-                        snapshot.len(),
-                        super::POLICY_TRANSITION_ROUTE_SLICE,
-                    );
-                    if cursor < end {
-                        manager.stage_policy_transition_group_chunk(
-                            destination,
-                            &snapshot[cursor..end],
-                            &mut memo,
-                        );
-                        cursor = end;
-                    }
-                    if cursor == snapshot.len() || poll_start.elapsed() >= manager.flush_poll_budget {
-                        break;
-                    }
-                }
-                if cursor < snapshot.len() {
+                if !manager.stage_policy_destination_page(
+                    destination, prefixes.as_mut().expect("initialized above"), &mut cursor, &mut memo,
+                ) {
                     pending.phase = Some(CleanPolicyTransitionPhase::StageDestination {
                         source,
                         destination,
@@ -2816,30 +2794,30 @@ impl RibManager {
                         cursor,
                         memo,
                     });
-                } else {
-                    #[cfg(feature = "bench-internals")]
-                    memo.record_replacement_capacities(manager);
-                    memo.retire_with(&mut || manager.replacement_checkpoint_at("retirement", false));
-                    if let Some(prefixes) = prefixes.as_mut() {
-                        super::retire_vec(prefixes, &mut || manager.replacement_checkpoint_at("retirement", false));
-                    }
-                    manager.replacement_checkpoint(true);
-                    debug!(
-                        destination,
-                        maintained = false,
-                        elapsed_ms =
-                            u64::try_from(pending.elapsed().as_millis()).unwrap_or(u64::MAX),
-                        "clean policy transition entering BuildInventory"
-                    );
-                    pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory {
-                        source,
-                        destination,
-                        keys: None,
-                        cursor: 0,
-                        inventory:
-                            super::update_groups::CleanPolicyTransitionInventoryBuilder::default(),
-                    });
+                    return CleanPolicyTransitionAdvance::Continue(pending);
                 }
+                #[cfg(feature = "bench-internals")]
+                memo.record_replacement_capacities(manager);
+                memo.retire_with(&mut || manager.replacement_checkpoint_at("retirement", false));
+                if let Some(prefixes) = prefixes.as_mut() {
+                    super::retire_vec(prefixes, &mut || manager.replacement_checkpoint_at("retirement", false));
+                }
+                manager.replacement_checkpoint(true);
+                debug!(
+                    destination,
+                    maintained = false,
+                    elapsed_ms =
+                        u64::try_from(pending.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "clean policy transition entering BuildInventory"
+                );
+                pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory {
+                    source,
+                    destination,
+                    keys: None,
+                    cursor: 0,
+                    inventory:
+                        super::update_groups::CleanPolicyTransitionInventoryBuilder::default(),
+                });
                 CleanPolicyTransitionAdvance::Continue(pending)
             }
             CleanPolicyTransitionPhase::BuildInventory {
@@ -8469,14 +8447,12 @@ impl RibManager {
             // A leftover memberless table from an aborted legacy walk may be partial.
             // An occupied group is already maintained and stays available to its members.
             let _ = manager.discard_uncommitted_policy_transition_group(destination);
-            let prefixes =
-                match manager.begin_policy_transition_group(destination, peer, export_policy) {
-                    super::update_groups::PolicyTransitionGroupStart::Maintained => {
-                        manager.reclaim_unused_update_group_policies();
-                        return Some((reply, Ok(())));
-                    }
-                    super::update_groups::PolicyTransitionGroupStart::Created(prefixes) => prefixes,
-                };
+            if let super::update_groups::PolicyTransitionGroupStart::Maintained =
+                manager.begin_policy_transition_group(destination, peer, export_policy)
+            {
+                manager.reclaim_unused_update_group_policies();
+                return Some((reply, Ok(())));
+            }
             manager
                 .group_ribs
                 .get_mut(&destination)
@@ -8488,7 +8464,7 @@ impl RibManager {
                 staged: false,
                 inventory_complete: false,
                 peer,
-                prefixes,
+                prefixes: Vec::new(),
                 cursor: 0,
                 memo: ExportMemo::default(),
                 reply: Some(reply),
@@ -8562,13 +8538,59 @@ impl RibManager {
         false
     }
 
-    /// One budgeted, unfenced staging slice of a pending destination
-    /// preparation. Runs from the actor loop only after queued mutation
-    /// traffic has been drained, so ordinary churn keeps flowing between
-    /// slices — and that same churn keeps already-staged prefixes current
-    /// through the ordinary all-groups staging pass.
+    /// One physical bucket page per turn, even in a sparse table. A route
+    /// slice may use the time budget before all live keys on that page are staged.
+    fn stage_policy_destination_page(
+        &mut self,
+        gid: usize,
+        page: &mut Vec<Prefix>,
+        cursor: &mut usize,
+        memo: &mut ExportMemo,
+    ) -> bool {
+        let started = std::time::Instant::now();
+        if *cursor == page.len() {
+            *page = self.loc_rib.take_registration_page().keys;
+            *cursor = 0;
+        }
+        while *cursor < page.len() {
+            let end = super::policy_transition_slice_end(
+                *cursor,
+                page.len(),
+                super::POLICY_TRANSITION_ROUTE_SLICE,
+            );
+            self.stage_policy_transition_group_chunk(gid, &page[*cursor..end], memo);
+            *cursor = end;
+            if started.elapsed() >= self.flush_poll_budget {
+                break;
+            }
+        }
+        if *cursor == page.len() && self.loc_rib.registration_discovery_finished() {
+            self.loc_rib.stop_policy_discovery(gid);
+            return true;
+        }
+        false
+    }
+
+    /// Advance unfenced staging or its optional inventory between ordinary route batches.
     pub(super) fn advance_destination_prestage(&mut self) {
         if self.retire_abandoned_destination_prestage() {
+            return;
+        }
+        if let Some(prestage) = &mut self.pending_destination_prestage
+            && !prestage.staged
+            && self.loc_rib.registration_scan_rewinds()
+                >= super::first_group_build::BEHIND_TURNS_BEFORE_SEAL
+        {
+            debug!(peer = %prestage.peer, destination = prestage.destination,
+                rewinds = self.loc_rib.registration_scan_rewinds(), cause = "lag",
+                "retiring displaced clean-policy discovery before the fenced retry");
+            let reply = prestage.reply.take();
+            self.discard_prepared_export_destination();
+            if let Some(reply) = reply {
+                let _ = reply.send(Err(
+                    "destination discovery repeatedly displaced by Loc-RIB growth".into(),
+                ));
+            }
             return;
         }
         let reply = self.with_replacement_readiness(|manager| {
@@ -8581,37 +8603,31 @@ impl RibManager {
             loop {
                 checkpoint();
                 if !prestage.staged {
-                    let end = super::policy_transition_slice_end(
-                        prestage.cursor,
-                        prestage.prefixes.len(),
-                        super::POLICY_TRANSITION_ROUTE_SLICE,
+                    if !manager.stage_policy_destination_page(
+                        prestage.destination,
+                        &mut prestage.prefixes,
+                        &mut prestage.cursor,
+                        &mut prestage.memo,
+                    ) {
+                        manager.pending_destination_prestage = Some(prestage);
+                        return None;
+                    }
+                    // Staged: release the walk's buffers, then build the
+                    // transition inventory in the same unfenced slices.
+                    prestage.staged = true;
+                    #[cfg(feature = "bench-internals")]
+                    prestage.memo.record_replacement_capacities(manager);
+                    prestage.retire_with(&mut || checkpoint());
+                    manager.begin_prestaged_transition_inventory(
+                        prestage.source,
+                        prestage.destination,
                     );
-                    if prestage.cursor < end {
-                        manager.stage_policy_transition_group_chunk(
-                            prestage.destination,
-                            &prestage.prefixes[prestage.cursor..end],
-                            &mut prestage.memo,
-                        );
-                        prestage.cursor = end;
-                    }
-                    if prestage.cursor == prestage.prefixes.len() {
-                        // Staged: release the walk's buffers, then build the
-                        // transition inventory in the same unfenced slices.
-                        prestage.staged = true;
-                        #[cfg(feature = "bench-internals")]
-                        prestage.memo.record_replacement_capacities(manager);
-                        prestage.retire_with(&mut || checkpoint());
-                        manager.begin_prestaged_transition_inventory(
-                            prestage.source,
-                            prestage.destination,
-                        );
-                    }
                 } else if !prestage.inventory_complete {
                     prestage.inventory_complete = manager.extend_prestaged_transition_inventory();
                 } else if manager.extend_prestaged_transition_probe(prestage.peer) {
                     debug!(
                         destination = prestage.destination,
-                        prefixes = prestage.cursor,
+                        prefixes = manager.loc_rib.len(),
                         "prepared clean-transition destination group without the fence"
                     );
                     // Record the exact staged gid: every later discard (and the
@@ -8761,6 +8777,7 @@ impl RibManager {
                     // before it can bind to a partial destination.
                     let staging = (!walk.staged)
                         .then(|| Box::new(CancelledPrestage::new(walk.prefixes, walk.memo)));
+                    manager.loc_rib.stop_policy_discovery(walk.destination);
                     manager.retire_cancelled_optional_destination(walk.destination, staging);
                     walk.reply.take()
                 });

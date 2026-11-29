@@ -21319,6 +21319,7 @@ async fn discarding_a_paced_preparation_retires_its_hold_withdrawals() {
 }
 
 mod cancelled_prestage;
+mod clean_destination_discovery;
 mod cohort_mover_retry;
 mod commit_source_retirement;
 mod competing_policy_destination;
