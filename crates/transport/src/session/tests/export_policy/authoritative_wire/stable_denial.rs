@@ -101,7 +101,7 @@ async fn capture_phase(members: &mut [Member; 2], tag: Option<u32>) -> Vec<Vec<u
         }];
         if let Some(tag) = tag {
             assert_eq!(parsed.announced, expected);
-            assert!(parsed.withdrawn.is_empty());
+            assert_eq!(parsed.withdrawn, [] as [rustbgpd_wire::Ipv4NlriEntry; 0]);
             let attributes = [
                 PathAttribute::Origin(Origin::Igp),
                 PathAttribute::AsPath(AsPath {
@@ -186,7 +186,7 @@ async fn stable_denial_wire(clean: bool) -> Vec<Vec<Vec<u8>>> {
                 })
                 .await
                 .unwrap();
-            assert!(result.await.unwrap().unwrap().is_empty());
+            assert_eq!(result.await.unwrap().unwrap(), Vec::<PeerId>::new());
         } else {
             let (reply, result) = oneshot::channel();
             primary
