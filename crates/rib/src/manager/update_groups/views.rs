@@ -597,16 +597,9 @@ impl RibManager {
                 "replay permit synthesis diverged from the adv(m) walk"
             );
         }
-        for (label, (total, by_source)) in &group.single_best_denials.labels {
-            let count = total - by_source.get(&peer).copied().unwrap_or_default();
-            if count != 0 {
-                rows.push((
-                    label.as_deref().map(str::to_owned),
-                    PolicyAction::Deny,
-                    count,
-                ));
-            }
-        }
+        group
+            .single_best_denials
+            .extend_counter_rows(peer, &mut rows);
         self.bump_export_counters(peer, &rows);
     }
 

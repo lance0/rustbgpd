@@ -1,0 +1,218 @@
+//! A clean reload keeps the same denied prefix through apply and rollback.
+//! Compare every UPDATE on both client sockets with authoritative apply/restore.
+use super::*;
+
+const ADDRESSES: [Ipv4Addr; 2] = [Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 3)];
+const DENIED: u8 = 3;
+
+fn stable_policy(tag: u32) -> PolicyChain {
+    let deny = retention_statement(Some(Prefix::V4(v4_prefix(DENIED))), PolicyAction::Deny);
+    let mut permit = retention_statement(None, PolicyAction::Permit);
+    permit.modifications.communities_add.push(tag);
+    PolicyChain::new(vec![Policy {
+        entries: vec![deny, permit],
+        default_action: PolicyAction::Deny,
+    }])
+}
+
+async fn register_rs(primary: &mpsc::Sender<RibUpdate>, address: Ipv4Addr) -> Member {
+    let (mut session, socket) = shared_group_member(65001).await;
+    session.rib_tx = primary.clone();
+    session.peer_ip = address.into();
+    session.publish_export_profile();
+    primary
+        .send(RibUpdate::SetPeerRsControl {
+            peer: PeerId::from_ipv4(address),
+            session_id: 1,
+            rs_control_asn: Some(65001),
+        })
+        .await
+        .unwrap();
+    let mut exports = register_export_session(&session, 1, Some(stable_policy(OLD))).await;
+    assert_eq!(
+        next_export(&mut exports).await.end_of_rib,
+        [(Afi::Ipv4, Safi::Unicast)]
+    );
+    Member {
+        session,
+        socket,
+        exports,
+    }
+}
+
+async fn change_routes(primary: &mpsc::Sender<RibUpdate>, withdraw: bool) {
+    for (source, address) in ADDRESSES.into_iter().enumerate() {
+        let i = u8::try_from(source).unwrap();
+        let prefixes = std::iter::once(v4_prefix(i)).chain((i == 0).then(|| v4_prefix(DENIED)));
+        let (announced, withdrawn) = if withdraw {
+            (
+                vec![],
+                prefixes.map(|prefix| (Prefix::V4(prefix), 0)).collect(),
+            )
+        } else {
+            (
+                prefixes
+                    .map(|p| make_sourced_route(address, p, 65100 + u32::from(i)))
+                    .collect(),
+                vec![],
+            )
+        };
+        primary
+            .send(RibUpdate::RoutesReceived {
+                peer: PeerId::from_ipv4(address),
+                session_id: 1,
+                announced,
+                withdrawn,
+                flowspec_announced: vec![],
+                flowspec_withdrawn: vec![],
+                evpn_announced: vec![],
+                evpn_withdrawn: vec![],
+                validated_with: None,
+            })
+            .await
+            .unwrap();
+    }
+    let (reply, count) = oneshot::channel();
+    primary
+        .send(RibUpdate::QueryLocRibCount { reply })
+        .await
+        .unwrap();
+    assert_eq!(count.await.unwrap(), if withdraw { 0 } else { 3 });
+}
+
+async fn capture_phase(members: &mut [Member; 2], tag: Option<u32>) -> Vec<Vec<u8>> {
+    let mut frames = Vec::new();
+    for (member, source) in members.iter_mut().zip([1_u8, 0]) {
+        while let Ok(update) = member.exports.try_recv() {
+            member.session.test_drain_outbound(update).await;
+        }
+        member.session.enqueue_bulk(&Message::Keepalive).unwrap();
+        let frame = read_single_raw_bgp_message(&mut member.socket).await;
+        let mut buf = Bytes::copy_from_slice(&frame);
+        let Message::Update(update) =
+            rustbgpd_wire::decode_message(&mut buf, rustbgpd_wire::MAX_MESSAGE_LEN).unwrap()
+        else {
+            panic!("the other member's route must appear before the marker");
+        };
+        let parsed = update.parse(true, false, &[]).unwrap();
+        let expected = [Ipv4NlriEntry {
+            path_id: 0,
+            prefix: v4_prefix(source),
+        }];
+        if let Some(tag) = tag {
+            assert_eq!(parsed.announced, expected);
+            assert!(parsed.withdrawn.is_empty());
+            let attributes = [
+                PathAttribute::Origin(Origin::Igp),
+                PathAttribute::AsPath(AsPath {
+                    segments: vec![AsPathSegment::AsSequence(vec![65100 + u32::from(source)])],
+                }),
+                PathAttribute::NextHop(ADDRESSES[usize::from(source)]),
+                PathAttribute::Communities(vec![tag]),
+            ];
+            assert_eq!(parsed.attributes.len(), attributes.len());
+            assert!(
+                attributes
+                    .iter()
+                    .all(|attr| parsed.attributes.contains(attr)),
+                "{:?}",
+                parsed.attributes
+            );
+        } else {
+            assert_eq!(parsed.withdrawn, expected);
+            assert!(parsed.announced.is_empty() && parsed.attributes.is_empty());
+        }
+        assert!(
+            matches!(
+                read_single_bgp_message(&mut member.socket).await,
+                Message::Keepalive
+            ),
+            "unexpected extra frame"
+        );
+        frames.push(frame);
+    }
+    frames
+}
+
+async fn stable_denial_wire(clean: bool) -> Vec<Vec<Vec<u8>>> {
+    let (primary, rx) = mpsc::channel(16);
+    let (query, queries) = mpsc::channel(8);
+    let actor = tokio::spawn(
+        rustbgpd_rib::RibManager::new(rx, queries, None, None, BgpMetrics::new()).run(),
+    );
+    let peers = ADDRESSES.map(PeerId::from_ipv4);
+    let mut members = [
+        register_rs(&primary, ADDRESSES[0]).await,
+        register_rs(&primary, ADDRESSES[1]).await,
+    ];
+    change_routes(&primary, false).await;
+    let mut phases = vec![capture_phase(&mut members, Some(OLD)).await];
+    for tag in [NEW, OLD] {
+        let replacements = peers
+            .map(|peer| PeerExportPolicyReplacement {
+                peer,
+                export_policy: Some(stable_policy(tag)),
+            })
+            .into();
+        if clean {
+            let (reply, result) = oneshot::channel();
+            primary
+                .send(RibUpdate::PrepareExportPolicyDestination {
+                    peer: peers[0],
+                    export_policy: Some(stable_policy(tag)),
+                    reply,
+                })
+                .await
+                .unwrap();
+            result.await.unwrap().unwrap();
+            let (reply, result) = oneshot::channel();
+            primary
+                .send(RibUpdate::ReplacePeerExportPolicies {
+                    replacements,
+                    reply,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                result.await.unwrap().unwrap(),
+                rustbgpd_rib::ExportPolicyCohortOutcome::Committed
+            );
+        } else if tag == NEW {
+            let (reply, result) = oneshot::channel();
+            primary
+                .send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                    replacements,
+                    reply,
+                })
+                .await
+                .unwrap();
+            assert!(result.await.unwrap().unwrap().is_empty());
+        } else {
+            let (reply, result) = oneshot::channel();
+            primary
+                .send(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+                    replacements,
+                    reply,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                result.await.unwrap().unwrap(),
+                [peers[1], peers[0]].map(|peer| PeerExportPolicyRestoreReceipt::Restored { peer })
+            );
+        }
+        phases.push(capture_phase(&mut members, Some(tag)).await);
+    }
+    change_routes(&primary, true).await;
+    phases.push(capture_phase(&mut members, None).await);
+    drop((members, primary, query));
+    actor.await.unwrap();
+    phases
+}
+
+#[tokio::test]
+async fn stable_denial_reload_and_rollback_match_authoritative_receiver_wire() {
+    let authoritative = Box::pin(stable_denial_wire(false)).await;
+    let clean = Box::pin(stable_denial_wire(true)).await;
+    assert_eq!(clean, authoritative, "exact UPDATE bytes in receiver order");
+}

@@ -561,6 +561,21 @@ when the cohort had none to consume the mark. The first rs-control member then
 builds the index in the fence as before. A fallback after the take discards
 the memberless destination with its index.
 
+**Amended 2026-11-29.** A single-best unicast cohort can keep a small set
+of existing export denials across a reload. The source and destination
+must agree on each denied prefix, source peer, path ID and policy label.
+This proof checks the live inventories at preparation and under the fence.
+It walks the smaller denial index, up to 64 ordered entries or physical hash
+buckets, and probes the other by key. Each member must already hold exactly
+its target-stamped denials after excluding its own routes. A successful
+commit retains that history and replays the destination’s denial counts by
+policy label and source. The retired source’s denial records share its
+existing page budget. Changed or unproved inventories go to authoritative
+apply before emission. Each rejection increments
+`bgp_rib_policy_transition_inventory_rejections_total` and logs its group
+pair with the `ineligible_shape` cause.
+The per-client-best exclusion in ADR-0126 Decision 8 still applies.
+
 ## Context
 
 A live policy reload can move hundreds of route-reflector or route-server

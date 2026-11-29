@@ -6609,6 +6609,93 @@ fn per_client_best_pending_diagnostic_does_not_invent_withdrawal() {
     );
 }
 
+/// A denied prefix has no advertised slot to put in the mutation log. Change
+/// a verdict using its ordinary writer after the prestage walk has completed.
+#[test]
+fn stable_denial_rechecks_live_identity_and_label_after_prestaging() {
+    let base = (prefix(1), OTHER1, 0, "old");
+    for changed in [
+        (prefix(2), OTHER1, 0, "old"),
+        (prefix(1), MEMBER, 0, "old"),
+        (prefix(1), OTHER1, 7, "old"),
+        (prefix(1), OTHER1, 0, "new"),
+    ] {
+        let mut manager = staging_manager();
+        let write = |group: &mut GroupRibOut, (p, source, path_id, label): (_, _, _, &str)| {
+            let key = PolicyFilteredRouteKey {
+                prefix: p,
+                source_peer: source,
+                path_id,
+                target_peer: GROUP_FILTERED_PLACEHOLDER,
+            };
+            group.record_policy_filtered(
+                &HashSet::from([base.0, p]),
+                &[(key, Some(Arc::from(label)))],
+                &mut || {},
+            );
+        };
+        for gid in [1, 2] {
+            let mut group = empty_group();
+            write(&mut group, base);
+            manager.group_ribs.insert(gid, group);
+        }
+        manager.begin_prestaged_transition_inventory(1, 2);
+        assert!(manager.prestaged_inventory.is_some());
+        while !manager.extend_prestaged_transition_inventory() {}
+        write(manager.group_ribs.get_mut(&2).unwrap(), changed);
+        assert!(matches!(
+            manager.take_prestaged_transition_inventory(1, 2, &[]),
+            PrestagedInventoryOutcome::Degraded
+        ));
+        assert!(
+            manager
+                .begin_clean_policy_transition_inventory(1, 2)
+                .is_none()
+        );
+    }
+}
+
+/// Probing a large sparse source is cheap when the destination's walk is
+/// small. If both retain the allocation, a single live row still cannot
+/// authorize an unbounded bucket scan under the fence.
+#[test]
+fn stable_denial_proof_bounds_physical_buckets_on_the_walked_side() {
+    let mut manager = staging_manager();
+    for (gid, sparse) in [(1, true), (2, false), (3, true)] {
+        let mut group = empty_group();
+        for index in 0..if sparse { 128 } else { 1 } {
+            let p = growth_prefix(index);
+            let key = PolicyFilteredRouteKey {
+                prefix: p,
+                path_id: 0,
+                source_peer: OTHER1,
+                target_peer: GROUP_FILTERED_PLACEHOLDER,
+            };
+            group.record_policy_filtered(&HashSet::from([p]), &[(key, None)], &mut || {});
+        }
+        if sparse {
+            let retired = (1..128).map(growth_prefix).collect::<HashSet<_>>();
+            group.record_policy_filtered(&retired, &[], &mut || {});
+        }
+        manager.group_ribs.insert(gid, group);
+    }
+    assert!(
+        manager
+            .begin_clean_policy_transition_inventory(1, 2)
+            .is_some()
+    );
+    assert!(
+        manager
+            .begin_clean_policy_transition_inventory(2, 1)
+            .is_some()
+    );
+    assert!(
+        manager
+            .begin_clean_policy_transition_inventory(1, 3)
+            .is_none()
+    );
+}
+
 /// ADR-0105 exclusion (ADR-0126 Decision 8): a per-client-best
 /// group on EITHER side rejects the clean-transition inventory
 /// even when every other clean term holds; plain groups with the
