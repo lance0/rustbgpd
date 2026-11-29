@@ -84,31 +84,38 @@ struct BucketCursor {
 }
 
 impl BucketCursor {
-    /// Removal never moves neighboring buckets. Empty shards can be skipped by
-    /// their count; every inspected bucket of a populated shard costs one unit.
+    /// Removal never moves neighboring buckets. Charge every inspected bucket.
+    fn next<K, V>(&mut self, map: &mut ShardedMap<K, V>, budget: &mut usize) -> Option<(K, V)> {
+        let shards = map.shards_mut();
+        while let Some(shard) = shards.get_mut(self.shard) {
+            while !shard.is_empty() && *budget > 0 {
+                let bucket = self.bucket;
+                self.bucket += 1;
+                *budget -= 1;
+                debug_assert!(bucket < shard.num_buckets());
+                if let Ok(entry) = shard.get_bucket_entry(bucket) {
+                    return Some(entry.remove().0);
+                }
+            }
+            if !shard.is_empty() {
+                return None;
+            }
+            self.shard += 1;
+            self.bucket = 0;
+        }
+        None
+    }
+
     fn drain<K, V>(
         &mut self,
         map: &mut ShardedMap<K, V>,
         budget: &mut usize,
         mut retire: impl FnMut(V),
     ) -> bool {
-        let shards = map.shards_mut();
-        while let Some(shard) = shards.get_mut(self.shard) {
-            while !shard.is_empty() {
-                if *budget == 0 {
-                    return false;
-                }
-                debug_assert!(self.bucket < shard.num_buckets());
-                if let Ok(entry) = shard.get_bucket_entry(self.bucket) {
-                    retire(entry.remove().0.1);
-                }
-                self.bucket += 1;
-                *budget -= 1;
-            }
-            self.shard += 1;
-            self.bucket = 0;
+        while let Some((_, value)) = self.next(map, budget) {
+            retire(value);
         }
-        true
+        map.is_empty()
     }
 }
 
@@ -239,6 +246,8 @@ pub(in crate::manager) struct OptionalGroupRetirement {
     rejected: Option<Box<RejectedBatchedInventory>>,
     denials: BucketCursor,
     otc: BucketCursor,
+    rs_index: BucketCursor,
+    pending_tag: Option<((Prefix, u32), super::RsTargets)>,
 }
 
 impl OptionalGroupRetirement {
@@ -258,6 +267,8 @@ impl OptionalGroupRetirement {
             rejected,
             denials: BucketCursor::default(),
             otc: BucketCursor::default(),
+            rs_index: BucketCursor::default(),
+            pending_tag: None,
         }
     }
 
@@ -319,7 +330,7 @@ impl OptionalGroupRetirement {
         if !denials_retired {
             return false;
         }
-        match &mut self.group.otc_blocked {
+        let otc_retired = match &mut self.group.otc_blocked {
             OtcBlocked::Optional(map) => self.otc.drain(map, budget, drop),
             OtcBlocked::Ordinary(map) => {
                 debug_assert!(
@@ -328,6 +339,45 @@ impl OptionalGroupRetirement {
                 );
                 true
             }
+        };
+        if !otc_retired {
+            return false;
+        }
+        self.retire_control_index(budget)
+    }
+
+    fn retire_control_index(&mut self, budget: &mut usize) -> bool {
+        // A discarded prestage can still index keys whose table slots are gone.
+        loop {
+            if let Some((key, targets)) = &mut self.pending_tag {
+                while *budget > 0
+                    && let Some(asn) = targets.asns.pop()
+                {
+                    self.group.remove_rs_named_target(*key, asn);
+                    *budget -= 1;
+                }
+                if !targets.asns.is_empty() {
+                    return false;
+                }
+                self.pending_tag = None;
+            }
+            let index = &mut self.group.rs_tagged;
+            let entry = match index {
+                PolicyRows::Sharded(map) => self.rs_index.next(map, budget),
+                PolicyRows::Ordered(map) if *budget > 0 => {
+                    map.pop_first().inspect(|_| *budget -= 1)
+                }
+                PolicyRows::Ordered(_) => None,
+            };
+            let Some((key, targets)) = entry else {
+                return index.is_empty();
+            };
+            if targets.all {
+                self.group.rs_all.remove(&key);
+            }
+            #[cfg(test)]
+            crate::manager::slice_timing::record_work("retired_rs_index_key", 1);
+            self.pending_tag = Some((key, targets));
         }
     }
 }
@@ -343,24 +393,70 @@ mod tests {
     use crate::test_support::{make_route_with_path_id, peer_v4};
     use rustbgpd_wire::{Afi, Ipv4Prefix, Safi};
 
+    fn empty_group() -> GroupRibOut {
+        GroupRibOut::new(
+            None,
+            true,
+            true,
+            false,
+            None,
+            vec![(Afi::Ipv4, Safi::Unicast)],
+            vec![],
+            false,
+            0,
+        )
+    }
+
+    #[test]
+    fn a_discarded_control_index_retires_even_if_its_table_slots_are_gone() {
+        let mut group = empty_group();
+        let per_page = 4;
+        let tagged = 64;
+        for i in 0..tagged {
+            let key = (Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(i + 10), 32)), 0);
+            group.set_rs_targets(
+                key,
+                Some(super::super::RsTargets {
+                    asns: (64_512..64_524).collect(),
+                    all: true,
+                }),
+            );
+        }
+        let mut owner = OptionalGroupRetirement::new(group);
+        let mut remaining = owner.group.rs_tagged.len();
+        let postings =
+            |group: &GroupRibOut| group.rs_named.values().map(PolicyRows::len).sum::<usize>();
+        let mut remaining_names = postings(&owner.group);
+        assert_eq!(remaining, usize::try_from(tagged).unwrap());
+        assert_eq!(remaining_names, 12 * remaining);
+        let mut partial_tag = false;
+        loop {
+            let mut budget = per_page;
+            let done = owner.retire_page(&mut budget);
+            let left = owner.group.rs_tagged.len();
+            let names_left = postings(&owner.group);
+            assert!(remaining - left + (remaining_names - names_left) <= per_page - budget);
+            partial_tag |= names_left > left * 12 && names_left < (left + 1) * 12;
+            assert_eq!(owner.group.rs_all.len(), left);
+            // A tag's named-AS entries can span pages in their own right.
+            assert!(owner.group.rs_named.values().all(|keys| keys.len() >= left));
+            if done {
+                assert_eq!(left, 0);
+                assert!(owner.group.rs_named.is_empty());
+                assert!(partial_tag);
+                break;
+            }
+            assert_eq!(budget, 0);
+            remaining = left;
+            remaining_names = names_left;
+        }
+    }
+
     fn groups_with_late_action_change(
         winners: [PeerId; 2],
         rows: usize,
     ) -> (GroupRibOut, GroupRibOut) {
-        let group = || {
-            GroupRibOut::new(
-                None,
-                true,
-                true,
-                false,
-                None,
-                vec![(Afi::Ipv4, Safi::Unicast)],
-                vec![],
-                false,
-                0,
-            )
-        };
-        let (mut old, mut new) = (group(), group());
+        let (mut old, mut new) = (empty_group(), empty_group());
         new.permit_policy_label = Some(Arc::from("permit"));
         for index in 0..=rows {
             let prefix = Prefix::V4(Ipv4Prefix::new(

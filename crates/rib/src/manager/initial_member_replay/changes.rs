@@ -1,7 +1,7 @@
 //! Preserve actual staged changes in publication order once replay begins
-//! sending. Discovery owns the untouched rows. A change that does not fit the
-//! bounded log is coalesced into its key's scan repair, which sends the
-//! current row after the log drains instead of falling back to a resync.
+//! sending. Discovery owns the untouched rows. When the log runs out of space
+//! or writer turns, later changes use scan repairs. Those repairs send the
+//! current rows after the log drains.
 
 use std::collections::{BTreeSet, VecDeque};
 
@@ -17,6 +17,9 @@ use crate::outbound_credit::OutboundOperation;
 use crate::route::Route;
 use crate::update::ExactExportKey;
 
+// After a short run of journal-only writer turns, leave new changes to their
+// scan repairs so discovery can make progress while the writer keeps draining.
+const MAX_ORDERED_TURNS: u8 = 8;
 const MAX_BODY_BYTES: usize = 256 * 1024;
 
 enum PreviousRoute {
@@ -90,7 +93,9 @@ pub(super) struct ReplayChanges {
     // scan repair, which sends the current group row once the log drains.
     coalesced: BTreeSet<Prefix>,
     // Set by the first coalesced change for the rest of the replay.
-    overflowed: bool,
+    coalesce_new: bool,
+    // Consecutive writer turns spent on the ordered log since the last scan page.
+    ordered_turns: u8,
     body_bytes: usize,
 }
 
@@ -101,9 +106,19 @@ impl ReplayChanges {
     /// current slot against admission instead.
     pub(super) fn coalescing() -> Self {
         Self {
-            overflowed: true,
+            coalesce_new: true,
             ..Self::default()
         }
+    }
+
+    /// Charge a writer turn to the log, or start a new run when discovery resumes.
+    pub(super) fn take_ordered_turn(&mut self) -> bool {
+        if self.pending.is_empty() {
+            self.ordered_turns = 0;
+            return false;
+        }
+        self.ordered_turns = self.ordered_turns.saturating_add(1);
+        true
     }
 
     pub(super) fn has_pending(&self) -> bool {
@@ -144,7 +159,7 @@ impl ReplayChanges {
     fn coalesce(&mut self, prefix: Prefix) {
         self.absent.remove(&prefix);
         self.coalesced.insert(prefix);
-        self.overflowed = true;
+        self.coalesce_new = true;
     }
 
     /// Log one change, or return `false` without side effects when it does not fit.
@@ -153,7 +168,7 @@ impl ReplayChanges {
         if row.is_none() && delta.old_source.is_none_or(|source| source == peer) {
             return true;
         }
-        if self.pending.len() >= REGISTRATION_PAGE_SIZE {
+        if self.ordered_turns >= MAX_ORDERED_TURNS || self.pending.len() >= REGISTRATION_PAGE_SIZE {
             return false;
         }
         let change = if let Some((route, action)) = row {
@@ -255,10 +270,10 @@ impl RibManager {
                 .members
                 .get_mut(&peer)
                 .expect("active replay");
-            // After the first overflow, every later change joins the repairs
-            // too. The log then only drains, so churn faster than one change
-            // per writer operation cannot hold pages back past that drain.
-            if oversized || replay.changes.overflowed || !replay.changes.push(peer, delta, stage) {
+            // After the first coalesced change, drain the ordered entries
+            // before repairing current rows, including later changes to them.
+            if oversized || replay.changes.coalesce_new || !replay.changes.push(peer, delta, stage)
+            {
                 replay.changes.coalesce(delta.prefix);
             }
         }

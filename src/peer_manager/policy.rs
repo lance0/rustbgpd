@@ -38,6 +38,57 @@ use super::{
     PEER_QUERY_TIMEOUT, PeerManager, RIB_REPLY_TIMEOUT, lifecycle::PeerReshapeSnapshotOutcome,
 };
 
+/// The native SIGHUP operation owns all these commands, including a detached rollback.
+#[derive(Clone)]
+pub(super) struct ReloadPolicyBatches {
+    operation_id: u64,
+    batches: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ReloadPolicyBatches {
+    pub(super) fn new(operation_id: u64) -> Self {
+        Self {
+            operation_id,
+            batches: std::sync::Arc::default(),
+        }
+    }
+
+    fn begin(&self, metrics: &BgpMetrics) -> (usize, u64) {
+        let ordinal = self
+            .batches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        (ordinal, metrics.rib_policy_batch())
+    }
+
+    /// Every executed command advances the RIB serial once, even if all targets
+    /// have left. A concurrent batch makes the sample ambiguous (delta > 1).
+    /// It never changes either command's scheduling or result.
+    fn acknowledged(
+        &self,
+        metrics: &BgpMetrics,
+        (ordinal, before): (usize, u64),
+        kind: &'static str,
+    ) {
+        info!(
+            operation_id = self.operation_id,
+            ordinal,
+            kind,
+            before,
+            batch_id = metrics.rib_policy_batch(),
+            "reload policy batch acknowledged"
+        );
+    }
+
+    pub(super) fn complete(&self) {
+        info!(
+            operation_id = self.operation_id,
+            batches = self.batches.load(std::sync::atomic::Ordering::Relaxed),
+            "reload policy batches complete"
+        );
+    }
+}
+
 /// Peers applied between cohort-setup progress lines. Sized so a
 /// route-server-scale fleet (hundreds of members) logs a handful of `info!`
 /// lines instead of either silence or one line per peer.
@@ -695,6 +746,7 @@ const RESTORE_PROGRESS_LOG_INTERVAL: std::time::Duration = std::time::Duration::
     reason = "the rollback task keeps the batch, its paced restore walk and the receipt accounting in one owner"
 )]
 async fn restore_export_policies_in_rib(
+    observation: Option<(ReloadPolicyBatches, BgpMetrics)>,
     rib_tx: tokio::sync::mpsc::Sender<RibUpdate>,
     replacements: Vec<PeerExportPolicyReplacement>,
     enqueued: oneshot::Sender<()>,
@@ -757,6 +809,7 @@ async fn restore_export_policies_in_rib(
             .map(|&index| execution[index].clone())
             .collect();
         let (reply_tx, reply_rx) = oneshot::channel();
+        let stamp = observation.as_ref().map(|(b, metrics)| b.begin(metrics));
         rib_tx
             .send(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
                 replacements: batch,
@@ -771,6 +824,9 @@ async fn restore_export_policies_in_rib(
             .await
             .map_err(|_| Code::RollbackBatchReplyLost)?
             .map_err(|_| Code::RollbackBatchRejected)?;
+        if let Some(((b, metrics), stamp)) = observation.as_ref().zip(stamp) {
+            b.acknowledged(metrics, stamp, "restore");
+        }
         if receipts.len() != shape.len() {
             return Err(Code::RollbackBatchReplyLost);
         }
@@ -2907,6 +2963,10 @@ impl PeerManager {
         self.operator_read_seam = super::OperatorReadSeam::ForwardTransition;
         // Admission to a full RIB lane serves reads on the same terms as the
         // transition's reply wait below.
+        let observation = self
+            .reload_policy_batches
+            .as_ref()
+            .map(|b| b.begin(&self.metrics));
         let send_result = self
             .send_rib_update(
                 RibUpdate::ReplacePeerExportPolicies {
@@ -2923,6 +2983,11 @@ impl PeerManager {
                     .await
             }
         };
+        if cohort_result.is_ok()
+            && let Some((b, stamp)) = self.reload_policy_batches.as_ref().zip(observation)
+        {
+            b.acknowledged(&self.metrics, stamp, "clean");
+        }
         let rib_result = match cohort_result {
             Ok(ExportPolicyCohortOutcome::Committed) => Ok(()),
             Ok(ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply) => {
@@ -3297,6 +3362,10 @@ impl PeerManager {
         self.operator_read_seam = super::OperatorReadSeam::CommitBatches;
         let deadline = budget.deadline();
         let rib_tx = self.rib_tx.clone();
+        let observation = self
+            .reload_policy_batches
+            .as_ref()
+            .map(|b| b.begin(&self.metrics));
         let batch = async {
             let (reply_tx, reply_rx) = oneshot::channel();
             // A lapsed stall timeout admits no further batch: the walk is
@@ -3327,6 +3396,9 @@ impl PeerManager {
                 super::RIB_BATCH_REPLY_TIMEOUT
             )
         })??;
+        if let Some((b, stamp)) = self.reload_policy_batches.as_ref().zip(observation) {
+            b.acknowledged(&self.metrics, stamp, "authoritative");
+        }
         budget.progressed();
         self.serve_walk_events(budget).await;
         self.walk_paced_export_policies(peer_keys, replacements, &deferred, budget, operator_reads)
@@ -3678,6 +3750,9 @@ impl PeerManager {
         let (enqueued_tx, enqueued_rx) = oneshot::channel();
         let (progress_tx, progress) = tokio::sync::watch::channel(None);
         let task = tokio::spawn(restore_export_policies_in_rib(
+            self.reload_policy_batches
+                .clone()
+                .map(|b| (b, self.metrics.clone())),
             self.rib_tx.clone(),
             replacements,
             enqueued_tx,

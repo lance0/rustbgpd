@@ -669,6 +669,7 @@ struct BgpMetricsInner {
     /// See [`RibPeerSeries`]: advanced after every removal of a series a
     /// binding may hold.
     peer_series_epoch: AtomicU64,
+    rib_policy_batch: AtomicU64,
     /// See [`BgpMetrics::rib_series_resolves`].
     series_resolves: AtomicU64,
 
@@ -1040,6 +1041,19 @@ impl OutboundWriterBytesGauges {
 pub struct BgpMetrics(Arc<BgpMetricsInner>);
 
 impl BgpMetrics {
+    /// Serial of the most recently activated RIB export-policy batch. A peer manager
+    /// observes it before admission and after that command's acknowledgement.
+    #[must_use]
+    pub fn rib_policy_batch(&self) -> u64 {
+        self.0.rib_policy_batch.load(Ordering::Acquire)
+    }
+
+    /// Called once by the RIB for each clean or authoritative batch it executes.
+    #[must_use]
+    pub fn start_rib_policy_batch(&self) -> u64 {
+        self.0.rib_policy_batch.fetch_add(1, Ordering::Release) + 1
+    }
+
     /// Create a new metrics instance with a fresh [`Registry`].
     ///
     /// # Panics
@@ -4217,6 +4231,7 @@ impl BgpMetrics {
             render_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             instance_id: NEXT_METRICS_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             peer_series_epoch: AtomicU64::new(0),
+            rib_policy_batch: AtomicU64::new(0),
             series_resolves: AtomicU64::new(0),
             state_transitions,
             session_notification_outstanding_value,

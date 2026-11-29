@@ -242,9 +242,11 @@ pub(super) struct DetachedDestination {
     group: OptionalGroupRetirement,
     pub(super) interned_policy: Option<rustbgpd_policy::PolicyChain>,
     withdrawn: BTreeSet<(Prefix, u32)>,
-    /// The emptied source group of a committed clean transition, not a
-    /// memberless destination. A later policy transaction finishes it first.
+    /// The old source of a committed policy transition. A later policy
+    /// command waits until its remaining pages release the slot.
     transition_source: bool,
+    /// The batch that emptied this source, even if a later operation finishes it.
+    source_batch: Option<u64>,
 }
 
 enum FirstGroupPhase {
@@ -568,10 +570,41 @@ impl RibManager {
         self.optional_destination_retirement.is_some()
     }
 
-    /// Whether a slot retirement orders primary intake. A retiring transition
-    /// source does not: no later writer can rebuild it, and a policy command
-    /// that needs the slot finishes it first
-    /// ([`Self::finish_transition_source_retirement`]).
+    /// Record the actual old group disposition. A live partial source remains
+    /// usable. A detached source carries its batch to its last physical page.
+    pub(super) fn record_policy_source_disposition(
+        &self,
+        batch_id: u64,
+        source_group: usize,
+        destination_group: usize,
+        members: usize,
+    ) {
+        let remaining = self.group_ribs.get(&source_group).map(|g| g.members.len());
+        let mode = if remaining.is_some() {
+            "retained"
+        } else if self
+            .optional_destination_retirement
+            .as_ref()
+            .and_then(|owner| owner.detached.as_ref())
+            .is_some_and(|d| d.gid == source_group && d.source_batch == Some(batch_id))
+        {
+            "paged"
+        } else {
+            "synchronous"
+        };
+        tracing::info!(
+            batch_id,
+            source_group,
+            destination_group,
+            members,
+            source_remaining = remaining.unwrap_or(0),
+            mode,
+            "policy source disposition"
+        );
+    }
+
+    /// A retired source cannot be rebuilt. Its intake only orders policy commands
+    /// waiting to reuse its slot and subsequent noncommuting input.
     pub(super) fn optional_retirement_orders_intake(&self) -> bool {
         self.optional_destination_retirement
             .as_ref()
@@ -586,6 +619,8 @@ impl RibManager {
     /// Charge all retained structures to the same physical page. Completing
     /// this page only releases the slot; another turn starts the next build.
     pub(super) fn advance_optional_destination_retirement(&mut self) -> usize {
+        #[cfg(test)]
+        super::slice_timing::record_work("optional_retirement_pages", 1);
         let retirement = self
             .optional_destination_retirement
             .as_mut()
@@ -617,8 +652,15 @@ impl RibManager {
         if budget > 0 {
             // Release the owner, including any remaining group policy handle.
             budget -= 1;
+            let released = retirement
+                .detached
+                .as_ref()
+                .and_then(|d| Some((d.source_batch?, d.gid)));
             self.optional_destination_retirement = None;
             self.clear_first_group_commit_frontier();
+            if let Some((batch_id, source_group)) = released {
+                tracing::info!(batch_id, source_group, "policy source retirement complete");
+            }
         }
         REGISTRATION_PAGE_SIZE - budget
     }
@@ -759,11 +801,12 @@ impl RibManager {
                 },
                 withdrawn,
                 transition_source: false,
+                source_batch: None,
             }),
         }));
     }
 
-    /// Hand the source group a clean transition just emptied to the slot's
+    /// Hand the source group a policy transition just emptied to the slot's
     /// paged retirement, after its logical removal: the table leaves
     /// `group_ribs` and its hold ledger here, so no reader can reach it.
     /// The commit installs the adopted destination's inventory in the same
@@ -772,6 +815,7 @@ impl RibManager {
     pub(super) fn detach_transition_source(
         &mut self,
         gid: usize,
+        source_batch: Option<u64>,
     ) -> Result<(), PacedFallbackCause> {
         let group = self.group_ribs.get(&gid).expect("emptied source group");
         debug_assert!(group.members.is_empty());
@@ -798,6 +842,7 @@ impl RibManager {
             interned_policy: None,
             withdrawn,
             transition_source: true,
+            source_batch,
         };
         match &mut self.optional_destination_retirement {
             Some(owner) => owner.detached = Some(detached),
@@ -811,41 +856,6 @@ impl RibManager {
         Ok(())
     }
 
-    /// A policy transaction about to need the build slot finishes a retiring
-    /// transition source first, in this turn, rather than refusing or
-    /// falling back to a one-turn path.
-    pub(super) fn finish_transition_source_retirement(&mut self, peer: PeerId) {
-        if !self
-            .optional_destination_retirement
-            .as_ref()
-            .and_then(|owner| owner.detached.as_ref())
-            .is_some_and(|detached| detached.transition_source)
-        {
-            return;
-        }
-        self.note_paced_fallback(
-            PacedJob::SourceRetirement,
-            PacedFallbackCause::CleanTransition,
-            peer,
-        );
-        // The retirement the fence used to run, with the same readiness
-        // service: an owned lane, a checkpoint between pages and the
-        // executor handoff.
-        let started = std::time::Instant::now();
-        super::with_executor_handoff(|| {
-            self.with_replacement_readiness(|manager| {
-                while manager.optional_destination_retirement_active() {
-                    manager.advance_optional_destination_retirement();
-                    manager.replacement_checkpoint_at("source_retirement", false);
-                }
-            });
-        });
-        // Work this command owed once, not sustained primary input: the
-        // prestage slice's starvation bound does not count it.
-        self.source_drain_credit += started.elapsed();
-    }
-
-    #[cfg(test)]
     pub(super) fn transition_source_retiring(&self) -> Option<usize> {
         self.optional_destination_retirement
             .as_ref()?
@@ -1188,6 +1198,7 @@ impl RibManager {
                     interned_policy: None,
                     withdrawn: BTreeSet::new(),
                     transition_source: false,
+                    source_batch: None,
                 }),
             }));
             return;

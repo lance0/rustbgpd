@@ -945,3 +945,100 @@ fn a_prefix_limit_caps_one_riders_commit_of_a_page_the_others_share() {
     }
     assert_eq!(manager.cohort_scan_riders(), Vec::new());
 }
+
+// Count only turns offered to the registered replay with a draining writer.
+// A separate clean pass at each size supplies the discovery work bound.
+fn transparent_replay_turns(rows: usize, churn_budget: Option<usize>) -> usize {
+    let Published {
+        mut manager,
+        tx: _tx,
+        ..
+    } = published_with(rows);
+    let mut riders = [Rider::new(1, client(&mut manager, 1, 4096, None, &V4))];
+    run(&mut manager, &mut riders, &[], |_, riders| {
+        !riders[0].table.is_empty()
+    });
+    let rider = &mut riders[0];
+    assert!(rider.table.len() < rows);
+    let hot = rider.rows[0].0;
+    let builds = manager.adj_rib_out_commit_stats.resync_builds;
+    let mut expected = table_from(SOURCE, rows);
+    let mut hot_history = Vec::new();
+    let original = route(hot, SOURCE, 100);
+    let alternate = route(hot, OTHER, 200);
+    for step in 0..churn_budget.unwrap_or(256) {
+        if churn_budget.is_some() {
+            let pref = if step % 2 == 0 { 200 } else { 50 };
+            manager.handle_update(test_routes_received(
+                peer_v4(OTHER),
+                vec![route(hot, OTHER, pref)],
+            ));
+            drain_route_chunks(&mut manager);
+            expected.insert(
+                hot,
+                if pref == 200 {
+                    alternate.peer
+                } else {
+                    original.peer
+                },
+            );
+        }
+        turn(&mut manager);
+        while let Ok(update) = rider.rx.try_recv() {
+            assert_eq!(rider.markers, 0, "rows after initial End-of-RIB");
+            assert!(update.unicast_withdrawals().next().is_none());
+            for row in update.announce.iter() {
+                let source = if row.peer == alternate.peer {
+                    &alternate
+                } else {
+                    &original
+                };
+                assert_eq!(
+                    (row.peer, row.path_id, row.next_hop, &*row.attributes),
+                    (source.peer, 0, source.next_hop, &*source.attributes)
+                );
+                rider.table.insert(row.prefix, row.peer);
+                if row.prefix == hot {
+                    hot_history.push(row.peer);
+                }
+            }
+            if !update.end_of_rib.is_empty() {
+                assert_eq!(update.end_of_rib, V4);
+                assert!(
+                    rider.table == expected,
+                    "inexact receiver table at initial End-of-RIB"
+                );
+                rider.markers += 1;
+            }
+        }
+        if rider.markers == 1 {
+            assert_eq!(manager.adj_rib_out_commit_stats.resync_builds, builds);
+            crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
+            if churn_budget.is_some() {
+                assert!(hot_history.starts_with(&[
+                    alternate.peer,
+                    original.peer,
+                    alternate.peer,
+                    original.peer
+                ]));
+            }
+            return step + 1;
+        }
+    }
+    panic!(
+        "no initial End-of-RIB after {churn_budget:?} turns, delivered {} of {rows} prefixes",
+        rider.table.len()
+    );
+}
+
+#[test]
+fn a_transparent_joiner_finishes_its_initial_replay_during_steady_updates() {
+    for pages in [8, 32] {
+        let rows = pages * REGISTRATION_PAGE_SIZE;
+        let clean = transparent_replay_turns(rows, None);
+        // Discovery alternates with repairs for the single changed key.
+        let budget = 2 * clean + 8 + 2;
+        let churn = transparent_replay_turns(rows, Some(budget));
+        eprintln!("pages={pages} clean_turns={clean} churn_turns={churn} bound={budget}");
+    }
+}

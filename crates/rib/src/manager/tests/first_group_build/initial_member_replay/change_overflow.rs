@@ -224,3 +224,58 @@ async fn churn_above_the_log_drain_rate_still_delivers_pages() {
     assert_eq!(manager.adj_rib_out_commit_stats.resync_builds, builds);
     assert!(!manager.dirty_peers.contains(&peer));
 }
+
+// A repair recorded while earlier journal entries are draining must follow
+// every queued version of the same prefix.
+#[tokio::test(start_paused = true)]
+async fn a_refilled_ordered_log_drains_before_its_repair() {
+    let (mut manager, _tx, mut expected) = replay_fixture();
+    let peer = receiver(1);
+    let mut rx = member(&mut manager, peer, 1, false, false);
+    let first = first_page(&mut manager, &mut rx);
+    let key = first.announce[0].prefix;
+    let mut table: Inventory = first
+        .announce
+        .iter()
+        .map(|row| (row.prefix, (row.peer, row.local_pref())))
+        .collect();
+    let publish = |manager: &mut RibManager, pref| {
+        manager.handle_update(test_routes_received(
+            peer_v4(OTHER),
+            vec![route(key, OTHER, pref)],
+        ));
+        drain_route_chunks(manager);
+    };
+    for pref in 200..212 {
+        publish(&mut manager, pref);
+    }
+    drop(first);
+    let mut prefs = Vec::new();
+    for _ in 0..128 {
+        manager.wake_initial_member_replay();
+        manager.advance_pending_initial_registration();
+        while let Ok(page) = rx.try_recv() {
+            assert!(page.unicast_withdrawals().next().is_none());
+            for row in page.announce.iter() {
+                table.insert(row.prefix, (row.peer, row.local_pref()));
+                if row.prefix == key {
+                    prefs.push(row.local_pref());
+                    if prefs.len() == 8 {
+                        publish(&mut manager, 300);
+                        assert!(listing_refused(&mut manager, peer));
+                    }
+                }
+            }
+            if !page.end_of_rib.is_empty() {
+                assert_eq!(page.end_of_rib, [FAMILY]);
+                assert_eq!(prefs, (200..212).chain([300]).collect::<Vec<_>>());
+                expected.insert(key, (peer_v4(OTHER), 300));
+                assert_eq!(table, expected);
+                assert!(!manager.is_initial_member_replay(peer));
+                assert!(rx.is_empty());
+                return;
+            }
+        }
+    }
+    panic!("no initial End-of-RIB");
+}

@@ -2285,6 +2285,7 @@ fn reload_on_reduced_stack(crash_mid_walk: bool) {
                     let (reply, response) = oneshot::channel();
                     internal
                         .send(InternalCommand::ApplyReloadGeneration {
+                            operation_id: None,
                             candidate: Box::new(candidate),
                             actions,
                             datasets: PreparedDatasetGeneration::default(),
@@ -3808,6 +3809,7 @@ async fn reload_with_listener(
             actions,
             datasets,
             reply,
+            ..
         })) = tokio::time::timeout(Duration::from_secs(10), internal_rx.recv()).await
         else {
             panic!("the reload did not dispatch a generation");
@@ -8389,3 +8391,5 @@ async fn commit_keeps_the_crash_replacement_held_until_bfd_up() {
         "the replacement was started inside the generation"
     );
 }
+
+mod native_batches;

@@ -1216,11 +1216,34 @@ impl DestinationPrestage {
     }
 }
 
+pub(super) struct AuthoritativeSourceBatch {
+    id: u64,
+    groups: usize,
+    outcome: &'static str,
+}
+
+impl AuthoritativeSourceBatch {
+    /// Reuse the completed forward or restore receipt without revisiting its peers.
+    fn record(&mut self, receipt: &super::AuthoritativeTransitionReceipt) {
+        self.groups = receipt.shared_cohorts;
+        self.outcome = if receipt.duplicate_peers != 0 {
+            "untracked"
+        } else if receipt.deferred_members != 0 {
+            "deferred"
+        } else if receipt.shared_cohorts != 0 {
+            "committed"
+        } else {
+            "empty"
+        };
+    }
+}
+
 /// One actor-owned, pre-emission clean policy transition. The RIB run loop
 /// advances exactly one bounded phase step and yields before polling it again;
 /// ordinary mutation traffic remains queued until the terminal
 /// `CommitMembers` batch completes.
 pub(super) struct PendingCleanPolicyTransition {
+    pub(super) source_batch: Option<u64>,
     replacements: Vec<PeerExportPolicyReplacement>,
     original_member_count: usize,
     reply: Option<
@@ -1392,6 +1415,7 @@ impl PendingCleanPolicyTransition {
         >,
     ) -> Self {
         Self {
+            source_batch: None,
             original_member_count: replacements.len(),
             replacements,
             reply,
@@ -3223,6 +3247,7 @@ impl RibManager {
                 // instead.
                 let poll_start = std::time::Instant::now();
                 let mut flushed = 0_usize;
+                let page_source = prepared.len() == manager.group_ribs[&source].members.len();
                 loop {
                     checkpoint();
                     let batch = super::COMMIT_MEMBERS_PER_POLL.min(prepared.len());
@@ -3232,7 +3257,8 @@ impl RibManager {
                             member.peer,
                             source,
                             destination,
-                            true,
+                            page_source,
+                            pending.source_batch,
                         );
                         manager.commit_clean_policy_transition_verdicts(member.peer, &inventory, destination);
                         if let Some(permit) = member.permit {
@@ -3276,6 +3302,9 @@ impl RibManager {
                 // it receives the reply. Finish this cohort's output first.
                 let materialized_routes = inventory.announce.len();
                 manager.finish_clean_policy_transition_commit();
+                if let Some(id) = pending.source_batch {
+                    manager.record_policy_source_disposition(id, source, destination, pending.member_count());
+                }
                 // The clean readiness check admits no member with dirty, forced
                 // or owed work, and the actor fence admits only reads until this
                 // commit, so no mover can owe a resync here. The pass below still
@@ -6601,6 +6630,7 @@ impl RibManager {
             Result<crate::update::ExportPolicyCohortOutcome, String>,
         >,
     ) {
+        let batch_id = self.metrics.start_rib_policy_batch();
         let terminal = self.with_export_policy_readiness(|manager| {
             let readiness = manager.replacement_readiness.clone();
             let checkpoint = || super::replacement_readiness_checkpoint(&readiness, false);
@@ -6656,8 +6686,9 @@ impl RibManager {
                 manager.replacement_checkpoint(true);
             }
             manager.metrics.set_rib_policy_transition_in_progress(true);
-            manager.pending_clean_policy_transition =
-                Some(PendingCleanPolicyTransition::new(replacements, Some(reply)));
+            let mut pending = PendingCleanPolicyTransition::new(replacements, Some(reply));
+            pending.source_batch = Some(batch_id);
+            manager.pending_clean_policy_transition = Some(pending);
             None
         });
         if let Some((reply, result, discard_prepared)) = terminal {
@@ -6665,6 +6696,11 @@ impl RibManager {
                 self.discard_prepared_export_destination();
             }
             self.publish_export_roster();
+            Self::record_policy_source_batch(
+                batch_id,
+                0,
+                if result.is_ok() { "empty" } else { "failed" },
+            );
             let _ = reply.send(result);
         }
     }
@@ -6726,6 +6762,12 @@ impl RibManager {
     /// The acceptance check has already run. Losing the receiver during
     /// private construction cannot cancel the command or its compensation.
     pub(in crate::manager) fn finish_authoritative_replacement(&mut self, command: RibUpdate) {
+        let batch_id = self.metrics.start_rib_policy_batch();
+        self.authoritative_source_batch = Some(AuthoritativeSourceBatch {
+            id: batch_id,
+            groups: 0,
+            outcome: "empty",
+        });
         match command {
             RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
                 replacements,
@@ -6733,6 +6775,7 @@ impl RibManager {
             } => {
                 let result = self.apply_export_policy_replacements_deferring_residual(replacements);
                 self.publish_export_roster();
+                self.finish_authoritative_source_batch(result.is_ok());
                 let _ = reply.send(result);
             }
             RibUpdate::RestorePeerExportPoliciesAuthoritatively {
@@ -6742,10 +6785,25 @@ impl RibManager {
                 let result =
                     self.restore_export_policy_replacements_deferring_residual(replacements);
                 self.publish_export_roster();
+                self.finish_authoritative_source_batch(result.is_ok());
                 let _ = reply.send(result);
             }
             _ => unreachable!("accepted authoritative replacement"),
         }
+    }
+
+    fn finish_authoritative_source_batch(&mut self, succeeded: bool) {
+        if let Some(batch) = self.authoritative_source_batch.take() {
+            Self::record_policy_source_batch(
+                batch.id,
+                batch.groups,
+                if succeeded { batch.outcome } else { "failed" },
+            );
+        }
+    }
+
+    pub(super) fn record_policy_source_batch(batch_id: u64, groups: usize, outcome: &'static str) {
+        info!(batch_id, groups, outcome, "policy source batch complete");
     }
 
     /// A whole rollback in one call, for tests: the rollback batch, then
@@ -7121,6 +7179,9 @@ impl RibManager {
         );
         self.update_groups.reclamation_deferred = previous_deferral;
         self.reclaim_unused_update_group_policies();
+        if let Some(batch) = &mut self.authoritative_source_batch {
+            batch.record(&r);
+        }
         r.total_us = u64::try_from(started.elapsed().as_micros())
             .unwrap_or(u64::MAX)
             .saturating_add(planning_us);
@@ -7763,11 +7824,14 @@ impl RibManager {
         // name only movers; incumbent counters and withdrawal residue stay
         // with the existing group and its ordinary retry path.
         let phase = std::time::Instant::now();
+        let mut page_source = false;
         if !destination_owned {
             if speculative {
                 self.paced_policy_destination = Some(destination);
             }
             if let Some(table) = self.take_authoritative_destination(destination) {
+                // Only a completed single-cohort build hands its slot to its emptied source.
+                page_source = self.group_ribs[&source].members.len() == members.len();
                 let replaced = self.publish_first_group(destination, table);
                 debug_assert!(replaced.is_none());
             } else {
@@ -7889,6 +7953,10 @@ impl RibManager {
         let mut prepared = HashMap::new();
         // Probe and reserve while the SOURCE projection is still authoritative.
         // Refusal leaves the wire untouched, so only failed members need keys.
+        let source_batch = self
+            .authoritative_source_batch
+            .as_ref()
+            .map(|batch| batch.id);
         for &peer in members {
             self.replacement_checkpoint(false);
             if lagging.contains(&peer) {
@@ -7973,7 +8041,13 @@ impl RibManager {
                 );
                 self.pending_extra_withdraws.insert(peer, extras);
             }
-            self.commit_clean_policy_transition_member(peer, source, destination, false);
+            self.commit_clean_policy_transition_member(
+                peer,
+                source,
+                destination,
+                page_source,
+                source_batch,
+            );
             receipt.membership_moves += 1;
             if lagging.contains(&peer) {
                 // Re-flag into the destination's dirty set (the leave
@@ -8089,6 +8163,9 @@ impl RibManager {
             .saturating_add(u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX));
         let phase = std::time::Instant::now();
         self.finish_clean_policy_transition_commit();
+        if let Some(batch_id) = source_batch {
+            self.record_policy_source_disposition(batch_id, source, destination, members.len());
+        }
         receipt.cohort_finalize_us = receipt
             .cohort_finalize_us
             .saturating_add(u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX));
