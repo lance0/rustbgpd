@@ -167,32 +167,37 @@ pub const FLEET_INGEST_ROUTES: usize = 16_384;
 /// waits for another session's bulk input to be admitted.
 pub const FLEET_BYPASS_ROWS: usize = 16;
 
-/// Fleet rows one message charges and carries at most: a session budget's
-/// worth.
+/// Fleet rows one message charges at most, and the rows of one chunk of a
+/// split batch: a session budget's worth.
 ///
 /// A session admits a decoded message of any size once its own gate is open
-/// (an RFC 8654 Extended Message can carry about 16k routes). Such a message
-/// is sent to the RIB as chunks of at most this many rows
-/// ([`RibUpdate::into_row_chunks`]), each charged its actual rows and each
-/// taking them in the fleet's arrival order behind whatever other sessions
-/// asked for meanwhile. No message therefore needs more than this many rows
-/// free, or holds more, so at least ten others keep moving beside it, and
-/// the rows queued stay within [`FLEET_INGEST_ROUTES`].
+/// (an RFC 8654 Extended Message can carry about 16k routes). Unicast input
+/// of more rows than this is sent to the RIB as chunks of about this many
+/// rows ([`RibUpdate::into_row_chunks`]), each charged its actual rows and
+/// each taking them in the fleet's arrival order behind whatever other
+/// sessions asked for meanwhile. Every row of one prefix stays in one chunk,
+/// so the RIB applies each prefix exactly as in the whole message. No
+/// message therefore needs more than this many rows free, or holds more, so
+/// at least ten others keep moving beside it, and the rows queued stay
+/// within [`FLEET_INGEST_ROUTES`].
 ///
 /// The size: at about 1.0M rows/s one chunk is about 1.5 ms of RIB work, and
 /// the bound holds ten of them, enough to keep the RIB busy while a waiting
-/// session is woken and sends. It is above the largest standard UPDATE
-/// (about 1,013 /24 routes), so only Extended Messages are split and
-/// standard input keeps its message boundaries. A smaller chunk would split
-/// some standard UPDATEs and multiply per-message work; a larger one would
-/// let fewer messages share the bound and make each wait for more rows.
+/// session is woken and sends. It is above a full standard UPDATE of /24s
+/// (about 1,013 routes), so typical standard input is not split. Splitting
+/// counts rows, not bytes: a standard UPDATE of very short prefixes (up to
+/// about 4,000 /0 to /8 withdrawals) carries more and is split too. A smaller
+/// chunk would split more standard UPDATEs and multiply per-message work; a
+/// larger one would let fewer messages share the bound and make each wait
+/// for more rows.
 ///
-/// Input that is not split is still charged at most this many rows, so it
-/// cannot wait for the whole bound: route input of the other families
-/// (BGP-LS, VPN, labeled unicast, RT-Constrain), a message carrying
-/// `FlowSpec` or EVPN rows, and one that withdraws and announces the same
-/// path. Each such message in flight may exceed its charge, at most one per
-/// session, because that session's own budget then stops it reading.
+/// Input charged at most this many rows though it carries more, so it never
+/// waits for the whole bound: route input of the other families (BGP-LS,
+/// VPN, labeled unicast, RT-Constrain), a message carrying `FlowSpec` or
+/// EVPN rows, and a chunk for one prefix with more rows than this (an
+/// Add-Path source sending that many paths). Each such message in flight may
+/// exceed its charge, at most one per session, because that session's own
+/// budget then stops it reading.
 pub const FLEET_BATCH_SHARE_ROUTES: usize = INGEST_BUDGET_ROUTES;
 
 const _: () = assert!(10 * FLEET_BATCH_SHARE_ROUTES <= FLEET_INGEST_ROUTES);
@@ -211,13 +216,14 @@ pub type FleetAcquire =
 /// session with more unfinished rows than that, holds its rows from
 /// admission to the RIB until the RIB finishes it. Unicast route input
 /// larger than [`FLEET_BATCH_SHARE_ROUTES`] is first split into chunks of
-/// at most that many rows, and each chunk is a message of its own. Waiting
+/// about that many rows, never splitting a prefix, and each chunk is a
+/// message of its own. Waiting
 /// sessions are served in arrival order.
 ///
 /// The bound is exact for bulk input. Rows queued outside it are at most
 /// [`FLEET_BYPASS_ROWS`] per session in bypassing small messages, about
 /// 11,200 rows at 700 sessions, plus the excess over its share of each
-/// unsplit oversized message in flight (see [`FLEET_BATCH_SHARE_ROUTES`]),
+/// over-share message in flight (see [`FLEET_BATCH_SHARE_ROUTES`]),
 /// at most one per session. The worst case ahead of a small UPDATE at 700
 /// sessions with unicast input, Extended Messages included, is therefore
 /// about 16,384 + 11,200 rows, still within the overtake lane's 65,536-row
@@ -376,10 +382,10 @@ mod tests {
             .collect()
     }
 
-    /// An oversized batch is cut into chunks of at most the chunk size, in
-    /// the RIB's order (withdrawals first, then announcements, one chunk
-    /// carrying the boundary), and the chunks together carry exactly the
-    /// batch's rows.
+    /// An oversized batch of distinct prefixes is cut into chunks of at most
+    /// the chunk size, in the RIB's order (withdrawals first, then
+    /// announcements, one chunk carrying the boundary), and the chunks
+    /// together carry exactly the batch's rows.
     #[test]
     fn an_oversized_batch_splits_into_ordered_chunks() {
         let chunks = unicast(2_500, 4_000).into_row_chunks(FLEET_BATCH_SHARE_ROUTES);
@@ -434,44 +440,122 @@ mod tests {
         assert_eq!(originals, vec![(2, 2), (2, 1), (1, 0), (0, 0), (0, 0)]);
     }
 
-    /// Kept whole: route input of another family, unicast input carrying
-    /// `FlowSpec` or EVPN rows, and a batch that withdraws and announces the
-    /// same path, which split across chunks could send receivers the
-    /// withdrawal.
+    /// The prefixes of each chunk, once each.
+    fn chunk_prefixes(chunks: &[RibUpdate]) -> Vec<std::collections::BTreeSet<Prefix>> {
+        chunks
+            .iter()
+            .map(|chunk| rows(chunk).into_iter().collect())
+            .collect()
+    }
+
+    /// Every row of a prefix stays in one chunk: a withdrawal and an
+    /// announcement of the same path, of different path IDs (an Add-Path
+    /// replacement), and several announced paths. A prefix with more rows
+    /// than a chunk overflows its chunk rather than being split.
+    #[test]
+    fn every_row_of_a_prefix_stays_in_one_chunk() {
+        for (case, withdrawn_path_id) in [("same path", 0), ("different path ID", 1)] {
+            let mut update = unicast(10, 10);
+            let RibUpdate::RoutesReceived {
+                withdrawn,
+                announced,
+                ..
+            } = &mut update
+            else {
+                unreachable!()
+            };
+            let contested = announced[9].prefix;
+            withdrawn.push((contested, withdrawn_path_id));
+            let chunks = update.into_row_chunks(4);
+            let sets = chunk_prefixes(&chunks);
+            let holding: Vec<_> = chunks
+                .iter()
+                .filter(|chunk| rows(chunk).contains(&contested))
+                .collect();
+            assert_eq!(holding.len(), 1, "{case}: one chunk holds the prefix");
+            assert_eq!(
+                rows(holding[0])
+                    .iter()
+                    .filter(|prefix| **prefix == contested)
+                    .count(),
+                2,
+                "{case}: both its rows"
+            );
+            for (index, set) in sets.iter().enumerate() {
+                for other in &sets[index + 1..] {
+                    assert!(set.is_disjoint(other), "{case}: {sets:?}");
+                }
+            }
+            assert!(
+                chunks.iter().all(|chunk| rows(chunk).len() <= 4),
+                "{case}: the pair fits a chunk"
+            );
+            assert_eq!(
+                chunks.iter().map(|chunk| rows(chunk).len()).sum::<usize>(),
+                21
+            );
+        }
+
+        // Add-Path: three paths of one prefix, with chunks of two rows.
+        let mut update = unicast(0, 4);
+        if let RibUpdate::RoutesReceived { announced, .. } = &mut update {
+            let shared = announced[1].prefix;
+            for path_id in [1, 2] {
+                announced.insert(
+                    2,
+                    crate::test_support::make_route_with_path_id(shared, path_id),
+                );
+            }
+        }
+        let sizes: Vec<_> = update
+            .into_row_chunks(2)
+            .iter()
+            .map(|chunk| rows(chunk).len())
+            .collect();
+        assert_eq!(sizes, vec![1, 3, 2], "the three paths overflow one chunk");
+    }
+
+    /// Adds rows of another kind to a unicast message.
+    type AddRows = fn(&mut RibUpdate, &crate::route::FlowSpecRoute, &rustbgpd_wire::EvpnRoute);
+
+    /// Kept whole: route input of another family, and unicast input carrying
+    /// `FlowSpec` or EVPN rows of either direction.
     #[test]
     fn input_that_is_not_split_stays_whole() {
-        let mut collides = unicast(10, 10);
-        if let RibUpdate::RoutesReceived {
-            withdrawn,
-            announced,
-            ..
-        } = &mut collides
-        {
-            withdrawn.push((announced[9].prefix, announced[9].path_id));
+        let flowspec = crate::test_support::make_flowspec_route(Ipv4Addr::new(10, 0, 0, 1));
+        let evpn = rustbgpd_wire::EvpnRoute::Imet(rustbgpd_wire::EvpnImet {
+            rd: rustbgpd_wire::RouteDistinguisher([0, 0, 0xFD, 0xE8, 0, 0, 0, 100]),
+            ethernet_tag: rustbgpd_wire::EthernetTagId(100),
+            originator_ip: Ipv4Addr::new(10, 0, 0, 1).into(),
+        });
+        let cases: [(&str, AddRows); 3] = [
+            ("FlowSpec announced", |update, flowspec, _| {
+                if let RibUpdate::RoutesReceived {
+                    flowspec_announced, ..
+                } = update
+                {
+                    flowspec_announced.push(flowspec.clone());
+                }
+            }),
+            ("FlowSpec withdrawn", |update, flowspec, _| {
+                if let RibUpdate::RoutesReceived {
+                    flowspec_withdrawn, ..
+                } = update
+                {
+                    flowspec_withdrawn.push(flowspec.selection_key());
+                }
+            }),
+            ("EVPN withdrawn", |update, _, evpn| {
+                if let RibUpdate::RoutesReceived { evpn_withdrawn, .. } = update {
+                    evpn_withdrawn.push(evpn.key());
+                }
+            }),
+        ];
+        for (case, add) in cases {
+            let mut update = unicast(10, 10);
+            add(&mut update, &flowspec, &evpn);
+            assert_eq!(update.into_row_chunks(4).len(), 1, "{case}");
         }
-        assert_eq!(collides.into_row_chunks(4).len(), 1, "same path");
-        // A different path ID is a different path.
-        let mut distinct = unicast(10, 10);
-        if let RibUpdate::RoutesReceived {
-            withdrawn,
-            announced,
-            ..
-        } = &mut distinct
-        {
-            withdrawn.push((announced[9].prefix, 1));
-        }
-        assert_eq!(distinct.into_row_chunks(4).len(), 6, "different path ID");
-
-        let mut flowspec = unicast(10, 10);
-        if let RibUpdate::RoutesReceived {
-            flowspec_announced, ..
-        } = &mut flowspec
-        {
-            flowspec_announced.push(crate::test_support::make_flowspec_route(Ipv4Addr::new(
-                10, 0, 0, 1,
-            )));
-        }
-        assert_eq!(flowspec.into_row_chunks(4).len(), 1, "FlowSpec rows");
 
         let vpn = RibUpdate::VpnRoutesReceived {
             peer: crate::PeerId::from_addr(Ipv4Addr::new(10, 0, 0, 1).into()),
@@ -480,6 +564,32 @@ mod tests {
             withdrawn: vec![],
         };
         assert_eq!(vpn.into_row_chunks(4).len(), 1, "another family");
+    }
+
+    /// The session's validation snapshot travels with every chunk, so the RIB
+    /// keeps the verdicts stored on each chunk's announcements.
+    #[test]
+    fn every_chunk_carries_the_validation_snapshot() {
+        let snapshot = rustbgpd_rpki::ValidationSnapshot {
+            vrp_table: Some(Arc::new(rustbgpd_rpki::VrpTable::new(vec![]))),
+            aspa_table: None,
+        };
+        let mut update = unicast(0, 10);
+        if let RibUpdate::RoutesReceived { validated_with, .. } = &mut update {
+            *validated_with = Some(snapshot.clone());
+        }
+        let chunks = update.into_row_chunks(4);
+        assert_eq!(chunks.len(), 3);
+        for chunk in &chunks {
+            let RibUpdate::RoutesReceived { validated_with, .. } = chunk else {
+                panic!("a unicast chunk");
+            };
+            let table = validated_with
+                .as_ref()
+                .and_then(|carried| carried.vrp_table.as_ref())
+                .expect("the snapshot is carried");
+            assert!(Arc::ptr_eq(table, snapshot.vrp_table.as_ref().unwrap()));
+        }
     }
 
     #[test]

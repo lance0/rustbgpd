@@ -4503,17 +4503,6 @@ pub enum RibUpdate {
     },
 }
 
-/// Whether one message both withdraws and announces some path.
-fn withdraws_an_announced_path(withdrawn: &[(Prefix, u32)], announced: &[Route]) -> bool {
-    if withdrawn.is_empty() || announced.is_empty() {
-        return false;
-    }
-    let withdrawn: std::collections::HashSet<_> = withdrawn.iter().copied().collect();
-    announced
-        .iter()
-        .any(|route| withdrawn.contains(&(route.prefix, route.path_id)))
-}
-
 impl RibUpdate {
     /// Charge a route-bearing message to its session's `budget`, one route
     /// per announced or withdrawn entry of any family: a withdrawal fans out
@@ -4586,23 +4575,26 @@ impl RibUpdate {
     }
 
     /// Split unicast-only route input of more than `max_rows` rows into
-    /// messages of at most `max_rows` rows each, in the order the RIB applies
-    /// one message (withdrawals, then announcements): the first chunks carry
-    /// the withdrawals, the last the announcements, and one chunk may carry
-    /// the tail of one and the head of the other. Each chunk is complete
-    /// route input of the same session, so the RIB applies the chunks in
-    /// order exactly as it applies two UPDATEs that carried the same rows; an
-    /// original-wire batch keeps its original withdrawals counted on the
-    /// chunks that carry them.
+    /// chunks of about `max_rows` rows, each a complete message of the same
+    /// session. Every row of one prefix (its withdrawals and announcements,
+    /// of any path ID) stays in one chunk, so a chunk exceeds `max_rows` only
+    /// when one prefix alone has more rows. The RIB applies each chunk as it
+    /// applies one message, withdrawals before announcements, so every
+    /// prefix goes through the same steps as in the whole message, and a
+    /// distribution pass between two chunks only separates prefixes, as one
+    /// between two UPDATEs does. Prefixes fill the chunks in order of first
+    /// appearance; within a chunk, rows keep their order, and an
+    /// original-wire batch keeps its original withdrawals first and counted.
     ///
     /// Returned whole, as its one element: any other message, one within
-    /// `max_rows`, one carrying `FlowSpec` or EVPN rows, and one that
-    /// withdraws and announces the same path. RFC 4271 §4.3 has such an
-    /// UPDATE treated as an announcement; split across two chunks, a
-    /// distribution pass between them would send receivers the withdrawal.
+    /// `max_rows`, and one carrying `FlowSpec` or EVPN rows.
+    ///
+    /// # Panics
+    ///
+    /// Never: every prefix is counted and given its chunk before any row is
+    /// placed.
     #[must_use]
     pub fn into_row_chunks(self, max_rows: usize) -> Vec<Self> {
-        let max_rows = max_rows.max(1);
         let (wire, batch) = match self {
             Self::WireRoutesReceived(batch) => (true, batch),
             batch @ Self::RoutesReceived { .. } => (false, WireRoutesReceived::new(batch, 0)),
@@ -4631,45 +4623,72 @@ impl RibUpdate {
             || !batch.flowspec_withdrawn.is_empty()
             || !batch.evpn_announced.is_empty()
             || !batch.evpn_withdrawn.is_empty()
-            || withdraws_an_announced_path(&batch.withdrawn, &batch.announced)
         {
             return vec![rebuild(batch)];
         }
         let WireRoutesReceived {
             peer,
             session_id,
-            mut announced,
-            mut withdrawn,
+            announced,
+            withdrawn,
             original_unicast_withdrawals,
             validated_with,
             ..
         } = batch;
-        let mut chunks = Vec::with_capacity(total.div_ceil(max_rows));
-        // Cut from the back, so each cut moves only its own rows.
-        let mut end = total;
-        while end > 0 {
-            let start = (end - 1) / max_rows * max_rows;
-            let withdrawn_before = withdrawn.len();
-            let announced = announced.split_off(start.saturating_sub(withdrawn_before));
-            let withdrawn = withdrawn.split_off(start.min(withdrawn_before));
-            let original_unicast_withdrawals = original_unicast_withdrawals
-                .min(withdrawn_before)
-                .saturating_sub(start.min(withdrawn_before));
-            chunks.push(rebuild(WireRoutesReceived {
+        let prefixes = || {
+            withdrawn
+                .iter()
+                .map(|(prefix, _)| *prefix)
+                .chain(announced.iter().map(|route| route.prefix))
+        };
+        // Each prefix's rows, then its chunk, in order of first appearance.
+        let mut groups: HashMap<Prefix, (usize, usize)> = HashMap::with_capacity(total);
+        for prefix in prefixes() {
+            groups.entry(prefix).or_insert((0, usize::MAX)).0 += 1;
+        }
+        let (mut last, mut filled) = (0, 0);
+        for prefix in prefixes() {
+            let group = groups.get_mut(&prefix).expect("counted above");
+            if group.1 == usize::MAX {
+                if filled > 0 && filled + group.0 > max_rows {
+                    last += 1;
+                    filled = 0;
+                }
+                filled += group.0;
+                group.1 = last;
+            }
+        }
+        let mut chunks: Vec<_> = (0..=last)
+            .map(|_| WireRoutesReceived {
                 peer,
                 session_id,
-                announced,
-                withdrawn,
-                original_unicast_withdrawals,
+                announced: Vec::new(),
+                withdrawn: Vec::new(),
+                original_unicast_withdrawals: 0,
                 flowspec_announced: Vec::new(),
                 flowspec_withdrawn: Vec::new(),
                 evpn_announced: Vec::new(),
                 evpn_withdrawn: Vec::new(),
                 validated_with: validated_with.clone(),
-            }));
-            end = start;
+            })
+            .collect();
+        for (index, row) in withdrawn.into_iter().enumerate() {
+            let chunk = &mut chunks[groups[&row.0].1];
+            chunk.original_unicast_withdrawals += usize::from(index < original_unicast_withdrawals);
+            chunk.withdrawn.push(row);
         }
-        chunks.reverse();
+        for route in announced {
+            chunks[groups[&route.prefix].1].announced.push(route);
+        }
+        let chunks: Vec<_> = chunks.into_iter().map(rebuild).collect();
+        debug_assert_eq!(
+            chunks
+                .iter()
+                .map(|chunk| chunk.route_rows().unwrap_or(0))
+                .sum::<usize>(),
+            total,
+            "the chunks carry exactly the batch's rows"
+        );
         chunks
     }
 
