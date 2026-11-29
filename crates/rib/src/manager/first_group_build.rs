@@ -831,6 +831,7 @@ impl RibManager {
         // The retirement the fence used to run, with the same readiness
         // service: an owned lane, a checkpoint between pages and the
         // executor handoff.
+        let started = std::time::Instant::now();
         super::with_executor_handoff(|| {
             self.with_replacement_readiness(|manager| {
                 while manager.optional_destination_retirement_active() {
@@ -839,6 +840,9 @@ impl RibManager {
                 }
             });
         });
+        // Work this command owed once, not sustained primary input: the
+        // prestage slice's starvation bound does not count it.
+        self.source_drain_credit += started.elapsed();
     }
 
     #[cfg(test)]
