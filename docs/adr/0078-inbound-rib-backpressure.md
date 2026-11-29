@@ -400,12 +400,18 @@ standard input is not split. Splitting counts entries, not bytes: a standard
 UPDATE of very short prefixes, such as 3,617 bytes withdrawing 511 IPv4 and
 1,026 IPv6 prefixes of /10 or shorter, is split too.
 
-Some input is still charged at most 1,536 entries though it carries more, so
-it cannot wait for the whole bound: route input of the other families
-(BGP-LS, VPN, labeled unicast, RT-Constrain), a message carrying `FlowSpec`
-or EVPN entries, and a chunk for one prefix with more than 1,536 entries of
-its own. Each such message in flight may exceed its charge, at most one per
-session, because that session's own budget then stops it reading. A session
+Some input carries more than 1,536 entries and is not cut further: route
+input of the other families (BGP-LS, VPN, labeled unicast, RT-Constrain), a
+message carrying `FlowSpec` or EVPN entries, and a chunk for one prefix with
+more than 1,536 entries of its own (an Add-Path source sending that many
+paths). Every message is charged its actual entries, capped at the bound, so
+the entries queued stay within the bound for this input too. A message larger
+than the whole bound takes all of it: it is admitted alone, in arrival order,
+once everything admitted before it has finished, and the next bulk message
+waits for it to finish, so at most one such message is in flight across the
+fleet. A message only waits for entries other messages hold, and those
+finish without new input, so this cannot deadlock against a session's own
+budget, which never holds back input already read. A session
 that ends while holding chunks still delivers them before its session end,
 and each held chunk waits for its own entries from the bound first, so the
 session end reaches the RIB later than one queued behind a single held

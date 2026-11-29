@@ -167,8 +167,7 @@ pub const FLEET_INGEST_ROUTES: usize = 16_384;
 /// waits for another session's bulk input to be admitted.
 pub const FLEET_BYPASS_ROWS: usize = 16;
 
-/// Fleet rows one message charges at most, and the rows of one chunk of a
-/// split batch: a session budget's worth.
+/// The rows of one chunk of a split batch: a session budget's worth.
 ///
 /// A session admits a decoded message of any size once its own gate is open
 /// (an RFC 8654 Extended Message can carry about 16k routes). Unicast input
@@ -176,10 +175,10 @@ pub const FLEET_BYPASS_ROWS: usize = 16;
 /// rows ([`RibUpdate::into_row_chunks`]), each charged its actual rows and
 /// each taking them in the fleet's arrival order behind whatever other
 /// sessions asked for meanwhile. Every row of one prefix stays in one chunk,
-/// so the RIB applies each prefix exactly as in the whole message. No
-/// message therefore needs more than this many rows free, or holds more, so
-/// at least ten others keep moving beside it, and the rows queued stay
-/// within [`FLEET_INGEST_ROUTES`].
+/// so the RIB applies each prefix exactly as in the whole message. A chunk
+/// of distinct prefixes therefore needs at most this many rows free, so at
+/// least ten others keep moving beside it, and the rows queued stay within
+/// [`FLEET_INGEST_ROUTES`].
 ///
 /// The size: at about 1.0M rows/s one chunk is about 1.5 ms of RIB work, and
 /// the bound holds ten of them, enough to keep the RIB busy while a waiting
@@ -191,13 +190,15 @@ pub const FLEET_BYPASS_ROWS: usize = 16;
 /// larger one would let fewer messages share the bound and make each wait
 /// for more rows.
 ///
-/// Input charged at most this many rows though it carries more, so it never
-/// waits for the whole bound: route input of the other families (BGP-LS,
-/// VPN, labeled unicast, RT-Constrain), a message carrying `FlowSpec` or
-/// EVPN rows, and a chunk for one prefix with more rows than this (an
-/// Add-Path source sending that many paths). Each such message in flight may
-/// exceed its charge, at most one per session, because that session's own
-/// budget then stops it reading.
+/// Some input carries more rows than this and is not cut further: route
+/// input of the other families (BGP-LS, VPN, labeled unicast, RT-Constrain),
+/// a message carrying `FlowSpec` or EVPN rows, and a chunk for one prefix
+/// with more rows than this (an Add-Path source sending that many paths).
+/// It is charged its actual rows like any other message, capped at the
+/// bound ([`FleetIngest::rows_needed`]), so the rows queued stay within the
+/// bound for it too. Only a message larger than the whole bound is charged
+/// less than it carries; it takes the whole bound, so at most one is in
+/// flight across the fleet.
 pub const FLEET_BATCH_SHARE_ROUTES: usize = INGEST_BUDGET_ROUTES;
 
 const _: () = assert!(10 * FLEET_BATCH_SHARE_ROUTES <= FLEET_INGEST_ROUTES);
@@ -217,14 +218,12 @@ pub type FleetAcquire =
 /// admission to the RIB until the RIB finishes it. Unicast route input
 /// larger than [`FLEET_BATCH_SHARE_ROUTES`] is first split into chunks of
 /// about that many rows, never splitting a prefix, and each chunk is a
-/// message of its own. Waiting
-/// sessions are served in arrival order.
+/// message of its own. Waiting sessions are served in arrival order.
 ///
 /// The bound is exact for bulk input. Rows queued outside it are at most
 /// [`FLEET_BYPASS_ROWS`] per session in bypassing small messages, about
-/// 11,200 rows at 700 sessions, plus the excess over its share of each
-/// over-share message in flight (see [`FLEET_BATCH_SHARE_ROUTES`]),
-/// at most one per session. The worst case ahead of a small UPDATE at 700
+/// 11,200 rows at 700 sessions, plus the excess of a message larger than
+/// the whole bound, at most one in flight. The worst case ahead of a small UPDATE at 700
 /// sessions with unicast input, Extended Messages included, is therefore
 /// about 16,384 + 11,200 rows, still within the overtake lane's 65,536-row
 /// reach, and in practice far less: a bypassing session sends one small
@@ -232,8 +231,8 @@ pub type FleetAcquire =
 #[derive(Clone, Debug, Default)]
 pub struct FleetIngest {
     rows: Option<Arc<Semaphore>>,
-    /// The most rows one message charges.
-    share: usize,
+    /// The bound's rows, the most one message charges.
+    bound: usize,
 }
 
 impl FleetIngest {
@@ -249,7 +248,7 @@ impl FleetIngest {
         let rows = rows.clamp(1, Semaphore::MAX_PERMITS);
         Self {
             rows: Some(Arc::new(Semaphore::new(rows))),
-            share: rows.min(FLEET_BATCH_SHARE_ROUTES),
+            bound: rows,
         }
     }
 
@@ -264,7 +263,9 @@ impl FleetIngest {
     /// when disabled, so unpaced input keeps its message boundaries.
     #[must_use]
     pub fn chunk_rows(&self) -> Option<usize> {
-        self.rows.as_ref().map(|_| self.share)
+        self.rows
+            .as_ref()
+            .map(|_| self.bound.min(FLEET_BATCH_SHARE_ROUTES))
     }
 
     /// Rows not held by any queued or unfinished message, or `None` when
@@ -275,9 +276,11 @@ impl FleetIngest {
     }
 
     /// Fleet rows `update` must hold before it may be sent to the RIB, given
-    /// its session's unfinished rows (this message included): zero for a
-    /// message that is not metered route input, already holds its rows, or
-    /// fits the bypass.
+    /// its session's unfinished rows (this message included): its actual
+    /// rows, capped at the bound, or zero for a message that is not metered
+    /// route input, already holds its rows, or fits the bypass. A message
+    /// larger than the bound takes all of it, so it is admitted alone, in
+    /// arrival order, once everything admitted before it has finished.
     #[must_use]
     pub fn rows_needed(&self, update: &RibUpdate, session_unfinished: usize) -> u32 {
         let (Some(_), RibUpdate::SessionRoutes { permit, .. }) = (&self.rows, update) else {
@@ -288,7 +291,7 @@ impl FleetIngest {
         {
             return 0;
         }
-        u32::try_from(permit.routes.min(self.share)).unwrap_or(u32::MAX)
+        u32::try_from(permit.routes.min(self.bound)).unwrap_or(u32::MAX)
     }
 
     /// Give `update` its `rows` now, or join the fleet's queue for them.

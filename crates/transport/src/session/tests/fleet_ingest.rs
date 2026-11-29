@@ -903,3 +903,97 @@ async fn markers_after_an_extended_message_follow_its_last_chunk() {
     assert_eq!(order, expected);
     drop((held, holder));
 }
+
+/// A route message withdrawing `paths` Add-Path IDs of each prefix in
+/// `prefixes`, a prefix group of `paths` rows each.
+fn paths_message(session: &PeerSession, tag: u8, prefixes: u8, paths: u32) -> RibUpdate {
+    let mut update = rows_message(session, tag, 0);
+    if let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update {
+        for prefix in 0..prefixes {
+            let address = Ipv4Addr::new(tag, prefix, 0, 0);
+            let prefix = Prefix::V4(Ipv4Prefix::new(address, 24));
+            withdrawn.extend((0..paths).map(|path_id| (prefix, path_id)));
+        }
+    }
+    update
+}
+
+/// A prefix group larger than a chunk is charged its actual rows, so two of
+/// them from one session queue no more rows than they hold, and another
+/// peer's bulk message is admitted as soon as one returns. A group larger
+/// than the whole bound takes all of it: it is admitted alone, after the
+/// rows ahead of it return, and a later peer waits for it to finish.
+/// Red when an oversized group is charged one chunk's share: the two groups
+/// hold 3,072 rows for 4,096 queued, and the group above the bound shares
+/// the bound with the later peer.
+#[tokio::test]
+async fn an_oversized_prefix_group_is_charged_its_actual_rows() {
+    let paths = 2_048;
+    let cap = 5_000;
+    let fleet = FleetIngest::with_rows(cap);
+    let (rib_tx, mut rib_rx) = mpsc::channel(64);
+    let mut sessions = [
+        fleet_session(1, &rib_tx, &fleet),
+        fleet_session(2, &rib_tx, &fleet),
+    ];
+    let groups = paths_message(&sessions[0], 1, 2, paths);
+    sessions[0].deliver_routes_to_rib(groups).unwrap();
+    let queued: Vec<_> = std::iter::from_fn(|| rib_rx.try_recv().ok()).collect();
+    let rows: Vec<_> = queued.iter().map(|update| tag_rows(update).1).collect();
+    assert_eq!(rows, vec![2_048, 2_048], "one chunk per prefix group");
+    assert_eq!(
+        fleet.available(),
+        Some(cap - 2 * 2_048),
+        "the rows charged are the rows queued"
+    );
+    let bulk = rows_message(&sessions[1], 3, BULK);
+    sessions[1].deliver_routes_to_rib(bulk).unwrap();
+    assert_eq!(sessions[1].rib_backlog.len(), 1, "waits for rows");
+    let mut queued = VecDeque::from(queued);
+    drop(queued.pop_front());
+    pump(&mut sessions).await;
+    assert_eq!(
+        tag_rows(&rib_rx.try_recv().unwrap()),
+        (3, BULK),
+        "the other peer moves once one group returns"
+    );
+    drop(queued);
+    assert_eq!(fleet.available(), Some(cap), "every row returned");
+
+    // A group larger than the whole bound.
+    let cap = 3_000;
+    let fleet = FleetIngest::with_rows(cap);
+    let (rib_tx, mut rib_rx) = mpsc::channel(64);
+    let mut holder = fleet_session(1, &rib_tx, &fleet);
+    let first = rows_message(&holder, 1, BULK);
+    holder.deliver_routes_to_rib(first).unwrap();
+    let first = rib_rx.try_recv().unwrap();
+    let mut sessions = [
+        fleet_session(2, &rib_tx, &fleet),
+        fleet_session(3, &rib_tx, &fleet),
+    ];
+    let group = paths_message(&sessions[0], 2, 1, 4_000);
+    sessions[0].deliver_routes_to_rib(group).unwrap();
+    let later = rows_message(&sessions[1], 3, BULK);
+    sessions[1].deliver_routes_to_rib(later).unwrap();
+    assert!(
+        sessions
+            .iter()
+            .all(|session| !session.rib_backlog.is_empty())
+    );
+    drop(first);
+    pump(&mut sessions).await;
+    let group = rib_rx.try_recv().expect("the group is admitted");
+    assert_eq!(tag_rows(&group), (2, 4_000));
+    assert_eq!(fleet.available(), Some(0), "it holds the whole bound");
+    assert!(rib_rx.try_recv().is_err(), "admitted alone");
+    assert!(!sessions[1].rib_backlog.is_empty(), "the later peer waits");
+    drop(group);
+    pump(&mut sessions).await;
+    assert_eq!(
+        tag_rows(&rib_rx.try_recv().unwrap()),
+        (3, BULK),
+        "then moves"
+    );
+    drop((holder, sessions));
+}

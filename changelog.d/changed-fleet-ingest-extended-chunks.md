@@ -8,6 +8,9 @@
   the chunks, and the session's later messages still follow them. Before,
   each message was charged at most 1,536 routes and sent whole, so ten
   Extended Messages of about 16,000 routes could queue about 164,000 routes
-  ahead of an unrelated peer's UPDATE. A full standard UPDATE of /24s is
-  below the chunk size and is not split. See
+  ahead of an unrelated peer's UPDATE. Every message is now charged its
+  actual routes, capped at the bound, including input that is not split
+  (other families, FlowSpec or EVPN input, one prefix's many Add-Path
+  paths). A full standard UPDATE of /24s is below the chunk size and is not
+  split. See
   [ADR-0078](../docs/adr/0078-inbound-rib-backpressure.md).
