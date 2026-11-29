@@ -8536,6 +8536,7 @@ impl RibManager {
                 let mut first = true;
                 loop {
                     let unit = source_departure::quiet_clock();
+                    let input_page = self.departure_input_page_due();
                     let departed = self.poll_source_departure_unit(std::mem::take(&mut first));
                     #[cfg(test)]
                     {
@@ -8549,6 +8550,7 @@ impl RibManager {
                         longest_departure_unit = longest_departure_unit.max(now - unit);
                     }
                     if !departed
+                        || input_page
                         || self.source_departure.is_none()
                         || self.dampening_history.notice_failed()
                         || !self.source_departure_quiet()

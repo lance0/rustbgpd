@@ -1113,16 +1113,24 @@ remains fails the registration over to the survivor
 [`peer_lifecycle.rs`](../../crates/rib/src/manager/peer_lifecycle.rs)).
 
 **The teardown turn.** An ordinary non-GR `PeerDown` detaches the source's
-Adj-RIB-In, collects the affected keys, recomputes best paths and removes
-its outbound state and group membership. Selection and cleanup still grow
-with the source table. During cleanup of 1,230,000 keys on a hosted VM,
+Adj-RIB-In and removes its outbound state and group membership. For a source
+with more than 1,024 physical unicast slots, the actor visits up to 1,024 slots
+per poll, including vacancies. It selects a prefix after visiting its last
+path and distributes that page before selecting the next one. The detached
+prefix index identifies conflicting UPDATEs until delivery completes, then
+retires in pages as well. Ordinary route reads, session changes, and End-of-RIB
+stay ordered behind the departure.
+
+Mixed-family sources (including retained VPN, labeled or EVPN storage),
+selection deferral, conditional advertisement, FlowSpec validation and
+outbound prefix limits retain synchronous selection. During cleanup of 1,230,000 keys on a hosted VM,
 unicast readiness checkpoints were under 2 ms apart and in-process replies
 arrived within 50 ms. The corresponding VPN figures were under 10 ms and
 within 82 ms. These figures cover cleanup only.
 [Teardown implementation](../../crates/rib/src/manager/peer_lifecycle.rs)
 and [cleanup receipt](../perf/peer-teardown-cleanup-readiness-7ff33596-2026-10-16.md).
 
-**Delivery after source loss.** The actor adds the counts of affected
+**Delivery after source loss.** Paged source input also pages delivery. For other sources the actor adds the counts of affected
 unicast prefixes and FlowSpec keys and multiplies by the outbound peer count
 at teardown. When the product exceeds 256 and no other departure is active,
 it distributes those families in pages. Smaller fanouts and a teardown

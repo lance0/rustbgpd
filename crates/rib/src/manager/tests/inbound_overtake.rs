@@ -822,6 +822,35 @@ async fn departure_under_a_small_stream(
     )
 }
 
+/// A sparse physical slab also earns service for a disjoint UPDATE behind
+/// a session end. There are no receiver-keys to earn this overtake.
+#[tokio::test(start_paused = true)]
+async fn source_departure_overtakes_during_vacant_input_pages() {
+    let (tx, mut manager, log) = fleet(3, 0);
+    let n = u32::try_from(crate::manager::source_departure::RECEIVER_ROWS_PER_POLL).unwrap() + 1;
+    manager.handle_update(rows(source(0), 0, n));
+    drain_route_chunks(&mut manager);
+    let mut remove = rows(source(0), 0, 0);
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut remove else {
+        unreachable!()
+    };
+    withdrawn.extend((0..n).map(|i| (Prefix::V4(prefix(i)), 0)));
+    manager.handle_update(remove);
+    drain_route_chunks(&mut manager);
+    assert!(manager.loc_rib.is_empty());
+    manager.handle_update(down(source(0)));
+    assert!(manager.source_departure.is_some());
+    let (manager, order) = Box::pin(run(
+        tx,
+        manager,
+        &log,
+        vec![down(source(1)), rows(OTHER, n, 1)],
+    ))
+    .await;
+    assert_eq!(departure_overtakes(&manager), 1, "{order:?}");
+    assert!(order[0].starts_with("routes:"));
+}
+
 /// A departure lets one parked UPDATE pass per [`RECEIVER_ROWS_PER_POLL`]
 /// receiver-keys of its own completed pages, so the UPDATEs it admits are
 /// bounded by its work and not by how many key pages that work is cut into.

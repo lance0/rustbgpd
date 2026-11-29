@@ -234,6 +234,7 @@ fn assert_departed(updates: &[OutboundRouteUpdate], shape: Shape, rows: u32) -> 
 }
 
 struct PollCounts {
+    max_input: [usize; 2],
     inspected: usize,
     emitted: usize,
     envelope: usize,
@@ -344,6 +345,16 @@ fn waiting_poll_limit(shape: Shape, arrival: ProbeArrival) -> usize {
     }
 }
 
+thread_local! {
+    /// Physical input visits and prefixes submitted to production best-path selection.
+    static INPUT_WORK: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
+}
+
+pub(in crate::manager) fn count_selection(prefixes: usize) {
+    let [visits, selected] = INPUT_WORK.get();
+    INPUT_WORK.set([visits, selected + prefixes]);
+}
+
 async fn departure(shape: Shape, count: u8, rows: u32, arrival: ProbeArrival) -> PollCounts {
     let (tx, rx) = mpsc::channel(16);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
@@ -372,6 +383,14 @@ async fn departure(shape: Shape, count: u8, rows: u32, arrival: ProbeArrival) ->
         assert_initial(rx, shape, rows);
     }
     assert!(manager.dirty_peers.is_empty());
+    manager.replacement_readiness_test_hook = Some(Arc::new(|stage| {
+        if stage == "peer_down_collect_unicast" {
+            let [visits, selected] = INPUT_WORK.get();
+            INPUT_WORK.set([visits + 1, selected]);
+        }
+    }));
+    INPUT_WORK.set([0; 2]);
+    let (mut max_input, mut total_input) = ([0; 2], [0; 2]);
     pace_for_arrival(&mut manager, arrival);
     WINNER_DURING_DEPARTURE.set(false);
     manager.actor_turn_check = Some(observe_winner);
@@ -386,6 +405,10 @@ async fn departure(shape: Shape, count: u8, rows: u32, arrival: ProbeArrival) ->
         // The bound holds while admissible work waits; a fenced head is not.
         let waiting = PROBE_SENT.get() && !WINNER_DURING_DEPARTURE.get();
         let result = actor.as_mut().poll(cx);
+        for (i, n) in INPUT_WORK.replace([0; 2]).into_iter().enumerate() {
+            max_input[i] = max_input[i].max(n);
+            total_input[i] += n;
+        }
         let work = take_receiver_rows();
         if waiting {
             most = most.max(work);
@@ -404,6 +427,12 @@ async fn departure(shape: Shape, count: u8, rows: u32, arrival: ProbeArrival) ->
         result
     })
     .await;
+    if shape == Shape::Grouped && rows > ROWS {
+        eprintln!(
+            "source input K={count} rows={rows} max_visits_and_selection_per_poll={max_input:?} total={total_input:?}"
+        );
+        assert!(total_input.iter().all(|&n| n >= rows as usize));
+    }
     assert!(end.source_departure.is_none());
     assert_eq!(
         end.loc_rib.get(&Prefix::V4(probe_prefix())).unwrap().peer,
@@ -445,7 +474,7 @@ async fn departure(shape: Shape, count: u8, rows: u32, arrival: ProbeArrival) ->
         count,
         rows,
         &streams,
-        (most, total, most_sent, polls),
+        (most, total, most_sent, polls, max_input),
     )
 }
 
@@ -454,9 +483,9 @@ fn poll_counts(
     count: u8,
     rows: u32,
     streams: &[Vec<OutboundRouteUpdate>],
-    counts: (usize, usize, usize, usize),
+    counts: (usize, usize, usize, usize, [usize; 2]),
 ) -> PollCounts {
-    let (most, total, most_sent, polls) = counts;
+    let (most, total, most_sent, polls, max_input) = counts;
     let withdrawal_sizes = streams
         .iter()
         .flatten()
@@ -468,6 +497,7 @@ fn poll_counts(
         withdrawal_sizes.clone().sum::<usize>()
     );
     PollCounts {
+        max_input,
         inspected: most,
         emitted: most_sent,
         envelope: withdrawal_sizes.max().unwrap(),
@@ -515,6 +545,30 @@ async fn check_sizes(shape: Shape) {
         "{shape:?} maximum emitted withdrawals grew {} -> {}",
         small.emitted,
         large.emitted
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn grouped_source_departure_bounds_input_visits_through_exact_delivery() {
+    let mut peaks = Vec::new();
+    for count in [8, 32] {
+        for rows in [2048, 4096] {
+            let work = Box::pin(departure(
+                Shape::Grouped,
+                count,
+                rows,
+                ProbeArrival::Prequeued,
+            ))
+            .await;
+            peaks.push(work.max_input);
+        }
+    }
+    assert!(
+        peaks
+            .iter()
+            .flatten()
+            .all(|&peak| peak <= crate::manager::ROUTES_RECEIVED_CHUNK_SIZE),
+        "source input work per executor poll at K 8/32 and 2048/4096 rows: {peaks:?}"
     );
 }
 
@@ -715,6 +769,7 @@ fn queued_departure(shape: Shape, count: u16, rows: u32, head: RibUpdate) -> Pol
             .max(manager.adj_rib_out_commit_stats.owed_peer_scans - scans);
     }
     PollCounts {
+        max_input: [0; 2],
         inspected,
         emitted,
         envelope,
@@ -1144,7 +1199,7 @@ async fn refresh_between_departures_sees_reselected_routes_and_reconnect_owns_it
     };
     *export_policy = Some(policy);
     manager.handle_update(up);
-    let source_rows = 320;
+    let source_rows = 2049;
     let extra = source_rows;
     let stable = source_rows + 1;
     for (addr, announcements) in [
@@ -1171,7 +1226,14 @@ async fn refresh_between_departures_sees_reselected_routes_and_reconnect_owns_it
     assert_eq!(table.len(), usize::try_from(source_rows + 2).unwrap());
     assert!((0..source_rows).all(|i| table[&Prefix::V4(prefix(i))] == peer_v4(SOURCE)));
 
-    tx.try_send(down(SOURCE)).unwrap();
+    manager.handle_update(down(SOURCE));
+    // Queue refresh and session replacement after some trie keys have moved
+    // into the sorted conflict inventory, with other keys still in the trie.
+    while manager.retired_source_prefixes() == 0 {
+        assert!(manager.source_departure.is_some());
+        manager.poll_source_departure_turn();
+    }
+    assert!(manager.retired_source_prefixes() < source_rows as usize);
     tx.try_send(RibUpdate::RouteRefreshRequest {
         peer,
         session_id: 1,
