@@ -722,13 +722,14 @@ reloadstall <n_peers> <total_prefixes> <daemon_port> <daemon_pid> \
   The daemon log links each registered SIGHUP operation to the RIB batches
   acknowledged by its peer manager. Each batch reports how many source groups
   it moved, how many members stayed and when cleanup finished. For a paged
-  source, the harness waits
-  for the RIB to release its final payload. The grader checks these statements
+  source, the harness waits for the RIB to release its final payload. The grader checks these statements
   against the complete pre- and post-reload fleet and probe group gauges.
   `pacing_reload` records the times for receiver convergence, refresh
   settlement and final completion. `pacing_retirement` records when the
-  harness observed the complete set of native terminal events. An absent
-  daemon signal leaves the full-size reload unqualified.
+  harness observed the complete set of native terminal events. Both legs at
+  every size require positive evidence for each reload, flap and departure.
+  A reduced log that lacks this evidence retains its diagnostic measurements
+  and grades INVALID.
 
   For a separate reduced interoperability check, `RELOADSTALL_PACING_EXTENDED=1`
   advertises Extended Message on source zero and requires it in the peer OPEN.

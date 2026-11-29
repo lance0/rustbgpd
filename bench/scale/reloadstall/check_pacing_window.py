@@ -308,39 +308,35 @@ def read_log(path, probe, peers, prefixes, first_source_rows=0):
     phases = rows["pacing_window"]
     require(tuple(r["phase"] for r in phases) == PHASES, "missing, duplicated or out-of-order event")
     terminal_rows = rows["pacing_departure"]
-    measured = (peers, prefixes) == (700, 400400) or bool(terminal_rows)
     for phase in (r for r in phases if r["phase"] in ("flap", "departure")):
         phase["terminal"] = phase["terminal_error"] = None
-        if measured:
-            try:
-                require(all(isinstance(r, dict) and r.get("phase") in ("flap", "departure") for r in terminal_rows),
-                        "unexpected pacing_departure phase")
-                subset = [r for r in terminal_rows if r["phase"] == phase["phase"]]
-                count = workload(peers, prefixes, False, first_source_rows)[phase["phase"]][1]
-                phase["terminal"] = departure_terminal(phase, subset, path.with_name("daemon.log"), count)
-            except (OSError, ValueError, KeyError, TypeError) as error:
-                phase["terminal_error"] = str(error)
+        try:
+            require(all(isinstance(r, dict) and r.get("phase") in ("flap", "departure") for r in terminal_rows),
+                    "unexpected pacing_departure phase")
+            subset = [r for r in terminal_rows if r["phase"] == phase["phase"]]
+            count = workload(peers, prefixes, False, first_source_rows)[phase["phase"]][1]
+            phase["terminal"] = departure_terminal(phase, subset, path.with_name("daemon.log"), count)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            phase["terminal_error"] = str(error)
     flap = next(r for r in phases if r["phase"] == "flap")
     flap["rejoin"] = None
-    if measured or rows["pacing_flap"]:
-        try:
-            require(len(rows["pacing_flap"]) == 1, "missing or duplicate pacing_flap")
-            rejoin = rows["pacing_flap"][0]
-            down, up = integer(rejoin, "down_end_us"), integer(rejoin, "rejoin_start_us")
-            require(flap["start_us"] <= down <= up <= flap["end_us"], "flap reconnected before down settlement")
-            require(not flap["terminal"] or flap["terminal"]["end_us"] == down, "flap terminal differs from down settlement")
-            flap["rejoin"] = rejoin
-        except (ValueError, KeyError, TypeError) as error:
-            flap["terminal_error"] = flap["terminal_error"] or str(error)
+    try:
+        require(len(rows["pacing_flap"]) == 1, "missing or duplicate pacing_flap")
+        rejoin = rows["pacing_flap"][0]
+        down, up = integer(rejoin, "down_end_us"), integer(rejoin, "rejoin_start_us")
+        require(flap["start_us"] <= down <= up <= flap["end_us"], "flap reconnected before down settlement")
+        require(not flap["terminal"] or flap["terminal"]["end_us"] == down, "flap terminal differs from down settlement")
+        flap["rejoin"] = rejoin
+    except (ValueError, KeyError, TypeError) as error:
+        flap["terminal_error"] = flap["terminal_error"] or str(error)
     reloads = rows["pacing_reload"]
     require([r["phase"] for r in reloads] == ["reload_b", "reload_a"], "missing, duplicated or unordered reload settlement")
     groups = rows["pacing_groups"]
     group_error = None
-    if groups or (peers, prefixes) == (700, 400400):
-        try:
-            reload_groups(groups, peers)
-        except (ValueError, KeyError, TypeError) as error:
-            group_error = str(error)
+    try:
+        reload_groups(groups, peers)
+    except (ValueError, KeyError, TypeError) as error:
+        group_error = str(error)
     for i, phase in enumerate(r for r in phases if r["phase"].startswith("reload_")):
         phase["reload"] = reloads[i]
         phase["groups"] = groups[i] if groups and group_error is None else None
@@ -349,19 +345,18 @@ def read_log(path, probe, peers, prefixes, first_source_rows=0):
     for phase in reload_phases:
         phase["retirement"] = phase["retirement_error"] = None
     retirements = rows["pacing_retirement"]
-    if retirements or (peers, prefixes) == (700, 400400):
-        try:
-            require([r["phase"] for r in retirements] == ["reload_b", "reload_a"]
-                    and len({integer(r, "operation_id", 1) for r in retirements}) == 2,
-                    "missing, duplicate or ambiguous pacing_retirement")
-            require(groups and not group_error, group_error or "missing reload group gauges")
-            events = retirement_events(path.with_name("daemon.log"))
-            for phase, receipt in zip(reload_phases, retirements, strict=True):
-                phase["retirement"] = reload_retirement(phase, receipt, phase["groups"], events)
-        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
-            for phase in reload_phases:
-                if phase["retirement"] is None:
-                    phase["retirement_error"] = str(error)
+    try:
+        require([r["phase"] for r in retirements] == ["reload_b", "reload_a"]
+                and len({integer(r, "operation_id", 1) for r in retirements}) == 2,
+                "missing, duplicate or ambiguous pacing_retirement")
+        require(groups and not group_error, group_error or "missing reload group gauges")
+        events = retirement_events(path.with_name("daemon.log"))
+        for phase, receipt in zip(reload_phases, retirements, strict=True):
+            phase["retirement"] = reload_retirement(phase, receipt, phase["groups"], events)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        for phase in reload_phases:
+            if phase["retirement"] is None:
+                phase["retirement_error"] = str(error)
     require(len(rows["update_wait_summary"]) == int(probe), "unexpected probe summary count")
     require(bool(rows["pacing_sample"]) == probe, "unexpected raw probe train")
     return phases, rows["pacing_sample"], rows["update_wait_summary"], rows["pacing_lifetime"]
@@ -500,7 +495,12 @@ def grade_windows(on_windows, off_windows, samples, summary, peers, prefixes, st
                     reload = event["reload"]
                     require(integer(reload, "completed") == 1 and integer(reload, "refresh_replies") == integer(reload, "rib_eor_turns") == peers
                             and integer(reload, "refresh_nlri") == prefixes, f"{label}: incomplete reload or refresh")
-                    require(start <= integer(reload, "wire_end_us") <= integer(reload, "refresh_settled_us")
+                    # Early diagnostic receipts ended at the PM/refresh observation.
+                    # Preserve those waits while the missing native terminal invalidates the row.
+                    refresh_key = "refresh_settled_us"
+                    if refresh_key not in reload and not event.get("retirement"):
+                        refresh_key = "settled_us"
+                    require(start <= integer(reload, "wire_end_us") <= integer(reload, refresh_key)
                             <= integer(reload, "settled_us") == end,
                             f"{label}: reload settlement outside measured window")
                     row[label]["reload"] = reload
@@ -517,22 +517,18 @@ def grade_windows(on_windows, off_windows, samples, summary, peers, prefixes, st
             row.update(wait_result(samples, stamps, a["start_us"], a["end_us"]))
             require(row["sent_during"] > 0, "no marker sent during event")
             require(row["max_send_gap_us"] <= 40_000, "source missed the 40 ms cadence guard")
-            if phase in ("reload_a", "reload_b"):
-                for label, event in (("on", a), ("off", b)):
-                    row[label]["retirement"] = event.get("retirement")
-                    row[label]["retirement_coverage"] = "verified" if event.get("retirement") else "unqualified"
-                    require(not event.get("retirement_error"), f"{label}: {event.get('retirement_error')}")
-                require(row["on"]["retirement_coverage"] == row["off"]["retirement_coverage"],
-                        "probe legs differ in reload retirement coverage")
-            if phase in ("flap", "departure"):
+            if phase in ("reload_b", "reload_a", "flap", "departure"):
+                proof = "retirement" if phase.startswith("reload_") else "terminal"
+                missing = []
                 for label, event in (("on", a), ("off", b)):
                     if phase == "flap":
                         row[label]["rejoin"] = event.get("rejoin")
-                    row[label]["terminal"] = event.get("terminal")
-                    row[label]["terminal_coverage"] = "verified" if event.get("terminal") else "unqualified"
-                    require(not event.get("terminal_error"), f"{label}: {event.get('terminal_error')}")
-                require(row["on"]["terminal_coverage"] == row["off"]["terminal_coverage"],
-                        "probe legs differ in terminal coverage")
+                    verified = bool(event.get(proof)) and not event.get(proof + "_error")
+                    row[label][proof] = event.get(proof)
+                    row[label][proof + "_coverage"] = "verified" if verified else "unqualified"
+                    if not verified:
+                        missing.append(f"{label}: {event.get(proof + '_error') or 'missing ' + proof}")
+                require(not missing, "; ".join(missing))
             if phase == "bulk":
                 require(all(results[name]["timing_verdict"] != "INVALID" for name in ("bulk_announce", "bulk_withdraw")),
                         "bulk subwindow has invalid timing evidence")

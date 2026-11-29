@@ -33,7 +33,8 @@ class PairedCells(unittest.TestCase):
         self.write(self.on, True)
         self.write(self.off, False)
 
-    def write(self, cell, probe, windows=None):
+    def write(self, cell, probe, windows=None, *, departures=True, retirements=True, tail=False, group_views=None):
+        windows = self.windows if windows is None else windows
         sha = "a"*64
         cell.mkdir(parents=True, exist_ok=True)
         (cell / "status").write_text("pass\n")
@@ -44,7 +45,7 @@ class PairedCells(unittest.TestCase):
             print("pacing_shape", json.dumps(dict(self.shape, first_source_rows=11)), file=log)
             print("pacing_pair", json.dumps(dict(train_enabled=probe, established=2, eor=2,
                                                  source=10, witness=11)), file=log)
-            for w in self.windows if windows is None else windows:
+            for w in windows:
                 print("pacing_window", json.dumps(w), file=log)
                 if w["phase"] in ("reload_b", "reload_a"):
                     print("pacing_reload", json.dumps(dict(phase=w["phase"], completed=1, refresh_replies=10, rib_eor_turns=10,
@@ -69,6 +70,13 @@ class PairedCells(unittest.TestCase):
                           toolchain="rustc", host="Linux")
         (cell / "provenance.json").write_text(json.dumps(provenance))
 
+        (cell / "daemon.log").write_text("")
+        if retirements:
+            self.add_retirements(cell, windows, tail, group_views)
+        if departures:
+            receipts, lines = self.departure_records(windows)
+            self.add_departures(cell, receipts, lines)
+
     def result(self):
         return checker.grade(self.on, self.off, **self.shape)
 
@@ -76,10 +84,53 @@ class PairedCells(unittest.TestCase):
         result = self.result()
         self.assertEqual(result["verdict"], "PASS", result)
         self.assertEqual(result["scope"], "smoke")
-        self.assertEqual(result["windows"]["departure"]["on"]["terminal_coverage"], "unqualified")
+        self.assertEqual(result["windows"]["departure"]["on"]["terminal_coverage"], "verified")
         self.assertEqual(result["windows"]["departure"]["expected_rows"], 11)
         self.assertEqual(result["windows"]["bulk_announce"]["on"]["wire_rows"], 1782)
         self.assertGreater(result["windows"]["bulk"]["samples"], result["windows"]["bulk_withdraw"]["samples"])
+
+    def test_reduced_legs_require_positive_native_settlement(self):
+        prefix = ("pacing_departure ", "pacing_groups ", "pacing_retirement ")
+        paths = [cell / "reloadstall.log" for cell in (self.on, self.off)]
+        originals = [path.read_text().splitlines(keepends=True) for path in paths]
+        positive = self.result()
+        self.assertEqual(positive["verdict"], "PASS")
+        for arm in ("on", "off"):
+            self.assertEqual(positive["windows"]["flap"][arm]["terminal_coverage"], "verified")
+            self.assertEqual(positive["windows"]["reload_a"][arm]["retirement_coverage"], "verified")
+        for stripped in ((True, False), (False, True), (True, True)):
+            with self.subTest(stripped=stripped):
+                for path, lines, remove in zip(paths, originals, stripped, strict=True):
+                    path.write_text("".join(s for s in lines if not (remove and s.startswith(prefix))))
+                result = self.result()
+                self.assertEqual((result["verdict"], result["scope"]), ("INVALID", "smoke"))
+                self.assertEqual(result["lifetime"]["max_us"], 500)
+                for phase in ("flap", "departure", "reload_b", "reload_a"):
+                    row = result["windows"][phase]
+                    self.assertEqual((row["verdict"], row["timing_verdict"], row["max_us"]), ("INVALID", "INVALID", 500))
+                    key = "retirement_coverage" if phase.startswith("reload") else "terminal_coverage"
+                    for arm, removed in zip(("on", "off"), stripped, strict=True):
+                        self.assertEqual(row[arm][key], "unqualified" if removed else "verified")
+
+    def test_legacy_refresh_end_preserves_diagnostic_wait(self):
+        for cell in (self.on, self.off):
+            log = cell / "reloadstall.log"
+            lines = []
+            for line in log.read_text().splitlines():
+                if line.startswith(("pacing_departure ", "pacing_groups ", "pacing_retirement ")):
+                    continue
+                if line.startswith("pacing_reload "):
+                    reload = json.loads(line.partition(" ")[2])
+                    del reload["refresh_settled_us"]
+                    line = "pacing_reload " + json.dumps(reload)
+                lines.append(line)
+            log.write_text("\n".join(lines))
+        result = self.result()
+        for phase in ("reload_b", "reload_a"):
+            row = result["windows"][phase]
+            self.assertEqual((result["verdict"], row["verdict"], row["max_us"]), ("INVALID", "INVALID", 500))
+            self.assertEqual(row["on"]["retirement_coverage"], "unqualified")
+            self.assertIn("pacing_retirement", row["reason"])
 
     def test_lifetime_includes_interphase_and_trailing_waits(self):
         for w in self.windows[1:]:
@@ -446,12 +497,13 @@ class PairedCells(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "pacing_departure"):
                 checker.departure_terminal(phase, receipts, path, 1)
 
-    def test_flap_and_departure_settle_every_source(self):
+    def departure_records(self, windows):
         receipts, daemon_lines = [], []
-        for phase in (self.windows[3], self.windows[-1]):
+        for phase in (windows[3], windows[-1]):
             start, outer_end = phase["start_us"], phase["end_us"]
             end = outer_end - 1000 if phase["phase"] == "flap" else outer_end
-            finishes = {f"127.1.0.{i+1}": end + 1000000 - 8 + i for i in range(8)}
+            count = phase["source_count"]
+            finishes = {f"127.1.0.{i+1}": end + 1000000 - count + i for i in range(count)}
             receipts.append(dict(phase=phase["phase"], peer=None, finishes=finishes, before=[start-10, 1000000+start-10, start-10],
                                  after=[end+10, 1000000+end+10, end+10], wire_end_us=end-5,
                                  finish_us=end, finish_epoch_us=max(finishes.values()), end_us=end,
@@ -459,14 +511,25 @@ class PairedCells(unittest.TestCase):
             for peer, epoch in finishes.items():
                 fields = dict(message="physical source departure setup poll", phase="finish", peer=peer, end_epoch_us=epoch)
                 daemon_lines.append(json.dumps({"fields": fields}))
+        return receipts, daemon_lines
+
+    def add_departures(self, cell, records, lines, rejoin=None):
+        with (cell / "reloadstall.log").open("a") as handle:
+            if rejoin is None and records and records[0]["phase"] == "flap":
+                end = records[0]["end_us"]
+                rejoin = dict(down_end_us=end, rejoin_start_us=end+1)
+            if rejoin is not None:
+                print("pacing_flap", json.dumps(rejoin), file=handle)
+            for record in records:
+                print("pacing_departure", json.dumps(record), file=handle)
+        with (cell / "daemon.log").open("a") as handle:
+            handle.write("\n".join(lines) + "\n")
+
+    def test_flap_and_departure_settle_every_source(self):
+        receipts, daemon_lines = self.departure_records(self.windows)
         def write(cell, records, lines, rejoin=None):
-            self.write(cell, cell == self.on)
-            with (cell / "reloadstall.log").open("a") as handle:
-                print("pacing_flap", json.dumps(rejoin if rejoin is not None else
-                      dict(down_end_us=receipts[0]["end_us"], rejoin_start_us=receipts[0]["end_us"]+1)), file=handle)
-                for record in records:
-                    print("pacing_departure", json.dumps(record), file=handle)
-            (cell / "daemon.log").write_text("\n".join(lines) + "\n")
+            self.write(cell, cell == self.on, departures=False)
+            self.add_departures(cell, records, lines, rejoin)
         write(self.on, receipts, daemon_lines)
         write(self.off, receipts, daemon_lines)
         result = self.result()
@@ -491,8 +554,8 @@ class PairedCells(unittest.TestCase):
         for bad in (dict(down_end_us=down, rejoin_start_us=down-1), dict(down_end_us=down-5, rejoin_start_us=down-4)):
             write(self.off, receipts, daemon_lines, rejoin=bad)
             self.assertEqual(self.result()["windows"]["flap"]["timing_verdict"], "INVALID")
-        self.write(self.off, False)
-        self.assertIn("differ in terminal coverage", self.result()["windows"]["flap"]["reason"])
+        self.write(self.off, False, departures=False)
+        self.assertIn("missing or duplicate pacing_departure", self.result()["windows"]["flap"]["reason"])
 
     def test_departure_terminal_evidence_is_required_at_full_scale(self):
         path = self.off / "reloadstall.log"
@@ -502,7 +565,7 @@ class PairedCells(unittest.TestCase):
         self.assertEqual((row["timing_verdict"], row["path_verdict"], row["max_us"]), ("INVALID", "PASS", 500))
         self.assertIn("off:", row["reason"])
 
-        self.write(self.off, False)
+        self.write(self.off, False, departures=False)
         log = path.read_text().replace('"peers": 10', '"peers": 700').replace('"prefixes": 99', '"prefixes": 400400')
         log = log.replace('"source": 10', '"source": 700').replace('"witness": 11', '"witness": 701')
         for skew, actual_first in ((0, 573), (200000, 200000)):
@@ -549,11 +612,7 @@ class PairedCells(unittest.TestCase):
 
     def test_reload_groups_verify_membership_and_continuity(self):
         def write(cell, values):
-            self.write(cell, cell == self.on)
-            with (cell / "reloadstall.log").open("a") as log:
-                for i, spans in enumerate(values):
-                    fields = dict(phase=("reload_b", "reload_a")[i], before=spans[0], after=spans[1])
-                    print("pacing_groups", json.dumps(fields), file=log)
+            self.write(cell, cell == self.on, group_views=values)
 
         a = [2]*10 + [9, -1]
         b = [3]*10 + [9, -1]
@@ -573,7 +632,7 @@ class PairedCells(unittest.TestCase):
             with self.subTest(reason=reason):
                 write(self.off, records)
                 row = self.result()["windows"]["reload_a"]
-                self.assertEqual((row["path_verdict"], row["timing_verdict"]), ("INVALID", "PASS"))
+                self.assertEqual(row["path_verdict"], "INVALID")
                 self.assertIn(reason, row["reason"])
 
     def test_retirement_correlates_every_source_and_physical_release(self):
@@ -631,8 +690,7 @@ class PairedCells(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unbracketed source event"):
             checker.reload_retirement(phase, receipt, groups, rows + [event(checker.RELEASE, 1650, batch_id=7, source_group=7)])
 
-    def write_retirements(self, cell, tail=False):
-        self.write(cell, cell == self.on)
+    def add_retirements(self, cell, windows, tail, group_views):
         log = cell / "reloadstall.log"
         if tail:
             lines = log.read_text().splitlines()
@@ -643,12 +701,17 @@ class PairedCells(unittest.TestCase):
                         record.update(wire_end_us=140000, refresh_settled_us=150000)
                         lines[idx] = "pacing_reload " + json.dumps(record)
             log.write_text("\n".join(lines) + "\n")
-        with log.open("a") as out, (cell / "daemon.log").open("w") as daemon:
-            for i, w in enumerate(self.windows[1:3]):
+        with log.open("a") as out, (cell / "daemon.log").open("a") as daemon:
+            for i, w in enumerate(windows[1:3]):
                 start, end = w["start_us"], w["end_us"]
                 old, dest, op, batch = i+1, i+2, i+11, i+21
-                print("pacing_groups", json.dumps(dict(phase=w["phase"], before=[old]*10+[8,-1],
-                                                      after=[dest]*10+[8,-1])), file=out)
+                if group_views is None:
+                    before, after = [old]*10+[8,-1], [dest]*10+[8,-1]
+                elif i < len(group_views):
+                    before, after = group_views[i]
+                    old, dest = before[0], after[0]
+                if group_views is None or i < len(group_views):
+                    print("pacing_groups", json.dumps(dict(phase=w["phase"], before=before, after=after)), file=out)
                 receipt = dict(phase=w["phase"], before=[start-1, start+99999, start-1],
                                after=[end,end+100000,end], observed_us=end, operation_id=op)
                 print("pacing_retirement", json.dumps(receipt), file=out)
@@ -677,7 +740,7 @@ class PairedCells(unittest.TestCase):
         for s in self.samples[9:13]:
             s["arrived_us"] = 240000  # 60 ms wait after wire and refresh, before OLD release.
         for cell in (self.on, self.off):
-            self.write_retirements(cell, tail=True)
+            self.write(cell, cell == self.on, tail=True)
         row = self.result()["windows"]["reload_b"]
         wire = row["on"]["reload"]
         self.assertEqual((wire["wire_end_us"], wire["refresh_settled_us"], row["on"]["retirement"]["observed_us"]),
@@ -689,7 +752,7 @@ class PairedCells(unittest.TestCase):
 
     def test_both_reload_retirements_use_raw_daemon_epochs(self):
         for cell in (self.on,self.off):
-            self.write_retirements(cell)
+            self.write(cell, cell == self.on)
         result = self.result()
         self.assertEqual(result["verdict"], "PASS", result)
         for i, phase in enumerate(("reload_b", "reload_a")):
