@@ -3247,6 +3247,7 @@ impl RibManager {
                             member.peer,
                             source,
                             destination,
+                            true,
                         );
                         manager.clear_policy_filtered_routes_for_peer(member.peer);
                         manager.apply_clean_policy_transition_counters(member.peer, &inventory);
@@ -7988,7 +7989,7 @@ impl RibManager {
                 );
                 self.pending_extra_withdraws.insert(peer, extras);
             }
-            self.commit_clean_policy_transition_member(peer, source, destination);
+            self.commit_clean_policy_transition_member(peer, source, destination, false);
             receipt.membership_moves += 1;
             if lagging.contains(&peer) {
                 // Re-flag into the destination's dirty set (the leave

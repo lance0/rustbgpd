@@ -242,6 +242,9 @@ pub(super) struct DetachedDestination {
     group: OptionalGroupRetirement,
     pub(super) interned_policy: Option<rustbgpd_policy::PolicyChain>,
     withdrawn: BTreeSet<(Prefix, u32)>,
+    /// The emptied source group of a committed clean transition, not a
+    /// memberless destination. A later policy transaction finishes it first.
+    transition_source: bool,
 }
 
 enum FirstGroupPhase {
@@ -565,6 +568,21 @@ impl RibManager {
         self.optional_destination_retirement.is_some()
     }
 
+    /// Whether a slot retirement orders primary intake. A retiring transition
+    /// source does not: no later writer can rebuild it, and a policy command
+    /// that needs the slot finishes it first
+    /// ([`Self::finish_transition_source_retirement`]).
+    pub(super) fn optional_retirement_orders_intake(&self) -> bool {
+        self.optional_destination_retirement
+            .as_ref()
+            .is_some_and(|owner| {
+                !owner
+                    .detached
+                    .as_ref()
+                    .is_some_and(|detached| detached.transition_source)
+            })
+    }
+
     /// Charge all retained structures to the same physical page. Completing
     /// this page only releases the slot; another turn starts the next build.
     pub(super) fn advance_optional_destination_retirement(&mut self) -> usize {
@@ -740,8 +758,101 @@ impl RibManager {
                     self.take_optional_registry_chain(gid)
                 },
                 withdrawn,
+                transition_source: false,
             }),
         }));
+    }
+
+    /// Hand the source group a clean transition just emptied to the slot's
+    /// paged retirement, after its logical removal: the table leaves
+    /// `group_ribs` and its hold ledger here, so no reader can reach it.
+    /// The commit installs the adopted destination's inventory in the same
+    /// owner, which retires that first. Refuses, leaving the group in place
+    /// for synchronous retirement, when the owner cannot take it.
+    pub(super) fn detach_transition_source(
+        &mut self,
+        gid: usize,
+    ) -> Result<(), PacedFallbackCause> {
+        let group = self.group_ribs.get(&gid).expect("emptied source group");
+        debug_assert!(group.members.is_empty());
+        if !group.retires_in_pages() {
+            return Err(PacedFallbackCause::IneligibleShape);
+        }
+        if self.first_group_build.is_some()
+            || self
+                .optional_destination_retirement
+                .as_ref()
+                .is_some_and(|owner| owner.detached.is_some())
+        {
+            return Err(PacedFallbackCause::SlotBusy);
+        }
+        let table = self.group_ribs.remove(&gid).expect("checked above");
+        let withdrawn = self
+            .hold_exempt_withdrawn
+            .remove(&super::HoldWithdrawOwner::Group(gid))
+            .unwrap_or_default();
+        let detached = DetachedDestination {
+            gid,
+            group: OptionalGroupRetirement::with_refusal(table, None),
+            // Registry reclamation moves the chain payload here once unused.
+            interned_policy: None,
+            withdrawn,
+            transition_source: true,
+        };
+        match &mut self.optional_destination_retirement {
+            Some(owner) => owner.detached = Some(detached),
+            slot @ None => {
+                *slot = Some(Box::new(OptionalDestinationRetirement {
+                    inventory: OptionalInventoryRetirement::default(),
+                    detached: Some(detached),
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    /// A policy transaction about to need the build slot finishes a retiring
+    /// transition source first, in this turn, rather than refusing or
+    /// falling back to a one-turn path.
+    pub(super) fn finish_transition_source_retirement(&mut self, peer: PeerId) {
+        if !self
+            .optional_destination_retirement
+            .as_ref()
+            .and_then(|owner| owner.detached.as_ref())
+            .is_some_and(|detached| detached.transition_source)
+        {
+            return;
+        }
+        self.note_paced_fallback(
+            PacedJob::SourceRetirement,
+            PacedFallbackCause::CleanTransition,
+            peer,
+        );
+        // The retirement the fence used to run, with the same readiness
+        // service: an owned lane, a checkpoint between pages and the
+        // executor handoff.
+        let started = std::time::Instant::now();
+        super::with_executor_handoff(|| {
+            self.with_replacement_readiness(|manager| {
+                while manager.optional_destination_retirement_active() {
+                    manager.advance_optional_destination_retirement();
+                    manager.replacement_checkpoint_at("source_retirement", false);
+                }
+            });
+        });
+        // Work this command owed once, not sustained primary input: the
+        // prestage slice's starvation bound does not count it.
+        self.source_drain_credit += started.elapsed();
+    }
+
+    #[cfg(test)]
+    pub(super) fn transition_source_retiring(&self) -> Option<usize> {
+        self.optional_destination_retirement
+            .as_ref()?
+            .detached
+            .as_ref()
+            .filter(|detached| detached.transition_source)
+            .map(|detached| detached.gid)
     }
 
     fn prepare_source_is_current(&self, job: &FirstGroupBuild) -> bool {
@@ -1076,6 +1187,7 @@ impl RibManager {
                     group: OptionalGroupRetirement::with_refusal(unused.table, None),
                     interned_policy: None,
                     withdrawn: BTreeSet::new(),
+                    transition_source: false,
                 }),
             }));
             return;

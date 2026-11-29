@@ -508,6 +508,59 @@ continue to count every pending peer. A content-equal single-peer replacement
 that leaves the peer's update-group membership unchanged is a no-op; an
 ungrouped peer no longer takes a full resync for it.
 
+**Amended:** 2026-11-29 — `CommitMembers` commits batches of eight members
+(`COMMIT_MEMBERS_PER_POLL`) repeatedly until the poll's 25 ms flush budget is
+spent, checking the budget only between batches. One poll therefore commits
+many batches, and the terminal poll also runs the commit tail. Section 3's
+"at most eight members per poll" and the matching lines in the evidence review
+and consequences describe the design before this stride.
+
+The old source group's physical retirement now happens after the fence. The
+last member's leave still removes the source logically inside the terminal
+commit: its update-group entry, membership and hold-exempt ledger go before the
+reply, so no reader, refresh, departure or registration can reach the table.
+The emptied table then passes to the build slot's paged retirement, the owner
+that already retires the adopted destination's prestaged inventory, which
+retires one slot with its prefix-index entry per unit, 1,024 units per turn,
+after queued updates and with the slot owner's existing starvation bound. A
+shape that owner cannot page (per-client-best, VPN or EVPN staging, denial or
+OTC residue) or an occupied slot keeps the synchronous retirement and counts
+`bgp_rib_paced_fallback_total{job="source_retirement"}` with cause
+`ineligible_shape` or `slot_busy`. Primary intake does not order commands
+behind a retiring transition source: no later writer can rebuild that table.
+It still orders them behind a pending writer or any other slot retirement, and
+a command never passes an older retained one. An export-policy command that
+reaches the actor while a source is still retiring (a destination preparation,
+clean cohort, authoritative or paced batch, or rollback restore) finishes the
+retirement first, in its own turn, with cause `clean_transition`. That turn
+costs at most what the fence used to, and the command is neither retained
+until the pages end nor refused the build slot. The drain keeps the readiness
+service the fenced retirement had: it owns the readiness lane, checkpoints
+between pages and hands the executor off. It is one-time work the command
+owes, not sustained primary input, so it does not count toward the prestage
+slice's starvation bound, and the next turn still serves queued primary input
+first. The one-turn authoritative
+batch keeps its synchronous retirement, because the batch's next cohort needs
+the build slot in the same turn. The paced reload build's completion also
+still retires its whole source in one turn, uncounted; that path is unchanged
+here.
+
+The destination's RFC 7947 control index is now built by the unfenced
+prestaged inventory walk whenever an rs-control peer is configured. From the
+walk's first slice, every destination write records its key in the walk's key
+log: the staged-table commit (`apply_delta`) and the tag-only source-control
+commit (`commit_rs_transitions`) are the only writers of the rows and source
+attributes the index reads, and the exception lane and fallback lists that also
+feed it exist only on per-client-best groups, which never take a prestaged
+inventory. The fenced take re-indexes exactly the logged keys and marks the
+index exact, so the first rs-control member installs it instead of indexing the
+whole table inside the commit. A later table or source-control write, a
+retirement of the prestage and any clear of the index withdraw the mark; a
+member's leave clears the index whenever no rs-control member remains, even
+when the cohort had none to consume the mark. The first rs-control member then
+builds the index in the fence as before. A fallback after the take discards
+the memberless destination with its index.
+
 ## Context
 
 A live policy reload can move hundreds of route-reflector or route-server

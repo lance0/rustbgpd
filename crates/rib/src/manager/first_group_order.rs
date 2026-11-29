@@ -60,7 +60,7 @@ impl RibManager {
     pub(super) fn seal_behind_retained_session_end(&mut self) -> bool {
         let seal = self.session_end_retained()
             && (self.first_group_pending_writer().is_some()
-                || self.optional_destination_retirement_active());
+                || self.optional_retirement_orders_intake());
         if seal {
             self.seal_first_group_commit_frontier();
         }
@@ -96,7 +96,7 @@ impl RibManager {
     pub(super) fn first_group_replay_due(&self) -> bool {
         (!self.first_group_deferred_intents.is_empty() || self.first_group_general_head.is_some())
             && self.first_group_pending_writer().is_none()
-            && !self.optional_destination_retirement_active()
+            && !self.optional_retirement_orders_intake()
     }
 
     /// The actor serves these before accepting new primary work, honoring its
@@ -116,7 +116,7 @@ impl RibManager {
     /// A hold leaves the complete original envelope at head.
     pub(super) fn first_group_intake(&self, message: &RibUpdate) -> Intake {
         let writer = self.first_group_pending_writer().map(operation);
-        let retiring_optional = self.optional_destination_retirement_active();
+        let retiring_optional = self.optional_retirement_orders_intake();
         if writer.is_none() && !retiring_optional {
             return Intake::Apply;
         }

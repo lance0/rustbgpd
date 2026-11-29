@@ -753,7 +753,9 @@ pub(in crate::manager) struct GroupRibOut {
     /// Staged keys where an rs-control member's wire slot
     /// ([`Self::adv_entry_post_backstop_for`]) may differ from `adv(m)`: a
     /// winner or lane entry with a suppression-form community, or a
-    /// fallback list. Maintained only while `rs_members` is non-empty.
+    /// fallback list. Maintained while `rs_members` is non-empty; a prestaged
+    /// walk also builds it for a memberless destination (see
+    /// [`Self::rs_index_current`]).
     rs_tagged: PolicyRows<(Prefix, u32), RsTargets>,
     /// [`Self::rs_tagged`] keys by the ASN their targets name, so seeding a
     /// joining member resolves only the keys that can name it.
@@ -764,6 +766,12 @@ pub(in crate::manager) struct GroupRibOut {
     /// its wire slots and `adv(m)` over `rs_tagged`: the correction the O(1)
     /// count synthesis adds for that member.
     rs_count_adjust: AddrMap<PeerId, [i64; 2]>,
+    /// The control index of a memberless destination was built by the
+    /// unfenced prestaged inventory walk and re-indexed for every logged key
+    /// at the fenced take, so it is exact and the first rs-control member
+    /// need not rebuild it. Any later table or source-control write clears
+    /// it; so does a fallback or discard of the prestage.
+    rs_index_current: bool,
     /// ADR-0126 Decision 4 count residue: per-winner-source lane-entry
     /// counts `[v4, v6]` — how many lane entries currently substitute
     /// for member m (m receives the runner-up exactly where it sourced
@@ -901,6 +909,8 @@ impl GroupRibOut {
 
     fn retire_with(&mut self, checkpoint: &mut impl FnMut()) {
         use crate::adj_rib_out::release_hash_map;
+        #[cfg(test)]
+        super::slice_timing::record_work("group_table_retired_rows", self.table.len());
         self.table.retire_with(checkpoint);
         release_hash_map(&mut self.evpn_inputs, checkpoint);
         release_hash_map(&mut self.evpn_policy_denied, checkpoint);
@@ -1010,6 +1020,7 @@ impl GroupRibOut {
             per_client_best,
             inventory_log: None,
             cohort_writes: None,
+            rs_index_current: false,
         }
     }
 
@@ -1210,6 +1221,7 @@ impl GroupRibOut {
     /// source-count and next-hop-override residue in sync.
     fn apply_delta(&mut self, delta: &GroupDelta) {
         let key = (delta.prefix, delta.path_id);
+        self.rs_index_current = false;
         if let Some(log) = &mut self.inventory_log {
             log.insert(key, ());
         }
@@ -1323,6 +1335,11 @@ impl GroupRibOut {
     fn rs_targets(&self, key: (Prefix, u32)) -> Option<RsTargets> {
         #[cfg(test)]
         super::slice_timing::record_work("pcb_rs_index_keys", 1);
+        self.rs_targets_uncounted(key)
+    }
+
+    /// [`Self::rs_targets`] without the test work tally, for test-only checks.
+    fn rs_targets_uncounted(&self, key: (Prefix, u32)) -> Option<RsTargets> {
         self.table.get(&key.0, key.1)?;
         let (communities, large) = self.source_control(key);
         let fallback = key.1 == 0 && self.rs_fallback.contains_key(&key.0);
@@ -1370,6 +1387,8 @@ impl GroupRibOut {
     /// Retire the control index, one checkpoint per entry: at a full-table
     /// tagging it is as large as the table.
     fn clear_rs_index(&mut self, checkpoint: &mut impl FnMut()) {
+        // An empty index is exact for no table with a tagged row.
+        self.rs_index_current = false;
         self.rs_tagged.release(checkpoint);
         self.rs_named
             .release_with(checkpoint, |(_, mut keys), checkpoint| {
@@ -1544,7 +1563,16 @@ impl GroupRibOut {
         if self.rs_members.get(&member) == Some(&rs_control) {
             return;
         }
-        if self.rs_members.is_empty() {
+        // A prestaged destination's index is already exact (see
+        // `rs_index_current`); otherwise the first member indexes the table.
+        if self.rs_members.is_empty() && std::mem::take(&mut self.rs_index_current) {
+            #[cfg(test)]
+            assert_eq!(
+                self.rs_index_rows(),
+                self.fresh_rs_index_rows(),
+                "a prestaged control index must equal a fresh build"
+            );
+        } else if self.rs_members.is_empty() {
             self.clear_rs_index(checkpoint);
             let keys: Vec<(Prefix, u32)> = self
                 .table
@@ -1615,6 +1643,110 @@ impl GroupRibOut {
         if self.rs_members.is_empty() {
             self.clear_rs_index(checkpoint);
         }
+    }
+
+    /// Index `slots` of a memberless destination's table during the
+    /// unfenced prestaged inventory walk. The walk's key log covers every
+    /// later write, and the fenced take re-indexes those keys.
+    pub(super) fn index_prestaged_rs_slots(
+        &mut self,
+        slots: std::ops::Range<usize>,
+        checkpoint: &mut impl FnMut(),
+    ) {
+        debug_assert!(self.members.is_empty() && self.rs_members.is_empty());
+        for slot in slots {
+            checkpoint();
+            let Some(route) = self.table.unicast_slot(slot) else {
+                continue;
+            };
+            let key = (route.prefix, route.path_id);
+            let targets = self.rs_targets(key);
+            self.set_rs_targets(key, targets);
+        }
+    }
+
+    /// Start a prestaged walk's control index from empty.
+    pub(super) fn begin_prestaged_rs_index(&mut self, checkpoint: &mut impl FnMut()) {
+        self.rs_index_current = false;
+        self.clear_rs_index(checkpoint);
+    }
+
+    /// Re-index the keys logged since the walk began and mark the index
+    /// exact for the first rs-control member. Only the fenced take calls this.
+    pub(super) fn seal_prestaged_rs_index(
+        &mut self,
+        logged: &[(Prefix, u32)],
+        checkpoint: &mut impl FnMut(),
+    ) {
+        debug_assert!(self.members.is_empty() && self.rs_members.is_empty());
+        self.reindex_rs_keys(logged, checkpoint);
+        self.rs_index_current = true;
+    }
+
+    /// Whether the slot's paged retirement
+    /// ([`OptionalGroupRetirement::retire_page`]) can take this memberless
+    /// table: single-best plain unicast with no denial or OTC residue.
+    pub(in crate::manager) fn retires_in_pages(&self) -> bool {
+        !self.per_client_best
+            && !self.stages_vpn()
+            && !self.owns_evpn_routes()
+            && self.otc_blocked.is_empty()
+            && self.policy_filtered.is_empty()
+    }
+
+    /// Withdraw a prestaged control index's claim to be exact.
+    pub(in crate::manager) fn invalidate_prestaged_rs_index(&mut self) {
+        self.rs_index_current = false;
+    }
+
+    #[cfg(test)]
+    pub(in crate::manager) fn prestaged_rs_index_current(&self) -> bool {
+        self.rs_index_current
+    }
+
+    /// The control index as `(key, named ASNs, announce-to-none)` rows in key
+    /// order, after checking that both lookup indexes agree with it.
+    #[cfg(test)]
+    pub(in crate::manager) fn rs_index_rows(&self) -> Vec<((Prefix, u32), Vec<u32>, bool)> {
+        let mut rows: Vec<_> = self
+            .rs_tagged
+            .iter()
+            .map(|(key, targets)| (*key, targets.asns.to_vec(), targets.all))
+            .collect();
+        rows.sort_by_key(|row| row.0);
+        let mut named: Vec<(u32, (Prefix, u32))> = self
+            .rs_named
+            .iter()
+            .flat_map(|(asn, keys)| keys.keys().map(|key| (*asn, *key)).collect::<Vec<_>>())
+            .collect();
+        named.sort_unstable();
+        let mut expected: Vec<_> = rows
+            .iter()
+            .flat_map(|(key, asns, _)| asns.iter().map(|asn| (*asn, *key)))
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(named, expected, "rs_named disagrees with rs_tagged");
+        let mut all: Vec<_> = self.rs_all.keys().copied().collect();
+        all.sort_unstable();
+        let expected: Vec<_> = rows.iter().filter(|row| row.2).map(|row| row.0).collect();
+        assert_eq!(all, expected, "rs_all disagrees with rs_tagged");
+        rows
+    }
+
+    /// The rows a first-member build of the current table would index.
+    #[cfg(test)]
+    pub(in crate::manager) fn fresh_rs_index_rows(&self) -> Vec<((Prefix, u32), Vec<u32>, bool)> {
+        let mut rows: Vec<_> = self
+            .table
+            .iter()
+            .filter_map(|route| {
+                let key = (route.prefix, route.path_id);
+                self.rs_targets_uncounted(key)
+                    .map(|targets| (key, targets.asns.to_vec(), targets.all))
+            })
+            .collect();
+        rows.sort_by_key(|row| row.0);
+        rows
     }
 
     /// Whether any member enforces RFC 7947 control communities.
@@ -1719,6 +1851,7 @@ impl GroupRibOut {
         for transition in transitions {
             checkpoint();
             let key = (transition.prefix, transition.path_id);
+            self.rs_index_current = false;
             if let Some(log) = &mut self.inventory_log {
                 log.insert(key, ());
             }
@@ -4805,6 +4938,14 @@ impl RibManager {
     }
 
     fn leave_group_without_gauge_refresh(&mut self, gid: usize, peer: PeerId) {
+        if self.leave_group_keeping_table(gid, peer) {
+            self.remove_group_with_readiness(gid);
+        }
+    }
+
+    /// Leave `gid` and return whether its table is now memberless. The caller
+    /// owns the empty table's removal.
+    fn leave_group_keeping_table(&mut self, gid: usize, peer: PeerId) -> bool {
         self.forget_peer_frozen_group_locals(peer);
         // A withdrawal the group queued to this member may not have
         // reached it; the member's own hold ledger keeps it for a flap after
@@ -4827,9 +4968,9 @@ impl RibManager {
             );
         }
         if !self.group_ribs.contains_key(&gid) {
-            return;
+            return false;
         }
-        let empty = self.with_staged_group(gid, |group, readiness, live| {
+        self.with_staged_group(gid, |group, readiness, live| {
             let mut checkpoint =
                 || super::checkpoint_with_summary_reader(readiness, None, false, live);
             group.members.remove(&peer);
@@ -4842,10 +4983,7 @@ impl RibManager {
                 super::retire_hash_set(&mut group.vpn_tombstones, &mut checkpoint);
             }
             group.members.is_empty()
-        });
-        if empty {
-            self.remove_group_with_readiness(gid);
-        }
+        })
     }
 
     fn remove_group_with_readiness(&mut self, gid: usize) {

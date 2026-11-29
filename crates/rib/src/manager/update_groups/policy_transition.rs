@@ -414,6 +414,19 @@ impl RibManager {
                 group.inventory_log = Some(ShardedMap::default());
             }
         }
+        // With any rs-control peer configured, the walk also builds the
+        // memberless destination's control index, so its first rs-control
+        // member does not build it under the fence.
+        if !rs_asns.is_empty() {
+            let readiness = &self.replacement_readiness;
+            if let Some(group) = self.group_ribs.get_mut(&destination)
+                && group.rs_members.is_empty()
+            {
+                group.begin_prestaged_rs_index(&mut || {
+                    crate::manager::checkpoint_with_summary_reader(readiness, None, false, None);
+                });
+            }
+        }
         self.prestaged_inventory = Some(PrestagedTransitionInventory {
             source,
             destination,
@@ -435,11 +448,27 @@ impl RibManager {
         let Some(mut prestaged) = self.prestaged_inventory.take() else {
             return true;
         };
+        let start = prestaged.cursor;
         let Some(complete) = self.walk_prestaged_transition_slice(&mut prestaged) else {
             self.prestaged_inventory = Some(prestaged);
             self.retire_prestaged_transition_inventory();
             return true;
         };
+        if !prestaged.rs_asns.is_empty() {
+            let readiness = &self.replacement_readiness;
+            if let Some(group) = self.group_ribs.get_mut(&prestaged.destination)
+                && group.rs_members.is_empty()
+            {
+                group.index_prestaged_rs_slots(start..prestaged.cursor, &mut || {
+                    crate::manager::checkpoint_with_summary_reader(
+                        readiness,
+                        Some("shared_inventory"),
+                        false,
+                        None,
+                    );
+                });
+            }
+        }
         prestaged.complete = complete;
         self.prestaged_inventory = Some(prestaged);
         complete
@@ -538,9 +567,31 @@ impl RibManager {
         } else {
             PrestagedInventoryOutcome::Unusable
         };
+        // The walk indexed every destination slot; re-index what changed since.
+        let mut rs_logged = (matches!(outcome, PrestagedInventoryOutcome::Ready(..))
+            && !prestaged.rs_asns.is_empty())
+        .then(|| {
+            dirty
+                .iter()
+                .inspect(|_| self.replacement_checkpoint(false))
+                .copied()
+                .collect::<Vec<_>>()
+        });
         crate::manager::retire_hash_set(&mut dirty, &mut || self.replacement_checkpoint(false));
         self.prestaged_inventory = Some(prestaged);
         self.retire_prestaged_transition_inventory();
+        if let Some(logged) = &mut rs_logged {
+            let readiness = &self.replacement_readiness;
+            if let Some(group) = self.group_ribs.get_mut(&destination)
+                && group.members.is_empty()
+                && group.rs_members.is_empty()
+            {
+                group.seal_prestaged_rs_index(logged, &mut || {
+                    crate::manager::checkpoint_with_summary_reader(readiness, None, false, None);
+                });
+            }
+            crate::manager::retire_vec(logged, &mut || self.replacement_checkpoint(false));
+        }
         outcome
     }
 
@@ -779,6 +830,13 @@ impl RibManager {
     /// Drop any prestaged inventory and stop its groups' key logs. Every
     /// path that retires or hands off a prepared destination calls this.
     pub(in crate::manager) fn retire_prestaged_transition_inventory(&mut self) {
+        if let Some(group) = self
+            .prestaged_inventory
+            .as_ref()
+            .and_then(|state| self.group_ribs.get_mut(&state.destination))
+        {
+            group.invalidate_prestaged_rs_index();
+        }
         let OptionalInventoryRetirement {
             inventory, logs, ..
         } = self.take_optional_inventory_retirement();
@@ -1208,8 +1266,28 @@ impl RibManager {
         peer: PeerId,
         source: usize,
         destination: usize,
+        page_source_retirement: bool,
     ) {
-        self.leave_group_without_gauge_refresh(source, peer);
+        // The last member's leave empties the source. A fenced commit pages
+        // its table's retirement after the fence; only its logical removal
+        // happens here. The one-turn batch retires it synchronously.
+        if self.leave_group_keeping_table(source, peer) {
+            let paged = page_source_retirement
+                && match self.detach_transition_source(source) {
+                    Ok(()) => true,
+                    Err(cause) => {
+                        self.note_paced_fallback(
+                            crate::manager::initial_member_replay::PacedJob::SourceRetirement,
+                            cause,
+                            peer,
+                        );
+                        false
+                    }
+                };
+            if !paged {
+                self.remove_group_with_readiness(source);
+            }
+        }
         self.update_groups
             .members
             .insert(peer, GroupMembership::Grouped(destination));

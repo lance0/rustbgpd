@@ -1349,6 +1349,10 @@ pub struct RibManager {
     /// Primary messages still ahead of a prepared first group's commit.
     /// An exhausted frontier keeps later admissions queued until publication.
     first_group_commit_remaining: Option<usize>,
+    /// Time a policy command spent finishing a retiring transition source
+    /// since the prestage branch last looked. That one-time drain does not
+    /// count toward the branch's starvation bound for queued primary input.
+    source_drain_credit: std::time::Duration,
     /// Inert policy requests behind the current preparation, in admission
     /// order. Bounded by the primary channel capacity.
     first_group_deferred_intents: VecDeque<RibUpdate>,
@@ -3509,6 +3513,7 @@ impl RibManager {
             distribution_window_limits: distribution::DistributionWindowLimits::default(),
             expiry_cutoffs: ExpiryCutoffs::default(),
             first_group_commit_remaining: None,
+            source_drain_credit: std::time::Duration::ZERO,
             first_group_deferred_intents: VecDeque::new(),
             first_group_general_head: None,
             parked: parked_primaries::ParkedPrimaries::default(),
@@ -5541,6 +5546,12 @@ impl RibManager {
     /// (primary, general and summary queries) dispatches through here, except
     /// summaries answered from a synchronous replacement's frozen projection.
     fn handle_update(&mut self, update: RibUpdate) {
+        // Intake no longer orders policy commands behind a retiring transition
+        // source; one that may need the build slot finishes it first.
+        if update.actor_turn_kind() == rustbgpd_telemetry::metrics::RibActorTurnKind::OutboundPolicy
+        {
+            self.finish_transition_source_retirement(update.policy_command_peer());
+        }
         if self.release_fences_read(&update) {
             self.release_primary_reads.push_back(update);
             return;
@@ -9095,8 +9106,14 @@ impl RibManager {
             if self.pending_destination_prestage.is_some()
                 || self.optional_destination_retirement_active()
             {
-                let primary_since =
-                    *prestage_primary_since.get_or_insert_with(std::time::Instant::now);
+                let drained = std::mem::take(&mut self.source_drain_credit);
+                let primary_since = match &mut prestage_primary_since {
+                    Some(since) => {
+                        *since += drained;
+                        *since
+                    }
+                    None => *prestage_primary_since.insert(std::time::Instant::now()),
+                };
                 let slice_owed = primary_since.elapsed() >= self.flush_poll_budget
                     && self.pending_route_batches.is_empty();
                 if !slice_owed && self.drain_ready_updates().await {
