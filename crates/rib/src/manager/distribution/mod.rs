@@ -1525,6 +1525,12 @@ impl PendingCleanPolicyTransition {
         manager: &mut RibManager,
     ) -> Result<(), String> {
         manager.with_replacement_readiness_age(self.elapsed(), |manager| {
+        // A destination indexed at the take is no longer about to commit.
+        for gid in self.registry_group_ids() {
+            if let Some(group) = manager.group_ribs.get_mut(&gid) {
+                group.invalidate_prestaged_rs_index();
+            }
+        }
         if let Some(mut phase) = self.phase.take() {
             phase.retire_with(&mut |force| manager.replacement_checkpoint_at("retirement", force));
             drop(phase);

@@ -21326,6 +21326,7 @@ mod distinct_reload_controls;
 mod distinct_reload_scope_receipt;
 mod distinct_reload_work;
 mod optional_eviction_writer;
+mod prestaged_control_index;
 
 /// Removing interest in a refused route must not subtract it from the
 /// remaining route's count. Regaining interest reprobes the refused route.

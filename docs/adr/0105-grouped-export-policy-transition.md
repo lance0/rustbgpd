@@ -532,6 +532,19 @@ first, in its own turn, with cause `clean_transition`, rather than being
 refused the build slot or sent to a one-turn path. The one-turn authoritative
 batch keeps its synchronous retirement.
 
+The destination's RFC 7947 control index is now built by the unfenced
+prestaged inventory walk whenever an rs-control peer is configured. From the
+walk's first slice, every destination write records its key in the walk's key
+log: the staged-table commit (`apply_delta`) and the tag-only source-control
+commit (`commit_rs_transitions`) are the only writers of the rows and source
+attributes the index reads, and the exception lane and fallback lists that also
+feed it exist only on per-client-best groups, which never take a prestaged
+inventory. The fenced take re-indexes exactly the logged keys and marks the
+index exact, so the first rs-control member installs it instead of indexing the
+whole table inside the commit. A later table or source-control write, a
+fallback after the take and any retirement of the prestage withdraw the mark,
+and the first member then builds the index in the fence as before.
+
 ## Context
 
 A live policy reload can move hundreds of route-reflector or route-server
