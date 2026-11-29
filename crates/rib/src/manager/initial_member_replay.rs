@@ -921,8 +921,17 @@ impl RibManager {
         let reference = self.initial_member_replays.resync_in_one_turn;
         #[cfg(not(test))]
         let reference = false;
+        let threshold = self.initial_member_replay_min_routes();
+        let large_live_table = self.loc_rib.len() >= threshold;
+        // A small Loc-RIB can still owe a large admitted table's withdrawals.
+        // A running reconcile can rewind even after its admitted set shrinks.
         if reference
-            || self.loc_rib.len() < self.initial_member_replay_min_routes()
+            || (!live
+                && !large_live_table
+                && self
+                    .pending_group_admitted
+                    .get(&peer)
+                    .is_none_or(|proof| proof.len() < threshold))
             || self.owed_row_evicted.contains(&peer)
             || self.held_rebuilds.iter().any(|peers| peers.contains(&peer))
             || record.selection_initial_pending
@@ -972,7 +981,9 @@ impl RibManager {
         } else {
             return Ok(gid);
         };
-        Err(Some(cause))
+        // Below-threshold refusals have always been uncounted. Only eligible
+        // members with large retained proofs switch to a paced reconcile.
+        Err(large_live_table.then_some(cause))
     }
 
     /// The resync tick's unit for dirty `peer`. An eligible grouped member
