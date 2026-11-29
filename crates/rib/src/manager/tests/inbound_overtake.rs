@@ -924,6 +924,76 @@ async fn source_departure_terminal_event_covers_sync_and_paced_disposal() {
     }
 }
 
+/// Keep a disjoint UPDATE ready at every physical actor poll. A broken
+/// scheduler must hit the explicit poll bound even if it keeps accepting work.
+#[tokio::test(start_paused = true)]
+async fn source_departure_finishes_with_sustained_ingest_at_every_poll() {
+    use std::cell::Cell;
+    use std::future::{Future, poll_fn};
+    const ROWS: u32 = 2048;
+    const STREAM: u32 = 100_000;
+    const POLL_LIMIT: u32 = 256;
+    thread_local! {
+        static FINISHED: Cell<bool> = const { Cell::new(false) };
+        static OVERLAPPED: Cell<bool> = const { Cell::new(false) };
+    }
+    let (tx, mut manager, _, wires) = wired_fleet(1, 8);
+    manager.handle_update(rows(source(0), 0, ROWS));
+    drain_route_chunks(&mut manager);
+    manager.handle_update(down(source(0)));
+    assert!(manager.source_departure.is_some());
+    FINISHED.set(false);
+    OVERLAPPED.set(false);
+    manager.actor_turn_check = Some(|m| {
+        if m.source_departure.is_none() {
+            FINISHED.set(true);
+        } else if m.loc_rib.get(&Prefix::V4(prefix(STREAM))).is_some() {
+            OVERLAPPED.set(true);
+        }
+    });
+    let mut actor = Box::pin(manager.run_actor());
+    let mut producer = Some(tx);
+    let mut polls = 0;
+    let manager = poll_fn(|cx| {
+        if FINISHED.get() {
+            producer.take();
+        } else {
+            assert!(
+                polls < POLL_LIMIT,
+                "source still owns the RIB after {polls} polls"
+            );
+            producer
+                .as_ref()
+                .unwrap()
+                .try_send(rows(OTHER, STREAM + polls, 1))
+                .unwrap();
+            polls += 1;
+        }
+        actor.as_mut().poll(cx)
+    })
+    .await;
+    assert!(OVERLAPPED.get());
+    assert_eq!(manager.loc_rib.len(), polls as usize);
+    assert!(manager.source_departure.is_none());
+    tokio::task::yield_now().await;
+    let expected: BTreeSet<_> = (0..ROWS)
+        .map(|i| format!("W {:?}", Prefix::V4(prefix(i))))
+        .collect();
+    for wire in wires {
+        let wire = wire.lock().unwrap();
+        let withdrawals: Vec<_> = wire
+            .iter()
+            .filter(|row| row.starts_with("W "))
+            .cloned()
+            .collect();
+        assert_eq!(withdrawals.len(), ROWS as usize);
+        assert_eq!(withdrawals.into_iter().collect::<BTreeSet<_>>(), expected);
+    }
+    eprintln!(
+        "source departure completed under continuous ingest in {polls}/{POLL_LIMIT} physical polls"
+    );
+}
+
 /// A sparse physical slab also earns service for a disjoint UPDATE behind
 /// a session end. There are no receiver-keys to earn this overtake.
 #[tokio::test(start_paused = true)]

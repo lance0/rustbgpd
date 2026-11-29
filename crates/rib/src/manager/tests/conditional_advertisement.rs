@@ -85,7 +85,7 @@ fn definition(
     }
 }
 
-fn absent_if(settle: Duration) -> ConditionalAdvertisement {
+pub(super) fn absent_if(settle: Duration) -> ConditionalAdvertisement {
     definition(ConditionalAdvertiseIf::Absent, None, settle)
 }
 

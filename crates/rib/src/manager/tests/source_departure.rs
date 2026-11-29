@@ -1,5 +1,7 @@
 //! Source loss through the actor FIFO, including its actual executor poll boundaries.
 
+mod eligibility;
+
 use std::cell::Cell;
 use std::future::{Future, poll_fn};
 
@@ -575,6 +577,17 @@ async fn grouped_source_departure_bounds_input_visits_through_exact_delivery() {
 #[tokio::test(start_paused = true)]
 async fn grouped_source_departure_yields_to_an_unrelated_update() {
     check_sizes(Shape::Grouped).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn paged_source_departure_delivers_the_exact_private_rs_and_mixed_receiver_tables() {
+    for shape in [Shape::Private, Shape::RsControl, Shape::Mixed] {
+        let counts = Box::pin(departure(shape, 8, 2048, ProbeArrival::Prequeued)).await;
+        assert_eq!(
+            counts.max_input,
+            [crate::manager::ROUTES_RECEIVED_CHUNK_SIZE; 2]
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1171,6 +1184,15 @@ fn collect_table(receiver: &mut mpsc::Receiver<OutboundRouteUpdate>) -> BTreeMap
 
 #[tokio::test(start_paused = true)]
 async fn refresh_between_departures_sees_reselected_routes_and_reconnect_owns_its_initial_table() {
+    Box::pin(check_mid_departure_reconnect(false)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn source_departure_reconnect_during_add_path_slot_selection_gets_the_surviving_table() {
+    Box::pin(check_mid_departure_reconnect(true)).await;
+}
+
+async fn check_mid_departure_reconnect(during_slots: bool) {
     use rustbgpd_policy::{Policy, PolicyAction, PolicyChain};
 
     let (tx, rx) = mpsc::channel(16);
@@ -1222,18 +1244,18 @@ async fn refresh_between_departures_sees_reselected_routes_and_reconnect_owns_it
         manager.handle_update(test_routes_received(peer_v4(addr), announcements));
         drain_route_chunks(&mut manager);
     }
+    // The newer, less preferred sibling is in the first physical page to
+    // retire. The original winner for this prefix is in the last one.
+    let mut sibling = tagged(SOURCE, 0, 50);
+    sibling.path_id = 7;
+    manager.handle_update(test_routes_received(peer_v4(SOURCE), vec![sibling]));
+    drain_route_chunks(&mut manager);
     let table = collect_table(&mut receiver);
     assert_eq!(table.len(), usize::try_from(source_rows + 2).unwrap());
     assert!((0..source_rows).all(|i| table[&Prefix::V4(prefix(i))] == peer_v4(SOURCE)));
 
     manager.handle_update(down(SOURCE));
-    // Queue refresh and session replacement after some trie keys have moved
-    // into the sorted conflict inventory, with other keys still in the trie.
-    while manager.retired_source_prefixes() == 0 {
-        assert!(manager.source_departure.is_some());
-        manager.poll_source_departure_turn();
-    }
-    assert!(manager.retired_source_prefixes() < source_rows as usize);
+    advance_to_reconnect(&mut manager, source_rows, during_slots);
     tx.try_send(RibUpdate::RouteRefreshRequest {
         peer,
         session_id: 1,
@@ -1270,6 +1292,31 @@ async fn refresh_between_departures_sees_reselected_routes_and_reconnect_owns_it
     assert_eq!(end.loc_rib.len(), 1);
     assert!(end.source_departure.is_none());
     assert_refresh_then_reconnect(&mut receiver, &mut rejoined, table, source_rows);
+}
+
+/// Cross either one source-slot page or part of the subsequent conflict-index
+/// retirement before admitting the reconnect on the primary FIFO.
+fn advance_to_reconnect(manager: &mut RibManager, source_rows: u32, during_slots: bool) {
+    if during_slots {
+        manager.poll_source_departure_turn();
+        assert_eq!(manager.retired_source_prefixes(), 0);
+        assert!(
+            manager
+                .loc_rib
+                .get(&Prefix::V4(prefix(source_rows - 1)))
+                .is_none()
+        );
+        assert_eq!(
+            manager.loc_rib.get(&Prefix::V4(prefix(0))).unwrap().peer,
+            peer_v4(SOURCE)
+        );
+    } else {
+        while manager.retired_source_prefixes() == 0 {
+            assert!(manager.source_departure.is_some());
+            manager.poll_source_departure_turn();
+        }
+        assert!(manager.retired_source_prefixes() < source_rows as usize);
+    }
 }
 
 fn assert_refresh_then_reconnect(

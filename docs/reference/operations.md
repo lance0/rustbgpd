@@ -2178,6 +2178,15 @@ deferral), nor a reload batch that leaves every member's policy unchanged. A
 selection-held session is excluded even when it is sent locally injected
 routes that are exempt from the hold.
 
+For `source_departure`, a non-GR source with more than 1,024 physical unicast
+slots normally retires its input in pages. `slot_busy` means another
+departure owns the cursor. `selection_release` means selection deferral may
+hold a family, and `prefix_limit` means an outbound prefix limit is
+configured. `ineligible_shape` covers other route families (including
+retained EVPN, VPN or labeled storage), configured conditional advertisements,
+or enabled FlowSpec validation. These causes count synchronous input
+selection. Receiver delivery can still run in pages.
+
 | `job` | Paced work |
 |-------|------------|
 | `first_group_build` | A cold group's first table, including export-policy groups |
