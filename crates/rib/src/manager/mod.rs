@@ -5541,6 +5541,12 @@ impl RibManager {
     /// (primary, general and summary queries) dispatches through here, except
     /// summaries answered from a synchronous replacement's frozen projection.
     fn handle_update(&mut self, update: RibUpdate) {
+        // Intake no longer orders policy commands behind a retiring transition
+        // source; one that may need the build slot finishes it first.
+        if update.actor_turn_kind() == rustbgpd_telemetry::metrics::RibActorTurnKind::OutboundPolicy
+        {
+            self.finish_transition_source_retirement(update.policy_command_peer());
+        }
         if self.release_fences_read(&update) {
             self.release_primary_reads.push_back(update);
             return;

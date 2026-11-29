@@ -6671,8 +6671,6 @@ impl RibManager {
                 prestage.retire_with(&mut || checkpoint());
                 manager.replacement_checkpoint(true);
             }
-            // The commit hands its emptied source to the build slot.
-            manager.finish_transition_source_retirement(replacements[0].peer);
             manager.metrics.set_rib_policy_transition_in_progress(true);
             manager.pending_clean_policy_transition =
                 Some(PendingCleanPolicyTransition::new(replacements, Some(reply)));
@@ -8420,8 +8418,6 @@ impl RibManager {
             return;
         }
         let completed = self.with_replacement_readiness(|manager| {
-            // A destination needs the build slot a retiring source holds.
-            manager.finish_transition_source_retirement(peer);
             let Some((source, destination)) =
                 manager.clean_policy_transition_destination(peer, export_policy)
             else {

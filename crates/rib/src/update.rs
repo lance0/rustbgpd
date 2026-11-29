@@ -4611,6 +4611,24 @@ impl RibUpdate {
         }
     }
 
+    /// The first peer an export-policy command names, for its diagnostics;
+    /// [`PeerId::LOCAL`] when it names none.
+    pub(crate) fn policy_command_peer(&self) -> PeerId {
+        match self {
+            Self::PrepareExportPolicyDestination { peer, .. }
+            | Self::DiscardPreparedExportPolicyDestination { peer, .. }
+            | Self::ReplacePeerExportPolicy { peer, .. } => *peer,
+            Self::ReplacePeerExportPolicies { replacements, .. }
+            | Self::ReplacePeerExportPoliciesAuthoritatively { replacements, .. }
+            | Self::ApplyPacedExportPolicies { replacements, .. }
+            | Self::RestorePeerExportPoliciesAuthoritatively { replacements, .. }
+            | Self::RestorePacedExportPolicies { replacements, .. } => replacements
+                .first()
+                .map_or(PeerId::LOCAL, |replacement| replacement.peer),
+            _ => PeerId::LOCAL,
+        }
+    }
+
     /// The `bgp_rib_actor_turn_duration_seconds` kind of this message.
     ///
     /// Deliberately exhaustive with no wildcard arm: a new variant does not

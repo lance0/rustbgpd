@@ -308,10 +308,6 @@ impl RibManager {
     pub(super) fn accept_authoritative_replacement(&mut self, command: RibUpdate) {
         let accepted = tokio::time::Instant::now();
         let replacements = authoritative_replacements(&command);
-        // A reload build needs the build slot a retiring source holds.
-        if let Some(first) = replacements.first() {
-            self.finish_transition_source_retirement(first.peer);
-        }
         #[cfg(test)]
         let threshold = self.first_group_build_min_routes;
         #[cfg(not(test))]
@@ -570,6 +566,21 @@ impl RibManager {
 
     pub(super) fn optional_destination_retirement_active(&self) -> bool {
         self.optional_destination_retirement.is_some()
+    }
+
+    /// Whether a slot retirement orders primary intake. A retiring transition
+    /// source does not: no later writer can rebuild it, and a policy command
+    /// that needs the slot finishes it first
+    /// ([`Self::finish_transition_source_retirement`]).
+    pub(super) fn optional_retirement_orders_intake(&self) -> bool {
+        self.optional_destination_retirement
+            .as_ref()
+            .is_some_and(|owner| {
+                !owner
+                    .detached
+                    .as_ref()
+                    .is_some_and(|detached| detached.transition_source)
+            })
     }
 
     /// Charge all retained structures to the same physical page. Completing
