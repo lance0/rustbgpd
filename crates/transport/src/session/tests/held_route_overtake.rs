@@ -607,7 +607,37 @@ async fn apply_after_ack(
     }
 }
 
-async fn compare(scenario: Scenario) {
+/// One announcement as `Receiver::read` describes it: `prefix`, path ID,
+/// the AS path after our own AS, and whether it carries the new tag.
+fn announce(prefix: Prefix, path_id: u32, as_path: &[u32], tagged: bool) -> String {
+    let path = AsPath {
+        segments: vec![AsPathSegment::AsSequence(
+            std::iter::once(LOCAL_ASN)
+                .chain(as_path.iter().copied())
+                .collect(),
+        )],
+    };
+    format!("announce {prefix:?}#{path_id} {path:?} tagged={tagged}")
+}
+
+fn withdraw(prefix: Prefix, path_id: u32) -> String {
+    format!("withdraw {prefix:?}#{path_id}")
+}
+
+/// B's and C's AS paths, as `path` builds them with three hops.
+const VIA_B: [u32; 3] = [65_120, 65_121, 65_122];
+const VIA_C: [u32; 3] = [65_130, 65_131, 65_132];
+
+/// What each order must send for the contested prefix after the command,
+/// End-of-RIB included: an order that sends nothing fails here, not only
+/// the comparison between orders.
+struct Expected {
+    ahead: Vec<String>,
+    fifo: Vec<String>,
+    unread: Vec<String>,
+}
+
+async fn compare(scenario: Scenario, expected: Expected) {
     let (ahead_before, ahead_after) = Box::pin(run(scenario, Order::Ahead)).await;
     let (fifo_before, fifo_after) = Box::pin(run(scenario, Order::Fifo)).await;
     let (unread_before, unread_after) = Box::pin(run(scenario, Order::Unread)).await;
@@ -627,6 +657,9 @@ async fn compare(scenario: Scenario) {
         "{scenario:?}\n  before: {:?}\n  ahead:  {ahead:?}\n  fifo:   {fifo:?}\n  unread: {unread:?}",
         about(&fifo_before, prefix)
     );
+    assert_eq!(ahead, expected.ahead, "{scenario:?}: ahead");
+    assert_eq!(fifo, expected.fifo, "{scenario:?}: strict order");
+    assert_eq!(unread, expected.unread, "{scenario:?}: unread input");
     let fifo_final = final_state(fifo_before.iter().chain(&fifo_after));
     assert_eq!(
         final_state(ahead_before.iter().chain(&ahead_after)),
@@ -644,23 +677,46 @@ async fn compare(scenario: Scenario) {
     );
 }
 
+/// A's better held path: going ahead re-exports B's path under the new
+/// policy and withdraws it once A's path lands, as unread input does; strict
+/// order withdraws it first and the policy change sends nothing more.
 #[tokio::test]
 async fn export_policy_ahead_of_a_held_better_path_matches_fifo() {
-    Box::pin(compare(Scenario {
-        command: Command::ExportPolicy,
-        held_is_best: true,
-        add_path: false,
-    }))
+    let p = contested(Command::ExportPolicy);
+    let transient = vec![announce(p, 0, &VIA_B, true), withdraw(p, 0)];
+    Box::pin(compare(
+        Scenario {
+            command: Command::ExportPolicy,
+            held_is_best: true,
+            add_path: false,
+        },
+        Expected {
+            ahead: transient.clone(),
+            fifo: vec![withdraw(p, 0)],
+            unread: transient,
+        },
+    ))
     .await;
 }
 
+/// A's worse held path changes nothing: B's path is re-exported tagged in
+/// every order.
 #[tokio::test]
 async fn export_policy_ahead_of_a_held_worse_path_matches_fifo() {
-    Box::pin(compare(Scenario {
-        command: Command::ExportPolicy,
-        held_is_best: false,
-        add_path: false,
-    }))
+    let p = contested(Command::ExportPolicy);
+    let tagged = vec![announce(p, 0, &VIA_B, true)];
+    Box::pin(compare(
+        Scenario {
+            command: Command::ExportPolicy,
+            held_is_best: false,
+            add_path: false,
+        },
+        Expected {
+            ahead: tagged.clone(),
+            fifo: tagged.clone(),
+            unread: tagged,
+        },
+    ))
     .await;
 }
 
@@ -669,30 +725,66 @@ async fn export_policy_ahead_of_a_held_worse_path_matches_fifo() {
 /// receiver's own two paths, leaves that set unchanged.
 #[tokio::test]
 async fn export_policy_ahead_of_a_held_add_path_entrant_matches_fifo() {
-    Box::pin(compare(Scenario {
-        command: Command::ExportPolicy,
-        held_is_best: true,
-        add_path: true,
-    }))
+    let p = contested(Command::ExportPolicy);
+    let both = vec![announce(p, 1, &VIA_B, true), announce(p, 2, &VIA_C, true)];
+    Box::pin(compare(
+        Scenario {
+            command: Command::ExportPolicy,
+            held_is_best: true,
+            add_path: true,
+        },
+        Expected {
+            ahead: both.clone(),
+            fifo: both.clone(),
+            unread: both,
+        },
+    ))
     .await;
 }
 
+/// A's better held IPv6 path: going ahead sends B's path in the unlocked
+/// table, End-of-RIB, then its withdrawal, as unread input does; strict
+/// order sends End-of-RIB alone.
 #[tokio::test]
 async fn ipv6_unlock_ahead_of_a_held_better_path_matches_fifo() {
-    Box::pin(compare(Scenario {
-        command: Command::Ipv6Unlock,
-        held_is_best: true,
-        add_path: false,
-    }))
+    let p = contested(Command::Ipv6Unlock);
+    let transient = vec![
+        announce(p, 0, &VIA_B, false),
+        "end-of-rib Ipv6".to_owned(),
+        withdraw(p, 0),
+    ];
+    Box::pin(compare(
+        Scenario {
+            command: Command::Ipv6Unlock,
+            held_is_best: true,
+            add_path: false,
+        },
+        Expected {
+            ahead: transient.clone(),
+            fifo: vec!["end-of-rib Ipv6".to_owned()],
+            unread: transient,
+        },
+    ))
     .await;
 }
 
+/// A's worse held IPv6 path: the unlocked table carries B's path, then
+/// End-of-RIB, in every order.
 #[tokio::test]
 async fn ipv6_unlock_ahead_of_a_held_worse_path_matches_fifo() {
-    Box::pin(compare(Scenario {
-        command: Command::Ipv6Unlock,
-        held_is_best: false,
-        add_path: false,
-    }))
+    let p = contested(Command::Ipv6Unlock);
+    let table = vec![announce(p, 0, &VIA_B, false), "end-of-rib Ipv6".to_owned()];
+    Box::pin(compare(
+        Scenario {
+            command: Command::Ipv6Unlock,
+            held_is_best: false,
+            add_path: false,
+        },
+        Expected {
+            ahead: table.clone(),
+            fifo: table.clone(),
+            unread: table,
+        },
+    ))
     .await;
 }
