@@ -1,0 +1,308 @@
+//! Discovery counts physical Loc-RIB probes, including empty buckets.
+use super::*;
+use crate::loc_rib::{REGISTRATION_PAGE_SIZE, REGISTRATION_VISITS};
+use commit_source_retirement::{RS_ASN, commit_fenced, drain_retirement, one_prefix_chain};
+
+fn visits() -> usize {
+    let (buckets, repairs) = REGISTRATION_VISITS.get();
+    buckets + repairs
+}
+
+fn seed(
+    manager: &mut RibManager,
+    receivers: &mut [mpsc::Receiver<OutboundRouteUpdate>],
+    rows: u32,
+) {
+    for first in (1..rows).step_by(128) {
+        let routes = (first..(first + 128).min(rows))
+            .map(|i| make_route_with_lp(overlap_prefix(i), OVERLAP_SOURCE, 100))
+            .collect();
+        churn_fixture_source(manager, routes, vec![]);
+        for rx in &mut *receivers {
+            while rx.try_recv().map(delivered).is_ok() {}
+        }
+    }
+    assert_eq!(manager.loc_rib.len(), rows as usize);
+}
+
+fn counted_turn(turn: impl FnOnce(), max: &mut usize) {
+    let before = visits();
+    turn();
+    let delta = visits() - before;
+    *max = (*max).max(delta);
+    assert!(delta <= REGISTRATION_PAGE_SIZE, "{delta} physical probes");
+}
+
+fn expect_marker(feeds: &mut [mpsc::Receiver<OutboundRouteUpdate>], tag: u32) {
+    for rx in feeds {
+        let update = rx.try_recv().map(delivered).unwrap();
+        assert!(update.unicast_withdrawals().next().is_none());
+        assert_eq!(update.announce.len(), 1);
+        assert_eq!(update.announce[0].prefix, Prefix::V4(fixture_prefix(0)));
+        assert_eq!(update.announce[0].communities(), [tag]);
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn cold_discovery_is_paged_on_prepare_and_fenced_rollback() {
+    let old = one_prefix_chain(0xFDE8_2101);
+    let next = one_prefix_chain(0xFDE8_2102);
+    for members in [8, 32] {
+        for rows in [2048, 4096] {
+            let (mut manager, peers, mut feeds) =
+                direct_clean_transition_fixture(&old, members, 1, None, Some(RS_ASN));
+            seed(&mut manager, &mut feeds, rows);
+            manager.flush_poll_budget = Duration::MAX;
+            let (reply, mut response) = oneshot::channel();
+            let before = visits();
+            manager.begin_destination_prestage(peers[0], Some(&next), reply);
+            let prestage = manager.pending_destination_prestage.as_ref().unwrap();
+            let buffered = prestage.buffered_prefixes();
+            assert_eq!(buffered, 0, "prefixes copied during Prepare admission");
+            assert_eq!(visits(), before);
+            let destination = prestage.destination;
+            assert!(manager.group_ribs[&destination].table.is_empty());
+
+            let mut prepare_max = 0;
+            while manager.pending_destination_prestage.is_some() {
+                counted_turn(|| manager.advance_destination_prestage(), &mut prepare_max);
+            }
+            assert_eq!(response.try_recv().unwrap(), Ok(()));
+            assert!(visits() - before >= rows as usize);
+            assert_eq!(manager.group_ribs[&destination].table.len(), rows as usize);
+
+            let before = visits();
+            commit_fenced(&mut manager, &peers, &next);
+            assert_eq!(
+                visits(),
+                before,
+                "maintained destination needs no discovery"
+            );
+            expect_marker(&mut feeds, 0xFDE8_2102);
+            drain_retirement(&mut manager);
+            let mut rollback = start_clean_transition(&mut manager, &peers, &old);
+            let mut fenced_max = 0;
+            while manager.pending_clean_policy_transition.is_some() {
+                counted_turn(
+                    || {
+                        assert_ne!(step_parked_transition(&mut manager).1, "fallback");
+                    },
+                    &mut fenced_max,
+                );
+            }
+            assert_eq!(
+                rollback.try_recv().unwrap().unwrap(),
+                crate::update::ExportPolicyCohortOutcome::Committed
+            );
+            assert!(visits() - before >= rows as usize);
+            assert_eq!(
+                (prepare_max, fenced_max),
+                (REGISTRATION_PAGE_SIZE, REGISTRATION_PAGE_SIZE)
+            );
+            eprintln!(
+                "members={members} rows={rows} Prepare admission keys={buffered} max physical probes prepare={prepare_max} fenced={fenced_max}"
+            );
+            expect_marker(&mut feeds, 0xFDE8_2101);
+        }
+    }
+}
+
+/// Compare everything either writer emitted in this phase, including path IDs,
+/// source exclusions, next-hop overrides and withdrawals. Packet grouping is free.
+fn compare_exports(
+    feeds: &mut [mpsc::Receiver<OutboundRouteUpdate>],
+    controls: &mut [mpsc::Receiver<OutboundRouteUpdate>],
+    announcements: usize,
+    withdrawals: usize,
+) {
+    let drain = |rx: &mut mpsc::Receiver<OutboundRouteUpdate>| {
+        let mut announced = BTreeMap::new();
+        let mut withdrawn = BTreeSet::new();
+        while let Ok(update) = rx.try_recv().map(delivered) {
+            assert!(update.end_of_rib.is_empty() && update.refresh_markers.is_empty());
+            for key in update.unicast_withdrawals() {
+                assert!(withdrawn.insert(*key));
+            }
+            for (i, row) in update.announce.iter().enumerate() {
+                if update.announce_source_exclusion != Some(row.peer) {
+                    let action = update.next_hop_override.get(i).cloned().flatten();
+                    assert!(
+                        announced
+                            .insert((row.prefix, row.path_id), (row.clone(), action))
+                            .is_none()
+                    );
+                }
+            }
+        }
+        (announced, withdrawn)
+    };
+    for (actual, expected) in feeds.iter_mut().zip(controls) {
+        let (rows, withdrawn) = drain(actual);
+        let (control, removed) = drain(expected);
+        assert_eq!(rows.len(), announcements);
+        assert_eq!(withdrawn.len(), withdrawals);
+        assert_eq!(rows.len(), control.len());
+        assert_eq!(withdrawn, removed);
+        for (key, (row, action)) in rows {
+            let (other, control_action) = &control[&key];
+            assert!(
+                crate::manager::helpers::routes_equal(&row, other),
+                "{key:?}"
+            );
+            assert_eq!(row.peer_router_id, other.peer_router_id);
+            assert_eq!(row.origin_type, other.origin_type);
+            assert_eq!(action.as_ref(), control_action.as_ref());
+        }
+    }
+}
+
+#[test]
+fn edits_behind_discovery_match_synchronous_exports_forward_and_back() {
+    const ROWS: u32 = 2048;
+    let old = community_chain(0xFDE8_2101);
+    let next = community_chain(0xFDE8_2102);
+    let (mut manager, peers, mut feeds) =
+        direct_clean_transition_manager_with_policy(&old, 2, 1, None);
+    let (mut control, members, mut controls) =
+        direct_clean_transition_manager_with_policy(&old, 2, 1, None);
+    seed(&mut manager, &mut feeds, ROWS);
+    seed(&mut control, &mut controls, ROWS);
+    manager.flush_poll_budget = Duration::MAX;
+    let (reply, mut response) = oneshot::channel();
+    manager.begin_destination_prestage(peers[0], Some(&next), reply);
+    manager.advance_destination_prestage();
+    let gid = manager
+        .pending_destination_prestage
+        .as_ref()
+        .unwrap()
+        .destination;
+    let (replaced, withdrawn) = {
+        let mut staged = manager.group_ribs[&gid].table.iter().map(|r| r.prefix);
+        let Prefix::V4(replaced) = staged.next().unwrap() else {
+            unreachable!()
+        };
+        (replaced, staged.next().unwrap())
+    };
+    for actor in [&mut manager, &mut control] {
+        churn_fixture_source(
+            actor,
+            vec![
+                make_route_with_lp(replaced, OVERLAP_SOURCE, 211),
+                make_route_with_lp(overlap_prefix(ROWS), OVERLAP_SOURCE, 312),
+            ],
+            vec![withdrawn],
+        );
+    }
+    compare_exports(&mut feeds, &mut controls, 2, 1);
+    assert_eq!(
+        manager.group_ribs[&gid]
+            .table
+            .get(&Prefix::V4(replaced), 0)
+            .unwrap()
+            .local_pref(),
+        211
+    );
+    assert!(manager.group_ribs[&gid].table.get(&withdrawn, 0).is_none());
+    while manager.pending_destination_prestage.is_some() {
+        manager.advance_destination_prestage();
+    }
+    assert_eq!(response.try_recv().unwrap(), Ok(()));
+    for policy in [&next, &old] {
+        commit_fenced(&mut manager, &peers, policy);
+        control
+            .apply_export_policy_replacements_synchronously(batch_replacements(&members, policy))
+            .unwrap();
+        compare_exports(&mut feeds, &mut controls, ROWS as usize, 0);
+        let gid = manager.grouped_member_of(peers[0]).unwrap();
+        assert_eq!(manager.group_ribs[&gid].members.len(), peers.len());
+        for &peer in &peers {
+            assert_eq!(manager.grouped_member_of(peer), Some(gid));
+        }
+        drain_retirement(&mut manager);
+    }
+}
+
+#[test]
+fn cancelled_or_superseded_discovery_releases_only_its_destination() {
+    let old = community_chain(0xFDE8_2101);
+    let abandoned = community_chain(0xFDE8_2102);
+    let next = community_chain(0xFDE8_2103);
+    for cancel in [true, false] {
+        let (mut manager, peers, mut feeds) =
+            direct_clean_transition_manager_with_policy(&old, 2, 32, None);
+        let (mut control, members, mut controls) =
+            direct_clean_transition_manager_with_policy(&old, 2, 32, None);
+        let (reply, response) = oneshot::channel();
+        manager.begin_destination_prestage(peers[0], Some(&abandoned), reply);
+        let partial = manager
+            .pending_destination_prestage
+            .as_ref()
+            .unwrap()
+            .destination;
+        manager.advance_destination_prestage();
+        assert_eq!(manager.group_ribs[&partial].table.len(), 1);
+        if cancel {
+            drop(response);
+            manager.advance_destination_prestage();
+            assert!(manager.optional_destination_retirement_active());
+            drain_retirement(&mut manager);
+        }
+        commit_fenced(&mut manager, &peers, &next);
+        control
+            .apply_export_policy_replacements_synchronously(batch_replacements(&members, &next))
+            .unwrap();
+        compare_exports(&mut feeds, &mut controls, 32, 0);
+        assert!(!manager.group_ribs.contains_key(&partial));
+        let gid = manager.grouped_member_of(peers[0]).unwrap();
+        assert_eq!(manager.group_ribs[&gid].members.len(), peers.len());
+        assert_eq!(manager.group_ribs[&gid].table.len(), 32);
+    }
+}
+
+#[test]
+fn exhausted_rewind_budget_hands_off_to_paged_retirement_and_fenced_discovery() {
+    use crate::manager::first_group_build::BEHIND_TURNS_BEFORE_SEAL;
+
+    let old = one_prefix_chain(0xFDE8_2101);
+    let next = one_prefix_chain(0xFDE8_2102);
+    let (mut manager, peers, mut feeds) =
+        direct_clean_transition_fixture(&old, 2, 1, None, Some(RS_ASN));
+    seed(&mut manager, &mut feeds, 4096);
+    manager.flush_poll_budget = Duration::MAX;
+    let (reply, mut response) = oneshot::channel();
+    manager.begin_destination_prestage(peers[0], Some(&next), reply);
+    let gid = manager
+        .pending_destination_prestage
+        .as_ref()
+        .unwrap()
+        .destination;
+    manager
+        .loc_rib
+        .set_policy_discovery_rewinds(gid, BEHIND_TURNS_BEFORE_SEAL - 1);
+    while manager.group_ribs[&gid].table.len() <= REGISTRATION_PAGE_SIZE {
+        manager.advance_destination_prestage();
+        assert!(manager.pending_destination_prestage.is_some());
+    }
+    manager
+        .loc_rib
+        .set_policy_discovery_rewinds(gid, BEHIND_TURNS_BEFORE_SEAL);
+    manager.advance_destination_prestage();
+    assert!(
+        response
+            .try_recv()
+            .unwrap()
+            .unwrap_err()
+            .contains("displaced")
+    );
+    assert!(manager.pending_destination_prestage.is_none());
+    assert!(!manager.group_ribs.contains_key(&gid));
+    assert_eq!(
+        manager.advance_optional_destination_retirement(),
+        REGISTRATION_PAGE_SIZE
+    );
+    assert!(manager.optional_destination_retirement_active());
+    drain_retirement(&mut manager);
+    commit_fenced(&mut manager, &peers, &next);
+    expect_marker(&mut feeds, 0xFDE8_2102);
+}
