@@ -182,6 +182,15 @@ pub const FLEET_INGEST_ROUTES: usize = 16_384;
 /// waits for another session's bulk input to be admitted.
 pub const FLEET_BYPASS_ROWS: usize = 16;
 
+/// Whether `rows` fit the small-message width of [`FLEET_BYPASS_ROWS`]: a
+/// message this small skips the fleet bound while its session has this
+/// little unfinished, and joins a distribution window that is coalescing
+/// split-UPDATE chunks.
+#[must_use]
+pub const fn bypass_sized(rows: usize) -> bool {
+    rows <= FLEET_BYPASS_ROWS
+}
+
 /// The rows of one chunk of a split batch: a session budget's worth.
 ///
 /// A session admits a decoded message of any size once its own gate is open
@@ -302,7 +311,7 @@ impl FleetIngest {
             return 0;
         };
         if permit.fleet.is_some()
-            || (permit.routes <= FLEET_BYPASS_ROWS && session_unfinished <= FLEET_BYPASS_ROWS)
+            || (bypass_sized(permit.routes) && bypass_sized(session_unfinished))
         {
             return 0;
         }

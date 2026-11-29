@@ -407,8 +407,12 @@ it is a chunk of any session's split UPDATE, already received with its
 entries from the bound, while the window stays within 16,384 routes, the
 fleet bound. A whole message charged at most the bound produced a pass of
 that size before. Chunks therefore coalesce in arrival order, whichever
-sessions they come from; any other message at the head gets the usual
-bounds. The window never waits for a chunk: it holds the entries of the
+sessions they come from. A window that holds a chunk also takes a small
+message past its bounds, one of at most 16 entries (the bypass width), so
+another peer's UPDATE queued between chunks does not end the shared pass;
+measured, such UPDATEs ended 265 of 298 windows in the extended bulk phases.
+Without a chunk in the window, a small message gets the usual bounds, and
+any other message at the head always does. The window never waits for a chunk: it holds the entries of the
 chunks it took, and a chunk still waiting for entries in transport finds the
 queue empty, so the window settles and returns them. Without this, every
 1,536-entry chunk passes the 1,024-prefix bound and settles its own window:

@@ -1454,12 +1454,13 @@ async fn split_updates_make_progress_at_a_full_fleet() {
 }
 
 /// Chunks of different sessions' split UPDATEs coalesce in arrival order:
-/// another session's chunk queued between two chunks joins the window.
-/// A message that is not a chunk settles the window under the normal
-/// bounds instead: the first chunk is distributed alone, and the other
-/// message opens the next window, which then takes the remaining chunks.
-/// Red when any head is taken past the bounds (one pass), and on the
-/// parent, where every chunk settles its own window.
+/// another session's chunk queued between two chunks joins the window, and
+/// so does another peer's small UPDATE (at most 16 routes). A larger
+/// message that is not a chunk settles the window under the normal bounds:
+/// the first chunk is distributed alone, and the other message opens the
+/// next window, which then takes the remaining chunks. Red when any head
+/// is taken past the bounds, when a small message settles a window holding
+/// a chunk, and on the parent, where every chunk settles its own window.
 #[tokio::test]
 async fn chunks_coalesce_across_sessions_and_other_input_settles_under_the_bounds() {
     let mut run = SplitFleet::new(2, 2 * CHUNK, crate::ingest_budget::FLEET_INGEST_ROUTES);
@@ -1468,15 +1469,52 @@ async fn chunks_coalesce_across_sessions_and_other_input_settles_under_the_bound
     let envelopes = route_envelopes(&mut run.member);
     assert_eq!(announced_per_pass(&envelopes), vec![4 * CHUNK], "one pass");
 
-    let mut run = SplitFleet::new(1, 3 * CHUNK, crate::ingest_budget::FLEET_INGEST_ROUTES);
     let other = peer_v4(Ipv4Addr::new(10, 2, 0, 1));
-    register_test_peer(&mut run.manager, other, 0);
-    assert!(run.send_next(0), "the first chunk");
-    run.tx.try_send(split_update(other, 99, 10)).unwrap();
-    assert!(run.send_next(0) && run.send_next(0), "the other two");
+    for (rows, expected) in [(1, vec![2 * CHUNK + 1]), (100, vec![CHUNK, 100 + CHUNK])] {
+        let mut run = SplitFleet::new(1, 2 * CHUNK, crate::ingest_budget::FLEET_INGEST_ROUTES);
+        register_test_peer(&mut run.manager, other, 0);
+        assert!(run.send_next(0), "the first chunk");
+        run.tx.try_send(split_update(other, 99, rows)).unwrap();
+        assert!(run.send_next(0), "the second");
+        drain_primary(&mut run.manager);
+        let envelopes = route_envelopes(&mut run.member);
+        assert_eq!(
+            announced_per_pass(&envelopes),
+            expected,
+            "{rows} rows between chunks"
+        );
+    }
+}
+
+/// Without a chunk in the window, a small message gets the normal bounds:
+/// alone it is distributed in its own pass, and between two bulk messages
+/// that are not chunks it opens the second one's window, exactly as before.
+/// Red when small messages join a window past its bounds without a chunk.
+#[tokio::test]
+async fn a_small_message_without_chunks_batches_under_the_normal_bounds() {
+    let mut run = SplitFleet::new(0, 0, crate::ingest_budget::FLEET_INGEST_ROUTES);
+    let (bulk, small) = (
+        peer_v4(Ipv4Addr::new(10, 2, 0, 1)),
+        peer_v4(Ipv4Addr::new(10, 2, 0, 2)),
+    );
+    register_test_peer(&mut run.manager, bulk, 0);
+    register_test_peer(&mut run.manager, small, 0);
+    run.tx.try_send(split_update(small, 98, 1)).unwrap();
     drain_primary(&mut run.manager);
     let envelopes = route_envelopes(&mut run.member);
-    assert_eq!(announced_per_pass(&envelopes), vec![CHUNK, 10 + 2 * CHUNK]);
+    assert_eq!(announced_per_pass(&envelopes), vec![1], "alone");
+
+    // 1,100 prefixes pass the 1,024-prefix bound.
+    run.tx.try_send(split_update(bulk, 96, 1_100)).unwrap();
+    run.tx.try_send(split_update(small, 97, 1)).unwrap();
+    run.tx.try_send(split_update(bulk, 95, 1_100)).unwrap();
+    drain_primary(&mut run.manager);
+    let envelopes = route_envelopes(&mut run.member);
+    assert_eq!(
+        announced_per_pass(&envelopes),
+        vec![1_100, 1 + 1_100],
+        "between bulk messages"
+    );
 }
 
 /// A session that ends while a split UPDATE of it is open in the window
