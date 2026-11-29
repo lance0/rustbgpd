@@ -564,7 +564,10 @@ async fn admit_held(session: &mut PeerSession) {
 }
 
 /// What the peer manager does once the session acknowledges an
-/// export-policy change: commit it for the peer's outbound.
+/// export-policy change: commit it for the peer's outbound with an
+/// authoritative apply, then walk the members that apply handed back
+/// (`deferred`, an ungrouped member such as an Add-Path receiver) with paced
+/// commands until none is pending.
 async fn apply_after_ack(
     command: Command,
     rib_tx: &mpsc::Sender<RibUpdate>,
@@ -574,18 +577,34 @@ async fn apply_after_ack(
     if !matches!(command, Command::ExportPolicy) {
         return;
     }
+    let replacement = || PeerExportPolicyReplacement {
+        peer,
+        export_policy: Some(policy.clone()),
+    };
     let (reply, applied) = oneshot::channel();
     rib_tx
         .send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
-            replacements: vec![PeerExportPolicyReplacement {
-                peer,
-                export_policy: Some(policy.clone()),
-            }],
+            replacements: vec![replacement()],
             reply,
         })
         .await
         .unwrap();
-    applied.await.unwrap().unwrap();
+    let mut pending = applied.await.unwrap().unwrap();
+    let mut cost = None;
+    while !pending.is_empty() {
+        let (reply, outcome) = oneshot::channel();
+        rib_tx
+            .send(RibUpdate::ApplyPacedExportPolicies {
+                replacements: vec![replacement()],
+                cost,
+                reply,
+            })
+            .await
+            .unwrap();
+        let outcome = outcome.await.unwrap().unwrap();
+        cost = outcome.cost;
+        pending = outcome.pending;
+    }
 }
 
 async fn compare(scenario: Scenario) {
@@ -645,12 +664,11 @@ async fn export_policy_ahead_of_a_held_worse_path_matches_fifo() {
     .await;
 }
 
-/// Add-Path send of two paths: the session's own path entering the prefix
-/// does not count toward the receiver's own two paths, so it leaves the set
-/// sent to the receiver unchanged in every order. (This case says nothing
-/// about re-exporting the policy change itself.)
+/// Add-Path send of two paths: both are re-exported under the new policy,
+/// and the session's own entering path, which does not count toward the
+/// receiver's own two paths, leaves that set unchanged.
 #[tokio::test]
-async fn an_entering_own_path_leaves_the_add_path_set_unchanged_in_every_order() {
+async fn export_policy_ahead_of_a_held_add_path_entrant_matches_fifo() {
     Box::pin(compare(Scenario {
         command: Command::ExportPolicy,
         held_is_best: true,
