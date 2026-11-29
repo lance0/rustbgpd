@@ -242,8 +242,8 @@ pub(super) struct DetachedDestination {
     group: OptionalGroupRetirement,
     pub(super) interned_policy: Option<rustbgpd_policy::PolicyChain>,
     withdrawn: BTreeSet<(Prefix, u32)>,
-    /// The emptied source group of a committed clean transition, not a
-    /// memberless destination. A later policy transaction finishes it first.
+    /// The emptied source group of a committed policy transition. A later
+    /// policy transaction finishes it first.
     transition_source: bool,
 }
 
@@ -763,7 +763,7 @@ impl RibManager {
         }));
     }
 
-    /// Hand the source group a clean transition just emptied to the slot's
+    /// Hand the source group a policy transition just emptied to the slot's
     /// paged retirement, after its logical removal: the table leaves
     /// `group_ribs` and its hold ledger here, so no reader can reach it.
     /// The commit installs the adopted destination's inventory in the same

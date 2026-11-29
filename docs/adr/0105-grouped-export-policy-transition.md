@@ -561,6 +561,14 @@ when the cohort had none to consume the mark. The first rs-control member then
 builds the index in the fence as before. A fallback after the take discards
 the memberless destination with its index.
 
+**Amended:** 2026-11-29 — the authoritative cohort that adopts its completed paced
+destination also hands its emptied source to this retirement owner, on forward
+apply and on rollback. Other cohorts in a synchronous batch retain their
+existing slot behavior. The retirement pages can release single-best policy
+denials and the RS-control index, including entries left by a discarded
+prestage after the indexed route changed. A source with other members keeps
+its table and the control index it still needs.
+
 ## Context
 
 A live policy reload can move hundreds of route-reflector or route-server

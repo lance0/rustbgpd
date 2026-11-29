@@ -3238,6 +3238,7 @@ impl RibManager {
                 // instead.
                 let poll_start = std::time::Instant::now();
                 let mut flushed = 0_usize;
+                let page_source = prepared.len() == manager.group_ribs[&source].members.len();
                 loop {
                     checkpoint();
                     let batch = super::COMMIT_MEMBERS_PER_POLL.min(prepared.len());
@@ -3247,7 +3248,7 @@ impl RibManager {
                             member.peer,
                             source,
                             destination,
-                            true,
+                            page_source,
                         );
                         manager.clear_policy_filtered_routes_for_peer(member.peer);
                         manager.apply_clean_policy_transition_counters(member.peer, &inventory);
@@ -7779,11 +7780,14 @@ impl RibManager {
         // name only movers; incumbent counters and withdrawal residue stay
         // with the existing group and its ordinary retry path.
         let phase = std::time::Instant::now();
+        let mut page_source = false;
         if !destination_owned {
             if speculative {
                 self.paced_policy_destination = Some(destination);
             }
             if let Some(table) = self.take_authoritative_destination(destination) {
+                // Only a completed single-cohort build hands its slot to its emptied source.
+                page_source = self.group_ribs[&source].members.len() == members.len();
                 let replaced = self.publish_first_group(destination, table);
                 debug_assert!(replaced.is_none());
             } else {
@@ -7989,7 +7993,7 @@ impl RibManager {
                 );
                 self.pending_extra_withdraws.insert(peer, extras);
             }
-            self.commit_clean_policy_transition_member(peer, source, destination, false);
+            self.commit_clean_policy_transition_member(peer, source, destination, page_source);
             receipt.membership_moves += 1;
             if lagging.contains(&peer) {
                 // Re-flag into the destination's dirty set (the leave

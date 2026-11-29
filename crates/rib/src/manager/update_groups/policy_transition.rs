@@ -1268,10 +1268,8 @@ impl RibManager {
         destination: usize,
         page_source_retirement: bool,
     ) {
-        // The last member's leave empties the source. A fenced commit pages
-        // its table's retirement after the fence; only its logical removal
-        // happens here. The one-turn batch retires it synchronously.
-        if self.leave_group_keeping_table(source, peer) {
+        // Every mover can leave the source control index for the retiring table.
+        if self.leave_group_keeping_table(source, peer, page_source_retirement) {
             let paged = page_source_retirement
                 && match self.detach_transition_source(source) {
                     Ok(()) => true,

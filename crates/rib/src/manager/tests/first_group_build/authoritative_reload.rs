@@ -73,6 +73,10 @@ struct Fleet {
 
 impl Fleet {
     fn new(rows: u16, sparse: bool, initial_tag: u32) -> Self {
+        Self::with_members(rows, sparse, initial_tag, 2)
+    }
+
+    fn with_members(rows: u16, sparse: bool, initial_tag: u32, members: u8) -> Self {
         let (mut manager, tx, _) = fixture(0);
         manager.first_group_build_min_routes = usize::MAX;
         let all = (0..rows)
@@ -103,7 +107,7 @@ impl Fleet {
             drain_route_chunks(&mut manager);
         }
         let mut feeds = Vec::new();
-        for n in MOVERS {
+        for n in 1..=members {
             let peer = receiver(n);
             manager.handle_update(RibUpdate::SetPeerRsControl {
                 peer,
@@ -124,7 +128,7 @@ impl Fleet {
             manager,
             tx,
             feeds,
-            wire: vec![Wire::new(); MOVERS.len()],
+            wire: vec![Wire::new(); usize::from(members)],
             last_deltas: Vec::new(),
         };
         f.read();
@@ -154,7 +158,10 @@ impl Fleet {
 
 enum Reply {
     Forward(oneshot::Receiver<Result<Vec<PeerId>, RibCommandError>>),
-    Restore(oneshot::Receiver<Result<Vec<PeerExportPolicyRestoreReceipt>, RibCommandError>>),
+    Restore(
+        oneshot::Receiver<Result<Vec<PeerExportPolicyRestoreReceipt>, RibCommandError>>,
+        u8,
+    ),
 }
 
 impl Reply {
@@ -168,13 +175,13 @@ impl Reply {
                 Err(Empty) => return false,
                 other => panic!("unexpected forward reply {other:?}"),
             },
-            Self::Restore(rx) => match rx.try_recv() {
+            Self::Restore(rx, members) => match rx.try_recv() {
                 Ok(Ok(actual)) => assert_eq!(
                     actual,
-                    [
-                        PeerExportPolicyRestoreReceipt::Restored { peer: receiver(2) },
-                        PeerExportPolicyRestoreReceipt::Restored { peer: receiver(1) },
-                    ]
+                    (1..=*members)
+                        .rev()
+                        .map(|n| PeerExportPolicyRestoreReceipt::Restored { peer: receiver(n) })
+                        .collect::<Vec<_>>()
                 ),
                 Err(Empty) => return false,
                 other => panic!("unexpected restore reply {other:?}"),
@@ -184,10 +191,9 @@ impl Reply {
     }
 }
 
-fn command(target: &PolicyChain, restore: bool) -> (RibUpdate, Reply) {
+fn command(target: &PolicyChain, restore: bool, members: u8) -> (RibUpdate, Reply) {
     // The live candidate bank is observable even while the staged policy is private.
-    let replacements = MOVERS
-        .into_iter()
+    let replacements = (1..=members)
         .map(|n| PeerExportPolicyReplacement {
             peer: receiver(n),
             export_policy: Some(target.share()),
@@ -200,7 +206,7 @@ fn command(target: &PolicyChain, restore: bool) -> (RibUpdate, Reply) {
                 replacements,
                 reply,
             },
-            Reply::Restore(rx),
+            Reply::Restore(rx, members),
         )
     } else {
         let (reply, rx) = oneshot::channel();
@@ -220,6 +226,8 @@ struct Counts {
     repairs: usize,
     staged: usize,
     sync_rows: usize,
+    retired_slots: usize,
+    retired_sync: usize,
 }
 
 fn counters() -> Counts {
@@ -230,6 +238,11 @@ fn counters() -> Counts {
         discovery,
         repairs,
         staged: counts.get("group_staged_key").copied().unwrap_or(0),
+        retired_slots: counts
+            .get("first_group_retired_slots")
+            .copied()
+            .unwrap_or(0),
+        retired_sync: counts.get("group_table_retired_rows").copied().unwrap_or(0),
         sync_rows: checkpoints()
             .get(crate::manager::GROUP_TABLE_BUILD_ROW)
             .copied()
@@ -245,6 +258,8 @@ struct Measurement {
     repairs: usize,
     staged: usize,
     sync_rows: usize,
+    retired_slots: usize,
+    retired_sync: usize,
 }
 
 async fn physical_work(rows: u16, restore: bool) -> Measurement {
@@ -257,8 +272,11 @@ async fn physical_work(rows: u16, restore: bool) -> Measurement {
         ..
     } = Fleet::new(rows, true, initial);
     manager.first_group_build_min_routes = 1;
-    let (update, mut reply) = command(&policy(target), restore);
+    let (update, mut reply) = command(&policy(target), restore, 2);
     tx.try_send(update).unwrap();
+    let source = manager.grouped_member_of(receiver(1)).unwrap();
+    let old_rows = manager.group_ribs[&source].table.len();
+    let mut acknowledged = false;
     let mut actor = Box::pin(manager.run_actor());
     let mut tx = Some(tx);
     let mut result = Measurement::default();
@@ -270,7 +288,10 @@ async fn physical_work(rows: u16, restore: bool) -> Measurement {
         let discovery = after.discovery - before.discovery;
         let repairs = after.repairs - before.repairs;
         let sync = after.sync_rows - before.sync_rows;
-        let visits = discovery + repairs + sync;
+        let retired = after.retired_slots - before.retired_slots;
+        result.retired_slots += retired;
+        result.retired_sync += after.retired_sync - before.retired_sync;
+        let visits = discovery + repairs + sync + retired;
         result.peak = result.peak.max(visits);
         result.polls += usize::from(visits > 0);
         result.discovery += discovery;
@@ -280,7 +301,12 @@ async fn physical_work(rows: u16, restore: bool) -> Measurement {
         for (rx, view) in feeds.iter_mut().zip(&mut wire) {
             fold(rx, view);
         }
-        if tx.is_some() && reply.received() {
+        if !acknowledged && reply.received() {
+            acknowledged = true;
+            assert_eq!(result.retired_sync, 0, "old source retired in the commit");
+            assert_eq!(result.retired_slots, 0, "old source touched before reply");
+        }
+        if tx.is_some() && acknowledged && result.retired_slots >= old_rows {
             tx.take();
             cx.waker().wake_by_ref();
         } else if !injected
@@ -310,6 +336,8 @@ async fn check_physical_work(restore: bool) {
             "{live} live: {count:?}"
         );
         assert_eq!(count.sync_rows, 0, "{count:?}");
+        assert_eq!(count.retired_sync, 0, "{count:?}");
+        assert!(count.retired_slots > 0, "{count:?}");
         assert!(
             count.discovery > live,
             "empty physical buckets must be charged: {count:?}"
@@ -330,7 +358,7 @@ async fn authoritative_restore_bounds_discovery_and_repairs_per_physical_poll() 
 }
 
 fn start(fleet: &mut Fleet, target: &PolicyChain, restore: bool) -> Reply {
-    let (command, reply) = command(target, restore);
+    let (command, reply) = command(target, restore, u8::try_from(fleet.feeds.len()).unwrap());
     fleet.manager.handle_update(command);
     reply
 }
@@ -597,4 +625,43 @@ fn authoritative_reload_keeps_policy_counters_private_until_commit() {
         .count() as u64;
     assert_eq!(committed.term_hits(0, 0), Some(denied));
     assert_eq!(committed.term_hits(0, 1), Some(4096 - denied));
+}
+
+#[test]
+fn paced_authoritative_commit_retires_the_old_source_after_reply_in_bounded_pages() {
+    use crate::manager::slice_timing::group_work;
+
+    for members in [8, 32] {
+        for rows in [2048, 4096] {
+            for (initial, target, restore) in [(OLD, NEW, false), (NEW, OLD, true)] {
+                let mut fleet = Fleet::with_members(rows, false, initial, members);
+                fleet.manager.first_group_build_min_routes = 1;
+                let source = fleet.manager.grouped_member_of(receiver(1)).unwrap();
+                let old_rows = fleet.manager.group_ribs[&source].table.len();
+                let units = |key| group_work().get(key).copied().unwrap_or(0);
+                let before = units("group_table_retired_rows");
+                let slots = units("first_group_retired_slots");
+                let mut reply = start(&mut fleet, &policy(target), restore);
+                assert!(fleet.manager.first_group_build.is_some());
+                finish_reload(&mut fleet, &mut reply);
+                assert_eq!(
+                    units("group_table_retired_rows") - before,
+                    0,
+                    "K={members} rows={rows} restore={restore}"
+                );
+                assert_eq!(units("first_group_retired_slots"), slots);
+                assert_eq!(fleet.manager.transition_source_retiring(), Some(source));
+                assert!(!fleet.manager.group_ribs.contains_key(&source));
+                let expected = expected_table(&fleet.manager, target);
+                assert!(fleet.wire.iter().all(|table| table == &expected));
+                while fleet.manager.optional_destination_retirement_active() {
+                    let before = units("first_group_retired_slots");
+                    let charged = fleet.manager.advance_optional_destination_retirement();
+                    assert!((1..=PAGE).contains(&charged));
+                    assert!(units("first_group_retired_slots") - before <= charged);
+                }
+                assert!(units("first_group_retired_slots") - slots >= old_rows);
+            }
+        }
+    }
 }

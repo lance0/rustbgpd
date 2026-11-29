@@ -143,6 +143,7 @@ fn fenced_commit_retires_no_source_row() {
 
         let before = group_work();
         drain_retirement(&mut manager);
+        assert_eq!(work_since(&before, "retired_rs_index_key"), 2);
         assert!(
             work_since(&before, "first_group_retired_slots") >= usize::from(rows),
             "the old table's slots retire after the fence"
@@ -153,6 +154,37 @@ fn fenced_commit_retires_no_source_row() {
             0.0
         );
     }
+}
+
+#[test]
+fn partial_commit_clears_control_index_when_the_source_keeps_only_transparent_members() {
+    let (mut manager, movers, _receivers) = rs_fixture(2, 8);
+    let remaining = peer_v4(Ipv4Addr::new(10, 42, 0, 100));
+    let (outbound, _wire) = mpsc::channel(64);
+    let mut up = super::super::lifecycle::test_peer_up(remaining, 1, outbound);
+    let RibUpdate::PeerUp {
+        export_policy,
+        is_ebgp,
+        route_reflector_client,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *export_policy = Some(one_prefix_chain(0xFDE8_2101));
+    *is_ebgp = false;
+    *route_reflector_client = true;
+    manager.handle_update(up);
+    while manager.process_next_route_chunk() {}
+    let next = one_prefix_chain(0xFDE8_2102);
+    let (source, _) = complete_prestage(&mut manager, movers[0], &next);
+    assert_eq!(manager.grouped_member_of(remaining), Some(source));
+    assert_eq!(manager.group_ribs[&source].rs_index_rows().len(), 2);
+    commit_fenced(&mut manager, &movers, &next);
+    let source_group = &manager.group_ribs[&source];
+    assert_eq!(source_group.members.len(), 1);
+    assert_eq!(source_group.rs_index_rows(), vec![]);
+    assert_eq!(manager.transition_source_retiring(), None);
 }
 
 #[derive(Clone, Copy, Debug)]
