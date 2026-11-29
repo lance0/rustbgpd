@@ -17,94 +17,145 @@ fn prepare(
     )
 }
 
+#[derive(Clone, Copy, Debug)]
+enum FollowingPolicy {
+    Prepare,
+    Apply,
+    Restore,
+}
+
 #[tokio::test]
 async fn a_following_prepare_never_retires_more_than_one_page_per_actor_poll() {
+    for members in [8, 32] {
+        for rows in [2048, 4096] {
+            for following in [
+                FollowingPolicy::Prepare,
+                FollowingPolicy::Apply,
+                FollowingPolicy::Restore,
+            ] {
+                check_retirement_polls(following, members, rows).await;
+            }
+        }
+    }
+}
+
+fn fill_source(
+    manager: &mut RibManager,
+    receivers: &mut [mpsc::Receiver<OutboundRouteUpdate>],
+    rows: u32,
+) {
+    for first in (0..rows).step_by(64) {
+        churn_fixture_source(
+            manager,
+            (first..first + 64)
+                .map(|i| {
+                    let prefix = Ipv4Prefix::new(Ipv4Addr::from(0x0a01_0000 + i), 32);
+                    crate::test_support::make_route_with_lp(prefix, SOURCE, 100)
+                })
+                .collect(),
+            vec![],
+        );
+        for receiver in receivers.iter_mut() {
+            while receiver.try_recv().map(delivered).is_ok() {}
+        }
+    }
+}
+
+async fn check_retirement_polls(following: FollowingPolicy, members: usize, rows: u32) {
     use std::future::Future;
     use std::task::{Context, Waker};
-    for members in [8, 32] {
-        for rows in [2048_u32, 4096] {
-            let (mut manager, peers, mut receivers) = rs_fixture(members, 4);
-            for first in (0..rows).step_by(64) {
-                churn_fixture_source(
-                    &mut manager,
-                    (first..first + 64)
-                        .map(|i| {
-                            let prefix = Ipv4Prefix::new(Ipv4Addr::from(0x0a01_0000 + i), 32);
-                            crate::test_support::make_route_with_lp(prefix, SOURCE, 100)
-                        })
-                        .collect(),
-                    vec![],
-                );
-                for receiver in &mut receivers {
-                    while receiver.try_recv().map(delivered).is_ok() {}
-                }
-            }
-            let old = one_prefix_chain(0xFDE8_2101);
-            let new = one_prefix_chain(0xFDE8_2102);
-            let (source, _) = complete_prestage(&mut manager, peers[0], &new);
-            commit_fenced(&mut manager, &peers, &new);
-            assert_eq!(manager.transition_source_retiring(), Some(source));
-            let (tx, rx) = mpsc::channel(32);
-            manager.rx = rx;
-            manager.flush_poll_budget = crate::manager::FLUSH_POLL_BUDGET;
-            let (update, mut prepared) = prepare(peers[0], &old);
-            tx.try_send(update).unwrap();
+    let (mut manager, peers, mut receivers) = rs_fixture(members, 4);
+    fill_source(&mut manager, &mut receivers, rows);
+    let old = one_prefix_chain(0xFDE8_2101);
+    let new = one_prefix_chain(0xFDE8_2102);
+    let (source, _) = complete_prestage(&mut manager, peers[0], &new);
+    commit_fenced(&mut manager, &peers, &new);
+    assert_eq!(manager.transition_source_retiring(), Some(source));
+    let (tx, rx) = mpsc::channel(32);
+    manager.rx = rx;
+    manager.flush_poll_budget = crate::manager::FLUSH_POLL_BUDGET;
+    let (request, mut prepared) = prepare(peers[0], &old);
+    let (reply, mut applied) = oneshot::channel();
+    let replacements = vec![crate::update::PeerExportPolicyReplacement {
+        peer: peers[0],
+        export_policy: Some(old.clone()),
+    }];
+    let update = match following {
+        FollowingPolicy::Prepare => request,
+        FollowingPolicy::Apply => RibUpdate::ApplyPacedExportPolicies {
+            replacements,
+            cost: None,
+            reply,
+        },
+        FollowingPolicy::Restore => RibUpdate::RestorePacedExportPolicies {
+            replacements,
+            cost: None,
+            reply,
+        },
+    };
+    tx.try_send(update).unwrap();
 
-            let mut actor = Box::pin(manager.run_actor());
-            let mut spent = 0;
-            let mut peak = 0;
-            let mut pages = 0;
-            let mut acknowledged = false;
-            let total_slots = usize::try_from(rows).unwrap() + 4;
-            // Keep a primary UPDATE ready on every retirement turn. Waiting only
-            // for idle input would never release the source to this preparation.
-            for poll in 0..512 {
-                if spent < total_slots {
-                    assert!(
-                        poll < 8 + 4 * total_slots.div_ceil(REGISTRATION_PAGE_SIZE),
-                        "source retirement stopped making progress under primary input"
-                    );
-                    if tx.capacity() > 0 {
-                        tx.try_send(crate::manager::tests::lifecycle::test_routes_received(
-                            peer_v4(SOURCE),
-                            vec![source_route(3, 100, false)],
-                        ))
-                        .unwrap();
-                    }
-                }
-                let before = group_work();
-                assert!(
-                    actor
-                        .as_mut()
-                        .poll(&mut Context::from_waker(Waker::noop()))
-                        .is_pending()
-                );
-                let advanced = work_since(&before, "optional_retirement_pages");
-                assert!(
-                    advanced <= 1,
-                    "K={members} rows={rows}: {advanced} retirement pages in a poll"
-                );
-                pages += advanced;
-                let slots = work_since(&before, "first_group_retired_slots");
-                peak = peak.max(slots);
-                assert!(
-                    slots <= REGISTRATION_PAGE_SIZE,
-                    "K={members} rows={rows}: {slots} retired"
-                );
-                spent += slots;
-                if let Ok(result) = prepared.try_recv() {
-                    result.unwrap();
-                    acknowledged = true;
-                    break;
-                }
+    let mut actor = Box::pin(manager.run_actor());
+    let mut spent = 0;
+    let mut peak = 0;
+    let mut pages = 0;
+    let mut acknowledged = false;
+    let total_slots = usize::try_from(rows).unwrap() + 4;
+    // Keep a primary UPDATE ready on every retirement turn. Waiting only
+    // for idle input would never release the source to this preparation.
+    for poll in 0..512 {
+        if spent < total_slots {
+            assert!(
+                poll < 8 + 4 * total_slots.div_ceil(REGISTRATION_PAGE_SIZE),
+                "source retirement stopped making progress under primary input"
+            );
+            if tx.capacity() > 0 {
+                tx.try_send(crate::manager::tests::lifecycle::test_routes_received(
+                    peer_v4(SOURCE),
+                    vec![source_route(3, 100, false)],
+                ))
+                .unwrap();
             }
-            assert!(acknowledged);
-            assert_eq!(spent, total_slots);
-            assert_eq!(peak, REGISTRATION_PAGE_SIZE);
-            eprintln!("K={members} slots={spent} pages={pages} peak_slots_per_poll={peak}");
-            drop(tx);
-            actor.await;
         }
+        let before = group_work();
+        assert!(
+            actor
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        let advanced = work_since(&before, "optional_retirement_pages");
+        assert!(
+            advanced <= 1,
+            "{following:?} K={members} rows={rows}: {advanced} retirement pages in a poll"
+        );
+        pages += advanced;
+        let slots = work_since(&before, "first_group_retired_slots");
+        peak = peak.max(slots);
+        assert!(
+            slots <= REGISTRATION_PAGE_SIZE,
+            "{following:?} K={members} rows={rows}: {slots} retired"
+        );
+        spent += slots;
+        let completed = match following {
+            FollowingPolicy::Prepare => prepared.try_recv().map(|r| r.unwrap()),
+            FollowingPolicy::Apply | FollowingPolicy::Restore => applied
+                .try_recv()
+                .map(|r| assert_eq!(r.unwrap().applied, 1)),
+        };
+        if completed.is_ok() {
+            acknowledged = true;
+            break;
+        }
+    }
+    assert!(acknowledged);
+    assert_eq!(spent, total_slots);
+    assert_eq!(peak, REGISTRATION_PAGE_SIZE);
+    eprintln!("{following:?} K={members} slots={spent} pages={pages} peak_slots_per_poll={peak}");
+    drop(tx);
+    let manager = actor.await;
+    if !matches!(following, FollowingPolicy::Prepare) {
+        assert_eq!(manager.export_policy_for(peers[0]), Some(&old));
     }
 }
 
@@ -273,4 +324,122 @@ async fn policy_admitted_during_maintenance_precedes_a_due_expiry() {
     assert_eq!(refused[0].usage, 8);
     let manager = finish_actor(primary, actor).await;
     assert!(manager.loc_rib.get(&prefix).is_none());
+}
+
+#[tokio::test]
+async fn session_events_follow_every_retained_prepare_and_shutdown_keeps_the_fifo() {
+    use crate::manager::first_group_order::Intake;
+    let (mut manager, peers, _receivers) = rs_fixture(3, 8);
+    let (old, new) = (one_prefix_chain(0xFDE8_2101), one_prefix_chain(0xFDE8_2102));
+    complete_prestage(&mut manager, peers[0], &new);
+    commit_fenced(&mut manager, &peers, &new);
+    let (tx, rx) = mpsc::channel(4);
+    manager.rx = rx;
+    let (first, _first) = prepare(peers[0], &old);
+    let (second, _second) = prepare(peers[1], &old);
+    assert!(manager.admit_primary(first).is_none());
+    assert!(manager.admit_primary(second).is_none());
+    for (idx, &peer) in peers.iter().enumerate() {
+        let (reply, _confirmed) = oneshot::channel();
+        let confirm = RibUpdate::ConfirmPeerOutbound {
+            peer,
+            session_id: 0,
+            reply,
+        };
+        assert_eq!(
+            matches!(manager.first_group_primary_intake(&confirm), Intake::Apply),
+            idx == 2
+        );
+        let event = RibUpdate::PeerSlowState {
+            peer,
+            session_id: 0,
+            slow: true,
+        };
+        let intake = manager.first_group_primary_intake(&event);
+        if idx < 2 {
+            assert!(matches!(intake, Intake::Hold));
+        } else {
+            assert!(matches!(intake, Intake::Apply));
+            let event = manager.admit_primary(event).unwrap();
+            manager.handle_update(event);
+            assert!(manager.slow_isolated_peers.contains(&peer));
+        }
+    }
+    let rebind = RibUpdate::RebindPeer {
+        peer: peers[2],
+        endpoint: peers[0].endpoint().unwrap(),
+    };
+    assert!(matches!(
+        manager.first_group_primary_intake(&rebind),
+        Intake::Hold
+    ));
+    tx.try_send(RibUpdate::BeginClose).unwrap();
+    let (reply, mut count) = oneshot::channel();
+    tx.try_send(RibUpdate::QueryLocRibCount { reply }).unwrap();
+    assert!(!manager.drain_ready_updates().await);
+    assert!(!manager.outbound_closing);
+    assert!(manager.transition_source_retiring().is_some());
+    assert!(matches!(
+        count.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    drop(tx);
+    let manager = Box::pin(manager.run_actor()).await;
+    assert!(manager.outbound_closing);
+    assert_eq!(count.await.unwrap(), manager.loc_rib.len());
+}
+
+#[tokio::test]
+async fn an_unrelated_eor_starts_selection_release_before_optional_retirement_resumes() {
+    use crate::manager::tests::selection_deferral_dirty_rtbh::connect;
+    use std::future::Future;
+    use std::task::{Context, Waker};
+    let waiter = Ipv4Addr::new(192, 0, 2, 83);
+    let family = (Afi::Ipv4, Safi::Unicast);
+    let (mut manager, peers, _receivers) = rs_fixture(32, 8);
+    let old = one_prefix_chain(0xFDE8_2101);
+    let new = one_prefix_chain(0xFDE8_2102);
+    complete_prestage(&mut manager, peers[0], &new);
+    commit_fenced(&mut manager, &peers, &new);
+    manager = manager.with_selection_deferral(crate::SelectionDeferralConfig {
+        timeout: std::time::Duration::from_secs(60),
+        waiters: vec![crate::SelectionDeferralWaiterConfig {
+            peer: peer_v4(waiter).into(),
+            families: vec![family],
+        }],
+    });
+    let _waiter_wire = connect(&mut manager, waiter, 64, true, false);
+    assert!(manager.selection_deferred(family));
+    let (tx, rx) = mpsc::channel(8);
+    manager.rx = rx;
+    let (command, mut pending) = prepare(peers[0], &old);
+    assert!(manager.admit_primary(command).is_none());
+    tx.try_send(RibUpdate::EndOfRib {
+        peer: peer_v4(waiter),
+        session_id: 83,
+        afi: family.0,
+        safi: family.1,
+    })
+    .unwrap();
+    assert!(manager.drain_ready_updates().await);
+    assert!(manager.unicast_release_runnable());
+    assert!(manager.transition_source_retiring().is_some());
+    let before = group_work();
+    let mut actor = Box::pin(manager.run_actor());
+    assert!(
+        actor
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    assert_eq!(work_since(&before, "optional_retirement_pages"), 0);
+    assert!(matches!(
+        pending.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    drop(tx);
+    let manager = actor.await;
+    assert!(!manager.unicast_release_runnable());
+    assert!(manager.transition_source_retiring().is_none());
+    pending.await.unwrap().unwrap();
 }

@@ -245,6 +245,8 @@ pub(super) struct DetachedDestination {
     /// The old source of a committed policy transition. A later policy
     /// command waits until its remaining pages release the slot.
     transition_source: bool,
+    /// The batch that emptied this source, even if a later operation finishes it.
+    source_batch: Option<u64>,
 }
 
 enum FirstGroupPhase {
@@ -568,6 +570,39 @@ impl RibManager {
         self.optional_destination_retirement.is_some()
     }
 
+    /// Record the actual old group disposition. A live partial source remains
+    /// usable. A detached source carries its batch to its last physical page.
+    pub(super) fn record_policy_source_disposition(
+        &self,
+        batch_id: u64,
+        source_group: usize,
+        destination_group: usize,
+        members: usize,
+    ) {
+        let remaining = self.group_ribs.get(&source_group).map(|g| g.members.len());
+        let mode = if remaining.is_some() {
+            "retained"
+        } else if self
+            .optional_destination_retirement
+            .as_ref()
+            .and_then(|owner| owner.detached.as_ref())
+            .is_some_and(|d| d.gid == source_group && d.source_batch == Some(batch_id))
+        {
+            "paged"
+        } else {
+            "synchronous"
+        };
+        tracing::info!(
+            batch_id,
+            source_group,
+            destination_group,
+            members,
+            source_remaining = remaining.unwrap_or(0),
+            mode,
+            "policy source disposition"
+        );
+    }
+
     /// A retired source cannot be rebuilt. Its intake only orders policy commands
     /// waiting to reuse its slot and subsequent noncommuting input.
     pub(super) fn optional_retirement_orders_intake(&self) -> bool {
@@ -617,8 +652,15 @@ impl RibManager {
         if budget > 0 {
             // Release the owner, including any remaining group policy handle.
             budget -= 1;
+            let released = retirement
+                .detached
+                .as_ref()
+                .and_then(|d| Some((d.source_batch?, d.gid)));
             self.optional_destination_retirement = None;
             self.clear_first_group_commit_frontier();
+            if let Some((batch_id, source_group)) = released {
+                tracing::info!(batch_id, source_group, "policy source retirement complete");
+            }
         }
         REGISTRATION_PAGE_SIZE - budget
     }
@@ -759,11 +801,12 @@ impl RibManager {
                 },
                 withdrawn,
                 transition_source: false,
+                source_batch: None,
             }),
         }));
     }
 
-    /// Hand the source group a clean transition just emptied to the slot's
+    /// Hand the source group a policy transition just emptied to the slot's
     /// paged retirement, after its logical removal: the table leaves
     /// `group_ribs` and its hold ledger here, so no reader can reach it.
     /// The commit installs the adopted destination's inventory in the same
@@ -772,6 +815,7 @@ impl RibManager {
     pub(super) fn detach_transition_source(
         &mut self,
         gid: usize,
+        source_batch: Option<u64>,
     ) -> Result<(), PacedFallbackCause> {
         let group = self.group_ribs.get(&gid).expect("emptied source group");
         debug_assert!(group.members.is_empty());
@@ -798,6 +842,7 @@ impl RibManager {
             interned_policy: None,
             withdrawn,
             transition_source: true,
+            source_batch,
         };
         match &mut self.optional_destination_retirement {
             Some(owner) => owner.detached = Some(detached),
@@ -1153,6 +1198,7 @@ impl RibManager {
                     interned_policy: None,
                     withdrawn: BTreeSet::new(),
                     transition_source: false,
+                    source_batch: None,
                 }),
             }));
             return;

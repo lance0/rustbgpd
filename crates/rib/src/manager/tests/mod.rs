@@ -238,6 +238,16 @@ struct CaptureSubscriber {
     events: Arc<std::sync::Mutex<Vec<CapturedFields>>>,
 }
 
+impl CaptureSubscriber {
+    /// An unsubscribed sibling may register a new callsite while this test is
+    /// capturing it. Give tracing both dispatchers so that first registration
+    /// consults their interests instead of only that sibling's thread default.
+    fn scoped(self) -> (tracing::Dispatch, tracing::dispatcher::DefaultGuard) {
+        let quiet = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        (quiet, tracing::subscriber::set_default(self))
+    }
+}
+
 impl tracing::Subscriber for CaptureSubscriber {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
         *metadata.level() <= self.level

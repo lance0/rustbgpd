@@ -1708,6 +1708,12 @@ pub struct OwnedRuntimeConfigOperation {
 }
 
 impl OwnedRuntimeConfigOperation {
+    /// Process-local identity carried by this operation's registration and settlement logs.
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.inner.id
+    }
+
     #[must_use]
     pub fn kind(&self) -> RuntimeConfigOperationKind {
         self.inner.kind

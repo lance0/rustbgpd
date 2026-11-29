@@ -1270,6 +1270,8 @@ pub struct RibManager {
     /// interleave; general queries, primary mutations, and timers remain
     /// ordered behind the final commit or fail-closed fallback handoff.
     pending_clean_policy_transition: Option<distribution::PendingCleanPolicyTransition>,
+    /// Active only inside the synchronous authoritative mutation kernel.
+    authoritative_source_batch: Option<distribution::AuthoritativeSourceBatch>,
     /// Attribution of the first general or summary query after a committed
     /// transition; armed by the terminal commit poll, finished by the next
     /// dispatch on any delivery path, including a frozen replacement view.
@@ -3500,6 +3502,7 @@ impl RibManager {
             pending_evpn_fanout: None,
             flowspec_validation: flowspec_validation::ValidationState::default(),
             pending_clean_policy_transition: None,
+            authoritative_source_batch: None,
             post_commit_query_trace: None,
             pending_destination_prestage: None,
             prepared_destination: None,
@@ -8652,10 +8655,14 @@ impl RibManager {
                             done.member_count(),
                             done.elapsed(),
                         );
+                        let batch = done.source_batch;
                         done.retire_inputs(manager);
                         let reply = done.take_reply();
                         drop(done);
                         manager.replacement_checkpoint(true);
+                        if let Some(batch_id) = batch {
+                            Self::record_policy_source_batch(batch_id, 1, "committed");
+                        }
                         if let Some(reply) = reply {
                             terminal_reply = Some((reply, Ok(crate::update::ExportPolicyCohortOutcome::Committed)));
                         }
@@ -8688,6 +8695,9 @@ impl RibManager {
                             member_count,
                             failed.elapsed(),
                         );
+                        if let Some(batch_id) = failed.source_batch {
+                            Self::record_policy_source_batch(batch_id, 0, if cleanup.is_ok() { "handoff" } else { "failed" });
+                        }
                         let reply = failed.take_reply();
                         drop(failed);
                         manager.replacement_checkpoint(true);

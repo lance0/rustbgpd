@@ -2187,7 +2187,7 @@ routes that are exempt from the hold.
 | `source_departure` | Withdrawals and replacements after a source session ends |
 | `release_fanout` | Rows released by RFC 4724 selection deferral |
 | `grouped_resync` | The resync of a group member that fell behind, from 10,000 routes |
-| `source_retirement` | The old group's table after a clean export-policy reload commits, released in turns after the commit |
+| `source_retirement` | The old group's table, released in pages after a clean transition or a paced authoritative reload or rollback empties it |
 
 | `cause` | Meaning |
 |---------|---------|
@@ -2203,7 +2203,7 @@ routes that are exempt from the hold.
 | `release_fanout` | A selection-release fan-out reached a replaying member |
 | `forced_resync` | An operator outbound refresh or an ORF IMMEDIATE change forced a resync of a replaying member |
 | `selection_release` | A family selection release, or a partial one, was pending |
-| `ineligible_shape` | For `initial_replay`, the registration's shape is not paced (see the lifecycle matrix). For `reload_build`, the batch cannot be built privately: its members are ungrouped, in different groups, take different policies or send more than one family, the source group is per-client-best or not plain unicast, or the destination group already exists. For `source_retirement`, the old table is per-client-best, stages VPN or EVPN routes, or holds denial or OTC entries, so it was released inside the commit |
+| `ineligible_shape` | For `initial_replay`, the registration's shape is not paced (see the lifecycle matrix). For `reload_build`, the batch cannot be built privately: its members are ungrouped, in different groups, take different policies or send more than one family, the source group is per-client-best or not plain unicast, or the destination group already exists. For `source_retirement`, the old table is per-client-best, stages VPN or EVPN routes, or holds OTC entries, so it was released inside the commit |
 | `ungrouped` | The member has no update group |
 | `replay_cap` | Every one of the 64 replay slots was taken |
 | `unpublished_table` | The member's group table was not published yet |
@@ -2636,7 +2636,7 @@ name it.
 | `bgp_rib_inbound_overtake_total{seam}` | Small unicast UPDATEs (at most 16 routes) the RIB admitted ahead of other sessions' queued bring-up, teardown and route messages, so an unrelated peer's change does not wait for a flap's whole fan-out. The closed `seam` set is `departure` (between two key pages of a paced source departure, once it has completed 16,384 receiver-keys of its own work), `drain` (between queued updates while paced work is pending) and `receive` (at the ordinary receive). A session's own messages always keep their order, and so do two sessions' messages for the same prefix. It stays flat while a conditional advertisement is defined, any outbound prefix limit is configured, RFC 9117 FlowSpec validation is enabled or a planned restart's selection deferral may still hold a family, because the queue then keeps strict arrival order. Report-only: a flat counter during a flap means every queued UPDATE kept arrival order, which is the behavior before this counter existed. See [RIB lifecycle](rib-lifecycle.md#overview) |
 | `bgp_rib_policy_transition_in_progress` | Whether the RIB actor owns an atomic export-policy transition (`1` = in progress). Mutations remain fenced until the transition is terminal; general RIB queries are served from the pre-commit state between the pre-commit polls and wait only through the commit batches, while the dedicated core-readiness lane remains responsive throughout |
 | `bgp_rib_policy_transition_last_duration_milliseconds` | Monotonic elapsed duration of the most recently completed atomic export-policy transition; retained across idle periods for post-event diagnosis |
-| `bgp_rib_policy_transition_actor_poll_duration_seconds{poll_kind}` | Duration of each real RIB actor transition poll. Bounded `poll_kind` values are `bounded` (chunked phase work), `prefix_snapshot` (the two complete O(table) snapshot polls), `finalize` (pre-commit validation), and `commit` (`CommitMembers` batches, at most eight members flushed per poll, with retries for affected peers in the terminal batch) |
+| `bgp_rib_policy_transition_actor_poll_duration_seconds{poll_kind}` | Duration of each real RIB actor transition poll. Bounded `poll_kind` values are `bounded` (chunked phase work), `prefix_snapshot` (destination and inventory setup polls), `finalize` (pre-commit validation), and `commit` (`CommitMembers` batches, at most eight members flushed per poll, with retries for affected peers in the terminal batch) |
 | `bgp_rib_policy_transition_total{outcome}` | Terminal actor-owned policy transitions. `committed` means the atomic cohort transition committed; `fallback_handoff` means uncommitted cleanup succeeded and authoritative per-peer apply is required; `fallback_cleanup_error` means that cleanup failed. Empty, rejected, missing, in-progress, abandoned, continued, pre-ownership, and synthetic actor-exit paths do not increment it. `BgpPolicyTransitionFallback` fires when either fallback outcome increased in the last 15 minutes |
 | `bgp_readiness_probe_failures_total{reason}` | Failed `/readyz` probes, one per `503` response, by the closed `reason` set described under [HTTP probes](#http-probes): `deadline`, `peer_manager_unavailable`, `peer_manager_timeout`, `rib_unavailable`, `rib_timeout`, `rib_stalled`, `daemon_unavailable`. All seven series are exported at 0 from startup |
 | `bgp_management_server_crashes_total{server}` | Unexpected exits and failed starts of a management server. The daemon restarts the server in place unless it is shutting down. `server` is `metrics` (the `/metrics`, `/readyz` and `/livez` HTTP server, see [Metrics/readiness server exits unexpectedly](#metricsreadiness-server-exits-unexpectedly)) or `grpc` (the gRPC server with all its listeners, see [gRPC server dies unexpectedly](#grpc-server-dies-unexpectedly)). Both series are exported at 0 from startup. The metrics server reports its own crashes, so that increase is visible only after it is back; while it is down the signal is the failed scrape. `BgpManagementServerCrashed` fires on any increase |
@@ -2688,6 +2688,24 @@ them on its dedicated lane. The PeerManager half is a constant-time actor ping
 and does not fan out session-state queries. It cannot preempt an O(table)
 general query that was already executing when the request arrived; that actor
 call must return before either the transition or readiness probe can advance.
+
+### Export-policy reload source retirement
+
+A SIGHUP generation logs `reload policy batches complete` with its native
+`operation_id` and batch count. Match each `reload policy batch acknowledged`
+to the same operation and its one-based ordinal. A `batch_id` exactly one
+greater than `before` identifies that RIB command. Concurrent commands can
+advance the serial further and make that observation ambiguous.
+
+For each RIB `policy source batch complete`, `groups` counts committed
+`policy source disposition` events for that batch. Each records the old and
+new group IDs, the number of movers and the members remaining in the source.
+A retained source stays live. A synchronous source is released by batch
+completion. A paged source emits `policy source retirement complete` with the
+same batch and old group IDs after its last physical page, which can follow
+both the RIB acknowledgement and the SIGHUP settlement. A handoff needs its
+subsequent authoritative batch. Deferred residual work and untracked duplicate
+replacements cannot establish complete source retirement from these records.
 
 ### Policy artifact freshness
 

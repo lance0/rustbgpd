@@ -54,6 +54,8 @@ pub(crate) struct RegistrationPage {
 #[derive(Default)]
 struct RegistrationScans {
     build: Option<RegistrationScan>,
+    // Ordinary distribution maintains the published policy table, including edits behind this cursor.
+    published_destination: Option<usize>,
     // A member reconciling on its own.
     members: BTreeMap<PeerId, RegistrationScan>,
     // One circular scan per join cohort, shared by every member riding it.
@@ -61,9 +63,10 @@ struct RegistrationScans {
 }
 
 impl RegistrationScans {
-    fn iter_mut(&mut self) -> impl Iterator<Item = &mut RegistrationScan> {
+    fn repair_scans_mut(&mut self) -> impl Iterator<Item = &mut RegistrationScan> {
         self.build
             .iter_mut()
+            .filter(|_| self.published_destination.is_none())
             .chain(self.members.values_mut())
             .chain(self.cohorts.values_mut())
     }
@@ -108,6 +111,15 @@ impl RegistrationScan {
         prefix: Prefix,
         previous: Option<&Route>,
     ) {
+        self.rewind_before_insert(routes, prefix);
+        self.record(prefix, previous);
+    }
+
+    fn rewind_before_insert(
+        &mut self,
+        routes: &ShardedMap<Prefix, (Route, SystemTime)>,
+        prefix: Prefix,
+    ) {
         if !self.discovery_finished
             && self.bucket != 0
             && routes.insert_may_move_buckets(&prefix, self.shard)
@@ -116,7 +128,6 @@ impl RegistrationScan {
             self.bucket = 0;
             self.rewinds = self.rewinds.saturating_add(1);
         }
-        self.record(prefix, previous);
     }
 
     fn record(&mut self, key: Prefix, previous: Option<&Route>) {
@@ -360,7 +371,12 @@ impl LocRib {
             });
             if changed {
                 if let Some(scans) = &mut self.registration_scans {
-                    for scan in scans.iter_mut() {
+                    if scans.published_destination.is_some()
+                        && let Some(build) = &mut scans.build
+                    {
+                        build.rewind_before_insert(&self.routes, prefix);
+                    }
+                    for scan in scans.repair_scans_mut() {
                         scan.before_write(&self.routes, prefix, previous.map(|(route, _)| route));
                     }
                 }
@@ -383,7 +399,7 @@ impl LocRib {
             if removed {
                 if let Some(scans) = &mut self.registration_scans {
                     // Removing a bucket leaves other entries in place.
-                    for scan in scans.iter_mut() {
+                    for scan in scans.repair_scans_mut() {
                         scan.record(prefix, previous.as_ref().map(|(route, _)| route));
                     }
                 }
@@ -395,7 +411,7 @@ impl LocRib {
 
     pub(crate) fn start_registration_scan(&mut self) {
         let scans = self.registration_scans.get_or_insert_with(Box::default);
-        assert!(scans.build.is_none(), "one private group build at a time");
+        assert!(scans.build.is_none(), "one group build at a time");
         scans.build = Some(RegistrationScan::default());
     }
 
@@ -496,6 +512,13 @@ impl LocRib {
             .map_or(0, |scan| scan.rewinds)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_policy_discovery_rewinds(&mut self, gid: usize, count: u16) {
+        let scans = self.registration_scans.as_mut().expect("active scan");
+        assert_eq!(scans.published_destination, Some(gid));
+        scans.build.as_mut().unwrap().rewinds = count;
+    }
+
     /// Repairs own every turn, and discovery waits for the changes to slow.
     pub(crate) fn registration_scan_behind(&self) -> bool {
         self.registration_scans
@@ -512,6 +535,23 @@ impl LocRib {
             .expect("registration owns a scan");
         let skip_queued = scan.displaced.is_some() || scan.track_candidates;
         Self::take_scan_page(&self.routes, scan, skip_queued, true)
+    }
+
+    pub(crate) fn start_policy_discovery(&mut self, gid: usize) {
+        self.start_registration_scan();
+        self.registration_scans
+            .as_mut()
+            .expect("started above")
+            .published_destination = Some(gid);
+    }
+
+    pub(crate) fn stop_policy_discovery(&mut self, gid: usize) {
+        if let Some(scans) = &mut self.registration_scans
+            && scans.published_destination == Some(gid)
+        {
+            scans.published_destination = None;
+            self.stop_registration_scan();
+        }
     }
 
     pub(crate) fn start_member_replay_scan(&mut self, peer: PeerId) {
@@ -849,6 +889,7 @@ impl LocRib {
 
     /// Every prefix with a unicast best route, each exactly once (the
     /// table's own keys).
+    #[cfg(test)]
     pub(crate) fn prefixes(&self) -> impl ExactSizeIterator<Item = Prefix> + '_ {
         self.routes.keys().copied()
     }
@@ -2603,32 +2644,43 @@ mod tests {
 
     #[test]
     fn registration_rewinds_a_partially_scanned_table_that_grows_on_replacement() {
-        let mut loc = LocRib::with_capacity(1500);
-        let capacity = u32::try_from(loc.routes.capacity()).unwrap();
-        for n in 0..capacity {
-            let route = registration_route(n);
-            loc.recompute(route.prefix, [&route].into_iter());
-        }
-        let before = loc.routes.shards()[0].num_buckets();
-        loc.start_registration_scan();
-        let first = loc.take_registration_page();
-        assert_eq!(first.bucket_visits, REGISTRATION_PAGE_SIZE);
-        let mut route = registration_route(0);
-        route.path_id = 17;
-        assert!(loc.recompute(route.prefix, [&route].into_iter()));
-        assert!(loc.routes.shards()[0].num_buckets() > before);
-        let mut rediscovered = FastSet::default();
-        while loc.registration_scan_status() == RegistrationScanStatus::Scanning {
-            let page = loc.take_registration_page();
-            if page.bucket_visits > 0 {
-                rediscovered.extend(page.keys);
+        for published in [false, true] {
+            let mut loc = LocRib::with_capacity(1500);
+            let capacity = u32::try_from(loc.routes.capacity()).unwrap();
+            for n in 0..capacity {
+                let route = registration_route(n);
+                loc.recompute(route.prefix, [&route].into_iter());
             }
+            let before = loc.routes.shards()[0].num_buckets();
+            if published {
+                loc.start_policy_discovery(11);
+                loc.stop_policy_discovery(12); // another destination's discard
+            } else {
+                loc.start_registration_scan();
+            }
+            let first = loc.take_registration_page();
+            assert_eq!(first.bucket_visits, REGISTRATION_PAGE_SIZE);
+            let mut route = registration_route(0);
+            route.path_id = 17;
+            assert!(loc.recompute(route.prefix, [&route].into_iter()));
+            assert!(loc.routes.shards()[0].num_buckets() > before);
+            assert_eq!(loc.registration_scan_rewinds(), 1);
+            let mut repairs = 0;
+            let mut rediscovered = FastSet::default();
+            while loc.registration_scan_status() == RegistrationScanStatus::Scanning {
+                let page = loc.take_registration_page();
+                repairs += page.repairs;
+                if page.bucket_visits > 0 {
+                    rediscovered.extend(page.keys);
+                }
+            }
+            assert_eq!(
+                rediscovered.len(),
+                loc.len(),
+                "rescan every relocated winner"
+            );
+            assert_eq!(repairs, usize::from(!published));
         }
-        assert_eq!(
-            rediscovered.len(),
-            loc.len(),
-            "rescan every relocated winner"
-        );
     }
 
     #[test]

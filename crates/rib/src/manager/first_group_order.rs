@@ -75,6 +75,18 @@ fn session_end(message: &RibUpdate) -> bool {
     )
 }
 
+fn ordered_peer(next: &RibUpdate) -> Option<PeerId> {
+    match next {
+        RibUpdate::PeerDeleted { peer, .. }
+        | RibUpdate::ReleasePeer { peer }
+        | RibUpdate::RebindPeer { peer, .. }
+        | RibUpdate::RefreshPeerOutbound { peer, .. }
+        | RibUpdate::ReplayPeerOutbound { peer, .. }
+        | RibUpdate::ConfirmPeerOutbound { peer, .. } => Some(*peer),
+        _ => next.session_peer(),
+    }
+}
+
 fn plain_route_input(message: &RibUpdate) -> bool {
     match message {
         RibUpdate::WireRoutesReceived(batch) => {
@@ -227,7 +239,8 @@ impl RibManager {
             if self.source_retirement_holds_policy()
                 && (self.source_retirement_barrier()
                     || !(plain_route_input(next)
-                        || next.actor_turn_kind() == RibActorTurnKind::Query))
+                        || next.actor_turn_kind() == RibActorTurnKind::Query
+                        || self.other_session_can_pass_prepares(next)))
             {
                 return Intake::Hold;
             }
@@ -268,15 +281,7 @@ impl RibManager {
         } else {
             Intake::Hold
         };
-        let peer = match next {
-            RibUpdate::PeerDeleted { peer, .. }
-            | RibUpdate::ReleasePeer { peer }
-            | RibUpdate::RebindPeer { peer, .. }
-            | RibUpdate::RefreshPeerOutbound { peer, .. }
-            | RibUpdate::ReplayPeerOutbound { peer, .. }
-            | RibUpdate::ConfirmPeerOutbound { peer, .. } => Some(*peer),
-            _ => next.session_peer(),
-        };
+        let peer = ordered_peer(next);
         // Even a route receipt/EoR from this session follows its older
         // family activation or slow-state change. Other routes can enter the
         // normal old-policy distribution pass before commit.
@@ -315,6 +320,20 @@ impl RibManager {
             return behind_writer;
         }
         Intake::Apply
+    }
+
+    // A queued Prepare resolves its target's current group at replay. A different
+    // session's lifecycle, refresh or EoR can change the live table before then.
+    fn other_session_can_pass_prepares(&self, next: &RibUpdate) -> bool {
+        // Non-plain route inputs keep the existing selection/validation barrier.
+        // Rebind changes the endpoint against which an export policy can match.
+        next.actor_turn_kind() != RibActorTurnKind::Routes
+            && !matches!(next, RibUpdate::RebindPeer { .. })
+            && ordered_peer(next).is_some_and(|peer| {
+                self.first_group_deferred_intents.iter().all(|intent| {
+                    !self.first_group_writer_affects_peer(operation(intent), peer, next)
+                })
+            })
     }
 
     fn reload_route_intake(&self, next: &RibUpdate) -> Intake {

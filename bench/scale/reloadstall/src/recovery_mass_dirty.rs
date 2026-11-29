@@ -1020,6 +1020,7 @@ async fn connect(shape: Shape, port: u16, index: u32, dataset: bool) -> Result<T
         StubSocket {
             receive_buffer: (index != 0 && !dataset).then_some(RECEIVER_BUFFER),
             segment_size: (index == 0).then_some(SOURCE_SEGMENT),
+            ..Default::default()
         },
     )
     .await?;

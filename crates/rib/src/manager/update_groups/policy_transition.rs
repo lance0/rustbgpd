@@ -1157,9 +1157,7 @@ impl RibManager {
         .then_some((source, destination))
     }
 
-    /// Create an unowned prospective destination group and return its prefix
-    /// staging snapshot. An existing destination is already maintained and
-    /// therefore needs no staging (`None`).
+    /// Register discovery for a new, memberless destination. Occupied groups are already maintained.
     pub(in crate::manager) fn begin_policy_transition_group(
         &mut self,
         gid: usize,
@@ -1192,21 +1190,14 @@ impl RibManager {
             self.update_groups
                 .group_key(gid)
                 .is_some_and(|key| key.per_client_best),
-            self.loc_rib.len(),
+            // Later pages allocate their slab segments as they fill.
+            self.loc_rib.len().min(crate::slab::SEGMENT),
         );
         self.replacement_checkpoint(true);
         group.evpn_table_stamp = self.next_evpn_table_stamp().unwrap_or(0);
         self.group_ribs.insert(gid, group);
-        // Loc-RIB keys are unique per prefix (Add-Path paths collapse to
-        // one best before they get here), so the snapshot needs no dedup.
-        let mut snapshot = Vec::with_capacity(self.loc_rib.len());
-        self.replacement_checkpoint(true);
-        for prefix in self.loc_rib.prefixes() {
-            self.replacement_checkpoint(false);
-            snapshot.push(prefix);
-        }
-        self.replacement_checkpoint(true);
-        PolicyTransitionGroupStart::Created(snapshot)
+        self.loc_rib.start_policy_discovery(gid);
+        PolicyTransitionGroupStart::Created
     }
 
     /// Stage one bounded prefix chunk into an unowned destination group.
@@ -1244,6 +1235,7 @@ impl RibManager {
         &mut self,
         gid: usize,
     ) -> bool {
+        self.loc_rib.stop_policy_discovery(gid);
         if self.retire_prepared_first_group(gid) {
             return true;
         }
@@ -1267,13 +1259,12 @@ impl RibManager {
         source: usize,
         destination: usize,
         page_source_retirement: bool,
+        source_batch: Option<u64>,
     ) {
-        // The last member's leave empties the source. A fenced commit pages
-        // its table's retirement after the fence; only its logical removal
-        // happens here. The one-turn batch retires it synchronously.
-        if self.leave_group_keeping_table(source, peer) {
+        // Every mover can leave the source control index for the retiring table.
+        if self.leave_group_keeping_table(source, peer, page_source_retirement) {
             let paged = page_source_retirement
-                && match self.detach_transition_source(source) {
+                && match self.detach_transition_source(source, source_batch) {
                     Ok(()) => true,
                     Err(cause) => {
                         self.note_paced_fallback(

@@ -70,10 +70,27 @@ async fn routes_pass_an_optional_prepare_and_follow_an_effective_policy_on_eithe
         )
         .await;
         let before = source_route(40, 137, false);
+        // The reload's deferred refresh replies put EoR on the primary FIFO.
+        // Its source differs from the pending Prepare target.
+        primary
+            .try_send(RibUpdate::EndOfRib {
+                peer: peers[1],
+                session_id: 0,
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+            })
+            .unwrap();
         primary
             .try_send(test_routes_received(before.peer, vec![before.clone()]))
             .unwrap();
-        assert!(manager.drain_ready_updates().await);
+        assert!(
+            manager.drain_ready_updates().await,
+            "the unrelated EoR was held"
+        );
+        assert!(
+            manager.drain_ready_updates().await,
+            "the marker waited behind the EoR"
+        );
         drain_route_chunks(&mut manager);
         for receiver in &mut receivers {
             assert_marker(receiver, &before, 1);
@@ -107,10 +124,20 @@ async fn routes_pass_an_optional_prepare_and_follow_an_effective_policy_on_eithe
         // A restore remains mandatory when the caller leaves.
         let forward = (!restore).then_some(response);
         admit_policy(&mut manager, &primary, &general, restore, policy).await;
+        let later_eor = RibUpdate::EndOfRib {
+            peer: peers[1],
+            session_id: 0,
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+        };
+        primary.try_send(later_eor).unwrap();
         primary
             .try_send(test_routes_received(after.peer, vec![after.clone()]))
             .unwrap();
-        manager.drain_ready_updates().await;
+        assert!(
+            !manager.drain_ready_updates().await,
+            "an effective policy orders the later EoR"
+        );
         drain_route_chunks(&mut manager);
         let actor = tokio::spawn(manager.run_actor());
         let manager = finish_actor(primary, actor).await;

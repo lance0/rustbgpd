@@ -123,6 +123,14 @@ async fn exercise(overlap: bool, restore: bool) -> BTreeMap<Ipv4Addr, WireTrace>
     if !overlap {
         (&mut pending).await.unwrap().unwrap();
     }
+    run.rib_tx
+        .try_send(RibUpdate::EndOfRib {
+            peer: PeerId::from_ipv4(C),
+            session_id: 0,
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+        })
+        .unwrap();
     run.rib_tx.try_send(marker(BEFORE)).unwrap();
     if !overlap {
         run.settle().await;
