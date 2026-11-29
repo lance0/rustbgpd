@@ -5654,7 +5654,7 @@ impl RibManager {
             && !self.pending_group_admitted.contains_key(&peer)
             && self.group_recovery_fallback(peer).is_none()
         {
-            let mut seen = HashSet::with_capacity(withdraw.len());
+            let mut seen = HashSet::with_capacity(withdraw.len().min(group_prior.len()));
             withdraw.to_mut().retain(|(prefix, path_id)| {
                 self.replacement_checkpoint(false);
                 group_prior.contains(&crate::update::ExactExportKey::Unicast(*prefix, *path_id))
@@ -5663,13 +5663,13 @@ impl RibManager {
             super::retire_hash_set(&mut seen, &mut || self.replacement_checkpoint(false));
         }
         if let Some(admitted) = self.pending_group_admitted.get(&peer) {
-            let mut seen = HashSet::with_capacity(withdraw.len());
+            let mut seen = HashSet::with_capacity(withdraw.len().min(admitted.len()));
             withdraw.to_mut().retain(|(prefix, path_id)| {
                 self.replacement_checkpoint(false);
                 admitted.contains(&crate::update::ExactExportKey::Unicast(*prefix, *path_id))
                     && seen.insert((*prefix, *path_id))
             });
-            let mut vpn_seen = HashSet::with_capacity(vpn_withdraw.len());
+            let mut vpn_seen = HashSet::with_capacity(vpn_withdraw.len().min(admitted.len()));
             vpn_withdraw.retain(|key| {
                 self.replacement_checkpoint(false);
                 admitted.contains(&crate::update::ExactExportKey::Vpn(key.clone()))

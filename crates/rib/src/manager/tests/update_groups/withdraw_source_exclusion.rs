@@ -726,3 +726,82 @@ fn withdraw_source_with_a_full_writer_recovers_to_the_same_wire() {
         );
     }
 }
+
+/// Per-client best with rs-control on, in an untagged pass. A source with no
+/// lane rides the shared emission minus its own rows instead of the
+/// per-member rs-control walk; a source holding a lane substitution stays
+/// per member through its lane retire's `emit_target`. Either way each
+/// source's channel receives exactly the withdrawn keys it held.
+#[test]
+fn per_client_best_rs_control_sources_receive_exactly_their_owed_withdrawals() {
+    let shape = Shape {
+        per_client_best: true,
+        ..RS
+    };
+    let external = peer_v4(Ipv4Addr::new(192, 0, 2, 96));
+    let (IpAddr::V4(lane_source), IpAddr::V4(runner_up)) = (member_peer(0).addr(), external.addr())
+    else {
+        unreachable!()
+    };
+    let lane_prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 18, 0, 0), 24);
+    for lane in [false, true] {
+        let (mut manager, mut members) = fixture(&[shape; 4]);
+        register_test_peer(&mut manager, external, 0);
+        let group = manager.grouped_member_of(member_peer(0)).unwrap();
+        assert!(manager.group_ribs[&group].per_client_best);
+        assert!(manager.peer_rs_control.contains_key(&member_peer(0)));
+        // S (member 0) sources 0..2, member 1 sources 2..4 and the external
+        // source 4..6. With `lane`, S's route also wins the lane prefix over
+        // the external runner-up, so S holds the external route there.
+        let mut routes: Vec<_> = (0..2)
+            .map(|index| v4_route(index, member_peer(0)))
+            .collect();
+        routes.extend((2..4).map(|index| v4_route(index, member_peer(1))));
+        routes.extend((4..6).map(|index| v4_route(index, external)));
+        if lane {
+            routes.push(make_route_with_lp(lane_prefix, lane_source, 300));
+            routes.push(make_route_with_lp(lane_prefix, runner_up, 200));
+        }
+        let mut by_source = sourced(&routes);
+        by_source.remove(&external);
+        // The lane key is S's winner, but S's wire holds the substitution,
+        // which it must lose like any other held key.
+        by_source
+            .get_mut(&member_peer(0))
+            .unwrap()
+            .remove(&Prefix::V4(lane_prefix));
+        pass(&mut manager, routes.clone(), &[]);
+        fold_all(&mut members, &by_source);
+        let lane_key = (Prefix::V4(lane_prefix), 0);
+        assert_eq!(
+            members[0].wire.get(&lane_key),
+            lane.then_some(&external),
+            "lane = {lane}"
+        );
+        let before: Vec<HashSet<(Prefix, u32)>> = members
+            .iter()
+            .map(|member| member.wire.keys().copied().collect())
+            .collect();
+        let withdrawn = withdrawals(&routes);
+        let keys: HashSet<_> = withdrawn.iter().map(|(_, prefix)| (*prefix, 0)).collect();
+        let (_, rows) = pass(&mut manager, Vec::new(), &withdrawn);
+        if lane {
+            assert!(rows > 0, "the lane holder walks per member");
+        } else {
+            assert_eq!(rows, 0, "no source walks the pass");
+        }
+        let folded = fold_all(&mut members, &by_source);
+        assert_converged(&members, &withdrawn);
+        for (index, folded) in folded.iter().enumerate() {
+            let owed: HashSet<_> = before[index].intersection(&keys).copied().collect();
+            let received: HashSet<_> = folded.withdrawn.iter().copied().collect();
+            assert_eq!(
+                received.len(),
+                folded.withdrawn.len(),
+                "no duplicate withdrawal"
+            );
+            assert_eq!(received, owed, "member {index}, lane = {lane}");
+        }
+        assert_eq!(before[0].len(), 4 + usize::from(lane));
+    }
+}
