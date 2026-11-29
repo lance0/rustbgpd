@@ -2331,6 +2331,7 @@ mod export_policy;
 mod family_max_prefix;
 mod fleet_ingest;
 mod forwarding_state;
+mod held_route_overtake;
 mod import_policy;
 mod inbound_update;
 mod ingest_budget;

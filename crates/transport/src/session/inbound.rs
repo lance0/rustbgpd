@@ -1361,13 +1361,21 @@ impl PeerSession {
 
     /// Send a message about what this peer is sent (its export policy, a
     /// family becoming sendable) ahead of held input when everything held
-    /// is this session's own inbound route input. Those routes are never
-    /// sent back to this peer (the source is excluded from its own routes'
-    /// fan-out), so their order against what this peer is sent changes
-    /// nothing any receiver sees; anything else held (a `PeerUp` carrying
-    /// the old policy, a session end, a refresh marker, session context)
-    /// keeps the message in order behind it. Acknowledged on admission as
-    /// before, which is then immediate while the channel has room.
+    /// is this session's own inbound route input; anything else held (a
+    /// `PeerUp` carrying the old policy, a session end, a refresh marker,
+    /// session context) keeps the message in order behind it. Acknowledged
+    /// on admission as before, which is then immediate while the channel has
+    /// room, so the peer manager's policy-update deadline is met during a
+    /// burst.
+    ///
+    /// The held routes are never sent back to this peer, but they can change
+    /// the best path for a prefix the command re-exports to it. Going ahead
+    /// then gives this peer the transient that its input still unread in the
+    /// socket (behind its own budget) already produces: the competing path is
+    /// sent under the new policy, or in the unlocked family's table before
+    /// its End-of-RIB, and withdrawn once the held route is applied. The
+    /// peer's final Adj-RIB-Out is the same as in strict order.
+    /// `tests/held_route_overtake.rs` compares all three orders.
     pub(super) fn send_to_rib_ahead_of_held_routes(
         &mut self,
         update: RibUpdate,
