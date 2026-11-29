@@ -59,6 +59,21 @@ fn changed_source(manager: &mut RibManager, peer: PeerId, prefix: u8) {
     while manager.process_next_route_chunk() {}
 }
 
+fn withdraw_source(manager: &mut RibManager, peer: PeerId, prefix: u8) {
+    manager.handle_update(RibUpdate::RoutesReceived {
+        session_id: 0,
+        peer,
+        announced: vec![],
+        withdrawn: vec![(Prefix::V4(fixture_prefix(prefix)), 0)],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    while manager.process_next_route_chunk() {}
+}
+
 fn rejected_identities(
     manager: &RibManager,
     peer: PeerId,
@@ -225,6 +240,71 @@ fn stable_denial_keeps_target_history_and_replays_named_counters_after_source_ch
     assert_eq!(degraded_count(&manager), 0.0);
 }
 
+/// The clean commit and authoritative batch must leave identical per-member
+/// denial identities, policy counters and route-event counts.
+#[test]
+fn stable_denial_history_counters_and_events_match_authoritative_apply() {
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        Stable,
+        SourceChanged,
+        SourceWithdrawn,
+    }
+
+    let old = policy(0xFDE8_2101, 3, "export");
+    let new = policy(0xFDE8_2102, 3, "export");
+    for scenario in [
+        Change::Stable,
+        Change::SourceChanged,
+        Change::SourceWithdrawn,
+    ] {
+        let mut results = Vec::new();
+        for clean in [true, false] {
+            let (mut manager, peers, _writers) =
+                direct_clean_transition_fixture(&old, 4, 12, None, Some(RS_ASN));
+            if clean {
+                prepare(&mut manager, peers[0], &new);
+            }
+            match scenario {
+                Change::SourceChanged => {
+                    changed_source(&mut manager, peers[0], 3);
+                    changed_source(&mut manager, peers[1], 4);
+                }
+                Change::SourceWithdrawn => {
+                    changed_source(&mut manager, peers[0], 3);
+                    withdraw_source(&mut manager, peers[0], 3);
+                }
+                Change::Stable => {}
+            }
+            let event_before = manager.next_route_event_id;
+            if clean {
+                assert!(
+                    transition(&mut manager, &peers, &new),
+                    "scenario {scenario:?}"
+                );
+            } else {
+                let (reply, mut result) = oneshot::channel();
+                manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                    replacements: batch_replacements(&peers, &new),
+                    reply,
+                });
+                assert_eq!(result.try_recv().unwrap(), Ok(vec![]));
+            }
+            let state = peers
+                .iter()
+                .map(|&p| {
+                    (
+                        rejected_identities(&manager, p),
+                        manager.export_policy_counters[&p].snapshot(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            results.push((state, manager.next_route_event_id - event_before));
+        }
+        assert_eq!(results[0], results[1], "scenario {scenario:?}");
+    }
+}
+
 #[test]
 fn stable_denial_falls_back_before_emission_for_a_different_key_label_or_target_history() {
     let old = policy(0xFDE8_2101, 3, "old");
@@ -250,6 +330,92 @@ fn stable_denial_falls_back_before_emission_for_a_different_key_label_or_target_
             one_turn_before,
             "a clean refusal does not select the caller’s authoritative execution path"
         );
+    }
+}
+
+/// After inventory refusal, the authoritative owner can still stage the new
+/// table in pages. Closing a writer in between selects its synchronous path.
+#[tokio::test]
+async fn stable_denial_refusal_counts_one_turn_only_when_authoritative_apply_selects_it() {
+    use crate::manager::first_group_build::authoritative_reload_build_pages;
+
+    let old = deny_chain(fixture_prefix(3));
+    let new = deny_chain(fixture_prefix(4));
+    for close_writer in [false, true] {
+        let (mut manager, peers, mut writers) =
+            direct_clean_transition_fixture(&old, 4, 12, None, Some(RS_ASN));
+        prepare(&mut manager, peers[0], &new);
+        manager.first_group_build_min_routes = 1;
+        let metrics = manager.metrics.clone();
+        let (tx, rx) = mpsc::channel(4);
+        manager.rx = rx;
+        let actor = tokio::spawn(manager.run());
+
+        let (reply, result) = oneshot::channel();
+        tx.send(RibUpdate::ReplacePeerExportPolicies {
+            replacements: batch_replacements(&peers, &new),
+            reply,
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            result.await.unwrap().unwrap(),
+            crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+        );
+        let rejected = || {
+            counter_metric_value(
+                &metrics,
+                "bgp_rib_policy_transition_inventory_rejections_total",
+                &[],
+            )
+        };
+        assert_metric(rejected(), 1.0, "one refused inventory");
+        assert_metric(
+            policy_transition_outcome_total(&metrics, "fallback_handoff"),
+            1.0,
+            "clean terminal handoff",
+        );
+        assert_paced_fallbacks(&metrics, &[]);
+
+        // Match PeerManager's discard then authoritative apply sequence. A
+        // writer can close after the clean reply and before the next admission.
+        tx.send(RibUpdate::DiscardPreparedExportPolicyDestination {
+            peer: peers[0],
+            export_policy: Some(new.clone()),
+        })
+        .await
+        .unwrap();
+        if close_writer {
+            writers[0].close();
+        }
+        let before = authoritative_reload_build_pages();
+        let (reply, result) = oneshot::channel();
+        tx.send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements: batch_replacements(&peers, &new),
+            reply,
+        })
+        .await
+        .unwrap();
+        let failed_peers = result.await.unwrap().unwrap();
+        let pages = authoritative_reload_build_pages() - before;
+        if close_writer {
+            assert_eq!(pages, 0);
+            assert_paced_fallbacks(&metrics, &[("reload_build", "source_changed", 1.0)]);
+        } else {
+            assert_eq!(failed_peers, Vec::<PeerId>::new());
+            assert!(
+                pages > 0,
+                "the authoritative destination used a paged build"
+            );
+            assert_paced_fallbacks(&metrics, &[]);
+        }
+        assert_metric(
+            rejected(),
+            1.0,
+            "authoritative work must not repeat the clean rejection",
+        );
+        drop(tx);
+        actor.await.unwrap();
     }
 }
 

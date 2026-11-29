@@ -565,16 +565,44 @@ the memberless destination with its index.
 of existing export denials across a reload. The source and destination
 must agree on each denied prefix, source peer, path ID and policy label.
 This proof checks the live inventories at preparation and under the fence.
-It walks the smaller denial index, up to 64 ordered entries or physical hash
-buckets, and probes the other by key. Each member must already hold exactly
-its target-stamped denials after excluding its own routes. A successful
-commit retains that history and replays the destination’s denial counts by
-policy label and source. The retired source’s denial records share its
-existing page budget. Changed or unproved inventories go to authoritative
-apply before emission. Each rejection increments
-`bgp_rib_policy_transition_inventory_rejections_total` and logs its group
-pair with the `ineligible_shape` cause.
-The per-client-best exclusion in ADR-0126 Decision 8 still applies.
+It walks the cheaper denial index and probes the other by key. Each member
+must already hold exactly its target-stamped denials after excluding its
+own routes. A successful commit retains that history and applies the
+destination’s counts by policy label and source. Renaming the policy
+changes the counter label and therefore takes authoritative apply, even
+when the same prefix is denied. The retired source’s denial records share
+its existing page budget. The per-client-best exclusion in ADR-0126
+Decision 8 still applies.
+
+The shared proof runs within one actor poll, and the fenced path also
+checks each member’s history. The implementation caps the walked outer
+index at **64 ordered entries or physical hash buckets**, and requires a
+single identity in each checked prefix bucket. The bound also caps the
+number of denial identities each member can be asked to verify. Counting
+live prefixes alone would allow a sparse hash table to scan far more
+buckets. The value 64 is a conservative work limit for this synchronous
+proof. The one-denial timing fixture does not establish a latency bound
+at 64 denials. Above the limit, on changed identities, or when history
+differs, the RIB refuses the shared transition before emission. The
+inventory rejection increments
+`bgp_rib_policy_transition_inventory_rejections_total` and logs the
+cause. The authoritative owner separately accounts for any one-turn
+fallback it selects.
+
+Supporting larger stable denial sets requires a paged proof of both group
+equality and each member’s filtered history. The proposed follow-up would
+compare prefix, source, path ID and label once per cohort, under the
+existing transition page budget. Denied-only changes need entries in the
+change log because they have no advertised slot. A member’s proof must
+also account for its own-source exclusion. A valid stamp for a member’s
+history could be reused until a denial or its stamped history changes.
+A missing or invalid stamp would require a paged exact comparison before
+writer admission. The fenced commit would validate the recorded revisions.
+A changed revision would send the proof back to its change log. Log
+overflow or repeated invalidation must switch to an authoritative recovery
+that completes in pages under sustained churn. Providing that recovery
+for every admitted shape is part of the follow-up, together with
+work-count, wire and memory validation.
 
 ## Context
 
@@ -650,9 +678,8 @@ the ordinary exact-probe path rather than growing retained state.
 
 The fast RIB path accepts only clean, grouped-to-grouped, plain single-best
 unicast members moving across one source/destination group pair. Clean
-requires zero policy-filtered routes in both the source and destination
-groups, so the fast path covers only permit-set-preserving (attribute-only)
-policy changes; a policy that filters even one route always falls back. Dirty
+requires an unchanged permit set. Existing denials must pass the bounded
+single-best identity, label and member-history checks described above. Dirty
 or forced members, Add-Path, per-client-best, ORF, RTC, VPN or other private
 family state, selection gates, stale generations, closed or saturated writer
 channels, and exact-export rejection cause a fail-closed handoff before the

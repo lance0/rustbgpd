@@ -337,9 +337,10 @@ A policy reload that changes chain content regroups per-client-best members
 like any grouped member: the destination group's table *and lane* are built
 once per group (one candidate walk per prefix), members diff against
 regroup baselines. Per-client-best groups are **excluded from the ADR-0105
-narrow fast path**: its clean predicate (zero policy-filtered routes on
-both sides) contradicts the mitigation's reason to exist, and ADR-0105's
-"do not broaden" rule stands. They take the ordinary authoritative/regroup
+narrow fast path**. A per-client-best denial can substitute a different
+runner-up for each receiver. ADR-0105’s stable-denial proof checks one
+single-best identity per prefix and does not cover these substitutions.
+Per-client-best groups take the ordinary authoritative/regroup
 machinery behind the same fences; the 60-second pre-commit ownership budget
 and fail-closed handoff apply unchanged, and the handoff target — the
 per-peer path — remains a complete correctness fallback (Decision 9's
@@ -452,10 +453,9 @@ shape, F ∈ {0.1, 0.5}:
    grouped with `path_hiding = true` retained.
 
 Risk concentrates in Phase 2, not Phase 3. The runner-up lane is new
-group-shared mutable state, correctly excluded from the ADR-0105 fast
-path — that path's clean predicate (zero policy-filtered routes on both
-sides) contradicts the mitigation's reason to exist. The dirty-resync
-over-withdraw path and the channel-full `pending_extra_withdraws` seam
+group-shared mutable state. ADR-0105 excludes this lane because its
+single-best proof cannot establish receiver-specific substitutions. The
+dirty-resync over-withdraw path and the channel-full `pending_extra_withdraws` seam
 must both handle the lane arms before the classifier flips; defects in
 this design will concentrate at the emit seams, not the classifier
 flip.
