@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 import tempfile
 import unittest
@@ -6,6 +7,7 @@ from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
 import check_pacing_window as checker
+import check_probe_path as paths
 
 
 class PairedCells(unittest.TestCase):
@@ -88,6 +90,180 @@ class PairedCells(unittest.TestCase):
         self.assertEqual(result["windows"]["departure"]["expected_rows"], 11)
         self.assertEqual(result["windows"]["bulk_announce"]["on"]["wire_rows"], 1782)
         self.assertGreater(result["windows"]["bulk"]["samples"], result["windows"]["bulk_withdraw"]["samples"])
+
+    def ipv6_leg(self, cell, *, enabled="1", records=None, native=True):
+        probe = cell == self.on
+        self.write(cell, probe)
+        path = cell / "provenance.json"
+        data = json.loads(path.read_text())
+        data["workload"]["inputs"]["RELOADSTALL_PACING_IPV6_PROBE"] = enabled
+        path.write_text(json.dumps(data))
+        seed = dict(train_enabled=probe, source=10, witness=11, seed_sequence=0,
+                    seed_announcements=1, ipv6_eors=2, session_count=2, fleet_marker_updates=0)
+        with (cell / "reloadstall.log").open("a") as handle:
+            for changes in records if records is not None else [{}]:
+                print("pacing_ipv6_probe", json.dumps(seed | changes), file=handle)
+        if native:
+            with (cell / "daemon.log").open("a") as handle:
+                for w in self.windows[1:3]:
+                    when = datetime(1970,1,1,tzinfo=timezone.utc) + timedelta(microseconds=100003+w["start_us"])
+                    fields = dict(message="clean policy transition prestaged payload reconciled", path="unchanged",
+                                  dirty_keys=0, touched_rows=0, changed_rows=0, proof_retained=True)
+                    print(json.dumps(dict(timestamp=when.isoformat(), target="rustbgpd_rib::clean_export_probe",
+                                          fields=fields)), file=handle)
+
+    def ipv6_result(self):
+        return checker.grade(self.on, self.off, **self.shape, ipv6_diagnostic=True)
+
+    def test_marker_export_is_diagnostic_only(self):
+        self.summary["member_probe_updates"] = 1
+        self.write(self.on, True)
+        self.assertEqual(self.result()["verdict"], "PASS")
+        for cell in (self.on, self.off):
+            self.ipv6_leg(cell)
+        result = self.ipv6_result()
+        self.assertEqual((result["verdict"], result["wire_isolation"]), ("INVALID", "invalid"))
+        self.assertIn("fleet marker exports", result["diagnostic_legs"]["on"]["wire_error"])
+        self.summary["member_probe_updates"] = 0
+        self.ipv6_leg(self.on)
+        self.ipv6_leg(self.off, records=[dict(fleet_marker_updates=1)])
+        self.assertIn("fleet receiver", self.ipv6_result()["diagnostic_legs"]["off"]["wire_error"])
+
+    def test_ipv6_wire_requires_typed_seed_and_both_legs(self):
+        self.summary["member_probe_updates"] = 0
+        self.ipv6_leg(self.on)
+        self.ipv6_leg(self.off)
+        result = self.ipv6_result()
+        self.assertEqual((result["measurement_verdict"], result["wire_isolation"], result["scope"]),
+                         ("PASS", "verified", "ipv6_diagnostic"))
+        self.assertFalse(result["primary_qualification"])
+        self.assertEqual(result["path_comparison"], "unverified")
+        self.assertEqual(result["verdict"], "INVALID")
+        for records in ([], [{}, {}], [{"train_enabled": 0}], [{"train_enabled": True}],
+                        [{"source": 11}], [{"witness": 10}], [{"session_count": "2"}], [{"ipv6_eors": 1}],
+                        [{"seed_announcements": 2}], [{"seed_sequence": False}], [{"fleet_marker_updates": False}]):
+            with self.subTest(records=records):
+                self.ipv6_leg(self.off, records=records)
+                self.assertEqual(self.ipv6_result()["wire_isolation"], "invalid")
+
+    def test_mixed_address_families_cannot_grade_as_primary_or_diagnostic(self):
+        self.ipv6_leg(self.on)
+        with self.assertRaisesRegex(ValueError, "provenance"):
+            self.result()
+        with self.assertRaisesRegex(ValueError, "provenance"):
+            self.ipv6_result()
+        self.ipv6_leg(self.on, enabled="0")
+        with self.assertRaisesRegex(ValueError, "as a primary IPv4 cell"):
+            self.result()
+
+    def test_native_reload_comparison_needs_in_window_work_on_both_legs(self):
+        self.summary["member_probe_updates"] = 0
+        self.ipv6_leg(self.on)
+        self.ipv6_leg(self.off)
+        self.assertEqual(self.ipv6_result()["native_reload_comparison"], {"reload_a":"matched", "reload_b":"matched"})
+        log = self.on / "daemon.log"
+        original = log.read_text()
+        for before, after, verdict in (( '"path": "unchanged"', '"path": "resize"', "divergent"),
+                                       ('"dirty_keys": 0', '"dirty_keys": 1', "divergent"),
+                                       ('"dirty_keys": 0', '"dirty_keys": true', "unverified"),
+                                       ('rustbgpd_rib::clean_export_probe', 'unrelated', "unverified"),
+                                       ('1970-01-01T00:00:00.230003', '1970-01-01T00:00:00.239003', "unverified")):
+            with self.subTest(after=after):
+                log.write_text("".join(line.replace(before, after) if "clean_export_probe" in line else line
+                                       for line in original.splitlines(keepends=True)))
+                result = self.ipv6_result()
+                self.assertEqual(result["native_reload_comparison"]["reload_b"], verdict)
+                self.assertEqual(result["path_comparison"], verdict)
+                self.assertEqual((result["measurement_verdict"],result["verdict"]), ("PASS","INVALID"))
+
+    def write_path_controls(self):
+        for row in self.windows:
+            row["departure_input_pages"] = 0
+        v4_on, v4_off = (self.on.parent.parent / name for name in ("v4on", "v4off"))
+        self.summary["member_probe_updates"] = 0
+        self.ipv6_leg(self.on)
+        self.ipv6_leg(self.off)
+        for cell, probe in ((v4_on,True), (v4_off,False)):
+            self.write(cell, probe)
+            with (cell / "daemon.log").open("a") as daemon:
+                for line in (self.on / "daemon.log").read_text().splitlines(True):
+                    if "clean_export_probe" in line:
+                        daemon.write(line)
+        for index, cell in enumerate((v4_on,v4_off,self.on,self.off)):
+            afi, ticking = ("ipv4" if index < 2 else "ipv6"), index%2 == 0
+            digest = hashlib.sha256(Path(paths.__file__).with_name("probe-path.patch").read_bytes()).hexdigest()
+            (cell / "probe-control.json").write_text(json.dumps(dict(daemon_sha256="a"*64,observer_sha256="a"*64,
+                                                                       overlay_sha256=digest)))
+            with (cell / "reloadstall.log").open("a") as log:
+                print("pacing_lifetime", json.dumps(dict(start_unix_us=90000, end_unix_us=920000)), file=log)
+            with (cell / "daemon.log").open("a") as log:
+                def event(message, when, **fields):
+                    stamp = datetime(1970,1,1,tzinfo=timezone.utc) + timedelta(microseconds=when)
+                    print(json.dumps(dict(timestamp=stamp.isoformat(),target="pacing_control",
+                                          fields=dict(message=message, **fields))), file=log)
+                for stamp, n in ((80000,0),(110000,0),(900000,3),(950000,3)):
+                    event("registration counters", stamp, repairs=n, rewinds=0, marker_repairs=0, marker_rewinds=0)
+                for seq in range(0 if afi=="ipv6" else 1, 41 if ticking else 1):
+                    fields = dict(prefix=paths.PREFIXES[afi], peer="127.1.0.11", seq=seq)
+                    event("marker credit",200000+seq,**fields,charged=1,fleet_rows=0,fleet_enabled=True)
+                    event("marker dispatched",200000+seq,**fields,small=True,eligible=True,joined=False)
+                    if seq == 1:
+                        event("marker overtook",200000+seq,**fields,seam="receive")
+                    event("marker distributed",200000+seq,**fields,messages=1,passed_head=seq==1)
+        return v4_on,v4_off
+
+    def test_four_control_paths_require_real_matching_evidence(self):
+        refs = self.write_path_controls()
+        def compare():
+            return checker.grade(self.on,self.off,**self.shape,ipv6_diagnostic=True,ipv4_controls=refs)
+        result = compare()
+        self.assertEqual((result["verdict"],result["path_comparison"],result["primary_qualification"]), ("PASS","matched",False))
+        log = self.on / "daemon.log"
+        original = log.read_text()
+        for before, after, expected in (('"fleet_rows": 0', '"fleet_rows": 1', "divergent"),
+                                        ('"repairs": 3', '"repairs": 5', "divergent"),
+                                        ('"messages": 1', '"messages": 2', "divergent"),
+                                        ('"seam": "receive"', '"seam": "drain"', "divergent"),
+                                        ('"charged": 1', '"charged": false', "unverified"),
+                                        ('"marker dispatched"', '"lost dispatch"', "unverified"),
+                                        ('"prefix": "2001:db8:fffe::1/128"', '"prefix": "2001:db8:fffe::2/128"', "unverified")):
+            with self.subTest(before=before):
+                log.write_text(original.replace(before,after))
+                result = compare()
+                self.assertEqual((result["verdict"],result["path_comparison"]), ("INVALID",expected), result["differential"])
+        # Even perfectly matching silent FIFO runs do not prove the overtake path.
+        log.write_text(original)
+        for cell in (self.on,refs[0]):
+            path = cell/"daemon.log"
+            path.write_text("".join(line.replace('"passed_head": true','"passed_head": false') for line in
+                                    path.read_text().splitlines(True) if "marker overtook" not in line))
+        result = compare()
+        self.assertEqual(result["path_comparison"],"unverified")
+        self.assertIn("no positive",result["differential"]["reason"])
+
+    def test_diagnostic_detects_extra_fleet_work_without_changed_wire_or_outcomes(self):
+        refs = self.write_path_controls()
+        log = self.on / "reloadstall.log"
+        log.write_text(log.read_text().replace('"departure_input_pages": 0', '"departure_input_pages": 1', 1))
+        result = paths.compare(*refs, self.on, self.off)
+        self.assertEqual(result["path_comparison"], "divergent")
+        self.assertEqual(result["fleet_work_matches_silent"], {"ipv4": True, "ipv6": False})
+
+    def test_four_control_manifest_and_registration_bounds(self):
+        refs = self.write_path_controls()
+        cells = (*refs, self.on, self.off)
+        manifest = refs[0] / "probe-control.json"
+        original = manifest.read_text()
+        manifest.unlink()
+        self.assertEqual(paths.compare(*cells)["path_comparison"], "unverified")
+        manifest.write_text(original.replace("a"*64, "b"*64))
+        self.assertIn("matrix provenance", paths.compare(*cells)["reason"])
+        manifest.write_text(original)
+        samples = [(10,dict.fromkeys(paths.SCAN,0)), (20,dict.fromkeys(paths.SCAN,0)),
+                   (30,dict.fromkeys(paths.SCAN,1)), (40,dict.fromkeys(paths.SCAN,1))]
+        for start, end in ((10,35), (15,25), (15,40)):
+            with self.subTest(start=start,end=end), self.assertRaises(ValueError):
+                paths.snapshot_delta(samples,start,end)
 
     def test_reduced_legs_require_positive_native_settlement(self):
         prefix = ("pacing_departure ", "pacing_groups ", "pacing_retirement ")

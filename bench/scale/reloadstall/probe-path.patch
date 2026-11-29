@@ -1,0 +1,166 @@
+--- a/crates/rib/src/update.rs
++++ b/crates/rib/src/update.rs
+@@ -4503,7 +4503,28 @@
+     },
+ }
+
++pub(crate) fn control_marker_prefix(prefix: Prefix) -> bool {
++    match prefix {
++        Prefix::V4(p) => p.len == 24 && p.addr.octets() == [198, 18, 0, 0],
++        Prefix::V6(p) => p.len == 128 && p.addr.segments() == [0x2001, 0xdb8, 0xfffe, 0, 0, 0, 0, 1],
++    }
++}
++
+ impl RibUpdate {
++    /// Identify the two single-row real-wire controls in the disposable bench build.
++    pub fn control_marker(&self) -> Option<(Prefix, u32, std::net::IpAddr)> {
++        let (announced, withdrawn) = match self.unmetered() {
++            Self::RoutesReceived { announced, withdrawn, .. } => (announced, withdrawn),
++            Self::WireRoutesReceived(batch) => (&batch.announced, &batch.withdrawn),
++            _ => return None,
++        };
++        let [route] = announced.as_slice() else { return None };
++        if !withdrawn.is_empty() || !control_marker_prefix(route.prefix) {
++            return None;
++        }
++        Some((route.prefix, route.med_attr()?, route.peer.addr()))
++    }
++
+     /// Charge a route-bearing message to its session's `budget`, one route
+     /// per announced or withdrawn entry of any family: a withdrawal fans out
+     /// to as many receivers as an announcement. Any other message is
+--- a/crates/transport/src/session/inbound.rs
++++ b/crates/transport/src/session/inbound.rs
+@@ -1422,6 +1422,14 @@
+         let rows = self
+             .fleet_ingest
+             .rows_needed(update, self.session_unfinished_routes());
++        if let Some((prefix, seq, peer)) = update.control_marker() {
++            let charged = match update {
++                RibUpdate::SessionRoutes { permit, .. } => permit.routes(),
++                _ => 0,
++            };
++            tracing::info!(target: "pacing_control", %peer, %prefix, seq, charged, fleet_rows = rows,
++                fleet_enabled = self.fleet_ingest.available().is_some(), "marker credit");
++        }
+         if rows == 0 {
+             // An acquisition armed for this message, before the session's
+             // budget was replaced or its earlier routes finished, belongs to
+--- a/crates/rib/src/manager/parked_primaries.rs
++++ b/crates/rib/src/manager/parked_primaries.rs
+@@ -415,7 +415,7 @@
+     COUNT_VISITS.replace(0)
+ }
+
+-fn small_routes(update: &RibUpdate) -> bool {
++pub(super) fn small_routes(update: &RibUpdate) -> bool {
+     matches!(
+         classify(update),
+         Parked::Routes { announced, withdrawn, .. }
+--- a/crates/rib/src/manager/distribution/mod.rs
++++ b/crates/rib/src/manager/distribution/mod.rs
+@@ -114,6 +114,7 @@
+ /// Progress of the open distribution window; reset when it settles.
+ #[derive(Debug, Default)]
+ pub(in crate::manager) struct DistributionWindow {
++    pub(super) markers: Vec<(Prefix, u32, std::net::IpAddr)>,
+     /// When the window's first chunk started.
+     pub(in crate::manager) started: Option<std::time::Instant>,
+     /// Drained input messages.
+@@ -133,7 +134,7 @@
+ impl DistributionWindow {
+     /// Whether `update` may join an open window: unicast-only route input.
+     /// Every other update is a barrier the window settles before.
+-    fn admits(update: &RibUpdate) -> bool {
++    pub(super) fn admits(update: &RibUpdate) -> bool {
+         matches!(
+             update.unmetered(),
+             RibUpdate::RoutesReceived {
+@@ -9327,6 +9328,10 @@
+             return;
+         }
+         self.flush_pending_distribute();
++        for (prefix, seq, peer) in &window.markers {
++            tracing::info!(target: "pacing_control", %peer, %prefix, seq, messages = window.messages,
++                passed_head = window.passed_head, "marker distributed");
++        }
+         let withdrawn = std::mem::take(&mut self.pending_exact_export_withdrawals);
+         let retire_started = std::time::Instant::now();
+         self.retire_exact_export_rejections(withdrawn);
+--- a/crates/rib/src/loc_rib.rs
++++ b/crates/rib/src/loc_rib.rs
+@@ -104,6 +104,18 @@
+     overflow: bool,
+ }
+
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++static REPAIR_COUNT: AtomicU64 = AtomicU64::new(0);
++static REWIND_COUNT: AtomicU64 = AtomicU64::new(0);
++static MARKER_REPAIR_COUNT: AtomicU64 = AtomicU64::new(0);
++static MARKER_REWIND_COUNT: AtomicU64 = AtomicU64::new(0);
++
++pub(crate) fn control_scan_snapshot() {
++    tracing::info!(target: "pacing_control", repairs = REPAIR_COUNT.load(Relaxed),
++        rewinds = REWIND_COUNT.load(Relaxed), marker_repairs = MARKER_REPAIR_COUNT.load(Relaxed),
++        marker_rewinds = MARKER_REWIND_COUNT.load(Relaxed), "registration counters");
++}
++
+ impl RegistrationScan {
+     fn before_write(
+         &mut self,
+@@ -127,6 +139,8 @@
+             // A split of the original single table rewinds its only cursor, shard 0.
+             self.bucket = 0;
+             self.rewinds = self.rewinds.saturating_add(1);
++            REWIND_COUNT.fetch_add(1, Relaxed);
++            if crate::update::control_marker_prefix(prefix) { MARKER_REWIND_COUNT.fetch_add(1, Relaxed); }
+         }
+     }
+
+@@ -138,6 +152,8 @@
+             self.overflow = !self.queued.contains(&key);
+         } else if self.queued.insert(key) {
+             self.repairs.push_back(key);
++            REPAIR_COUNT.fetch_add(1, Relaxed);
++            if crate::update::control_marker_prefix(key) { MARKER_REPAIR_COUNT.fetch_add(1, Relaxed); }
+             if let Some(displaced) = &mut self.displaced {
+                 displaced.push_back(previous.cloned());
+             }
+--- a/crates/rib/src/manager/mod.rs
++++ b/crates/rib/src/manager/mod.rs
+@@ -5502,6 +5502,9 @@
+         // No batch is pending here, so this UPDATE opens the next window:
+         // mark it, so it takes in one queued message and no more.
+         self.distribution_window.passed_head = true;
++        if let Some((prefix, seq, peer)) = update.control_marker() {
++            tracing::info!(target: "pacing_control", %peer, %prefix, seq, seam = seam.as_str(), "marker overtook");
++        }
+         self.metrics.record_rib_inbound_overtake(seam);
+         Overtake::Admit(Box::new(update))
+     }
+@@ -5563,6 +5566,17 @@
+         if self.first_group_build.is_some() && self.first_group_writer_claim(&update) {
+             self.reserve_first_group_writer(update);
+             return;
++        }
++        if matches!(update.unmetered(), RibUpdate::PeerUp { .. } | RibUpdate::PeerDown { .. }) {
++            crate::loc_rib::control_scan_snapshot();
++        }
++        if let Some((prefix, seq, peer)) = update.control_marker() {
++            let small = parked_primaries::small_routes(&update);
++            let eligible = distribution::DistributionWindow::admits(&update);
++            let joined = self.distribution_window.messages > 0;
++            tracing::info!(target: "pacing_control", %peer, %prefix, seq, small, eligible, joined, "marker dispatched");
++            self.distribution_window.markers.push((prefix, seq, peer));
++            crate::loc_rib::control_scan_snapshot();
+         }
+         let turn = actor_turn::ActorTurn::new(&update, &self.ribs);
+         let started = std::time::Instant::now();
+@@ -8425,6 +8439,7 @@
+     /// Every poll, and every readiness-checkpoint slice within it, is timed
+     /// into `bgp_rib_actor_slice_seconds`.
+     pub async fn run(self) {
++        crate::loc_rib::control_scan_snapshot();
+         let recorder = self.metrics.rib_actor_slice_recorder();
+         let suspended = Arc::clone(&self.actor_suspended);
+         drop(slice_timing::TimedActor::new(self.run_actor(), recorder, suspended).await);

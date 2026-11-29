@@ -649,7 +649,11 @@ run_cell() {
         fi
         recheck_cell_provenance "$cell" || return 1
         memory_scope_launcher "$cdir/cgroup-memory" || return 1
-        "${MEMORY_SCOPE[@]}" "$REPO/target/release/rustbgpd" "$run/config.toml" \
+        local -a diagnostic_log=()
+        if [ "${RELOADSTALL_PACING_IPV6_PROBE:-0}" = 1 ]; then
+            diagnostic_log=(env "RUST_LOG=${RUST_LOG:-info},rustbgpd_rib::clean_export_probe=debug")
+        fi
+        "${MEMORY_SCOPE[@]}" "${diagnostic_log[@]}" "$REPO/target/release/rustbgpd" "$run/config.toml" \
             >"$cdir/daemon.log" 2>&1 &
         daemon_pid=$!
         live="$run/member.rpol" a="$run/gen-a.rpol" b="$run/gen-b.rpol"

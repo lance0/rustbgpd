@@ -1773,6 +1773,29 @@ fn stub_next_hop6(i: u32) -> Ipv6Addr {
     )
 }
 
+fn unicast_reach6(next_hop: Ipv6Addr, prefixes: &[Ipv6Prefix]) -> PathAttribute {
+    PathAttribute::MpReachNlri(Box::new(MpReachNlri {
+        afi: Afi::Ipv6,
+        safi: Safi::Unicast,
+        next_hop: IpAddr::V6(next_hop),
+        link_local_next_hop: None,
+        announced: prefixes
+            .iter()
+            .map(|p| NlriEntry {
+                path_id: 0,
+                prefix: Prefix::V6(*p),
+            })
+            .collect(),
+        flowspec_announced: vec![],
+        evpn_announced: vec![],
+        bgpls_announced: vec![],
+        labeled_announced: vec![],
+        vpn_announced: vec![],
+        rtc_announced: vec![],
+        vpn_flowspec_announced: vec![],
+    }))
+}
+
 /// The IPv6 announcement attributes: [`base_attrs`] minus the IPv4-only
 /// NEXT_HOP, plus the MP_REACH carrying the IPv6 next hop and NLRI.
 fn announce6_msgs(i: u32, prefixes: &[Ipv6Prefix]) -> Vec<Message> {
@@ -1784,26 +1807,7 @@ fn announce6_msgs(i: u32, prefixes: &[Ipv6Prefix]) -> Vec<Message> {
         .chunks(NLRI6_PER_MSG)
         .map(|chunk| {
             let mut attrs = common.clone();
-            attrs.push(PathAttribute::MpReachNlri(Box::new(MpReachNlri {
-                afi: Afi::Ipv6,
-                safi: Safi::Unicast,
-                next_hop: IpAddr::V6(stub_next_hop6(i)),
-                link_local_next_hop: None,
-                announced: chunk
-                    .iter()
-                    .map(|p| NlriEntry {
-                        path_id: 0,
-                        prefix: Prefix::V6(*p),
-                    })
-                    .collect(),
-                flowspec_announced: vec![],
-                evpn_announced: vec![],
-                bgpls_announced: vec![],
-                labeled_announced: vec![],
-                vpn_announced: vec![],
-                rtc_announced: vec![],
-                vpn_flowspec_announced: vec![],
-            })));
+            attrs.push(unicast_reach6(stub_next_hop6(i), chunk));
             Message::Update(UpdateMessage::build(
                 &[],
                 &[],
@@ -2717,6 +2721,13 @@ fn start_stub(ctx: Arc<Ctx>, i: u32, stream: TcpStream, track_rejoin: bool) -> S
                         let [total_prefixes, total_prefixes6] = rctx.totals;
                         let mut nlri = split_unicast_families(&parsed);
                         if let Some(probe) = rctx.wait_probe.as_ref() {
+                            if probe.ipv6_diagnostic
+                                && (nlri.v6_ann.contains(&update_wait::prefix6())
+                                    || nlri.v6_wd.contains(&update_wait::prefix6()))
+                            {
+                                // Count a leak before the receiver oracle rejects IPv6 on the fleet.
+                                probe.member_receipt();
+                            }
                             // Members receive the probe prefix (fleet chains carry no
                             // probe term); count it and keep it out of every other measure.
                             if update_wait::WaitProbe::take(&mut nlri, &parsed.attributes).is_some()
@@ -4893,7 +4904,7 @@ fn main() {
         .unwrap_or("127.0.0.1:9179")
         .parse()
         .expect("RELOADSTALL_REJOIN_METRICS_ADDR must be a SocketAddr");
-    let wait_probe = match std::env::var("RELOADSTALL_UPDATE_WAIT").as_deref() {
+    let mut wait_probe = match std::env::var("RELOADSTALL_UPDATE_WAIT").as_deref() {
         Err(_) | Ok("0") => pacing
             .as_ref()
             .map(|_| update_wait::WaitProbe::silent(n_peers)),
@@ -4909,6 +4920,18 @@ fn main() {
             std::process::exit(2);
         }
     };
+    match std::env::var("RELOADSTALL_PACING_IPV6_PROBE").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("0") => {}
+        Ok("1") if pacing.is_some() => {
+            wait_probe
+                .as_mut()
+                .expect("pacing establishes both sessions")
+                .ipv6_diagnostic = true;
+        }
+        _ => {
+            panic!("RELOADSTALL_PACING_IPV6_PROBE requires the pacing workload and a 0 or 1 value")
+        }
+    }
     assert!(
         rejoin_metrics_addr.ip().is_loopback() && rejoin_metrics_addr.port() > 0,
         "RELOADSTALL_REJOIN_METRICS_ADDR must be loopback with nonzero port"

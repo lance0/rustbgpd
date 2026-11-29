@@ -28,6 +28,24 @@ class RpkiScenarioTests(unittest.TestCase):
             args.append(str(changed_peers))
         return subprocess.run(args, env=env, capture_output=True, text=True, check=False)
 
+    def test_ipv6_diagnostic_changes_only_the_two_probe_neighbors_and_prefix(self):
+        env = {"GEN_UPDATE_WAIT": "1", "RELOADSTALL_PACING_WINDOWS": "1"}
+        with tempfile.TemporaryDirectory(prefix="probe-gen-", dir="/tmp") as tmp:
+            configs, policies = [], []
+            for version in ("0", "1"):
+                out = Path(tmp) / version
+                result = self.generate(out, cache=None, extra_env={**env, "RELOADSTALL_PACING_IPV6_PROBE": version})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                configs.append(tomllib.loads((out / "config.toml").read_text())["neighbors"])
+                policies.append([(out / name).read_text() for name in ("gen-a.rpol", "gen-b.rpol")])
+            self.assertEqual(configs[0][:8], configs[1][:8])
+            for i in (8, 9):
+                self.assertEqual(configs[0][i]["families"], ["ipv4_unicast"])
+                self.assertEqual(configs[1][i], {**configs[0][i], "families": ["ipv6_unicast"]})
+            for v4, v6 in zip(*policies, strict=True):
+                self.assertEqual(v4.count("198.18.0.0/24"), 1)
+                self.assertEqual(v6, v4.replace("198.18.0.0/24", "2001:db8:fffe::1/128"))
+
     def test_absent_knob_preserves_existing_policy_and_config(self):
         with tempfile.TemporaryDirectory(prefix="rpki-gen-", dir="/tmp") as tmp:
             out = Path(tmp) / "scenario"

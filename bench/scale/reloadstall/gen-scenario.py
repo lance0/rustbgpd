@@ -177,6 +177,11 @@ update_wait = os.environ.get("GEN_UPDATE_WAIT", os.environ.get("RELOADSTALL_UPDA
 if update_wait not in ("0", "1"):
     sys.exit("GEN_UPDATE_WAIT must be 0 or 1")
 update_wait = update_wait == "1"
+ipv6_probe = os.environ.get("RELOADSTALL_PACING_IPV6_PROBE", "0")
+if ipv6_probe not in ("0", "1") or (ipv6_probe == "1" and
+        (not update_wait or dualstack or os.environ.get("RELOADSTALL_PACING_WINDOWS") != "1")):
+    sys.exit("the IPv6 probe requires the IPv4 pacing fleet and the source/witness pair")
+ipv6_probe = ipv6_probe == "1"
 if update_wait and ibgp_rr_asn is not None:
     sys.exit("GEN_UPDATE_WAIT needs the route-server policy section; it excludes GEN_IBGP_RR_ASN")
 converged_rejoin = os.environ.get("GEN_CONVERGED_REJOIN", "0")
@@ -331,16 +336,17 @@ policy stable-out {
     term tag { add community 65400:9000; accept }
 }
 """ if mixed_export_only else ""
+    probe_prefix = "2001:db8:fffe::1/128" if ipv6_probe else "198.18.0.0/24"
     probe_policies = """
 policy probe-only {
-    term probe { if route.prefix == 198.18.0.0/24 { accept } }
+    term probe { if route.prefix == %s { accept } }
     term rest { reject }
 }
 
 policy probe-none {
     term rest { reject }
 }
-""" if update_wait else ""
+""" % probe_prefix if update_wait else ""
     rpki_term = (
         "    term reject-rpki-invalid { if route.rpki == invalid { reject } }\n"
         if rpki_cache is not None else ""
@@ -457,7 +463,8 @@ if update_wait:
             f'address = "{stub_addr(i)}"',
             f"remote_asn = {stub_asn(i)}",
             "route_server_client = true",
-            'families = ["ipv4_unicast", "ipv6_unicast"]' if dualstack
+            'families = ["ipv6_unicast"]' if ipv6_probe
+            else 'families = ["ipv4_unicast", "ipv6_unicast"]' if dualstack
             else 'families = ["ipv4_unicast"]',
             "hold_time = 180",
             f'import_policy_chain = ["{import_chain}"]',

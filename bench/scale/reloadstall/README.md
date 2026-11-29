@@ -677,6 +677,35 @@ reloadstall <n_peers> <total_prefixes> <daemon_port> <daemon_pid> \
   sends only keepalives after session establishment. A typical matrix shape uses `N_PEERS=700`,
   `TOTAL_PREFIXES=400400` and `RELOADS=2`.
 
+  For an optional IPv6 observer diagnostic, set
+  `RELOADSTALL_PACING_IPV6_PROBE=1` on both legs. The fleet and its
+  policies remain IPv4. Only the two observer sessions negotiate IPv6
+  unicast. Each leg receives their IPv6 End-of-RIBs and sends the same
+  initial `2001:db8:fffe::1/128` with MED 0. The witness validates
+  the exact prefix, source AS, origin, next hop and MED before the join.
+  The enabled source then replaces the route every 20 ms. The silent
+  source keeps the seed installed. Each fleet receiver counts any leaked
+  marker. Grade the pair with `check_pacing_window.py --ipv6-diagnostic`.
+  The matrix enables the existing clean-export debug events on this diagnostic.
+
+  Use `probe-path.patch` on a disposable daemon build for reduced routing-path
+  controls. Collect IPv4 enabled/silent and IPv6 enabled/silent cell directories
+  using the same instrumented binary and fleet fixture with JSON daemon logs
+  and `RUST_LOG=info,pacing_control=info,rustbgpd_rib::clean_export_probe=debug`.
+  Record the actual binary and overlay SHA-256 values in each directory's
+  `probe-control.json` as `daemon_sha256`, `observer_sha256` and
+  `overlay_sha256`. Run
+  `python3 check_probe_path.py IPV4_ON IPV4_OFF IPV6_ON IPV6_OFF`.
+  The comparison follows each marker through ingress credit, small-UPDATE
+  dispatch, observed overtake and distribution. It also checks registration
+  repairs and rewinds, native reload work, fleet inventories and marker exports.
+  Missing or divergent path evidence leaves the IPv6 wait unqualified.
+  The focused RIB test `one_row_wire_families_pass_the_same_receive_head`
+  holds the pending input fixed to check eligibility for each family. It
+  does not supply an overtake observation missing from the socket controls.
+  The IPv4 workload with the marker exported to fleet members is the
+  qualification benchmark.
+
   Add `RELOADSTALL_PACING_DENY=1` on both legs to deny
   `20.0.0.0/24` on fleet export in both generations. The oracle rejects a
   leak of that prefix and adjusts the expected inventory of each receiver.

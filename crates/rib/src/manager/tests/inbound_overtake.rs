@@ -536,6 +536,43 @@ async fn a_message_off_the_allowlist_closes_the_lane() {
     }
 }
 
+/// Separate eligibility from which queue ordering occurs on a real socket run.
+/// Both one-row wire families see the identical disjoint, passable head.
+#[tokio::test(start_paused = true)]
+async fn one_row_wire_families_pass_the_same_receive_head() {
+    let v4 = make_route(Ipv4Prefix::new(Ipv4Addr::new(198, 18, 0, 0), 24), OTHER);
+    let mut v6 = make_v6_route(
+        Ipv6Prefix::new("2001:db8:fffe::1".parse().unwrap(), 128),
+        "fd09::1".parse().unwrap(),
+    );
+    v6.peer = peer_v4(OTHER);
+    for marker in [v4, v6] {
+        let (tx, mut manager, _log) = fleet(1, 0);
+        let expected = marker.prefix;
+        let head = rows(source(0), 0, u32::try_from(OVERTAKE_ROWS + 1).unwrap());
+        let marker = test_routes_received(peer_v4(OTHER), vec![marker]);
+        for batch in [head, marker] {
+            tx.try_send(RibUpdate::WireRoutesReceived(
+                crate::update::WireRoutesReceived::new(batch, 0),
+            ))
+            .unwrap();
+        }
+        let Overtake::Admit(passed) = manager.take_overtake(RibInboundOvertakeSeam::Receive) else {
+            panic!("receive seam kept {expected:?} behind independent head");
+        };
+        let RibUpdate::WireRoutesReceived(wire) = *passed else {
+            panic!("expected original wire batch")
+        };
+        assert_eq!(wire.peer, peer_v4(OTHER));
+        assert_eq!(wire.announced.len(), 1);
+        assert_eq!(wire.announced[0].prefix, expected);
+        assert_eq!(
+            manager.parked.head().unwrap().session_peer(),
+            Some(peer_v4(source(0)))
+        );
+    }
+}
+
 /// An owner that counts queued primaries keeps the lane closed: a captured
 /// first-group commit frontier here. The same queue overtakes once it clears.
 #[tokio::test(start_paused = true)]

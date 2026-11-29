@@ -72,7 +72,7 @@ def compiler_coverage(path, lifetimes, windows, required, last_arrival_us=0):
                 preceding_unix_us=stamps[pre], following_unix_us=stamps[post], max_gap_us=max_gap)
 
 
-def load_leg(cell, probe, peers, prefixes, stable_denial, first_source_rows):
+def load_leg(cell, probe, peers, prefixes, stable_denial, first_source_rows, diagnostic=None):
     require((cell / "status").read_text().strip() == "pass", f"{cell}: unsuccessful matrix cell")
     require(not (cell.parent / "INVALID").exists(), f"{cell}: invalidated matrix cell")
     with (cell / "quiet.tsv").open() as handle:
@@ -83,6 +83,8 @@ def load_leg(cell, probe, peers, prefixes, stable_denial, first_source_rows):
     provenance = json.loads(provenance_file.read_text())
     inputs = provenance["workload"]["inputs"]
     require(inputs.pop("RELOADSTALL_UPDATE_WAIT") == str(int(probe)), "wrong probe setting")
+    require(inputs.get("RELOADSTALL_PACING_IPV6_PROBE", "0") == ("1" if diagnostic is not None else "0"),
+            "IPv6 probe provenance and requested grading mode differ")
     require(inputs.get("RELOADSTALL_PACING_WINDOWS") == "1" and inputs.get("GEN_UPDATE_WAIT") == "1",
             "expected pacing workload and identical configured witness pair")
     require(inputs.get("RELOADSTALL_PACING_DENY", "0") == str(int(stable_denial)), "wrong stable-denial shape")
@@ -97,7 +99,7 @@ def load_leg(cell, probe, peers, prefixes, stable_denial, first_source_rows):
     require(mem["VmHWM"] >= mem["VmRSS"] > 0 and mem["cg_peak"] >= mem["cg_current"] > 0
             and mem["cg_swap_max"] == 0, "missing memory peak or settled reading, or swap enabled")
 
-    phases, samples, summaries, lifetimes = read_log(cell / "reloadstall.log", probe, peers, prefixes, first_source_rows)
+    phases, samples, summaries, lifetimes = read_log(cell / "reloadstall.log", probe, peers, prefixes, first_source_rows, diagnostic)
     compiler = compiler_coverage(cell / "compiler-watch.json", lifetimes, phases, (peers, prefixes) == (700, 400400),
                                  integer(samples[-1], "arrived_us") if samples else 0)
     return provenance, phases, samples, summaries, mem, compiler
@@ -187,6 +189,12 @@ BATCH = "policy source batch complete"
 RELEASE = "policy source retirement complete"
 
 
+def epoch_us(record):
+    stamp = datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00"))
+    require(stamp.utcoffset() == timezone.utc.utcoffset(None), "reload event lacks UTC timestamp")
+    return (stamp - datetime(1970, 1, 1, tzinfo=timezone.utc)) // datetime.resolution
+
+
 def retirement_events(path):
     events = []
     with path.open() as handle:
@@ -200,10 +208,7 @@ def retirement_events(path):
                 continue
             if kind in (REGISTER, SETTLE) and fields.get("kind") != "sighup":
                 continue
-            stamp = datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00"))
-            require(stamp.utcoffset() == timezone.utc.utcoffset(None), "reload event lacks UTC timestamp")
-            delta = stamp - datetime(1970, 1, 1, tzinfo=timezone.utc)
-            events.append((kind, delta // datetime.resolution, fields))
+            events.append((kind, epoch_us(record), fields))
     return events
 
 
@@ -289,8 +294,48 @@ def reload_retirement(phase, receipt, groups, events):
     return dict(operation_id=op, batches=batch_ids, moved_members=len(before)-2, observed_us=observed, path=paths)
 
 
-def read_log(path, probe, peers, prefixes, first_source_rows=0):
-    rows = {label: [] for label in ("pacing_shape", "pacing_pair", "pacing_reload", "pacing_groups", "pacing_retirement", "pacing_flap", "pacing_departure", "pacing_window", "pacing_sample", "update_wait_summary", "pacing_lifetime")}
+def ipv6_probe_receipt(records, probe, peers, summaries):
+    require(len(records) == 1 and isinstance(records[0], dict), "missing or duplicate pacing_ipv6_probe")
+    record = records[0]
+    require(record["train_enabled"] is probe, "IPv6 train mode differs from provenance")
+    for key, expected in (("source", peers), ("witness", peers + 1), ("seed_sequence", 0),
+                          ("seed_announcements", 1), ("ipv6_eors", 2), ("session_count", 2)):
+        require(integer(record, key) == expected, f"wrong IPv6 {key}")
+    require(integer(record, "fleet_marker_updates") == 0, "IPv6 marker reached a fleet receiver")
+    if probe:
+        require(integer(summaries[0], "member_probe_updates") == 0, "IPv6 train summary shows fleet marker exports")
+    return record
+
+
+def native_reload_work(log, phase, lifecycle):
+    # The work event has no operation or group ID. Associate it only inside
+    # one validated, single-source committed batch on the serial RIB actor.
+    outcome = phase["retirement"]
+    require(outcome and len(outcome["path"]) == 1 and outcome["path"][0]["outcome"] == "committed"
+            and len(outcome["path"][0]["sources"]) == 1, "ambiguous or absent native batch")
+    opened, = (ts for kind, ts, f in lifecycle if kind == REGISTER and f["operation_id"] == outcome["operation_id"])
+    closed, = (ts for kind, ts, f in lifecycle if kind == BATCH and f["batch_id"] == outcome["batches"][0])
+    matched = []
+    message = "clean policy transition prestaged payload reconciled"
+    with log.open() as handle:
+        for line in handle:
+            if message not in line:
+                continue
+            record = json.loads(line)
+            fields = record["fields"]
+            if (record.get("target") != "rustbgpd_rib::clean_export_probe" or fields.get("message") != message
+                    or not opened <= epoch_us(record) <= closed):
+                continue
+            require(fields["path"] in ("unchanged", "patch", "resize") and type(fields["proof_retained"]) is bool,
+                    "invalid clean-export path or proof")
+            work = {k: integer(fields, k) for k in ("dirty_keys", "touched_rows", "changed_rows")}
+            matched.append(dict(work, path=fields["path"], proof_retained=fields["proof_retained"]))
+    require(len(matched) == 1, "missing or ambiguous native clean-export work")
+    return matched[0]
+
+
+def read_log(path, probe, peers, prefixes, first_source_rows=0, diagnostic=None):
+    rows = {label: [] for label in ("pacing_shape", "pacing_pair", "pacing_ipv6_probe", "pacing_reload", "pacing_groups", "pacing_retirement", "pacing_flap", "pacing_departure", "pacing_window", "pacing_sample", "update_wait_summary", "pacing_lifetime")}
     with path.open() as handle:
         for line in handle:
             name, _, raw = line.partition(" ")
@@ -359,6 +404,20 @@ def read_log(path, probe, peers, prefixes, first_source_rows=0):
                 phase["retirement_error"] = str(error)
     require(len(rows["update_wait_summary"]) == int(probe), "unexpected probe summary count")
     require(bool(rows["pacing_sample"]) == probe, "unexpected raw probe train")
+    if diagnostic is None:
+        require(not rows["pacing_ipv6_probe"], "IPv6 receipt cannot be graded as a primary IPv4 cell")
+    else:
+        try:
+            diagnostic["probe"] = ipv6_probe_receipt(rows["pacing_ipv6_probe"], probe, peers, rows["update_wait_summary"])
+        except (ValueError, KeyError, TypeError) as error:
+            diagnostic["wire_error"] = str(error)
+        diagnostic["reloads"] = {}
+        for phase in reload_phases:
+            try:
+                require(phase["retirement"], "missing correlated native retirement")
+                diagnostic["reloads"][phase["phase"]] = native_reload_work(path.with_name("daemon.log"), phase, events)
+            except (ValueError, KeyError, TypeError, OSError) as error:
+                diagnostic["reloads"][phase["phase"]] = {"error": str(error)}
     return phases, rows["pacing_sample"], rows["update_wait_summary"], rows["pacing_lifetime"]
 
 
@@ -452,17 +511,44 @@ def workload(peers, prefixes, stable_denial, first_source_rows=0):
     }
 
 
-def grade(on, off, peers, prefixes, stable_denial=False, first_source_rows=0):
-    on_id, on_windows, samples, summaries, on_mem, on_watch = load_leg(on, True, peers, prefixes, stable_denial, first_source_rows)
-    off_id, off_windows, _, _, off_mem, off_watch = load_leg(off, False, peers, prefixes, stable_denial, first_source_rows)
+def grade(on, off, peers, prefixes, stable_denial=False, first_source_rows=0, ipv6_diagnostic=False, ipv4_controls=None):
+    require(not ipv4_controls or ipv6_diagnostic, "differential controls require --ipv6-diagnostic")
+    diagnostics = {"on": {}, "off": {}} if ipv6_diagnostic else {}
+    on_id, on_windows, samples, summaries, on_mem, on_watch = load_leg(on, True, peers, prefixes, stable_denial, first_source_rows, diagnostics.get("on"))
+    off_id, off_windows, _, _, off_mem, off_watch = load_leg(off, False, peers, prefixes, stable_denial, first_source_rows, diagnostics.get("off"))
     require(on_id == off_id, "probe-on/off daemon, observer, source, host or workload differs")
     verdict, results = grade_windows(on_windows, off_windows, samples, summaries[0], peers, prefixes, stable_denial, first_source_rows)
-    return dict(verdict=verdict, peers=peers, prefixes=prefixes, stable_denial=stable_denial,
+    receipt = dict(verdict=verdict, peers=peers, prefixes=prefixes, stable_denial=stable_denial,
                 first_source_rows=source_zero(peers, prefixes, first_source_rows),
                 scope="full_shape" if (peers, prefixes) == (700, 400400) else "smoke",
                 quiet_tsv_scope="pre_cell_only", compiler_watch={"on": on_watch, "off": off_watch},
                 daemon_sha256=on_id["workload"]["sha256"], observer_sha256=on_id["sources"]["reloadstall"]["sha256"],
                 memory={"on": on_mem, "off": off_mem}, lifetime=results.pop("lifetime"), windows=results)
+    if ipv6_diagnostic:
+        phases = {}
+        for name in ("reload_b", "reload_a"):
+            a, b = (leg["reloads"][name] for leg in diagnostics.values())
+            if "error" in a or "error" in b:
+                phases[name] = "unverified"
+            elif a != b or a["path"] != "unchanged" or any(a[key] for key in ("dirty_keys", "touched_rows", "changed_rows")):
+                phases[name] = "divergent"
+            else:
+                phases[name] = "matched"
+        wire_ok = all("wire_error" not in leg for leg in diagnostics.values())
+        comparison = "divergent" if "divergent" in phases.values() else "unverified"
+        if ipv4_controls:
+            from check_probe_path import compare
+            control = compare(*ipv4_controls, on, off)
+            receipt["differential"] = control
+            if control["path_comparison"] == "divergent":
+                comparison = "divergent"
+            elif wire_ok and control["path_comparison"] == "matched" and all(s == "matched" for s in phases.values()):
+                comparison = "matched"
+        receipt.update(verdict=verdict if wire_ok and comparison == "matched" else "INVALID",
+                       scope="ipv6_diagnostic", primary_qualification=False,
+                       measurement_verdict=verdict, wire_isolation="verified" if wire_ok else "invalid",
+                       native_reload_comparison=phases, diagnostic_legs=diagnostics, path_comparison=comparison)
+    return receipt
 
 
 def grade_windows(on_windows, off_windows, samples, summary, peers, prefixes, stable_denial, first_source_rows=0):
@@ -606,9 +692,12 @@ def main():
     parser.add_argument("--first-source-rows", type=int, default=0,
                         help="base rows from the first contributor (0 for uniform allocation)")
     parser.add_argument("--stable-denial", action="store_true", help="the same export denial in both generations")
+    parser.add_argument("--ipv6-diagnostic", action="store_true", help="grade the optional IPv6 marker diagnostic")
+    parser.add_argument("--ipv4-controls", nargs=2, type=Path, metavar=("ON", "OFF"),
+                        help="optional reduced instrumented IPv4 on/off reference directories")
     args = parser.parse_args()
     try:
-        receipt = grade(args.on, args.off, args.peers, args.prefixes, args.stable_denial, args.first_source_rows)
+        receipt = grade(args.on, args.off, args.peers, args.prefixes, args.stable_denial, args.first_source_rows, args.ipv6_diagnostic, args.ipv4_controls)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         receipt = dict(verdict="INVALID", reason=str(error))
     print(json.dumps(receipt, indent=2))

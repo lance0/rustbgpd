@@ -44,6 +44,10 @@ pub(crate) fn prefix() -> Ipv4Prefix {
     Ipv4Prefix::new(Ipv4Addr::new(198, 18, 0, 0), 24)
 }
 
+pub(super) fn prefix6() -> Ipv6Prefix {
+    Ipv6Prefix::new(Ipv6Addr::new(0x2001, 0xdb8, 0xfffe, 0, 0, 0, 0, 1), 128)
+}
+
 struct Sample {
     sent_us: u64,
     phase: usize,
@@ -64,12 +68,15 @@ struct State {
     /// Fleet UPDATEs carrying the probe prefix (report-only).
     member_receipts: u64,
     session_error: Option<String>,
+    ipv6_eors: u32,
+    seed_announcements: u32,
 }
 
 pub(crate) struct WaitProbe {
     pub(crate) source: u32,
     pub(crate) witness: u32,
     train_enabled: bool,
+    pub(super) ipv6_diagnostic: bool,
     state: Mutex<State>,
     /// Set by [`finish`]: the train stops between samples.
     stop: watch::Sender<bool>,
@@ -89,6 +96,7 @@ impl WaitProbe {
             source: n_peers,
             witness: n_peers + 1,
             train_enabled: true,
+            ipv6_diagnostic: false,
             state: Mutex::default(),
             stop: watch::channel(false).0,
         };
@@ -245,6 +253,10 @@ impl WaitProbe {
             Some(format!("{unarrived} sample(s) never reached the witness"))
         } else if state.invalid > 0 {
             Some(format!("{} invalid probe receipt(s)", state.invalid))
+        } else if self.ipv6_diagnostic
+            && (state.ipv6_eors != 2 || state.seed_announcements != 1 || state.member_receipts != 0)
+        {
+            Some("incomplete IPv6 seed/EoR or marker reached the IPv4 fleet".into())
         } else if !self.train_enabled && state.member_receipts != 0 {
             Some("probe prefix reached member on silent arm".into())
         } else if state.witness_other > 0 {
@@ -282,8 +294,15 @@ struct Tasks {
     readers: Vec<tokio::task::JoinHandle<()>>,
 }
 
-async fn open_session(ctx: &Ctx, i: u32) -> Result<TcpStream, String> {
-    let open = stub_open(i, stub_asn(i), dualstack());
+async fn open_session(ctx: &Ctx, i: u32, ipv6_only: bool) -> Result<TcpStream, String> {
+    let mut open = stub_open(i, stub_asn(i), dualstack() || ipv6_only);
+    let required = if ipv6_only {
+        open.capabilities
+            .retain(|cap| !matches!(cap, Capability::MultiProtocol { afi: Afi::Ipv4, .. }));
+        &[(Afi::Ipv6, Safi::Unicast)][..]
+    } else {
+        required_families(dualstack())
+    };
     let bytes = encode_message(&Message::Open(open)).map_err(|e| format!("open encode: {e}"))?;
     let keepalive = encode_message(&Message::Keepalive).unwrap();
     let local = stub_addr(i);
@@ -293,7 +312,7 @@ async fn open_session(ctx: &Ctx, i: u32) -> Result<TcpStream, String> {
         &bytes,
         &keepalive,
         CONNECT_WINDOW,
-        required_families(dualstack()),
+        required,
     )
     .await
     .map(|(stream, _, _)| stream)
@@ -333,6 +352,63 @@ async fn read_updates(
     }
 }
 
+fn ipv6_marker(source: u32, seq: u32, mut attrs: Vec<PathAttribute>) -> Message {
+    attrs.retain(|attr| !matches!(attr, PathAttribute::NextHop(_)));
+    attrs.push(PathAttribute::Med(seq));
+    attrs.push(unicast_reach6(stub_next_hop6(source), &[prefix6()]));
+    Message::Update(UpdateMessage::build(
+        &[],
+        &[],
+        &attrs,
+        true,
+        false,
+        Ipv4UnicastMode::Body,
+    ))
+}
+
+/// Validate the witness's route-server view independently of the sender.
+fn ipv6_marker_sequence(update: &UpdateMessage, source: u32) -> Result<u32, String> {
+    let parsed = update.parse(true, false, &[]).map_err(|e| e.to_string())?;
+    if !parsed.announced.is_empty() || !parsed.withdrawn.is_empty() || parsed.attributes.len() != 4
+    {
+        return Err("unexpected IPv6 witness UPDATE".into());
+    }
+    let [origin, path, _, _] = pacing_windows::rs_fixture_attrs(source, PathAttribute::Med(0));
+    if !parsed.attributes.contains(&origin) || !parsed.attributes.contains(&path) {
+        return Err("wrong IPv6 witness origin or path".into());
+    }
+    let next_hop = Ipv6Addr::new(
+        0xfd09,
+        0,
+        0,
+        0,
+        0,
+        0,
+        (source / 200) as u16,
+        (source % 200 + 1) as u16,
+    );
+    let reach = parsed.attributes.iter().any(|attr| {
+        matches!(attr,
+        PathAttribute::MpReachNlri(mp) if mp.afi == Afi::Ipv6 && mp.safi == Safi::Unicast
+            && mp.next_hop == IpAddr::V6(next_hop) && mp.link_local_next_hop.is_none()
+            && mp.announced == [NlriEntry { path_id: 0, prefix: Prefix::V6(prefix6()) }])
+    });
+    if !reach {
+        return Err("wrong IPv6 witness MP_REACH".into());
+    }
+    parsed
+        .attributes
+        .iter()
+        .find_map(|attr| {
+            if let PathAttribute::Med(seq) = attr {
+                Some(*seq)
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| "missing IPv6 witness MED".into())
+}
+
 /// Keepalives, plus the 20 ms train on the source, until [`finish`] stops it.
 /// Returns the write half so the session stays up while samples drain.
 async fn write_loop(
@@ -357,8 +433,12 @@ async fn write_loop(
             _ = tick.tick(), if train.is_some() => {
                 let mut attrs = train.clone().unwrap();
                 let seq = probe.sent(now_us(&ctx));
-                attrs.push(PathAttribute::Med(seq));
-                let message = announce_msgs_packed(&attrs, &[prefix()], 1, false).pop().unwrap();
+                let message = if probe.ipv6_diagnostic {
+                    ipv6_marker(probe.source, seq, attrs)
+                } else {
+                    attrs.push(PathAttribute::Med(seq));
+                    announce_msgs_packed(&attrs, &[prefix()], 1, false).pop().unwrap()
+                };
                 let bytes = encode_message(&message).map_err(|e| format!("encode: {e}"))?;
                 writer.write_all(&bytes).await.map_err(|e| format!("write: {e}"))?;
             }
@@ -407,25 +487,46 @@ async fn run_pair(
         writers: Vec::new(),
         readers: Vec::new(),
     };
+    let (seed_tx, seed_rx) = tokio::sync::oneshot::channel();
+    let (mut seed_tx, mut seed_rx) = (Some(seed_tx), Some(seed_rx));
     for (index, witness) in [(probe.witness, true), (probe.source, false)] {
+        let mut witnessed_seed = if witness && probe.ipv6_diagnostic {
+            seed_tx.take()
+        } else {
+            None
+        };
         let train = (!witness && probe.train_enabled).then(|| base_attrs(index));
-        let stream = open_session(ctx, index).await.unwrap_or_else(|error| {
-            eprintln!("FAIL: update-wait probe session: {error}");
-            std::process::exit(1);
-        });
-        let (reader, writer) = stream.into_split();
+        let stream = open_session(ctx, index, probe.ipv6_diagnostic)
+            .await
+            .unwrap_or_else(|error| {
+                eprintln!("FAIL: update-wait probe session: {error}");
+                std::process::exit(1);
+            });
+        let (reader, mut writer) = stream.into_split();
         let rctx = Arc::clone(ctx);
         let (eor_tx, eor_rx) = tokio::sync::oneshot::channel();
         let mut eor_tx = Some(eor_tx);
         let mut last_seq = 0;
+        let expected_eor = if probe.ipv6_diagnostic {
+            let Message::Update(eor) = withdraw6_msg(&[]) else {
+                unreachable!()
+            };
+            eor
+        } else {
+            UpdateMessage {
+                withdrawn_routes: bytes::Bytes::new(),
+                path_attributes: bytes::Bytes::new(),
+                nlri: bytes::Bytes::new(),
+            }
+        };
         tasks.readers.push(tokio::spawn(async move {
             let probe = rctx.wait_probe.as_ref().unwrap();
             let result = read_updates(reader, |update| {
-                if update.withdrawn_routes.is_empty()
-                    && update.path_attributes.is_empty()
-                    && update.nlri.is_empty()
-                {
+                if update == &expected_eor {
                     if let Some(tx) = eor_tx.take() {
+                        if probe.ipv6_diagnostic {
+                            probe.state.lock().unwrap().ipv6_eors += 1;
+                        }
                         let _ = tx.send(());
                     } else if rctx.pacing.is_some() {
                         return Err("duplicate pair EoR".into());
@@ -436,6 +537,25 @@ async fn run_pair(
                     if rctx.pacing.is_some() {
                         return Err("UPDATE reached probe source".into());
                     }
+                    return Ok(());
+                }
+                if probe.ipv6_diagnostic {
+                    let seq = ipv6_marker_sequence(update, probe.source)?;
+                    if seq == 0 {
+                        let tx = witnessed_seed
+                            .take()
+                            .ok_or("duplicate IPv6 diagnostic seed")?;
+                        probe.state.lock().unwrap().seed_announcements += 1;
+                        let _ = tx.send(());
+                        return Ok(());
+                    }
+                    if !probe.train_enabled || seq <= last_seq || witnessed_seed.is_some() {
+                        return Err(format!(
+                            "unexpected IPv6 witness sequence {seq} after {last_seq}"
+                        ));
+                    }
+                    last_seq = seq;
+                    probe.arrived(Some(seq), now_us(&rctx));
                     return Ok(());
                 }
                 if !probe.train_enabled {
@@ -484,6 +604,23 @@ async fn run_pair(
             eprintln!("FAIL: update-wait probe session: stub {index} sent no End-of-RIB");
             std::process::exit(1);
         }
+        if probe.ipv6_diagnostic && !witness {
+            let seed = encode_message(&ipv6_marker(index, 0, base_attrs(index))).unwrap();
+            writer
+                .write_all(&seed)
+                .await
+                .expect("write IPv6 diagnostic seed");
+            if !matches!(
+                tokio::time::timeout(CONNECT_WINDOW, seed_rx.take().unwrap()).await,
+                Ok(Ok(()))
+            ) {
+                eprintln!(
+                    "FAIL: witness did not confirm IPv6 diagnostic seed: {:?}",
+                    probe.state.lock().unwrap().session_error
+                );
+                std::process::exit(1);
+            }
+        }
         tasks
             .writers
             .push(tokio::spawn(write_loop(Arc::clone(ctx), writer, train)));
@@ -511,6 +648,11 @@ async fn run_pair(
     }
     while probe.outstanding() > 0 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if probe.ipv6_diagnostic {
+        let state = probe.state.lock().unwrap();
+        println!("pacing_ipv6_probe {{\"source\":{},\"witness\":{},\"seed_sequence\":0,\"seed_announcements\":{},\"ipv6_eors\":{},\"session_count\":{},\"fleet_marker_updates\":{},\"train_enabled\":{}}}",
+            probe.source, probe.witness, state.seed_announcements, state.ipv6_eors, writers.len(), state.member_receipts, probe.train_enabled);
     }
     let summary = probe.summary();
     let cease = encode_message(&Message::Notification(NotificationMessage::new(
@@ -583,6 +725,44 @@ pub(crate) async fn finish(ctx: &Ctx, sessions: Option<Sessions>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipv6_witness_requires_the_exact_route_source_and_sequence() {
+        let source = 8;
+        let Message::Update(seed) = ipv6_marker(source, 0, base_attrs(source)) else {
+            unreachable!()
+        };
+        assert_eq!(ipv6_marker_sequence(&seed, source), Ok(0));
+        let Message::Update(marker) = ipv6_marker(source, 11, base_attrs(source)) else {
+            unreachable!()
+        };
+        assert_eq!(ipv6_marker_sequence(&marker, source), Ok(11));
+        assert!(ipv6_marker_sequence(&marker, source + 1).is_err());
+        let mut attrs = marker.parse(true, false, &[]).unwrap().attributes;
+        let corrupt = |attrs: &[PathAttribute]| {
+            UpdateMessage::build(&[], &[], attrs, true, false, Ipv4UnicastMode::Body)
+        };
+        for i in 0..attrs.len() {
+            let mut missing = attrs.clone();
+            missing.remove(i);
+            assert!(ipv6_marker_sequence(&corrupt(&missing), source).is_err());
+        }
+        let reach = attrs
+            .iter()
+            .position(|a| matches!(a, PathAttribute::MpReachNlri(_)))
+            .unwrap();
+        attrs[reach] = unicast_reach6(stub_next_hop6(source + 1), &[prefix6()]);
+        assert!(ipv6_marker_sequence(&corrupt(&attrs), source).is_err());
+        attrs[reach] = unicast_reach6(
+            stub_next_hop6(source),
+            &[Ipv6Prefix::new(Ipv6Addr::LOCALHOST, 128)],
+        );
+        assert!(ipv6_marker_sequence(&corrupt(&attrs), source).is_err());
+        let Message::Update(eor) = withdraw6_msg(&[]) else {
+            unreachable!()
+        };
+        assert!(ipv6_marker_sequence(&eor, source).is_err());
+    }
 
     fn summary_field<'a>(json: &'a str, key: &str) -> &'a str {
         let start = json.find(&format!("\"{key}\":")).unwrap() + key.len() + 3;
