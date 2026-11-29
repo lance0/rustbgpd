@@ -400,6 +400,22 @@ standard input is not split. Splitting counts entries, not bytes: a standard
 UPDATE of very short prefixes, such as 3,617 bytes withdrawing 511 IPv4 and
 1,026 IPv6 prefixes of /10 or shorter, is split too.
 
+A split UPDATE's chunks share one distribution pass where they can, as the
+whole message did. Transport marks every chunk but the last. Once a window
+holds a marked chunk, it may go past its usual bounds (1,024 affected
+prefixes, 4,096 routes, 256 messages, 5 ms) to take the next queued message,
+but only when that message is the same session's next chunk, already
+received with its entries from the bound, and only while the window stays
+within 16,384 routes, the fleet bound. A whole message charged at most the
+bound produced a pass of that size before. Any other message at the head
+gets the usual bounds, so another session's input between two chunks settles
+the window instead of extending it. The window never waits for a chunk: it
+holds the entries of the chunks it took, and a chunk still waiting for
+entries in transport finds the queue empty, so the window settles and
+returns them. Without this, every 1,536-entry chunk passes the 1,024-prefix
+bound and settles its own window: 175 passes in place of 16 for sixteen
+Extended Messages, and bulk completion took 43% longer.
+
 Some input carries more than 1,536 entries and is not cut further: route
 input of the other families (BGP-LS, VPN, labeled unicast, RT-Constrain), a
 message carrying `FlowSpec` or EVPN entries, and a chunk for one prefix with

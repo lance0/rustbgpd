@@ -1260,25 +1260,37 @@ impl PeerSession {
         // An oversized batch takes the fleet bound in chunks, each charged
         // its own rows and waiting its own turn, in session order behind the
         // chunks before it. Once one waits, the rest are held behind it, so
-        // nothing later from this session passes them.
+        // nothing later from this session passes them. Every chunk but the
+        // last is marked, so the RIB distributes the chunks in one pass.
         match self.fleet_ingest.chunk_rows() {
             Some(chunk_rows) if update.route_rows().is_some_and(|rows| rows > chunk_rows) => {
-                for chunk in update.into_row_chunks(chunk_rows) {
-                    self.deliver_route_message(chunk)?;
+                let mut chunks = update.into_row_chunks(chunk_rows).into_iter().peekable();
+                while let Some(chunk) = chunks.next() {
+                    self.deliver_route_message(chunk, chunks.peek().is_some())?;
                 }
                 Ok(())
             }
-            _ => self.deliver_route_message(update),
+            _ => self.deliver_route_message(update, false),
         }
     }
 
-    /// Charge one route message to the session's budget and send it.
-    fn deliver_route_message(&mut self, update: RibUpdate) -> Result<(), ()> {
+    /// Charge one route message to the session's budget and send it;
+    /// `more_chunks_follow` marks a chunk of a split UPDATE but the last.
+    fn deliver_route_message(
+        &mut self,
+        update: RibUpdate,
+        more_chunks_follow: bool,
+    ) -> Result<(), ()> {
         // Every route-bearing message of every family passes here, so none
         // goes around the ingest budget.
         let update = match &self.ingest_budget {
             Some(budget) => {
-                let update = update.metered(budget);
+                let mut update = update.metered(budget);
+                if let RibUpdate::SessionRoutes { permit, .. } = &mut update
+                    && more_chunks_follow
+                {
+                    permit.set_more_chunks_follow();
+                }
                 // The one place the gate closes: where the budget is charged.
                 self.ingest_gate_closed |= budget.gate_closed(false);
                 update

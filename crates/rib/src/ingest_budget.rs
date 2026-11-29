@@ -105,6 +105,7 @@ impl IngestBudget {
             budget: Arc::clone(self),
             routes,
             fleet: None,
+            more_chunks_follow: false,
         }
     }
 }
@@ -116,6 +117,7 @@ pub struct IngestPermit {
     budget: Arc<IngestBudget>,
     routes: usize,
     fleet: Option<OwnedSemaphorePermit>,
+    more_chunks_follow: bool,
 }
 
 impl IngestPermit {
@@ -129,6 +131,19 @@ impl IngestPermit {
     #[must_use]
     pub fn holds_fleet_rows(&self) -> bool {
         self.fleet.is_some()
+    }
+
+    /// Whether the message is a chunk of a split UPDATE with more chunks of
+    /// it to follow ([`RibUpdate::into_row_chunks`]). The RIB keeps such a
+    /// message's distribution window open for the next chunk.
+    #[must_use]
+    pub fn more_chunks_follow(&self) -> bool {
+        self.more_chunks_follow
+    }
+
+    /// Mark the message as a chunk that more chunks of its UPDATE follow.
+    pub fn set_more_chunks_follow(&mut self) {
+        self.more_chunks_follow = true;
     }
 }
 

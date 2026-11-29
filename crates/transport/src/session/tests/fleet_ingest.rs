@@ -997,3 +997,25 @@ async fn an_oversized_prefix_group_is_charged_its_actual_rows() {
     );
     drop((holder, sessions));
 }
+
+/// Every chunk of a split UPDATE but its last is marked as continued, so the
+/// RIB distributes the chunks in one pass; an unsplit message is not.
+#[tokio::test]
+async fn every_chunk_but_the_last_is_marked_as_continued() {
+    let fleet = FleetIngest::new();
+    let (rib_tx, mut rib_rx) = mpsc::channel(64);
+    let mut session = fleet_session(1, &rib_tx, &fleet);
+    let extended = rows_message(&session, 1, EXTENDED);
+    session.deliver_routes_to_rib(extended).unwrap();
+    let after = rows_message(&session, 2, 10);
+    session.deliver_routes_to_rib(after).unwrap();
+    let marks: Vec<_> = std::iter::from_fn(|| rib_rx.try_recv().ok())
+        .map(|update| match update {
+            RibUpdate::SessionRoutes { permit, .. } => permit.more_chunks_follow(),
+            _ => panic!("a metered message"),
+        })
+        .collect();
+    let mut expected = vec![true; EXTENDED.div_ceil(FLEET_BATCH_SHARE_ROUTES) - 1];
+    expected.extend([false, false]);
+    assert_eq!(marks, expected);
+}

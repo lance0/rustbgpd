@@ -1234,3 +1234,292 @@ async fn a_long_lived_stale_deadline_between_chunks_matches_a_whole_arrival() {
 async fn a_refresh_window_deadline_between_chunks_matches_a_whole_arrival() {
     expiry_between_chunks_matches_a_whole_arrival(Stale::EnhancedRefresh).await;
 }
+
+/// A fleet-paced split-UPDATE workload driven the way transport admits it:
+/// each session's chunks in order, every chunk charged to its session's
+/// budget and taking its fleet rows in arrival order, every chunk but an
+/// UPDATE's last marked as continued, and the RIB run until idle whenever
+/// no waiting chunk fits. Synchronous, so every ordering is the schedule's.
+struct SplitFleet {
+    tx: mpsc::Sender<RibUpdate>,
+    manager: RibManager,
+    member: mpsc::Receiver<OutboundRouteUpdate>,
+    fleet: crate::ingest_budget::FleetIngest,
+    budgets: Vec<Arc<crate::ingest_budget::IngestBudget>>,
+    /// Each session's chunks still to send, in order.
+    chunks: Vec<VecDeque<RibUpdate>>,
+    /// Sessions whose next chunk waits for fleet rows, in arrival order.
+    waiting: VecDeque<usize>,
+}
+
+/// One chunk of a split UPDATE.
+const CHUNK: usize = crate::ingest_budget::FLEET_BATCH_SHARE_ROUTES;
+
+fn split_source(session: usize) -> PeerId {
+    peer_v4(Ipv4Addr::new(10, 1, 0, u8::try_from(session + 1).unwrap()))
+}
+
+/// `rows` distinct announcements from `peer`, numbered by `tag`.
+fn split_update(peer: PeerId, tag: u32, rows: usize) -> RibUpdate {
+    let announced = (0..rows)
+        .map(|index| {
+            let index = u32::try_from(index).unwrap();
+            let prefix = Ipv4Prefix::new(Ipv4Addr::from((tag << 24) | (index << 8)), 24);
+            Route {
+                peer,
+                ..make_route(prefix, Ipv4Addr::new(10, 1, 0, 1))
+            }
+        })
+        .collect();
+    RibUpdate::RoutesReceived {
+        peer,
+        session_id: 0,
+        announced,
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    }
+}
+
+impl SplitFleet {
+    /// `sessions` sessions, each with one UPDATE of `rows` distinct
+    /// prefixes, under a fleet bound of `fleet_rows`.
+    fn new(sessions: usize, rows: usize, fleet_rows: usize) -> Self {
+        let (tx, rx) = mpsc::channel(4096);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let (mut up, _) = member_up(peer_v4(Ipv4Addr::new(10, 0, 8, 1)), 1);
+        let (outbound_tx, mut member) = mpsc::channel(1 << 16);
+        if let RibUpdate::PeerUp {
+            outbound_tx: slot, ..
+        } = &mut up
+        {
+            *slot = outbound_tx;
+        }
+        manager.handle_update(up);
+        let _ = route_envelopes(&mut member);
+        let fleet = crate::ingest_budget::FleetIngest::with_rows(fleet_rows);
+        let chunk_rows = fleet.chunk_rows().unwrap();
+        let mut chunks = Vec::new();
+        for session in 0..sessions {
+            let peer = split_source(session);
+            register_test_peer(&mut manager, peer, 0);
+            let tag = u32::try_from(session + 1).unwrap();
+            chunks.push(
+                split_update(peer, tag, rows)
+                    .into_row_chunks(chunk_rows)
+                    .into(),
+            );
+        }
+        Self {
+            tx,
+            manager,
+            member,
+            fleet,
+            budgets: (0..sessions)
+                .map(|_| crate::ingest_budget::IngestBudget::new())
+                .collect(),
+            chunks,
+            waiting: (0..sessions).collect(),
+        }
+    }
+
+    /// Send `session`'s next chunk if its fleet rows are free.
+    fn send_next(&mut self, session: usize) -> bool {
+        let queue = &mut self.chunks[session];
+        let more = queue.len() > 1;
+        let mut chunk = queue
+            .front()
+            .expect("a chunk to send")
+            .clone_unicast()
+            .metered(&self.budgets[session]);
+        if more && let RibUpdate::SessionRoutes { permit, .. } = &mut chunk {
+            permit.set_more_chunks_follow();
+        }
+        let rows = self.fleet.rows_needed(&chunk, usize::MAX);
+        if self.fleet.available().unwrap() < rows as usize {
+            return false;
+        }
+        assert!(self.fleet.admit_or_queue(&mut chunk, rows).is_none());
+        queue.pop_front();
+        self.tx.try_send(chunk).unwrap();
+        true
+    }
+
+    /// Send every waiting chunk that fits, in arrival order; return how many.
+    fn admit(&mut self) -> usize {
+        let mut sent = 0;
+        while let Some(&session) = self.waiting.front() {
+            if !self.send_next(session) {
+                break;
+            }
+            self.waiting.pop_front();
+            if !self.chunks[session].is_empty() {
+                self.waiting.push_back(session);
+            }
+            sent += 1;
+        }
+        sent
+    }
+
+    /// Run until every chunk is applied; return the member's envelopes,
+    /// one per distribution pass.
+    fn run(&mut self) -> Vec<OutboundRouteUpdate> {
+        let mut envelopes = Vec::new();
+        while self.admit() > 0 {
+            drain_primary(&mut self.manager);
+            envelopes.extend(route_envelopes(&mut self.member));
+        }
+        assert!(self.waiting.is_empty(), "every chunk was admitted");
+        envelopes
+    }
+}
+
+/// Unicast route input, copied for sending (route messages are not `Clone`).
+trait CloneUnicast {
+    fn clone_unicast(&self) -> RibUpdate;
+}
+
+impl CloneUnicast for RibUpdate {
+    fn clone_unicast(&self) -> RibUpdate {
+        let RibUpdate::RoutesReceived {
+            peer,
+            session_id,
+            announced,
+            withdrawn,
+            ..
+        } = self
+        else {
+            panic!("a unicast chunk");
+        };
+        RibUpdate::RoutesReceived {
+            peer: *peer,
+            session_id: *session_id,
+            announced: announced.clone(),
+            withdrawn: withdrawn.clone(),
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        }
+    }
+}
+
+fn announced_per_pass(envelopes: &[OutboundRouteUpdate]) -> Vec<usize> {
+    envelopes
+        .iter()
+        .map(|update| update.announce.len())
+        .collect()
+}
+
+/// Work count: one Extended Message of 16,373 routes, admitted as eleven
+/// chunks that all fit the fleet bound, is distributed in one pass, as the
+/// whole message was. Red without continuation: each 1,536-route chunk
+/// reaches the 1,024-prefix bound and settles its own window (11 passes).
+#[tokio::test]
+async fn one_split_update_is_distributed_in_one_pass() {
+    let rows = 16_373;
+    let mut run = SplitFleet::new(1, rows, crate::ingest_budget::FLEET_INGEST_ROUTES);
+    let envelopes = run.run();
+    assert_eq!(announced_per_pass(&envelopes), vec![rows]);
+    assert_eq!(run.manager.distribution_window.open_splits, vec![]);
+}
+
+/// Progress at a full fleet: four sessions' split UPDATEs of three chunks
+/// overlap under a bound of three chunks, so most chunks wait for rows that
+/// only a settled window returns. Every route reaches the Loc-RIB and the
+/// member, and every permit returns.
+#[tokio::test]
+async fn split_updates_make_progress_at_a_full_fleet() {
+    let (sessions, rows) = (4, 3 * CHUNK);
+    let mut run = SplitFleet::new(sessions, rows, 3 * CHUNK);
+    let envelopes = run.run();
+    let announced: usize = announced_per_pass(&envelopes).iter().sum();
+    assert_eq!(announced, sessions * rows, "every route reaches the member");
+    assert_eq!(
+        run.manager.loc_rib.len(),
+        sessions * rows,
+        "and the Loc-RIB"
+    );
+    assert_eq!(
+        run.fleet.available(),
+        Some(3 * CHUNK),
+        "every fleet row returns"
+    );
+    assert!(run.budgets.iter().all(|budget| budget.unfinished() == 0));
+    let window = &run.manager.distribution_window;
+    assert!(window.open_splits.is_empty() && window.started.is_none());
+}
+
+/// Another session's message queued between two chunks of a split UPDATE
+/// settles the window under the normal bounds instead of extending it: the
+/// first chunk is distributed alone, and the other message opens the next
+/// window, which then continues the split UPDATE to its last chunk. Red
+/// when an open split lifts the bounds for any queued input (one pass), and
+/// on the parent, where every chunk settles its own window (three passes).
+#[tokio::test]
+async fn another_sessions_message_between_chunks_settles_under_the_bounds() {
+    let mut run = SplitFleet::new(1, 3 * CHUNK, crate::ingest_budget::FLEET_INGEST_ROUTES);
+    let other = peer_v4(Ipv4Addr::new(10, 2, 0, 1));
+    register_test_peer(&mut run.manager, other, 0);
+    assert!(run.send_next(0), "the first chunk");
+    run.tx.try_send(split_update(other, 99, 10)).unwrap();
+    assert!(run.send_next(0) && run.send_next(0), "the other two");
+    drain_primary(&mut run.manager);
+    let envelopes = route_envelopes(&mut run.member);
+    assert_eq!(announced_per_pass(&envelopes), vec![CHUNK, 10 + 2 * CHUNK]);
+}
+
+/// A session that ends while a split UPDATE of it is open in the window
+/// still lets the window settle: at its session end (a barrier), or at an
+/// empty queue when nothing more of it arrives. The window keeps no open
+/// split, and every row returns to the fleet.
+#[tokio::test]
+async fn a_session_ending_mid_update_still_settles_the_window() {
+    for session_end in [true, false] {
+        let mut run = SplitFleet::new(1, 3 * CHUNK, crate::ingest_budget::FLEET_INGEST_ROUTES);
+        assert!(
+            run.send_next(0) && run.send_next(0),
+            "two chunks, more to follow"
+        );
+        if session_end {
+            run.tx
+                .try_send(RibUpdate::PeerDown {
+                    peer: split_source(0),
+                    session_id: 0,
+                })
+                .unwrap();
+        }
+        drain_primary(&mut run.manager);
+        let envelopes = route_envelopes(&mut run.member);
+        assert_eq!(
+            envelopes[0].announce.len(),
+            2 * CHUNK,
+            "session end {session_end}: the open chunks are distributed in one pass"
+        );
+        let window = &run.manager.distribution_window;
+        assert!(window.open_splits.is_empty() && window.started.is_none());
+        assert_eq!(
+            run.fleet.available(),
+            Some(crate::ingest_budget::FLEET_INGEST_ROUTES)
+        );
+        assert_eq!(run.budgets[0].unfinished(), 0);
+    }
+}
+
+/// The ceiling stops coalescing: a split UPDATE of 24 chunks, all admitted
+/// under a larger bound, is distributed in passes of at most the fleet
+/// ingest bound (ten chunks), not in one pass. Red without the ceiling (one
+/// pass) and on the parent (24).
+#[tokio::test]
+async fn the_window_ceiling_stops_coalescing_a_split_update() {
+    let mut run = SplitFleet::new(1, 24 * CHUNK, 24 * CHUNK);
+    let envelopes = run.run();
+    assert_eq!(
+        announced_per_pass(&envelopes),
+        vec![10 * CHUNK, 10 * CHUNK, 4 * CHUNK]
+    );
+}
