@@ -2794,30 +2794,30 @@ impl RibManager {
                         cursor,
                         memo,
                     });
-                } else {
-                    #[cfg(feature = "bench-internals")]
-                    memo.record_replacement_capacities(manager);
-                    memo.retire_with(&mut || manager.replacement_checkpoint_at("retirement", false));
-                    if let Some(prefixes) = prefixes.as_mut() {
-                        super::retire_vec(prefixes, &mut || manager.replacement_checkpoint_at("retirement", false));
-                    }
-                    manager.replacement_checkpoint(true);
-                    debug!(
-                        destination,
-                        maintained = false,
-                        elapsed_ms =
-                            u64::try_from(pending.elapsed().as_millis()).unwrap_or(u64::MAX),
-                        "clean policy transition entering BuildInventory"
-                    );
-                    pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory {
-                        source,
-                        destination,
-                        keys: None,
-                        cursor: 0,
-                        inventory:
-                            super::update_groups::CleanPolicyTransitionInventoryBuilder::default(),
-                    });
+                    return CleanPolicyTransitionAdvance::Continue(pending);
                 }
+                #[cfg(feature = "bench-internals")]
+                memo.record_replacement_capacities(manager);
+                memo.retire_with(&mut || manager.replacement_checkpoint_at("retirement", false));
+                if let Some(prefixes) = prefixes.as_mut() {
+                    super::retire_vec(prefixes, &mut || manager.replacement_checkpoint_at("retirement", false));
+                }
+                manager.replacement_checkpoint(true);
+                debug!(
+                    destination,
+                    maintained = false,
+                    elapsed_ms =
+                        u64::try_from(pending.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "clean policy transition entering BuildInventory"
+                );
+                pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory {
+                    source,
+                    destination,
+                    keys: None,
+                    cursor: 0,
+                    inventory:
+                        super::update_groups::CleanPolicyTransitionInventoryBuilder::default(),
+                });
                 CleanPolicyTransitionAdvance::Continue(pending)
             }
             CleanPolicyTransitionPhase::BuildInventory {
