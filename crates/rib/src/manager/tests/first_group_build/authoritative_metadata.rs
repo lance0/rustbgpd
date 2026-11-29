@@ -69,8 +69,10 @@ fn regex_export_policy_uses_the_synchronous_authoritative_path() {
     assert_eq!(manager.export_policy_for(receiver(1)), Some(&chain));
 }
 
-#[test]
-fn generated_route_server_tag_policies_build_private_forward_and_restore_destinations() {
+#[tokio::test]
+async fn generated_route_server_tag_policies_build_private_forward_and_restore_destinations() {
+    use crate::manager::first_group_build::authoritative_reload_build_pages;
+
     for pair_action in ["", "add community 65401:1;"] {
         let generation = |tag| {
             rpol_chain(
@@ -90,20 +92,30 @@ fn generated_route_server_tag_policies_build_private_forward_and_restore_destina
         assert_eq!(forward.try_recv().unwrap().unwrap(), Vec::<PeerId>::new());
         let peer = receiver(1);
         assert_eq!(manager.export_policy_for(peer), Some(&b));
-        let (reply, mut restore) = oneshot::channel();
-        manager.handle_update(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
-            replacements: vec![PeerExportPolicyReplacement {
-                peer,
-                export_policy: Some(a.clone()),
-            }],
-            reply,
-        });
-        assert!(manager.accepted_reload_build());
-        finish(&mut manager);
+        // The acknowledged forward build can leave its old source retiring.
+        // A real restore enters the primary FIFO and acquires the slot only
+        // after that source has released it.
+        let (primary, rx) = mpsc::channel(1);
+        manager.rx = rx;
+        let (reply, restore) = oneshot::channel();
+        primary
+            .try_send(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+                replacements: vec![PeerExportPolicyReplacement {
+                    peer,
+                    export_policy: Some(a.clone()),
+                }],
+                reply,
+            })
+            .unwrap();
+        let before = authoritative_reload_build_pages();
+        drop(primary);
+        let manager = Box::pin(manager.run_actor()).await;
+        assert!(authoritative_reload_build_pages() > before);
         assert_eq!(
-            restore.try_recv().unwrap().unwrap(),
+            restore.await.unwrap().unwrap(),
             [crate::PeerExportPolicyRestoreReceipt::Restored { peer }]
         );
+        crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
         assert_eq!(manager.export_policy_for(peer), Some(&a));
     }
 }

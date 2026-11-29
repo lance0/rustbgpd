@@ -49,7 +49,7 @@ thread_local! {
 
 /// Private destination pages that accepted authoritative reloads staged on
 /// this thread. A synchronous reload stages none.
-#[cfg(feature = "bench-internals")]
+#[cfg(any(test, feature = "bench-internals"))]
 #[must_use]
 pub fn authoritative_reload_build_pages() -> usize {
     RELOAD_BUILD_PAGES.with(std::cell::Cell::get)
