@@ -380,6 +380,19 @@ impl Run {
         let mut config = TransportConfig::new(peer_config, SocketAddr::new(IpAddr::V4(addr), 179));
         config.route_reflector_client = true;
         config.cluster_id = Some(CLUSTER_ID);
+        self.establish(addr, config, export_chain(self.private))
+            .await;
+    }
+
+    async fn establish(&mut self, addr: Ipv4Addr, config: TransportConfig, policy: PolicyChain) {
+        let remote_asn = config.peer.remote_asn;
+        let mut capabilities: Vec<_> = config
+            .peer
+            .families
+            .iter()
+            .map(|&(afi, safi)| Capability::MultiProtocol { afi, safi })
+            .collect();
+        capabilities.push(Capability::FourOctetAs { asn: remote_asn });
         let (commands, cmd_rx) = mpsc::channel(8);
         let mut session = PeerSession::new(
             config,
@@ -387,7 +400,7 @@ impl Run {
             cmd_rx,
             self.rib_tx.clone(),
             None,
-            Some(export_chain(self.private)),
+            Some(policy),
             None,
             None,
             None,
@@ -396,15 +409,10 @@ impl Run {
         let (client, wire) = connected_stream_pair().await;
         session.test_install_stream(client);
         session.drive_fsm(Event::ManualStart).await;
-        let mut capabilities: Vec<_> = families()
-            .into_iter()
-            .map(|(afi, safi)| Capability::MultiProtocol { afi, safi })
-            .collect();
-        capabilities.push(Capability::FourOctetAs { asn: LOCAL_ASN });
         session
             .drive_fsm(Event::OpenReceived(rustbgpd_wire::OpenMessage {
                 version: 4,
-                my_as: u16::try_from(LOCAL_ASN).unwrap(),
+                my_as: u16::try_from(remote_asn).unwrap(),
                 hold_time: 90,
                 bgp_identifier: addr,
                 capabilities,
@@ -992,3 +1000,4 @@ async fn wire_parity_trace_detects_attribute_and_eor_perturbations() {
 }
 
 mod initial_replay;
+mod retirement_intake;

@@ -49,7 +49,7 @@ thread_local! {
 
 /// Private destination pages that accepted authoritative reloads staged on
 /// this thread. A synchronous reload stages none.
-#[cfg(feature = "bench-internals")]
+#[cfg(any(test, feature = "bench-internals"))]
 #[must_use]
 pub fn authoritative_reload_build_pages() -> usize {
     RELOAD_BUILD_PAGES.with(std::cell::Cell::get)
@@ -242,8 +242,8 @@ pub(super) struct DetachedDestination {
     group: OptionalGroupRetirement,
     pub(super) interned_policy: Option<rustbgpd_policy::PolicyChain>,
     withdrawn: BTreeSet<(Prefix, u32)>,
-    /// The emptied source group of a committed policy transition. A later
-    /// policy transaction finishes it first.
+    /// The old source of a committed policy transition. A later policy
+    /// command waits until its remaining pages release the slot.
     transition_source: bool,
     /// The batch that emptied this source, even if a later operation finishes it.
     source_batch: Option<u64>,
@@ -603,10 +603,8 @@ impl RibManager {
         );
     }
 
-    /// Whether a slot retirement orders primary intake. A retiring transition
-    /// source does not: no later writer can rebuild it, and a policy command
-    /// that needs the slot finishes it first
-    /// ([`Self::finish_transition_source_retirement`]).
+    /// A retired source cannot be rebuilt. Its intake only orders policy commands
+    /// waiting to reuse its slot and subsequent noncommuting input.
     pub(super) fn optional_retirement_orders_intake(&self) -> bool {
         self.optional_destination_retirement
             .as_ref()
@@ -621,6 +619,8 @@ impl RibManager {
     /// Charge all retained structures to the same physical page. Completing
     /// this page only releases the slot; another turn starts the next build.
     pub(super) fn advance_optional_destination_retirement(&mut self) -> usize {
+        #[cfg(test)]
+        super::slice_timing::record_work("optional_retirement_pages", 1);
         let retirement = self
             .optional_destination_retirement
             .as_mut()
@@ -856,41 +856,6 @@ impl RibManager {
         Ok(())
     }
 
-    /// A policy transaction about to need the build slot finishes a retiring
-    /// transition source first, in this turn, rather than refusing or
-    /// falling back to a one-turn path.
-    pub(super) fn finish_transition_source_retirement(&mut self, peer: PeerId) {
-        if !self
-            .optional_destination_retirement
-            .as_ref()
-            .and_then(|owner| owner.detached.as_ref())
-            .is_some_and(|detached| detached.transition_source)
-        {
-            return;
-        }
-        self.note_paced_fallback(
-            PacedJob::SourceRetirement,
-            PacedFallbackCause::CleanTransition,
-            peer,
-        );
-        // The retirement the fence used to run, with the same readiness
-        // service: an owned lane, a checkpoint between pages and the
-        // executor handoff.
-        let started = std::time::Instant::now();
-        super::with_executor_handoff(|| {
-            self.with_replacement_readiness(|manager| {
-                while manager.optional_destination_retirement_active() {
-                    manager.advance_optional_destination_retirement();
-                    manager.replacement_checkpoint_at("source_retirement", false);
-                }
-            });
-        });
-        // Work this command owed once, not sustained primary input: the
-        // prestage slice's starvation bound does not count it.
-        self.source_drain_credit += started.elapsed();
-    }
-
-    #[cfg(test)]
     pub(super) fn transition_source_retiring(&self) -> Option<usize> {
         self.optional_destination_retirement
             .as_ref()?
