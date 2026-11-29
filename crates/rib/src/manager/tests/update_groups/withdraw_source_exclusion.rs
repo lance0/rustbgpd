@@ -290,6 +290,8 @@ fn rs_group_withdraw(sources: usize, prefixes: usize) -> (usize, usize) {
     for (index, (member, folded)) in members.iter().zip(&folded).enumerate() {
         assert_eq!(folded.envelopes, 1, "{}", member.peer);
         if index < sources {
+            // The source's rows are its own copy, D - own of them.
+            assert!(folded.shared.is_empty(), "{}", member.peer);
             assert_eq!(
                 folded.withdrawn.len(),
                 prefixes - by_source[&member.peer].len(),
@@ -307,8 +309,11 @@ fn rs_group_withdraw(sources: usize, prefixes: usize) -> (usize, usize) {
 }
 
 /// The regression: with D deltas in a pass, each withdrawing source used to
-/// walk all D of them, build the full prior and dedupe every withdraw row.
-/// The pass's work now grows with the rows, not with sources x rows.
+/// walk all D of them, build the full prior and dedupe every withdraw row
+/// through a hashed set, all per row. Those are gone: the checkpointed work
+/// is one step per own row. What remains per source is one ordered bulk copy
+/// of the other sources' D - own withdrawals, which `rs_group_withdraw`
+/// pins on the source's envelope.
 #[test]
 fn withdrawing_sources_keep_the_shared_emission() {
     for prefixes in [1_024, 4_096] {
