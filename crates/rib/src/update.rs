@@ -4503,6 +4503,17 @@ pub enum RibUpdate {
     },
 }
 
+/// Whether one message both withdraws and announces some path.
+fn withdraws_an_announced_path(withdrawn: &[(Prefix, u32)], announced: &[Route]) -> bool {
+    if withdrawn.is_empty() || announced.is_empty() {
+        return false;
+    }
+    let withdrawn: std::collections::HashSet<_> = withdrawn.iter().copied().collect();
+    announced
+        .iter()
+        .any(|route| withdrawn.contains(&(route.prefix, route.path_id)))
+}
+
 impl RibUpdate {
     /// Charge a route-bearing message to its session's `budget`, one route
     /// per announced or withdrawn entry of any family: a withdrawal fans out
@@ -4510,7 +4521,21 @@ impl RibUpdate {
     /// returned unchanged and is never held back by the budget.
     #[must_use]
     pub fn metered(self, budget: &Arc<crate::ingest_budget::IngestBudget>) -> Self {
-        let routes = match &self {
+        let Some(routes) = self.route_rows() else {
+            return self;
+        };
+        Self::SessionRoutes {
+            permit: budget.charge(routes),
+            routes: Box::new(self),
+        }
+    }
+
+    /// Announced and withdrawn entries of every family in a route-bearing
+    /// message, as [`Self::metered`] charges them; `None` for any other
+    /// message.
+    #[must_use]
+    pub fn route_rows(&self) -> Option<usize> {
+        let routes = match self {
             Self::WireRoutesReceived(batch) => {
                 batch.announced.len()
                     + batch.withdrawn.len()
@@ -4555,12 +4580,97 @@ impl RibUpdate {
                 withdrawn,
                 ..
             } => announced.len() + withdrawn.len(),
-            _ => return self,
+            _ => return None,
         };
-        Self::SessionRoutes {
-            permit: budget.charge(routes),
-            routes: Box::new(self),
+        Some(routes)
+    }
+
+    /// Split unicast-only route input of more than `max_rows` rows into
+    /// messages of at most `max_rows` rows each, in the order the RIB applies
+    /// one message (withdrawals, then announcements): the first chunks carry
+    /// the withdrawals, the last the announcements, and one chunk may carry
+    /// the tail of one and the head of the other. Each chunk is complete
+    /// route input of the same session, so the RIB applies the chunks in
+    /// order exactly as it applies two UPDATEs that carried the same rows; an
+    /// original-wire batch keeps its original withdrawals counted on the
+    /// chunks that carry them.
+    ///
+    /// Returned whole, as its one element: any other message, one within
+    /// `max_rows`, one carrying `FlowSpec` or EVPN rows, and one that
+    /// withdraws and announces the same path. RFC 4271 §4.3 has such an
+    /// UPDATE treated as an announcement; split across two chunks, a
+    /// distribution pass between them would send receivers the withdrawal.
+    #[must_use]
+    pub fn into_row_chunks(self, max_rows: usize) -> Vec<Self> {
+        let max_rows = max_rows.max(1);
+        let (wire, batch) = match self {
+            Self::WireRoutesReceived(batch) => (true, batch),
+            batch @ Self::RoutesReceived { .. } => (false, WireRoutesReceived::new(batch, 0)),
+            update => return vec![update],
+        };
+        let rebuild = |batch: WireRoutesReceived| {
+            if wire {
+                Self::WireRoutesReceived(batch)
+            } else {
+                Self::RoutesReceived {
+                    peer: batch.peer,
+                    session_id: batch.session_id,
+                    announced: batch.announced,
+                    withdrawn: batch.withdrawn,
+                    flowspec_announced: batch.flowspec_announced,
+                    flowspec_withdrawn: batch.flowspec_withdrawn,
+                    evpn_announced: batch.evpn_announced,
+                    evpn_withdrawn: batch.evpn_withdrawn,
+                    validated_with: batch.validated_with,
+                }
+            }
+        };
+        let total = batch.announced.len() + batch.withdrawn.len();
+        if total <= max_rows
+            || !batch.flowspec_announced.is_empty()
+            || !batch.flowspec_withdrawn.is_empty()
+            || !batch.evpn_announced.is_empty()
+            || !batch.evpn_withdrawn.is_empty()
+            || withdraws_an_announced_path(&batch.withdrawn, &batch.announced)
+        {
+            return vec![rebuild(batch)];
         }
+        let WireRoutesReceived {
+            peer,
+            session_id,
+            mut announced,
+            mut withdrawn,
+            original_unicast_withdrawals,
+            validated_with,
+            ..
+        } = batch;
+        let mut chunks = Vec::with_capacity(total.div_ceil(max_rows));
+        // Cut from the back, so each cut moves only its own rows.
+        let mut end = total;
+        while end > 0 {
+            let start = (end - 1) / max_rows * max_rows;
+            let withdrawn_before = withdrawn.len();
+            let announced = announced.split_off(start.saturating_sub(withdrawn_before));
+            let withdrawn = withdrawn.split_off(start.min(withdrawn_before));
+            let original_unicast_withdrawals = original_unicast_withdrawals
+                .min(withdrawn_before)
+                .saturating_sub(start.min(withdrawn_before));
+            chunks.push(rebuild(WireRoutesReceived {
+                peer,
+                session_id,
+                announced,
+                withdrawn,
+                original_unicast_withdrawals,
+                flowspec_announced: Vec::new(),
+                flowspec_withdrawn: Vec::new(),
+                evpn_announced: Vec::new(),
+                evpn_withdrawn: Vec::new(),
+                validated_with: validated_with.clone(),
+            }));
+            end = start;
+        }
+        chunks.reverse();
+        chunks
     }
 
     /// The message itself, without a session's ingest permit around it.

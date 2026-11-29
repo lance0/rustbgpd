@@ -1257,6 +1257,23 @@ impl PeerSession {
     /// `Err` means the RIB actor is unavailable — the caller should
     /// abandon the rest of its turn.
     pub(super) fn deliver_routes_to_rib(&mut self, update: RibUpdate) -> Result<(), ()> {
+        // An oversized batch takes the fleet bound in chunks, each charged
+        // its own rows and waiting its own turn, in session order behind the
+        // chunks before it. Once one waits, the rest are held behind it, so
+        // nothing later from this session passes them.
+        match self.fleet_ingest.chunk_rows() {
+            Some(chunk_rows) if update.route_rows().is_some_and(|rows| rows > chunk_rows) => {
+                for chunk in update.into_row_chunks(chunk_rows) {
+                    self.deliver_route_message(chunk)?;
+                }
+                Ok(())
+            }
+            _ => self.deliver_route_message(update),
+        }
+    }
+
+    /// Charge one route message to the session's budget and send it.
+    fn deliver_route_message(&mut self, update: RibUpdate) -> Result<(), ()> {
         // Every route-bearing message of every family passes here, so none
         // goes around the ingest budget.
         let update = match &self.ingest_budget {
