@@ -170,3 +170,146 @@ fn prestaged_control_index_is_invalidated_by_a_later_write_or_a_fallback() {
     // The fallback discards the memberless destination with its index.
     assert!(!manager.group_ribs.contains_key(&destination));
 }
+
+/// Register `peer` as an rs-control session of AS `peer_asn` under `policy`,
+/// the way a session establishes: control context first, then `PeerUp`.
+fn rs_control_peer_up(
+    manager: &mut RibManager,
+    peer: PeerId,
+    peer_asn: u32,
+    policy: &PolicyChain,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
+    manager.handle_update(RibUpdate::SetPeerRsControl {
+        peer,
+        session_id: 7,
+        rs_control_asn: Some(RS_ASN),
+    });
+    let (outbound_tx, outbound_rx) = mpsc::channel(64);
+    manager.handle_update(RibUpdate::PeerUp {
+        supersedes: None,
+        peer,
+        session_id: 7,
+        peer_asn,
+        peer_router_id: Ipv4Addr::UNSPECIFIED,
+        outbound_tx,
+        export_policy: Some(policy.clone()),
+        sendable_families: ipv4_sendable(),
+        is_ebgp: false,
+        route_reflector_client: true,
+        orr_vantage: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        add_path_send_families: vec![],
+        add_path_send_max: 0,
+        negotiated_orf_recv: vec![],
+        negotiated_llgr_families: vec![],
+    });
+    while manager.process_next_route_chunk() {}
+    outbound_rx
+}
+
+/// Every prefix the peer's outbound channel announced, as its writer would
+/// encode it: the shared rows minus the peer's own-source exclusion.
+fn announced_prefixes(receiver: &mut mpsc::Receiver<OutboundRouteUpdate>) -> Vec<Prefix> {
+    let mut prefixes = Vec::new();
+    while let Ok(update) = receiver.try_recv().map(delivered) {
+        prefixes.extend(
+            update
+                .announce
+                .iter()
+                .filter(|route| Some(route.peer) != update.announce_source_exclusion)
+                .map(|route| route.prefix),
+        );
+    }
+    prefixes.sort_unstable();
+    prefixes.dedup();
+    prefixes
+}
+
+/// Regression: a cohort with no rs-control member seals the prestaged
+/// index, and nothing consumes the mark. A member's later leave empties
+/// the index (`remove_rs_member` clears it while no rs-control member is
+/// left). The next rs-control member must then build the index, not install
+/// the empty one: the peer the suppression form names gets neither the
+/// tagged rows on its wire nor a count that includes them.
+#[test]
+fn cleared_prestaged_control_index_is_rebuilt_for_the_next_rs_member() {
+    let (mut manager, peers, mut receivers) =
+        direct_clean_transition_fixture(&one_prefix_chain(0xFDE8_2101), 2, 8, None, None);
+    churn_fixture_source(
+        &mut manager,
+        (0..8)
+            .map(|index| source_route(index, 100, matches!(index, 1 | 2)))
+            .collect(),
+        vec![],
+    );
+    for receiver in &mut receivers {
+        while receiver.try_recv().map(delivered).is_ok() {}
+    }
+    // An rs-control peer configured elsewhere makes the walk index.
+    manager
+        .peer_rs_control
+        .insert(peer_v4(Ipv4Addr::new(10, 42, 0, 200)), RS_ASN);
+    let next = one_prefix_chain(0xFDE8_2102);
+    let (_, destination) = complete_prestage(&mut manager, peers[0], &next);
+    commit_fenced(&mut manager, &peers, &next);
+    assert_eq!(manager.grouped_member_of(peers[0]), Some(destination));
+    assert!(
+        manager.group_ribs[&destination].prestaged_rs_index_current(),
+        "premise: no rs-control member consumed the mark"
+    );
+    assert_eq!(manager.group_ribs[&destination].rs_index_rows().len(), 2);
+
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: peers[1],
+        session_id: 0,
+    });
+    while manager.process_next_route_chunk() {}
+    assert_eq!(manager.group_ribs[&destination].rs_index_rows(), vec![]);
+
+    // AS 65001 is the peer `0:65001` names.
+    let denied = peer_v4(Ipv4Addr::new(10, 42, 0, 101));
+    let mut wire = rs_control_peer_up(&mut manager, denied, 65_001, &next);
+    assert_eq!(manager.grouped_member_of(denied), Some(destination));
+    let announced = announced_prefixes(&mut wire);
+    for index in [1, 2] {
+        assert!(
+            !announced.contains(&Prefix::V4(fixture_prefix(index))),
+            "the suppressed row {index} reached the named peer's wire: {announced:?}"
+        );
+    }
+    assert_eq!(announced.len(), 6, "{announced:?}");
+    assert_eq!(
+        manager.grouped_advertised_unicast_lens(denied),
+        Some([announced.len(), 0]),
+        "the advertised count matches the wire"
+    );
+    let group = &manager.group_ribs[&destination];
+    assert_eq!(group.rs_index_rows(), group.fresh_rs_index_rows());
+}
+
+/// Membership churn after the seal keeps the index exact: an rs-control
+/// member leaves and returns as the peer the suppression form names, which
+/// then gets neither tagged row.
+#[test]
+fn prestaged_control_index_stays_exact_under_membership_churn() {
+    let (mut manager, peers, _receivers) = rs_fixture(2, 8);
+    let next = one_prefix_chain(0xFDE8_2102);
+    let (_, destination) = complete_prestage(&mut manager, peers[0], &next);
+    commit_fenced(&mut manager, &peers, &next);
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: peers[1],
+        session_id: 0,
+    });
+    while manager.process_next_route_chunk() {}
+    let group = &manager.group_ribs[&destination];
+    assert_eq!(group.rs_index_rows(), group.fresh_rs_index_rows());
+    // The member returns as the peer the suppression form names.
+    let mut wire = rs_control_peer_up(&mut manager, peers[1], 65_001, &next);
+    assert_eq!(manager.grouped_member_of(peers[1]), Some(destination));
+    let group = &manager.group_ribs[&destination];
+    assert_eq!(group.rs_index_rows(), group.fresh_rs_index_rows());
+    let announced = announced_prefixes(&mut wire);
+    assert!(!announced.contains(&Prefix::V4(fixture_prefix(1))));
+    assert!(!announced.contains(&Prefix::V4(fixture_prefix(2))));
+}

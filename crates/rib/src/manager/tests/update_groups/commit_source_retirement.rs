@@ -313,3 +313,212 @@ async fn actor_exits_with_a_source_still_retiring() {
         .unwrap();
     assert!(!manager.group_ribs.contains_key(&source));
 }
+
+/// Run `manager` as the actor behind a fresh input channel, with the
+/// production flush budget: the fixture's zero budget would owe the
+/// retirement a page before any queued message.
+fn spawn_actor(
+    mut manager: RibManager,
+) -> (mpsc::Sender<RibUpdate>, tokio::task::JoinHandle<RibManager>) {
+    let (tx, rx) = mpsc::channel(64);
+    manager.rx = rx;
+    manager.flush_poll_budget = crate::manager::FLUSH_POLL_BUDGET;
+    (tx, tokio::spawn(manager.run_actor()))
+}
+
+fn cohort(
+    peers: &[PeerId],
+    policy: &PolicyChain,
+) -> (
+    RibUpdate,
+    oneshot::Receiver<Result<crate::update::ExportPolicyCohortOutcome, String>>,
+) {
+    let (reply, response) = oneshot::channel();
+    let update = RibUpdate::ReplacePeerExportPolicies {
+        replacements: peers
+            .iter()
+            .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                peer,
+                export_policy: Some(policy.clone()),
+            })
+            .collect(),
+        reply,
+    };
+    (update, response)
+}
+
+async fn finish_actor(
+    tx: mpsc::Sender<RibUpdate>,
+    actor: tokio::task::JoinHandle<RibManager>,
+) -> RibManager {
+    drop(tx);
+    tokio::time::timeout(std::time::Duration::from_secs(10), actor)
+        .await
+        .expect("the actor exits")
+        .unwrap()
+}
+
+/// Through the actor's input channel: a policy command queued behind the
+/// clean cohort (here a rollback's preparation, or an authoritative
+/// remainder) is applied in the first turn after the commit, while the
+/// source is still retiring. It finishes the retirement in its own turn
+/// (`clean_transition`) instead of being retained until the pages end.
+#[tokio::test]
+async fn policy_command_behind_the_commit_runs_while_the_source_retires() {
+    for next in [Next::Prepare, Next::Authoritative] {
+        let (mut manager, peers, _receivers) = rs_fixture(2, 8);
+        manager.first_group_build_min_routes = 1;
+        let old = one_prefix_chain(0xFDE8_2101);
+        let new = one_prefix_chain(0xFDE8_2102);
+        complete_prestage(&mut manager, peers[0], &new);
+        let (tx, actor) = spawn_actor(manager);
+        let (update, committed) = cohort(&peers, &new);
+        tx.send(update).await.unwrap();
+        // Queued during the fence: dequeued only after the commit.
+        match next {
+            Next::Prepare => {
+                let (reply, response) = oneshot::channel();
+                tx.send(RibUpdate::PrepareExportPolicyDestination {
+                    peer: peers[0],
+                    export_policy: Some(old.clone()),
+                    reply,
+                })
+                .await
+                .unwrap();
+                assert_eq!(
+                    committed.await.unwrap().unwrap(),
+                    crate::update::ExportPolicyCohortOutcome::Committed
+                );
+                assert_eq!(response.await.unwrap(), Ok(()), "{next:?}");
+            }
+            Next::Authoritative => {
+                let (reply, response) = oneshot::channel();
+                tx.send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                    replacements: peers
+                        .iter()
+                        .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                            peer,
+                            export_policy: Some(old.clone()),
+                        })
+                        .collect(),
+                    reply,
+                })
+                .await
+                .unwrap();
+                assert_eq!(
+                    committed.await.unwrap().unwrap(),
+                    crate::update::ExportPolicyCohortOutcome::Committed
+                );
+                assert!(response.await.unwrap().is_ok(), "{next:?}");
+            }
+            Next::Cohort => unreachable!(),
+        }
+        let manager = finish_actor(tx, actor).await;
+        assert_eq!(
+            source_retirement_fallbacks(&manager, "clean_transition"),
+            1.0,
+            "{next:?}: the command reached the source while it was retiring"
+        );
+        assert_eq!(manager.transition_source_retiring(), None);
+        assert_eq!(
+            counter_metric_value(
+                &manager.metrics,
+                "bgp_rib_paced_fallback_total",
+                &[("job", "reload_build"), ("cause", "slot_busy")],
+            ),
+            0.0
+        );
+    }
+}
+
+/// Through the actor's input channel: a member's family unlock and session
+/// end, queued behind the cohort, used to be retained while the source
+/// retired, sealing the primary queue behind them for every page. Nothing
+/// is retained now: the session end applies in order, and a later policy
+/// command still meets the retiring source.
+#[tokio::test]
+async fn session_end_behind_the_commit_does_not_seal_the_queue_for_the_retirement() {
+    let (manager, peers, _receivers) = rs_fixture(3, 8);
+    let mut manager = manager;
+    let old = one_prefix_chain(0xFDE8_2101);
+    let new = one_prefix_chain(0xFDE8_2102);
+    complete_prestage(&mut manager, peers[0], &new);
+    let (tx, actor) = spawn_actor(manager);
+    let (update, committed) = cohort(&peers, &new);
+    tx.send(update).await.unwrap();
+    tx.send(RibUpdate::PeerFamilySendable {
+        peer: peers[2],
+        session_id: 0,
+        family: (Afi::Ipv6, Safi::Unicast),
+        add_path_send_limit: None,
+    })
+    .await
+    .unwrap();
+    tx.send(RibUpdate::PeerDown {
+        peer: peers[2],
+        session_id: 0,
+    })
+    .await
+    .unwrap();
+    let (reply, prepared) = oneshot::channel();
+    tx.send(RibUpdate::PrepareExportPolicyDestination {
+        peer: peers[0],
+        export_policy: Some(old.clone()),
+        reply,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        committed.await.unwrap().unwrap(),
+        crate::update::ExportPolicyCohortOutcome::Committed
+    );
+    assert_eq!(prepared.await.unwrap(), Ok(()));
+    let manager = finish_actor(tx, actor).await;
+    assert_eq!(
+        source_retirement_fallbacks(&manager, "clean_transition"),
+        1.0,
+        "the preparation ran while the source was still retiring"
+    );
+    assert!(!manager.outbound_peers.contains_key(&peers[2]));
+    assert!(manager.first_group_deferred_intents.is_empty());
+}
+
+/// Through the actor's input channel: two policy commands queued behind the
+/// cohort apply in admission order. The discard follows the preparation it
+/// cancels, so no prepared destination is left behind.
+#[tokio::test]
+async fn policy_commands_behind_the_commit_keep_admission_order() {
+    let (mut manager, peers, _receivers) = rs_fixture(2, 8);
+    let old = one_prefix_chain(0xFDE8_2101);
+    let new = one_prefix_chain(0xFDE8_2102);
+    complete_prestage(&mut manager, peers[0], &new);
+    let (tx, actor) = spawn_actor(manager);
+    let (update, committed) = cohort(&peers, &new);
+    tx.send(update).await.unwrap();
+    let (reply, prepared) = oneshot::channel();
+    tx.send(RibUpdate::PrepareExportPolicyDestination {
+        peer: peers[0],
+        export_policy: Some(old.clone()),
+        reply,
+    })
+    .await
+    .unwrap();
+    tx.send(RibUpdate::DiscardPreparedExportPolicyDestination {
+        peer: peers[0],
+        export_policy: Some(old.clone()),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        committed.await.unwrap().unwrap(),
+        crate::update::ExportPolicyCohortOutcome::Committed
+    );
+    let _ = prepared.await;
+    let manager = finish_actor(tx, actor).await;
+    assert_eq!(manager.prepared_destination, None);
+    assert!(manager.pending_destination_prestage.is_none());
+    assert_eq!(
+        source_retirement_fallbacks(&manager, "clean_transition"),
+        1.0
+    );
+}
