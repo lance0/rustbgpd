@@ -522,3 +522,167 @@ async fn policy_commands_behind_the_commit_keep_admission_order() {
         1.0
     );
 }
+
+/// The drain a policy command runs keeps the readiness service the fenced
+/// retirement had: it owns the readiness lane and checkpoints between
+/// pages. Each checkpoint reaches the lane's observer, which only an owned
+/// lane installs.
+#[test]
+fn dispatch_drain_checkpoints_an_owned_readiness_lane_between_pages() {
+    let (mut manager, peers, _receivers) = rs_fixture(2, 8);
+    let old = one_prefix_chain(0xFDE8_2101);
+    let new = one_prefix_chain(0xFDE8_2102);
+    complete_prestage(&mut manager, peers[0], &new);
+    commit_fenced(&mut manager, &peers, &new);
+    assert!(manager.transition_source_retiring().is_some());
+    let served = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&served);
+    manager.replacement_readiness_test_hook = Some(Arc::new(move |stage| {
+        if stage == "source_retirement" {
+            observed.fetch_add(1, Ordering::Relaxed);
+        }
+    }));
+    let (reply, _response) = oneshot::channel();
+    manager.begin_destination_prestage(peers[0], Some(&old), reply);
+    assert_eq!(manager.transition_source_retiring(), None);
+    assert!(
+        served.load(Ordering::Relaxed) >= 1,
+        "the drain served no owned readiness checkpoint"
+    );
+}
+
+/// Through the actor's input channel: the drain is work the command owed
+/// once, not sustained primary input. After it, the next turn serves the
+/// queued primary message instead of a prestage slice. The drain is held
+/// past one flush budget so a counted drain would owe the slice.
+#[tokio::test]
+async fn queued_primary_input_runs_before_a_prestage_slice_after_the_drain() {
+    let (mut manager, peers, _receivers) = rs_fixture(2, 8);
+    let old = one_prefix_chain(0xFDE8_2101);
+    let new = one_prefix_chain(0xFDE8_2102);
+    complete_prestage(&mut manager, peers[0], &new);
+    let slept = Arc::new(AtomicBool::new(false));
+    let once = Arc::clone(&slept);
+    manager.replacement_readiness_test_hook = Some(Arc::new(move |stage| {
+        if stage == "source_retirement" && !once.swap(true, Ordering::Relaxed) {
+            std::thread::sleep(
+                crate::manager::FLUSH_POLL_BUDGET + std::time::Duration::from_millis(10),
+            );
+        }
+    }));
+    let (tx, actor) = spawn_actor(manager);
+    let (update, committed) = cohort(&peers, &new);
+    tx.send(update).await.unwrap();
+    let (reply, mut prepared) = oneshot::channel();
+    tx.send(RibUpdate::PrepareExportPolicyDestination {
+        peer: peers[0],
+        export_policy: Some(old.clone()),
+        reply,
+    })
+    .await
+    .unwrap();
+    let (reply, mut refreshed) = oneshot::channel();
+    tx.send(RibUpdate::RefreshPeerOutbound {
+        peer: peers[1],
+        reply,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        committed.await.unwrap().unwrap(),
+        crate::update::ExportPolicyCohortOutcome::Committed
+    );
+    let first = tokio::select! {
+        biased;
+        refresh = &mut refreshed => { assert!(refresh.unwrap().is_ok()); "refresh" }
+        prepare = &mut prepared => { assert_eq!(prepare.unwrap(), Ok(())); "prestage" }
+    };
+    assert_eq!(
+        first, "refresh",
+        "a prestage slice ran ahead of the queued primary message"
+    );
+    assert!(slept.load(Ordering::Relaxed), "premise: the drain ran");
+    let _ = prepared.await;
+    let manager = finish_actor(tx, actor).await;
+    assert_eq!(
+        source_retirement_fallbacks(&manager, "clean_transition"),
+        1.0
+    );
+}
+
+/// Through the actor's input channel: commands retained behind a slot
+/// retirement that orders intake (here an evicted prepared destination)
+/// include the clean cohort and a later preparation. The cohort replays and
+/// commits, so its source now retires with the preparation still retained.
+/// That preparation replays next, while the source still retires, in
+/// admission order and before the pages end.
+#[tokio::test]
+async fn intents_retained_behind_a_slot_retirement_replay_while_the_source_retires() {
+    let (mut manager, peers, _receivers) = rs_fixture(2, 8);
+    let old = one_prefix_chain(0xFDE8_2101);
+    let new = one_prefix_chain(0xFDE8_2102);
+    complete_prestage(&mut manager, peers[0], &new);
+    // A cold registration evicts the idle preparation: its memberless table
+    // retires through the build slot and orders intake meanwhile.
+    manager.first_group_build_min_routes = 1;
+    let cold = peer_v4(Ipv4Addr::new(10, 42, 9, 9));
+    let (out, _cold_rx) = mpsc::channel(64);
+    manager.handle_update(super::super::lifecycle::test_peer_up(cold, 3, out));
+    assert!(manager.optional_destination_retirement_active());
+    assert_eq!(manager.transition_source_retiring(), None);
+    assert!(manager.optional_retirement_orders_intake());
+
+    let (tx, actor) = spawn_actor(manager);
+    let (update, committed) = cohort(&peers, &new);
+    tx.send(update).await.unwrap();
+    let (reply, prepared) = oneshot::channel();
+    tx.send(RibUpdate::PrepareExportPolicyDestination {
+        peer: peers[0],
+        export_policy: Some(old.clone()),
+        reply,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        committed.await.unwrap().unwrap(),
+        crate::update::ExportPolicyCohortOutcome::Committed
+    );
+    assert_eq!(prepared.await.unwrap(), Ok(()));
+    let manager = finish_actor(tx, actor).await;
+    assert_eq!(source_retirement_fallbacks(&manager, "slot_busy"), 0.0);
+    assert_eq!(
+        source_retirement_fallbacks(&manager, "clean_transition"),
+        1.0,
+        "the retained preparation replayed while the source was retiring"
+    );
+}
+
+/// At a timer's drain-first seam, a session end retained behind earlier
+/// work does not seal the primary queue while the only slot owner is a
+/// retiring transition source: that seal would hold all primary input for
+/// every remaining page.
+#[tokio::test]
+async fn retained_session_end_does_not_seal_the_queue_behind_a_retiring_source() {
+    let (mut manager, peers, _receivers) = rs_fixture(3, 8);
+    let new = one_prefix_chain(0xFDE8_2102);
+    complete_prestage(&mut manager, peers[0], &new);
+    commit_fenced(&mut manager, &peers, &new);
+    assert!(manager.transition_source_retiring().is_some());
+    // As a writer that just committed would leave it.
+    manager
+        .first_group_deferred_intents
+        .push_back(RibUpdate::PeerDown {
+            peer: peers[2],
+            session_id: 0,
+        });
+    assert!(manager.session_end_retained());
+    assert!(manager.first_group_replay_due());
+    let _ = manager
+        .drain_before_expiry(crate::manager::ExpiryTimer::RefreshWindow)
+        .await;
+    assert_ne!(
+        manager.first_group_commit_remaining,
+        Some(0),
+        "the primary queue was sealed behind the retiring source"
+    );
+}
