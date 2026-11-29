@@ -828,9 +828,17 @@ impl RibManager {
             PacedFallbackCause::CleanTransition,
             peer,
         );
-        while self.optional_destination_retirement_active() {
-            self.advance_optional_destination_retirement();
-        }
+        // The retirement the fence used to run, with the same readiness
+        // service: an owned lane, a checkpoint between pages and the
+        // executor handoff.
+        super::with_executor_handoff(|| {
+            self.with_replacement_readiness(|manager| {
+                while manager.optional_destination_retirement_active() {
+                    manager.advance_optional_destination_retirement();
+                    manager.replacement_checkpoint_at("source_retirement", false);
+                }
+            });
+        });
     }
 
     #[cfg(test)]
