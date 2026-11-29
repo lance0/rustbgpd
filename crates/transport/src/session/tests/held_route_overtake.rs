@@ -353,7 +353,9 @@ fn about(events: &[String], prefix: Prefix) -> Vec<String> {
 /// session's own path for the contested prefix is held for the fleet bound,
 /// the command is given, then the held input is admitted. Returns the
 /// peer's events before the command and after it.
-async fn run(scenario: Scenario, order: Order) -> (Vec<String>, Vec<String>) {
+/// `two_paths`: the session holds two paths for the prefix (IDs 1 and 2) in
+/// place of one filler, so the old fixed-size cut fell between them.
+async fn run(scenario: Scenario, order: Order, two_paths: bool) -> (Vec<String>, Vec<String>) {
     let (rib_tx, rib_rx) = mpsc::channel(256);
     let (_query_tx, query_rx) = mpsc::channel(8);
     let actor = tokio::spawn(
@@ -394,7 +396,7 @@ async fn run(scenario: Scenario, order: Order) -> (Vec<String>, Vec<String>) {
         .deliver_routes_to_rib(routes_received(
             peer,
             session_id,
-            held_routes(peer, prefix, scenario.held_is_best),
+            held_routes(peer, prefix, scenario.held_is_best, two_paths),
         ))
         .unwrap();
     assert!(
@@ -461,15 +463,28 @@ async fn run(scenario: Scenario, order: Order) -> (Vec<String>, Vec<String>) {
     (before, after)
 }
 
-/// The session's held message: the fillers, then its own path for `prefix`.
-fn held_routes(peer: PeerId, prefix: Prefix, held_is_best: bool) -> Vec<Route> {
-    let mut held: Vec<_> = (0..FILLERS)
+/// The session's held message: the fillers, then its own path for `prefix`,
+/// or with `two_paths` one filler fewer and two paths for `prefix`, so the
+/// message has 21 rows and its prefix's rows end at rows 20 and 21.
+fn held_routes(peer: PeerId, prefix: Prefix, held_is_best: bool, two_paths: bool) -> Vec<Route> {
+    let fillers = if two_paths { FILLERS - 1 } else { FILLERS };
+    let mut held: Vec<_> = (0..fillers)
         .map(|i| {
             let filler = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0x0a64_0000 + (i << 8)), 24));
             path(PEER, filler, 1)
         })
         .collect();
-    held.push(path(PEER, prefix, if held_is_best { 1 } else { 5 }));
+    let own = path(PEER, prefix, if held_is_best { 1 } else { 5 });
+    if two_paths {
+        for path_id in [1, 2] {
+            held.push(Route {
+                path_id,
+                ..own.clone()
+            });
+        }
+    } else {
+        held.push(own);
+    }
     for route in &mut held {
         route.peer = peer;
     }
@@ -667,10 +682,15 @@ struct Expected {
 }
 
 async fn compare(scenario: Scenario, expected: Expected) {
-    let (ahead_before, ahead_after) = Box::pin(run(scenario, Order::Ahead)).await;
-    let (fifo_before, fifo_after) = Box::pin(run(scenario, Order::Fifo)).await;
-    let (unread_before, unread_after) = Box::pin(run(scenario, Order::Unread)).await;
-    let (mid_before, mid_after) = Box::pin(run(scenario, Order::AheadMidBatch)).await;
+    let (ahead_before, ahead_after) = Box::pin(run(scenario, Order::Ahead, false)).await;
+    let (fifo_before, fifo_after) = Box::pin(run(scenario, Order::Fifo, false)).await;
+    let (unread_before, unread_after) = Box::pin(run(scenario, Order::Unread, false)).await;
+    let (mid_before, mid_after) = Box::pin(run(scenario, Order::AheadMidBatch, false)).await;
+    // Two held paths for the prefix where a fixed-size cut fell between
+    // them: both stay in the held chunk, so the command lands ahead of the
+    // whole prefix, exactly as ahead of the whole message.
+    let (_, two_ahead) = Box::pin(run(scenario, Order::Ahead, true)).await;
+    let (_, two_mid) = Box::pin(run(scenario, Order::AheadMidBatch, true)).await;
     let prefix = contested(scenario.command);
     assert_eq!(
         ahead_before, fifo_before,
@@ -701,6 +721,11 @@ async fn compare(scenario: Scenario, expected: Expected) {
         about(&mid_after, prefix),
         expected.ahead,
         "{scenario:?}: ahead, mid-batch"
+    );
+    assert_eq!(
+        about(&two_mid, prefix),
+        about(&two_ahead, prefix),
+        "{scenario:?}: two held paths, mid-batch against ahead"
     );
     let fifo_final = final_state(fifo_before.iter().chain(&fifo_after));
     assert_eq!(

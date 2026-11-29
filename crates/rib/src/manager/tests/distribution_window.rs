@@ -895,3 +895,342 @@ async fn window_dequeues_at_most_one_message_per_turn_including_stale() {
         "stale messages are dropped, fresh ones distributed"
     );
 }
+
+/// Each member's route messages, per prefix: for every message that names
+/// the prefix, its withdrawn path IDs, then its announced path IDs with
+/// their attributes.
+fn per_prefix(streams: &Streams, member: Ipv4Addr) -> BTreeMap<Prefix, Vec<String>> {
+    let mut out: BTreeMap<Prefix, Vec<String>> = BTreeMap::new();
+    for msg in route_messages(streams, member) {
+        let mut entries: BTreeMap<Prefix, Vec<String>> = BTreeMap::new();
+        for (prefix, path_id) in msg.unicast_withdrawals() {
+            entries
+                .entry(*prefix)
+                .or_default()
+                .push(format!("withdraw#{path_id}"));
+        }
+        for entry in &msg.announce {
+            entries
+                .entry(entry.0)
+                .or_default()
+                .push(format!("announce#{} {:?}", entry.1, entry.4));
+        }
+        for (prefix, entries) in entries {
+            out.entry(prefix).or_default().push(entries.join(", "));
+        }
+    }
+    out
+}
+
+/// One UPDATE from A, chunked as transport admits an oversized batch
+/// (`into_row_chunks(1)`) or whole, run with a distribution pass after every
+/// message. `setup` runs first; each member's per-prefix stream is returned.
+async fn whole_or_chunked(
+    chunked: bool,
+    members: &[Ipv4Addr],
+    setup: impl AsyncFn(&mut Oracle),
+    update: RibUpdate,
+) -> Vec<BTreeMap<Prefix, Vec<String>>> {
+    let mut o = Oracle::spawn_configured(false, CLUSTER, untimed_window).sequential();
+    setup(&mut o).await;
+    let messages = if chunked {
+        update.into_row_chunks(1)
+    } else {
+        vec![update]
+    };
+    assert!(!chunked || messages.len() > 1, "the batch is split");
+    o.queue(messages).await;
+    let streams = o.finish().await;
+    members
+        .iter()
+        .map(|member| per_prefix(&streams, *member))
+        .collect()
+}
+
+/// One UPDATE that withdraws (P, path 1) and announces (P, path 2), split
+/// from another prefix's row with a distribution pass between the chunks,
+/// sends a single-best member one implicit replace for P, as the whole
+/// UPDATE does. Split across chunks, P would be announced, withdrawn and
+/// announced again.
+#[tokio::test]
+async fn a_path_id_replacement_in_a_split_batch_matches_the_whole_update() {
+    let setup = async |o: &mut Oracle| {
+        o.peer_up(A, false, true, None, 64).await;
+        o.peer_up(B, false, true, None, 64).await;
+        let mut first = ibgp_route(pfx(1, 0), A, 100, vec![]);
+        first.path_id = 1;
+        o.queue(vec![routes(A, vec![first], vec![])]).await;
+    };
+    let update = || {
+        let mut second = ibgp_route(pfx(1, 0), A, 150, vec![]);
+        second.path_id = 2;
+        let mut update = routes(
+            A,
+            vec![second, ibgp_route(pfx(2, 0), A, 100, vec![])],
+            vec![],
+        );
+        if let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update {
+            withdrawn.push((Prefix::V4(pfx(1, 0)), 1));
+        }
+        update
+    };
+    let whole = whole_or_chunked(false, &[B], setup, update()).await;
+    let chunked = whole_or_chunked(true, &[B], setup, update()).await;
+    assert_eq!(chunked, whole, "a chunk boundary adds no withdrawal");
+    assert_eq!(whole[0][&Prefix::V4(pfx(1, 0))].len(), 2, "{whole:?}");
+}
+
+/// An Add-Path source announcing two paths of P in one UPDATE, beside other
+/// prefixes: chunked, an Add-Path member and a single-best member are sent
+/// exactly what the whole UPDATE sends them for every prefix. With P's
+/// paths in two chunks, the single-best member would get P's worse path
+/// first, then its replacement.
+#[tokio::test]
+async fn an_add_path_multi_path_announce_in_a_split_batch_matches_the_whole_update() {
+    let setup = async |o: &mut Oracle| {
+        o.peer_up(A, false, true, None, 64).await;
+        o.peer_up_families_generation_with_features(
+            B,
+            SESSION,
+            false,
+            true,
+            None,
+            64,
+            vec![(Afi::Ipv4, Safi::Unicast)],
+            super::update_groups_oracle::OraclePeerFeatures {
+                add_path_send_max: 4,
+                ..Default::default()
+            },
+        )
+        .await;
+        o.peer_up(C, false, true, None, 64).await;
+    };
+    let update = || {
+        let mut worse = ibgp_route(pfx(1, 0), A, 100, vec![]);
+        worse.path_id = 1;
+        let mut better = ibgp_route(pfx(1, 0), A, 150, vec![]);
+        better.path_id = 2;
+        routes(
+            A,
+            vec![
+                ibgp_route(pfx(2, 0), A, 100, vec![]),
+                worse,
+                better,
+                ibgp_route(pfx(3, 0), A, 100, vec![]),
+            ],
+            vec![],
+        )
+    };
+    let whole = whole_or_chunked(false, &[B, C], setup, update()).await;
+    let chunked = whole_or_chunked(true, &[B, C], setup, update()).await;
+    assert_eq!(chunked, whole, "every prefix's stream, per member");
+    assert_eq!(whole[0].len(), 3, "the Add-Path member got every prefix");
+}
+
+/// When a stale-route deadline fires relative to the source's re-sent
+/// UPDATE: the whole UPDATE before it, the whole UPDATE after it, or between
+/// two chunks of it (the tail still held in transport).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arrival {
+    Before,
+    After,
+    Between,
+}
+
+/// The stale state a deadline ends, opened after A first announced
+/// P1..P6 and closed by a marker after A re-sends P1..P5, with a second
+/// path for P3.
+#[derive(Clone, Copy, Debug)]
+enum Stale {
+    /// RFC 4724: A restarts and re-establishes; the stale-route timer
+    /// sweeps what End-of-RIB has not replaced.
+    GracefulRestart,
+    /// RFC 9494: as above, but the timer promotes A's stale routes to
+    /// long-lived stale instead of sweeping them.
+    LongLived,
+    /// RFC 7313: A opens an enhanced refresh; the RIB's refresh window
+    /// sweeps what End-of-RIB-Refresh has not replaced.
+    EnhancedRefresh,
+}
+
+/// Open `stale` for A and return the session that re-sends, how long until
+/// the deadline, and the marker that closes it.
+async fn open_stale(o: &mut Oracle, stale: Stale) -> (u64, Duration, RibUpdate) {
+    let v4 = (Afi::Ipv4, Safi::Unicast);
+    match stale {
+        Stale::GracefulRestart | Stale::LongLived => {
+            let llgr = matches!(stale, Stale::LongLived);
+            o.queue(vec![RibUpdate::PeerGracefulRestart {
+                peer: peer_v4(A),
+                session_id: SESSION,
+                restart_time: 120,
+                stale_routes_time: 5,
+                gr_families: vec![v4],
+                peer_notification_gr: false,
+                peer_llgr_capable: llgr,
+                peer_llgr_families: if llgr {
+                    vec![rustbgpd_wire::LlgrFamily {
+                        afi: v4.0,
+                        safi: v4.1,
+                        forwarding_preserved: false,
+                        stale_time: 1_000,
+                    }]
+                } else {
+                    vec![]
+                },
+                llgr_stale_time: if llgr { 1_000 } else { 0 },
+            }])
+            .await;
+            o.peer_up_families_generation(A, SESSION + 1, false, true, None, 64, vec![v4])
+                .await;
+            let marker = RibUpdate::EndOfRib {
+                peer: peer_v4(A),
+                session_id: SESSION + 1,
+                afi: v4.0,
+                safi: v4.1,
+            };
+            (SESSION + 1, Duration::from_secs(10), marker)
+        }
+        Stale::EnhancedRefresh => {
+            o.queue(vec![RibUpdate::BeginRouteRefresh {
+                peer: peer_v4(A),
+                session_id: SESSION,
+                afi: v4.0,
+                safi: v4.1,
+            }])
+            .await;
+            let marker = RibUpdate::EndRouteRefresh {
+                peer: peer_v4(A),
+                session_id: SESSION,
+                afi: v4.0,
+                safi: v4.1,
+            };
+            (
+                SESSION,
+                crate::ERR_REFRESH_TIMEOUT + Duration::from_secs(1),
+                marker,
+            )
+        }
+    }
+}
+
+/// Each member's per-prefix stream and final folded state for one arrival.
+async fn expiry_run(
+    stale: Stale,
+    arrival: Arrival,
+) -> (
+    BTreeMap<Prefix, Vec<String>>,
+    super::update_groups_oracle::FoldedState,
+    BTreeSet<Prefix>,
+) {
+    let mut o = Oracle::spawn_configured(false, CLUSTER, untimed_window).sequential();
+    o.peer_up(A, false, true, None, 64).await;
+    o.peer_up(B, false, true, None, 64).await;
+    let first = (1..=6)
+        .map(|i| ibgp_route(pfx(i, 0), A, 100, vec![]))
+        .collect();
+    o.queue(vec![routes(A, first, vec![])]).await;
+    let (session, expire, marker) = open_stale(&mut o, stale).await;
+    let mut announced: Vec<_> = (1..=5)
+        .map(|i| ibgp_route(pfx(i, 0), A, 200, vec![]))
+        .collect();
+    let mut second = ibgp_route(pfx(3, 0), A, 250, vec![]);
+    second.path_id = 1;
+    announced.insert(3, second);
+    let mut resent = routes(A, announced, vec![]);
+    if let RibUpdate::RoutesReceived { session_id, .. } = &mut resent {
+        *session_id = session;
+    }
+    let expire = async |o: &mut Oracle| {
+        tokio::time::advance(expire).await;
+        o.quiesce().await;
+    };
+    let mut admitted = BTreeSet::new();
+    match arrival {
+        Arrival::Before => {
+            o.queue(vec![resent]).await;
+            expire(&mut o).await;
+        }
+        Arrival::After => {
+            expire(&mut o).await;
+            o.queue(vec![resent]).await;
+        }
+        Arrival::Between => {
+            let mut chunks = resent.into_row_chunks(3);
+            assert!(chunks.len() > 1, "split");
+            let tail = chunks.split_off(1);
+            if let RibUpdate::RoutesReceived { announced, .. } = &chunks[0] {
+                admitted.extend(announced.iter().map(|route| route.prefix));
+            }
+            o.queue(chunks).await;
+            expire(&mut o).await;
+            o.queue(tail).await;
+        }
+    }
+    o.queue(vec![marker]).await;
+    let streams = o.finish().await;
+    (per_prefix(&streams, B), fold(&streams), admitted)
+}
+
+/// A stale-route deadline that fires while the tail of a split UPDATE is
+/// still held in transport: every prefix's stream at a member is the one
+/// the whole UPDATE produces either before the deadline (the admitted
+/// chunk's prefixes) or after it (the tail's), never a third sequence. The
+/// prefix A never re-sent is cleaned up in every order, the marker comes
+/// after the last chunk, and the final advertised state is the same.
+async fn expiry_between_chunks_matches_a_whole_arrival(stale: Stale) {
+    let (before, before_state, _) = Box::pin(expiry_run(stale, Arrival::Before)).await;
+    let (after, after_state, _) = Box::pin(expiry_run(stale, Arrival::After)).await;
+    let (between, between_state, admitted) = Box::pin(expiry_run(stale, Arrival::Between)).await;
+    eprintln!(
+        "{stale:?} (admitted {admitted:?})\n  before:  {before:?}\n  after:   {after:?}\n  between: {between:?}"
+    );
+    assert!(!admitted.is_empty() && admitted.len() < 5, "{admitted:?}");
+    for i in 1..=6 {
+        let prefix = Prefix::V4(pfx(i, 0));
+        let early = admitted.contains(&prefix);
+        assert_eq!(
+            between.get(&prefix),
+            if early { &before } else { &after }.get(&prefix),
+            "{stale:?}: prefix {i} matches the whole UPDATE {} the deadline",
+            if early { "before" } else { "after" }
+        );
+    }
+    let final_state = |state: &super::update_groups_oracle::FoldedState| {
+        state.get(&peer_v4(B)).cloned().unwrap_or_default()
+    };
+    assert_eq!(
+        final_state(&between_state),
+        final_state(&before_state),
+        "{stale:?}: final state"
+    );
+    assert_eq!(
+        final_state(&after_state),
+        final_state(&before_state),
+        "{stale:?}: final state"
+    );
+    assert!(
+        !final_state(&before_state).contains_key(&(Prefix::V4(pfx(6, 0)), 0)),
+        "{stale:?}: the prefix A did not re-send is cleaned up"
+    );
+    assert_ne!(
+        before.get(&Prefix::V4(pfx(4, 0))),
+        after.get(&Prefix::V4(pfx(4, 0))),
+        "{stale:?}: the deadline is observable"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_graceful_restart_deadline_between_chunks_matches_a_whole_arrival() {
+    expiry_between_chunks_matches_a_whole_arrival(Stale::GracefulRestart).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_lived_stale_deadline_between_chunks_matches_a_whole_arrival() {
+    expiry_between_chunks_matches_a_whole_arrival(Stale::LongLived).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refresh_window_deadline_between_chunks_matches_a_whole_arrival() {
+    expiry_between_chunks_matches_a_whole_arrival(Stale::EnhancedRefresh).await;
+}

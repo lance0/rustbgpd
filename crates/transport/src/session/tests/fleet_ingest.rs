@@ -8,7 +8,7 @@
 //! drops it. Every wait is a handshake on the fleet's count or the backlog.
 use super::*;
 use rustbgpd_rib::ingest_budget::{
-    FLEET_BYPASS_ROWS, FLEET_INGEST_ROUTES, FleetIngest, IngestBudget,
+    FLEET_BATCH_SHARE_ROUTES, FLEET_BYPASS_ROWS, FLEET_INGEST_ROUTES, FleetIngest, IngestBudget,
 };
 
 /// Rows per bulk message: a member answering a Route Refresh with a full
@@ -757,4 +757,149 @@ async fn cancelling_a_partly_admitted_batch_returns_every_row() {
     );
     assert_eq!(budget.unfinished(), 0, "and its session budget");
     drop(holder);
+}
+
+/// Every prefix of length 0 to `max_len`, then `extra` one bit longer.
+fn shortest(max_len: u8, extra: u32) -> Vec<(u8, u128)> {
+    let mut all: Vec<_> = (0..=max_len)
+        .flat_map(|len| (0..1_u128 << len).map(move |bits| (len, bits)))
+        .collect();
+    all.extend((0..u128::from(extra)).map(|bits| (max_len + 1, bits)));
+    all
+}
+
+/// Splitting counts rows, not bytes: a standard-size UPDATE of short
+/// prefixes can carry more rows than one chunk. This one is 3,617 bytes and
+/// withdraws 511 distinct IPv4 prefixes (/0 to /8) and 1,026 distinct IPv6
+/// prefixes (/0 to /9 and three /10s), 1,537 rows in all. It reaches the RIB
+/// as two chunks, every row exactly once and no prefix in both.
+#[tokio::test]
+async fn a_standard_size_update_of_short_prefixes_is_split_by_rows() {
+    use rustbgpd_wire::{Ipv4NlriEntry, MpUnreachNlri, NlriEntry};
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.negotiated_families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+    install_test_negotiated_session(&mut session, negotiated);
+    session.ingest_budget = Some(IngestBudget::new());
+    let fleet = FleetIngest::new();
+    session.set_fleet_ingest(fleet.clone());
+
+    let v4: Vec<_> = shortest(8, 0)
+        .into_iter()
+        .map(|(len, bits)| Ipv4NlriEntry {
+            path_id: 0,
+            prefix: Ipv4Prefix::new(
+                Ipv4Addr::from(
+                    u32::try_from(bits)
+                        .unwrap()
+                        .checked_shl(32 - u32::from(len))
+                        .unwrap_or(0),
+                ),
+                len,
+            ),
+        })
+        .collect();
+    let v6: Vec<_> = shortest(9, 3)
+        .into_iter()
+        .map(|(len, bits)| NlriEntry {
+            path_id: 0,
+            prefix: Prefix::V6(Ipv6Prefix::new(
+                Ipv6Addr::from(bits.checked_shl(128 - u32::from(len)).unwrap_or(0)),
+                len,
+            )),
+        })
+        .collect();
+    assert_eq!((v4.len(), v6.len()), (511, 1_026));
+    let attrs = vec![PathAttribute::MpUnreachNlri(Box::new(MpUnreachNlri {
+        afi: Afi::Ipv6,
+        safi: Safi::Unicast,
+        withdrawn: v6,
+        flowspec_withdrawn: vec![],
+        evpn_withdrawn: vec![],
+        bgpls_withdrawn: vec![],
+        labeled_withdrawn: vec![],
+        vpn_withdrawn: vec![],
+        rtc_withdrawn: vec![],
+        vpn_flowspec_withdrawn: vec![],
+    }))];
+    let update = UpdateMessage::build(&[], &v4, &attrs, true, false, Ipv4UnicastMode::Body);
+    let wire = rustbgpd_wire::encode_message(&Message::Update(update.clone())).unwrap();
+    assert_eq!(wire.len(), 3_617, "a standard-size message");
+    session.process_update(update).await;
+
+    let chunks: Vec<Vec<Prefix>> = std::iter::from_fn(|| rib_rx.try_recv().ok())
+        .filter_map(|update| match update.unmetered() {
+            RibUpdate::RoutesReceived { withdrawn, .. } => {
+                Some(withdrawn.iter().map(|(prefix, _)| *prefix).collect())
+            }
+            _ => None,
+        })
+        .collect();
+    let sizes: Vec<_> = chunks.iter().map(Vec::len).collect();
+    assert_eq!(sizes, vec![1_536, 1], "split by rows");
+    let all: std::collections::HashSet<_> = chunks.iter().flatten().collect();
+    assert_eq!(all.len(), 1_537, "every row once");
+}
+
+/// End-of-RIB and End-of-RIB-Refresh sent after an Extended Message queue
+/// behind its held chunks and reach the RIB after the last one, so a
+/// deadline the RIB runs meanwhile sees the markers only once every chunk
+/// is applied.
+#[tokio::test]
+async fn markers_after_an_extended_message_follow_its_last_chunk() {
+    let cap = 3 * BULK;
+    let fleet = FleetIngest::with_rows(cap);
+    let (rib_tx, mut rib_rx) = mpsc::channel(256);
+    let mut holder = fleet_session(1, &rib_tx, &fleet);
+    for _ in 0..3 {
+        let message = rows_message(&holder, 1, BULK);
+        holder.deliver_routes_to_rib(message).unwrap();
+    }
+    let mut held: VecDeque<_> = std::iter::from_fn(|| rib_rx.try_recv().ok()).collect();
+    let mut sessions = [fleet_session(2, &rib_tx, &fleet)];
+    let extended = rows_message(&sessions[0], 2, EXTENDED);
+    sessions[0].deliver_routes_to_rib(extended).unwrap();
+    let peer = sessions[0].rib_peer();
+    let session_id = sessions[0].session_identity.id;
+    sessions[0]
+        .send_to_rib(RibUpdate::EndOfRib {
+            peer,
+            session_id,
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+        })
+        .unwrap();
+    sessions[0]
+        .send_to_rib(RibUpdate::EndRouteRefresh {
+            peer,
+            session_id,
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+        })
+        .unwrap();
+    let mut order = Vec::new();
+    for _ in 0..1000 {
+        let mut received = false;
+        while let Ok(update) = rib_rx.try_recv() {
+            order.push(match update.unmetered() {
+                RibUpdate::RoutesReceived { .. } => "chunk",
+                RibUpdate::EndOfRib { .. } => "end-of-rib",
+                RibUpdate::EndRouteRefresh { .. } => "end-of-rib-refresh",
+                _ => "other",
+            });
+            received = true;
+        }
+        if sessions[0].rib_backlog.is_empty() && !received {
+            break;
+        }
+        if !received {
+            drop(held.pop_front());
+        }
+        pump(&mut sessions).await;
+    }
+    let chunks = EXTENDED.div_ceil(FLEET_BATCH_SHARE_ROUTES);
+    let mut expected = vec!["chunk"; chunks];
+    expected.extend(["end-of-rib", "end-of-rib-refresh"]);
+    assert_eq!(order, expected);
+    drop((held, holder));
 }
