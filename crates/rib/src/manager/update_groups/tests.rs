@@ -1017,7 +1017,7 @@ fn unseed(manager: &mut RibManager, peer: PeerId, p: Prefix) {
 /// prefix exactly once while Add-Path peers offer several paths per
 /// prefix, and staging it chunk by chunk installs each prefix once.
 #[test]
-fn policy_transition_snapshot_stages_each_loc_rib_prefix_once() {
+fn policy_transition_discovery_stages_each_loc_rib_prefix_once() {
     const GID: usize = 404;
     let mut m = staging_manager();
     m.peer_sendable_families
@@ -1041,11 +1041,15 @@ fn policy_transition_snapshot_stages_each_loc_rib_prefix_once() {
     let candidates: usize = m.ribs.values().map(|rib| rib.iter().count()).sum();
     assert_eq!(candidates, 3 * prefixes.len(), "three paths per prefix");
 
-    let PolicyTransitionGroupStart::Created(snapshot) =
-        m.begin_policy_transition_group(GID, MEMBER, None)
+    let PolicyTransitionGroupStart::Created = m.begin_policy_transition_group(GID, MEMBER, None)
     else {
-        panic!("a new destination group is staged from a snapshot");
+        panic!("new destination needs discovery");
     };
+    let mut snapshot = Vec::new();
+    while !m.loc_rib.registration_discovery_finished() {
+        snapshot.extend(m.loc_rib.take_registration_page().keys);
+    }
+    m.loc_rib.stop_policy_discovery(GID);
     assert_eq!(
         snapshot.len(),
         prefixes.len(),

@@ -457,6 +457,78 @@ fn a_second_dirty_mark_mid_reconcile_rewinds_it() {
     }
 }
 
+// The source withdraws its table while a receiver is dirty. The receiver
+// still holds its old rows, even when the Loc-RIB falls below the join threshold.
+#[test]
+fn a_lagged_member_with_a_large_old_table_withdraws_one_page_per_turn() {
+    let mut measurements = Vec::new();
+    for pages in [8_u16, 32] {
+        let rows = pages * u16::try_from(REGISTRATION_PAGE_SIZE).unwrap();
+        let mut lagged = Lagged::new(rows, 2, 0);
+        lagged.manager.initial_member_replays.min_routes = None;
+        assert_eq!(lagged.state.len(), usize::from(rows));
+        let keys: Vec<_> = (0..rows).map(|i| prefixes(i)[0]).collect();
+        for chunk in keys.chunks(128) {
+            let mut update = test_routes_received(peer_v4(SOURCE), Vec::new());
+            let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+                unreachable!()
+            };
+            withdrawn.extend(chunk.iter().map(|&key| (key, 0)));
+            lagged.manager.handle_update(update);
+            drain_route_chunks(&mut lagged.manager);
+        }
+        lagged.model.retain(|_, paths| {
+            paths.remove(&SOURCE);
+            !paths.is_empty()
+        });
+        assert!(lagged.manager.loc_rib.len() < lagged.manager.initial_member_replay_min_routes());
+        assert!(lagged.manager.dirty_peers.contains(&lagged.peer));
+        assert!(
+            lagged
+                .manager
+                .pending_group_admitted
+                .contains_key(&lagged.peer)
+        );
+        assert!(
+            lagged
+                .manager
+                .group_recovery_fallback(lagged.peer)
+                .is_none()
+        );
+        let mut peak = lagged.tick();
+        let mut remarked = false;
+        let mut turns = 0;
+        while lagged.reconciling() {
+            turns += 1;
+            assert!(
+                turns < 50 * usize::from(pages),
+                "the resync never completed"
+            );
+            peak = peak.max(lagged.turn());
+            if !remarked
+                && lagged.reconciling()
+                && lagged.state.len() < lagged.manager.initial_member_replay_min_routes()
+            {
+                assert!(lagged.manager.mark_outbound_dirty(lagged.peer));
+                remarked = true;
+            }
+        }
+        lagged.assert_exact();
+        crate::manager::tests::assert_paced_fallbacks(&lagged.manager.metrics, &[]);
+        measurements.push((pages, peak, lagged.units()[0], remarked));
+    }
+    // Eight pages are below the production threshold even before the withdrawals.
+    eprintln!(
+        "(old pages, peak rows sent per turn, whole-table builds, remarked): {measurements:?}"
+    );
+    assert_eq!(measurements[0], (8, 8 * REGISTRATION_PAGE_SIZE, 1, false));
+    let (_, peak, builds, remarked) = measurements[1];
+    assert!(
+        peak <= REGISTRATION_PAGE_SIZE && builds == 0 && remarked,
+        "{measurements:?}"
+    );
+}
+
 // A source departure mid-reconcile is paged and its changes reach the
 // member as repairs.
 #[test]
@@ -673,6 +745,40 @@ fn an_ineligible_member_takes_one_counted_resync() {
     small.assert_exact();
     assert_eq!(small.units()[0], 1);
     crate::manager::tests::assert_paced_fallbacks(&small.manager.metrics, &[]);
+}
+
+// A large retained proof does not change how a below-threshold Loc-RIB
+// accounts for receivers already ineligible for paced recovery.
+#[test]
+fn a_large_retained_proof_preserves_ineligible_resync_accounting() {
+    use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
+
+    let rows = u16::try_from(REGISTRATION_PAGE_SIZE + 1).unwrap();
+    let mut lagged = Lagged::new(rows, 2, 0);
+    lagged.set(rows - 1, SOURCE, None);
+    prepare(
+        &mut lagged.manager,
+        1,
+        limit_config(&[(lagged.peer, Some(u32::from(rows) + 1), None)], &[]),
+    )
+    .unwrap();
+    apply(&mut lagged.manager, 1, true).unwrap();
+    let threshold = lagged.manager.initial_member_replay_min_routes();
+    assert!(lagged.manager.loc_rib.len() < threshold);
+    assert_eq!(
+        lagged
+            .manager
+            .pending_group_admitted
+            .get(&lagged.peer)
+            .unwrap()
+            .len(),
+        threshold
+    );
+    lagged.settle(|_, _| {});
+    lagged.assert_exact();
+    assert_eq!(lagged.units()[0], 1);
+    assert_eq!(lagged.reconciles(), 0);
+    crate::manager::tests::assert_paced_fallbacks(&lagged.manager.metrics, &[]);
 }
 
 // A marker the member already owes is held through the reconcile and sent

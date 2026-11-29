@@ -754,12 +754,12 @@ cannot take a group update is marked dirty, and the group keeps what the
 member missed. The resync tick then resends the member its table as a diff
 against what it holds.
 
-- A member whose initial table would be paged (see the paged replay above)
-  with a table of at least 10,000 routes resyncs through the same paced
-  reconcile a replay rewinds into. The tick enrolls it instead of building
-  its table: the reconcile rescans the table in pages against the keys the
-  member was sent, then sweeps those keys in pages to withdraw what the
-  table no longer holds. A resync owes no End-of-RIB of its own; a marker
+- An eligible grouped unicast member resyncs through the same paced
+  reconcile as the initial replay when the Loc-RIB or the member's
+  retained advertised table has at least 10,000 routes. The tick enrolls the
+  member. The reconcile rescans the table in pages against the keys the member
+  was sent, then sweeps those keys in pages to withdraw what the table no
+  longer holds. A resync owes no End-of-RIB of its own; a marker
   the member already owed is held until the reconcile completes. The
   member's Adj-RIB-Out listing is refused, and it counts in
   `bgp_rib_outbound_dirty_peers`, until then. A full writer parks the
@@ -768,12 +768,12 @@ against what it holds.
   8 rewinds take one resync counted `lag`. Tests:
   [`grouped_resync.rs`](../../crates/rib/src/manager/tests/first_group_build/initial_member_replay/grouped_resync.rs).
 - Any other member is resent its table in one whole-table operation
-  outside the credit. At a table of at least 10,000 routes that is counted
-  in `bgp_rib_paced_fallback_total` with job `grouped_resync`: a shape whose
-  initial table is not paged, a lost admitted-key proof, an outbound prefix
-  limit, a regroup's withdrawals still owed, or 64 paced replays already
-  running. A reconcile that falls back after it starts counts once. A
-  selection hold is not counted.
+  outside the credit. When the live Loc-RIB has at least 10,000 routes,
+  `bgp_rib_paced_fallback_total` counts these refusals under
+  `grouped_resync`. Reasons include a shape whose initial table is not paged,
+  a lost admitted-key proof, an outbound prefix limit, a regroup that still
+  owes withdrawals, or 64 paced replays already running. A reconcile that
+  falls back after it starts counts once. A selection hold is not counted.
 
 Before an ordinary pass changes a group's unicast table, it records the
 previously admitted keys for clean members whose writers are full. Eligible
