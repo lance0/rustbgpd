@@ -1267,11 +1267,12 @@ impl RibManager {
         source: usize,
         destination: usize,
         page_source_retirement: bool,
+        source_batch: Option<u64>,
     ) {
         // Every mover can leave the source control index for the retiring table.
         if self.leave_group_keeping_table(source, peer, page_source_retirement) {
             let paged = page_source_retirement
-                && match self.detach_transition_source(source) {
+                && match self.detach_transition_source(source, source_batch) {
                     Ok(()) => true,
                     Err(cause) => {
                         self.note_paced_fallback(

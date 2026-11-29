@@ -2689,6 +2689,24 @@ and does not fan out session-state queries. It cannot preempt an O(table)
 general query that was already executing when the request arrived; that actor
 call must return before either the transition or readiness probe can advance.
 
+### Export-policy reload source retirement
+
+A SIGHUP generation logs `reload policy batches complete` with its native
+`operation_id` and batch count. Match each `reload policy batch acknowledged`
+to the same operation and its one-based ordinal. A `batch_id` exactly one
+greater than `before` identifies that RIB command. Concurrent commands can
+advance the serial further and make that observation ambiguous.
+
+For each RIB `policy source batch complete`, `groups` counts committed
+`policy source disposition` events for that batch. Each records the old and
+new group IDs, the number of movers and the members remaining in the source.
+A retained source stays live. A synchronous source is released by batch
+completion. A paged source emits `policy source retirement complete` with the
+same batch and old group IDs after its last physical page, which can follow
+both the RIB acknowledgement and the SIGHUP settlement. A handoff needs its
+subsequent authoritative batch. Deferred residual work and untracked duplicate
+replacements cannot establish complete source retirement from these records.
+
 ### Policy artifact freshness
 
 For deployments whose policy is rendered by an external pipeline

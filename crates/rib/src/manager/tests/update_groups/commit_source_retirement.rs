@@ -379,6 +379,77 @@ fn cohort(
     (update, response)
 }
 
+#[tokio::test]
+async fn clean_policy_source_trace_links_fenced_commit_to_the_original_release() {
+    use crate::manager::tests::CaptureSubscriber;
+    use std::future::Future;
+    use std::task::{Context, Waker};
+    let (mut manager, peers, _receivers) = rs_fixture(2, 32);
+    let new = one_prefix_chain(0xFDE8_2102);
+    let (source, destination) = complete_prestage(&mut manager, peers[0], &new);
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _subscriber = CaptureSubscriber {
+        level: tracing::Level::INFO,
+        events: Arc::clone(&events),
+    }
+    .scoped();
+    let (tx, rx) = mpsc::channel(8);
+    manager.rx = rx;
+    manager.flush_poll_budget = crate::manager::FLUSH_POLL_BUDGET;
+    let (command, mut reply) = cohort(&peers, &new);
+    tx.try_send(command).unwrap();
+    let mut actor = Box::pin(manager.run_actor());
+    for _ in 0..256 {
+        assert!(
+            actor
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        if events.lock().unwrap().iter().any(|e| {
+            e.0.get("message")
+                .is_some_and(|s| s == "policy source retirement complete")
+        }) {
+            break;
+        }
+    }
+    assert_eq!(
+        reply.try_recv().unwrap().unwrap(),
+        crate::update::ExportPolicyCohortOutcome::Committed
+    );
+    drop(tx);
+    let manager = tokio::time::timeout(std::time::Duration::from_secs(10), actor)
+        .await
+        .expect("the actor exits");
+    assert!(manager.transition_source_retiring().is_none());
+    let events = events.lock().unwrap();
+    let evidence: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            e.0.get("message")
+                .is_some_and(|s| s.starts_with("policy source "))
+        })
+        .map(|e| &e.0)
+        .collect();
+    assert_eq!(evidence.len(), 3);
+    assert_eq!(evidence[0]["message"], "policy source disposition");
+    assert_eq!(evidence[0]["mode"], "paged");
+    assert_eq!(evidence[0]["members"], "2");
+    assert_eq!(evidence[0]["source_remaining"], "0");
+    assert_eq!(evidence[0]["source_group"], source.to_string());
+    assert_eq!(evidence[0]["destination_group"], destination.to_string());
+    assert_eq!(evidence[1]["message"], "policy source batch complete");
+    assert_eq!(evidence[1]["groups"], "1");
+    assert_eq!(evidence[1]["outcome"], "committed");
+    assert_eq!(evidence[2]["message"], "policy source retirement complete");
+    assert_eq!(evidence[2]["source_group"], source.to_string());
+    assert!(
+        evidence
+            .iter()
+            .all(|e| e["batch_id"] == manager.metrics.rib_policy_batch().to_string())
+    );
+}
+
 async fn finish_actor(
     tx: mpsc::Sender<RibUpdate>,
     actor: tokio::task::JoinHandle<RibManager>,

@@ -4913,6 +4913,7 @@ async fn reload_generation_route(
     };
     progress.begin_mutation();
     permit.send(InternalCommand::ApplyReloadGeneration {
+        operation_id: progress.operation.map(OwnedRuntimeConfigOperation::id),
         candidate: Box::new(new_config.clone()),
         actions,
         datasets,
@@ -8700,6 +8701,7 @@ hold_time = 90
                     actions,
                     datasets,
                     reply,
+                    ..
                 } = command
                 else {
                     continue;

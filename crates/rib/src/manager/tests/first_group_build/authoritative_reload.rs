@@ -665,3 +665,132 @@ fn paced_authoritative_commit_retires_the_old_source_after_reply_in_bounded_page
         }
     }
 }
+
+fn apply_empty_clean_batch(manager: &mut RibManager) {
+    let (reply, mut rx) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+        replacements: Vec::new(),
+        reply,
+    });
+    assert_eq!(
+        rx.try_recv().unwrap().unwrap(),
+        crate::update::ExportPolicyCohortOutcome::Committed
+    );
+}
+
+fn assert_authoritative_batch_order(events: &[crate::manager::tests::CapturedFields]) {
+    let position = |message| {
+        events
+            .iter()
+            .position(|e| e.0.get("message").is_some_and(|s| s == message))
+            .unwrap()
+    };
+    // The batch terminal follows registry reclamation and trailing distribution.
+    assert!(position("policy source disposition") < position("authoritative_batch_phase"));
+    assert!(position("authoritative_batch_phase") < position("policy source batch complete"));
+}
+
+#[test]
+fn native_policy_source_trace_follows_the_disposed_source_through_its_last_page() {
+    use crate::manager::tests::{CaptureSubscriber, CapturedFields};
+    let events = Arc::new(std::sync::Mutex::new(Vec::<CapturedFields>::new()));
+    let _subscriber = CaptureSubscriber {
+        level: tracing::Level::INFO,
+        events: Arc::clone(&events),
+    }
+    .scoped();
+    let rows = |message: &str| {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|row| row.0.get("message").is_some_and(|s| s == message))
+            .map(|row| row.0.clone())
+            .collect::<Vec<_>>()
+    };
+    let disposition = "policy source disposition";
+    let terminal = "policy source retirement complete";
+    let batch_complete = "policy source batch complete";
+    for (paced, movers, mode) in [
+        (false, 8, "synchronous"),
+        (true, 2, "retained"),
+        (true, 8, "paged"),
+    ] {
+        let mut fleet = Fleet::with_members(2048, false, OLD, 8);
+        if paced {
+            fleet.manager.first_group_build_min_routes = 1;
+        }
+        let source = fleet.manager.grouped_member_of(receiver(1)).unwrap();
+        events.lock().unwrap().clear();
+        let (apply, mut reply) = command(&policy(NEW), false, movers);
+        fleet.manager.handle_update(apply);
+        finish_reload(&mut fleet, &mut reply);
+        let target = fleet.manager.grouped_member_of(receiver(1)).unwrap();
+        assert_ne!(source, target);
+        let expected = expected_table(&fleet.manager, NEW);
+        assert!(
+            fleet.wire[..usize::from(movers)]
+                .iter()
+                .all(|view| view == &expected)
+        );
+        let changes = rows(disposition);
+        assert_eq!(changes.len(), 1, "{mode}");
+        let change = &changes[0];
+        let id = fleet.manager.metrics.rib_policy_batch().to_string();
+        assert_eq!(change["batch_id"], id);
+        assert_eq!(change["mode"], mode);
+        assert_eq!(change["source_group"], source.to_string());
+        assert_eq!(change["destination_group"], target.to_string());
+        assert_eq!(change["members"], movers.to_string());
+        assert_eq!(change["source_remaining"], (8 - movers).to_string());
+        let batches = rows(batch_complete);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0]["batch_id"], id);
+        assert_eq!(batches[0]["groups"], "1");
+        assert_eq!(batches[0]["outcome"], "committed");
+        assert_authoritative_batch_order(&events.lock().unwrap());
+        assert_eq!(rows(terminal).len(), 0, "premature source release");
+        if mode == "paged" {
+            assert_eq!(fleet.manager.transition_source_retiring(), Some(source));
+            fleet.manager.advance_optional_destination_retirement();
+            assert_eq!(fleet.manager.transition_source_retiring(), Some(source));
+            assert!(
+                rows(terminal).is_empty(),
+                "unfinished OLD cannot close its window"
+            );
+        }
+        while fleet.manager.optional_destination_retirement_active() {
+            fleet.manager.advance_optional_destination_retirement();
+            if fleet.manager.optional_destination_retirement_active() {
+                assert!(
+                    rows(terminal).is_empty(),
+                    "an intermediate page reported release"
+                );
+            }
+        }
+        let released = rows(terminal);
+        if mode == "paged" {
+            assert_eq!(released.len(), 1);
+            assert_eq!(released[0]["batch_id"], id);
+            assert_eq!(released[0]["source_group"], source.to_string());
+        } else {
+            assert!(
+                released.is_empty(),
+                "an unrelated or live owner was counted"
+            );
+        }
+        assert_eq!(
+            fleet.manager.group_ribs.contains_key(&source),
+            mode == "retained"
+        );
+
+        apply_empty_clean_batch(&mut fleet.manager);
+        let batches = rows(batch_complete);
+        assert_eq!(batches.len(), 2);
+        assert_ne!(batches[1]["batch_id"], id);
+        assert_eq!(batches[1]["groups"], "0");
+        assert_eq!(batches[1]["outcome"], "empty");
+        assert_eq!(rows(disposition).len(), 1);
+        assert_eq!(rows(terminal), released);
+    }
+}
