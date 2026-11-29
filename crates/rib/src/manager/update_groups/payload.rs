@@ -560,7 +560,7 @@ impl CleanPolicyTransitionInventoryBuilder {
 
 pub(in crate::manager) enum PolicyTransitionGroupStart {
     Maintained,
-    Created(Vec<Prefix>),
+    Created,
 }
 
 /// Result of one shared staging pass over a group: the deltas (already

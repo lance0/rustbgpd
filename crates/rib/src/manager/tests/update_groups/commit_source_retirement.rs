@@ -108,7 +108,7 @@ fn source_retirement_fallbacks(manager: &RibManager, cause: &str) -> f64 {
     )
 }
 
-fn drain_retirement(manager: &mut RibManager) {
+pub(super) fn drain_retirement(manager: &mut RibManager) {
     while manager.optional_destination_retirement_active() {
         assert!(
             manager.advance_optional_destination_retirement()
