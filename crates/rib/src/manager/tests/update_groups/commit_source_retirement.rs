@@ -143,6 +143,7 @@ fn fenced_commit_retires_no_source_row() {
 
         let before = group_work();
         drain_retirement(&mut manager);
+        assert_eq!(work_since(&before, "retired_rs_index_key"), 2);
         assert!(
             work_since(&before, "first_group_retired_slots") >= usize::from(rows),
             "the old table's slots retire after the fence"
@@ -153,6 +154,37 @@ fn fenced_commit_retires_no_source_row() {
             0.0
         );
     }
+}
+
+#[test]
+fn partial_commit_clears_control_index_when_the_source_keeps_only_transparent_members() {
+    let (mut manager, movers, _receivers) = rs_fixture(2, 8);
+    let remaining = peer_v4(Ipv4Addr::new(10, 42, 0, 100));
+    let (outbound, _wire) = mpsc::channel(64);
+    let mut up = super::super::lifecycle::test_peer_up(remaining, 1, outbound);
+    let RibUpdate::PeerUp {
+        export_policy,
+        is_ebgp,
+        route_reflector_client,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *export_policy = Some(one_prefix_chain(0xFDE8_2101));
+    *is_ebgp = false;
+    *route_reflector_client = true;
+    manager.handle_update(up);
+    while manager.process_next_route_chunk() {}
+    let next = one_prefix_chain(0xFDE8_2102);
+    let (source, _) = complete_prestage(&mut manager, movers[0], &next);
+    assert_eq!(manager.grouped_member_of(remaining), Some(source));
+    assert_eq!(manager.group_ribs[&source].rs_index_rows().len(), 2);
+    commit_fenced(&mut manager, &movers, &next);
+    let source_group = &manager.group_ribs[&source];
+    assert_eq!(source_group.members.len(), 1);
+    assert_eq!(source_group.rs_index_rows(), vec![]);
+    assert_eq!(manager.transition_source_retiring(), None);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -345,6 +377,77 @@ fn cohort(
         reply,
     };
     (update, response)
+}
+
+#[tokio::test]
+async fn clean_policy_source_trace_links_fenced_commit_to_the_original_release() {
+    use crate::manager::tests::CaptureSubscriber;
+    use std::future::Future;
+    use std::task::{Context, Waker};
+    let (mut manager, peers, _receivers) = rs_fixture(2, 32);
+    let new = one_prefix_chain(0xFDE8_2102);
+    let (source, destination) = complete_prestage(&mut manager, peers[0], &new);
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _subscriber = CaptureSubscriber {
+        level: tracing::Level::INFO,
+        events: Arc::clone(&events),
+    }
+    .scoped();
+    let (tx, rx) = mpsc::channel(8);
+    manager.rx = rx;
+    manager.flush_poll_budget = crate::manager::FLUSH_POLL_BUDGET;
+    let (command, mut reply) = cohort(&peers, &new);
+    tx.try_send(command).unwrap();
+    let mut actor = Box::pin(manager.run_actor());
+    for _ in 0..256 {
+        assert!(
+            actor
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        if events.lock().unwrap().iter().any(|e| {
+            e.0.get("message")
+                .is_some_and(|s| s == "policy source retirement complete")
+        }) {
+            break;
+        }
+    }
+    assert_eq!(
+        reply.try_recv().unwrap().unwrap(),
+        crate::update::ExportPolicyCohortOutcome::Committed
+    );
+    drop(tx);
+    let manager = tokio::time::timeout(std::time::Duration::from_secs(10), actor)
+        .await
+        .expect("the actor exits");
+    assert!(manager.transition_source_retiring().is_none());
+    let events = events.lock().unwrap();
+    let evidence: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            e.0.get("message")
+                .is_some_and(|s| s.starts_with("policy source "))
+        })
+        .map(|e| &e.0)
+        .collect();
+    assert_eq!(evidence.len(), 3);
+    assert_eq!(evidence[0]["message"], "policy source disposition");
+    assert_eq!(evidence[0]["mode"], "paged");
+    assert_eq!(evidence[0]["members"], "2");
+    assert_eq!(evidence[0]["source_remaining"], "0");
+    assert_eq!(evidence[0]["source_group"], source.to_string());
+    assert_eq!(evidence[0]["destination_group"], destination.to_string());
+    assert_eq!(evidence[1]["message"], "policy source batch complete");
+    assert_eq!(evidence[1]["groups"], "1");
+    assert_eq!(evidence[1]["outcome"], "committed");
+    assert_eq!(evidence[2]["message"], "policy source retirement complete");
+    assert_eq!(evidence[2]["source_group"], source.to_string());
+    assert!(
+        evidence
+            .iter()
+            .all(|e| e["batch_id"] == manager.metrics.rib_policy_batch().to_string())
+    );
 }
 
 async fn finish_actor(

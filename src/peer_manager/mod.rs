@@ -677,6 +677,7 @@ pub(crate) enum InternalCommand {
     },
     /// Apply one complete SIGHUP candidate as an owned runtime generation.
     ApplyReloadGeneration {
+        operation_id: Option<u64>,
         candidate: Box<Config>,
         actions: Vec<crate::config::ReloadPeerAction>,
         datasets: crate::config::PreparedDatasetGeneration,
@@ -999,6 +1000,7 @@ pub struct PeerManager {
     /// advertise `restart_state = true` in the window however often they are
     /// rebuilt, until a deletion ends their RIB waiter.
     planned_restart_peers: HashSet<PeerKey>,
+    reload_policy_batches: Option<policy::ReloadPolicyBatches>,
     metrics: BgpMetrics,
     rib_tx: mpsc::Sender<RibUpdate>,
     /// The daemon-wide bound on bulk route input queued for the RIB, handed
@@ -2245,6 +2247,7 @@ impl PeerManager {
             local_gr_restart_until,
             planned_restart_interfaces,
             planned_restart_peers: HashSet::new(),
+            reload_policy_batches: None,
             metrics,
             rib_tx,
             fleet_ingest: rustbgpd_rib::ingest_budget::FleetIngest::disabled(),
@@ -3643,11 +3646,18 @@ impl PeerManager {
                         Some(InternalCommand::OpenDynamicBfdSockets { candidate, reply }) => {
                             let _ = reply.send(boxed(|| self.open_dynamic_bfd_sockets(&candidate)).await);
                         }
-                        Some(InternalCommand::ApplyReloadGeneration { candidate, actions, datasets, reply }) => {
+                        Some(InternalCommand::ApplyReloadGeneration { operation_id, candidate, actions, datasets, reply }) => {
+                            self.reload_policy_batches = operation_id.map(policy::ReloadPolicyBatches::new);
                             let policy_routes_prior =
                                 self.installed_policy_routes_reachability();
                             let outcome =
                                 boxed(|| self.apply_reload_generation(*candidate, actions, datasets)).await;
+                            if let Some(batches) = self.reload_policy_batches.take()
+                                && !matches!(outcome, ReloadGenerationOutcome::CompensationAmbiguous(_))
+                            {
+                                // A detached ambiguous compensation may still issue another batch.
+                                batches.complete();
+                            }
                             if matches!(outcome, ReloadGenerationOutcome::Applied(_)) {
                                 self.reap_retired_policy_routes(&policy_routes_prior);
                             }

@@ -73,6 +73,10 @@ struct Fleet {
 
 impl Fleet {
     fn new(rows: u16, sparse: bool, initial_tag: u32) -> Self {
+        Self::with_members(rows, sparse, initial_tag, 2)
+    }
+
+    fn with_members(rows: u16, sparse: bool, initial_tag: u32, members: u8) -> Self {
         let (mut manager, tx, _) = fixture(0);
         manager.first_group_build_min_routes = usize::MAX;
         let all = (0..rows)
@@ -103,7 +107,7 @@ impl Fleet {
             drain_route_chunks(&mut manager);
         }
         let mut feeds = Vec::new();
-        for n in MOVERS {
+        for n in 1..=members {
             let peer = receiver(n);
             manager.handle_update(RibUpdate::SetPeerRsControl {
                 peer,
@@ -124,7 +128,7 @@ impl Fleet {
             manager,
             tx,
             feeds,
-            wire: vec![Wire::new(); MOVERS.len()],
+            wire: vec![Wire::new(); usize::from(members)],
             last_deltas: Vec::new(),
         };
         f.read();
@@ -154,7 +158,10 @@ impl Fleet {
 
 enum Reply {
     Forward(oneshot::Receiver<Result<Vec<PeerId>, RibCommandError>>),
-    Restore(oneshot::Receiver<Result<Vec<PeerExportPolicyRestoreReceipt>, RibCommandError>>),
+    Restore(
+        oneshot::Receiver<Result<Vec<PeerExportPolicyRestoreReceipt>, RibCommandError>>,
+        u8,
+    ),
 }
 
 impl Reply {
@@ -168,13 +175,13 @@ impl Reply {
                 Err(Empty) => return false,
                 other => panic!("unexpected forward reply {other:?}"),
             },
-            Self::Restore(rx) => match rx.try_recv() {
+            Self::Restore(rx, members) => match rx.try_recv() {
                 Ok(Ok(actual)) => assert_eq!(
                     actual,
-                    [
-                        PeerExportPolicyRestoreReceipt::Restored { peer: receiver(2) },
-                        PeerExportPolicyRestoreReceipt::Restored { peer: receiver(1) },
-                    ]
+                    (1..=*members)
+                        .rev()
+                        .map(|n| PeerExportPolicyRestoreReceipt::Restored { peer: receiver(n) })
+                        .collect::<Vec<_>>()
                 ),
                 Err(Empty) => return false,
                 other => panic!("unexpected restore reply {other:?}"),
@@ -184,10 +191,9 @@ impl Reply {
     }
 }
 
-fn command(target: &PolicyChain, restore: bool) -> (RibUpdate, Reply) {
+fn command(target: &PolicyChain, restore: bool, members: u8) -> (RibUpdate, Reply) {
     // The live candidate bank is observable even while the staged policy is private.
-    let replacements = MOVERS
-        .into_iter()
+    let replacements = (1..=members)
         .map(|n| PeerExportPolicyReplacement {
             peer: receiver(n),
             export_policy: Some(target.share()),
@@ -200,7 +206,7 @@ fn command(target: &PolicyChain, restore: bool) -> (RibUpdate, Reply) {
                 replacements,
                 reply,
             },
-            Reply::Restore(rx),
+            Reply::Restore(rx, members),
         )
     } else {
         let (reply, rx) = oneshot::channel();
@@ -220,6 +226,8 @@ struct Counts {
     repairs: usize,
     staged: usize,
     sync_rows: usize,
+    retired_slots: usize,
+    retired_sync: usize,
 }
 
 fn counters() -> Counts {
@@ -230,6 +238,11 @@ fn counters() -> Counts {
         discovery,
         repairs,
         staged: counts.get("group_staged_key").copied().unwrap_or(0),
+        retired_slots: counts
+            .get("first_group_retired_slots")
+            .copied()
+            .unwrap_or(0),
+        retired_sync: counts.get("group_table_retired_rows").copied().unwrap_or(0),
         sync_rows: checkpoints()
             .get(crate::manager::GROUP_TABLE_BUILD_ROW)
             .copied()
@@ -245,6 +258,8 @@ struct Measurement {
     repairs: usize,
     staged: usize,
     sync_rows: usize,
+    retired_slots: usize,
+    retired_sync: usize,
 }
 
 async fn physical_work(rows: u16, restore: bool) -> Measurement {
@@ -257,8 +272,11 @@ async fn physical_work(rows: u16, restore: bool) -> Measurement {
         ..
     } = Fleet::new(rows, true, initial);
     manager.first_group_build_min_routes = 1;
-    let (update, mut reply) = command(&policy(target), restore);
+    let (update, mut reply) = command(&policy(target), restore, 2);
     tx.try_send(update).unwrap();
+    let source = manager.grouped_member_of(receiver(1)).unwrap();
+    let old_rows = manager.group_ribs[&source].table.len();
+    let mut acknowledged = false;
     let mut actor = Box::pin(manager.run_actor());
     let mut tx = Some(tx);
     let mut result = Measurement::default();
@@ -270,7 +288,10 @@ async fn physical_work(rows: u16, restore: bool) -> Measurement {
         let discovery = after.discovery - before.discovery;
         let repairs = after.repairs - before.repairs;
         let sync = after.sync_rows - before.sync_rows;
-        let visits = discovery + repairs + sync;
+        let retired = after.retired_slots - before.retired_slots;
+        result.retired_slots += retired;
+        result.retired_sync += after.retired_sync - before.retired_sync;
+        let visits = discovery + repairs + sync + retired;
         result.peak = result.peak.max(visits);
         result.polls += usize::from(visits > 0);
         result.discovery += discovery;
@@ -280,7 +301,12 @@ async fn physical_work(rows: u16, restore: bool) -> Measurement {
         for (rx, view) in feeds.iter_mut().zip(&mut wire) {
             fold(rx, view);
         }
-        if tx.is_some() && reply.received() {
+        if !acknowledged && reply.received() {
+            acknowledged = true;
+            assert_eq!(result.retired_sync, 0, "old source retired in the commit");
+            assert_eq!(result.retired_slots, 0, "old source touched before reply");
+        }
+        if tx.is_some() && acknowledged && result.retired_slots >= old_rows {
             tx.take();
             cx.waker().wake_by_ref();
         } else if !injected
@@ -310,6 +336,8 @@ async fn check_physical_work(restore: bool) {
             "{live} live: {count:?}"
         );
         assert_eq!(count.sync_rows, 0, "{count:?}");
+        assert_eq!(count.retired_sync, 0, "{count:?}");
+        assert!(count.retired_slots > 0, "{count:?}");
         assert!(
             count.discovery > live,
             "empty physical buckets must be charged: {count:?}"
@@ -330,7 +358,7 @@ async fn authoritative_restore_bounds_discovery_and_repairs_per_physical_poll() 
 }
 
 fn start(fleet: &mut Fleet, target: &PolicyChain, restore: bool) -> Reply {
-    let (command, reply) = command(target, restore);
+    let (command, reply) = command(target, restore, u8::try_from(fleet.feeds.len()).unwrap());
     fleet.manager.handle_update(command);
     reply
 }
@@ -597,4 +625,172 @@ fn authoritative_reload_keeps_policy_counters_private_until_commit() {
         .count() as u64;
     assert_eq!(committed.term_hits(0, 0), Some(denied));
     assert_eq!(committed.term_hits(0, 1), Some(4096 - denied));
+}
+
+#[test]
+fn paced_authoritative_commit_retires_the_old_source_after_reply_in_bounded_pages() {
+    use crate::manager::slice_timing::group_work;
+
+    for members in [8, 32] {
+        for rows in [2048, 4096] {
+            for (initial, target, restore) in [(OLD, NEW, false), (NEW, OLD, true)] {
+                let mut fleet = Fleet::with_members(rows, false, initial, members);
+                fleet.manager.first_group_build_min_routes = 1;
+                let source = fleet.manager.grouped_member_of(receiver(1)).unwrap();
+                let old_rows = fleet.manager.group_ribs[&source].table.len();
+                let units = |key| group_work().get(key).copied().unwrap_or(0);
+                let before = units("group_table_retired_rows");
+                let slots = units("first_group_retired_slots");
+                let mut reply = start(&mut fleet, &policy(target), restore);
+                assert!(fleet.manager.first_group_build.is_some());
+                finish_reload(&mut fleet, &mut reply);
+                assert_eq!(
+                    units("group_table_retired_rows") - before,
+                    0,
+                    "K={members} rows={rows} restore={restore}"
+                );
+                assert_eq!(units("first_group_retired_slots"), slots);
+                assert_eq!(fleet.manager.transition_source_retiring(), Some(source));
+                assert!(!fleet.manager.group_ribs.contains_key(&source));
+                let expected = expected_table(&fleet.manager, target);
+                assert!(fleet.wire.iter().all(|table| table == &expected));
+                while fleet.manager.optional_destination_retirement_active() {
+                    let before = units("first_group_retired_slots");
+                    let charged = fleet.manager.advance_optional_destination_retirement();
+                    assert!((1..=PAGE).contains(&charged));
+                    assert!(units("first_group_retired_slots") - before <= charged);
+                }
+                assert!(units("first_group_retired_slots") - slots >= old_rows);
+            }
+        }
+    }
+}
+
+fn apply_empty_clean_batch(manager: &mut RibManager) {
+    let (reply, mut rx) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+        replacements: Vec::new(),
+        reply,
+    });
+    assert_eq!(
+        rx.try_recv().unwrap().unwrap(),
+        crate::update::ExportPolicyCohortOutcome::Committed
+    );
+}
+
+fn assert_authoritative_batch_order(events: &[crate::manager::tests::CapturedFields]) {
+    let position = |message| {
+        events
+            .iter()
+            .position(|e| e.0.get("message").is_some_and(|s| s == message))
+            .unwrap()
+    };
+    // The batch terminal follows registry reclamation and trailing distribution.
+    assert!(position("policy source disposition") < position("authoritative_batch_phase"));
+    assert!(position("authoritative_batch_phase") < position("policy source batch complete"));
+}
+
+#[test]
+fn native_policy_source_trace_follows_the_disposed_source_through_its_last_page() {
+    use crate::manager::tests::{CaptureSubscriber, CapturedFields};
+    let events = Arc::new(std::sync::Mutex::new(Vec::<CapturedFields>::new()));
+    let _subscriber = CaptureSubscriber {
+        level: tracing::Level::INFO,
+        events: Arc::clone(&events),
+    }
+    .scoped();
+    let rows = |message: &str| {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|row| row.0.get("message").is_some_and(|s| s == message))
+            .map(|row| row.0.clone())
+            .collect::<Vec<_>>()
+    };
+    let disposition = "policy source disposition";
+    let terminal = "policy source retirement complete";
+    let batch_complete = "policy source batch complete";
+    for (paced, movers, mode) in [
+        (false, 8, "synchronous"),
+        (true, 2, "retained"),
+        (true, 8, "paged"),
+    ] {
+        let mut fleet = Fleet::with_members(2048, false, OLD, 8);
+        if paced {
+            fleet.manager.first_group_build_min_routes = 1;
+        }
+        let source = fleet.manager.grouped_member_of(receiver(1)).unwrap();
+        events.lock().unwrap().clear();
+        let (apply, mut reply) = command(&policy(NEW), false, movers);
+        fleet.manager.handle_update(apply);
+        finish_reload(&mut fleet, &mut reply);
+        let target = fleet.manager.grouped_member_of(receiver(1)).unwrap();
+        assert_ne!(source, target);
+        let expected = expected_table(&fleet.manager, NEW);
+        assert!(
+            fleet.wire[..usize::from(movers)]
+                .iter()
+                .all(|view| view == &expected)
+        );
+        let changes = rows(disposition);
+        assert_eq!(changes.len(), 1, "{mode}");
+        let change = &changes[0];
+        let id = fleet.manager.metrics.rib_policy_batch().to_string();
+        assert_eq!(change["batch_id"], id);
+        assert_eq!(change["mode"], mode);
+        assert_eq!(change["source_group"], source.to_string());
+        assert_eq!(change["destination_group"], target.to_string());
+        assert_eq!(change["members"], movers.to_string());
+        assert_eq!(change["source_remaining"], (8 - movers).to_string());
+        let batches = rows(batch_complete);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0]["batch_id"], id);
+        assert_eq!(batches[0]["groups"], "1");
+        assert_eq!(batches[0]["outcome"], "committed");
+        assert_authoritative_batch_order(&events.lock().unwrap());
+        assert_eq!(rows(terminal).len(), 0, "premature source release");
+        if mode == "paged" {
+            assert_eq!(fleet.manager.transition_source_retiring(), Some(source));
+            fleet.manager.advance_optional_destination_retirement();
+            assert_eq!(fleet.manager.transition_source_retiring(), Some(source));
+            assert!(
+                rows(terminal).is_empty(),
+                "unfinished OLD cannot close its window"
+            );
+        }
+        while fleet.manager.optional_destination_retirement_active() {
+            fleet.manager.advance_optional_destination_retirement();
+            if fleet.manager.optional_destination_retirement_active() {
+                assert!(
+                    rows(terminal).is_empty(),
+                    "an intermediate page reported release"
+                );
+            }
+        }
+        let released = rows(terminal);
+        if mode == "paged" {
+            assert_eq!(released.len(), 1);
+            assert_eq!(released[0]["batch_id"], id);
+            assert_eq!(released[0]["source_group"], source.to_string());
+        } else {
+            assert!(
+                released.is_empty(),
+                "an unrelated or live owner was counted"
+            );
+        }
+        assert_eq!(
+            fleet.manager.group_ribs.contains_key(&source),
+            mode == "retained"
+        );
+
+        apply_empty_clean_batch(&mut fleet.manager);
+        let batches = rows(batch_complete);
+        assert_eq!(batches.len(), 2);
+        assert_ne!(batches[1]["batch_id"], id);
+        assert_eq!(batches[1]["groups"], "0");
+        assert_eq!(batches[1]["outcome"], "empty");
+        assert_eq!(rows(disposition).len(), 1);
+        assert_eq!(rows(terminal), released);
+    }
 }
