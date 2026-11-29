@@ -1019,3 +1019,24 @@ async fn every_chunk_of_a_split_update_is_marked() {
     expected.push(false);
     assert_eq!(marks, expected);
 }
+
+/// A message over a chunk that `into_row_chunks` returns whole, here one
+/// Add-Path prefix group, is delivered as one message and not marked, so
+/// the RIB keeps it under its normal window bounds. Red when every output
+/// of a split attempt is marked.
+#[tokio::test]
+async fn a_message_that_does_not_split_is_not_marked() {
+    let fleet = FleetIngest::new();
+    let (rib_tx, mut rib_rx) = mpsc::channel(64);
+    let mut session = fleet_session(1, &rib_tx, &fleet);
+    let rows = FLEET_BATCH_SHARE_ROUTES + 464;
+    let group = paths_message(&session, 1, 1, u32::try_from(rows).unwrap());
+    session.deliver_routes_to_rib(group).unwrap();
+    let update = rib_rx.try_recv().expect("delivered");
+    assert!(rib_rx.try_recv().is_err(), "delivered whole");
+    assert_eq!(tag_rows(&update), (1, rows));
+    match update {
+        RibUpdate::SessionRoutes { permit, .. } => assert!(!permit.split_chunk()),
+        _ => panic!("a metered message"),
+    }
+}

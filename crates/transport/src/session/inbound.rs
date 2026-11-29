@@ -1260,12 +1260,16 @@ impl PeerSession {
         // An oversized batch takes the fleet bound in chunks, each charged
         // its own rows and waiting its own turn, in session order behind the
         // chunks before it. Once one waits, the rest are held behind it, so
-        // nothing later from this session passes them. Every chunk is
-        // marked, so the RIB distributes admitted chunks in shared passes.
+        // nothing later from this session passes them. Every chunk of a
+        // message that actually splits is marked, so the RIB distributes
+        // admitted chunks in shared passes; a message returned whole (one
+        // oversized prefix group, or a family that is never split) is not.
         match self.fleet_ingest.chunk_rows() {
             Some(chunk_rows) if update.route_rows().is_some_and(|rows| rows > chunk_rows) => {
-                for chunk in update.into_row_chunks(chunk_rows) {
-                    self.deliver_route_message(chunk, true)?;
+                let chunks = update.into_row_chunks(chunk_rows);
+                let split = chunks.len() > 1;
+                for chunk in chunks {
+                    self.deliver_route_message(chunk, split)?;
                 }
                 Ok(())
             }
