@@ -1,0 +1,839 @@
+//! Exact receive-side inventory for the five isolated-probe windows.
+use super::*;
+use std::collections::BTreeMap;
+
+const INTEROP_ROWS: u32 = 1200;
+
+pub(super) struct Fleet {
+    extended: bool,
+    interop_live: AtomicBool,
+    interop_frame: AtomicU64,
+    total: u32,
+    first_source: u32,
+    deny_first: bool,
+    producers: u32,
+    bulk_sources: u32,
+    bulk_per_source: u32,
+    generation: AtomicU32,
+    withdrawn_base: AtomicU32,
+    bulk_live: AtomicBool,
+    peers: Vec<Mutex<Inventory>>,
+}
+
+// 0 = absent, 1/2 = observed generation A/B. The phase checks counts in O(peers).
+struct Inventory {
+    routes: Vec<u8>,
+    counts: [u32; 3],
+    eor_target: u32,
+    eor: bool,
+    changed_at: u64,
+}
+
+impl Inventory {
+    fn new(rows: usize, eor_target: u32) -> Self {
+        Self {
+            routes: vec![0; rows],
+            counts: [0; 3],
+            eor_target,
+            eor: false,
+            changed_at: 0,
+        }
+    }
+
+    fn change(&mut self, index: usize, value: u8, at: u64) -> Result<(), String> {
+        let previous = self.routes[index];
+        if value == 0 && previous == 0 {
+            return Err(format!("withdrawal of absent row {index}"));
+        }
+        if value != previous {
+            self.routes[index] = value;
+            if previous != 0 {
+                self.counts[usize::from(previous)] -= 1;
+            }
+            if value != 0 {
+                self.counts[usize::from(value)] += 1;
+            }
+            self.changed_at = at;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn configured(peers: u32, total: u32) -> Option<Fleet> {
+    match std::env::var("RELOADSTALL_PACING_WINDOWS").as_deref() {
+        Ok("1") => {
+            let mut fleet = Fleet::new(peers, total);
+            fleet.deny_first = match std::env::var("RELOADSTALL_PACING_DENY").as_deref() {
+                Ok("1") => true,
+                Err(std::env::VarError::NotPresent) | Ok("0") => false,
+                _ => panic!("RELOADSTALL_PACING_DENY must be 0 or 1"),
+            };
+            fleet.first_source = std::env::var("RELOADSTALL_PACING_FIRST_SOURCE_ROWS")
+                .unwrap_or_else(|_| "0".into())
+                .parse()
+                .expect("invalid first source population");
+            assert!(
+                fleet.first_source == 0
+                    || (fleet.first_source > member_slice(total, peers - 1, 0).1
+                        && fleet.first_source <= total - (peers - 2)),
+                "each producer needs at least one row and the skewed source must exceed the uniform slice"
+            );
+            fleet.extended = match std::env::var("RELOADSTALL_PACING_EXTENDED").as_deref() {
+                Ok("1") => true,
+                Err(std::env::VarError::NotPresent) | Ok("0") => false,
+                _ => panic!("RELOADSTALL_PACING_EXTENDED must be 0 or 1"),
+            };
+            assert!(
+                !fleet.extended || (peers <= 16 && fleet.bulk_per_source >= INTEROP_ROWS),
+                "extended interoperability requires a reduced fleet and room for 1200 prefixes on source zero"
+            );
+            Some(fleet)
+        }
+        Err(std::env::VarError::NotPresent) | Ok("0") => None,
+        _ => panic!("RELOADSTALL_PACING_WINDOWS must be 0 or 1"),
+    }
+}
+
+pub(super) fn rs_fixture_attrs(source: u32, marker: PathAttribute) -> [PathAttribute; 4] {
+    [
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![64512 + source])],
+        }),
+        PathAttribute::NextHop(Ipv4Addr::new(
+            10,
+            9,
+            (source / 200) as u8,
+            (source % 200 + 1) as u8,
+        )),
+        marker,
+    ]
+}
+
+impl Fleet {
+    fn new(peers: u32, total: u32) -> Self {
+        assert!(
+            peers >= 4 && total >= peers && total <= 1_000_000,
+            "unsupported pacing shape"
+        );
+        let producers = peers - 1;
+        let bulk_sources = producers.min(16);
+        let bulk_per_source = (total / bulk_sources).min(16_373);
+        let rows = (total + bulk_sources * bulk_per_source) as usize;
+        Self {
+            total,
+            first_source: 0,
+            extended: false,
+            interop_live: AtomicBool::new(false),
+            interop_frame: AtomicU64::new(0),
+            deny_first: false,
+            producers,
+            bulk_sources,
+            bulk_per_source,
+            generation: AtomicU32::new(1),
+            withdrawn_base: AtomicU32::new(0),
+            bulk_live: AtomicBool::new(false),
+            peers: (0..peers)
+                .map(|_| Mutex::new(Inventory::new(rows, 0)))
+                .collect(),
+        }
+    }
+
+    pub(super) fn slice(&self, peer: u32) -> (u32, u32) {
+        if peer == self.producers {
+            (self.total, 0)
+        } else if self.first_source == 0 {
+            member_slice(self.total, self.producers, peer)
+        } else if peer == 0 {
+            (0, self.first_source)
+        } else {
+            let (start, count) =
+                member_slice(self.total - self.first_source, self.producers - 1, peer - 1);
+            (self.first_source + start, count)
+        }
+    }
+
+    pub(super) fn extended_source(&self, peer: u32) -> bool {
+        self.extended && peer == 0
+    }
+
+    pub(super) fn record_interop_frame(&self, nlri: &UnicastNlri, bytes: usize) {
+        if self.interop_live.load(Ordering::Relaxed)
+            && nlri
+                .v4_ann
+                .first()
+                .and_then(|p| base_prefix_index(*p, self.rows()))
+                .is_some_and(|index| index >= self.total as usize)
+        {
+            self.interop_frame
+                .fetch_max(bytes as u64, Ordering::Relaxed);
+        }
+    }
+
+    fn rows(&self) -> u32 {
+        self.total + self.bulk_sources * self.bulk_per_source
+    }
+
+    fn owner(&self, index: u32) -> u32 {
+        if index >= self.total {
+            return (index - self.total) / self.bulk_per_source;
+        }
+        if index < self.first_source {
+            return 0;
+        }
+        let skip = u32::from(self.first_source > 0);
+        let index = index - self.first_source;
+        let rows = self.total - self.first_source;
+        let small = rows / (self.producers - skip);
+        let extra = rows % (self.producers - skip);
+        let first = (small + 1) * extra;
+        if index < first {
+            skip + index / (small + 1)
+        } else {
+            skip + extra + (index - first) / small
+        }
+    }
+
+    fn expected(&self, peer: u32) -> u32 {
+        let missing = self.withdrawn_base.load(Ordering::Relaxed);
+        let (start, own) = self.slice(peer);
+        let eligible = self.total
+            - missing
+            - if start >= missing { own } else { 0 }
+            - u32::from(self.deny_first && missing == 0 && peer != 0);
+        if self.bulk_live.load(Ordering::Relaxed) {
+            eligible
+                + (self.bulk_sources - u32::from(peer < self.bulk_sources)) * self.bulk_per_source
+        } else if self.interop_live.load(Ordering::Relaxed) && peer != 0 {
+            eligible + INTEROP_ROWS
+        } else {
+            eligible
+        }
+    }
+
+    pub(super) fn observe(
+        &self,
+        peer: u32,
+        nlri: &UnicastNlri,
+        attrs: &[PathAttribute],
+        eor: bool,
+        at: u64,
+    ) -> Result<(), String> {
+        let mut inventory = self.peers[peer as usize].lock().unwrap();
+        if eor {
+            let seen = inventory.counts[1] + inventory.counts[2];
+            if inventory.eor || seen != inventory.eor_target {
+                return Err(format!(
+                    "duplicate or early EoR at {seen}/{}",
+                    inventory.eor_target
+                ));
+            }
+            inventory.eor = true;
+            inventory.changed_at = at;
+            return Ok(());
+        }
+        if !nlri.v6_ann.is_empty() || !nlri.v6_wd.is_empty() {
+            return Err("unexpected IPv6 NLRI".into());
+        }
+        let generation = self.generation.load(Ordering::Relaxed);
+        let removed = self.withdrawn_base.load(Ordering::Relaxed);
+        let bulk = self.bulk_live.load(Ordering::Relaxed);
+        let interop = self.interop_live.load(Ordering::Relaxed);
+        let extra_live =
+            |index: usize| bulk || (interop && index < (self.total + INTEROP_ROWS) as usize);
+        for prefix in &nlri.v4_wd {
+            let i = base_prefix_index(*prefix, self.rows())
+                .ok_or_else(|| format!("unexpected withdrawal {prefix:?}"))?;
+            if (i < self.total as usize && i >= removed as usize)
+                || (i >= self.total as usize && extra_live(i))
+            {
+                return Err(format!("withdrawal outside expected inventory: {prefix:?}"));
+            }
+            inventory.change(i, 0, at)?;
+        }
+        if let Some(first) = nlri.v4_ann.first() {
+            let index = base_prefix_index(*first, self.rows())
+                .ok_or_else(|| format!("unexpected NLRI {first:?}"))?;
+            let source = self.owner(index as u32);
+            let marker = if generation == 1 {
+                COMMUNITY_GEN_A
+            } else {
+                COMMUNITY_GEN_B
+            };
+            // Independent of the source encoder: these are the generator's neighbor
+            // AS and the unchanged route-server export for this source's fixture.
+            let wanted = rs_fixture_attrs(source, PathAttribute::Communities(vec![marker]));
+            if attrs.len() != wanted.len() || !wanted.iter().all(|a| attrs.contains(a)) {
+                return Err(format!(
+                    "wrong attributes from {source} for {first:?}: {attrs:?}"
+                ));
+            }
+            for prefix in &nlri.v4_ann {
+                let i = base_prefix_index(*prefix, self.rows())
+                    .ok_or_else(|| format!("unexpected NLRI {prefix:?}"))?;
+                if (self.deny_first && i == 0)
+                    || peer == source
+                    || self.owner(i as u32) != source
+                    || i < removed as usize
+                    || (i >= self.total as usize && !extra_live(i))
+                {
+                    return Err(format!(
+                        "unexpected source or export for {prefix:?} at peer {peer}"
+                    ));
+                }
+                inventory.change(i, generation as u8, at)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reset(&self, peer: u32, target: u32) {
+        *self.peers[peer as usize].lock().unwrap() = Inventory::new(self.rows() as usize, target);
+    }
+}
+
+// Boundaries are sampled synchronously. A delayed scrape never shortens the measured wire window.
+type Counters = BTreeMap<String, u64>;
+
+fn read_counters(body: &str, family: &str) -> Result<Counters, String> {
+    let mut values = Counters::new();
+    for line in body.lines().filter_map(|line| line.strip_prefix(family)) {
+        let Some((labels, value)) = line.strip_prefix('{').and_then(|s| s.split_once("} ")) else {
+            continue;
+        };
+        let mut parts = BTreeMap::new();
+        for label in labels.split(',') {
+            let (name, value) = label.split_once('=').ok_or("invalid metric labels")?;
+            parts.insert(name, value.trim_matches('"'));
+        }
+        let key = match (parts.get("job"), parts.get("cause"), parts.get("outcome")) {
+            (Some(job), Some(cause), None) => format!("{job}/{cause}"),
+            (None, None, Some(outcome)) => outcome.to_string(),
+            _ => return Err(format!("unexpected labels for {family}")),
+        };
+        if values
+            .insert(key, value.parse().map_err(|_| "invalid counter")?)
+            .is_some()
+        {
+            return Err(format!("duplicate series in {family}"));
+        }
+    }
+    if values.is_empty() {
+        return Err(format!("missing {family}"));
+    }
+    Ok(values)
+}
+
+const EOR_TURNS: &str = r#"bgp_rib_actor_turn_duration_seconds_count{kind="end_of_rib"}"#;
+
+struct Snapshot {
+    eor_turns: u64,
+    sighup: [u64; 5],
+    fallbacks: Counters,
+    transitions: Counters,
+    departure_pages: Option<u64>,
+}
+
+async fn counters(addr: SocketAddr) -> Result<Snapshot, String> {
+    let body = fetch_metrics(addr, Instant::now() + METRICS_DEADLINE).await?;
+    Ok(Snapshot {
+        eor_turns: metric_value(&body, EOR_TURNS)?,
+        sighup: reload_outcomes(&body)?,
+        fallbacks: read_counters(&body, "bgp_rib_paced_fallback_total")?,
+        transitions: read_counters(&body, "bgp_rib_policy_transition_total")?,
+        departure_pages: optional_metric_value(
+            &body,
+            r#"bgp_rib_actor_work_duration_seconds_count{work_unit="source_departure_input"}"#,
+        )?,
+    })
+}
+
+fn delta(before: &Counters, after: &Counters) -> Result<String, String> {
+    if before.keys().ne(after.keys()) {
+        return Err("metric series changed within window".into());
+    }
+    let mut values = Vec::new();
+    for (label, a) in after {
+        let change = a.checked_sub(before[label]).ok_or("counter reset")?;
+        values.push(format!("{label:?}:{change}"));
+    }
+    Ok(format!("{{{}}}", values.join(",")))
+}
+
+struct Window {
+    name: &'static str,
+    before: Snapshot,
+    start: u64,
+    metrics: SocketAddr,
+    pid: i32,
+}
+
+impl Window {
+    async fn open(
+        ctx: &Ctx,
+        pid: i32,
+        metrics: SocketAddr,
+        name: &'static str,
+    ) -> Result<Self, String> {
+        let before = counters(metrics).await?;
+        update_wait::set_phase(ctx, name);
+        Ok(Self {
+            name,
+            before,
+            start: now_us(ctx),
+            metrics,
+            pid,
+        })
+    }
+
+    async fn close(
+        self,
+        ctx: &Ctx,
+        end: u64,
+        sources: (u32, u32, u32),
+        receivers: u32,
+        expected: u64,
+        observed: u64,
+    ) -> Result<(), String> {
+        let after = counters(self.metrics).await?;
+        let fallbacks = delta(&self.before.fallbacks, &after.fallbacks)?;
+        let transitions = delta(&self.before.transitions, &after.transitions)?;
+        let pages = match (self.before.departure_pages, after.departure_pages) {
+            (None, None) => "null".to_owned(),
+            (Some(a), Some(b)) => b
+                .checked_sub(a)
+                .ok_or("departure page counter decreased")?
+                .to_string(),
+            _ => return Err("departure page series changed within window".into()),
+        };
+        if observed != expected || end < self.start {
+            return Err(format!(
+                "{} inventory {observed}/{expected}, boundary {}",
+                self.name, end
+            ));
+        }
+        let status = std::fs::read_to_string(format!("/proc/{}/status", self.pid))
+            .map_err(|e| e.to_string())?;
+        let kib = |name: &str| -> Result<u64, String> {
+            status
+                .lines()
+                .find_map(|s| s.strip_prefix(name))
+                .and_then(|s| s.split_whitespace().next())
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| format!("missing daemon {name}"))
+        };
+        let rss = kib("VmRSS:")?;
+        let hwm = kib("VmHWM:")?;
+        let (first, count, rows) = sources;
+        println!(
+            "pacing_window {{\"phase\":\"{}\",\"start_us\":{},\"end_us\":{end},\"source_first\":{first},\"source_count\":{count},\"source_rows\":{rows},\"receivers\":{receivers},\"expected_rows\":{expected},\"wire_rows\":{observed},\"rss_kib\":{rss},\"hwm_kib\":{hwm},\"exact\":true,\"departure_input_pages\":{pages},\"fallbacks\":{fallbacks},\"transitions\":{transitions}}}",
+            self.name, self.start
+        );
+        update_wait::set_phase(ctx, "between");
+        Ok(())
+    }
+}
+
+async fn ready(ctx: &Ctx, members: std::ops::Range<u32>) -> Result<(u64, u64), String> {
+    let fleet = ctx.pacing.as_ref().unwrap();
+    let deadline = Instant::now() + FIRST_OUTPUT_WINDOW;
+    loop {
+        let mut ready = true;
+        let mut rows = 0;
+        let mut end = 0;
+        for i in members.clone() {
+            if !ctx.obs[i as usize].established.load(Ordering::Relaxed) {
+                return Err(format!("member {i} disconnected"));
+            }
+            let seen = fleet.peers[i as usize].lock().unwrap();
+            let generation = fleet.generation.load(Ordering::Relaxed) as usize;
+            let count = seen.counts[generation];
+            ready &= seen.eor && count == fleet.expected(i) && seen.counts[3 - generation] == 0;
+            rows += u64::from(count);
+            end = end.max(seen.changed_at);
+        }
+        if ctx.parse_errors.load(Ordering::Relaxed) != 0 {
+            return Err("fleet wire decode failure".into());
+        }
+        if ready {
+            return Ok((rows, end));
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("exact coverage timeout; observed {rows} rows"));
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+async fn connect(
+    ctx: &Arc<Ctx>,
+    slots: &mut [Option<Stub>],
+    peers: std::ops::Range<u32>,
+) -> Result<(), String> {
+    for batch in peers.collect::<Vec<_>>().chunks(64) {
+        let mut pending = tokio::task::JoinSet::new();
+        for &i in batch {
+            let ctx = Arc::clone(ctx);
+            pending.spawn(async move { establish_stub(ctx, i, false).await.map(|(s, _)| (i, s)) });
+        }
+        while let Some(result) = pending.join_next().await {
+            let (i, s) = result.map_err(|e| e.to_string())??;
+            slots[i as usize] = Some(s);
+        }
+    }
+    Ok(())
+}
+
+async fn close_sources(slots: &mut [Option<Stub>], count: u32) {
+    let closing: Vec<_> = slots[..count as usize]
+        .iter_mut()
+        .map(|s| s.take().unwrap())
+        .collect();
+    for s in &closing {
+        s.reader.abort();
+        s.writer.abort();
+    }
+    for s in closing {
+        let _ = s.reader.await;
+        let _ = s.writer.await;
+        let mut refreshes = std::mem::take(&mut *s.refreshes.lock().unwrap());
+        refreshes.shutdown().await;
+    }
+}
+
+async fn send_rows(
+    ctx: &Ctx,
+    slots: &[Option<Stub>],
+    count: u32,
+    bulk: bool,
+    withdraw: bool,
+) -> Result<(), String> {
+    let fleet = ctx.pacing.as_ref().unwrap();
+    let mut sends = tokio::task::JoinSet::new();
+    for i in 0..count {
+        let (start, len) = if bulk {
+            (
+                fleet.total + i * fleet.bulk_per_source,
+                fleet.bulk_per_source,
+            )
+        } else {
+            fleet.slice(i)
+        };
+        let tx = slots[i as usize].as_ref().unwrap().tx.clone();
+        sends.spawn(async move {
+            let attrs = base_attrs(i);
+            for offset in (0..len).step_by(NLRI_PER_MSG) {
+                let keys: Vec<_> = (start + offset
+                    ..start + (offset + NLRI_PER_MSG as u32).min(len))
+                    .map(base_prefix)
+                    .collect();
+                let message = if withdraw {
+                    withdraw_msg(&keys)
+                } else {
+                    announce_msgs_packed(&attrs, &keys, NLRI_PER_MSG, false)
+                        .pop()
+                        .unwrap()
+                };
+                tx.send(message.into())
+                    .await
+                    .map_err(|_| format!("source {i} writer closed"))?;
+            }
+            Ok::<_, String>(())
+        });
+    }
+    while let Some(result) = sends.join_next().await {
+        result.map_err(|e| e.to_string())??;
+    }
+    Ok(())
+}
+
+pub(super) async fn run(
+    ctx: &Arc<Ctx>,
+    pid: i32,
+    policies: [&str; 3],
+    metrics: SocketAddr,
+) -> Result<(), String> {
+    let start_unix_us = wall_us();
+    let fleet = ctx.pacing.as_ref().unwrap();
+    let n = ctx.n_peers;
+    let sources = fleet.producers;
+    let total = fleet.total;
+    let count = 50.min(sources - 1);
+    let removed = fleet.slice(count).0;
+    let mut slots: Vec<Option<Stub>> = (0..n).map(|_| None).collect();
+    println!(
+        "pacing_shape {{\"peers\":{n},\"prefixes\":{total},\"first_source_rows\":{}}}",
+        fleet.slice(0).1
+    );
+    connect(ctx, &mut slots, 0..sources).await?;
+    // Initial empty-table markers precede source input.
+    for i in 0..sources {
+        tokio::time::timeout(CONNECT_WINDOW, async {
+            while !fleet.peers[i as usize].lock().unwrap().eor {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .map_err(|_| format!("member {i} missing initial EoR"))?;
+    }
+    send_rows(ctx, &slots, sources, false, false).await?;
+    ready(ctx, 0..sources).await?;
+    let probe = update_wait::start(ctx).await;
+    update_wait::bracket(ctx).await?;
+    // One receive-only member connects for the first time to an already populated table.
+    let w = Window::open(ctx, pid, metrics, "join").await?;
+    let permitted = total - u32::from(fleet.deny_first);
+    fleet.reset(sources, permitted);
+    connect(ctx, &mut slots, sources..n).await?;
+    let (seen, end) = ready(ctx, sources..n).await?;
+    w.close(ctx, end, (0, sources, total), 1, u64::from(permitted), seen)
+        .await?;
+
+    let all_rows = u64::from(permitted) * u64::from(n - 1);
+    for (round, (name, generation, path)) in
+        [("reload_b", 2, policies[1]), ("reload_a", 1, policies[2])]
+            .into_iter()
+            .enumerate()
+    {
+        let round = round as u64 + 1;
+        std::fs::copy(path, policies[0]).map_err(|e| e.to_string())?;
+        let w = Window::open(ctx, pid, metrics, name).await?;
+        fleet.generation.store(generation, Ordering::Relaxed);
+        // SAFETY: main requires the supplied positive, native daemon PID.
+        if unsafe { libc::kill(pid, libc::SIGHUP) } != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let (seen, wire_end) = ready(ctx, 0..n).await?;
+        // Export can converge before the peer manager dispatches its deferred refreshes.
+        tokio::time::timeout(FIRST_OUTPUT_WINDOW, async {
+            loop {
+                let mut complete = true;
+                for (i, ob) in ctx.obs.iter().enumerate() {
+                    let x = &ob.refresh4;
+                    let requests = x.received.load(Ordering::Relaxed);
+                    let replies = x.completed.load(Ordering::Relaxed);
+                    let rows = x.sent_nlri.load(Ordering::Relaxed);
+                    let target = round * u64::from(fleet.slice(i as u32).1);
+                    if requests > round || replies > round || rows > target || x.suppressed.load(Ordering::Relaxed) > 0 {
+                        return Err(format!("unexpected reload refresh for peer {i}: {requests} requests, {replies} replies, {rows}/{target} rows"));
+                    }
+                    complete &= requests == round && replies == round && rows == target;
+                }
+                if complete {
+                    let body = fetch_metrics(metrics, Instant::now()+METRICS_DEADLINE).await?;
+                    let turns = metric_value(&body,EOR_TURNS)?.checked_sub(w.before.eor_turns).ok_or("EoR counter decreased")?;
+                    if turns > u64::from(n) {return Err(format!("{name}: unexpected EoR count {turns}"));}
+                    if turns == u64::from(n) && reload_applied(w.before.sighup, reload_outcomes(&body)?)? {return Ok(());}
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.map_err(|_|format!("{name}: settlement or refresh reply timeout"))??;
+        let end = now_us(ctx);
+        println!(
+            "pacing_reload {{\"phase\":\"{name}\",\"wire_end_us\":{wire_end},\"settled_us\":{end},\"completed\":1,\"refresh_replies\":{n},\"rib_eor_turns\":{n},\"refresh_nlri\":{total}}}"
+        );
+        w.close(ctx, end, (0, sources, total), n, all_rows, seen)
+            .await?;
+    }
+
+    let survivors = n - count;
+    let surviving_rows = u64::from(total - removed) * u64::from(survivors - 1);
+    let w = Window::open(ctx, pid, metrics, "flap").await?;
+    fleet.withdrawn_base.store(removed, Ordering::Relaxed);
+    close_sources(&mut slots, count).await;
+    let (down, _) = ready(ctx, count..n).await?;
+    if down != surviving_rows {
+        return Err("flap departure inventory mismatch".into());
+    }
+    for i in 0..count {
+        fleet.reset(i, total - removed);
+    }
+    connect(ctx, &mut slots, 0..count).await?;
+    let (snapshot, _) = ready(ctx, 0..count).await?;
+    if snapshot != u64::from(total - removed) * u64::from(count) {
+        return Err("flap join inventory mismatch".into());
+    }
+    fleet.withdrawn_base.store(0, Ordering::Relaxed);
+    send_rows(ctx, &slots, count, false, false).await?;
+    let (seen, end) = ready(ctx, 0..n).await?;
+    w.close(ctx, end, (0, count, removed), n, all_rows, seen)
+        .await?;
+
+    let bulk_window = Window::open(ctx, pid, metrics, "bulk").await?;
+    for (name, live) in [("bulk_announce", true), ("bulk_withdraw", false)] {
+        let rows = fleet.bulk_per_source * fleet.bulk_sources;
+        let w = Window::open(ctx, pid, metrics, name).await?;
+        fleet.bulk_live.store(live, Ordering::Relaxed);
+        send_rows(ctx, &slots, fleet.bulk_sources, true, !live).await?;
+        let (seen, end) = ready(ctx, 0..n).await?;
+        let target = if live {
+            all_rows + u64::from(rows) * u64::from(n - 1)
+        } else {
+            all_rows
+        };
+        w.close(ctx, end, (0, fleet.bulk_sources, rows), n, target, seen)
+            .await?;
+    }
+
+    let (seen, end) = ready(ctx, 0..n).await?;
+    bulk_window
+        .close(
+            ctx,
+            end,
+            (
+                0,
+                fleet.bulk_sources,
+                fleet.bulk_sources * fleet.bulk_per_source,
+            ),
+            n,
+            all_rows,
+            seen,
+        )
+        .await?;
+
+    if fleet.extended {
+        // One ordinary positive exchange, after the standard bulk cell has drained.
+        let keys: Vec<_> = (total..total + INTEROP_ROWS).map(base_prefix).collect();
+        let msg = announce_msgs_packed(&base_attrs(0), &keys, keys.len(), false)
+            .pop()
+            .unwrap();
+        let encoded =
+            rustbgpd_wire::encode_message_with_limit(&msg, rustbgpd_wire::EXTENDED_MAX_MESSAGE_LEN)
+                .map_err(|e| e.to_string())?
+                .len();
+        if encoded <= usize::from(MAX_MESSAGE_LEN) {
+            return Err("interop UPDATE fits a standard frame".into());
+        }
+        let tx = &slots[0].as_ref().unwrap().tx;
+        fleet.interop_live.store(true, Ordering::Relaxed);
+        tx.send(msg.into())
+            .await
+            .map_err(|_| "interop source closed")?;
+        let (ann, _) = ready(ctx, 0..n).await?;
+        let received = fleet.interop_frame.load(Ordering::Relaxed);
+        if received == 0 || received > u64::from(MAX_MESSAGE_LEN) {
+            return Err("standard receivers lack a valid interop frame".into());
+        }
+        fleet.interop_live.store(false, Ordering::Relaxed);
+        for batch in keys.chunks(NLRI_PER_MSG) {
+            tx.send(withdraw_msg(batch).into())
+                .await
+                .map_err(|_| "interop source closed")?;
+        }
+        let (wd, _) = ready(ctx, 0..n).await?;
+        println!(
+            "pacing_interop {{\"source\":0,\"negotiated\":true,\"frames_sent\":1,\"encoded_bytes\":{encoded},\"max_received_frame_bytes\":{received},\"nlri\":{INTEROP_ROWS},\"standard_receivers\":{},\"announced_inventory_rows\":{ann},\"withdrawn_inventory_rows\":{wd}}}",
+            n - 1
+        );
+    }
+
+    // A single large source isolates the paged departure; the uniform control
+    // retains its original group of simultaneous departures.
+    let count = if fleet.first_source > 0 { 1 } else { count };
+    let removed = fleet.slice(count).0;
+    let survivors = n - count;
+    let surviving_rows = u64::from(total - removed) * u64::from(survivors - 1);
+    let w = Window::open(ctx, pid, metrics, "departure").await?;
+    fleet.withdrawn_base.store(removed, Ordering::Relaxed);
+    close_sources(&mut slots, count).await;
+    let (seen, end) = ready(ctx, count..n).await?;
+    w.close(
+        ctx,
+        end,
+        (0, count, removed),
+        survivors,
+        surviving_rows,
+        seen,
+    )
+    .await?;
+    update_wait::bracket(ctx).await?;
+    update_wait::finish(ctx, probe).await;
+    println!(
+        "pacing_lifetime {{\"start_unix_us\":{start_unix_us},\"end_unix_us\":{}}}",
+        wall_us()
+    );
+    // Close the remaining readers before teardown withdrawals, outside the final observation.
+    for s in slots.iter().flatten() {
+        s.reader.abort();
+    }
+    for s in slots.into_iter().flatten() {
+        let _ = s.reader.await;
+        s.writer.abort();
+        let _ = s.writer.await;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_contributor_skew_keeps_receiver_and_split_horizon_exact() {
+        let mut f = Fleet::new(6, 100);
+        f.first_source = 67;
+        assert_eq!(
+            (0..6).map(|i| f.slice(i)).collect::<Vec<_>>(),
+            [(0, 67), (67, 9), (76, 8), (84, 8), (92, 8), (100, 0)]
+        );
+        for peer in 0..5 {
+            let (base, len) = f.slice(peer);
+            for index in base..base + len {
+                assert_eq!(f.owner(index), peer);
+            }
+        }
+        assert_eq!(f.expected(0), 33);
+        assert_eq!(f.expected(1), 91);
+        f.withdrawn_base.store(67, Ordering::Relaxed);
+        assert_eq!(f.expected(1), 24);
+        assert_eq!(f.expected(5), 33);
+    }
+
+    #[test]
+    fn receiver_checks_origin_export_withdrawal_and_marker_order() {
+        let f = Fleet::new(10, 101);
+        let p = base_prefix(0);
+        let mut attrs = base_attrs_for(0, 0);
+        attrs.push(PathAttribute::Communities(vec![COMMUNITY_GEN_A]));
+        let row = UnicastNlri {
+            v4_ann: vec![p],
+            ..Default::default()
+        };
+        let wd = UnicastNlri {
+            v4_wd: vec![p],
+            ..Default::default()
+        };
+        f.reset(9, 1);
+        assert!(f.observe(9, &UnicastNlri::default(), &[], true, 1).is_err());
+        assert!(f.observe(0, &row, &attrs, false, 2).is_err());
+        let mut extra = attrs.clone();
+        extra.push(PathAttribute::Med(1));
+        assert!(f.observe(9, &row, &extra, false, 2).is_err());
+        for (i, wrong) in [
+            PathAttribute::Origin(Origin::Incomplete),
+            PathAttribute::AsPath(AsPath { segments: vec![] }),
+            PathAttribute::NextHop(Ipv4Addr::new(192, 0, 2, 10)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut changed = attrs.clone();
+            changed[i] = wrong;
+            assert!(f.observe(9, &row, &changed, false, 2).is_err());
+            changed.remove(i);
+            assert!(f.observe(9, &row, &changed, false, 2).is_err());
+        }
+        f.observe(9, &row, &attrs, false, 2).unwrap();
+        f.observe(9, &UnicastNlri::default(), &[], true, 3).unwrap();
+        assert!(f.observe(9, &wd, &[], false, 4).is_err());
+        f.withdrawn_base.store(f.slice(1).0, Ordering::Relaxed);
+        f.observe(9, &wd, &[], false, 4).unwrap();
+        assert!(f.observe(9, &wd, &[], false, 4).is_err());
+        for member in 0..f.producers {
+            let (start, len) = f.slice(member);
+            for index in start..start + len {
+                assert_eq!(f.owner(index), member);
+            }
+        }
+    }
+}

@@ -288,6 +288,10 @@ GENERATIONS = [
     ),
 ]
 
+pacing_deny = os.environ.get("RELOADSTALL_PACING_DENY", "0")
+if pacing_deny not in ("0", "1") or (pacing_deny == "1" and os.environ.get("RELOADSTALL_PACING_WINDOWS") != "1"):
+    sys.exit("RELOADSTALL_PACING_DENY requires the pacing windows cell")
+
 for fname, reject_prefix, community in GENERATIONS:
     if mixed_export_only:
         policy_description = f"""# member-in is byte-for-byte stable across generations.
@@ -307,6 +311,8 @@ for fname, reject_prefix, community in GENERATIONS:
     filter_term = (
         "    term drop-filtered { if route.prefix in filtered { reject } }\n" if filtering else ""
     )
+    if pacing_deny == "1":
+        filter_term += "    term stable-denial { if route.prefix == 20.0.0.0/24 { reject } }\n"
     # Reads peer context, so no changed peer is update-grouped; matches no stub.
     if export_peer_context:
         filter_term = "    term peer-gate { if peer.asn == 64496 { reject } }\n" + filter_term

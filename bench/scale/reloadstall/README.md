@@ -666,6 +666,82 @@ reloadstall <n_peers> <total_prefixes> <daemon_port> <daemon_pid> \
   `flapN_down`, `flapN_rejoin`, `flapN_quiesce`, `reloadN`, `reloadN_quiesce`,
   `tripN`, `final_quiesce`), and fails if a recorded sample never arrives or
   a probe session fails.
+- `RELOADSTALL_PACING_WINDOWS=1` runs a disjoint IPv4 route-server workload
+  with two native full-change reloads. The first N−1 peers originate the
+  complete table. The last peer opens a new session after the table has
+  converged and both independent probe sessions have received End-of-RIB.
+  On the enabled leg the witness also receives a marker before the join.
+  Run the same generated scenario twice with `GEN_UPDATE_WAIT=1` and
+  `RELOADSTALL_UPDATE_WAIT=1` or `0`. Keep the daemon, harness and workload
+  identical across the pair. Both legs establish the same pair. The off leg
+  sends only keepalives after session establishment. A typical matrix shape uses `N_PEERS=700`,
+  `TOTAL_PREFIXES=400400` and `RELOADS=2`.
+
+  Add `RELOADSTALL_PACING_DENY=1` on both legs to deny
+  `20.0.0.0/24` on fleet export in both generations. The oracle rejects a
+  leak of that prefix and adjusts the expected inventory of each receiver.
+  The probe pair keeps its own original policies.
+
+  The windows cover the fresh join, A→B and B→A policy changes, one
+  non-GR flap, bulk announcements and withdrawals, and permanent departure.
+  The first 50 sources flap and later depart (at smaller scales, at most
+  N−2). Sixteen sources each announce up to 16,373 additional disjoint /24s
+  in standard UPDATEs with at most 900 NLRI, then withdraw them. At smaller
+  scales the bulk uses at most N−1 sources and one base table's worth of
+  additional rows. The outer bulk window spans both subphases and the interval
+  between them. These operations have no background churn, and use standard
+  UPDATE packing. The historical matrix flap and reload workloads keep
+  their eight churn sources. Every receiver decodes its exports. The oracle checks
+  split horizon, source ASN, next hop, origin, generation community, unique
+  NLRI and withdrawal direction. Join and rejoin require the exact current
+  snapshot before the initial End-of-RIB. Source replay follows completion
+  of all rejoining receivers. The permanent departure window ends at the last
+  required withdrawal decoded by a survivor. For a skewed second shape, set
+  `RELOADSTALL_PACING_FIRST_SOURCE_ROWS=200000` at 700 peers and 400,400
+  prefixes. The other 698 producers share the remaining 200,400 routes. The
+  flap still closes 50 sources. Permanent departure closes only the first
+  producer and checks the entire resulting inventory at all 699 survivors.
+  The separate departure requires a positive source-departure input page
+  counter on both legs. Grade that pair with `--first-source-rows 200000`.
+
+  Each reload ends when every member has its new export inventory, the peer
+  manager has completed exactly one SIGHUP, and all members have answered
+  one IPv4 route refresh with their own source slice. Every refresh reply ends
+  with an empty IPv4 End-of-RIB in the same TCP stream. The RIB must complete
+  one such actor turn per peer before the window closes. The supplementary
+  `pacing_reload` record gives the wire-completion and final settlement times.
+  For a separate reduced interoperability check, `RELOADSTALL_PACING_EXTENDED=1`
+  advertises Extended Message on source zero and requires it in the peer OPEN.
+  After the standard bulk operation, it sends one UPDATE with 1,200 prefixes,
+  waits for every standard receiver, then withdraws them in standard frames.
+  `pacing_interop` records the encoded input size, largest received frame and
+  exact receiver inventories. Use at most 16 peers and at least 1,200 bulk
+  rows per producer. This cell measures interoperability only.
+
+  `pacing_window` records monotonic action and exact wire-completion times,
+  the source range and row count, receiving population, expected and observed
+  final inventory, daemon RSS and high-water mark, and per-window fallback
+  and transition counter deltas. `pacing_sample` records every source
+  timestamp, wake-to-wire receipt and direct/coalesced status for the
+  dedicated train. The matrix artifacts retain cgroup peak, settled memory
+  and swap on hosts using the native daemon memory scope. For each full-size
+  leg, run the compiler sampler from `rrtransport/grouped_old.py` every
+  second, starting before the harness and stopping after it exits. Save
+  `compiler-watch.json` beside `reloadstall.log` with strictly increasing
+  Unix microseconds in `samples_unix_us`, integer `observed`, and nullable
+  `first_compiler`. The grader requires zero sightings and samples before,
+  during and after the harness lifetime with a maximum gap of two seconds.
+  The matrix’s `quiet.tsv` records the pre-cell quiet check.
+
+  Run `python3 bench/scale/reloadstall/check_pacing_window.py ON/rustbgpd OFF/rustbgpd`.
+  Pass `--stable-denial` for the denial pair.
+  On reduced fixtures supply `--peers N --prefixes T`. The grader reports
+  overlapping outstanding samples at event entry, direct and coalesced
+  receipts, p99, max and maximum send gap. Missing coverage, a gap above
+  40 ms, or unmatched fallback or transition counts invalidate an interval.
+  A positive fallback requires work attribution before qualification.
+  A qualifying full-size event has a maximum below 50 ms.
+
 - `RELOADSTALL_SESSION_NOTIFICATION_METRICS_ADDR` — optional B2 receipt seam,
   valid only with `--flapstorm`. It must be a loopback socket address with a
   nonzero port. The exact 700-peer/400400-prefix/50-flap shape polls the

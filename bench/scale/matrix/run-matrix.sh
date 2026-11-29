@@ -215,6 +215,12 @@ fi
 
 CELLS=("$@")
 [ ${#CELLS[@]} -eq 0 ] && CELLS=(rustbgpd bird openbgpd)
+if [ "${RELOADSTALL_PACING_WINDOWS:-0}" = 1 ] && { [ "${CELLS[*]}" != rustbgpd ] ||
+    [ "$RELOADS" != 2 ] || [ -n "${CHANGED_PEERS:-}" ] || [ -n "$FLAPSTORM" ] || [ "$MEMBERSHIP_CHURN" != 0 ] ||
+    [ -n "${RELOADSTALL_CONTAINER_IMAGE_ID:-}" ]; }; then
+    echo 'pacing windows require exactly the native rustbgpd cell, RELOADS=2 and disjoint IPv4 inputs' >&2
+    exit 2
+fi
 if [ "$MEMBERSHIP_CHURN" = 1 ] && { [ ${#CELLS[@]} -ne 1 ] || [ "${CELLS[0]}" != rustbgpd ]; }; then
     echo 'membership churn requires exactly the rustbgpd cell' >&2
     exit 2
