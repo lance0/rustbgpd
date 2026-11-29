@@ -592,6 +592,11 @@ pub(in crate::manager) struct GroupStageOutput {
     pub(in crate::manager) shared_nh: std::sync::Arc<Vec<Option<NextHopAction>>>,
     /// Withdraw keys for non-exception members.
     pub(in crate::manager) shared_withdraw: Arc<Vec<(Prefix, u32)>>,
+    /// Positions in `shared_withdraw` of each withdraw delta's old source's
+    /// own rows, ascending. That source never held those keys, so it takes
+    /// the shared withdrawals without them instead of walking every delta.
+    /// Written only by [`Self::build_shared_emit`].
+    shared_withdraw_sources: FastMap<PeerId, Vec<u32>>,
     /// Encoding shared by members of this staged emission.
     pub(in crate::manager) shared_encode: Arc<crate::update::SharedGroupEncode>,
     /// Tag-only transitions of this pass ([`RsTagTransition`]): keys
@@ -619,9 +624,9 @@ pub(in crate::manager) struct GroupStageOutput {
     /// withdraw), or a consumed lane transition's `emit_target`
     /// (member-scoped emission the shared payload does not carry).
     pub(super) exceptions: HashSet<PeerId>,
-    /// Exception members that cannot be expressed as the shared announce
-    /// payload plus own-source exclusion and therefore still need the full
-    /// per-member matrix walk.
+    /// Exception members that cannot be expressed as the shared payload minus
+    /// their own-sourced announcements and withdrawals, and therefore still
+    /// need the full per-member matrix walk.
     source_exclusion_unsafe: HashSet<PeerId>,
     /// Number of shared announcements sourced by each member. This makes the
     /// all-own-source no-op test O(1): emitting an otherwise empty envelope
@@ -739,16 +744,49 @@ impl GroupStageOutput {
             .contains_key(&crate::manager::helpers::LOCAL_PEER)
     }
 
-    /// Whether own-source exclusion leaves an announcement or the shared
-    /// payload carries a withdrawal. If neither is true, the historical
+    /// Whether own-source exclusion leaves an announcement or a withdrawal
+    /// of a key the member did not source. If neither is true, the historical
     /// per-member matrix correctly emits no envelope for this member.
     pub(in crate::manager) fn shared_has_payload_after_source_exclusion(
         &self,
         member: PeerId,
     ) -> bool {
-        !self.shared_withdraw.is_empty()
+        self.shared_withdraw.len() > self.own_withdraw_positions(member).len()
             || self.shared_source_counts.get(&member).copied().unwrap_or(0)
                 < self.shared_announce.len()
+    }
+
+    fn own_withdraw_positions(&self, member: PeerId) -> &[u32] {
+        self.shared_withdraw_sources
+            .get(&member)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Copy the shared withdrawals minus `member`'s own rows into `out`, in
+    /// shared order, with one checkpoint per copied gap. Returns `false` and
+    /// copies nothing when the member sourced none of them, so the shared
+    /// `Arc` serves it unchanged.
+    pub(in crate::manager) fn copy_withdrawals_without_own(
+        &self,
+        member: PeerId,
+        out: &mut Vec<(Prefix, u32)>,
+        checkpoint: &mut impl FnMut(),
+    ) -> bool {
+        let own = self.own_withdraw_positions(member);
+        if own.is_empty() {
+            return false;
+        }
+        out.reserve(self.shared_withdraw.len() - own.len());
+        let mut start = 0;
+        for &position in own {
+            checkpoint();
+            let position = position as usize;
+            out.extend_from_slice(&self.shared_withdraw[start..position]);
+            start = position + 1;
+        }
+        checkpoint();
+        out.extend_from_slice(&self.shared_withdraw[start..]);
+        true
     }
 
     /// Whether this pass carries a control-form community for `rs_asn`
@@ -925,8 +963,15 @@ impl GroupStageOutput {
                 announce.push(route.clone());
             } else {
                 if let Some(source) = delta.old_source {
+                    // The source's matrix cell for its own withdrawal is a
+                    // skip; every other withdraw row is its matrix output too.
                     self.exceptions.insert(source);
-                    self.source_exclusion_unsafe.insert(source);
+                    let position = u32::try_from(withdraw.len())
+                        .expect("a staging pass withdraws fewer than 2^32 keys");
+                    self.shared_withdraw_sources
+                        .entry(source)
+                        .or_default()
+                        .push(position);
                 }
                 withdraw.push((delta.prefix, delta.path_id));
             }
@@ -981,6 +1026,10 @@ impl GroupStageOutput {
         for _ in self.shared_source_counts.drain() {
             checkpoint(false);
         }
+        for _ in self.shared_withdraw_sources.drain() {
+            checkpoint(false);
+        }
+        drop(std::mem::take(&mut self.shared_withdraw_sources));
         checkpoint(true);
         drop(std::mem::take(&mut self.shared_source_counts));
         checkpoint(true);

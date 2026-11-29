@@ -5654,7 +5654,7 @@ impl RibManager {
             && !self.pending_group_admitted.contains_key(&peer)
             && self.group_recovery_fallback(peer).is_none()
         {
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::with_capacity(withdraw.len());
             withdraw.to_mut().retain(|(prefix, path_id)| {
                 self.replacement_checkpoint(false);
                 group_prior.contains(&crate::update::ExactExportKey::Unicast(*prefix, *path_id))
@@ -5663,13 +5663,13 @@ impl RibManager {
             super::retire_hash_set(&mut seen, &mut || self.replacement_checkpoint(false));
         }
         if let Some(admitted) = self.pending_group_admitted.get(&peer) {
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::with_capacity(withdraw.len());
             withdraw.to_mut().retain(|(prefix, path_id)| {
                 self.replacement_checkpoint(false);
                 admitted.contains(&crate::update::ExactExportKey::Unicast(*prefix, *path_id))
                     && seen.insert((*prefix, *path_id))
             });
-            let mut vpn_seen = HashSet::new();
+            let mut vpn_seen = HashSet::with_capacity(vpn_withdraw.len());
             vpn_withdraw.retain(|key| {
                 self.replacement_checkpoint(false);
                 admitted.contains(&crate::update::ExactExportKey::Vpn(key.clone()))
@@ -11881,9 +11881,20 @@ impl RibManager {
                                     announce_source_exclusion =
                                         shared_with_source_exclusion.then_some(peer);
                                     shared_group_encode = Some(Arc::clone(&stage.shared_encode));
-                                    shared_withdraw = Some(SharedWithdrawals::from_shared(
-                                        &stage.shared_withdraw,
-                                    ));
+                                    // A withdrawing source gets every shared
+                                    // withdrawal but its own, in shared order:
+                                    // its matrix output, without the walk.
+                                    if !(shared_with_source_exclusion
+                                        && stage.copy_withdrawals_without_own(
+                                            peer,
+                                            &mut unicast.withdraw,
+                                            &mut || checkpoint(),
+                                        ))
+                                    {
+                                        shared_withdraw = Some(SharedWithdrawals::from_shared(
+                                            &stage.shared_withdraw,
+                                        ));
+                                    }
                                 } else {
                                     #[cfg(feature = "bench-internals")]
                                     {
