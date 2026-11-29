@@ -1329,14 +1329,13 @@ impl SplitFleet {
     /// Send `session`'s next chunk if its fleet rows are free.
     fn send_next(&mut self, session: usize) -> bool {
         let queue = &mut self.chunks[session];
-        let more = queue.len() > 1;
         let mut chunk = queue
             .front()
             .expect("a chunk to send")
             .clone_unicast()
             .metered(&self.budgets[session]);
-        if more && let RibUpdate::SessionRoutes { permit, .. } = &mut chunk {
-            permit.set_more_chunks_follow();
+        if let RibUpdate::SessionRoutes { permit, .. } = &mut chunk {
+            permit.set_split_chunk();
         }
         let rows = self.fleet.rows_needed(&chunk, usize::MAX);
         if self.fleet.available().unwrap() < rows as usize {
@@ -1425,7 +1424,7 @@ async fn one_split_update_is_distributed_in_one_pass() {
     let mut run = SplitFleet::new(1, rows, crate::ingest_budget::FLEET_INGEST_ROUTES);
     let envelopes = run.run();
     assert_eq!(announced_per_pass(&envelopes), vec![rows]);
-    assert_eq!(run.manager.distribution_window.open_splits, vec![]);
+    assert!(run.manager.distribution_window.started.is_none());
 }
 
 /// Progress at a full fleet: four sessions' split UPDATEs of three chunks
@@ -1451,17 +1450,24 @@ async fn split_updates_make_progress_at_a_full_fleet() {
     );
     assert!(run.budgets.iter().all(|budget| budget.unfinished() == 0));
     let window = &run.manager.distribution_window;
-    assert!(window.open_splits.is_empty() && window.started.is_none());
+    assert!(window.started.is_none());
 }
 
-/// Another session's message queued between two chunks of a split UPDATE
-/// settles the window under the normal bounds instead of extending it: the
-/// first chunk is distributed alone, and the other message opens the next
-/// window, which then continues the split UPDATE to its last chunk. Red
-/// when an open split lifts the bounds for any queued input (one pass), and
-/// on the parent, where every chunk settles its own window (three passes).
+/// Chunks of different sessions' split UPDATEs coalesce in arrival order:
+/// another session's chunk queued between two chunks joins the window.
+/// A message that is not a chunk settles the window under the normal
+/// bounds instead: the first chunk is distributed alone, and the other
+/// message opens the next window, which then takes the remaining chunks.
+/// Red when any head is taken past the bounds (one pass), and on the
+/// parent, where every chunk settles its own window.
 #[tokio::test]
-async fn another_sessions_message_between_chunks_settles_under_the_bounds() {
+async fn chunks_coalesce_across_sessions_and_other_input_settles_under_the_bounds() {
+    let mut run = SplitFleet::new(2, 2 * CHUNK, crate::ingest_budget::FLEET_INGEST_ROUTES);
+    assert!(run.send_next(0) && run.send_next(1) && run.send_next(0) && run.send_next(1));
+    drain_primary(&mut run.manager);
+    let envelopes = route_envelopes(&mut run.member);
+    assert_eq!(announced_per_pass(&envelopes), vec![4 * CHUNK], "one pass");
+
     let mut run = SplitFleet::new(1, 3 * CHUNK, crate::ingest_budget::FLEET_INGEST_ROUTES);
     let other = peer_v4(Ipv4Addr::new(10, 2, 0, 1));
     register_test_peer(&mut run.manager, other, 0);
@@ -1475,8 +1481,8 @@ async fn another_sessions_message_between_chunks_settles_under_the_bounds() {
 
 /// A session that ends while a split UPDATE of it is open in the window
 /// still lets the window settle: at its session end (a barrier), or at an
-/// empty queue when nothing more of it arrives. The window keeps no open
-/// split, and every row returns to the fleet.
+/// empty queue when nothing more of it arrives. Every row returns to the
+/// fleet.
 #[tokio::test]
 async fn a_session_ending_mid_update_still_settles_the_window() {
     for session_end in [true, false] {
@@ -1501,7 +1507,7 @@ async fn a_session_ending_mid_update_still_settles_the_window() {
             "session end {session_end}: the open chunks are distributed in one pass"
         );
         let window = &run.manager.distribution_window;
-        assert!(window.open_splits.is_empty() && window.started.is_none());
+        assert!(window.started.is_none());
         assert_eq!(
             run.fleet.available(),
             Some(crate::ingest_budget::FLEET_INGEST_ROUTES)

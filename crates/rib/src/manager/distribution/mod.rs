@@ -111,9 +111,10 @@ impl Default for DistributionWindowLimits {
     }
 }
 
-/// The most routes a window takes in while it continues a split UPDATE past
-/// its bounds: the fleet ingest bound, so the pass is no larger than the
-/// one a whole message charged at most the bound produced before splitting.
+/// The most routes a window takes in while it coalesces split-UPDATE chunks
+/// past its bounds: the fleet ingest bound, so the pass is no larger than
+/// the one a whole message charged at most the bound produced before
+/// splitting.
 pub(in crate::manager) const SPLIT_WINDOW_ROUTES: usize = crate::ingest_budget::FLEET_INGEST_ROUTES;
 
 /// Progress of the open distribution window; reset when it settles.
@@ -133,12 +134,6 @@ pub(in crate::manager) struct DistributionWindow {
     /// distributes the UPDATE with one table, not with the two that share a
     /// window in arrival order, so it stays below that pass.
     pub(in crate::manager) passed_head: bool,
-    /// Sessions (peer, session ID) with a split UPDATE in the window whose
-    /// last chunk has not drained. Past its bounds the window still takes
-    /// the next chunk of one of them when it is the queued head, up to
-    /// [`SPLIT_WINDOW_ROUTES`], so the UPDATE's chunks share one pass as the
-    /// whole message did.
-    pub(in crate::manager) open_splits: Vec<(PeerId, u64)>,
 }
 
 impl DistributionWindow {
@@ -9255,19 +9250,6 @@ impl RibManager {
     /// a route batch is queued again.
     fn finish_route_batch(&mut self, drained: &mut PendingRoutesReceived) -> bool {
         self.distribution_window.messages += 1;
-        // A session's chunks are consecutive in its input, so its next route
-        // message after a chunk with more to follow is that UPDATE's next
-        // chunk.
-        let session = (drained.peer(), drained.source.session_id);
-        let splits = &mut self.distribution_window.open_splits;
-        splits.retain(|open| *open != session);
-        if drained
-            .ingest_permit
-            .as_ref()
-            .is_some_and(crate::ingest_budget::IngestPermit::more_chunks_follow)
-        {
-            splits.push(session);
-        }
         // The sending session's budget returns with the pass that distributes
         // these routes, which a window extended below runs in a later turn.
         self.distribution_window
@@ -9282,8 +9264,9 @@ impl RibManager {
 
     /// Admit the next primary update into the open window when it is an
     /// already-queued unicast-only `RoutesReceived` and no bound is reached,
-    /// or, past the bounds, when it is the next chunk of a split UPDATE the
-    /// window holds and the window stays within [`SPLIT_WINDOW_ROUTES`].
+    /// or, past the bounds, when it is a chunk of a split UPDATE from any
+    /// session and the window stays within [`SPLIT_WINDOW_ROUTES`]: chunks
+    /// already admitted with their fleet rows coalesce in arrival order.
     /// Never waits: an empty primary channel settles the window, so an
     /// isolated UPDATE distributes exactly as before. That is also what
     /// keeps a split UPDATE moving: the window holds its chunks' fleet rows
@@ -9313,32 +9296,24 @@ impl RibManager {
             || window
                 .started
                 .is_some_and(|started| started.elapsed() >= limits.elapsed);
-        if bounded && window.open_splits.is_empty() {
-            return false;
-        }
         self.parked.peek(&mut self.rx);
         if !self.first_group_allows_lookahead()
             || !self.parked.head().is_some_and(DistributionWindow::admits)
         {
             return false;
         }
-        // Past its bounds the window takes only the next chunk of a split
-        // UPDATE it holds, already received with its fleet rows, and only up
-        // to SPLIT_WINDOW_ROUTES. Anything else at the head, or nothing yet
+        // Past its bounds the window takes only a chunk of a split UPDATE,
+        // already received with its fleet rows, and only up to
+        // SPLIT_WINDOW_ROUTES. Anything else at the head, or nothing yet
         // received, settles it: the window never waits for a chunk, whose
         // fleet rows may be the ones this window holds.
         if bounded {
-            let window = &self.distribution_window;
             let head = self.parked.head().expect("admitted above");
-            let session = match head.unmetered() {
-                RibUpdate::RoutesReceived {
-                    peer, session_id, ..
-                } => Some((*peer, *session_id)),
-                RibUpdate::WireRoutesReceived(batch) => Some((batch.peer, batch.session_id)),
-                _ => None,
-            };
-            if !session.is_some_and(|session| window.open_splits.contains(&session))
-                || window.routes + head.unmetered().route_rows().unwrap_or(0) > SPLIT_WINDOW_ROUTES
+            let chunk =
+                matches!(head, RibUpdate::SessionRoutes { permit, .. } if permit.split_chunk());
+            if !chunk
+                || self.distribution_window.routes + head.unmetered().route_rows().unwrap_or(0)
+                    > SPLIT_WINDOW_ROUTES
             {
                 return false;
             }
