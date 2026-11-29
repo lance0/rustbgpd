@@ -159,6 +159,7 @@ impl PrestagedTransitionInventory {
             self.announce.swap_remove(index);
             self.next_hop_override.swap_remove(index);
             if let Some(probe) = &mut self.probe {
+                probe.forget_length_at(index);
                 probe.encoded_lengths.swap_remove(index);
             }
         }
@@ -241,7 +242,10 @@ impl OptionalInventoryRetirement {
             return false;
         }
         if let Some(proof) = probe {
-            if !retire_inventory_vec(&mut proof.encoded_lengths, budget) || *budget == 0 {
+            if !retire_inventory_vec(&mut proof.encoded_lengths, budget)
+                || !proof.retire_length_counts(budget)
+                || *budget == 0
+            {
                 return false;
             }
             // Release the immutable encoder snapshot after its lengths.

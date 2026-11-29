@@ -783,7 +783,7 @@ struct SharedUnicastProbeCacheEntry {
     next_hop_override: Arc<Vec<Option<rustbgpd_policy::NextHopAction>>>,
     source_snapshot: Arc<dyn crate::update::ExactExportSnapshot>,
     encoded_lengths: Vec<usize>,
-    /// Largest entry of `encoded_lengths`, computed once at `store` time:
+    /// Largest entry of `encoded_lengths`, retained from the probe or computed once:
     /// the strict-cohort maximum proof consults it once per member, and
     /// re-scanning the full per-route vector per member is quadratic at
     /// fleet scale (measured ~200 ms of fenced actor wall at 700 members
@@ -865,7 +865,13 @@ impl SharedUnicastProbeCache {
         }
         let encoded_maximum = encoded_lengths
             .iter()
-            .inspect(|_| checkpoint())
+            .inspect(|_| {
+                #[cfg(test)]
+                if self.prestaged_origin.is_some() {
+                    super::slice_timing::record_work("prestaged_max_length_visits", 1);
+                }
+                checkpoint();
+            })
             .copied()
             .max()
             .unwrap_or(0);
@@ -1129,9 +1135,69 @@ struct PreparedCleanPolicyTransitionPeer {
     permit: Option<tokio::sync::mpsc::OwnedPermit<OutboundRouteUpdate>>,
 }
 
+/// Counts of successful encoded lengths on the optional prestaged payload. Keep
+/// only distinct lengths: replacing a prefix can remove the last largest value.
+/// Each sorted bucket has at most 256 scalar pairs. Valid BGP message lengths
+/// occupy at most 256 buckets (including Extended Messages). Custom encoders'
+/// usize values remain exact; their teardown visits each occupied high bucket.
+#[derive(Default)]
+struct EncodedLengthCounts {
+    buckets: std::collections::BTreeMap<usize, smallvec::SmallVec<[(u8, usize); 1]>>,
+}
+
+impl EncodedLengthCounts {
+    fn insert(&mut self, length: usize) {
+        if length == 0 {
+            return; // An empty proof and an all-zero proof both have maximum zero.
+        }
+        let low = length.to_le_bytes()[0];
+        let bucket = self.buckets.entry(length >> 8).or_default();
+        match bucket.binary_search_by_key(&low, |pair| pair.0) {
+            Ok(index) => bucket[index].1 += 1,
+            Err(index) => bucket.insert(index, (low, 1)),
+        }
+    }
+
+    fn remove(&mut self, length: usize) {
+        if length == 0 {
+            return;
+        }
+        let high = length >> 8;
+        let bucket = self.buckets.get_mut(&high).expect("retained length bucket");
+        let low = length.to_le_bytes()[0];
+        let index = bucket
+            .binary_search_by_key(&low, |pair| pair.0)
+            .expect("retained length count");
+        bucket[index].1 -= 1;
+        if bucket[index].1 == 0 {
+            bucket.remove(index);
+            if bucket.is_empty() {
+                self.buckets.remove(&high);
+            }
+        }
+    }
+
+    fn retire_page(&mut self, budget: &mut usize) -> bool {
+        while *budget > 0 && self.buckets.pop_last().is_some() {
+            *budget -= 1;
+        }
+        self.buckets.is_empty()
+    }
+
+    fn maximum(&self) -> usize {
+        self.buckets.last_key_value().map_or(0, |(&high, bucket)| {
+            #[cfg(test)]
+            super::slice_timing::record_work("prestaged_max_length_visits", 1);
+            let &(low, _) = bucket.last().expect("nonempty retained length bucket");
+            (high << 8) | usize::from(low)
+        })
+    }
+}
+
 /// A successful unfenced probe, aligned with the unpublished inventory vectors.
 /// It holds no payload references, so row ownership can move during reconciliation.
 pub(in crate::manager) struct PrestagedTransitionProbe {
+    length_counts: EncodedLengthCounts,
     peer: PeerId,
     snapshot: Arc<dyn crate::update::ExactExportSnapshot>,
     pub(in crate::manager) cursor: usize,
@@ -1139,8 +1205,35 @@ pub(in crate::manager) struct PrestagedTransitionProbe {
 }
 
 impl PrestagedTransitionProbe {
+    pub(in crate::manager) fn maximum_length(&self) -> usize {
+        self.length_counts.maximum()
+    }
+
+    pub(in crate::manager) fn forget_length_at(&mut self, index: usize) {
+        #[cfg(test)]
+        super::slice_timing::record_work("prestaged_max_length_visits", 1);
+        self.length_counts.remove(self.encoded_lengths[index]);
+    }
+
+    fn replace_length(&mut self, index: usize, length: usize) {
+        let old = std::mem::replace(&mut self.encoded_lengths[index], length);
+        #[cfg(test)]
+        super::slice_timing::record_work("prestaged_max_length_visits", 1);
+        if old != length {
+            self.length_counts.remove(old);
+            self.length_counts.insert(length);
+        }
+    }
+
     pub(in crate::manager) fn retire_with(&mut self, checkpoint: &mut impl FnMut()) {
         super::retire_vec(&mut self.encoded_lengths, checkpoint);
+        while self.length_counts.buckets.pop_last().is_some() {
+            checkpoint();
+        }
+    }
+
+    pub(in crate::manager) fn retire_length_counts(&mut self, budget: &mut usize) -> bool {
+        self.length_counts.retire_page(budget)
     }
 }
 
@@ -1179,9 +1272,12 @@ pub(in crate::manager) fn reprobe_prestaged_transition_rows(
     }
     for (&index, result) in positions.iter().zip(results) {
         checkpoint();
-        probe.encoded_lengths[index] = result
-            .expect("all changed-row probes succeeded")
-            .encoded_len;
+        probe.replace_length(
+            index,
+            result
+                .expect("all changed-row probes succeeded")
+                .encoded_len,
+        );
     }
     true
 }
@@ -1837,6 +1933,37 @@ mod shared_unicast_probe_cache_tests {
     use crate::update::{
         ExactExportCandidate, ExactExportError, ExactExportResult, ExactExportSnapshot,
     };
+
+    #[test]
+    fn prestaged_length_counts_track_ties_empty_and_extended_lengths() {
+        let mut counts = EncodedLengthCounts::default();
+        assert_eq!(counts.maximum(), 0);
+        let standard = usize::from(rustbgpd_wire::MAX_MESSAGE_LEN);
+        let extended = usize::from(rustbgpd_wire::EXTENDED_MAX_MESSAGE_LEN);
+        let custom = usize::MAX;
+        for length in [0, 64, 192, 255, 256, standard, extended, extended, custom] {
+            counts.insert(length);
+        }
+        assert_eq!(counts.maximum(), custom);
+        let mut budget = 1;
+        assert!(!counts.retire_page(&mut budget));
+        assert_eq!(budget, 0);
+        assert_eq!(counts.maximum(), extended);
+        counts.remove(extended);
+        assert_eq!(counts.maximum(), extended);
+        counts.remove(extended);
+        for (removed, next) in [
+            (standard, 256),
+            (256, 255),
+            (255, 192),
+            (192, 64),
+            (64, 0),
+            (0, 0),
+        ] {
+            counts.remove(removed);
+            assert_eq!(counts.maximum(), next);
+        }
+    }
 
     struct RefusingSnapshot {
         profile: u64,
@@ -8745,6 +8872,7 @@ impl RibManager {
                 return true;
             }
             prestaged.probe = Some(PrestagedTransitionProbe {
+                length_counts: EncodedLengthCounts::default(),
                 peer,
                 snapshot,
                 cursor: 0,
@@ -8787,11 +8915,11 @@ impl RibManager {
             }
             return true;
         }
-        probe.encoded_lengths.extend(
-            results
-                .into_iter()
-                .map(|result| result.expect("all probes succeeded").encoded_len),
-        );
+        for result in results {
+            let length = result.expect("all probes succeeded").encoded_len;
+            probe.length_counts.insert(length);
+            probe.encoded_lengths.push(length);
+        }
         probe.cursor = end;
         end == prestaged.announce.len()
     }
@@ -8821,14 +8949,14 @@ impl RibManager {
                     probe.snapshot.owner_id(),
                     probe.snapshot.generation(),
                 ));
-                cache.store(
-                    destination,
-                    Arc::clone(&inventory.announce),
-                    Arc::clone(&inventory.next_hop_override),
-                    probe.snapshot,
-                    probe.encoded_lengths,
-                    &mut || self.replacement_checkpoint(false),
-                );
+                let entry = SharedUnicastProbeCacheEntry {
+                    announce: Arc::clone(&inventory.announce),
+                    next_hop_override: Arc::clone(&inventory.next_hop_override),
+                    encoded_maximum: probe.maximum_length(),
+                    encoded_lengths: probe.encoded_lengths,
+                    source_snapshot: probe.snapshot,
+                };
+                cache.groups.insert(destination, vec![entry]);
             } else {
                 probe.retire_with(&mut || self.replacement_checkpoint(false));
             }

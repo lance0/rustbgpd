@@ -21330,6 +21330,7 @@ mod distinct_reload_scope_receipt;
 mod distinct_reload_work;
 mod optional_eviction_writer;
 mod prestaged_control_index;
+mod retained_probe_work;
 mod withdraw_source_exclusion;
 
 /// Removing interest in a refused route must not subtract it from the
