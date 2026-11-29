@@ -438,8 +438,31 @@ async fn departure(shape: Shape, count: u8, rows: u32, arrival: ProbeArrival) ->
         end.loc_rib.get(&Prefix::V4(probe_prefix())).unwrap().peer,
         peer_v4(OTHER)
     );
+    let limit = waiting_poll_limit(shape, arrival);
+    assert!(
+        most <= limit && most_sent <= limit,
+        "{shape:?} K={count}: {most} receiver-keys and {most_sent} withdrawals in one physical actor poll, limit {limit}"
+    );
+    assert!(end.dirty_peers.is_empty());
+    check_departure_counts(
+        shape,
+        count,
+        rows,
+        &streams,
+        (most, total, most_sent, polls, max_input),
+    )
+}
+
+fn check_departure_counts(
+    shape: Shape,
+    count: u8,
+    rows: u32,
+    streams: &[Vec<OutboundRouteUpdate>],
+    counts: (usize, usize, usize, usize, [usize; 2]),
+) -> PollCounts {
+    let (most, total, most_sent, polls, max_input) = counts;
     let mut interleaved = false;
-    for updates in &streams {
+    for updates in streams {
         interleaved |= assert_departed(updates, shape, rows);
     }
     assert!(
@@ -463,29 +486,6 @@ async fn departure(shape: Shape, count: u8, rows: u32, arrival: ProbeArrival) ->
             "{shape:?} K={count}: receiver-key inspection witness too small: {total}"
         );
     }
-    let limit = waiting_poll_limit(shape, arrival);
-    assert!(
-        most <= limit && most_sent <= limit,
-        "{shape:?} K={count}: {most} receiver-keys and {most_sent} withdrawals in one physical actor poll, limit {limit}"
-    );
-    assert!(end.dirty_peers.is_empty());
-    poll_counts(
-        shape,
-        count,
-        rows,
-        &streams,
-        (most, total, most_sent, polls, max_input),
-    )
-}
-
-fn poll_counts(
-    shape: Shape,
-    count: u8,
-    rows: u32,
-    streams: &[Vec<OutboundRouteUpdate>],
-    counts: (usize, usize, usize, usize, [usize; 2]),
-) -> PollCounts {
-    let (most, total, most_sent, polls, max_input) = counts;
     let withdrawal_sizes = streams
         .iter()
         .flatten()
