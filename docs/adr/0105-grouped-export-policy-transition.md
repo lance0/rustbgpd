@@ -534,7 +534,12 @@ reaches the actor while a source is still retiring (a destination preparation,
 clean cohort, authoritative or paced batch, or rollback restore) finishes the
 retirement first, in its own turn, with cause `clean_transition`. That turn
 costs at most what the fence used to, and the command is neither retained
-until the pages end nor refused the build slot. The one-turn authoritative
+until the pages end nor refused the build slot. The drain keeps the readiness
+service the fenced retirement had: it owns the readiness lane, checkpoints
+between pages and hands the executor off. It is one-time work the command
+owes, not sustained primary input, so it does not count toward the prestage
+slice's starvation bound, and the next turn still serves queued primary input
+first. The one-turn authoritative
 batch keeps its synchronous retirement, because the batch's next cohort needs
 the build slot in the same turn. The paced reload build's completion also
 still retires its whole source in one turn, uncounted; that path is unchanged
