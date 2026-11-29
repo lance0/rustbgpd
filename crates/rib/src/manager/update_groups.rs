@@ -1335,6 +1335,11 @@ impl GroupRibOut {
     fn rs_targets(&self, key: (Prefix, u32)) -> Option<RsTargets> {
         #[cfg(test)]
         super::slice_timing::record_work("pcb_rs_index_keys", 1);
+        self.rs_targets_uncounted(key)
+    }
+
+    /// [`Self::rs_targets`] without the test work tally, for test-only checks.
+    fn rs_targets_uncounted(&self, key: (Prefix, u32)) -> Option<RsTargets> {
         self.table.get(&key.0, key.1)?;
         let (communities, large) = self.source_control(key);
         let fallback = key.1 == 0 && self.rs_fallback.contains_key(&key.0);
@@ -1382,6 +1387,8 @@ impl GroupRibOut {
     /// Retire the control index, one checkpoint per entry: at a full-table
     /// tagging it is as large as the table.
     fn clear_rs_index(&mut self, checkpoint: &mut impl FnMut()) {
+        // An empty index is exact for no table with a tagged row.
+        self.rs_index_current = false;
         self.rs_tagged.release(checkpoint);
         self.rs_named
             .release_with(checkpoint, |(_, mut keys), checkpoint| {
@@ -1558,7 +1565,14 @@ impl GroupRibOut {
         }
         // A prestaged destination's index is already exact (see
         // `rs_index_current`); otherwise the first member indexes the table.
-        if self.rs_members.is_empty() && !std::mem::take(&mut self.rs_index_current) {
+        if self.rs_members.is_empty() && std::mem::take(&mut self.rs_index_current) {
+            #[cfg(test)]
+            assert_eq!(
+                self.rs_index_rows(),
+                self.fresh_rs_index_rows(),
+                "a prestaged control index must equal a fresh build"
+            );
+        } else if self.rs_members.is_empty() {
             self.clear_rs_index(checkpoint);
             let keys: Vec<(Prefix, u32)> = self
                 .table
@@ -1727,7 +1741,7 @@ impl GroupRibOut {
             .iter()
             .filter_map(|route| {
                 let key = (route.prefix, route.path_id);
-                self.rs_targets(key)
+                self.rs_targets_uncounted(key)
                     .map(|targets| (key, targets.asns.to_vec(), targets.all))
             })
             .collect();
