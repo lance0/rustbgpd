@@ -561,6 +561,16 @@ when the cohort had none to consume the mark. The first rs-control member then
 builds the index in the fence as before. A fallback after the take discards
 the memberless destination with its index.
 
+**Amended:** 2026-11-29 — policy commands arriving during old-source
+retirement wait for the existing build slot. The actor retires at most one
+1,024-unit page per poll. With only destination preparations pending, plain
+route input can still update the installed table and reach its receivers.
+The actor alternates that input with retirement pages under sustained ingest.
+An effective policy or limit change orders later input behind it. At the
+eight-intent bound, the next command stays at its lane head. Already admitted
+commands replay in order after the slot releases. A waiting command no longer
+forces a synchronous source retirement or emits its `clean_transition` fallback.
+
 ## Context
 
 A live policy reload can move hundreds of route-reflector or route-server

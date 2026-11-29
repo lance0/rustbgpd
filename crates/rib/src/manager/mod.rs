@@ -30,6 +30,8 @@ mod first_group_build;
 #[cfg(feature = "bench-internals")]
 pub use first_group_build::authoritative_reload_build_pages;
 mod first_group_order;
+#[cfg(feature = "bench-internals")]
+pub use first_group_order::source_retirement_policy_deferrals;
 mod flowspec_validation;
 mod graceful_restart;
 mod helpers;
@@ -1349,15 +1351,11 @@ pub struct RibManager {
     /// Primary messages still ahead of a prepared first group's commit.
     /// An exhausted frontier keeps later admissions queued until publication.
     first_group_commit_remaining: Option<usize>,
-    /// Time a policy command spent finishing a retiring transition source
-    /// since the prestage branch last looked. That one-time drain does not
-    /// count toward the branch's starvation bound for queued primary input.
-    source_drain_credit: std::time::Duration,
     /// Inert policy requests behind the current preparation, in admission
     /// order. Bounded by the primary channel capacity.
     first_group_deferred_intents: VecDeque<RibUpdate>,
-    /// One noncommuting head from the general lane.
-    first_group_general_head: Option<Box<RibUpdate>>,
+    /// The oldest observed head behind the bounded intent queue, across both lanes.
+    first_group_held_head: first_group_order::HeldHead,
     /// Process-local mutation versions bound into opaque route-page tokens.
     /// A successful continuation must match the requested scope's current
     /// version; no server-side snapshots are retained.
@@ -3513,9 +3511,8 @@ impl RibManager {
             distribution_window_limits: distribution::DistributionWindowLimits::default(),
             expiry_cutoffs: ExpiryCutoffs::default(),
             first_group_commit_remaining: None,
-            source_drain_credit: std::time::Duration::ZERO,
             first_group_deferred_intents: VecDeque::new(),
-            first_group_general_head: None,
+            first_group_held_head: first_group_order::HeldHead::Open,
             parked: parked_primaries::ParkedPrimaries::default(),
             orr_rebuild_owed_updates: 0,
             route_page_table_version: Some(initial_route_page_version()),
@@ -4517,8 +4514,7 @@ impl RibManager {
             }
             self.handle_update(query);
             true
-        } else if self.first_group_general_head.is_none()
-            && !self.first_group_replay_due()
+        } else if self.can_receive_first_group_general()
             && self
                 .release_general_reads
                 .front()
@@ -4549,8 +4545,7 @@ impl RibManager {
         }
         for _ in 0..limit {
             if self.release_general_reads.len() >= self.query_rx.max_capacity()
-                || self.first_group_general_head.is_some()
-                || self.first_group_replay_due()
+                || !self.can_receive_first_group_general()
             {
                 break;
             }
@@ -4570,11 +4565,11 @@ impl RibManager {
         match self.first_group_intake(&query) {
             first_group_order::Intake::Apply => {}
             first_group_order::Intake::Retain => {
-                self.first_group_deferred_intents.push_back(query);
+                self.retain_first_group_intent(query);
                 return;
             }
             first_group_order::Intake::Hold => {
-                self.first_group_general_head = Some(Box::new(query));
+                self.first_group_held_head = first_group_order::HeldHead::General(Box::new(query));
                 self.seal_first_group_commit_frontier();
                 return;
             }
@@ -5280,12 +5275,12 @@ impl RibManager {
             first_group_order::Intake::Apply => {}
             first_group_order::Intake::Retain => {
                 self.charge_primary_admission();
-                self.first_group_deferred_intents.push_back(update);
+                self.retain_first_group_intent(update);
                 return None;
             }
             first_group_order::Intake::Hold => {
                 self.parked.put(update);
-                self.seal_first_group_commit_frontier();
+                self.hold_first_group_primary_head();
                 return None;
             }
         }
@@ -5308,6 +5303,12 @@ impl RibManager {
     /// Coalescers admit from lookahead directly. Like ordinary receives,
     /// they charge the message once, independently of its later route chunks.
     fn charge_primary_admission(&mut self) {
+        if matches!(
+            self.first_group_held_head,
+            first_group_order::HeldHead::Primary
+        ) {
+            self.first_group_held_head = first_group_order::HeldHead::Open;
+        }
         self.parked.admitted(false);
         self.expiry_cutoffs.charge();
         if let Some(remaining) = &mut self.first_group_commit_remaining {
@@ -5449,6 +5450,10 @@ impl RibManager {
         if (self.parked.head_owed() && seam != RibInboundOvertakeSeam::Departure)
             || self.expiry_cutoffs.armed()
             || self.first_group_commit_remaining.is_some()
+            || matches!(
+                self.first_group_held_head,
+                first_group_order::HeldHead::Primary
+            )
             || self.first_group_build.is_some()
             || !self.first_group_deferred_intents.is_empty()
             || self.session_end_retained()
@@ -5546,12 +5551,6 @@ impl RibManager {
     /// (primary, general and summary queries) dispatches through here, except
     /// summaries answered from a synchronous replacement's frozen projection.
     fn handle_update(&mut self, update: RibUpdate) {
-        // Intake no longer orders policy commands behind a retiring transition
-        // source; one that may need the build slot finishes it first.
-        if update.actor_turn_kind() == rustbgpd_telemetry::metrics::RibActorTurnKind::OutboundPolicy
-        {
-            self.finish_transition_source_retirement(update.policy_command_peer());
-        }
         if self.release_fences_read(&update) {
             self.release_primary_reads.push_back(update);
             return;
@@ -8464,6 +8463,7 @@ impl RibManager {
         let mut prestage_primary_since: Option<std::time::Instant> = None;
         let mut release_primary_due = true;
         let mut registration_primary_due = true;
+        let mut retirement_primary_due = true;
         let mut registration_search = 0;
         let mut optional_registration_due = false;
 
@@ -8710,11 +8710,15 @@ impl RibManager {
                 continue;
             }
 
+            let waiting_for_source = self.source_retirement_holds_policy();
+            if waiting_for_source && self.source_retirement_barrier() {
+                self.seal_first_group_commit_frontier();
+            }
             let deferred_intent = self.take_first_group_deferred_intent();
             let sealed_owner = self.first_group_commit_remaining == Some(0)
                 && (self.first_group_pending_writer().is_some()
                     || self.optional_destination_retirement_active());
-            let first_group_turn = deferred_intent.is_some() || sealed_owner;
+            let mut first_group_turn = deferred_intent.is_some() || sealed_owner;
             let maintenance_progress = if first_group_turn {
                 false
             } else {
@@ -8837,8 +8841,7 @@ impl RibManager {
             let accept_general = query_rx_open
                 && !self.accepted_reload_build()
                 && self.release_general_reads.len() < self.query_rx.max_capacity()
-                && self.first_group_general_head.is_none()
-                && !self.first_group_replay_due();
+                && self.can_receive_first_group_general();
             let needs_timers = has_attr_gc_timer
                 || has_registration_wait_timer
                 || resync_armed
@@ -8905,6 +8908,15 @@ impl RibManager {
             // A writer still owns execution at its sealed frontier. Observe
             // deadlines on each such turn so later sends cannot enlarge a
             // cutoff while the writer settles or its admitted intents replay.
+            // Maintenance can admit a general-lane policy after the turn was
+            // classified. Honor its order against expiries observed above.
+            if maintenance_progress
+                && self.source_retirement_holds_policy()
+                && self.source_retirement_barrier()
+            {
+                self.seal_first_group_commit_frontier();
+                first_group_turn = true;
+            }
             if first_group_turn {
                 if let Some(intent) = deferred_intent {
                     self.handle_update(intent);
@@ -9092,6 +9104,22 @@ impl RibManager {
                 continue;
             }
 
+            // A Prepare waiting for the old source is optional. Alternate one
+            // route unit with one retirement page even under continuous ingress.
+            // An effective policy command takes the sealed branch above.
+            if waiting_for_source {
+                prestage_primary_since = None;
+                if retirement_primary_due && self.drain_ready_updates().await {
+                    retirement_primary_due = false;
+                    continue;
+                }
+                retirement_primary_due = true;
+                self.advance_optional_destination_retirement();
+                self.drain_readiness_queries(None);
+                self.drain_queries(QUERY_BUDGET_PER_CHUNK);
+                tokio::task::yield_now().await;
+                continue;
+            }
             // Unfenced destination pre-staging: queued mutation traffic goes
             // first, so churn keeps flowing (and keeps already-staged
             // prefixes current) between slices. That priority is bounded:
@@ -9106,14 +9134,8 @@ impl RibManager {
             if self.pending_destination_prestage.is_some()
                 || self.optional_destination_retirement_active()
             {
-                let drained = std::mem::take(&mut self.source_drain_credit);
-                let primary_since = match &mut prestage_primary_since {
-                    Some(since) => {
-                        *since += drained;
-                        *since
-                    }
-                    None => *prestage_primary_since.insert(std::time::Instant::now()),
-                };
+                let primary_since =
+                    prestage_primary_since.get_or_insert_with(std::time::Instant::now);
                 let slice_owed = primary_since.elapsed() >= self.flush_poll_budget
                     && self.pending_route_batches.is_empty();
                 if !slice_owed && self.drain_ready_updates().await {

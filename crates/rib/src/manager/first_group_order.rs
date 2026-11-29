@@ -8,10 +8,51 @@ use rustbgpd_telemetry::metrics::RibActorTurnKind;
 // when the route-ingest mailbox has thousands of slots.
 const MAX_DEFERRED_INTENTS: usize = 8;
 
+#[cfg(feature = "bench-internals")]
+thread_local! {
+    static SOURCE_POLICY_DEFERRALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Policy commands admitted on this thread while a committed source still owns
+/// the retirement slot. Receiver tests use this to verify an actual overlap.
+#[cfg(feature = "bench-internals")]
+#[must_use]
+pub fn source_retirement_policy_deferrals() -> usize {
+    SOURCE_POLICY_DEFERRALS.with(std::cell::Cell::get)
+}
+
 pub(super) enum Intake {
     Apply,
     Retain,
     Hold,
+}
+
+#[derive(Default)]
+pub(super) enum HeldHead {
+    #[default]
+    Open,
+    /// The primary envelope is already in the parked FIFO.
+    Primary,
+    General(Box<RibUpdate>),
+}
+
+impl HeldHead {
+    pub(super) fn general(&self) -> Option<&RibUpdate> {
+        match self {
+            Self::General(head) => Some(head),
+            Self::Open | Self::Primary => None,
+        }
+    }
+
+    fn take_general(&mut self) -> Option<RibUpdate> {
+        match std::mem::take(self) {
+            Self::General(head) => Some(*head),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
 }
 
 fn operation(mut message: &RibUpdate) -> &RibUpdate {
@@ -90,13 +131,68 @@ impl RibManager {
         if passes { intake } else { Intake::Hold }
     }
 
+    fn first_group_intent_has_room(&self) -> bool {
+        self.first_group_deferred_intents.len() < self.rx.max_capacity().min(MAX_DEFERRED_INTENTS)
+    }
+
+    pub(super) fn retain_first_group_intent(&mut self, intent: RibUpdate) {
+        debug_assert!(self.first_group_intent_has_room());
+        #[cfg(feature = "bench-internals")]
+        if self.transition_source_retiring().is_some()
+            && operation(&intent).actor_turn_kind() == RibActorTurnKind::OutboundPolicy
+        {
+            SOURCE_POLICY_DEFERRALS.with(|count| count.set(count.get() + 1));
+        }
+        self.first_group_deferred_intents.push_back(intent);
+    }
+
+    /// A committed source is unreachable. Until a policy command needs its slot,
+    /// no input depends on its remaining pages. Retained session ends from an
+    /// earlier owner can still replay before a later policy command.
+    pub(super) fn source_retirement_holds_policy(&self) -> bool {
+        self.transition_source_retiring().is_some()
+            && self
+                .first_group_deferred_intents
+                .front()
+                .or(self.first_group_held_head.general())
+                .is_some_and(|head| {
+                    operation(head).actor_turn_kind() == RibActorTurnKind::OutboundPolicy
+                })
+    }
+
+    /// Keep later general-lane work in its mailbox until an observed, parked
+    /// primary head has been charged. This outlives the source and its eight
+    /// retained intents: otherwise replay can pop a later general head first.
+    pub(super) fn hold_first_group_primary_head(&mut self) {
+        if self.source_retirement_holds_policy() && self.first_group_held_head.general().is_none() {
+            self.first_group_held_head = HeldHead::Primary;
+        }
+        self.seal_first_group_commit_frontier();
+    }
+
+    pub(super) fn can_receive_first_group_general(&self) -> bool {
+        matches!(self.first_group_held_head, HeldHead::Open) && !self.first_group_replay_due()
+    }
+
+    pub(super) fn source_retirement_barrier(&self) -> bool {
+        self.first_group_held_head.general().is_some()
+            || self.first_group_deferred_intents.iter().any(|intent| {
+                !matches!(
+                    operation(intent),
+                    RibUpdate::PrepareExportPolicyDestination { .. }
+                )
+            })
+    }
+
     /// Any retained intent or held general head with no pending writer and
     /// no optional retirement. A due replay precedes new primary work, and
     /// no cold build starts on a busy turn until it has run.
     pub(super) fn first_group_replay_due(&self) -> bool {
-        (!self.first_group_deferred_intents.is_empty() || self.first_group_general_head.is_some())
+        (!self.first_group_deferred_intents.is_empty()
+            || self.first_group_held_head.general().is_some())
             && self.first_group_pending_writer().is_none()
             && !self.optional_retirement_orders_intake()
+            && !self.source_retirement_holds_policy()
     }
 
     /// The actor serves these before accepting new primary work, honoring its
@@ -108,7 +204,7 @@ impl RibManager {
         }
         self.first_group_deferred_intents
             .pop_front()
-            .or_else(|| self.first_group_general_head.take().map(|head| *head))
+            .or_else(|| self.first_group_held_head.take_general())
     }
 
     /// Shared by both lanes. The general lane has no order against the
@@ -117,22 +213,39 @@ impl RibManager {
     pub(super) fn first_group_intake(&self, message: &RibUpdate) -> Intake {
         let writer = self.first_group_pending_writer().map(operation);
         let retiring_optional = self.optional_retirement_orders_intake();
+        let next = operation(message);
+        let room = self.first_group_intent_has_room();
+        if self.transition_source_retiring().is_some() {
+            if self.first_group_held_head.general().is_some()
+                || self.first_group_commit_remaining == Some(0)
+            {
+                return Intake::Hold;
+            }
+            if next.actor_turn_kind() == RibActorTurnKind::OutboundPolicy {
+                return if room { Intake::Retain } else { Intake::Hold };
+            }
+            if self.source_retirement_holds_policy()
+                && (self.source_retirement_barrier()
+                    || !(plain_route_input(next)
+                        || next.actor_turn_kind() == RibActorTurnKind::Query))
+            {
+                return Intake::Hold;
+            }
+            return Intake::Apply;
+        }
         if writer.is_none() && !retiring_optional {
             return Intake::Apply;
         }
         // A held general head was admitted after the retained intents. A
         // replayed intent can own another preparation before that head runs.
         // Keep newer admissions behind it across both preparations.
-        if self.first_group_general_head.is_some() {
+        if self.first_group_held_head.general().is_some() {
             return Intake::Hold;
         }
-        let next = operation(message);
         let kind = next.actor_turn_kind();
         if self.accepted_reload_build() {
             return self.reload_route_intake(next);
         }
-        let room = self.first_group_deferred_intents.len()
-            < self.rx.max_capacity().min(MAX_DEFERRED_INTENTS);
         // A late writer may rebuild the evicted table. Keep its original
         // request and reply until the last allocation releases the slot.
         if kind == RibActorTurnKind::OutboundPolicy
@@ -283,7 +396,7 @@ impl RibManager {
             .head()
             .is_some_and(|head| matches!(self.first_group_primary_intake(head), Intake::Hold))
         {
-            self.seal_first_group_commit_frontier();
+            self.hold_first_group_primary_head();
             return false;
         }
         true

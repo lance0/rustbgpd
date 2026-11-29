@@ -1,6 +1,9 @@
 //! A clean export-policy commit retires the emptied source table in pages
 //! after the fence, not inside its terminal commit poll.
 
+mod intake;
+mod wire;
+
 use super::*;
 use crate::manager::slice_timing::group_work;
 
@@ -159,69 +162,9 @@ fn fenced_commit_retires_no_source_row() {
 enum Next {
     /// The next reload's (or a rollback's) destination preparation.
     Prepare,
-    /// A clean cohort sent without a preparation.
-    Cohort,
     /// An authoritative batch, which may want the build slot for a paced
     /// reload build.
     Authoritative,
-}
-
-/// The next policy transaction finishes a retiring source first, in its own
-/// turn, with a counted cause; it is neither refused the build slot nor sent
-/// to a one-turn path. A preparation's walk starts only after the drain.
-#[test]
-fn next_policy_transaction_finishes_source_retirement_first() {
-    for next in [Next::Prepare, Next::Cohort, Next::Authoritative] {
-        let (mut manager, peers, _receivers) = rs_fixture(2, 8);
-        manager.first_group_build_min_routes = 1;
-        let old = one_prefix_chain(0xFDE8_2101);
-        let new = one_prefix_chain(0xFDE8_2102);
-        let (source, _) = complete_prestage(&mut manager, peers[0], &new);
-        commit_fenced(&mut manager, &peers, &new);
-        assert_eq!(manager.transition_source_retiring(), Some(source));
-        match next {
-            Next::Prepare => {
-                let (reply, mut response) = oneshot::channel();
-                manager.begin_destination_prestage(peers[0], Some(&old), reply);
-                assert!(
-                    manager.pending_destination_prestage.is_some(),
-                    "the rollback's preparation started"
-                );
-                assert!(response.try_recv().is_err(), "and was not refused");
-            }
-            Next::Cohort => {
-                let _response = start_clean_transition(&mut manager, &peers, &old);
-            }
-            Next::Authoritative => {
-                let (reply, _response) = oneshot::channel();
-                manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
-                    replacements: peers
-                        .iter()
-                        .map(|&peer| crate::update::PeerExportPolicyReplacement {
-                            peer,
-                            export_policy: Some(old.clone()),
-                        })
-                        .collect(),
-                    reply,
-                });
-                assert_eq!(
-                    counter_metric_value(
-                        &manager.metrics,
-                        "bgp_rib_paced_fallback_total",
-                        &[("job", "reload_build"), ("cause", "slot_busy")],
-                    ),
-                    0.0,
-                    "the reload build was not refused the slot"
-                );
-            }
-        }
-        assert_eq!(manager.transition_source_retiring(), None, "{next:?}");
-        assert_eq!(
-            source_retirement_fallbacks(&manager, "clean_transition"),
-            1.0,
-            "{next:?}"
-        );
-    }
 }
 
 /// While the source retires, nothing can reach it: reads and a refresh
@@ -358,13 +301,10 @@ async fn finish_actor(
         .unwrap()
 }
 
-/// Through the actor's input channel: a policy command queued behind the
-/// clean cohort (here a rollback's preparation, or an authoritative
-/// remainder) is applied in the first turn after the commit, while the
-/// source is still retiring. It finishes the retirement in its own turn
-/// (`clean_transition`) instead of being retained until the pages end.
+/// A policy command queued behind a committing cohort eventually receives
+/// its slot and completes without a synchronous source-retirement fallback.
 #[tokio::test]
-async fn policy_command_behind_the_commit_runs_while_the_source_retires() {
+async fn policy_command_behind_the_commit_runs_after_the_source_retires() {
     for next in [Next::Prepare, Next::Authoritative] {
         let (mut manager, peers, _receivers) = rs_fixture(2, 8);
         manager.first_group_build_min_routes = 1;
@@ -411,13 +351,12 @@ async fn policy_command_behind_the_commit_runs_while_the_source_retires() {
                 );
                 assert!(response.await.unwrap().is_ok(), "{next:?}");
             }
-            Next::Cohort => unreachable!(),
         }
         let manager = finish_actor(tx, actor).await;
         assert_eq!(
             source_retirement_fallbacks(&manager, "clean_transition"),
-            1.0,
-            "{next:?}: the command reached the source while it was retiring"
+            0.0,
+            "{next:?}: no synchronous retirement"
         );
         assert_eq!(manager.transition_source_retiring(), None);
         assert_eq!(
@@ -434,8 +373,8 @@ async fn policy_command_behind_the_commit_runs_while_the_source_retires() {
 /// Through the actor's input channel: a member's family unlock and session
 /// end, queued behind the cohort, used to be retained while the source
 /// retired, sealing the primary queue behind them for every page. Nothing
-/// is retained now: the session end applies in order, and a later policy
-/// command still meets the retiring source.
+/// seals the source on its own: the session end applies in order, and a
+/// later policy command can wait on the retiring source.
 #[tokio::test]
 async fn session_end_behind_the_commit_does_not_seal_the_queue_for_the_retirement() {
     let (manager, peers, _receivers) = rs_fixture(3, 8);
@@ -476,8 +415,8 @@ async fn session_end_behind_the_commit_does_not_seal_the_queue_for_the_retiremen
     let manager = finish_actor(tx, actor).await;
     assert_eq!(
         source_retirement_fallbacks(&manager, "clean_transition"),
-        1.0,
-        "the preparation ran while the source was still retiring"
+        0.0,
+        "the preparation received its slot after the retirement"
     );
     assert!(!manager.outbound_peers.contains_key(&peers[2]));
     assert!(manager.first_group_deferred_intents.is_empty());
@@ -519,94 +458,7 @@ async fn policy_commands_behind_the_commit_keep_admission_order() {
     assert!(manager.pending_destination_prestage.is_none());
     assert_eq!(
         source_retirement_fallbacks(&manager, "clean_transition"),
-        1.0
-    );
-}
-
-/// The drain a policy command runs keeps the readiness service the fenced
-/// retirement had: it owns the readiness lane and checkpoints between
-/// pages. Each checkpoint reaches the lane's observer, which only an owned
-/// lane installs.
-#[test]
-fn dispatch_drain_checkpoints_an_owned_readiness_lane_between_pages() {
-    let (mut manager, peers, _receivers) = rs_fixture(2, 8);
-    let old = one_prefix_chain(0xFDE8_2101);
-    let new = one_prefix_chain(0xFDE8_2102);
-    complete_prestage(&mut manager, peers[0], &new);
-    commit_fenced(&mut manager, &peers, &new);
-    assert!(manager.transition_source_retiring().is_some());
-    let served = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&served);
-    manager.replacement_readiness_test_hook = Some(Arc::new(move |stage| {
-        if stage == "source_retirement" {
-            observed.fetch_add(1, Ordering::Relaxed);
-        }
-    }));
-    let (reply, _response) = oneshot::channel();
-    manager.begin_destination_prestage(peers[0], Some(&old), reply);
-    assert_eq!(manager.transition_source_retiring(), None);
-    assert!(
-        served.load(Ordering::Relaxed) >= 1,
-        "the drain served no owned readiness checkpoint"
-    );
-}
-
-/// Through the actor's input channel: the drain is work the command owed
-/// once, not sustained primary input. After it, the next turn serves the
-/// queued primary message instead of a prestage slice. The drain is held
-/// past one flush budget so a counted drain would owe the slice.
-#[tokio::test]
-async fn queued_primary_input_runs_before_a_prestage_slice_after_the_drain() {
-    let (mut manager, peers, _receivers) = rs_fixture(2, 8);
-    let old = one_prefix_chain(0xFDE8_2101);
-    let new = one_prefix_chain(0xFDE8_2102);
-    complete_prestage(&mut manager, peers[0], &new);
-    let slept = Arc::new(AtomicBool::new(false));
-    let once = Arc::clone(&slept);
-    manager.replacement_readiness_test_hook = Some(Arc::new(move |stage| {
-        if stage == "source_retirement" && !once.swap(true, Ordering::Relaxed) {
-            std::thread::sleep(
-                crate::manager::FLUSH_POLL_BUDGET + std::time::Duration::from_millis(10),
-            );
-        }
-    }));
-    let (tx, actor) = spawn_actor(manager);
-    let (update, committed) = cohort(&peers, &new);
-    tx.send(update).await.unwrap();
-    let (reply, mut prepared) = oneshot::channel();
-    tx.send(RibUpdate::PrepareExportPolicyDestination {
-        peer: peers[0],
-        export_policy: Some(old.clone()),
-        reply,
-    })
-    .await
-    .unwrap();
-    let (reply, mut refreshed) = oneshot::channel();
-    tx.send(RibUpdate::RefreshPeerOutbound {
-        peer: peers[1],
-        reply,
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        committed.await.unwrap().unwrap(),
-        crate::update::ExportPolicyCohortOutcome::Committed
-    );
-    let first = tokio::select! {
-        biased;
-        refresh = &mut refreshed => { assert!(refresh.unwrap().is_ok()); "refresh" }
-        prepare = &mut prepared => { assert_eq!(prepare.unwrap(), Ok(())); "prestage" }
-    };
-    assert_eq!(
-        first, "refresh",
-        "a prestage slice ran ahead of the queued primary message"
-    );
-    assert!(slept.load(Ordering::Relaxed), "premise: the drain ran");
-    let _ = prepared.await;
-    let manager = finish_actor(tx, actor).await;
-    assert_eq!(
-        source_retirement_fallbacks(&manager, "clean_transition"),
-        1.0
+        0.0
     );
 }
 
@@ -614,10 +466,10 @@ async fn queued_primary_input_runs_before_a_prestage_slice_after_the_drain() {
 /// retirement that orders intake (here an evicted prepared destination)
 /// include the clean cohort and a later preparation. The cohort replays and
 /// commits, so its source now retires with the preparation still retained.
-/// That preparation replays next, while the source still retires, in
-/// admission order and before the pages end.
+/// The earlier cohort runs before the preparation, which replays once the
+/// source has released the slot.
 #[tokio::test]
-async fn intents_retained_behind_a_slot_retirement_replay_while_the_source_retires() {
+async fn intents_retained_behind_a_slot_retirement_follow_a_new_retiring_source() {
     let (mut manager, peers, _receivers) = rs_fixture(2, 8);
     let old = one_prefix_chain(0xFDE8_2101);
     let new = one_prefix_chain(0xFDE8_2102);
@@ -652,8 +504,8 @@ async fn intents_retained_behind_a_slot_retirement_replay_while_the_source_retir
     assert_eq!(source_retirement_fallbacks(&manager, "slot_busy"), 0.0);
     assert_eq!(
         source_retirement_fallbacks(&manager, "clean_transition"),
-        1.0,
-        "the retained preparation replayed while the source was retiring"
+        0.0,
+        "the retained preparation replayed after the retirement"
     );
 }
 
