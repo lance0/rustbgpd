@@ -69,6 +69,7 @@ struct State {
 pub(crate) struct WaitProbe {
     pub(crate) source: u32,
     pub(crate) witness: u32,
+    train_enabled: bool,
     state: Mutex<State>,
     /// Set by [`finish`]: the train stops between samples.
     stop: watch::Sender<bool>,
@@ -87,11 +88,19 @@ impl WaitProbe {
         let probe = Self {
             source: n_peers,
             witness: n_peers + 1,
+            train_enabled: true,
             state: Mutex::default(),
             stop: watch::channel(false).0,
         };
         probe.set_phase("warmup".to_owned());
         probe
+    }
+
+    pub(crate) fn silent(n_peers: u32) -> Self {
+        Self {
+            train_enabled: false,
+            ..Self::new(n_peers)
+        }
     }
 
     pub(crate) fn set_phase(&self, label: String) {
@@ -230,12 +239,14 @@ impl WaitProbe {
         );
         let error = if let Some(error) = &state.session_error {
             Some(format!("probe session failed: {error}"))
-        } else if waits.is_empty() {
+        } else if self.train_enabled && waits.is_empty() {
             Some("no sample reached the witness".to_owned())
         } else if unarrived > 0 {
             Some(format!("{unarrived} sample(s) never reached the witness"))
         } else if state.invalid > 0 {
             Some(format!("{} invalid probe receipt(s)", state.invalid))
+        } else if !self.train_enabled && state.member_receipts != 0 {
+            Some("probe prefix reached member on silent arm".into())
         } else if state.witness_other > 0 {
             Some(format!(
                 "pair not isolated: witness received {} other UPDATE(s)",
@@ -396,19 +407,17 @@ async fn run_pair(
         writers: Vec::new(),
         readers: Vec::new(),
     };
-    for (index, train) in [
-        (probe.witness, None),
-        (probe.source, Some(base_attrs(probe.source))),
-    ] {
+    for (index, witness) in [(probe.witness, true), (probe.source, false)] {
+        let train = (!witness && probe.train_enabled).then(|| base_attrs(index));
         let stream = open_session(ctx, index).await.unwrap_or_else(|error| {
             eprintln!("FAIL: update-wait probe session: {error}");
             std::process::exit(1);
         });
         let (reader, writer) = stream.into_split();
-        let witness = train.is_none();
         let rctx = Arc::clone(ctx);
         let (eor_tx, eor_rx) = tokio::sync::oneshot::channel();
         let mut eor_tx = Some(eor_tx);
+        let mut last_seq = 0;
         tasks.readers.push(tokio::spawn(async move {
             let probe = rctx.wait_probe.as_ref().unwrap();
             let result = read_updates(reader, |update| {
@@ -418,15 +427,42 @@ async fn run_pair(
                 {
                     if let Some(tx) = eor_tx.take() {
                         let _ = tx.send(());
+                    } else if rctx.pacing.is_some() {
+                        return Err("duplicate pair EoR".into());
                     }
                     return Ok(());
                 }
                 if !witness {
+                    if rctx.pacing.is_some() {
+                        return Err("UPDATE reached probe source".into());
+                    }
                     return Ok(());
+                }
+                if !probe.train_enabled {
+                    return Err("UPDATE reached silent witness".into());
                 }
                 let parsed = update.parse(true, false, &[]).map_err(|e| e.to_string())?;
                 let mut nlri = split_unicast_families(&parsed);
+                if rctx.pacing.is_some() && (!nlri.v4_wd.is_empty() || nlri.v4_ann != [prefix()]) {
+                    return Err("unexpected witness inventory".into());
+                }
                 if let Some(Seen::Announced(med)) = WaitProbe::take(&mut nlri, &parsed.attributes) {
+                    if rctx.pacing.is_some() {
+                        let seq = med.ok_or("missing witness MED")?;
+                        let wanted =
+                            pacing_windows::rs_fixture_attrs(probe.source, PathAttribute::Med(seq));
+                        if parsed.attributes.len() != wanted.len()
+                            || !wanted.iter().all(|a| parsed.attributes.contains(a))
+                        {
+                            return Err("wrong probe witness attributes".into());
+                        }
+                        if seq <= last_seq {
+                            return Err(format!(
+                                "non-monotonic witness MED {seq} after {last_seq}"
+                            ));
+                        }
+                        last_seq = seq;
+                    }
                     probe.arrived(med, now_us(&rctx));
                 }
                 if nlri.families() != 0 {
@@ -451,6 +487,12 @@ async fn run_pair(
         tasks
             .writers
             .push(tokio::spawn(write_loop(Arc::clone(ctx), writer, train)));
+    }
+    if ctx.pacing.is_some() {
+        println!(
+            "pacing_pair {{\"source\":{},\"witness\":{},\"established\":2,\"eor\":2,\"train_enabled\":{}}}",
+            probe.source, probe.witness, probe.train_enabled
+        );
     }
     let _ = ready.send(());
     let _ = stop.wait_for(|stopped| *stopped).await;
@@ -487,6 +529,24 @@ async fn run_pair(
     summary
 }
 
+/// Wait for the next decoded marker so the measured events have live brackets.
+pub(super) async fn bracket(ctx: &Ctx) -> Result<(), String> {
+    let Some(probe) = &ctx.wait_probe else {
+        return Ok(());
+    };
+    if !probe.train_enabled {
+        return Ok(());
+    }
+    let before = probe.state.lock().unwrap().samples.len();
+    tokio::time::timeout(DRAIN_TIMEOUT, async {
+        while probe.state.lock().unwrap().pending <= before {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .map_err(|_| "no decoded bracket marker".to_owned())
+}
+
 /// Stop the train, let recorded samples land, print the summary line, then
 /// close both sessions.
 pub(crate) async fn finish(ctx: &Ctx, sessions: Option<Sessions>) {
@@ -498,7 +558,22 @@ pub(crate) async fn finish(ctx: &Ctx, sessions: Option<Sessions>) {
         .await
         .unwrap()
         .expect("update-wait thread panicked");
-    println!("update_wait_summary {json}");
+    if ctx.pacing.is_some() {
+        for (i, s) in probe.state.lock().unwrap().samples.iter().enumerate() {
+            let arrived = s
+                .arrived_us
+                .map_or_else(|| "null".into(), |t| t.to_string());
+            println!(
+                "pacing_sample {{\"seq\":{},\"sent_us\":{},\"arrived_us\":{arrived},\"direct\":{}}}",
+                i + 1,
+                s.sent_us,
+                s.direct
+            );
+        }
+    }
+    if probe.train_enabled {
+        println!("update_wait_summary {json}");
+    }
     if let Some(error) = error {
         eprintln!("FAIL: update-wait probe: {error}");
         std::process::exit(1);
