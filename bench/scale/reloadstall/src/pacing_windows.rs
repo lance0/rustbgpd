@@ -1,4 +1,6 @@
 //! Exact receive-side inventory for the five isolated-probe windows.
+mod reload_settlement;
+
 use super::*;
 use std::collections::BTreeMap;
 
@@ -335,6 +337,33 @@ fn read_counters(body: &str, family: &str) -> Result<Counters, String> {
     Ok(values)
 }
 
+// Ordered fleet, source, witness. The daemon exposes -1 for ungrouped peers.
+fn group_roster(body: &str, peers: u32) -> Result<Vec<i64>, String> {
+    let mut groups = BTreeMap::new();
+    for line in body
+        .lines()
+        .filter_map(|line| line.strip_prefix(r#"bgp_peer_update_group{peer=""#))
+    {
+        let (peer, value) = line.split_once(r#""} "#).ok_or("invalid group gauge")?;
+        let peer: Ipv4Addr = peer.parse().map_err(|_| "invalid group gauge peer")?;
+        let gid: i64 = value.parse().map_err(|_| "invalid group id")?;
+        if gid < -1 || groups.insert(peer, gid).is_some() {
+            return Err(format!("unexpected or duplicate group gauge for {peer}"));
+        }
+    }
+    if groups.len() != peers as usize + 2 {
+        return Err("group gauges do not cover exactly the fleet and probe pair".into());
+    }
+    (0..peers + 2)
+        .map(|i| {
+            groups
+                .get(&stub_addr(i))
+                .copied()
+                .ok_or_else(|| format!("missing group gauge for peer {i}"))
+        })
+        .collect()
+}
+
 const EOR_TURNS: &str = r#"bgp_rib_actor_turn_duration_seconds_count{kind="end_of_rib"}"#;
 
 struct Snapshot {
@@ -343,11 +372,13 @@ struct Snapshot {
     fallbacks: Counters,
     transitions: Counters,
     departure_pages: Option<u64>,
+    groups: Option<Vec<i64>>,
 }
 
-async fn counters(addr: SocketAddr) -> Result<Snapshot, String> {
+async fn counters(addr: SocketAddr, group_peers: Option<u32>) -> Result<Snapshot, String> {
     let body = fetch_metrics(addr, Instant::now() + METRICS_DEADLINE).await?;
     Ok(Snapshot {
+        groups: group_peers.map(|n| group_roster(&body, n)).transpose()?,
         eor_turns: metric_value(&body, EOR_TURNS)?,
         sighup: reload_outcomes(&body)?,
         fallbacks: read_counters(&body, "bgp_rib_paced_fallback_total")?,
@@ -386,7 +417,9 @@ impl Window {
         metrics: SocketAddr,
         name: &'static str,
     ) -> Result<Self, String> {
-        let before = counters(metrics).await?;
+        let reload =
+            name.starts_with("reload_") && std::env::var_os("RELOADSTALL_DAEMON_LOG").is_some();
+        let before = counters(metrics, reload.then_some(ctx.n_peers)).await?;
         update_wait::set_phase(ctx, name);
         Ok(Self {
             name,
@@ -406,7 +439,7 @@ impl Window {
         expected: u64,
         observed: u64,
     ) -> Result<(), String> {
-        let after = counters(self.metrics).await?;
+        let after = counters(self.metrics, None).await?;
         let fallbacks = delta(&self.before.fallbacks, &after.fallbacks)?;
         let transitions = delta(&self.before.transitions, &after.transitions)?;
         let pages = match (self.before.departure_pages, after.departure_pages) {
@@ -591,38 +624,37 @@ fn clock_offsets(before: ClockAnchor, after: ClockAnchor) -> Result<(u64, u64), 
     let lo = lo0.max(lo1);
     let hi = hi0.min(hi1);
     if lo > hi {
-        return Err("wall clock changed during departure".into());
+        return Err("wall clock changed during operation".into());
     }
     Ok((lo, hi))
 }
 
-fn finish_epoch(line: &str) -> Result<Option<u64>, String> {
+fn finish_epoch(line: &str) -> Result<Option<(Ipv4Addr, u64)>, String> {
     if json_raw_field(line, "message") != Some("\"physical source departure setup poll\"")
         || json_raw_field(line, "phase") != Some("\"finish\"")
-        || json_raw_field(line, "peer") != Some("\"127.1.0.1\"")
     {
         return Ok(None);
     }
-    json_raw_field(line, "end_epoch_us")
+    let peer = json_raw_field(line, "peer")
+        .and_then(|v| v.strip_prefix('"')?.strip_suffix('"')?.parse().ok())
+        .ok_or("terminal source poll lacks its peer")?;
+    let stamp = json_raw_field(line, "end_epoch_us")
         .and_then(|v| v.parse().ok())
-        .map(Some)
-        .ok_or_else(|| "terminal source poll lacks its epoch timestamp".into())
+        .ok_or("terminal source poll lacks its epoch timestamp")?;
+    Ok(Some((peer, stamp)))
 }
 
-struct DepartureLog {
+struct TerminalLog {
     file: std::io::BufReader<std::fs::File>,
     before: ClockAnchor,
 }
 
-impl DepartureLog {
+impl TerminalLog {
     fn open(ctx: &Ctx, fleet: &Fleet) -> Result<Option<Self>, String> {
         use std::io::{Seek, SeekFrom};
-        if fleet.first_source == 0 {
-            return Ok(None);
-        }
         let Some(path) = std::env::var_os("RELOADSTALL_DAEMON_LOG") else {
             return if ctx.n_peers == 700 && fleet.total == 400_400 {
-                Err("full skewed departure requires its daemon log".into())
+                Err("full pacing measurement requires its daemon log".into())
             } else {
                 Ok(None)
             };
@@ -635,39 +667,77 @@ impl DepartureLog {
         }))
     }
 
-    async fn finish(mut self, ctx: &Ctx, start: u64, wire_end: u64) -> Result<u64, String> {
+    async fn line<'a>(
+        &mut self,
+        bytes: &'a mut Vec<u8>,
+        phase: &str,
+        deadline: Instant,
+    ) -> Result<&'a str, String> {
         use std::io::BufRead;
-        let deadline = Instant::now() + FIRST_OUTPUT_WINDOW;
-        let mut bytes = Vec::new();
-        let epoch = loop {
+        bytes.clear();
+        loop {
             if Instant::now() >= deadline {
-                return Err("missing terminal poll for source zero".into());
+                return Err(format!("{phase}: timed out waiting for daemon settlement"));
             }
             self.file
-                .read_until(b'\n', &mut bytes)
+                .read_until(b'\n', bytes)
                 .map_err(|e| e.to_string())?;
             if bytes.last() == Some(&b'\n') {
-                let line = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
-                if let Some(stamp) = finish_epoch(line)? {
-                    break stamp;
-                }
-                bytes.clear();
-            } else {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                return std::str::from_utf8(bytes).map_err(|e| e.to_string());
             }
-        };
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn finish(
+        mut self,
+        ctx: &Ctx,
+        phase: &str,
+        count: u32,
+        start: u64,
+        wire_end: u64,
+    ) -> Result<u64, String> {
+        let mut stamps: BTreeMap<_, _> = (0..count).map(|i| (stub_addr(i), None)).collect();
+        let deadline = Instant::now() + FIRST_OUTPUT_WINDOW;
+        let mut bytes = Vec::new();
+        let mut remaining = count;
+        while remaining > 0 {
+            let line = self.line(&mut bytes, phase, deadline).await?;
+            if let Some((peer, epoch)) = finish_epoch(line)? {
+                let slot = stamps
+                    .get_mut(&peer)
+                    .ok_or_else(|| format!("{phase}: unexpected departing peer {peer}"))?;
+                if slot.replace(epoch).is_some() {
+                    return Err(format!("{phase}: duplicate terminal poll for {peer}"));
+                }
+                remaining -= 1;
+            }
+        }
         let after = ClockAnchor::read(ctx);
         let (lo, hi) = clock_offsets(self.before, after)?;
-        let finish = epoch
-            .checked_sub(lo)
-            .ok_or("terminal poll clock predates observation")?;
         let start_epoch = start + lo;
-        if epoch < start_epoch || epoch > after.epoch {
-            return Err("terminal poll outside departure".into());
+        let mut epoch = 0;
+        let mut members = Vec::new();
+        for (peer, stamp) in stamps {
+            let stamp = stamp.expect("every source finished");
+            if stamp < start_epoch || stamp > after.epoch {
+                return Err(format!(
+                    "{phase}: terminal poll outside departure for {peer}"
+                ));
+            }
+            members.push(format!("\"{peer}\":{stamp}"));
+            epoch = epoch.max(stamp);
         }
+        let finish = epoch - lo;
         let end = wire_end.max(finish);
         let end_epoch = end + hi;
-        println!("pacing_departure {{\"peer\":\"127.1.0.1\",\"before\":{},\"after\":{},\"wire_end_us\":{wire_end},\"finish_epoch_us\":{epoch},\"finish_us\":{finish},\"start_epoch_us\":{start_epoch},\"end_epoch_us\":{end_epoch}}}",self.before.json(),after.json());
+        let peer = if count == 1 { "\"127.1.0.1\"" } else { "null" };
+        println!(
+            "pacing_departure {{\"phase\":\"{phase}\",\"peer\":{peer},\"finishes\":{{{}}},\"before\":{},\"after\":{},\"wire_end_us\":{wire_end},\"finish_epoch_us\":{epoch},\"finish_us\":{finish},\"end_us\":{end},\"start_epoch_us\":{start_epoch},\"end_epoch_us\":{end_epoch}}}",
+            members.join(","),
+            self.before.json(),
+            after.json()
+        );
         Ok(end)
     }
 }
@@ -722,6 +792,7 @@ pub(super) async fn run(
     {
         let round = round as u64 + 1;
         std::fs::copy(path, policies[0]).map_err(|e| e.to_string())?;
+        let terminal = TerminalLog::open(ctx, fleet)?;
         let w = Window::open(ctx, pid, metrics, name).await?;
         fleet.generation.store(generation, Ordering::Relaxed);
         // SAFETY: main requires the supplied positive, native daemon PID.
@@ -730,7 +801,7 @@ pub(super) async fn run(
         }
         let (seen, wire_end) = ready(ctx, 0..n).await?;
         // Export can converge before the peer manager dispatches its deferred refreshes.
-        tokio::time::timeout(FIRST_OUTPUT_WINDOW, async {
+        let post_groups = tokio::time::timeout(FIRST_OUTPUT_WINDOW, async {
             loop {
                 let mut complete = true;
                 for (i, ob) in ctx.obs.iter().enumerate() {
@@ -748,14 +819,27 @@ pub(super) async fn run(
                     let body = fetch_metrics(metrics, Instant::now()+METRICS_DEADLINE).await?;
                     let turns = metric_value(&body,EOR_TURNS)?.checked_sub(w.before.eor_turns).ok_or("EoR counter decreased")?;
                     if turns > u64::from(n) {return Err(format!("{name}: unexpected EoR count {turns}"));}
-                    if turns == u64::from(n) && reload_applied(w.before.sighup, reload_outcomes(&body)?)? {return Ok(());}
+                    if turns == u64::from(n) && reload_applied(w.before.sighup, reload_outcomes(&body)?)? {
+                        return w.before.groups.as_ref().map(|_|group_roster(&body,n)).transpose();
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }).await.map_err(|_|format!("{name}: settlement or refresh reply timeout"))??;
-        let end = now_us(ctx);
+        let refresh_settled = now_us(ctx);
+        let retirement = if let Some(log) = terminal {
+            log.reload(ctx, name).await?
+        } else {
+            0
+        };
+        let end = refresh_settled.max(wire_end).max(retirement);
+        if let (Some(before), Some(after)) = (&w.before.groups, post_groups) {
+            println!(
+                "pacing_groups {{\"phase\":\"{name}\",\"before\":{before:?},\"after\":{after:?}}}"
+            );
+        }
         println!(
-            "pacing_reload {{\"phase\":\"{name}\",\"wire_end_us\":{wire_end},\"settled_us\":{end},\"completed\":1,\"refresh_replies\":{n},\"rib_eor_turns\":{n},\"refresh_nlri\":{total}}}"
+            "pacing_reload {{\"phase\":\"{name}\",\"wire_end_us\":{wire_end},\"refresh_settled_us\":{refresh_settled},\"settled_us\":{end},\"completed\":1,\"refresh_replies\":{n},\"rib_eor_turns\":{n},\"refresh_nlri\":{total}}}"
         );
         w.close(ctx, end, (0, sources, total), n, all_rows, seen)
             .await?;
@@ -763,16 +847,26 @@ pub(super) async fn run(
 
     let survivors = n - count;
     let surviving_rows = u64::from(total - removed) * u64::from(survivors - 1);
+    let terminal = TerminalLog::open(ctx, fleet)?;
     let w = Window::open(ctx, pid, metrics, "flap").await?;
     fleet.withdrawn_base.store(removed, Ordering::Relaxed);
     close_sources(&mut slots, count).await;
-    let (down, _) = ready(ctx, count..n).await?;
+    let (down, wire_down) = ready(ctx, count..n).await?;
     if down != surviving_rows {
         return Err("flap departure inventory mismatch".into());
     }
+    let down_end = if let Some(log) = terminal {
+        log.finish(ctx, "flap", count, w.start, wire_down).await?
+    } else {
+        wire_down
+    };
     for i in 0..count {
         fleet.reset(i, total - removed);
     }
+    println!(
+        "pacing_flap {{\"down_end_us\":{down_end},\"rejoin_start_us\":{}}}",
+        now_us(ctx)
+    );
     connect(ctx, &mut slots, 0..count).await?;
     let (snapshot, _) = ready(ctx, 0..count).await?;
     if snapshot != u64::from(total - removed) * u64::from(count) {
@@ -858,13 +952,14 @@ pub(super) async fn run(
     let removed = fleet.slice(count).0;
     let survivors = n - count;
     let surviving_rows = u64::from(total - removed) * u64::from(survivors - 1);
-    let terminal = DepartureLog::open(ctx, fleet)?;
+    let terminal = TerminalLog::open(ctx, fleet)?;
     let w = Window::open(ctx, pid, metrics, "departure").await?;
     fleet.withdrawn_base.store(removed, Ordering::Relaxed);
     close_sources(&mut slots, count).await;
     let (seen, wire_end) = ready(ctx, count..n).await?;
     let end = if let Some(log) = terminal {
-        log.finish(ctx, w.start, wire_end).await?
+        log.finish(ctx, "departure", count, w.start, wire_end)
+            .await?
     } else {
         wire_end
     };
@@ -900,6 +995,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn group_roster_requires_every_fleet_and_probe_peer() {
+        let row = |peer, gid| {
+            format!(
+                "bgp_peer_update_group{{peer=\"{}\"}} {gid}\n",
+                stub_addr(peer)
+            )
+        };
+        let complete = [row(1, 3), row(0, 3), row(2, -1), row(3, 0)].concat();
+        assert_eq!(group_roster(&complete, 2).unwrap(), [3, 3, -1, 0]);
+        assert!(group_roster(&complete.replace(&row(3, 0), ""), 2).is_err());
+        assert!(group_roster(&complete.replace(&row(3, 0), &row(4, 0)), 2).is_err());
+        assert!(group_roster(&complete.replace(&row(3, 0), &row(1, 0)), 2).is_err());
+        assert!(group_roster(&complete.replace("-1", "-2"), 2).is_err());
+    }
+
+    #[test]
     fn clock_and_terminal_source_proof() {
         let a = ClockAnchor {
             lo: 111,
@@ -922,10 +1033,10 @@ mod tests {
         .is_err());
         assert!(clock_offsets(a, ClockAnchor { hi: 2500, ..b }).is_err());
         let line = r#"{"fields":{"message":"physical source departure setup poll","phase":"finish","peer":"127.1.0.1","end_epoch_us":1001100}}"#;
-        assert_eq!(finish_epoch(line).unwrap(), Some(1001100));
+        assert_eq!(finish_epoch(line).unwrap(), Some((stub_addr(0), 1001100)));
         assert_eq!(
             finish_epoch(&line.replace("127.1.0.1", "127.1.0.2")).unwrap(),
-            None
+            Some((stub_addr(1), 1001100))
         );
         assert_eq!(
             finish_epoch(&line.replace("finish", "input")).unwrap(),
@@ -943,6 +1054,32 @@ mod tests {
             assert!(fleet.family_totals(true, None).is_err());
             assert!(fleet.family_totals(false, Some(rows)).is_err());
         }
+    }
+
+    #[test]
+    fn stable_denial_excludes_and_rejects_first_source_key_only_at_other_receivers() {
+        let mut f = Fleet::new(5, 17);
+        f.deny_first = true;
+        assert_eq!(
+            (0..5).map(|peer| f.expected(peer)).collect::<Vec<_>>(),
+            [12, 12, 12, 12, 16]
+        );
+        for marker in [COMMUNITY_GEN_A, COMMUNITY_GEN_B] {
+            if marker == COMMUNITY_GEN_B {
+                f.generation.store(2, Ordering::Relaxed);
+            }
+            let attrs = rs_fixture_attrs(0, PathAttribute::Communities(vec![marker]));
+            let row = |i| UnicastNlri {
+                v4_ann: vec![base_prefix(i)],
+                ..Default::default()
+            };
+            assert!(f.observe(4, &row(0), &attrs, false, 1).is_err());
+            assert!(f.observe(0, &row(1), &attrs, false, 2).is_err());
+            f.observe(4, &row(1), &attrs, false, 3).unwrap();
+        }
+        f.withdrawn_base.store(f.slice(1).0, Ordering::Relaxed);
+        assert_eq!(f.expected(4), 12);
+        assert_eq!(f.expected(1), 8);
     }
 
     #[test]

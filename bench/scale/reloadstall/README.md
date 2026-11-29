@@ -692,30 +692,44 @@ reloadstall <n_peers> <total_prefixes> <daemon_port> <daemon_pid> \
   between them. These operations have no background churn, and use standard
   UPDATE packing. The historical matrix flap and reload workloads keep
   their eight churn sources. Every receiver decodes its exports. The oracle checks
-  split horizon, source ASN, next hop, origin, generation community, unique
-  NLRI and withdrawal direction. Join and rejoin require the exact current
-  snapshot before the initial End-of-RIB. Source replay follows completion
-  of all rejoining receivers. The permanent departure window ends at the last
-  required withdrawal decoded by a survivor. For a skewed second shape, set
-  `RELOADSTALL_PACING_FIRST_SOURCE_ROWS=200000` at 700 peers and 400,400
-  prefixes. The other 698 producers share the remaining 200,400 routes. The
-  flap still closes 50 sources. Permanent departure closes only the first
-  producer and checks the entire resulting inventory at all 699 survivors.
-  The separate departure requires a positive source-departure input page
-  counter on both legs. The instrumented daemon must also log the physical
-  terminal source poll, including conflict-index disposal. The matrix passes
-  its JSON log to the harness for the full skewed cell. The end of that window
-  is the later of the last required withdrawal and the terminal poll for the
-  departing source. Before/after clock samples bound the conversion from
-  daemon Unix time to harness monotonic time. Grade the pair with
-  `--first-source-rows 200000`.
+  split horizon, source ASN, next hop, origin, generation community and
+  withdrawal direction. An identical reannouncement leaves the receiver's
+  inventory unchanged. Join and rejoin require the exact expected snapshot
+  before the initial End-of-RIB. Source replay starts after all rejoining
+  receivers finish.
 
-  Each reload ends when every member has its new export inventory, the peer
-  manager has completed exactly one SIGHUP, and all members have answered
-  one IPv4 route refresh with their own source slice. Every refresh reply ends
-  with an empty IPv4 End-of-RIB in the same TCP stream. The RIB must complete
-  one such actor turn per peer before the window closes. The supplementary
-  `pacing_reload` record gives the wire-completion and final settlement times.
+  During the flap, every affected source must finish teardown and survivors
+  must receive all withdrawals before any source reconnects. Permanent
+  departure ends at the later of the last required withdrawal and the last
+  terminal teardown poll among the departing peers. Both checks use the
+  daemon JSON log. Before/after clock samples bound the conversion from its
+  Unix timestamps to the harness monotonic clock.
+
+  For the skewed shape, set `RELOADSTALL_PACING_FIRST_SOURCE_ROWS=200000`
+  at 700 peers and 400,400 prefixes. The other 698 producers share the
+  remaining 200,400 routes. The flap still closes 50 sources. Permanent
+  departure closes only the first producer, checks the inventory at all
+  699 survivors and requires a positive source-departure input page counter
+  on both legs. Grade this pair with `--first-source-rows 200000`.
+
+  Each reload requires all members' new export inventories, one successfully
+  applied SIGHUP and one IPv4 refresh reply per member, including the receive-only
+  peer. The harness appends an empty IPv4 End-of-RIB to each refresh reply
+  on both legs, adding 700 synthetic UPDATE messages per full-size reload.
+  Their ordered RIB actor turns confirm application of the preceding source
+  routes. This extra traffic is part of the measured workload.
+
+  The daemon log links each registered SIGHUP operation to the RIB batches
+  acknowledged by its peer manager. Each batch reports how many source groups
+  it moved, how many members stayed and when cleanup finished. For a paged
+  source, the harness waits
+  for the RIB to release its final payload. The grader checks these statements
+  against the complete pre- and post-reload fleet and probe group gauges.
+  `pacing_reload` records the times for receiver convergence, refresh
+  settlement and final completion. `pacing_retirement` records when the
+  harness observed the complete set of native terminal events. An absent
+  daemon signal leaves the full-size reload unqualified.
+
   For a separate reduced interoperability check, `RELOADSTALL_PACING_EXTENDED=1`
   advertises Extended Message on source zero and requires it in the peer OPEN.
   After the standard bulk operation, it sends one UPDATE with 1,200 prefixes,
@@ -746,7 +760,10 @@ reloadstall <n_peers> <total_prefixes> <daemon_port> <daemon_pid> \
   receipts, p99, max and maximum send gap. Missing coverage, a gap above
   40 ms, or unmatched fallback or transition counts invalidate an interval.
   A positive fallback requires work attribution before qualification.
-  A qualifying full-size event has a maximum below 50 ms.
+  The lifetime row also includes sends between named windows and during
+  final settlement, from the start of the join through the train's final
+  decoded marker. Qualification requires each valid full-size window and
+  the lifetime maximum to be below 50 ms.
 
 - `RELOADSTALL_SESSION_NOTIFICATION_METRICS_ADDR` — optional B2 receipt seam,
   valid only with `--flapstorm`. It must be a loopback socket address with a

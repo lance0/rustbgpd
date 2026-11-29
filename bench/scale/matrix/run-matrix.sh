@@ -752,8 +752,7 @@ run_cell() {
     if [ "$cell" = rustbgpd ] && [ -n "$FLAPSTORM" ]; then
         settlement_env+=(RELOADSTALL_HEAP_METRICS_ADDR=127.0.0.1:9179)
     fi
-    if [ "${RELOADSTALL_PACING_WINDOWS:-0}" = 1 ] && [ "${RELOADSTALL_PACING_FIRST_SOURCE_ROWS:-0}" != 0 ] &&
-        [ "$N_PEERS" = 700 ] && [ "$TOTAL" = 400400 ]; then
+    if [ "${RELOADSTALL_PACING_WINDOWS:-0}" = 1 ]; then
         settlement_env+=("RELOADSTALL_DAEMON_LOG=$cdir/daemon.log")
     fi
     env "${settlement_env[@]}" "$HARNESS" "${hargs[@]}" >"$cdir/reloadstall.log" 2>&1 &

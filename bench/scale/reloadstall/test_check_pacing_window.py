@@ -3,6 +3,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from datetime import datetime, timedelta, timezone
 
 import check_pacing_window as checker
 
@@ -47,7 +48,7 @@ class PairedCells(unittest.TestCase):
                 print("pacing_window", json.dumps(w), file=log)
                 if w["phase"] in ("reload_b", "reload_a"):
                     print("pacing_reload", json.dumps(dict(phase=w["phase"], completed=1, refresh_replies=10, rib_eor_turns=10,
-                                                          refresh_nlri=99, wire_end_us=w["end_us"]-1,
+                                                          refresh_nlri=99, wire_end_us=w["end_us"]-1, refresh_settled_us=w["end_us"],
                                                           settled_us=w["end_us"])), file=log)
             if probe:
                 for s in self.samples:
@@ -75,9 +76,153 @@ class PairedCells(unittest.TestCase):
         result = self.result()
         self.assertEqual(result["verdict"], "PASS", result)
         self.assertEqual(result["scope"], "smoke")
+        self.assertEqual(result["windows"]["departure"]["on"]["terminal_coverage"], "unqualified")
         self.assertEqual(result["windows"]["departure"]["expected_rows"], 11)
         self.assertEqual(result["windows"]["bulk_announce"]["on"]["wire_rows"], 1782)
         self.assertGreater(result["windows"]["bulk"]["samples"], result["windows"]["bulk_withdraw"]["samples"])
+
+    def test_lifetime_includes_interphase_and_trailing_waits(self):
+        for w in self.windows[1:]:
+            w["start_us"] += 200000
+            w["end_us"] += 200000
+        self.samples.extend(dict(seq=i+1, sent_us=i*20000, arrived_us=i*20000+500, direct=True)
+                            for i in range(40, 60))
+        self.summary.update(sent=60, arrived=60)
+        for first in (4, 51):
+            with self.subTest(first=first):
+                for i, sample in enumerate(self.samples):
+                    sample["arrived_us"] = sample["sent_us"] + 500
+                    if first <= i and sample["sent_us"] <= self.samples[first]["sent_us"] + 150000:
+                        sample["arrived_us"] = self.samples[first]["sent_us"] + 150000
+                self.write(self.on, True)
+                self.write(self.off, False)
+                result = self.result()
+                self.assertTrue(all(w["verdict"] == "PASS" for w in result["windows"].values()), result)
+                life = result["lifetime"]
+                self.assertEqual((result["verdict"], life["verdict"], life["max_us"]), ("FAIL", "FAIL", 150000))
+                self.assertEqual(life["worst"], self.samples[first])
+                self.assertEqual(life["worst_send_phases"], ["between_events" if first == 4 else "after_departure"])
+                self.assertEqual(life["end_us"], self.samples[-1]["arrived_us"])
+
+    def test_lifetime_interphase_cadence(self):
+        self.samples[31].update(sent_us=600500, arrived_us=601000)
+        self.samples[32].update(sent_us=641000, arrived_us=641500)
+        self.write(self.on, True)
+        result = self.result()
+        self.assertTrue(all(w["verdict"] == "PASS" for w in result["windows"].values()))
+        self.assertEqual((result["verdict"], result["lifetime"]["max_send_gap_us"]), ("INVALID", 40500))
+
+    def test_markers_must_bracket_each_event(self):
+        for idx, key, stamp, reason in ((0, "start_us", 0, "before"), (-1, "end_us", 780000, "after")):
+            windows = copy.deepcopy(self.windows)
+            windows[idx][key] = stamp
+            self.write(self.on, True, windows)
+            self.write(self.off, False, windows)
+            result = self.result()
+            row = result["windows"][windows[idx]["phase"]]
+            self.assertIn("missing marker " + reason, row.get("reason", ""))
+            self.assertEqual(row["verdict"], "INVALID")
+
+    def test_maximum_and_p99_grade_independently(self):
+        for w in self.windows[1:]:
+            w["start_us"] += 6000000
+            w["end_us"] += 6000000
+        self.windows[0]["end_us"] += 6000000
+        self.samples = [dict(seq=i+1, sent_us=i*20000, arrived_us=i*20000+500, direct=True) for i in range(341)]
+        self.summary.update(sent=341, arrived=341)
+        for s in self.samples[50:53]:
+            s["arrived_us"] = 1050000
+        self.write(self.on, True)
+        self.write(self.off, False)
+        result = self.result()
+        for row in (result["lifetime"], result["windows"]["join"]):
+            self.assertEqual((row["p99_us"], row["max_us"], row["verdict"]), (500, 50000, "FAIL"))
+
+    def test_cell_status_quiet_and_external_invalidation(self):
+        for name, text, reason in (("status", "aborted", "unsuccessful matrix cell"),
+                                   ("quiet.tsv", "quiet\ntrue\nfalse\n", "host quiet"),
+                                   ("quiet.tsv", "quiet\ntrue\n", "host quiet")):
+            with self.subTest(name=name, text=text):
+                self.write(self.off, False)
+                (self.off / name).write_text(text)
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.result()
+        self.write(self.off, False)
+        (self.off.parent / "INVALID").touch()
+        with self.assertRaisesRegex(ValueError, "invalidated matrix cell"):
+            self.result()
+
+    def test_leg_and_window_memory_guards(self):
+        for name, old, new in (("cgroup-memory", "swap_max: 0", "swap_max: 1"),
+                               ("vmhwm", "101 kB", "99 kB")):
+            with self.subTest(name=name):
+                self.write(self.on, True)
+                path = self.on / name
+                path.write_text(path.read_text().replace(old, new))
+                with self.assertRaisesRegex(ValueError, "memory peak"):
+                    self.result()
+        self.windows[-1]["hwm_kib"] = 99
+        self.write(self.on, True)
+        row = self.result()["windows"]["departure"]
+        self.assertIn("memory at convergence", row.get("reason", ""))
+
+    def test_phase_order_and_overlap(self):
+        self.windows[1]["start_us"] = self.windows[0]["end_us"] - 1
+        self.write(self.off, False)
+        self.assertIn("overlapping windows", self.result()["windows"]["reload_b"].get("reason", ""))
+        self.windows[1]["start_us"] = 130000
+        # These adjacent windows carry identical work and inventory fields.
+        self.windows[5]["phase"], self.windows[6]["phase"] = "bulk", "bulk_withdraw"
+        self.write(self.off, False)
+        with self.assertRaisesRegex(ValueError, "out-of-order event"):
+            self.result()
+
+    def test_monotone_arrivals_even_for_direct_receipts(self):
+        self.samples[1]["arrived_us"] = self.samples[2]["arrived_us"] + 1
+        self.write(self.on, True)
+        with self.assertRaisesRegex(ValueError, "timestamp at sample 3"):
+            self.result()
+
+    def test_coalescing_needs_its_own_witness_and_count(self):
+        self.samples[1]["direct"] = False
+        self.summary["coalesced"] = 1
+        self.write(self.on, True)
+        with self.assertRaisesRegex(ValueError, "lacks a later witnessed"):
+            self.result()
+        self.samples[1]["arrived_us"] = self.samples[2]["arrived_us"]
+        self.summary["coalesced"] = 0
+        self.write(self.on, True)
+        with self.assertRaisesRegex(ValueError, "raw coalescing disagrees"):
+            self.result()
+
+    def test_pair_index_and_summary_count(self):
+        path = self.off / "reloadstall.log"
+        original = path.read_text()
+        for key, expected in (("source", 10), ("witness", 11)):
+            path.write_text(original.replace(f'"{key}": {expected}', f'"{key}": 99'))
+            with self.assertRaisesRegex(ValueError, "wrong source/witness"):
+                self.result()
+        path.write_text(original + "update_wait_summary {}\n")
+        with self.assertRaisesRegex(ValueError, "summary count"):
+            self.result()
+        path.write_text(original)
+        with (self.on / "reloadstall.log").open("a") as log:
+            print("update_wait_summary", json.dumps(self.summary), file=log)
+        with self.assertRaisesRegex(ValueError, "summary count"):
+            self.result()
+
+    def test_probe_and_denial_provenance(self):
+        for key, reason in (("RELOADSTALL_UPDATE_WAIT", "wrong probe setting"),
+                            ("RELOADSTALL_PACING_DENY", "wrong stable-denial shape"),
+                            ("GEN_UPDATE_WAIT", "identical configured witness")):
+            for cell in (self.on, self.off):
+                self.write(cell, cell == self.on)
+                path = cell / "provenance.json"
+                data = json.loads(path.read_text())
+                data["workload"]["inputs"][key] = "1" if key.endswith("DENY") else "0"
+                path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, reason):
+                self.result()
 
     def test_same_wrong_inventory_on_both_arms(self):
         self.windows[1].update(expected_rows=890, wire_rows=890)
@@ -230,6 +375,8 @@ class PairedCells(unittest.TestCase):
                               (stamps + [5_000_000], "timestamps"), ([-1] + stamps, "timestamps")]:
             with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
                 check(times)
+        with self.assertRaisesRegex(ValueError, "too short"):
+            checker.compiler_coverage(path, life, self.windows, required=True, last_arrival_us=4000000)
         with self.assertRaisesRegex(ValueError, "compiler sighting"):
             check(stamps, 1, "123 cargo")
         with self.assertRaisesRegex(ValueError, "compiler sighting"):
@@ -266,7 +413,7 @@ class PairedCells(unittest.TestCase):
 
     def test_terminal_departure_checks_calibration_and_daemon_finish(self):
         phase = self.windows[-1]
-        receipt = dict(peer="127.1.0.1", before=[729980, 1729981, 729982], after=[770010, 1770012, 770013],
+        receipt = dict(phase="departure", finishes={"127.1.0.1": 1769998}, end_us=770000, peer="127.1.0.1", before=[729980, 1729981, 729982], after=[770010, 1770012, 770013],
                        wire_end_us=755000, finish_epoch_us=1769998, finish_us=770000,
                        start_epoch_us=1729998, end_epoch_us=1770002)
         path = self.on / "daemon.log"
@@ -276,13 +423,12 @@ class PairedCells(unittest.TestCase):
             return json.dumps({"fields": fields | changes}) + "\n"
 
         finish = daemon_line(receipt["finish_epoch_us"])
-        path.write_text(finish + daemon_line(1729997) + daemon_line(1770003) + daemon_line(1769998, phase="scan")
-                        + daemon_line(1769998, peer="127.1.0.2"))
-        self.assertEqual(checker.departure_terminal(phase, [receipt], path), receipt)
+        path.write_text(finish + daemon_line(1729997) + daemon_line(1770003) + daemon_line(1769998, phase="scan"))
+        self.assertEqual(checker.departure_terminal(phase, [receipt], path, 1), receipt)
         # The wire can settle after the actor, including the exact boundary.
-        wire_last = dict(receipt, wire_end_us=770000, finish_epoch_us=1729998, finish_us=730000)
+        wire_last = dict(receipt, wire_end_us=770000, finish_epoch_us=1729998, finish_us=730000, finishes={"127.1.0.1": 1729998})
         path.write_text(daemon_line(wire_last["finish_epoch_us"]))
-        self.assertEqual(checker.departure_terminal(phase, [wire_last], path), wire_last)
+        self.assertEqual(checker.departure_terminal(phase, [wire_last], path, 1), wire_last)
         path.write_text(finish)
         for defect in ({"peer": "127.1.0.2"}, {"before": [729980, 1729981, 729979]},
                        {"before": [729800, 1729981, 729982]}, {"before": [-1, 1729981, 1]},
@@ -291,16 +437,64 @@ class PairedCells(unittest.TestCase):
                        {"start_epoch_us": 1729999}, {"end_epoch_us": 1770003},
                        {"finish_epoch_us": 1729997, "finish_us": 729999, "wire_end_us": 770000}):
             with self.subTest(defect=defect), self.assertRaises(ValueError):
-                checker.departure_terminal(phase, [receipt | defect], path)
-        for logs in ("", finish*2, daemon_line(1769997), finish + daemon_line(1769997), daemon_line("1769998")):
+                checker.departure_terminal(phase, [receipt | defect], path, 1)
+        for logs in ("", finish*2, daemon_line(1769997), finish + daemon_line(1769997), finish + daemon_line(1769998, peer="127.1.0.2"), daemon_line("1769998")):
             with self.subTest(logs=logs), self.assertRaises(ValueError):
                 path.write_text(logs)
-                checker.departure_terminal(phase, [receipt], path)
+                checker.departure_terminal(phase, [receipt], path, 1)
         for receipts in ([], [receipt, receipt]):
             with self.assertRaisesRegex(ValueError, "pacing_departure"):
-                checker.departure_terminal(phase, receipts, path)
+                checker.departure_terminal(phase, receipts, path, 1)
 
-    def test_departure_terminal_evidence_is_required_at_full_skew(self):
+    def test_flap_and_departure_settle_every_source(self):
+        receipts, daemon_lines = [], []
+        for phase in (self.windows[3], self.windows[-1]):
+            start, outer_end = phase["start_us"], phase["end_us"]
+            end = outer_end - 1000 if phase["phase"] == "flap" else outer_end
+            finishes = {f"127.1.0.{i+1}": end + 1000000 - 8 + i for i in range(8)}
+            receipts.append(dict(phase=phase["phase"], peer=None, finishes=finishes, before=[start-10, 1000000+start-10, start-10],
+                                 after=[end+10, 1000000+end+10, end+10], wire_end_us=end-5,
+                                 finish_us=end, finish_epoch_us=max(finishes.values()), end_us=end,
+                                 start_epoch_us=start+999999, end_epoch_us=end+1000001))
+            for peer, epoch in finishes.items():
+                fields = dict(message="physical source departure setup poll", phase="finish", peer=peer, end_epoch_us=epoch)
+                daemon_lines.append(json.dumps({"fields": fields}))
+        def write(cell, records, lines, rejoin=None):
+            self.write(cell, cell == self.on)
+            with (cell / "reloadstall.log").open("a") as handle:
+                print("pacing_flap", json.dumps(rejoin if rejoin is not None else
+                      dict(down_end_us=receipts[0]["end_us"], rejoin_start_us=receipts[0]["end_us"]+1)), file=handle)
+                for record in records:
+                    print("pacing_departure", json.dumps(record), file=handle)
+            (cell / "daemon.log").write_text("\n".join(lines) + "\n")
+        write(self.on, receipts, daemon_lines)
+        write(self.off, receipts, daemon_lines)
+        result = self.result()
+        self.assertEqual(result["verdict"], "PASS", result)
+        for i, phase in enumerate(("flap", "departure")):
+            self.assertEqual(result["windows"][phase]["off"]["terminal"], receipts[i])
+        for bad, lines, phase in (
+                (receipts[1:], daemon_lines, "flap"),
+                (receipts*2, daemon_lines, "departure"),
+                ([dict(receipts[0], finishes={"127.1.0.1": 1}), receipts[1]], daemon_lines, "flap"),
+                ([dict(receipts[0], finishes=dict(list(receipts[0]["finishes"].items())[1:])), receipts[1]],
+                 daemon_lines[1:], "flap"),
+                (receipts, daemon_lines[1:], "flap"),
+                (receipts, daemon_lines + [daemon_lines[-1]], "departure"),
+                ([dict(receipts[0], end_us=self.windows[3]["end_us"]+1), receipts[1]], daemon_lines, "flap"),
+                ([receipts[0], dict(receipts[1], end_us=self.windows[-1]["end_us"]-1)], daemon_lines, "departure")):
+            with self.subTest(phase=phase):
+                write(self.off, bad, lines)
+                row = self.result()["windows"][phase]
+                self.assertEqual((row["timing_verdict"], row["max_us"]), ("INVALID", 500))
+        down = receipts[0]["end_us"]
+        for bad in (dict(down_end_us=down, rejoin_start_us=down-1), dict(down_end_us=down-5, rejoin_start_us=down-4)):
+            write(self.off, receipts, daemon_lines, rejoin=bad)
+            self.assertEqual(self.result()["windows"]["flap"]["timing_verdict"], "INVALID")
+        self.write(self.off, False)
+        self.assertIn("differ in terminal coverage", self.result()["windows"]["flap"]["reason"])
+
+    def test_departure_terminal_evidence_is_required_at_full_scale(self):
         path = self.off / "reloadstall.log"
         with path.open("a") as handle:
             print("pacing_departure {}", file=handle)
@@ -310,10 +504,13 @@ class PairedCells(unittest.TestCase):
 
         self.write(self.off, False)
         log = path.read_text().replace('"peers": 10', '"peers": 700').replace('"prefixes": 99', '"prefixes": 400400')
-        log = log.replace('"first_source_rows": 11', '"first_source_rows": 200000')
-        path.write_text(log.replace('"source": 10', '"source": 700').replace('"witness": 11', '"witness": 701'))
-        windows, *_ = checker.read_log(path, False, 700, 400400, 200000)
-        self.assertIn("missing or duplicate pacing_departure", windows[-1]["terminal_error"])
+        log = log.replace('"source": 10', '"source": 700').replace('"witness": 11', '"witness": 701')
+        for skew, actual_first in ((0, 573), (200000, 200000)):
+            with self.subTest(skew=skew):
+                path.write_text(log.replace('"first_source_rows": 11', f'"first_source_rows": {actual_first}'))
+                windows, *_ = checker.read_log(path, False, 700, 400400, skew)
+                for phase in (windows[3], windows[-1]):
+                    self.assertIn("missing or duplicate pacing_departure", phase["terminal_error"])
 
     def test_skewed_departure_requires_independent_page_activation(self):
         self.windows[3]["source_rows"] = 93
@@ -350,12 +547,179 @@ class PairedCells(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "observed source-zero assignment"):
             checker.grade(self.on, self.off, **self.shape, first_source_rows=50)
 
+    def test_reload_groups_verify_membership_and_continuity(self):
+        def write(cell, values):
+            self.write(cell, cell == self.on)
+            with (cell / "reloadstall.log").open("a") as log:
+                for i, spans in enumerate(values):
+                    fields = dict(phase=("reload_b", "reload_a")[i], before=spans[0], after=spans[1])
+                    print("pacing_groups", json.dumps(fields), file=log)
+
+        a = [2]*10 + [9, -1]
+        b = [3]*10 + [9, -1]
+        c = [4]*10 + [9, -1]  # Returning to A may allocate a fresh group ID.
+        write(self.on, [(a,b), (b,c)])
+        # Independent process used another numerical ID for each group.
+        other = [[gid+10 if gid >= 0 else gid for gid in view] for view in (a,b,c)]
+        write(self.off, [(other[0],other[1]), (other[1],other[2])])
+        self.assertEqual(self.result()["verdict"], "PASS")
+        for records, reason in (
+                ([(a,b)], "pacing_groups"),
+                ([(a[:-1],b), (b,c)], "group roster"),
+                ([(a,b), (b,c[:-1]+[-2])], "group roster"),
+                ([(a,b), (b,c[:-1]+[9])], "spectator"),
+                ([(a,b), (a,c)], "between reloads"),
+                ([(a,b), (b,[-1]+c[1:])], "probe changed")):
+            with self.subTest(reason=reason):
+                write(self.off, records)
+                row = self.result()["windows"]["reload_a"]
+                self.assertEqual((row["path_verdict"], row["timing_verdict"]), ("INVALID", "PASS"))
+                self.assertIn(reason, row["reason"])
+
+    def test_retirement_correlates_every_source_and_physical_release(self):
+        # Ten members move with one partial retained move followed by a paged
+        # final owner. An additional synchronous source is independently closed.
+        groups = dict(before=[7]*8+[8]*2+[11,-1], after=[9]*10+[11,-1])
+        phase = dict(phase="reload_b", start_us=1000, end_us=1600,
+                     reload=dict(wire_end_us=1250, refresh_settled_us=1450, settled_us=1600))
+        receipt = dict(phase="reload_b", operation_id=5, before=[990,100990,990], after=[1600,101600,1600], observed_us=1600)
+        def event(message, time, **fields):
+            return (message, 100000+time, fields)
+        src = dict(source_group=7, destination_group=9)
+        rows = [
+            event(checker.REGISTER, 1002, operation_id=5, kind="sighup"),
+            event(checker.BATCH, 1100, batch_id=5, groups=0, outcome="handoff"),
+            event(checker.ACK, 1101, operation_id=5, ordinal=1, before=4, batch_id=5, kind="clean"),
+            event(checker.DISPOSITION, 1150, batch_id=6, **src, members=3, source_remaining=5, mode="retained"),
+            event(checker.BATCH, 1151, batch_id=6, groups=1, outcome="committed"),
+            event(checker.ACK, 1152, operation_id=5, ordinal=2, before=5, batch_id=6, kind="authoritative"),
+            event(checker.DISPOSITION, 1200, batch_id=7, **src, members=5, source_remaining=0, mode="paged"),
+            event(checker.DISPOSITION, 1201, batch_id=7, source_group=8, destination_group=9,
+                  members=2, source_remaining=0, mode="synchronous"),
+            event(checker.BATCH, 1252, batch_id=7, groups=2, outcome="committed"),
+            event(checker.ACK, 1253, operation_id=5, ordinal=3, before=6, batch_id=7, kind="authoritative"),
+            event(checker.COMPLETE, 1260, operation_id=5, batches=3),
+            event(checker.SETTLE, 1270, operation_id=5, kind="sighup"),
+            event(checker.RELEASE, 1580, batch_id=7, source_group=7),
+        ]
+        actual = checker.reload_retirement(phase, receipt, groups, rows)
+        self.assertEqual(actual["batches"], [5,6,7])
+        self.assertEqual((actual["operation_id"], actual["moved_members"], actual["observed_us"]), (5,10,1600))
+        self.assertEqual([s[-1] for b in actual["path"] for s in b["sources"]], ["retained","paged","synchronous"])
+        for idx in range(len(rows)):
+            with self.subTest(missing=idx), self.assertRaises(ValueError):
+                checker.reload_retirement(phase, receipt, groups, rows[:idx]+rows[idx+1:])
+            with self.subTest(duplicate=idx), self.assertRaises(ValueError):
+                checker.reload_retirement(phase, receipt, groups, rows+[rows[idx]])
+        for idx, extra in ((0, dict(operation_id=6)), (1, dict(groups=1)), (2, dict(ordinal=2)),
+                           (2, dict(before=1)), (2, dict(kind="unknown")), (3, dict(source_remaining=1)),
+                           (3, dict(mode="paged")), (3, dict(mode="synchronous")), (6, dict(members=4)), (7, dict(destination_group=11)),
+                           (8, dict(outcome="deferred")), (8, dict(outcome="failed")),
+                           (8, dict(outcome="handoff")), (8, dict(outcome="empty")),
+                           (10, dict(batches=2)), (-1, dict(source_group=8))):
+            with self.subTest(broken=(idx,extra)), self.assertRaises(ValueError):
+                altered = rows.copy()
+                kind, stamp, fields = altered[idx]
+                altered[idx] = kind, stamp, fields | extra
+                checker.reload_retirement(phase, receipt, groups, altered)
+        for broken in (dict(operation_id=6), dict(observed_us=1589), dict(observed_us=1599),
+                       dict(after=[1390,101390,1390])):
+            with self.subTest(broken=broken), self.assertRaises(ValueError):
+                checker.reload_retirement(phase, receipt | broken, groups, rows)
+        # A second release for the same batch beyond the consumer's claimed end
+        # is evidence of ambiguous closure even when an in-bounds release exists.
+        with self.assertRaisesRegex(ValueError, "unbracketed source event"):
+            checker.reload_retirement(phase, receipt, groups, rows + [event(checker.RELEASE, 1650, batch_id=7, source_group=7)])
+
+    def write_retirements(self, cell, tail=False):
+        self.write(cell, cell == self.on)
+        log = cell / "reloadstall.log"
+        if tail:
+            lines = log.read_text().splitlines()
+            for idx, line in enumerate(lines):
+                if line.startswith("pacing_reload "):
+                    record = json.loads(line.partition(" ")[2])
+                    if record["phase"] == "reload_b":
+                        record.update(wire_end_us=140000, refresh_settled_us=150000)
+                        lines[idx] = "pacing_reload " + json.dumps(record)
+            log.write_text("\n".join(lines) + "\n")
+        with log.open("a") as out, (cell / "daemon.log").open("w") as daemon:
+            for i, w in enumerate(self.windows[1:3]):
+                start, end = w["start_us"], w["end_us"]
+                old, dest, op, batch = i+1, i+2, i+11, i+21
+                print("pacing_groups", json.dumps(dict(phase=w["phase"], before=[old]*10+[8,-1],
+                                                      after=[dest]*10+[8,-1])), file=out)
+                receipt = dict(phase=w["phase"], before=[start-1, start+99999, start-1],
+                               after=[end,end+100000,end], observed_us=end, operation_id=op)
+                print("pacing_retirement", json.dumps(receipt), file=out)
+                records = [
+                    (checker.REGISTER, dict(kind="sighup", operation_id=op)),
+                    (checker.DISPOSITION, dict(batch_id=batch, source_group=old, destination_group=dest,
+                                               source_remaining=0, members=10, mode="paged")),
+                    (checker.BATCH, dict(batch_id=batch, groups=1, outcome="committed")),
+                    (checker.ACK, dict(operation_id=op, ordinal=1, kind="clean", before=batch-1, batch_id=batch)),
+                    (checker.COMPLETE, dict(operation_id=op, batches=1)),
+                    (checker.SETTLE, dict(kind="sighup", operation_id=op)),
+                    (checker.RELEASE, dict(batch_id=batch, source_group=old)),
+                ]
+                for j,(message, fields) in enumerate(records):
+                    when = 250000 if tail and i == 0 and message == checker.RELEASE else start+2+j
+                    epoch = datetime(1970,1,1,tzinfo=timezone.utc) + timedelta(microseconds=100000+when)
+                    print(json.dumps(dict(timestamp=epoch.isoformat(), fields=fields | {"message":message})), file=daemon)
+
+    def test_slow_marker_in_paged_release_tail_fails_reload(self):
+        self.windows[1]["end_us"] += 120000
+        for w in self.windows[2:]:
+            w["start_us"] += 120000
+            w["end_us"] += 120000
+        self.samples.extend(dict(seq=i+1,sent_us=i*20000,arrived_us=i*20000+500,direct=True) for i in range(40,46))
+        self.summary.update(sent=46, arrived=46)
+        for s in self.samples[9:13]:
+            s["arrived_us"] = 240000  # 60 ms wait after wire and refresh, before OLD release.
+        for cell in (self.on, self.off):
+            self.write_retirements(cell, tail=True)
+        row = self.result()["windows"]["reload_b"]
+        wire = row["on"]["reload"]
+        self.assertEqual((wire["wire_end_us"], wire["refresh_settled_us"], row["on"]["retirement"]["observed_us"]),
+                         (140000, 150000, 290000))
+        self.assertEqual((row["path_verdict"], row["timing_verdict"], row["max_us"]), ("PASS", "FAIL", 60000))
+        stamps = [s["sent_us"] for s in self.samples]
+        early = checker.wait_result(self.samples, stamps, self.windows[1]["start_us"], wire["refresh_settled_us"])
+        self.assertEqual(early["max_us"], 500)
+
+    def test_both_reload_retirements_use_raw_daemon_epochs(self):
+        for cell in (self.on,self.off):
+            self.write_retirements(cell)
+        result = self.result()
+        self.assertEqual(result["verdict"], "PASS", result)
+        for i, phase in enumerate(("reload_b", "reload_a")):
+            self.assertEqual(result["windows"][phase]["off"]["retirement"]["operation_id"], 11+i)
+        log = self.off / "reloadstall.log"
+        original = log.read_text()
+        for changed in (original.replace('"operation_id": 12','"operation_id": 11'),
+                        original.replace('pacing_retirement ', 'ignore ')):
+            log.write_text(changed)
+            row = self.result()["windows"]["reload_a"]
+            self.assertEqual((row["timing_verdict"],row["max_us"]), ("INVALID",500))
+        log.write_text(original)
+        daemon = self.off / "daemon.log"
+        original = daemon.read_text()
+        sync = [line.replace('"mode": "paged"', '"mode": "synchronous"') for line in original.splitlines()
+                if checker.RELEASE not in line]
+        daemon.write_text("\n".join(sync))
+        row = self.result()["windows"]["reload_b"]
+        self.assertEqual((row["timing_verdict"], row["path_verdict"]), ("PASS", "INVALID"))
+        self.assertIn("retirement path", row["reason"])
+        for changed in (original.replace("+00:00", "+01:00"), original.replace("policy source retirement complete","unknown")):
+            daemon.write_text(changed)
+            self.assertEqual(self.result()["windows"]["reload_b"]["timing_verdict"], "INVALID")
+
     def test_reload_requires_full_refresh_and_window_through_settlement(self):
         path = self.off / "reloadstall.log"
         original = path.read_text().splitlines()
         idx = next(i for i,l in enumerate(original) if l.startswith("pacing_reload "))
         for key,bad in (("completed", 2), ("refresh_replies", 9), ("rib_eor_turns", 9), ("refresh_nlri", 98),
-                        ("wire_end_us", 0), ("settled_us", 1)):
+                        ("wire_end_us", 0), ("refresh_settled_us", 0), ("settled_us", 1)):
             lines = original.copy()
             row = json.loads(lines[idx].partition(" ")[2])
             row[key] = bad
