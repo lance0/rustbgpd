@@ -285,6 +285,7 @@ async fn establish_member(
     paced: bool,
     policy: bool,
     changes: Changes,
+    one_slot: bool,
 ) -> (PeerSession, TcpStream, usize, mpsc::Sender<PeerCommand>) {
     let mut config = initial_dump_config(None);
     let mut families = vec![UNICAST];
@@ -323,9 +324,7 @@ async fn establish_member(
         None,
         false,
     );
-    // A held page needs a one-slot writer. The one-turn reference drains its
-    // dump before the departure, so its withdrawals need no corrective resync.
-    if changes != Changes::None && (paced || changes != Changes::SourceDeparture) {
+    if one_slot {
         (session.outbound_tx, session.outbound_rx) = mpsc::channel(1);
     }
     let (client, wire) = connected_stream_pair().await;
@@ -390,8 +389,10 @@ async fn replay(paced: bool, policy: bool, changes: Changes) -> WireTrace {
     }
     manager.bench_seed_loc_rib(base);
     let actor = tokio::spawn(manager.run());
+    // The one-turn reference drains its dump before the departure.
+    let one_slot = changes != Changes::None && (paced || changes != Changes::SourceDeparture);
     let (mut session, mut wire, family_count, _commands) =
-        establish_member(&tx, paced, policy, changes).await;
+        establish_member(&tx, paced, policy, changes, one_slot).await;
     // Hold the first page's real operation latch across every change, even after its writer
     // has sent the routes and the loopback receiver has decoded them.
     let (mut frames, mut edits) = if changes == Changes::WithdrawThenReannounce {
@@ -545,3 +546,5 @@ async fn source_departure_mid_replay_matches_the_one_turn_table() {
     .await
     .expect("departure replay to finish");
 }
+
+mod lagged_recovery;
