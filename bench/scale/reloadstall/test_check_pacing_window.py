@@ -730,6 +730,32 @@ class PairedCells(unittest.TestCase):
                     epoch = datetime(1970,1,1,tzinfo=timezone.utc) + timedelta(microseconds=100000+when)
                     print(json.dumps(dict(timestamp=epoch.isoformat(), fields=fields | {"message":message})), file=daemon)
 
+    def test_reload_rejects_retained_old_source_after_all_members_moved(self):
+        self.assertEqual(self.result()["verdict"], "PASS")
+        # Both fleet rosters show all ten members moved. The actor reports a
+        # consistent partial move and keeps one OLD member instead of retiring.
+        for cell in (self.on, self.off):
+            log = cell / "daemon.log"
+            events = []
+            for line in log.read_text().splitlines():
+                event = json.loads(line)
+                fields = event["fields"]
+                if fields.get("batch_id") == 22:  # reload_a
+                    if fields["message"] == checker.DISPOSITION:
+                        fields.update(members=9, source_remaining=1, mode="retained")
+                    elif fields["message"] == checker.RELEASE:
+                        continue
+                events.append(json.dumps(event))
+            log.write_text("\n".join(events) + "\n")
+        result = self.result()
+        self.assertEqual(result["verdict"], "INVALID")
+        for phase, row in result["windows"].items():
+            if phase == "reload_a":
+                self.assertEqual(row["verdict"], "INVALID")
+                self.assertEqual(row["reason"], "on: incomplete OLD source retirement; off: incomplete OLD source retirement")
+            else:
+                self.assertEqual(row["verdict"], "PASS", phase)
+
     def test_slow_marker_in_paged_release_tail_fails_reload(self):
         self.windows[1]["end_us"] += 120000
         for w in self.windows[2:]:
