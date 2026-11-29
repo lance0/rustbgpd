@@ -77,8 +77,6 @@ pub use event::{EvpnRouteEvent, RouteEvent, RouteEventType};
 pub use fast_hash::AddrHasher;
 pub use loc_rib::LocRib;
 pub use manager::RibManager;
-#[cfg(feature = "bench-internals")]
-pub use manager::authoritative_reload_build_pages;
 pub use manager::{
     ConditionEntryStatus, ConditionalAdvertiseIf, ConditionalAdvertisement,
     ConditionalAdvertisementCapture, ConditionalAdvertisementSet, ConditionalAdvertisementStatus,
@@ -96,6 +94,8 @@ pub use manager::{
 };
 #[cfg(feature = "bench-internals")]
 pub use manager::{SourceDepartureProbe, SourceDepartureSnapshot};
+#[cfg(feature = "bench-internals")]
+pub use manager::{authoritative_reload_build_pages, source_retirement_policy_deferrals};
 #[cfg(feature = "bench-internals")]
 pub use orf::bench_orf_filter;
 pub use orr::{
