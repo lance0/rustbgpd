@@ -225,6 +225,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{mpsc, watch};
 
+mod pacing_windows;
 mod recovery_mass_dirty;
 mod update_wait;
 
@@ -1544,6 +1545,7 @@ struct Ctx {
     record_events: AtomicBool,
     /// `RELOADSTALL_UPDATE_WAIT=1`: the whole-run unrelated-UPDATE wait probe.
     wait_probe: Option<update_wait::WaitProbe>,
+    pacing: Option<pacing_windows::Fleet>,
 }
 
 /// Contiguous disjoint slices: the first remainder members receive one extra.
@@ -2163,7 +2165,11 @@ fn withdraw_msg(prefixes: &[Ipv4Prefix]) -> Message {
 
 /// Slice of the base table owned by stub `i`.
 fn own_slice(ctx: &Ctx, i: u32) -> Vec<Ipv4Prefix> {
-    let (lo, len) = member_slice(ctx.totals[0], ctx.n_peers, i);
+    let (lo, len) = if let Some(fleet) = &ctx.pacing {
+        fleet.slice(i)
+    } else {
+        member_slice(ctx.totals[0], ctx.n_peers, i)
+    };
     (lo..lo + len).map(base_prefix).collect()
 }
 
@@ -2282,6 +2288,7 @@ fn missing_family(open: &OpenMessage, required: &[(Afi, Safi)]) -> Option<(Afi, 
 #[derive(Clone, Copy, Default)]
 struct StubSocket {
     receive_buffer: Option<usize>,
+    require_extended: bool,
     /// Clamps the stub's own send segments (`TCP_MAXSEG`).
     segment_size: Option<u32>,
 }
@@ -2336,6 +2343,15 @@ async fn open_stub_stream(
                         // An un-negotiated family is fatal, not retryable:
                         // its delivery could never be observed, so the run
                         // must not pretend the session counts.
+                        if options.require_extended
+                            && !peer_open
+                                .capabilities
+                                .contains(&Capability::ExtendedMessage)
+                        {
+                            return Err(StubOpenError::Fatal(
+                                "extended interop source missing peer capability".into(),
+                            ));
+                        }
                         if let Some((afi, safi)) = missing_family(&peer_open, required) {
                             return Err(StubOpenError::Fatal(format!(
                                 "peer OPEN did not negotiate {afi:?}/{safi:?} (empty family)"
@@ -2485,18 +2501,26 @@ async fn establish_stub(ctx: Arc<Ctx>, i: u32, rejoin: bool) -> Result<(Stub, u3
         shared => shared,
     };
     let mut open = stub_open(i, open_asn, dualstack());
+    let extended = ctx.pacing.as_ref().is_some_and(|f| f.extended_source(i));
+    if extended {
+        open.capabilities.push(Capability::ExtendedMessage);
+    }
     if ctx.converged_rejoin {
         open.capabilities.push(rejoin_gr_capability(rejoin));
     }
     let bytes = encode_message(&Message::Open(open)).map_err(|e| format!("open encode: {e}"))?;
     let ka = encode_message(&Message::Keepalive).unwrap();
-    let (stream, open_sent, retries) = establish_stream_with_retry(
+    let (stream, open_sent, retries) = establish_stream_with_retry_and_receive_buffer(
         ctx.daemon,
         local,
         &bytes,
         &ka,
         CONNECT_WINDOW,
         required_families(dualstack()),
+        StubSocket {
+            require_extended: extended,
+            ..Default::default()
+        },
     )
     .await?;
     if rejoin {
@@ -2525,6 +2549,11 @@ fn rejoin_gr_capability(restart_state: bool) -> Capability {
 }
 
 fn start_stub(ctx: Arc<Ctx>, i: u32, stream: TcpStream, track_rejoin: bool) -> Stub {
+    let limit = if ctx.pacing.as_ref().is_some_and(|f| f.extended_source(i)) {
+        rustbgpd_wire::EXTENDED_MAX_MESSAGE_LEN
+    } else {
+        MAX_MESSAGE_LEN
+    };
     let (tx, mut tx_rx) = mpsc::channel::<Outbound>(256);
     let (mut reader, mut writer) = stream.into_split();
     let refreshes = Arc::new(Mutex::new(tokio::task::JoinSet::new()));
@@ -2542,7 +2571,7 @@ fn start_stub(ctx: Arc<Ctx>, i: u32, stream: TcpStream, track_rejoin: bool) -> S
                 tokio::select! {
                     Some(outbound) = tx_rx.recv() => {
                         let msg = outbound.message;
-                        let bytes = encode_message(&msg).map_err(|e| format!("encode: {e}"))?;
+                        let bytes = rustbgpd_wire::encode_message_with_limit(&msg, limit).map_err(|e| format!("encode: {e}"))?;
                         writer.write_all(&bytes).await.map_err(|e| format!("write: {e}"))?;
                         if let Some(replay) = outbound.replay {
                             let counts = refresh_accounting(&writer_ctx.obs[i as usize], replay.ipv6);
@@ -2638,7 +2667,7 @@ fn start_stub(ctx: Arc<Ctx>, i: u32, stream: TcpStream, track_rejoin: bool) -> S
                 if frame.len() < HEADER_LEN {
                     break;
                 }
-                let total = match peek_message_length(&frame, MAX_MESSAGE_LEN) {
+                let total = match peek_message_length(&frame, limit) {
                     Ok(Some(len)) => usize::from(len),
                     Ok(None) => break,
                     Err(error) => {
@@ -2654,7 +2683,7 @@ fn start_stub(ctx: Arc<Ctx>, i: u32, stream: TcpStream, track_rejoin: bool) -> S
                     break;
                 }
                 let mut mb = frame.split_to(total).freeze();
-                let msg = match decode_message(&mut mb, MAX_MESSAGE_LEN) {
+                let msg = match decode_message(&mut mb, limit) {
                     Ok(m) => m,
                     Err(error) => {
                         eprintln!("stub {i} failed to decode daemon message: {error}");
@@ -2697,6 +2726,16 @@ fn start_stub(ctx: Arc<Ctx>, i: u32, stream: TcpStream, track_rejoin: bool) -> S
                                     continue;
                                 }
                             }
+                        }
+                        if let Some(fleet) = &rctx.pacing {
+                            fleet.record_interop_frame(&nlri, total);
+                            if let Err(error) =
+                                fleet.observe(i, &nlri, &parsed.attributes, ipv4_eor, now_us(&rctx))
+                            {
+                                eprintln!("FAIL: pacing receiver {i}: {error}");
+                                std::process::exit(1);
+                            }
+                            continue;
                         }
                         let mut base = 0u32;
                         let mut other =
@@ -2930,7 +2969,12 @@ fn start_stub(ctx: Arc<Ctx>, i: u32, stream: TcpStream, track_rejoin: bool) -> S
                             }
                         }
                         refresh_tasks.spawn(async move {
-                            let messages = replay_messages(&rc, i, ipv6);
+                            let mut messages = replay_messages(&rc, i, ipv6);
+                            if rc.pacing.is_some() {
+                                // A FIFO end marker lets the controller wait for the RIB to
+                                // apply the replay, including identical route announcements.
+                                messages.push((withdraw_msg(&[]), 0));
+                            }
                             enqueue_replay(&tx, &rc.obs[i as usize], ipv6, messages).await;
                         });
                     }
@@ -4650,8 +4694,9 @@ fn main() {
             ),
         "--no-churn requires reloads=0, control_secs>0, daemon_pid>0, and no flapstorm, reload command, --convergence-only, or iBGP-RR mode"
     );
+    let pacing = pacing_windows::configured(n_peers, total_all);
     assert!(
-        no_churn_peer_count_allowed(n_peers, no_churn),
+        (pacing.is_some() && flapstorm.is_none()) || no_churn_peer_count_allowed(n_peers, no_churn),
         "n_peers must be at least 2 with --no-churn, otherwise at least {CHURNERS}"
     );
     assert!(
@@ -4709,8 +4754,12 @@ fn main() {
                 .parse::<u32>()
                 .expect("RELOADSTALL_IPV4_PREFIXES must be an unsigned integer")
         });
-    let totals = family_totals(total_all, n_peers, dualstack_enabled, ipv4_count)
-        .unwrap_or_else(|error| panic!("{error}"));
+    let totals = if let Some(fleet) = &pacing {
+        fleet.family_totals(dualstack_enabled, ipv4_count)
+    } else {
+        family_totals(total_all, n_peers, dualstack_enabled, ipv4_count)
+    }
+    .unwrap_or_else(|error| panic!("{error}"));
     let [total, total6] = totals;
     let per_peer = total / n_peers;
     if filter_count > 0 {
@@ -4845,7 +4894,9 @@ fn main() {
         .parse()
         .expect("RELOADSTALL_REJOIN_METRICS_ADDR must be a SocketAddr");
     let wait_probe = match std::env::var("RELOADSTALL_UPDATE_WAIT").as_deref() {
-        Err(_) | Ok("0") => None,
+        Err(_) | Ok("0") => pacing
+            .as_ref()
+            .map(|_| update_wait::WaitProbe::silent(n_peers)),
         Ok("1") if (flapstorm.is_some() || reloads > 0) && !convergence_only => {
             Some(update_wait::WaitProbe::new(n_peers))
         }
@@ -4884,7 +4935,24 @@ fn main() {
             churn_cycles: AtomicU64::new(0),
             record_events: AtomicBool::new(true),
             wait_probe,
+            pacing,
         });
+        if ctx.pacing.is_some() {
+            assert!(
+                native_sighup && !dualstack() && reloads == 2 && changed_peers == n_peers
+                    && pid > 0 && ctx.extras.iter().all(Vec::is_empty)
+                    && ibgp_rr.is_none() && trip_every == 0 && filter_count == 0
+                    && !converged_rejoin && !no_churn && stage_cmd.is_none()
+                    && evidence_dir.is_none() && pre_churn_evidence_dir.is_none()
+                    && !ALTERNATE_PREPEND.load(Ordering::Relaxed),
+                "pacing windows require two native full-change IPv4 reloads and disjoint inputs"
+            );
+            if let Err(error) = pacing_windows::run(&ctx, pid, [&policy_live, &policy_b, &policy_a], reload_metrics_addr.unwrap()).await {
+                eprintln!("FAIL: pacing windows: {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
         if let Some(probe) = ctx.wait_probe.as_ref() {
             println!(
                 "# update_wait source={} witness={} prefix={} interval_ms={}",
@@ -6141,6 +6209,7 @@ mod tests {
             churn_cycles: AtomicU64::new(0),
             record_events: AtomicBool::new(true),
             wait_probe: None,
+            pacing: None,
         })
     }
 
@@ -7586,6 +7655,7 @@ mod tests {
             churn_cycles: AtomicU64::new(0),
             record_events: AtomicBool::new(true),
             wait_probe: None,
+            pacing: None,
         };
         let mut extras = vec![Vec::new(); 12];
         extras[2] = vec![0, 3];
@@ -8862,6 +8932,7 @@ mod tests {
             churn_cycles: AtomicU64::new(0),
             record_events: AtomicBool::new(true),
             wait_probe: None,
+            pacing: None,
         };
         let push = |t_us, families| {
             ctx.obs[0].events.lock().unwrap().push(Event {
