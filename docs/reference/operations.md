@@ -2216,7 +2216,7 @@ routes that are exempt from the hold.
 | `source_changed` | A session or RPKI/ASPA snapshot the reload depends on changed |
 | `lag` | Ingest kept the reload behind for 64 turns, or rewound its scan 64 times. For `initial_replay` and `grouped_resync`, the replay rewound more than 8 times: churn overflowed its repair log, or dirty marks, forced refreshes or releases arrived faster than its rescan could finish |
 | `slot_busy` | Another paced build held the build slot. For `source_retirement`, the slot already held another table, so the old table was released inside the commit |
-| `clean_transition` | A clean policy transition was in progress. For `source_retirement`, the next destination preparation, clean reload or authoritative batch arrived while the old table was still being released, and finished the release in one turn first |
+| `clean_transition` | A clean policy transition was in progress. For `source_retirement`, an export-policy command (the next reload's preparation, a clean or authoritative batch, or a rollback restore) arrived while the old table was still being released, and finished the release in one turn before it ran |
 | `owed_row_cap` | The receiver fell behind the owed-row list cap during the job and was evicted to a whole-table resync; `bgp_rib_outbound_owing_fallback_total` counts the same eviction |
 
 An `initial_replay` that loses track of its member's changes is not counted

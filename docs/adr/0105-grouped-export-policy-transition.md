@@ -526,11 +526,19 @@ after queued updates and with the slot owner's existing starvation bound. A
 shape that owner cannot page (per-client-best, VPN or EVPN staging, denial or
 OTC residue) or an occupied slot keeps the synchronous retirement and counts
 `bgp_rib_paced_fallback_total{job="source_retirement"}` with cause
-`ineligible_shape` or `slot_busy`. A destination preparation, clean cohort or
-authoritative batch that arrives while a source is still retiring finishes it
-first, in its own turn, with cause `clean_transition`, rather than being
-refused the build slot or sent to a one-turn path. The one-turn authoritative
-batch keeps its synchronous retirement.
+`ineligible_shape` or `slot_busy`. Primary intake does not order commands
+behind a retiring transition source: no later writer can rebuild that table.
+It still orders them behind a pending writer or any other slot retirement, and
+a command never passes an older retained one. An export-policy command that
+reaches the actor while a source is still retiring (a destination preparation,
+clean cohort, authoritative or paced batch, or rollback restore) finishes the
+retirement first, in its own turn, with cause `clean_transition`. That turn
+costs at most what the fence used to, and the command is neither retained
+until the pages end nor refused the build slot. The one-turn authoritative
+batch keeps its synchronous retirement, because the batch's next cohort needs
+the build slot in the same turn. The paced reload build's completion also
+still retires its whole source in one turn, uncounted; that path is unchanged
+here.
 
 The destination's RFC 7947 control index is now built by the unfenced
 prestaged inventory walk whenever an rs-control peer is configured. From the
@@ -542,8 +550,11 @@ feed it exist only on per-client-best groups, which never take a prestaged
 inventory. The fenced take re-indexes exactly the logged keys and marks the
 index exact, so the first rs-control member installs it instead of indexing the
 whole table inside the commit. A later table or source-control write, a
-fallback after the take and any retirement of the prestage withdraw the mark,
-and the first member then builds the index in the fence as before.
+retirement of the prestage and any clear of the index withdraw the mark; a
+member's leave clears the index whenever no rs-control member remains, even
+when the cohort had none to consume the mark. The first rs-control member then
+builds the index in the fence as before. A fallback after the take discards
+the memberless destination with its index.
 
 ## Context
 
