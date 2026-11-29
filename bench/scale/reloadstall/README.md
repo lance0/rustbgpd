@@ -519,7 +519,7 @@ reloadstall <n_peers> <total_prefixes> <daemon_port> <daemon_pid> \
     [--converged-rejoin]
 ```
 
-- `n_peers` — stub sessions to establish (`total_prefixes` must divide evenly).
+- `n_peers` — stub sessions to establish. The default IPv4 workload requires evenly divisible source slices. Pacing windows accept at least four peers and distribute any remainder among the producers.
 - `total_prefixes` — base-table size; each stub owns `total/n_peers` /24s.
 - `daemon_port` / `daemon_pid` — the running daemon's listen port and PID (PID
   is used for SIGHUP and RSS sampling).

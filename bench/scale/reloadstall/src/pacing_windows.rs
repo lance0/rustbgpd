@@ -139,6 +139,17 @@ impl Fleet {
         }
     }
 
+    pub(super) fn family_totals(
+        &self,
+        dual: bool,
+        ipv4_override: Option<u32>,
+    ) -> Result<[u32; 2], &'static str> {
+        if dual || ipv4_override.is_some() {
+            return Err("pacing windows require IPv4 only with the full base table");
+        }
+        Ok([self.total, 0])
+    }
+
     pub(super) fn slice(&self, peer: u32) -> (u32, u32) {
         if peer == self.producers {
             (self.total, 0)
@@ -921,6 +932,17 @@ mod tests {
             None
         );
         assert!(finish_epoch(&line.replace("1001100", "null")).is_err());
+    }
+
+    #[test]
+    fn pacing_fleet_admits_ipv4_remainders_without_churn_peers() {
+        for (peers, rows) in [(10, 99), (4, 17)] {
+            let fleet = Fleet::new(peers, rows);
+            assert_eq!(fleet.family_totals(false, None), Ok([rows, 0]));
+            assert_eq!((0..peers).map(|p| fleet.slice(p).1).sum::<u32>(), rows);
+            assert!(fleet.family_totals(true, None).is_err());
+            assert!(fleet.family_totals(false, Some(rows)).is_err());
+        }
     }
 
     #[test]

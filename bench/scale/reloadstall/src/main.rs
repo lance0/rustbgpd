@@ -4694,8 +4694,9 @@ fn main() {
             ),
         "--no-churn requires reloads=0, control_secs>0, daemon_pid>0, and no flapstorm, reload command, --convergence-only, or iBGP-RR mode"
     );
+    let pacing = pacing_windows::configured(n_peers, total_all);
     assert!(
-        no_churn_peer_count_allowed(n_peers, no_churn),
+        (pacing.is_some() && flapstorm.is_none()) || no_churn_peer_count_allowed(n_peers, no_churn),
         "n_peers must be at least 2 with --no-churn, otherwise at least {CHURNERS}"
     );
     assert!(
@@ -4753,8 +4754,12 @@ fn main() {
                 .parse::<u32>()
                 .expect("RELOADSTALL_IPV4_PREFIXES must be an unsigned integer")
         });
-    let totals = family_totals(total_all, n_peers, dualstack_enabled, ipv4_count)
-        .unwrap_or_else(|error| panic!("{error}"));
+    let totals = if let Some(fleet) = &pacing {
+        fleet.family_totals(dualstack_enabled, ipv4_count)
+    } else {
+        family_totals(total_all, n_peers, dualstack_enabled, ipv4_count)
+    }
+    .unwrap_or_else(|error| panic!("{error}"));
     let [total, total6] = totals;
     let per_peer = total / n_peers;
     if filter_count > 0 {
@@ -4888,7 +4893,6 @@ fn main() {
         .unwrap_or("127.0.0.1:9179")
         .parse()
         .expect("RELOADSTALL_REJOIN_METRICS_ADDR must be a SocketAddr");
-    let pacing = pacing_windows::configured(n_peers, total_all);
     let wait_probe = match std::env::var("RELOADSTALL_UPDATE_WAIT").as_deref() {
         Err(_) | Ok("0") => pacing
             .as_ref()
