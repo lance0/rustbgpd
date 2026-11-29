@@ -68,6 +68,95 @@ def positive_reload_work(ownership, work, start, end):
     return result
 
 
+FIXED_INPUTS = {
+    "N_PEERS",
+    "TOTAL_PREFIXES",
+    "PORT",
+    "RELOADS",
+    "CONTROL_SECS",
+    "CHANGED_PEERS",
+    "FLAPSTORM",
+    "BIRD_THREADS",
+    "PROBE_PREFIXES",
+}
+TRAIN = "RELOADSTALL_UPDATE_WAIT"
+FAMILY = "RELOADSTALL_PACING_IPV6_PROBE"
+
+
+def fixture_inputs(cell, provenance, shape, afi, ticking):
+    """Compare matrix inputs or the actual reduced launcher arguments and workload environment."""
+    if provenance is not None:
+        inputs = dict(provenance["workload"]["inputs"])
+        require(
+            FIXED_INPUTS <= inputs.keys() and all(isinstance(v, str) for v in inputs.values()),
+            "incomplete matrix workload inputs",
+        )
+        generator = provenance["sources"]["generator"]["bench/scale/reloadstall/gen-scenario.py"]
+        generated = {k: v for k, v in inputs.items() if k.startswith(("GEN_", "RELOADSTALL_"))}
+    else:
+        launch = json.loads((cell / "probe-fixture.json").read_text())
+        generator = launch["generator_sha256"]
+        gen, driver = launch["generator_argv"], launch["driver_argv"]
+        require(
+            isinstance(gen, list)
+            and isinstance(driver, list)
+            and len(gen) in (3, 4)
+            and len(driver) in (9, 10)
+            and all(isinstance(v, str) and v for v in [*gen, *driver]),
+            "missing generator/driver argv",
+        )
+        require(
+            gen[0] == driver[0]
+            and gen[2] == driver[2]
+            and gen[3:] == driver[9:]
+            and driver[3].isdigit()
+            and int(driver[3]) > 0
+            and [Path(p) for p in driver[4:7]]
+            == [Path(gen[1]) / name for name in ("member.rpol", "gen-a.rpol", "gen-b.rpol")],
+            "generator and driver fixture arguments differ",
+        )
+        generated, driven = launch["generator_env"], launch["driver_env"]
+        for env in (generated, driven):
+            require(
+                isinstance(env, dict)
+                and all(
+                    k.startswith(("GEN_", "RELOADSTALL_")) and isinstance(v, str)
+                    for k, v in env.items()
+                ),
+                "invalid captured workload environment",
+            )
+        inputs = dict(
+            N_PEERS=gen[0],
+            TOTAL_PREFIXES=driver[1],
+            PORT=gen[2],
+            RELOADS=driver[7],
+            CONTROL_SECS=driver[8],
+            CHANGED_PEERS=gen[3] if len(gen) == 4 else "",
+            FLAPSTORM="",
+            BIRD_THREADS="",
+            PROBE_PREFIXES="",
+            **driven,
+        )
+    require(
+        isinstance(generator, str) and re.fullmatch("[0-9a-f]{64}", generator),
+        "missing generator identity",
+    )
+    require(
+        inputs["N_PEERS"] == str(shape["peers"])
+        and inputs["TOTAL_PREFIXES"] == str(shape["prefixes"])
+        and inputs[TRAIN] == str(int(ticking))
+        and inputs["RELOADSTALL_PACING_WINDOWS"] == "1"
+        and generated["GEN_UPDATE_WAIT"] == "1"
+        and all(env.get(FAMILY, "0") == str(int(afi == "ipv6")) for env in (inputs, generated)),
+        "fixture inputs disagree with configured family, train, or wire shape",
+    )
+    return {
+        "generator_sha256": generator,
+        "generator_inputs": {k: v for k, v in generated.items() if k not in (TRAIN, FAMILY)},
+        "workload_inputs": {k: v for k, v in inputs.items() if k not in (TRAIN, FAMILY)},
+    }
+
+
 def control_leg(cell, afi, ticking):
     identity = json.loads((cell / "probe-control.json").read_text())
     for key in ("daemon_sha256", "observer_sha256", "overlay_sha256"):
@@ -80,6 +169,7 @@ def control_leg(cell, afi, ticking):
         == hashlib.sha256(Path(__file__).with_name("probe-path.patch").read_bytes()).hexdigest(),
         "different observer overlay",
     )
+    provenance = None
     if (cell / "provenance.json").exists():
         provenance = json.loads((cell / "provenance.json").read_text())
         require(
@@ -305,6 +395,10 @@ def control_leg(cell, afi, ticking):
         overtakes=dict(seams),
     )
     try:
+        result["fixture"] = fixture_inputs(cell, provenance, shape, afi, ticking)
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        result["fixture_error"] = str(error)
+    try:
         result["registration"] = snapshot_delta(snapshots, start, end)
     except ValueError as error:
         result["registration_error"] = str(error)
@@ -335,7 +429,6 @@ def compare(ipv4_on, ipv4_off, ipv6_on, ipv6_off):
         require(not missing, "; ".join(missing))
         ipv4 = result["legs"]["ipv4_on"]
         ipv6 = result["legs"]["ipv6_on"]
-        silent = result["legs"]["ipv6_off"]
         for key in ("shape", "inventory", "identity"):
             require(
                 all(leg[key] == ipv4[key] for leg in result["legs"].values()),
@@ -351,19 +444,34 @@ def compare(ipv4_on, ipv4_off, ipv6_on, ipv6_off):
             == result["legs"][afi + "_off"]["fleet_work"]
             for afi in ("ipv4", "ipv6")
         }
-        divergent = (
-            branches(ipv4) != branches(ipv6) or not result["fleet_work_matches_silent"]["ipv6"]
+        divergent = branches(ipv4) != branches(ipv6) or not all(
+            result["fleet_work_matches_silent"].values()
         )
-        if "registration" in ipv6 and "registration" in silent:
-            divergent |= ipv6["registration"] != silent["registration"] or any(
-                ipv6["registration"][k] for k in ("marker_repairs", "marker_rewinds")
-            )
-        if "reloads" in ipv6 and "reloads" in silent:
-            divergent |= ipv6["reloads"] != silent["reloads"] or any(
-                w["path"] != "unchanged"
-                or any(w[k] for k in ("dirty_keys", "touched_rows", "changed_rows"))
-                for w in ipv6["reloads"].values()
-            )
+        for afi in ("ipv4", "ipv6"):
+            active, silent = (result["legs"][afi + arm] for arm in ("_on", "_off"))
+            if "registration" in active and "registration" in silent:
+                divergent |= active["registration"] != silent["registration"] or any(
+                    leg["registration"][k]
+                    for leg in (active, silent)
+                    for k in ("marker_repairs", "marker_rewinds")
+                )
+            if "reloads" in active and "reloads" in silent:
+                divergent |= active["reloads"] != silent["reloads"] or any(
+                    w["path"] != "unchanged"
+                    or any(w[k] for k in ("dirty_keys", "touched_rows", "changed_rows"))
+                    for leg in (active, silent)
+                    for w in leg["reloads"].values()
+                )
+        errors = [
+            f"{label}: {leg['fixture_error']}"
+            for label, leg in result["legs"].items()
+            if "fixture_error" in leg
+        ]
+        require(not errors, "; ".join(errors))
+        require(
+            all(leg["fixture"] == ipv4["fixture"] for leg in result["legs"].values()),
+            "four-control fixture mismatch",
+        )
         if divergent:
             result["path_comparison"] = "divergent"
         else:

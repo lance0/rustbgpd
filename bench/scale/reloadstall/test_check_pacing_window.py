@@ -249,6 +249,94 @@ class PairedCells(unittest.TestCase):
         self.assertEqual(result["path_comparison"], "divergent")
         self.assertEqual(result["fleet_work_matches_silent"], {"ipv4": True, "ipv6": False})
 
+    def test_four_legs_share_full_generator_and_driver_inputs(self):
+        refs = self.write_path_controls()
+        cells = (*refs, self.on, self.off)
+        for cell in cells:
+            path = cell / "provenance.json"
+            original = path.read_text()
+            for key, value in (
+                ("GEN_EXPORT_PEER_CONTEXT", "1"),
+                ("RELOADSTALL_EXPORT_PAIRS", "2"),
+                ("GEN_UPDATE_WAIT", "0"),
+                ("RELOADSTALL_UPDATE_WAIT", "bogus"),
+            ):
+                with self.subTest(arm=cell.name, key=key):
+                    record = json.loads(original)
+                    record["workload"]["inputs"][key] = value
+                    path.write_text(json.dumps(record))
+                    self.assertEqual(paths.compare(*cells)["path_comparison"], "unverified")
+            record = json.loads(original)
+            record["sources"]["generator"]["bench/scale/reloadstall/gen-scenario.py"] = "b" * 64
+            path.write_text(json.dumps(record))
+            self.assertEqual(paths.compare(*cells)["path_comparison"], "unverified")
+            path.write_text(original)
+
+    def test_bare_controls_require_launch_inputs(self):
+        refs = self.write_path_controls()
+        cells = (*refs, self.on, self.off)
+        for cell in cells:
+            p = cell / "provenance.json"
+            record = json.loads(p.read_text())
+            p.unlink()
+            self.assertEqual(paths.compare(*cells)["path_comparison"], "unverified")
+            inputs = record["workload"]["inputs"]
+            env = {k: v for k, v in inputs.items() if k.startswith(("GEN_", "RELOADSTALL_"))}
+            receipt = dict(
+                generator_sha256="a" * 64,
+                generator_env=env,
+                driver_env=env,
+                generator_argv=["10", "scenario", "1790"],
+                driver_argv=[
+                    "10",
+                    "99",
+                    "1790",
+                    "123",
+                    "scenario/member.rpol",
+                    "scenario/gen-a.rpol",
+                    "scenario/gen-b.rpol",
+                    "2",
+                    "30",
+                ],
+            )
+            (cell / "probe-fixture.json").write_text(json.dumps(receipt))
+            self.assertEqual(paths.compare(*cells)["path_comparison"], "matched")
+        p = refs[1] / "probe-fixture.json"
+        record = json.loads(p.read_text())
+        for field in ("generator_env", "driver_env"):
+            changed = {**record, field: dict(record[field], GEN_EXPORT_PEER_CONTEXT="1")}
+            p.write_text(json.dumps(changed))
+            self.assertEqual(paths.compare(*cells)["path_comparison"], "unverified")
+
+    def test_ipv4_reference_work_must_match_its_silent_leg(self):
+        active, silent = self.write_path_controls()
+        for file, before, after in (
+            ("reloadstall.log", '"departure_input_pages": 0', '"departure_input_pages": 2'),
+            ("daemon.log", '"repairs": 3', '"repairs": 4'),
+            ("daemon.log", '"marker_repairs": 0', '"marker_repairs": 1'),
+            ("daemon.log", '"dirty_keys": 0', '"dirty_keys": 1'),
+        ):
+            path = active / file
+            original = path.read_text()
+            with self.subTest(field=before):
+                changed = original.replace(before, after)
+                if "marker_repairs" in before:
+                    changed = "".join(
+                        line.replace(before, after) if '"repairs": 3' in line else line
+                        for line in original.splitlines(True)
+                    )
+                self.assertNotEqual(original, changed)
+                path.write_text(changed)
+                result = paths.compare(active, silent, self.on, self.off)
+                self.assertEqual(result["path_comparison"], "divergent")
+            path.write_text(original)
+        for cell in (active, silent):
+            path = cell / "daemon.log"
+            path.write_text(path.read_text().replace('"dirty_keys": 0', '"dirty_keys": 2'))
+        self.assertEqual(
+            paths.compare(active, silent, self.on, self.off)["path_comparison"], "divergent"
+        )
+
     def test_four_control_manifest_and_registration_bounds(self):
         refs = self.write_path_controls()
         cells = (*refs, self.on, self.off)

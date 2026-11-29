@@ -694,11 +694,25 @@ reloadstall <n_peers> <total_prefixes> <daemon_port> <daemon_pid> \
   and `RUST_LOG=info,pacing_control=info,rustbgpd_rib::clean_export_probe=debug`.
   Record the actual binary and overlay SHA-256 values in each directory's
   `probe-control.json` as `daemon_sha256`, `observer_sha256` and
-  `overlay_sha256`. Run
+  `overlay_sha256`. Matrix controls obtain the generator digest and the full
+  workload inputs from the cell's `provenance.json`. For a direct launch,
+  save `probe-fixture.json` in each cell while invoking the generator and
+  driver. Record the SHA-256 of the generator actually used as
+  `generator_sha256`, the positional arguments passed to each executable
+  (excluding the executable and script names) as string lists
+  `generator_argv` and `driver_argv`, and all `GEN_*` and `RELOADSTALL_*`
+  variables from each invocation as `generator_env` and `driver_env`. Use
+  the ordinary SIGHUP form and the three policy files in the generated
+  scenario directory. Use the same working-directory-relative paths for
+  workload environment values in all cells. Missing launch evidence leaves
+  the comparison unverified. The four cells must match on generator and
+  fixture inputs after checking their train-enable and probe-family flags. Run
   `python3 check_probe_path.py IPV4_ON IPV4_OFF IPV6_ON IPV6_OFF`.
   The comparison follows each marker through ingress credit, small-UPDATE
   dispatch, observed overtake and distribution. It also checks registration
   repairs and rewinds, native reload work, fleet inventories and marker exports.
+  Each family’s enabled arm must match its silent arm’s fleet, registration
+  and clean reload work.
   Missing or divergent path evidence leaves the IPv6 wait unqualified.
   The focused RIB test `one_row_wire_families_pass_the_same_receive_head`
   holds the pending input fixed to check eligibility for each family. It
