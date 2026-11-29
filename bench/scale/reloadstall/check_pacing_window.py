@@ -100,8 +100,48 @@ def load_leg(cell, probe, peers, prefixes, stable_denial, first_source_rows):
     return provenance, phases, samples, summaries, mem, compiler
 
 
+def departure_terminal(phase, receipts, daemon_log):
+    require(len(receipts) == 1, "missing or duplicate pacing_departure")
+    receipt = receipts[0]
+    require(receipt["peer"] == "127.1.0.1", "wrong departure peer")
+    anchors = [receipt[key] for key in ("before", "after")]
+    for anchor in anchors:
+        require(isinstance(anchor, list) and len(anchor) == 3
+                and all(type(t) is int and t >= 0 for t in anchor), "invalid departure clock sample")
+        lo, epoch, hi = anchor
+        require(lo <= hi <= lo + 100, "reversed or wide departure clock sample")
+    offset_lo = max(0, *(epoch - hi - 1 for lo, epoch, hi in anchors))
+    offset_hi = min(epoch - lo + 1 for lo, epoch, hi in anchors)
+    require(offset_lo <= offset_hi, "departure clock samples disagree")
+    start, end = integer(phase, "start_us"), integer(phase, "end_us")
+    wire = integer(receipt, "wire_end_us", start)
+    finish_epoch = integer(receipt, "finish_epoch_us")
+    finish = integer(receipt, "finish_us")
+    require(anchors[0][2] <= start <= wire <= anchors[1][0] and finish_epoch <= anchors[1][1],
+            "clock samples did not bracket wire and departure finish")
+    require(finish == finish_epoch - offset_lo and end == max(wire, finish), "wrong departure window end")
+    start_epoch, end_epoch = integer(receipt, "start_epoch_us"), integer(receipt, "end_epoch_us")
+    require(start_epoch == start + offset_lo and end_epoch == end + offset_hi
+            and start_epoch <= finish_epoch <= end_epoch, "wrong departure wall-clock bounds")
+
+    matches = []
+    with daemon_log.open() as handle:
+        for line in handle:
+            if "physical source departure setup poll" not in line:
+                continue
+            fields = json.loads(line)["fields"]
+            require(isinstance(fields, dict), "invalid daemon departure log fields")
+            if (fields.get("message") == "physical source departure setup poll"
+                    and fields.get("phase") == "finish" and fields.get("peer") == receipt["peer"]):
+                stamp = integer(fields, "end_epoch_us")
+                if start_epoch <= stamp <= end_epoch:
+                    matches.append(stamp)
+    require(matches == [finish_epoch], "expected exactly one matching daemon departure finish")
+    return receipt
+
+
 def read_log(path, probe, peers, prefixes, first_source_rows=0):
-    rows = {label: [] for label in ("pacing_shape", "pacing_pair", "pacing_reload", "pacing_window", "pacing_sample", "update_wait_summary", "pacing_lifetime")}
+    rows = {label: [] for label in ("pacing_shape", "pacing_pair", "pacing_reload", "pacing_departure", "pacing_window", "pacing_sample", "update_wait_summary", "pacing_lifetime")}
     with path.open() as handle:
         for line in handle:
             name, _, raw = line.partition(" ")
@@ -118,6 +158,13 @@ def read_log(path, probe, peers, prefixes, first_source_rows=0):
             "wrong source/witness pair, establishment, or EoR")
     phases = rows["pacing_window"]
     require(tuple(r["phase"] for r in phases) == PHASES, "missing, duplicated or out-of-order event")
+    departure = phases[-1]
+    departure["terminal"] = departure["terminal_error"] = None
+    if rows["pacing_departure"] or (peers, prefixes, first_source_rows) == (700, 400400, 200000):
+        try:
+            departure["terminal"] = departure_terminal(departure, rows["pacing_departure"], path.with_name("daemon.log"))
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            departure["terminal_error"] = str(error)
     reloads = rows["pacing_reload"]
     require([r["phase"] for r in reloads] == ["reload_b", "reload_a"], "missing, duplicated or unordered reload settlement")
     for phase, reload in zip((r for r in phases if r["phase"].startswith("reload_")), reloads, strict=True):
@@ -273,6 +320,10 @@ def grade_windows(on_windows, off_windows, samples, summary, peers, prefixes, st
             row.update(wait_result(samples, stamps, a["start_us"], a["end_us"]))
             require(row["sent_during"] > 0, "no marker sent during event")
             require(row["max_send_gap_us"] <= 40_000, "source missed the 40 ms cadence guard")
+            if phase == "departure":
+                for label, event in (("on", a), ("off", b)):
+                    row[label]["terminal"] = event.get("terminal")
+                    require(not event.get("terminal_error"), f"{label}: {event.get('terminal_error')}")
             if phase == "bulk":
                 require(all(results[name]["timing_verdict"] != "INVALID" for name in ("bulk_announce", "bulk_withdraw")),
                         "bulk subwindow has invalid timing evidence")

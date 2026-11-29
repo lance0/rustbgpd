@@ -172,6 +172,19 @@ class PairedCells(unittest.TestCase):
                 self.assertEqual((row["timing_verdict"], row["path_verdict"]), ("PASS", "INVALID"))
                 self.assertIn("roster", row["reason"])
 
+    def test_rejects_extra_fallback_series_on_both_legs(self):
+        self.assertEqual(len(checker.LABELS["fallbacks"]), 232)
+        for jobs in (checker.JOBS[:1], checker.JOBS):
+            with self.subTest(jobs=jobs):
+                windows = copy.deepcopy(self.windows)
+                for row in windows:
+                    row["fallbacks"].update({f"{job}/unexpected_cause": 0 for job in jobs})
+                self.write(self.on, True, windows)
+                self.write(self.off, False, windows)
+                row = self.result()["windows"]["departure"]
+                self.assertEqual((row["path_verdict"], row["timing_verdict"]), ("INVALID", "PASS"))
+                self.assertIn("roster", row["reason"])
+
     def test_exact_transition_counts(self):
         for i, count in ((0, 1), (1, 0), (1, 2)):
             with self.subTest(phase=self.windows[i]["phase"], count=count):
@@ -250,6 +263,57 @@ class PairedCells(unittest.TestCase):
         self.assertEqual(checker.workload(700, 400400, False)["departure"][1], 50)
         with self.assertRaisesRegex(ValueError, "200000"):
             checker.workload(700, 400400, False, 199999)
+
+    def test_terminal_departure_checks_calibration_and_daemon_finish(self):
+        phase = self.windows[-1]
+        receipt = dict(peer="127.1.0.1", before=[729980, 1729981, 729982], after=[770010, 1770012, 770013],
+                       wire_end_us=755000, finish_epoch_us=1769998, finish_us=770000,
+                       start_epoch_us=1729998, end_epoch_us=1770002)
+        path = self.on / "daemon.log"
+        def daemon_line(stamp, **changes):
+            fields = dict(message="physical source departure setup poll", phase="finish", peer=receipt["peer"],
+                          end_epoch_us=stamp)
+            return json.dumps({"fields": fields | changes}) + "\n"
+
+        finish = daemon_line(receipt["finish_epoch_us"])
+        path.write_text(finish + daemon_line(1729997) + daemon_line(1770003) + daemon_line(1769998, phase="scan")
+                        + daemon_line(1769998, peer="127.1.0.2"))
+        self.assertEqual(checker.departure_terminal(phase, [receipt], path), receipt)
+        # The wire can settle after the actor, including the exact boundary.
+        wire_last = dict(receipt, wire_end_us=770000, finish_epoch_us=1729998, finish_us=730000)
+        path.write_text(daemon_line(wire_last["finish_epoch_us"]))
+        self.assertEqual(checker.departure_terminal(phase, [wire_last], path), wire_last)
+        path.write_text(finish)
+        for defect in ({"peer": "127.1.0.2"}, {"before": [729980, 1729981, 729979]},
+                       {"before": [729800, 1729981, 729982]}, {"before": [-1, 1729981, 1]},
+                       {"before": [730010, 1730011, 730012]}, {"after": [760000, 1760000, 760000]},
+                       {"after": [770010, 1870012, 770013]}, {"wire_end_us": 770020}, {"finish_us": 769999},
+                       {"start_epoch_us": 1729999}, {"end_epoch_us": 1770003},
+                       {"finish_epoch_us": 1729997, "finish_us": 729999, "wire_end_us": 770000}):
+            with self.subTest(defect=defect), self.assertRaises(ValueError):
+                checker.departure_terminal(phase, [receipt | defect], path)
+        for logs in ("", finish*2, daemon_line(1769997), finish + daemon_line(1769997), daemon_line("1769998")):
+            with self.subTest(logs=logs), self.assertRaises(ValueError):
+                path.write_text(logs)
+                checker.departure_terminal(phase, [receipt], path)
+        for receipts in ([], [receipt, receipt]):
+            with self.assertRaisesRegex(ValueError, "pacing_departure"):
+                checker.departure_terminal(phase, receipts, path)
+
+    def test_departure_terminal_evidence_is_required_at_full_skew(self):
+        path = self.off / "reloadstall.log"
+        with path.open("a") as handle:
+            print("pacing_departure {}", file=handle)
+        row = self.result()["windows"]["departure"]
+        self.assertEqual((row["timing_verdict"], row["path_verdict"], row["max_us"]), ("INVALID", "PASS", 500))
+        self.assertIn("off:", row["reason"])
+
+        self.write(self.off, False)
+        log = path.read_text().replace('"peers": 10', '"peers": 700').replace('"prefixes": 99', '"prefixes": 400400')
+        log = log.replace('"first_source_rows": 11', '"first_source_rows": 200000')
+        path.write_text(log.replace('"source": 10', '"source": 700').replace('"witness": 11', '"witness": 701'))
+        windows, *_ = checker.read_log(path, False, 700, 400400, 200000)
+        self.assertIn("missing or duplicate pacing_departure", windows[-1]["terminal_error"])
 
     def test_skewed_departure_requires_independent_page_activation(self):
         self.windows[3]["source_rows"] = 93

@@ -702,7 +702,13 @@ reloadstall <n_peers> <total_prefixes> <daemon_port> <daemon_pid> \
   flap still closes 50 sources. Permanent departure closes only the first
   producer and checks the entire resulting inventory at all 699 survivors.
   The separate departure requires a positive source-departure input page
-  counter on both legs. Grade that pair with `--first-source-rows 200000`.
+  counter on both legs. The instrumented daemon must also log the physical
+  terminal source poll, including conflict-index disposal. The matrix passes
+  its JSON log to the harness for the full skewed cell. The end of that window
+  is the later of the last required withdrawal and the terminal poll for the
+  departing source. Before/after clock samples bound the conversion from
+  daemon Unix time to harness monotonic time. Grade the pair with
+  `--first-source-rows 200000`.
 
   Each reload ends when every member has its new export inventory, the peer
   manager has completed exactly one SIGHUP, and all members have answered

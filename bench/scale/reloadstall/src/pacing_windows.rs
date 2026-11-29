@@ -547,6 +547,120 @@ async fn send_rows(
     Ok(())
 }
 
+// Relate the witness monotonic clock to the daemon's Unix timestamps. Keep
+// both sides of each wall-clock read and use the latest admissible finish.
+#[derive(Clone, Copy)]
+struct ClockAnchor {
+    lo: u64,
+    epoch: u64,
+    hi: u64,
+}
+
+impl ClockAnchor {
+    fn read(ctx: &Ctx) -> Self {
+        let lo = now_us(ctx);
+        let epoch = u64::try_from(wall_us()).expect("epoch fits u64");
+        let hi = now_us(ctx);
+        Self { lo, epoch, hi }
+    }
+    fn offsets(self) -> Result<(u64, u64), String> {
+        if self.hi < self.lo || self.hi - self.lo > 100 || self.epoch <= self.hi {
+            return Err("imprecise clock calibration".into());
+        }
+        Ok((self.epoch - self.hi - 1, self.epoch - self.lo + 1))
+    }
+    fn json(self) -> String {
+        format!("[{},{},{}]", self.lo, self.epoch, self.hi)
+    }
+}
+
+fn clock_offsets(before: ClockAnchor, after: ClockAnchor) -> Result<(u64, u64), String> {
+    let (lo0, hi0) = before.offsets()?;
+    let (lo1, hi1) = after.offsets()?;
+    let lo = lo0.max(lo1);
+    let hi = hi0.min(hi1);
+    if lo > hi {
+        return Err("wall clock changed during departure".into());
+    }
+    Ok((lo, hi))
+}
+
+fn finish_epoch(line: &str) -> Result<Option<u64>, String> {
+    if json_raw_field(line, "message") != Some("\"physical source departure setup poll\"")
+        || json_raw_field(line, "phase") != Some("\"finish\"")
+        || json_raw_field(line, "peer") != Some("\"127.1.0.1\"")
+    {
+        return Ok(None);
+    }
+    json_raw_field(line, "end_epoch_us")
+        .and_then(|v| v.parse().ok())
+        .map(Some)
+        .ok_or_else(|| "terminal source poll lacks its epoch timestamp".into())
+}
+
+struct DepartureLog {
+    file: std::io::BufReader<std::fs::File>,
+    before: ClockAnchor,
+}
+
+impl DepartureLog {
+    fn open(ctx: &Ctx, fleet: &Fleet) -> Result<Option<Self>, String> {
+        use std::io::{Seek, SeekFrom};
+        if fleet.first_source == 0 {
+            return Ok(None);
+        }
+        let Some(path) = std::env::var_os("RELOADSTALL_DAEMON_LOG") else {
+            return if ctx.n_peers == 700 && fleet.total == 400_400 {
+                Err("full skewed departure requires its daemon log".into())
+            } else {
+                Ok(None)
+            };
+        };
+        let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+        Ok(Some(Self {
+            file: std::io::BufReader::new(file),
+            before: ClockAnchor::read(ctx),
+        }))
+    }
+
+    async fn finish(mut self, ctx: &Ctx, start: u64, wire_end: u64) -> Result<u64, String> {
+        use std::io::BufRead;
+        let deadline = Instant::now() + FIRST_OUTPUT_WINDOW;
+        let mut bytes = Vec::new();
+        let epoch = loop {
+            if Instant::now() >= deadline {
+                return Err("missing terminal poll for source zero".into());
+            }
+            self.file
+                .read_until(b'\n', &mut bytes)
+                .map_err(|e| e.to_string())?;
+            if bytes.last() == Some(&b'\n') {
+                let line = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+                if let Some(stamp) = finish_epoch(line)? {
+                    break stamp;
+                }
+                bytes.clear();
+            } else {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let after = ClockAnchor::read(ctx);
+        let (lo, hi) = clock_offsets(self.before, after)?;
+        let finish = epoch
+            .checked_sub(lo)
+            .ok_or("terminal poll clock predates observation")?;
+        let start_epoch = start + lo;
+        if epoch < start_epoch || epoch > after.epoch {
+            return Err("terminal poll outside departure".into());
+        }
+        let end = wire_end.max(finish);
+        let end_epoch = end + hi;
+        println!("pacing_departure {{\"peer\":\"127.1.0.1\",\"before\":{},\"after\":{},\"wire_end_us\":{wire_end},\"finish_epoch_us\":{epoch},\"finish_us\":{finish},\"start_epoch_us\":{start_epoch},\"end_epoch_us\":{end_epoch}}}",self.before.json(),after.json());
+        Ok(end)
+    }
+}
+
 pub(super) async fn run(
     ctx: &Arc<Ctx>,
     pid: i32,
@@ -733,10 +847,16 @@ pub(super) async fn run(
     let removed = fleet.slice(count).0;
     let survivors = n - count;
     let surviving_rows = u64::from(total - removed) * u64::from(survivors - 1);
+    let terminal = DepartureLog::open(ctx, fleet)?;
     let w = Window::open(ctx, pid, metrics, "departure").await?;
     fleet.withdrawn_base.store(removed, Ordering::Relaxed);
     close_sources(&mut slots, count).await;
-    let (seen, end) = ready(ctx, count..n).await?;
+    let (seen, wire_end) = ready(ctx, count..n).await?;
+    let end = if let Some(log) = terminal {
+        log.finish(ctx, w.start, wire_end).await?
+    } else {
+        wire_end
+    };
     w.close(
         ctx,
         end,
@@ -767,6 +887,41 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_and_terminal_source_proof() {
+        let a = ClockAnchor {
+            lo: 111,
+            epoch: 1000112,
+            hi: 114,
+        };
+        let b = ClockAnchor {
+            lo: 1900,
+            epoch: 1001901,
+            hi: 1902,
+        };
+        assert_eq!(clock_offsets(a, b).unwrap(), (999998, 1000002));
+        assert!(clock_offsets(
+            a,
+            ClockAnchor {
+                epoch: 1001920,
+                ..b
+            }
+        )
+        .is_err());
+        assert!(clock_offsets(a, ClockAnchor { hi: 2500, ..b }).is_err());
+        let line = r#"{"fields":{"message":"physical source departure setup poll","phase":"finish","peer":"127.1.0.1","end_epoch_us":1001100}}"#;
+        assert_eq!(finish_epoch(line).unwrap(), Some(1001100));
+        assert_eq!(
+            finish_epoch(&line.replace("127.1.0.1", "127.1.0.2")).unwrap(),
+            None
+        );
+        assert_eq!(
+            finish_epoch(&line.replace("finish", "input")).unwrap(),
+            None
+        );
+        assert!(finish_epoch(&line.replace("1001100", "null")).is_err());
+    }
 
     #[test]
     fn first_contributor_skew_keeps_receiver_and_split_horizon_exact() {
