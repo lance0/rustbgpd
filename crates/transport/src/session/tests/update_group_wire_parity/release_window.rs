@@ -110,6 +110,33 @@ async fn late_markers_run_before_a_younger_update_spends_its_credit() {
     run_release_window(true, true).await;
 }
 
+async fn queue_updates(
+    run: &mut Run,
+    queued_successor: bool,
+) -> (Arc<IngestBudget>, Arc<IngestBudget>) {
+    let budget = IngestBudget::new();
+    run.send(RibUpdate::SessionRoutes {
+        permit: budget.charge(2),
+        routes: Box::new(unicast_update(
+            C,
+            vec![tagged(LATER)],
+            vec![Prefix::V4(v4_prefix(OLD))],
+        )),
+    })
+    .await;
+
+    let younger = IngestBudget::new();
+    if queued_successor {
+        run.send(RibUpdate::SessionRoutes {
+            permit: younger.charge(1),
+            routes: Box::new(unicast_update(C, vec![tagged(LATER)], vec![])),
+        })
+        .await;
+    }
+
+    (budget, younger)
+}
+
 async fn run_release_window(overlap: bool, queued_successor: bool) {
     let waiter = PeerId::from_ipv4(A);
     let (mut run, manager) = Run::unstarted(false);
@@ -130,7 +157,6 @@ async fn run_release_window(overlap: bool, queued_successor: bool) {
     }
 
     let before = work_counts(&run.metrics);
-    let budget = IngestBudget::new();
     let eor = || RibUpdate::EndOfRib {
         peer: waiter,
         session_id: 1,
@@ -140,24 +166,7 @@ async fn run_release_window(overlap: bool, queued_successor: bool) {
     if overlap {
         run.send(eor()).await;
     }
-    run.send(RibUpdate::SessionRoutes {
-        permit: budget.charge(2),
-        routes: Box::new(unicast_update(
-            C,
-            vec![tagged(LATER)],
-            vec![Prefix::V4(v4_prefix(OLD))],
-        )),
-    })
-    .await;
-
-    let younger = IngestBudget::new();
-    if queued_successor {
-        run.send(RibUpdate::SessionRoutes {
-            permit: younger.charge(1),
-            routes: Box::new(unicast_update(C, vec![tagged(LATER)], vec![])),
-        })
-        .await;
-    }
+    let (budget, younger) = queue_updates(&mut run, queued_successor).await;
 
     if !overlap {
         tokio::select! {
