@@ -84,17 +84,26 @@ def check_update_wait(text, phase):
     return summary
 
 
-def pacing_decisions(address):
+def capture_terminal_metrics(address, dest):
+    """Save the engine's last pre-teardown scrape for the probe comparison."""
+    with urllib.request.urlopen(f"http://{address}/metrics", timeout=5) as response:
+        body = response.read()
+    (dest / "terminal-metrics.prom").write_bytes(body)
+    return body
+
+
+def pacing_decisions(text):
     """Nonzero paced-fallback (job, cause) and policy-transition outcome counts."""
-    with urllib.request.urlopen(f"http://{address}/metrics", timeout=5) as reply:
-        text = reply.read().decode()
     counts = {}
+    seen = set()
     for line in text.splitlines():
         if line.startswith(DECISIONS):
             match = DECISION.match(line)
             assert match, line
+            seen.add(match[1] + "{")
             if int(match[3]):
                 counts[f"{match[1]}{{{match[2]}}}"] = int(match[3])
+    assert seen == set(DECISIONS), f"incomplete terminal metrics: {seen}"
     return counts
 
 
@@ -152,23 +161,28 @@ def run_attempt(args, name, attempt, *, dualstack=False, rejected=False, injecte
                         str(scenario / "member.rpol")])
                 engine_log = dest / "reloadstall.log"
                 engine_log.touch()
-                if injected:
+                if not rejected or injected:
                     class MetricsFixture(http.server.BaseHTTPRequestHandler):
                         def log_message(self, *unused):
                             pass
 
                         def do_GET(self):
-                            # Synchronize on the actual barrier, never an elapsed-time guess.
-                            barrier_seen = BARRIER in engine_log.read_text()
-                            outcomes = dict(complete=0, known_partial=0,
-                                            rejected_no_effect=int(barrier_seen),
-                                            coalesced=0, task_failed=0)
-                            body = "".join(
-                                f'bgp_sighup_reload_outcomes_total{{outcome="{key}"}} {value}\n'
-                                for key, value in outcomes.items()).encode()
-                            with (dest / "injected-metrics.jsonl").open("a") as log:
-                                log.write(json.dumps({"receiver_barriers_complete": barrier_seen,
-                                                      "outcomes": outcomes}) + "\n")
+                            if injected:
+                                # Synchronize on the actual barrier, never an elapsed-time guess.
+                                barrier_seen = BARRIER in engine_log.read_text()
+                                outcomes = dict(complete=0, known_partial=0,
+                                                rejected_no_effect=int(barrier_seen),
+                                                coalesced=0, task_failed=0)
+                                body = "".join(
+                                    f'bgp_sighup_reload_outcomes_total{{outcome="{key}"}} {value}\n'
+                                    for key, value in outcomes.items()).encode()
+                                with (dest / "injected-metrics.jsonl").open("a") as log:
+                                    log.write(json.dumps({"receiver_barriers_complete": barrier_seen,
+                                                          "outcomes": outcomes}) + "\n")
+                            else:
+                                # Both engines scrape after receiver settlement with the fleet
+                                # still connected. Probe teardown is outside the compared work.
+                                body = capture_terminal_metrics(metrics_address, dest)
                             self.send_response(200)
                             self.send_header("Content-Length", str(len(body)))
                             self.end_headers()
@@ -177,7 +191,8 @@ def run_attempt(args, name, attempt, *, dualstack=False, rejected=False, injecte
                     fixture = http.server.HTTPServer(("127.0.0.1", 0), MetricsFixture)
                     thread = threading.Thread(target=fixture.serve_forever)
                     thread.start()
-                    env["RELOADSTALL_RELOAD_METRICS_ADDR"] = f"127.0.0.1:{fixture.server_port}"
+                    endpoint = "RELOADSTALL_HEAP_METRICS_ADDR" if flap else "RELOADSTALL_RELOAD_METRICS_ADDR"
+                    env[endpoint] = f"127.0.0.1:{fixture.server_port}"
                 engine_mode = ["0", "1", "12", "--flapstorm", "1", "--flap-rounds", "1"] if flap \
                     else ["2", "1", "12"]
                 with engine_log.open("w") as log:
@@ -219,7 +234,7 @@ def run_attempt(args, name, attempt, *, dualstack=False, rejected=False, injecte
                            "engine_exit": result.returncode, "assertions": "pass",
                            "metrics_injected_not_runtime_rollback": injected}
                 if not (rejected or injected):
-                    summary["pacing_decisions"] = pacing_decisions(metrics_address)
+                    summary["pacing_decisions"] = pacing_decisions((dest / "terminal-metrics.prom").read_text(encoding="utf-8"))
                 if probe:
                     waits = check_update_wait(text, "flap1_rejoin" if flap else "reload1")
                     summary["update_wait"] = {key: waits[key] for key in ("sent", "max_us", "p99_us")}

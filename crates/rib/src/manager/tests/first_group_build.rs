@@ -691,6 +691,7 @@ async fn last_waiter_down_retires_private_table_and_later_members_share_publishe
     assert!(canceled.is_empty());
     assert!(manager.grouped_member_of(peer).is_none());
     assert_eq!(manager.group_ribs.len(), before);
+    crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
 
     let mut founder = join(&mut manager, peer, 2, &DUAL);
     finish(&mut manager);
@@ -1583,6 +1584,14 @@ async fn session_end_of_a_peer_the_writer_does_not_name_applies_at_once() {
 async fn nested_prepare_owns_both_credits_until_the_founder_checks_its_source() {
     for source_closes in [false, true] {
         let (mut manager, primary, mut receivers) = cold_build_with_policy_members(2048, 1);
+        let source_changes = |manager: &RibManager| {
+            super::counter_metric_value(
+                &manager.metrics,
+                "bgp_rib_paced_fallback_total",
+                &[("job", "destination_prestage"), ("cause", "source_changed")],
+            )
+        };
+        let before = source_changes(&manager);
         let budget = crate::ingest_budget::IngestBudget::new();
         let wrap = |update| RibUpdate::SessionRoutes {
             permit: budget.charge(1),
@@ -1611,6 +1620,8 @@ async fn nested_prepare_owns_both_credits_until_the_founder_checks_its_source() 
         }
         commit_claimed_writer(&mut manager);
         assert_eq!(budget.unfinished(), 0);
+        let delta = source_changes(&manager) - before;
+        assert_eq!(delta, f64::from(u8::from(source_closes)));
         let result = prepared.try_recv().unwrap();
         if source_closes {
             assert!(result.unwrap_err().contains("source registration changed"));

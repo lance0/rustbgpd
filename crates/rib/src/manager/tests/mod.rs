@@ -520,7 +520,14 @@ fn ipv4_sendable() -> Vec<(Afi, Safi)> {
 /// session, so a test that sends them registers first, as
 /// transport does when the session reaches Established.
 fn registering_peer_up(peer: PeerId, session_id: u64) -> RibUpdate {
-    let (outbound_tx, _outbound_rx) = mpsc::channel(8);
+    registration_with_sender(peer, session_id, mpsc::channel(8).0)
+}
+
+pub(in crate::manager) fn registration_with_sender(
+    peer: PeerId,
+    session_id: u64,
+    outbound_tx: mpsc::Sender<OutboundRouteUpdate>,
+) -> RibUpdate {
     RibUpdate::PeerUp {
         supersedes: None,
         peer,

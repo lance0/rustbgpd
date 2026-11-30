@@ -330,7 +330,7 @@ async fn a_departure_inherits_the_elapsed_opportunity_from_a_clean_transition() 
     manager.query_rx = qr;
     let donor = peer_v4(Ipv4Addr::new(192, 0, 2, 42));
     assert_eq!(manager.current_session_id(donor), Some(0));
-    assert!(manager.large_source_departure(32));
+    assert!(manager.departure_fanout_refusal(32, true).is_none());
     let mut committed = super::update_groups::start_clean_transition(
         &mut manager,
         &peers,

@@ -281,6 +281,18 @@ fn check_ordered_cutoff(wire: &WireTrace, hot: Ipv4Prefix) {
     );
 }
 
+fn assert_terminal_ipv4_eor(wire: &WireTrace) {
+    let progress: BTreeMap<_, _> = wire
+        .events
+        .iter()
+        .map(|(key, events)| (key.clone(), events.len()))
+        .collect();
+    assert!(
+        wire.eors[&(1, 1)] == [progress],
+        "all rows and repairs before exactly one marker"
+    );
+}
+
 fn check_wire(
     wire: &mut WireTrace,
     paced: bool,
@@ -294,15 +306,7 @@ fn check_wire(
         wire.state.len(),
         usize::from(ROUTES) + 1 + usize::from(changes == Changes::WithdrawThenReannounce)
     );
-    let progress: BTreeMap<_, _> = wire
-        .events
-        .iter()
-        .map(|(key, events)| (key.clone(), events.len()))
-        .collect();
-    assert!(
-        wire.eors[&(1, 1)] == [progress],
-        "all rows and repairs before exactly one marker"
-    );
+    assert_terminal_ipv4_eor(wire);
     if changes == Changes::WithdrawThenReannounce {
         let (restored, equivalent) = edits.unwrap();
         check_restored(wire, restored, equivalent);
@@ -629,7 +633,7 @@ async fn ordered_cutoff_delivers_queued_exports_and_latest_replacement_before_eo
 async fn source_departure_mid_replay_matches_the_one_turn_table() {
     tokio::time::timeout(Duration::from_secs(90), async {
         let reference = Box::pin(replay(false, true, Changes::SourceDeparture)).await;
-        let mut candidate = Box::pin(replay(true, true, Changes::SourceDeparture)).await;
+        let candidate = Box::pin(replay(true, true, Changes::SourceDeparture)).await;
         assert!(
             candidate.state == reference.state,
             "final wire table differs from the one-turn reference"
@@ -646,10 +650,7 @@ async fn source_departure_mid_replay_matches_the_one_turn_table() {
             }
         }
         assert!(withdrawn > 0, "the first page carried departed rows");
-        assert_eq!(
-            candidate.eors.remove(&(1, 1)).map(|eors| eors.len()),
-            Some(1)
-        );
+        assert_terminal_ipv4_eor(&candidate);
     })
     .await
     .expect("departure replay to finish");

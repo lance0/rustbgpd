@@ -2116,7 +2116,10 @@ fn a_teardown_during_a_live_departure_stays_synchronous() {
     let (mut manager, _receivers) = private_receivers_with_unrelated_table();
     manager.handle_update(down(SOURCE));
     assert!(manager.source_departure.is_some());
-    assert!(!manager.large_source_departure(usize::MAX));
+    assert_eq!(
+        manager.departure_fanout_refusal(usize::MAX, true),
+        Some(crate::manager::initial_member_replay::PacedFallbackCause::SlotBusy)
+    );
     // The FIFO fences a second PeerDown. A direct call must neither replace
     // the live departure nor start a second one.
     manager.handle_update(down(OTHER));

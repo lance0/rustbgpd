@@ -600,7 +600,10 @@ fn per_client_best_churn_above_the_repair_limit_reconciles_in_pages() {
         }
         assert!(!paced.replaying(), "the reconcile did not finish");
         paced.read();
-        crate::manager::tests::assert_paced_fallbacks(&paced.manager.metrics, &[]);
+        crate::manager::tests::assert_paced_fallbacks(
+            &paced.manager.metrics,
+            &[("initial_replay", "scan_repair_limit", 1.0)],
+        );
         paced.assert_paced();
         assert_eq!(paced.table, reference(shape, &changes), "{shape:?}");
     }

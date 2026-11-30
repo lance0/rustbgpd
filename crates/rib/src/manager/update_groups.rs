@@ -4594,7 +4594,7 @@ impl RibManager {
             self.capture_group_admitted_keys(peer);
         }
         if self.dirty_peers.insert(peer) {
-            self.dirty_since.insert(peer, tokio::time::Instant::now());
+            self.dirty_since.insert(peer, super::DirtyEpisode::start());
             self.refresh_eor_retry(peer);
         }
         if let Some(gid) = self.grouped_member_of(peer)

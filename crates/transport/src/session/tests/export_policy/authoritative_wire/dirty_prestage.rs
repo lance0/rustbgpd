@@ -102,7 +102,7 @@ async fn write_rows(
         .unwrap();
 }
 
-async fn settle(primary: &mpsc::Sender<RibUpdate>, routes: usize) {
+pub(super) async fn settle(primary: &mpsc::Sender<RibUpdate>, routes: usize) {
     let (reply, count) = oneshot::channel();
     primary
         .send(RibUpdate::QueryLocRibCount { reply })
@@ -172,7 +172,12 @@ async fn phase(members: &mut [Member; 2], expected: [Event; 2]) -> Vec<Vec<u8>> 
     frames
 }
 
-async fn prepare(primary: &mpsc::Sender<RibUpdate>, exemplar: PeerId, target: u32, clean: bool) {
+pub(super) async fn prepare(
+    primary: &mpsc::Sender<RibUpdate>,
+    exemplar: PeerId,
+    target: u32,
+    clean: bool,
+) {
     if clean {
         let (reply, result) = oneshot::channel();
         primary
@@ -187,7 +192,12 @@ async fn prepare(primary: &mpsc::Sender<RibUpdate>, exemplar: PeerId, target: u3
     }
 }
 
-async fn replace(primary: &mpsc::Sender<RibUpdate>, peers: [PeerId; 2], target: u32, clean: bool) {
+pub(super) async fn replace(
+    primary: &mpsc::Sender<RibUpdate>,
+    peers: [PeerId; 2],
+    target: u32,
+    clean: bool,
+) {
     let replacements = peers
         .map(|peer| PeerExportPolicyReplacement {
             peer,

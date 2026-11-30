@@ -690,6 +690,21 @@ enum FullPassPath {
     Member,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirtyEpisode {
+    since: tokio::time::Instant,
+    counted_reconcile_refusal: bool,
+}
+
+impl DirtyEpisode {
+    fn start() -> Self {
+        Self {
+            since: tokio::time::Instant::now(),
+            counted_reconcile_refusal: false,
+        }
+    }
+}
+
 /// Central RIB manager that owns all Adj-RIB-In, Loc-RIB, and Adj-RIB-Out state.
 ///
 /// Runs as a single tokio task, receiving updates via an mpsc channel.
@@ -952,7 +967,7 @@ pub struct RibManager {
     dirty_peers: BTreeSet<PeerId>,
     /// When each peer's current dirty episode began. Written when a peer
     /// enters `dirty_peers`; meaningful only while it is still there.
-    dirty_since: HashMap<PeerId, tokio::time::Instant>,
+    dirty_since: HashMap<PeerId, DirtyEpisode>,
     /// Ring position of the dirty-resync round-robin: the last peer
     /// attempted. Selection resumes strictly after it (wrapping), so peers
     /// whose sends keep failing cannot monopolize every tick while
@@ -4827,7 +4842,7 @@ impl RibManager {
             oldest_pending_secs: self
                 .dirty_peers
                 .iter()
-                .filter_map(|peer| self.dirty_since.get(peer).copied())
+                .filter_map(|peer| self.dirty_since.get(peer).map(|episode| episode.since))
                 .chain(self.resync_reconciles().map(|(_, since)| since))
                 .map(|since| now.saturating_duration_since(since).as_secs())
                 .max()
@@ -5053,7 +5068,7 @@ impl RibManager {
             let withheld: Vec<PeerId> = self.dirty_peers.difference(&selected).copied().collect();
             // A withheld peer re-marked during this pass continues its
             // episode; keep its original start time.
-            let withheld_since: Vec<(PeerId, tokio::time::Instant)> = withheld
+            let withheld_since: Vec<_> = withheld
                 .iter()
                 .filter_map(|peer| self.dirty_since.get(peer).map(|since| (*peer, *since)))
                 .collect();
@@ -5073,10 +5088,21 @@ impl RibManager {
             let recovery = evicted || rebuilds.contains(&true);
             #[cfg(feature = "bench-internals")]
             self.bench_group_capture_resync_slice(last);
+            let previously_counted = self.one_turn_resync_owed(last)
+                || self
+                    .dirty_since
+                    .get(&last)
+                    .is_some_and(|episode| episode.counted_reconcile_refusal);
             let built = self.distribute_changes_without_stale_flush(recovery.then_some(last));
             let still_dirty = self.dirty_peers.contains(&last);
             if built || !still_dirty {
-                self.grouped_resync_ran(last, built, fallback);
+                self.grouped_resync_ran(last, built, fallback.filter(|_| !previously_counted));
+            }
+            if still_dirty
+                && (previously_counted || (built && fallback.is_some()))
+                && let Some(episode) = self.dirty_since.get_mut(&last)
+            {
+                episode.counted_reconcile_refusal = true;
             }
             if evicted && still_dirty {
                 self.owed_row_evicted.insert(last);
@@ -8788,7 +8814,8 @@ impl RibManager {
                         });
                         None
                     }
-                    distribution::CleanPolicyTransitionAdvance::Fallback(mut failed) => {
+                    distribution::CleanPolicyTransitionAdvance::Fallback(mut failed, cause) => {
+                        manager.note_paced_fallback(initial_member_replay::PacedJob::CleanTransition, cause, None);
                         let cleanup = failed.discard_uncommitted_transition(manager);
                         manager.record_policy_transition_poll(kind, started.elapsed());
                         let member_count = failed.member_count();

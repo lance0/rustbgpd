@@ -29,6 +29,7 @@ use super::helpers::{
     unicast_routes_equal, validate_route_aspa, validate_route_rpki, vpn_route_family,
     vpn_routes_equal_for_target,
 };
+use super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use super::update_groups::GroupMembership;
 #[cfg(test)]
 use super::update_groups::admitted_recovery::AdmittedKeyView;
@@ -390,14 +391,13 @@ impl OutboundCommitFailure {
     }
 
     /// The paced-job fallback cause for a page this failure stopped.
-    pub(in crate::manager) const fn paced_fallback_cause(
-        self,
-    ) -> super::initial_member_replay::PacedFallbackCause {
+    pub(in crate::manager) const fn paced_fallback_cause(self) -> PacedFallbackCause {
         match self {
-            Self::WriterUnavailable => {
-                super::initial_member_replay::PacedFallbackCause::WriterUnavailable
+            Self::WriterUnavailable => PacedFallbackCause::WriterUnavailable,
+            Self::Refused(OutboundCommitRefusal::OutboundCredit) => {
+                PacedFallbackCause::OutboundCredit
             }
-            Self::Refused(_) => super::initial_member_replay::PacedFallbackCause::CommitRefused,
+            Self::Refused(_) => PacedFallbackCause::CommitRefused,
         }
     }
 }
@@ -1479,7 +1479,7 @@ struct CleanPolicyTransitionProbe {
 pub(super) enum CleanPolicyTransitionAdvance {
     Continue(PendingCleanPolicyTransition),
     Committed(PendingCleanPolicyTransition),
-    Fallback(PendingCleanPolicyTransition),
+    Fallback(PendingCleanPolicyTransition, PacedFallbackCause),
 }
 
 #[derive(Clone, Copy)]
@@ -2724,6 +2724,11 @@ impl RibManager {
     /// inventory rejects the whole optimized plan there, before any
     /// member is moved or an envelope emitted.
     pub(super) fn clean_policy_transition_peer_ready(&self, peer: PeerId) -> bool {
+        self.clean_policy_member_refusal(peer).is_none()
+    }
+
+    fn clean_policy_member_refusal(&self, peer: PeerId) -> Option<PacedFallbackCause> {
+        use PacedFallbackCause as Cause;
         let sendable = self.peer_sendable_families.get(&peer);
         let no_selection_gate = sendable.is_some_and(|families| {
             families
@@ -2740,27 +2745,42 @@ impl RibManager {
             .grouped_member_of(peer)
             .and_then(|gid| self.group_ribs.get(&gid))
             .is_none_or(|group| !group.per_client_best);
-        self.shared_policy_transition_member_ready(peer)
-            && not_per_client_best_group
-            && no_selection_gate
-            && self.outbound_peers.contains_key(&peer)
-            && self.peer_export_encoders.contains_key(&peer)
-            && current_session.is_some()
-            && self
+        if !self.shared_policy_transition_member_ready(peer) || !not_per_client_best_group {
+            Some(Cause::IneligibleShape)
+        } else if !no_selection_gate {
+            Some(Cause::SelectionRelease)
+        } else if !self.outbound_peers.contains_key(&peer) {
+            Some(Cause::WriterUnavailable)
+        } else if !self.peer_export_encoders.contains_key(&peer) {
+            Some(Cause::ExactExport)
+        } else if current_session.is_none()
+            || self
                 .live_sessions
                 .get(&peer)
                 .and_then(|sessions| sessions.last())
-                .is_some_and(|session| Some(session.session_id) == current_session)
-            && !self.dirty_peers.contains(&peer)
-            && !self.force_outbound_peers.contains(&peer)
-            && !self.pending_regroup_baseline.contains_key(&peer)
-            && !self.pending_extra_withdraws.contains_key(&peer)
-            && !self.eor.owes_peer(peer)
-            && !self.pending_refresh.contains_key(&peer)
-            && !self.pending_otc_blocked.contains_key(&peer)
-            && !self.peer_unexportable.contains_key(&peer)
-            && !self.peer_orf_pending.contains_key(&peer)
-            && !self.peer_orf_filters.contains_key(&peer)
+                .is_none_or(|session| Some(session.session_id) != current_session)
+        {
+            Some(Cause::SourceChanged)
+        } else if self.dirty_peers.contains(&peer) {
+            Some(Cause::AlreadyDirty)
+        } else if self.force_outbound_peers.contains(&peer)
+            || self.pending_refresh.contains_key(&peer)
+        {
+            Some(Cause::ForcedResync)
+        } else if self.peer_orf_pending.contains_key(&peer)
+            || self.peer_orf_filters.contains_key(&peer)
+        {
+            Some(Cause::OrfPending)
+        } else if self.pending_regroup_baseline.contains_key(&peer)
+            || self.pending_extra_withdraws.contains_key(&peer)
+            || self.eor.owes_peer(peer)
+            || self.pending_otc_blocked.contains_key(&peer)
+            || self.peer_unexportable.contains_key(&peer)
+        {
+            Some(Cause::IneligibleShape)
+        } else {
+            None
+        }
     }
 
     /// Advance one bounded production step of the actor-owned transition.
@@ -2803,7 +2823,7 @@ impl RibManager {
             // Retain the phase until the fenced fallback cleanup retires its
             // buffers and releases every reserved outbound permit.
             pending.phase = Some(phase);
-            return CleanPolicyTransitionAdvance::Fallback(pending);
+            return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::Lag);
         }
         match phase {
             CleanPolicyTransitionPhase::Classify {
@@ -2813,7 +2833,7 @@ impl RibManager {
             } => {
                 if pending.replacements.len() < 2 {
                     pending.phase = Some(CleanPolicyTransitionPhase::Classify { cursor, seen, transition });
-                            return CleanPolicyTransitionAdvance::Fallback(pending);
+                    return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::IneligibleShape);
                 }
                 // Budgeted stride loop (see the probe phase below): fixed
                 // 8-member classification polls cost ~88 fenced polls at 700
@@ -2825,22 +2845,25 @@ impl RibManager {
                         .min(pending.replacements.len());
                     for replacement in &pending.replacements[cursor..end] {
                         checkpoint();
-                        if !seen.insert(replacement.peer)
-                            || !manager.clean_policy_transition_peer_ready(replacement.peer)
-                        {
+                        let refusal = if seen.insert(replacement.peer) {
+                            manager.clean_policy_member_refusal(replacement.peer)
+                        } else {
+                            Some(PacedFallbackCause::IneligibleShape)
+                        };
+                        if let Some(cause) = refusal {
                             pending.phase = Some(CleanPolicyTransitionPhase::Classify { cursor, seen, transition });
-                            return CleanPolicyTransitionAdvance::Fallback(pending);
+                            return CleanPolicyTransitionAdvance::Fallback(pending, cause);
                         }
                         let Some(pair) = manager.clean_policy_transition_destination(
                             replacement.peer,
                             replacement.export_policy.as_ref(),
                         ) else {
                             pending.phase = Some(CleanPolicyTransitionPhase::Classify { cursor, seen, transition });
-                            return CleanPolicyTransitionAdvance::Fallback(pending);
+                            return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::IneligibleShape);
                         };
                         if transition.is_some_and(|expected| expected != pair) {
                             pending.phase = Some(CleanPolicyTransitionPhase::Classify { cursor, seen, transition });
-                            return CleanPolicyTransitionAdvance::Fallback(pending);
+                            return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::GroupChanged);
                         }
                         transition = Some(pair);
                     }
@@ -2860,7 +2883,7 @@ impl RibManager {
                 } else {
                     let Some((source, destination)) = transition else {
                         pending.phase = Some(CleanPolicyTransitionPhase::Classify { cursor, seen, transition });
-                            return CleanPolicyTransitionAdvance::Fallback(pending);
+                        return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::IneligibleShape);
                     };
                     // The cohort's destination is now known: consume the
                     // completed-prestage record. A match hands ownership to
@@ -2903,7 +2926,7 @@ impl RibManager {
                         pending.phase = Some(CleanPolicyTransitionPhase::StageDestination {
                             source, destination, prefixes, cursor, memo,
                         });
-                        return CleanPolicyTransitionAdvance::Fallback(pending);
+                        return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::SlotBusy);
                     }
                     match manager.begin_policy_transition_group(
                         destination,
@@ -3022,15 +3045,16 @@ impl RibManager {
                         }
                         super::update_groups::PrestagedInventoryOutcome::Degraded => {
                             pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory { source, destination, keys, cursor, inventory });
-                            return CleanPolicyTransitionAdvance::Fallback(pending);
+                            return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::InventoryRejected);
                         }
-                        super::update_groups::PrestagedInventoryOutcome::Unusable => {
+                        super::update_groups::PrestagedInventoryOutcome::Unusable(cause) => {
                             let Some(snapshot) =
                                 manager.begin_clean_policy_transition_inventory(source, destination)
                             else {
                                 pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory { source, destination, keys, cursor, inventory });
-                                return CleanPolicyTransitionAdvance::Fallback(pending);
+                                return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::InventoryRejected);
                             };
+                            manager.note_paced_fallback(PacedJob::PolicyInventory, cause, None);
                             keys = Some(snapshot);
                             pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory {
                                 source,
@@ -3065,7 +3089,7 @@ impl RibManager {
                         .is_none()
                     {
                         pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory { source, destination, keys, cursor, inventory });
-                            return CleanPolicyTransitionAdvance::Fallback(pending);
+                        return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::InventoryRejected);
                     }
                     cursor = end;
                     if cursor == snapshot.len() || manager.poll_budget_spent(poll_start) {
@@ -3153,7 +3177,7 @@ impl RibManager {
                         if !cardinality_correct || results.iter().inspect(|_| checkpoint()).any(Result::is_err) {
                             active_probe = Some(probe);
                             pending.phase = Some(CleanPolicyTransitionPhase::ProbeAndPrepare { source, destination, inventory, cursor, probe_cache, prepared, active_probe, full_probe_count });
-                            return CleanPolicyTransitionAdvance::Fallback(pending);
+                            return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::ExactExport);
                         }
                         full_probe_count = full_probe_count.saturating_add(results.len());
                         probe.encoded_lengths.extend(
@@ -3186,18 +3210,18 @@ impl RibManager {
                         let peer = replacement.peer;
                         let Some(session_id) = manager.outbound_session_ids.get(&peer).copied() else {
                             pending.phase = Some(CleanPolicyTransitionPhase::ProbeAndPrepare { source, destination, inventory, cursor, probe_cache, prepared, active_probe, full_probe_count });
-                            return CleanPolicyTransitionAdvance::Fallback(pending);
+                            return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::SourceChanged);
                         };
                         let Some(sender) = manager.outbound_peers.get(&peer).cloned() else {
                             pending.phase = Some(CleanPolicyTransitionPhase::ProbeAndPrepare { source, destination, inventory, cursor, probe_cache, prepared, active_probe, full_probe_count });
-                            return CleanPolicyTransitionAdvance::Fallback(pending);
+                            return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::WriterUnavailable);
                         };
                         let permit = if inventory.announce.is_empty() {
                             None
                         } else {
                             let Ok(permit) = sender.clone().try_reserve_owned() else {
                                 pending.phase = Some(CleanPolicyTransitionPhase::ProbeAndPrepare { source, destination, inventory, cursor, probe_cache, prepared, active_probe, full_probe_count });
-                            return CleanPolicyTransitionAdvance::Fallback(pending);
+                                return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::WriterUnavailable);
                             };
                             Some(permit)
                         };
@@ -3215,16 +3239,17 @@ impl RibManager {
                         } else {
                             let Some(encoder) = manager.peer_export_encoders.get(&peer) else {
                                 pending.phase = Some(CleanPolicyTransitionPhase::ProbeAndPrepare { source, destination, inventory, cursor, probe_cache, prepared, active_probe, full_probe_count });
-                            return CleanPolicyTransitionAdvance::Fallback(pending);
+                                return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::ExactExport);
                             };
                             let snapshot = encoder.snapshot();
                             if snapshot.owner_id() != encoder.owner_id() {
                                 pending.phase = Some(CleanPolicyTransitionPhase::ProbeAndPrepare { source, destination, inventory, cursor, probe_cache, prepared, active_probe, full_probe_count });
-                            return CleanPolicyTransitionAdvance::Fallback(pending);
+                                return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::SourceChanged);
                             }
                             if probe_cache.prestaged_origin.is_some_and(|(origin, owner, generation)| {
                                 peer == origin && (snapshot.owner_id() != owner || snapshot.generation() != generation)
                             }) {
+                                manager.note_paced_fallback(PacedJob::PolicyInventory, PacedFallbackCause::ProofState, peer);
                                 probe_cache.retire_with(&mut || checkpoint());
                             }
                             let reuse = probe_cache.reuse_grouped_exact_export_maximum(
@@ -3245,7 +3270,7 @@ impl RibManager {
                             if let Some(maximum) = reuse {
                                 if maximum.is_err() {
                                     pending.phase = Some(CleanPolicyTransitionPhase::ProbeAndPrepare { source, destination, inventory, cursor, probe_cache, prepared, active_probe, full_probe_count });
-                            return CleanPolicyTransitionAdvance::Fallback(pending);
+                                    return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::ExactExport);
                                 }
                                 prepared.push(PreparedCleanPolicyTransitionPeer {
                                     peer,
@@ -3316,35 +3341,37 @@ impl RibManager {
                 prepared,
                 full_probe_count,
             } => {
-                let all_current = prepared.iter().inspect(|_| checkpoint()).all(|member| {
-                    manager.outbound_session_ids.get(&member.peer).copied() == Some(member.session_id)
-                        && manager.outbound_peers.get(&member.peer).is_some_and(|sender| {
-                            sender.same_channel(&member.sender) && !sender.is_closed()
+                let refusal = prepared.iter().inspect(|_| checkpoint()).find_map(|member| {
+                    if manager.outbound_session_ids.get(&member.peer).copied() != Some(member.session_id)
+                        || manager.live_sessions.get(&member.peer).and_then(|sessions| sessions.last())
+                            .is_none_or(|session| session.session_id != member.session_id)
+                    {
+                        return Some(PacedFallbackCause::SourceChanged);
+                    }
+                    if !manager.outbound_peers.get(&member.peer).is_some_and(|sender| {
+                        sender.same_channel(&member.sender) && !sender.is_closed()
+                    }) {
+                        return Some(PacedFallbackCause::WriterUnavailable);
+                    }
+                    if let Some(cause) = manager.clean_policy_member_refusal(member.peer) {
+                        return Some(cause);
+                    }
+                    if manager.clean_policy_transition_destination(member.peer, member.export_policy.as_ref()) != Some((source, destination)) {
+                        return Some(PacedFallbackCause::GroupChanged);
+                    }
+                    if member.snapshot.as_ref().is_some_and(|snapshot| {
+                        manager.peer_export_encoders.get(&member.peer).is_none_or(|encoder| {
+                            let current = encoder.snapshot();
+                            current.owner_id() != snapshot.owner_id() || current.generation() != snapshot.generation()
                         })
-                        && manager
-                            .live_sessions
-                            .get(&member.peer)
-                            .and_then(|sessions| sessions.last())
-                            .is_some_and(|session| session.session_id == member.session_id)
-                        && manager.clean_policy_transition_peer_ready(member.peer)
-                        && manager.clean_policy_transition_destination(
-                            member.peer,
-                            member.export_policy.as_ref(),
-                        ) == Some((source, destination))
-                        && member.snapshot.as_ref().is_none_or(|snapshot| {
-                            manager.peer_export_encoders
-                                .get(&member.peer)
-                                .is_some_and(|encoder| {
-                                    let current = encoder.snapshot();
-                                    current.owner_id() == snapshot.owner_id()
-                                        && current.generation() == snapshot.generation()
-                                })
-                        })
-                        && (inventory.announce.is_empty() == member.permit.is_none())
+                    }) {
+                        return Some(PacedFallbackCause::SourceChanged);
+                    }
+                    (inventory.announce.is_empty() != member.permit.is_none()).then_some(PacedFallbackCause::CommitRefused)
                 });
-                if !all_current {
+                if let Some(cause) = refusal {
                     pending.phase = Some(CleanPolicyTransitionPhase::Validate { source, destination, inventory, prepared, full_probe_count });
-                            return CleanPolicyTransitionAdvance::Fallback(pending);
+                    return CleanPolicyTransitionAdvance::Fallback(pending, cause);
                 }
                 debug!(
                     elapsed_ms = u64::try_from(pending.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -3513,7 +3540,8 @@ impl RibManager {
                     drop(done);
                     return true;
                 }
-                CleanPolicyTransitionAdvance::Fallback(mut failed) => {
+                CleanPolicyTransitionAdvance::Fallback(mut failed, cause) => {
+                    self.note_paced_fallback(PacedJob::CleanTransition, cause, None);
                     failed
                         .discard_uncommitted_transition(self)
                         .expect("benchmark fallback destination remains unowned");
@@ -6815,6 +6843,9 @@ impl RibManager {
                 return Some((reply, result, discard_prepared));
             }
             if let Some(mut prestage) = manager.pending_destination_prestage.take() {
+                if prestage.reply.as_ref().is_some_and(|reply| !reply.is_closed()) {
+                    manager.note_paced_fallback(PacedJob::DestinationPrestage, PacedFallbackCause::CleanTransition, prestage.peer);
+                }
                 manager.retire_prestaged_transition_inventory();
                 let _ = manager.discard_uncommitted_policy_transition_group(prestage.destination);
                 #[cfg(feature = "bench-internals")]
@@ -6830,6 +6861,15 @@ impl RibManager {
         });
         if let Some((reply, result, discard_prepared)) = terminal {
             if discard_prepared {
+                if let Some(walk) = &self.pending_destination_prestage
+                    && walk.reply.as_ref().is_some_and(|reply| !reply.is_closed())
+                {
+                    self.note_paced_fallback(
+                        PacedJob::DestinationPrestage,
+                        PacedFallbackCause::CleanTransition,
+                        walk.peer,
+                    );
+                }
                 self.discard_prepared_export_destination();
             }
             self.publish_export_roster();
@@ -7471,6 +7511,17 @@ impl RibManager {
         // A still-running destination preparation cannot be trusted
         // mid-walk (same guard as the cohort transition command).
         if let Some(mut prestage) = self.pending_destination_prestage.take() {
+            if prestage
+                .reply
+                .as_ref()
+                .is_some_and(|reply| !reply.is_closed())
+            {
+                self.note_paced_fallback(
+                    PacedJob::DestinationPrestage,
+                    PacedFallbackCause::SourceChanged,
+                    prestage.peer,
+                );
+            }
             let _ = self.discard_uncommitted_policy_transition_group(prestage.destination);
             #[cfg(feature = "bench-internals")]
             prestage.memo.record_replacement_capacities(self);
@@ -8610,6 +8661,11 @@ impl RibManager {
         if self.pending_clean_policy_transition.is_some()
             || self.pending_destination_prestage.is_some()
         {
+            self.note_paced_fallback(
+                PacedJob::DestinationPrestage,
+                PacedFallbackCause::SlotBusy,
+                peer,
+            );
             let _ = reply.send(Err(
                 "another policy transition or preparation is pending".to_string()
             ));
@@ -8619,6 +8675,11 @@ impl RibManager {
             let Some((source, destination)) =
                 manager.clean_policy_transition_destination(peer, export_policy)
             else {
+                manager.note_paced_fallback(
+                    PacedJob::DestinationPrestage,
+                    PacedFallbackCause::IneligibleShape,
+                    peer,
+                );
                 manager.reclaim_unused_update_group_policies();
                 return Some((
                     reply,
@@ -8638,6 +8699,11 @@ impl RibManager {
                     .get(&destination)
                     .is_none_or(|group| group.members.is_empty())
             {
+                manager.note_paced_fallback(
+                    PacedJob::DestinationPrestage,
+                    PacedFallbackCause::SlotBusy,
+                    peer,
+                );
                 manager.reclaim_unused_update_group_policies();
                 return Some((
                     reply,
@@ -8728,6 +8794,13 @@ impl RibManager {
             prestage.reply.take()
         });
         if let Some(reply) = reply {
+            if !reply.is_closed() {
+                self.note_paced_fallback(
+                    PacedJob::DestinationPrestage,
+                    PacedFallbackCause::GroupChanged,
+                    prestage.peer,
+                );
+            }
             let _ = reply.send(Err(
                 "prepared destination group adopted by a membership change; preparation discarded"
                     .to_string(),
@@ -8804,7 +8877,9 @@ impl RibManager {
             debug!(peer = %prestage.peer, destination = prestage.destination,
                 rewinds = self.loc_rib.registration_scan_rewinds(), cause = "lag",
                 "retiring displaced clean-policy discovery before the fenced retry");
+            let peer = prestage.peer;
             let reply = prestage.reply.take();
+            self.note_paced_fallback(PacedJob::DestinationPrestage, PacedFallbackCause::Lag, peer);
             self.discard_prepared_export_destination();
             if let Some(reply) = reply {
                 let _ = reply.send(Err(
@@ -8974,6 +9049,11 @@ impl RibManager {
                 };
                 cache.groups.insert(destination, vec![entry]);
             } else {
+                self.note_paced_fallback(
+                    PacedJob::PolicyInventory,
+                    PacedFallbackCause::ProofState,
+                    probe.peer,
+                );
                 probe.retire_with(&mut || self.replacement_checkpoint(false));
             }
             debug!(target: "rustbgpd_rib::clean_export_probe", valid, "clean policy transition prestaged probe validation");
@@ -9898,7 +9978,7 @@ impl RibManager {
             }
         }
         if self.dirty_peers.insert(peer) {
-            self.dirty_since.insert(peer, tokio::time::Instant::now());
+            self.dirty_since.insert(peer, super::DirtyEpisode::start());
         }
         self.refresh_eor_retry(peer);
         if let Some(gid) = self.grouped_member_of(peer)
@@ -11050,6 +11130,9 @@ impl RibManager {
                         && !self.outbound_operation_live(peer)
                         && self.unicast_pass_reaches(peer, best_changed, all_affected)
                     {
+                        let new_handoff = RELEASING
+                            && !self.dirty_peers.contains(&peer)
+                            && !self.force_outbound_peers.contains(&peer);
                         self.refuse_outbound_for_credit(peer);
                         self.defer_unsent_outbound_pass(
                             peer,
@@ -11057,6 +11140,17 @@ impl RibManager {
                             group_stage,
                             &mut deferred_groups,
                         );
+                        if new_handoff && self.dirty_peers.contains(&peer) {
+                            self.note_paced_fallback(
+                                if release_departure {
+                                    PacedJob::SourceDeparture
+                                } else {
+                                    PacedJob::ReleaseFanout
+                                },
+                                PacedFallbackCause::OutboundCredit,
+                                peer,
+                            );
+                        }
                         break 'member;
                     }
                     if resync_operation.is_none() && member_of.is_none() && !owing_unicast {
@@ -13267,7 +13361,7 @@ impl RibManager {
                         };
                         // A refusal can mark the member dirty before it
                         // returns, so read the handover state first.
-                        let handed_over = RELEASING
+                        let handed_over = (RELEASING || owing_streamed)
                             && (self.dirty_peers.contains(&peer)
                                 || self.force_outbound_peers.contains(&peer));
                         let commit = self
@@ -13406,21 +13500,29 @@ impl RibManager {
                                 // takes a pass's dirty path.
                                 drain.outcome = Some(Err(failure));
                             } else {
-                                if owing_streamed
-                                    && failure == super::outbound_credit::CREDIT_REFUSAL
-                                {
-                                    self.note_owing_credit_fallback();
-                                }
                                 warn!(%peer, reason = failure.as_str(), "outbound update not sent — marking dirty for resync");
-                                // A paced release or departure page hands a
-                                // member it could not send to the dirty resync.
-                                // One already dirty or forced was handed over
-                                // before, by whoever marked it.
-                                if RELEASING && !handed_over {
-                                    let job = if release_departure {
-                                        super::initial_member_replay::PacedJob::SourceDeparture
+                                self.defer_unsent_outbound_pass(
+                                    peer,
+                                    member_of,
+                                    group_stage,
+                                    &mut deferred_groups,
+                                );
+                                let owing_credit = super::outbound_owing::owes_refused_rows(
+                                    owing_streamed,
+                                    failure,
+                                );
+                                if (RELEASING || owing_credit)
+                                    && !handed_over
+                                    && self.dirty_peers.contains(&peer)
+                                {
+                                    // The private stream owns a refused gated envelope even if a
+                                    // release page drove the pass. Only one job hands it to resync.
+                                    let job = if owing_credit {
+                                        PacedJob::OwedRows
+                                    } else if release_departure {
+                                        PacedJob::SourceDeparture
                                     } else {
-                                        super::initial_member_replay::PacedJob::ReleaseFanout
+                                        PacedJob::ReleaseFanout
                                     };
                                     self.note_paced_fallback(
                                         job,
@@ -13428,12 +13530,6 @@ impl RibManager {
                                         peer,
                                     );
                                 }
-                                self.defer_unsent_outbound_pass(
-                                    peer,
-                                    member_of,
-                                    group_stage,
-                                    &mut deferred_groups,
-                                );
                             }
                         }
                     } else {

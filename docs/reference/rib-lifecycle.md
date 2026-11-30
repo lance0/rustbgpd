@@ -768,7 +768,7 @@ against what it holds.
   8 rewinds take one resync counted `lag`. Tests:
   [`grouped_resync.rs`](../../crates/rib/src/manager/tests/first_group_build/initial_member_replay/grouped_resync.rs).
 - Any other member is resent its table in one whole-table operation
-  outside the credit. When the live Loc-RIB has at least 10,000 routes,
+  outside the credit. When the live Loc-RIB or retained advertised proof has at least 10,000 entries,
   `bgp_rib_paced_fallback_total` counts these refusals under
   `grouped_resync`. Reasons include a shape whose initial table is not paged,
   a lost admitted-key proof, an outbound prefix limit, a regroup that still

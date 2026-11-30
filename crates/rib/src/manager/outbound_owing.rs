@@ -125,6 +125,7 @@ use tracing::debug;
 
 use super::RibManager;
 use super::distribution::OutboundCommitFailure;
+use super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use crate::PeerId;
 use crate::fast_hash::{FastMap, FastSet};
 use crate::outbound_credit::{CHUNK_ROWS, OutboundOperation, OutboundSlot};
@@ -2889,6 +2890,7 @@ impl RibManager {
 
     pub(super) fn cap_release_owed_peer(
         &mut self,
+        job: PacedJob,
         peer: PeerId,
         over: [Option<u64>; 2],
         floors: &mut CursorFloors,
@@ -2900,7 +2902,7 @@ impl RibManager {
                         .live_cursor(peer, owing, index)
                         .is_some_and(|at| at < cut)
                 {
-                    self.evict_owed_cursor(peer, OwedFamily::CURSORS[index]);
+                    self.evict_owed_cursor(job, peer, OwedFamily::CURSORS[index]);
                     self.collect_owed_floors(peer, floors);
                     return true;
                 }
@@ -2946,7 +2948,7 @@ impl RibManager {
             })
             .collect();
         for peer in behind {
-            self.evict_owed_cursor(peer, family);
+            self.evict_owed_cursor(PacedJob::OwedRows, peer, family);
         }
         self.trim_owed_rows();
         match list {
@@ -2958,20 +2960,24 @@ impl RibManager {
         }
     }
 
-    fn evict_owed_cursor(&mut self, peer: PeerId, family: OwedFamily) {
-        debug!(%peer, ?family, "owed-row list over its cap — receiver resyncs");
-        self.metrics.record_rib_outbound_owing_fallback();
-        // Only private rows can acquire a cursor. If its receiver is now a
-        // group member, dirtying it captures the group's table regardless
-        // of which list overflowed. Leave that capture to the tick.
-        if self.grouped_member_of(peer).is_some() {
-            self.owed_row_evicted.insert(peer);
+    fn evict_owed_cursor(&mut self, job: PacedJob, peer: PeerId, family: OwedFamily) {
+        if self.outbound_channel_gone(peer) {
+            self.owing_peers.remove(&peer);
+            drop(self.take_owing(peer));
+            self.drop_gone_dirty_peer(peer);
             return;
         }
-        self.owing_peers.remove(&peer);
-        drop(self.take_owing(peer));
-        if self.mark_outbound_dirty(peer) {
-            self.owed_row_evicted.insert(peer);
+        // A regrouped receiver must capture its group's table on the recovery tick.
+        if self.grouped_member_of(peer).is_none() {
+            self.owing_peers.remove(&peer);
+            drop(self.take_owing(peer));
+            if !self.mark_outbound_dirty(peer) {
+                return;
+            }
+        }
+        if self.owed_row_evicted.insert(peer) {
+            self.note_paced_fallback(job, PacedFallbackCause::OwedRowCap, peer);
+            debug!(%peer, ?family, "owed-row list over its cap — receiver resyncs");
         }
     }
 
@@ -3162,14 +3168,8 @@ impl RibManager {
     fn owing_fallback(&mut self, peer: PeerId, failure: OutboundCommitFailure) {
         debug!(%peer, reason = failure.as_str(), "owed keys cannot drain — peer resyncs");
         self.drop_peer_owing(peer);
-        self.metrics.record_rib_outbound_owing_fallback();
+        self.note_paced_fallback(PacedJob::OwedRows, failure.paced_fallback_cause(), peer);
         self.mark_outbound_dirty(peer);
-    }
-
-    /// Count a private ordinary batch refused for credit despite its gate
-    /// (it takes slice 1a's resync).
-    pub(super) fn note_owing_credit_fallback(&self) {
-        self.metrics.record_rib_outbound_owing_fallback();
     }
 
     /// Run `drain` through the distribution member body.
@@ -3742,11 +3742,17 @@ impl RibManager {
         bounded: bool,
         failure: OutboundCommitFailure,
     ) -> bool {
-        if bounded && failure == super::outbound_credit::CREDIT_REFUSAL {
-            self.note_owing_credit_fallback();
+        if owes_refused_rows(bounded, failure) {
+            self.note_paced_fallback(PacedJob::OwedRows, PacedFallbackCause::OutboundCredit, peer);
         }
         self.mark_dirty_after_family_send_failure(peer, failure)
     }
+}
+
+/// Whether [`RibManager::owing_send_failed`] counts `failure` as owed rows:
+/// a credit refusal of a credit-bounded pass. No other job counts it again.
+pub(super) fn owes_refused_rows(bounded: bool, failure: OutboundCommitFailure) -> bool {
+    bounded && failure == super::outbound_credit::CREDIT_REFUSAL
 }
 
 /// The budget a pass of `keys` keys, at most `rows_per_key` rows each, is
