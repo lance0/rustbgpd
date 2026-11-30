@@ -221,7 +221,8 @@ impl<V> PrefixPages<V> {
             if self.len == table.len() && table.len() < table.capacity() {
                 table.insert_unique(hash, (key, value), |(k, _)| {
                     #[cfg(test)]
-                    crate::test_support::RESERVED_PREFIX_REHASHES.update(|n| n + 1);
+                    crate::test_support::RESERVED_PREFIX_REHASHES
+                        .with(|count| count.update(|n| n + 1));
                     self.hasher.hash_one(k)
                 });
                 self.len += 1;
@@ -262,7 +263,7 @@ impl<V> PrefixPages<V> {
                 page.position[slot as usize] = 1;
                 page.rows.extend([row, (key, value)]);
                 #[cfg(test)]
-                crate::test_support::PREFIX_ROWS_MOVED.update(|n| n + 1);
+                crate::test_support::PREFIX_ROWS_MOVED.with(|count| count.update(|n| n + 1));
             }
             Leaf::Packed(page) => {
                 if page.occupied & bit != 0 {
@@ -276,8 +277,9 @@ impl<V> PrefixPages<V> {
                 page.rows.push((key, value));
                 page.occupied |= bit;
                 #[cfg(test)]
-                crate::test_support::PREFIX_ROWS_MOVED
-                    .update(|n| n + usize::from(old_addr != page.rows.as_ptr()) * old_len);
+                crate::test_support::PREFIX_ROWS_MOVED.with(|count| {
+                    count.update(|n| n + usize::from(old_addr != page.rows.as_ptr()) * old_len);
+                });
             }
             Leaf::Reserved(_) => unreachable!("only the explicit reservation is hash-backed"),
         }
@@ -319,13 +321,13 @@ impl<V> PrefixPages<V> {
                     page.position[address(*moved).1 as usize] =
                         u8::try_from(idx).expect("bounded prefix page");
                     #[cfg(test)]
-                    crate::test_support::PREFIX_ROWS_MOVED.update(|n| n + 1);
+                    crate::test_support::PREFIX_ROWS_MOVED.with(|count| count.update(|n| n + 1));
                 }
                 if page.rows.len() == 1 {
                     let remaining = page.rows.pop().expect("one remaining prefix");
                     *entry.get_mut() = Leaf::One(remaining);
                     #[cfg(test)]
-                    crate::test_support::PREFIX_ROWS_MOVED.update(|n| n + 1);
+                    crate::test_support::PREFIX_ROWS_MOVED.with(|count| count.update(|n| n + 1));
                 }
                 v
             }

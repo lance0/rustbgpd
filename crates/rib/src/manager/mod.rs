@@ -530,8 +530,9 @@ impl UnicastPrefixPeers {
             }
         }
         #[cfg(test)]
-        crate::test_support::ANNOUNCER_MOVES
-            .update(|n| n + crate::test_support::PREFIX_ROWS_MOVED.get() - before);
+        crate::test_support::ANNOUNCER_MOVES.with(|count| {
+            count.update(|n| n + crate::test_support::PREFIX_ROWS_MOVED.get() - before);
+        });
     }
 
     fn epochs(&self, prefix: &Prefix) -> impl Iterator<Item = AdjRibInEpoch> + '_ {
