@@ -200,6 +200,13 @@ mod tests {
 }
 
 thread_local! {
+    /// Hash callbacks on incumbents in the explicit unicast reservation.
+    pub(crate) static RESERVED_PREFIX_REHASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Existing payloads relocated during a compact prefix leaf mutation.
+    pub(crate) static PREFIX_ROWS_MOVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static ANNOUNCER_MOVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static WINNER_MOVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static DENIAL_REHASHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Existing entries hashed when a sharded map grows or splits.
     pub(crate) static REHASHED_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Initialized route-body slots exposed to relocation by slab growth.

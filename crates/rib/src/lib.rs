@@ -54,6 +54,7 @@ pub mod outbound_credit;
 pub mod peer_id;
 /// Family-split prefix-trie map backing the compact prefix-keyed RIB indexes.
 mod prefix_map;
+mod prefix_pages;
 /// Route and `FlowSpec` route data types.
 pub mod route;
 /// Slab storage for route bodies behind `u32` handles (LAN-335).

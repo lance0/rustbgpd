@@ -361,7 +361,7 @@ if needed. Any other session keeps its own Adj-RIB-Out.
   still inside a restart selection hold.
   [`first_group_build.rs`](../../crates/rib/src/manager/first_group_build.rs)
   then builds the table privately. Each turn visits at most 1,024 Loc-RIB
-  hash buckets or repairs at most 1,024 keys that changed behind the walk,
+  slots or repairs at most 1,024 keys that changed behind the walk,
   and route input takes the turns in between. The table is published only
   when complete, so no joiner sees part of it.
   - *Keys changed behind the walk.* They wait in a repair log of 4,096
@@ -508,10 +508,11 @@ holds under [Restart](#restart)).
   them join. A page none of whose keys a joiner holds goes to it as rows
   resolved once for all of them (keys that carry an RFC 7947 control
   community for the route server's ASN are still resolved per joiner). A
-  change to a row drops the resolved rows of the pages that hold its key,
-  not of the others. A
-  late joiner starts at the scan's position and completes when the scan
-  comes back around to it. Each joiner works through the log at its own
+  change to a row invalidates the cached rows of each page containing that
+  key. A late joiner starts at the oldest retained page when the log has
+  room for the next page. With a full log it starts at the current scan
+  position. Its first pass ends when the scan returns to its starting
+  position and all queued repairs have been delivered. Each joiner works through the log at its own
   writer's pace; one that falls 64 pages behind the newest, or whose scan
   overflows its 4,096 changed keys, leaves the shared scan and rescans on
   its own in pages (the reconcile above), so a stalled peer does not hold
@@ -952,7 +953,7 @@ changed sessions to the RIB, which moves them by one of three paths.
   at most one policy with up to two terms. A term can test an inline prefix,
   local preference, MED or RPKI state, or match unconditionally. It can deny
   the route or permit it with up to two literal standard-community additions.
-  Each construction page visits at most 1,024 Loc-RIB buckets and repair
+  Each construction page visits at most 1,024 Loc-RIB slots and repair
   keys combined. Other peers' UPDATEs can install under the old policy
   between pages. A retained session end still precedes later UPDATEs from
   that peer. Retained policy and family changes also keep their place ahead

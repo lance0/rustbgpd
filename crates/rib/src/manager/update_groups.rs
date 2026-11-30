@@ -994,7 +994,7 @@ impl GroupRibOut {
             vpn_tombstones: HashSet::new(),
             members: HashSet::new(),
             dirty_members: HashSet::new(),
-            policy_filtered: PolicyRows::default(),
+            policy_filtered: PolicyRows::Ordered(std::collections::BTreeMap::new()),
             single_best_denials: policy_rows::SingleBestDenials::default(),
             permit_policy_label,
             vpn_policy_denied: ShardedMap::default(),
@@ -2394,10 +2394,18 @@ impl GroupRibOut {
         }
         for (key, label) in current {
             checkpoint();
+            #[cfg(test)]
+            let previous_rehashes = crate::test_support::REHASHED_KEYS.get();
             let old = self
                 .policy_filtered
                 .get_or_default(key.prefix)
                 .insert((key.source_peer, key.path_id), label.clone());
+            #[cfg(test)]
+            crate::test_support::DENIAL_REHASHED.set(
+                crate::test_support::DENIAL_REHASHED.get()
+                    + crate::test_support::REHASHED_KEYS.get()
+                    - previous_rehashes,
+            );
             if !self.per_client_best {
                 if let Some(prior) = old {
                     self.single_best_denials.remove(key.source_peer, prior);
@@ -2407,6 +2415,13 @@ impl GroupRibOut {
             #[cfg(test)]
             super::slice_timing::record_work("group_denials_written", 1);
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::manager) fn denial_address(&self, key: &Prefix) -> Option<usize> {
+        self.policy_filtered
+            .get(key)
+            .map(|row| std::ptr::from_ref(row).addr())
     }
 
     /// Stored denials and fallback candidates that staging `prefix` replaces.

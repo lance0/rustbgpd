@@ -64,7 +64,7 @@ fn rehash_entry<K: std::hash::Hash, V>(entry: &(K, V)) -> u64 {
 /// mix, then the top log2(`N`) bits. The raw top bits are hashbrown's tag
 /// and the raw low bits its bucket index, so neither is used directly.
 #[inline]
-fn shard_of<const N: usize>(hash: u64) -> usize {
+pub(crate) fn shard_of<const N: usize>(hash: u64) -> usize {
     const {
         assert!(
             N.is_power_of_two() && N > 1,
@@ -269,6 +269,7 @@ impl<K: Eq + std::hash::Hash, V, const SPLIT: usize, const N: usize, const PRESI
 
     /// Whether the next `insert(key, ..)` can move existing entries in the
     /// given shard. A physical bucket cursor must rewind before that insert.
+    #[cfg(test)]
     pub(crate) fn insert_may_move_buckets(&self, key: &K, shard_index: usize) -> bool {
         let shard = match self {
             Self::One(one) => {
@@ -486,14 +487,14 @@ fn reserve_shard<K: std::hash::Hash, V>(
 
 /// Walks a [`ShardedMap`] shard by shard with an exact remaining count, so
 /// a collector reserves the whole map once instead of growing per shard.
-struct ShardIter<S, I> {
+pub(crate) struct ShardIter<S, I> {
     shards: S,
     current: Option<I>,
     remaining: usize,
 }
 
 impl<S, I> ShardIter<S, I> {
-    fn new(len: usize, shards: S) -> Self {
+    pub(crate) fn new(len: usize, shards: S) -> Self {
         Self {
             shards,
             current: None,

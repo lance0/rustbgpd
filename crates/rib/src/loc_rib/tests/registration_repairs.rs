@@ -274,7 +274,7 @@ fn ride_until(loc: &mut LocRib, id: u32, end: ScanBoundary) -> FastSet<Prefix> {
 // before it joined.
 #[test]
 fn a_cohort_scan_wraps_and_serves_a_late_joiner_one_whole_pass() {
-    // Enough rows for the table to have split into shards.
+    // Enough inventory for several discovery turns.
     let count = 3 * crate::fast_hash::SHARD_SPLIT_AT / 2;
     let mut loc = LocRib::new();
     let routes: Vec<_> = (0..u32::try_from(count).unwrap())
@@ -283,19 +283,16 @@ fn a_cohort_scan_wraps_and_serves_a_late_joiner_one_whole_pass() {
     for route in &routes {
         assert!(loc.recompute(route.prefix, [route].into_iter()));
     }
-    assert!(loc.routes.shards().len() > 1);
+    assert!(loc.routes.buckets() > REGISTRATION_PAGE_SIZE);
     let all: FastSet<_> = routes.iter().map(|route| route.prefix).collect();
     let buckets = || REGISTRATION_VISITS.with(|visits| visits.get().0);
-    let mut total = 0;
-    for shard in loc.routes.shards() {
-        total += shard.num_buckets();
-    }
+    let total = loc.routes.buckets();
 
     loc.start_cohort_replay_scan(7);
     let first = loc.cohort_replay_lap_end(7);
     let before = buckets();
     // The first rider is part of the way round when the late one joins,
-    // inside a shard.
+    // with more pages ahead of it.
     let mut early = FastSet::default();
     for _ in 0..3 {
         early.extend(loc.take_cohort_replay_page(7, true).keys);
@@ -326,156 +323,169 @@ fn a_cohort_scan_wraps_and_serves_a_late_joiner_one_whole_pass() {
     let ridden = buckets() - joined;
     assert!(
         (total..total + total / 4).contains(&ridden),
-        "a late joiner rides one pass and the rest of a shard: {ridden} of {total}"
+        "a late joiner rides one pass plus at most a partial page: {ridden} of {total}"
     );
     loc.stop_cohort_replay_scan(7);
     assert!(loc.registration_scans.is_none());
 }
 
-// Growth that rehashes the single table mid-pass rewinds the cohort's
-// cursor. A rider that joined inside the pass still sees every key before
-// the scan reaches its boundary, and each new key is queued as a repair.
+// A late rider needs all pre-existing pages, including pages appended after
+// the current lap opened. Mutations after enrollment belong to its repair log.
 #[test]
-fn a_rehash_mid_pass_leaves_a_late_joiner_no_missed_key() {
-    let count = 3 * REGISTRATION_PAGE_SIZE;
+fn a_late_rider_covers_new_pages_beyond_the_original_lap() {
+    const COUNT: u32 = 32_768;
     let mut loc = LocRib::new();
-    let routes: Vec<_> = (0..u32::try_from(8 * count).unwrap())
-        .map(registration_route)
-        .collect();
-    for route in &routes[..count] {
-        assert!(loc.recompute(route.prefix, [route].into_iter()));
+    for i in 0..COUNT {
+        let row = registration_route(i);
+        assert!(loc.recompute(row.prefix, [&row].into_iter()));
     }
     loc.start_cohort_replay_scan(1);
-    let first = loc.take_cohort_replay_page(1, true);
-    assert_eq!(first.bucket_visits, REGISTRATION_PAGE_SIZE);
+    let first = loc.cohort_replay_lap_end(1);
+    let mut early: FastSet<_> = loc
+        .take_cohort_replay_page(1, true)
+        .keys
+        .into_iter()
+        .collect();
+    let joined_shard = loc.cohort_scan(1).shard;
+    let added = (COUNT..COUNT + 64 * 1024)
+        .map(registration_route)
+        .find(|r| {
+            crate::fast_hash::shard_index(&crate::prefix_pages::page_key(r.prefix)) == joined_shard
+        })
+        .unwrap();
+    assert!(loc.recompute(added.prefix, [&added].into_iter()));
+    while loc.cohort_replay_repairs_pending(1) {
+        early.extend(loc.take_cohort_replay_page(1, false).keys);
+    }
+    let joined = REGISTRATION_VISITS.get().0;
+    let shard_rows = loc
+        .prefixes()
+        .filter(|p| {
+            crate::fast_hash::shard_index(&crate::prefix_pages::page_key(*p)) == joined_shard
+        })
+        .count();
     let late = loc.cohort_replay_lap_end(1);
-    let buckets = loc.routes.shards()[0].num_buckets();
-    let mut grown = count;
-    while loc.routes.shards()[0].num_buckets() == buckets && loc.routes.shards().len() == 1 {
-        let route = &routes[grown];
-        assert!(loc.recompute(route.prefix, [route].into_iter()));
-        grown += 1;
-    }
-    let mut seen = FastSet::default();
-    for _ in 0..10_000 {
-        if loc.cohort_replay_lap_reached(1, late) && !loc.cohort_replay_repairs_pending(1) {
-            break;
-        }
-        assert!(!loc.cohort_replay_overflowed(1));
-        seen.extend(loc.take_cohort_replay_page(1, true).keys);
-    }
-    let all: FastSet<_> = routes[..grown].iter().map(|route| route.prefix).collect();
+    let between = ride_until(&mut loc, 1, first);
+    early.extend(between.iter().copied());
+    let mut seen = between;
+    seen.extend(ride_until(&mut loc, 1, late));
+    let all: FastSet<_> = loc.prefixes().collect();
+    assert_eq!(early, all);
+    assert_eq!(seen, all);
+    let taken = REGISTRATION_VISITS.get().0 - joined;
+    assert!(
+        (all.len()..=all.len() + shard_rows + REGISTRATION_PAGE_SIZE).contains(&taken),
+        "rider revisited distant shards: {taken} visits, resident {}, current shard {shard_rows}",
+        all.len()
+    );
+}
+
+#[test]
+fn packed_leaf_growth_preserves_both_riders_and_queues_the_new_key() {
+    let (mut loc, target) = super::partial_registration_leaf();
+    loc.start_cohort_replay_scan(1);
+    let first = loc.cohort_replay_lap_end(1);
+    let mut early: FastSet<_> = loc
+        .take_cohort_replay_page(1, true)
+        .keys
+        .into_iter()
+        .collect();
+    let late = loc.cohort_replay_lap_end(1);
+    let row = registration_route(target + 7);
+    assert_eq!(loc.cohort_scan(1).bucket, 2);
+    assert!(loc.recompute(row.prefix, [&row].into_iter()));
+    assert_eq!(
+        loc.cohort_scan(1).bucket,
+        2,
+        "packed growth preserves the logical slot"
+    );
+    let between = ride_until(&mut loc, 1, first);
+    early.extend(between.iter().copied());
+    let mut seen = between;
+    seen.extend(ride_until(&mut loc, 1, late));
+    let all: FastSet<_> = loc.prefixes().collect();
+    assert_eq!(early, all);
     assert_eq!(seen, all);
 }
 
-// A shard that rehashes while the cohort's scan is inside it rewinds the
-// scan to that shard's first bucket. On a table split into shards, the
-// first rider and a late joiner whose pass ends at the next shard boundary
-// both pass the rehashed shard once, and both still see every key.
 #[test]
-fn a_rehash_of_the_shard_under_the_scan_rewinds_it_for_riders_that_pass_it_once() {
-    let count = 3 * crate::fast_hash::SHARD_SPLIT_AT / 2;
+fn late_enrollment_before_a_shards_first_visit_includes_a_previously_repaired_tail() {
     let mut loc = LocRib::new();
-    let routes: Vec<_> = (0..u32::try_from(4 * count).unwrap())
-        .map(registration_route)
-        .collect();
-    for route in &routes[..count] {
-        assert!(loc.recompute(route.prefix, [route].into_iter()));
-    }
-    assert!(loc.routes.shards().len() > 1);
-    let cursor = |loc: &LocRib| {
-        let scan = &loc.registration_scans.as_ref().unwrap().cohorts[&1];
-        (scan.shard, scan.bucket)
-    };
-    // What the first rider and the late joiner have seen.
-    let mut seen = [FastSet::default(), FastSet::default()];
-    let mut take = |loc: &mut LocRib, discover: bool, riders: std::ops::Range<usize>| {
-        let page = loc.take_cohort_replay_page(1, discover);
-        for rider in riders {
-            seen[rider].extend(page.keys.iter().copied());
-        }
-    };
-
-    loc.start_cohort_replay_scan(1);
-    let first = loc.cohort_replay_lap_end(1);
-    take(&mut loc, true, 0..1);
-    // The late rider joins inside shard 0: its pass ends at shard 1.
-    assert!(cursor(&loc).0 == 0 && cursor(&loc).1 != 0);
-    let late = loc.cohort_replay_lap_end(1);
-    assert_eq!(late, ScanBoundary { lap: 1, shard: 1 });
-    while cursor(&loc).0 < 2 || cursor(&loc).1 == 0 {
-        take(&mut loc, true, 0..2);
-    }
-    assert_eq!(cursor(&loc).0, 2, "the scan is not inside shard 2");
-
-    // Grow the table until shard 2 rehashes. Each new key is a repair.
-    let buckets = loc.routes.shards()[2].num_buckets();
-    let mut grown = count;
-    while loc.routes.shards()[2].num_buckets() == buckets {
-        let route = &routes[grown];
-        assert!(loc.recompute(route.prefix, [route].into_iter()));
-        grown += 1;
-        while loc.cohort_replay_repairs_pending(1) {
-            take(&mut loc, false, 0..2);
+    for shard in 0..3 {
+        let ids = (0..)
+            .map(|i| registration_route(i * 64))
+            .filter(|r| crate::fast_hash::shard_index(&r.prefix) == shard);
+        for row in ids.take(REGISTRATION_PAGE_SIZE) {
+            assert!(loc.recompute(row.prefix, [&row].into_iter()));
         }
     }
-    assert!(!loc.cohort_replay_overflowed(1));
-    assert_eq!(cursor(&loc).0, 2);
-
-    for (rider, end) in [first, late].into_iter().enumerate() {
-        for _ in 0..10_000 {
-            if loc.cohort_replay_lap_reached(1, end) && !loc.cohort_replay_repairs_pending(1) {
-                break;
-            }
-            take(&mut loc, true, rider..2);
-        }
-        assert!(loc.cohort_replay_lap_reached(1, end));
-    }
-    let all: FastSet<_> = routes[..grown].iter().map(|route| route.prefix).collect();
-    assert!(seen[0] == all, "the first rider missed keys");
-    assert!(seen[1] == all, "the late joiner missed keys");
+    loc.start_cohort_replay_scan(3);
+    let p = loc.take_cohort_replay_page(3, true);
+    assert_eq!(p.bucket_visits, REGISTRATION_PAGE_SIZE);
+    assert_eq!(loc.cohort_scan(3).shard, 1);
+    assert_eq!(loc.cohort_scan(3).page, None);
+    let tail = (100_000..200_000)
+        .map(|i| registration_route(i * 64))
+        .find(|r| crate::fast_hash::shard_index(&r.prefix) == 1)
+        .unwrap();
+    assert!(loc.recompute(tail.prefix, [&tail].into_iter()));
+    assert_eq!(loc.take_cohort_replay_page(3, false).keys, [tail.prefix]);
+    let end = loc.cohort_replay_lap_end(3);
+    let seen = ride_until(&mut loc, 3, end);
+    assert_eq!(seen, loc.prefixes().collect());
 }
 
-// The single table splits into shards while the cohort's scan is inside
-// it, which moves every key. The scan rewinds to the first bucket of shard
-// 0, so the rider that started the pass sees every key before its pass
-// ends. Without the rewind it would miss the keys of shard 0 that sat past
-// the cursor in the single table.
 #[test]
-fn a_split_under_the_scan_rewinds_it_for_the_rider_that_started_the_pass() {
-    let split = crate::fast_hash::SHARD_SPLIT_AT;
-    let count = split - 512;
-    let mut loc = LocRib::new();
-    let routes: Vec<_> = (0..u32::try_from(split + 512).unwrap())
-        .map(registration_route)
+fn recreated_partial_page_repairs_both_scans_and_preserves_sparse_ipv6() {
+    let (mut loc, target) = super::partial_registration_leaf();
+    let mut ipv6 = registration_route(0);
+    ipv6.prefix = Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(
+        "2001:db8:aaaa:bbbb::1".parse().unwrap(),
+        128,
+    ));
+    assert!(loc.recompute(ipv6.prefix, [&ipv6].into_iter()));
+    let member = crate::test_support::peer_v4(Ipv4Addr::LOCALHOST);
+    loc.start_registration_scan();
+    loc.start_member_replay_scan(member);
+    let mut founder: FastSet<_> = loc.take_registration_page().keys.into_iter().collect();
+    let mut rider: FastSet<_> = loc
+        .take_member_replay_page(member)
+        .keys
+        .into_iter()
         .collect();
-    for route in &routes[..count] {
-        assert!(loc.recompute(route.prefix, [route].into_iter()));
+    assert_eq!(founder, rider);
+    let partial = registration_route(target).prefix;
+    assert!(founder.contains(&partial));
+    for row in target..target + 7 {
+        assert!(loc.recompute(registration_route(row).prefix, std::iter::empty()));
     }
-    assert_eq!(loc.routes.shards().len(), 1);
-    loc.start_cohort_replay_scan(1);
-    let end = loc.cohort_replay_lap_end(1);
-    let mut seen = FastSet::default();
-    for _ in 0..8 {
-        seen.extend(loc.take_cohort_replay_page(1, true).keys);
+    for n in [target, target + 63] {
+        let row = registration_route(n);
+        assert!(loc.recompute(row.prefix, [&row].into_iter()));
     }
-    assert!(!seen.is_empty() && seen.len() < count);
-    for route in &routes[count..] {
-        assert!(loc.recompute(route.prefix, [route].into_iter()));
-    }
-    assert!(loc.routes.shards().len() > 1, "the table never split");
-    for _ in 0..10_000 {
-        if loc.cohort_replay_lap_reached(1, end) && !loc.cohort_replay_repairs_pending(1) {
-            break;
+    for _ in 0..16 {
+        for (keys, page) in [
+            (&mut founder, loc.take_registration_page()),
+            (&mut rider, loc.take_member_replay_page(member)),
+        ] {
+            assert!(page.bucket_visits + page.repairs <= REGISTRATION_PAGE_SIZE);
+            for key in page.keys {
+                if loc.get(&key).is_some() {
+                    keys.insert(key);
+                } else {
+                    keys.remove(&key);
+                }
+            }
         }
-        assert!(!loc.cohort_replay_overflowed(1));
-        seen.extend(loc.take_cohort_replay_page(1, true).keys);
+        if loc.registration_scan_status() == RegistrationScanStatus::Ready
+            && loc.member_replay_scan_status(member) == RegistrationScanStatus::Ready
+        {
+            let expected: FastSet<_> = loc.prefixes().collect();
+            assert!(expected.contains(&ipv6.prefix));
+            assert_eq!(founder, expected);
+            assert_eq!(rider, expected);
+            return;
+        }
     }
-    assert!(loc.cohort_replay_lap_reached(1, end));
-    let all: FastSet<_> = routes.iter().map(|route| route.prefix).collect();
-    assert!(
-        seen == all,
-        "the rider missed {} keys",
-        all.len() - seen.len()
-    );
+    panic!("scan failed to finish after recreating its partial page");
 }

@@ -2,8 +2,12 @@
 //!
 //! Stores the single best route per prefix, selected via `best_path_cmp`.
 
+#[cfg(test)]
+use crate::prefix_pages::page_key;
+use crate::prefix_pages::{PrefixPages, Region};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::ops::Bound;
 use std::time::SystemTime;
 
 use rustbgpd_wire::{Afi, AsPath, EvpnRouteKey, Origin, PathAttribute, Prefix};
@@ -72,12 +76,13 @@ impl RegistrationScans {
     }
 }
 
-/// A shard boundary of a circular scan: the scan has reached it once its
-/// cursor is at or past the start of `shard` in pass `lap`.
+/// A circular scan reaches this boundary when its lap and page cursor reach it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ScanBoundary {
     lap: u32,
     shard: usize,
+    page: Option<(Region, bool)>,
+    bucket: usize,
 }
 
 /// Changes behind the cursor include replacements and withdrawals, so callers
@@ -89,6 +94,8 @@ pub(crate) struct ScanBoundary {
 #[derive(Default)]
 struct RegistrationScan {
     shard: usize,
+    horizon: Option<Region>,
+    page: Option<(Region, bool)>,
     bucket: usize,
     discovery_finished: bool,
     // A cohort's scan wraps to its first bucket instead of finishing: the
@@ -105,31 +112,6 @@ struct RegistrationScan {
 }
 
 impl RegistrationScan {
-    fn before_write(
-        &mut self,
-        routes: &ShardedMap<Prefix, (Route, SystemTime)>,
-        prefix: Prefix,
-        previous: Option<&Route>,
-    ) {
-        self.rewind_before_insert(routes, prefix);
-        self.record(prefix, previous);
-    }
-
-    fn rewind_before_insert(
-        &mut self,
-        routes: &ShardedMap<Prefix, (Route, SystemTime)>,
-        prefix: Prefix,
-    ) {
-        if !self.discovery_finished
-            && self.bucket != 0
-            && routes.insert_may_move_buckets(&prefix, self.shard)
-        {
-            // A split of the original single table rewinds its only cursor, shard 0.
-            self.bucket = 0;
-            self.rewinds = self.rewinds.saturating_add(1);
-        }
-    }
-
     fn record(&mut self, key: Prefix, previous: Option<&Route>) {
         if self.overflow {
             return;
@@ -207,10 +189,10 @@ pub struct LocRib {
     /// `loc_rib_recompute/1` by ~14% (extra indirection + a second probe
     /// per hit) for only ~4 MiB of the ~19 MiB the Adj-RIB slab conversion
     /// saved at the 2p×100k profile shape.
-    routes: ShardedMap<Prefix, (Route, SystemTime)>,
+    routes: PrefixPages<(Route, SystemTime)>,
     registration_scans: Option<Box<RegistrationScans>>,
     /// Compact ordered prefix index for resumable listings and release walks.
-    /// The lookup-hot best-path table stays hash-backed; this second index
+    /// The selected-route pages use prefix length and network bits; this index
     /// adds ordered continuation without retaining per-walk snapshots.
     ///
     /// Maintained lazily: `recompute` only journals membership changes
@@ -314,7 +296,7 @@ impl LocRib {
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            routes: ShardedMap::with_capacity(capacity),
+            routes: PrefixPages::with_capacity(capacity),
             registration_scans: None,
             ordered_prefixes: FamilyPrefixMap::default(),
             // Pre-reserve the journal floor so recompute's membership note
@@ -371,19 +353,22 @@ impl LocRib {
             });
             if changed {
                 if let Some(scans) = &mut self.registration_scans {
-                    if scans.published_destination.is_some()
-                        && let Some(build) = &mut scans.build
-                    {
-                        build.rewind_before_insert(&self.routes, prefix);
-                    }
                     for scan in scans.repair_scans_mut() {
-                        scan.before_write(&self.routes, prefix, previous.map(|(route, _)| route));
+                        scan.record(prefix, previous.map(|(route, _)| route));
                     }
                 }
+                #[cfg(test)]
+                let previous_moves = crate::test_support::PREFIX_ROWS_MOVED.get();
                 let was_absent = self
                     .routes
                     .insert(prefix, (new_best, SystemTime::now()))
                     .is_none();
+                #[cfg(test)]
+                crate::test_support::WINNER_MOVES.set(
+                    crate::test_support::WINNER_MOVES.get()
+                        + crate::test_support::PREFIX_ROWS_MOVED.get()
+                        - previous_moves,
+                );
                 let v6 = matches!(prefix, Prefix::V6(_));
                 track(&mut self.second_family.unicast, v6, was_absent, false);
                 if was_absent {
@@ -412,7 +397,10 @@ impl LocRib {
     pub(crate) fn start_registration_scan(&mut self) {
         let scans = self.registration_scans.get_or_insert_with(Box::default);
         assert!(scans.build.is_none(), "one group build at a time");
-        scans.build = Some(RegistrationScan::default());
+        scans.build = Some(RegistrationScan {
+            horizon: self.routes.last_page(0),
+            ..RegistrationScan::default()
+        });
     }
 
     pub(crate) fn track_displaced_registration_winners(&mut self) {
@@ -556,7 +544,13 @@ impl LocRib {
 
     pub(crate) fn start_member_replay_scan(&mut self, peer: PeerId) {
         let scans = self.registration_scans.get_or_insert_with(Box::default);
-        let previous = scans.members.insert(peer, RegistrationScan::default());
+        let previous = scans.members.insert(
+            peer,
+            RegistrationScan {
+                horizon: self.routes.last_page(0),
+                ..RegistrationScan::default()
+            },
+        );
         assert!(previous.is_none(), "replay already registered");
     }
 
@@ -642,6 +636,7 @@ impl LocRib {
         let scans = self.registration_scans.get_or_insert_with(Box::default);
         let scan = RegistrationScan {
             lap: Some(0),
+            horizon: self.routes.last_page(0),
             ..RegistrationScan::default()
         };
         let previous = scans.cohorts.insert(id, scan);
@@ -662,25 +657,30 @@ impl LocRib {
             .expect("live cohort scan")
     }
 
-    /// Where a member joining cohort `id`'s scan now completes: the first
-    /// shard boundary at or after the cursor, one pass later. From here to
-    /// there the scan passes every shard whole at least once, so a rehash
-    /// that rewinds a shard's pass cannot split the member's view of it. A
-    /// member that joins inside a shard sees the rest of that shard twice.
-    ///
-    /// The bound on that rounding: at most one shard read again, which is
-    /// one extra pass of a table below 16,384 routes, still a single shard.
+    /// A rider sees the rest of this lap and the beginning of the next.
+    /// A stable starting shard ends at the rider's exact logical slot. If it
+    /// gained pages above its frozen cutoff before enrollment, the rider
+    /// revisits the rest of that shard to include them.
     pub(crate) fn cohort_replay_lap_end(&self, id: u32) -> ScanBoundary {
         let scan = self.cohort_scan(id);
         let lap = scan.lap.expect("circular scan") + 1;
-        let shard = scan.shard + usize::from(scan.bucket != 0);
-        if shard == self.routes.shards().len() {
-            ScanBoundary {
-                lap: lap + 1,
-                shard: 0,
-            }
-        } else {
-            ScanBoundary { lap, shard }
+        // Within a stable inventory a member can stop at its exact logical
+        // slot next lap. Only pre-enrollment pages beyond the frozen cutoff
+        // require the rider to cover the remainder of the current shard again.
+        if scan.page.is_some() && self.routes.last_page(scan.shard) > scan.horizon {
+            let next = scan.shard + 1;
+            return ScanBoundary {
+                lap: lap + u32::from(next == crate::fast_hash::SHARDS),
+                shard: next % crate::fast_hash::SHARDS,
+                page: None,
+                bucket: 0,
+            };
+        }
+        ScanBoundary {
+            lap,
+            shard: scan.shard,
+            page: scan.page,
+            bucket: scan.bucket,
         }
     }
 
@@ -690,6 +690,8 @@ impl LocRib {
         let cursor = ScanBoundary {
             lap: scan.lap.expect("circular scan"),
             shard: scan.shard,
+            page: scan.page,
+            bucket: scan.bucket,
         };
         cursor >= end
     }
@@ -746,7 +748,7 @@ impl LocRib {
     }
 
     fn take_scan_page(
-        routes: &ShardedMap<Prefix, (Route, SystemTime)>,
+        routes: &PrefixPages<(Route, SystemTime)>,
         scan: &mut RegistrationScan,
         skip_queued: bool,
         discover: bool,
@@ -788,39 +790,64 @@ impl LocRib {
             page.repairs = count;
             return page;
         }
-        let shards = routes.shards();
-        while let Some(shard) = shards.get(scan.shard) {
-            let end = shard.num_buckets();
-            let count = (end - scan.bucket).min(REGISTRATION_PAGE_SIZE - page.bucket_visits);
-            for index in scan.bucket..scan.bucket + count {
-                #[cfg(test)]
-                REGISTRATION_VISITS
-                    .with(|visits| visits.update(|(buckets, repairs)| (buckets + 1, repairs)));
-                if let Some((key, _)) = shard.get_bucket(index)
-                    && (!skip_queued || !scan.queued.contains(key))
-                {
-                    // A pending repair owns this winner for policy accounting
-                    // or delivery. The normal discovery page must not emit it first.
-                    page.keys.push(*key);
-                }
+        loop {
+            // At an exact page-budget boundary a shard may not yet have had a
+            // single visit. A new rider can enroll before the next physical poll.
+            if scan.page.is_none() {
+                scan.horizon = routes.last_page(scan.shard);
             }
-            page.bucket_visits += count;
-            scan.bucket += count;
-            if scan.bucket == end {
+            let bound = match scan.page {
+                None => Bound::Unbounded,
+                Some((key, false)) => Bound::Included(key),
+                Some((key, true)) => Bound::Excluded(key),
+            };
+            let Some((key, leaf)) = routes
+                .next_page(scan.shard, bound)
+                .filter(|(key, _)| Some(*key) <= scan.horizon)
+            else {
                 scan.shard += 1;
+                scan.page = None;
                 scan.bucket = 0;
-            }
+                if scan.shard == crate::fast_hash::SHARDS {
+                    if let Some(lap) = &mut scan.lap {
+                        *lap += 1;
+                        scan.shard = 0;
+                        scan.horizon = routes.last_page(0);
+                    } else {
+                        scan.discovery_finished = true;
+                    }
+                    break;
+                }
+                scan.horizon = routes.last_page(scan.shard);
+                continue;
+            };
             if page.bucket_visits == REGISTRATION_PAGE_SIZE {
                 break;
             }
-        }
-        if let Some(lap) = &mut scan.lap {
-            if scan.shard == shards.len() {
-                *lap += 1;
-                scan.shard = 0;
+            if scan.page != Some((key, false)) {
+                scan.page = Some((key, false));
+                scan.bucket = leaf.shard_start(scan.shard);
             }
-        } else {
-            scan.discovery_finished = scan.shard == shards.len();
+            let end = leaf.shard_end(scan.shard);
+            while scan.bucket < end
+                && page.bucket_visits < REGISTRATION_PAGE_SIZE
+                && let Some((next, row)) = leaf.visit(scan.bucket)
+            {
+                scan.bucket = next;
+                #[cfg(test)]
+                REGISTRATION_VISITS
+                    .with(|visits| visits.update(|(buckets, repairs)| (buckets + 1, repairs)));
+                page.bucket_visits += 1;
+                if let Some((prefix, _)) = row
+                    && (!skip_queued || !scan.queued.contains(prefix))
+                {
+                    page.keys.push(*prefix);
+                }
+            }
+            if scan.bucket == end || !leaf.has_remaining(scan.bucket) {
+                scan.page = Some((key, true));
+                scan.bucket = 0;
+            }
         }
         scan.repair_due = true;
         page
@@ -861,7 +888,7 @@ impl LocRib {
     fn sync_ordered_index(&mut self) {
         if self.ordered_rebuild {
             self.ordered_prefixes.clear();
-            for prefix in self.routes.keys() {
+            for prefix in self.routes.entries().map(|(k, _)| k) {
                 self.ordered_prefixes.entry_or_default(*prefix);
             }
             self.ordered_rebuild = false;
@@ -884,19 +911,19 @@ impl LocRib {
 
     /// Iterate over all best routes.
     pub fn iter(&self) -> impl Iterator<Item = &Route> {
-        self.routes.values().map(|(route, _)| route)
+        self.routes.entries().map(|(_, (route, _))| route)
     }
 
     /// Every prefix with a unicast best route, each exactly once (the
     /// table's own keys).
     #[cfg(test)]
     pub(crate) fn prefixes(&self) -> impl ExactSizeIterator<Item = Prefix> + '_ {
-        self.routes.keys().copied()
+        self.routes.entries().map(|(k, _)| k).copied()
     }
 
     /// Iterate best routes in route-query identity order, excluding rows at
     /// or before `after`. There is one best per prefix, so the compact prefix
-    /// index supplies the full ordering and the hash map remains authoritative
+    /// index supplies the full ordering and the prefix pages remain authoritative
     /// for route bodies.
     ///
     /// Takes `&mut self` to fold journaled membership changes into the
@@ -1064,8 +1091,7 @@ impl LocRib {
 
     /// Return the closest installed ancestor of `query` and its selected route.
     ///
-    /// The lookup-hot Loc-RIB deliberately stays hash-backed, so a point LPM
-    /// query walks canonical ancestors from most to least specific. This is
+    /// A point LPM query walks canonical ancestors from most to least specific. This is
     /// bounded to 33 probes for IPv4 and 129 for IPv6 and adds no hot-path
     /// index maintenance.
     #[must_use]
@@ -2570,19 +2596,19 @@ mod tests {
 
     #[test]
     fn registration_repairs_fresh_insert_behind_cursor_replace_and_withdraw() {
-        use std::hash::BuildHasher;
-        let mut loc = LocRib::with_capacity(1500);
+        let mut loc = LocRib::new();
         for n in 0..1200 {
-            let route = registration_route(n);
+            let route = registration_route(2 * n);
             loc.recompute(route.prefix, [&route].into_iter());
         }
         let mut built = HashMap::default();
         loc.start_registration_scan();
         let first = loc.take_registration_page();
         assert_eq!(first.bucket_visits, REGISTRATION_PAGE_SIZE);
-        assert!(
-            first.keys.len() < first.bucket_visits,
-            "charge empty buckets"
+        assert_eq!(
+            first.keys.len(),
+            first.bucket_visits,
+            "the bitmap skips empty slots"
         );
         for &key in &first.keys {
             built.insert(key, loc.get(&key).unwrap().path_id);
@@ -2595,26 +2621,12 @@ mod tests {
         replacement.path_id = 42;
         assert!(loc.recompute(replaced, [&replacement].into_iter()));
 
-        let shard = &loc.routes.shards()[0];
-        let hasher = crate::fast_hash::FastState::default();
-        let mask = u64::try_from(shard.num_buckets() - 1).unwrap();
-        let fresh = (1200..100_000)
-            .map(registration_route)
-            .find(|route| {
-                let bucket = usize::try_from(hasher.hash_one(route.prefix) & mask).unwrap();
-                bucket < first.bucket_visits && shard.get_bucket(bucket).is_none()
-            })
-            .unwrap();
+        let Prefix::V4(first_prefix) = first.keys[0] else {
+            unreachable!()
+        };
+        let fresh = registration_route(u32::from(first_prefix.addr) + 1);
+        assert_eq!(page_key(fresh.prefix), page_key(first.keys[0]));
         assert!(loc.recompute(fresh.prefix, [&fresh].into_iter()));
-        let installed = loc.routes.shards()[0]
-            .find_bucket_index(hasher.hash_one(fresh.prefix), |(key, _)| {
-                *key == fresh.prefix
-            })
-            .unwrap();
-        assert!(
-            installed < first.bucket_visits,
-            "fresh key must be behind cursor"
-        );
 
         let mut repairs = 0;
         while loc.registration_scan_status() == RegistrationScanStatus::Scanning {
@@ -2643,54 +2655,71 @@ mod tests {
     }
 
     #[test]
-    fn registration_rewinds_a_partially_scanned_table_that_grows_on_replacement() {
+    fn registration_keeps_its_position_across_page_growth_and_replacement() {
         for published in [false, true] {
-            let mut loc = LocRib::with_capacity(1500);
-            let capacity = u32::try_from(loc.routes.capacity()).unwrap();
-            for n in 0..capacity {
-                let route = registration_route(n);
-                loc.recompute(route.prefix, [&route].into_iter());
-            }
-            let before = loc.routes.shards()[0].num_buckets();
+            let (mut loc, target) = partial_registration_leaf();
             if published {
                 loc.start_policy_discovery(11);
-                loc.stop_policy_discovery(12); // another destination's discard
+                loc.stop_policy_discovery(12);
             } else {
                 loc.start_registration_scan();
             }
             let first = loc.take_registration_page();
             assert_eq!(first.bucket_visits, REGISTRATION_PAGE_SIZE);
-            let mut route = registration_route(0);
-            route.path_id = 17;
-            assert!(loc.recompute(route.prefix, [&route].into_iter()));
-            assert!(loc.routes.shards()[0].num_buckets() > before);
-            assert_eq!(loc.registration_scan_rewinds(), 1);
-            let mut repairs = 0;
-            let mut rediscovered = FastSet::default();
-            while loc.registration_scan_status() == RegistrationScanStatus::Scanning {
-                let page = loc.take_registration_page();
-                repairs += page.repairs;
-                if page.bucket_visits > 0 {
-                    rediscovered.extend(page.keys);
-                }
-            }
+            let mut replaced = registration_route(target);
+            replaced.path_id = 17;
+            assert!(loc.recompute(replaced.prefix, [&replaced].into_iter()));
+            assert_eq!(loc.registration_scan_rewinds(), 0, "in-place replacement");
+            let fresh = registration_route(target + 7);
+
+            assert!(loc.recompute(fresh.prefix, [&fresh].into_iter()));
+
             assert_eq!(
-                rediscovered.len(),
-                loc.len(),
-                "rescan every relocated winner"
+                loc.registration_scan_rewinds(),
+                0,
+                "logical positions survive growth"
             );
-            assert_eq!(repairs, usize::from(!published));
+            let mut seen: FastSet<_> = first.keys.into_iter().collect();
+            let mut repairs = 0;
+            while loc.registration_scan_status() == RegistrationScanStatus::Scanning {
+                let p = loc.take_registration_page();
+                repairs += p.repairs;
+                seen.extend(p.keys);
+            }
+            assert_eq!(repairs, if published { 0 } else { 2 });
+            assert_eq!(seen, loc.prefixes().collect());
         }
+    }
+
+    fn partial_registration_leaf() -> (LocRib, u32) {
+        let mut loc = LocRib::new();
+        let before = u32::try_from(REGISTRATION_PAGE_SIZE - 2).unwrap();
+        let mut indices = (0..)
+            .filter(|i| crate::fast_hash::shard_index(&registration_route(i * 64).prefix) == 0);
+        for _ in 0..before {
+            let route = registration_route(indices.next().unwrap() * 64);
+            assert!(loc.recompute(route.prefix, [&route].into_iter()));
+        }
+        let target = indices.next().unwrap() * 64;
+        for row in (target..target + 7).chain([target + 64, target + 128]) {
+            let route = registration_route(row);
+            assert!(loc.recompute(route.prefix, [&route].into_iter()));
+        }
+        (loc, target)
     }
 
     #[test]
     fn registration_finishes_discovery_and_repairs_under_continuing_changes() {
         // Spare capacity keeps the bucket layout fixed throughout the scan.
-        let mut loc = LocRib::with_capacity(12_000);
-        let buckets = loc.routes.shards()[0].num_buckets();
+        let mut loc = LocRib::with_capacity(32_000);
+        for row in 0..12_000 {
+            let route = registration_route(row);
+            assert!(loc.recompute(route.prefix, [&route].into_iter()));
+        }
+        let buckets = loc.routes.buckets();
         let pages = buckets.div_ceil(REGISTRATION_PAGE_SIZE);
         let mut seen = FastSet::default();
-        let mut changes = 0_u32;
+        let mut changes = 12_000_u32;
         let mut visited = 0;
         let mut repairs_during_discovery = 0;
         loc.start_registration_scan();
@@ -4413,8 +4442,8 @@ mod tests {
     }
 
     #[test]
-    fn unicast_best_route_map_grows_one_shard_per_insert() {
-        crate::fast_hash::assert_growth_bounded(
+    fn unicast_best_route_pages_grow_within_one_page_per_insert() {
+        crate::fast_hash::assert_growth_bounded_by(
             "Loc-RIB unicast",
             &mut LocRib::new(),
             |loc, i| {
@@ -4422,6 +4451,8 @@ mod tests {
                 assert!(loc.recompute(route.prefix, std::iter::once(&route)));
             },
             |loc| loc.routes.capacity(),
+            32_768,
+            crate::prefix_pages::PAGE_SIZE,
         );
     }
 

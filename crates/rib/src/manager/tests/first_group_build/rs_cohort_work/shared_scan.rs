@@ -283,7 +283,6 @@ fn a_riders_admitted_counts_leave_out_the_shared_rows_it_sourced() {
 // not grow with the riders.
 #[test]
 fn a_change_per_turn_resolves_no_other_page_again_whatever_the_cohort_size() {
-    let hot = prefixes(0)[0];
     let mut resolved = Vec::new();
     for joiners in [8_u8, 32] {
         let Published {
@@ -295,9 +294,16 @@ fn a_change_per_turn_resolves_no_other_page_again_whatever_the_cohort_size() {
         let mut riders: Vec<_> = (1..=joiners)
             .map(|n| Rider::join(&mut manager, n, 1 << 12))
             .collect();
+        // Every rider must have taken the hot page before churn starts.
+        // Enroll the entire cohort before advancing its discovery.
+        settle(&mut manager);
         run(&mut manager, &mut riders, &[], |_, riders| {
-            riders.iter().all(|rider| rider.table.contains_key(&hot))
+            riders[0]
+                .rows
+                .first()
+                .is_some_and(|(hot, _)| riders.iter().all(|rider| rider.table.contains_key(hot)))
         });
+        let hot = riders[0].rows[0].0;
         assert!(riders.iter().all(|rider| rider.table.len() < ROWS));
         let mut changes = 0_u32;
         for _ in 0..100_000 {
@@ -381,11 +387,13 @@ fn a_late_joiner_completes_when_the_scan_returns_to_where_it_joined() {
 // takes a whole-table turn.
 #[test]
 fn a_rider_a_whole_log_behind_leaves_into_its_own_reconcile() {
+    // Keep the lead rider live while the parked writer falls two dense pages behind.
+    let rows = 2 * ROWS;
     let Published {
         mut manager,
         tx: _tx,
         ..
-    } = published();
+    } = published_with(rows);
     manager.initial_member_replays.cohort_log_pages = Some(2);
     let builds = manager.adj_rib_out_commit_stats.resync_builds;
     let lagged = work("cohort_lag");
@@ -413,16 +421,69 @@ fn a_rider_a_whole_log_behind_leaves_into_its_own_reconcile() {
         manager.rides_cohort_scan(receiver(1)),
         "the others keep the scan"
     );
-    assert!(riders[0].markers == 0 && riders[0].table.len() < ROWS);
+    assert!(riders[0].markers == 0 && riders[0].table.len() < rows);
 
     run(&mut manager, &mut riders, &[], complete);
     for rider in &riders {
-        assert!(rider.table == table_from(SOURCE, ROWS), "rider {}", rider.n);
+        assert!(rider.table == table_from(SOURCE, rows), "rider {}", rider.n);
     }
     assert!(manager.dirty_peers.is_empty());
     assert_eq!(manager.adj_rib_out_commit_stats.resync_builds, builds);
     crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
     assert_eq!(manager.cohort_scan_riders(), Vec::new());
+}
+
+// A new rider cannot inherit a nearly full backlog from a parked writer
+// and be evicted before its first opportunity to send.
+#[test]
+fn a_healthy_joiner_gets_its_first_send_at_both_log_capacity_boundaries() {
+    const DEPTH: usize = 4;
+    for occupied in [DEPTH - 1, DEPTH] {
+        let rows = 4 * ROWS;
+        let Published {
+            mut manager,
+            tx: _tx,
+            ..
+        } = published_with(rows);
+        manager.initial_member_replays.cohort_log_pages = Some(DEPTH);
+        let mut riders = vec![
+            Rider::join(&mut manager, 1, 1 << 12),
+            Rider::join(&mut manager, 2, 1),
+        ];
+        settle(&mut manager);
+        run(&mut manager, &mut riders, &[2], |manager, _| {
+            manager.cohort_scan_riders() == [(2, occupied)]
+        });
+        let before = work("cohort_scan_evictions");
+        riders.push(Rider::join(&mut manager, 3, 1 << 12));
+        settle(&mut manager);
+        let inherited = if occupied == DEPTH {
+            0
+        } else {
+            occupied as u64
+        };
+        assert_eq!(manager.cohort_rider_backlog(receiver(3)), Some(inherited));
+        run(&mut manager, &mut riders, &[2], |_, riders| {
+            !riders[2].rows.is_empty()
+        });
+        assert!(
+            manager.rides_cohort_scan(receiver(3)),
+            "a fresh rider was evicted before its first send"
+        );
+        run(&mut manager, &mut riders, &[2], |manager, _| {
+            !manager.rides_cohort_scan(receiver(2))
+        });
+        assert_eq!(
+            work("cohort_scan_evictions") - before,
+            1,
+            "only the parked writer lagged"
+        );
+        assert!(manager.rides_cohort_scan(receiver(3)));
+        run(&mut manager, &mut riders, &[], complete);
+        let expected = table_from(SOURCE, rows);
+        assert!(riders.iter().all(|rider| rider.table == expected));
+        assert_eq!(work("cohort_scan_evictions") - before, 1);
+    }
 }
 
 // A source departure mid-cohort changes every winner. Its keys queue into
@@ -760,7 +821,20 @@ fn a_dataset_reload_mid_cohort_restages_a_page_another_rider_has_taken() {
             .all(|rider| manager.rides_cohort_scan(receiver(rider.n))),
         "a rider left the scan at the reload"
     );
+    // This fresh rider was absent when the earlier page was resolved and
+    // when the dataset changed. It starts on that already retained history.
+    riders.push(Rider::new(3, policy_client(&mut manager, 3, None, &policy)));
+    settle(&mut manager);
+    assert!(
+        manager
+            .cohort_rider_backlog(receiver(3))
+            .is_some_and(|pages| pages > 0)
+    );
     run(&mut manager, &mut riders, &[], complete);
+    assert!(
+        riders[2].rows.iter().all(|(prefix, _)| *prefix != key),
+        "a fresh rider received a denial's stale cached advertisement"
+    );
     assert!(
         riders[b].rows.iter().all(|(prefix, _)| *prefix != key),
         "rider {} took a row resolved before the reload",

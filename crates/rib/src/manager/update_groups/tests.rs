@@ -750,22 +750,21 @@ fn prestaged_dirty_union_reserves_before_filling() {
 }
 
 #[test]
-fn policy_filtered_grows_one_shard_per_insert() {
-    crate::fast_hash::assert_growth_bounded(
-        "group policy filtered",
-        &mut empty_group(),
-        |group, index| {
-            let prefix = growth_prefix(index);
-            let key = PolicyFilteredRouteKey {
-                prefix,
-                source_peer: OTHER1,
-                path_id: 0,
-                target_peer: MEMBER,
-            };
-            group.record_policy_filtered(&HashSet::from([prefix]), &[(key, None)], &mut || {});
-        },
-        |group| group.policy_filtered.sharded().capacity(),
-    );
+fn ordinary_policy_denials_never_rehash_resident_prefixes() {
+    let mut group = empty_group();
+    let before = crate::test_support::REHASHED_KEYS.get();
+    for index in 0..32_768 {
+        let prefix = growth_prefix(index);
+        let key = PolicyFilteredRouteKey {
+            prefix,
+            source_peer: OTHER1,
+            path_id: 0,
+            target_peer: MEMBER,
+        };
+        group.record_policy_filtered(&HashSet::from([prefix]), &[(key, None)], &mut || {});
+    }
+    assert_eq!(group.policy_filtered.len(), 32_768);
+    assert_eq!(crate::test_support::REHASHED_KEYS.get(), before);
 }
 
 #[test]
@@ -7684,6 +7683,12 @@ fn first_group_retirement_pages_policy_denials_and_source_attributes() {
 
 #[test]
 fn optional_group_retirement_charges_sparse_denials_without_advertised_rows() {
+    for sharded in [false, true] {
+        check_sparse_denial_retirement(sharded);
+    }
+}
+
+fn check_sparse_denial_retirement(sharded: bool) {
     fn last_bucket<V>(map: &ShardedMap<Prefix, V>) -> (usize, Prefix) {
         let [shard] = map.shards() else {
             panic!("unsplit test table")
@@ -7695,6 +7700,9 @@ fn optional_group_retirement_charges_sparse_denials_without_advertised_rows() {
     }
 
     let mut group = empty_group();
+    if sharded {
+        group.policy_filtered = PolicyRows::Sharded(ShardedMap::default());
+    }
     group.local_role = Some(BgpRole::Customer);
     group.prepare_optional_retirement();
     let policy: HashSet<_> = (0..4096).map(growth_prefix).collect();
@@ -7736,7 +7744,13 @@ fn optional_group_retirement_charges_sparse_denials_without_advertised_rows() {
         );
     }
     drop(label);
-    let (last_policy, retained_policy) = last_bucket(group.policy_filtered.sharded());
+    let (last_policy, retained_policy) = if sharded {
+        let (index, key) = last_bucket(group.policy_filtered.sharded());
+        assert!(index > 3 * 1024);
+        (index, key)
+    } else {
+        (0, retained_policy)
+    };
     let OtcBlocked::Optional(blocked) = &group.otc_blocked else {
         panic!("blocking optional group")
     };
@@ -7750,7 +7764,7 @@ fn optional_group_retirement_charges_sparse_denials_without_advertised_rows() {
     group.record_otc_blocked(&removed, &[], &mut || {});
     assert_eq!(group.table.len(), 0);
     assert!(group.source_counts.is_empty());
-    assert!(last_policy > 3 * 1024 && last_otc > 3 * 1024);
+    assert!(last_otc > 3 * 1024);
 
     let mut retired = OptionalGroupRetirement::new(group);
     let total_buckets = last_policy + 1 + last_otc + 1;

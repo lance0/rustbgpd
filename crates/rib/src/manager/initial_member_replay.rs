@@ -79,6 +79,8 @@ const COHORT_LOG_PAGES: usize = 64;
 
 /// One page of the cohort's scan: discovered buckets or changed keys.
 struct LogPage {
+    // A rider starting at this page completes at this cursor on the next lap.
+    end: ScanBoundary,
     keys: Vec<Prefix>,
     // Set by the first rider to take the page.
     shared: Option<SharedPage>,
@@ -257,6 +259,21 @@ pub(super) struct InitialMemberReplays {
 }
 
 impl InitialMemberReplays {
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_self,
+            reason = "only the short-log regression fixture overrides the fixed production depth"
+        )
+    )]
+    fn cohort_log_depth(&self) -> usize {
+        #[cfg(test)]
+        if let Some(depth) = self.cohort_log_pages {
+            return depth;
+        }
+        COHORT_LOG_PAGES
+    }
+
     pub(super) fn note_founder_group(&mut self, gid: usize) {
         if !self.founder_groups.contains(&gid) {
             self.founder_groups.push(gid);
@@ -1623,6 +1640,7 @@ impl RibManager {
     /// the scan with its first rider. The member completes one pass later.
     fn join_cohort_scan(&mut self, universe: SnapshotHandle) -> Lap {
         let replays = &mut self.initial_member_replays;
+        let depth = replays.cohort_log_depth();
         let cohort = replays
             .cohorts
             .iter_mut()
@@ -1638,9 +1656,24 @@ impl RibManager {
             scan
         };
         cohort.riders += 1;
-        Lap {
-            end: self.loc_rib.cohort_replay_lap_end(scan),
-            seq: cohort.base + cohort.log.len() as u64,
+        // A late rider can use pages still held for an earlier rider. Their
+        // keys and all subsequent repairs are contiguous in this same log.
+        // A ready rider ahead of this one can append at most one page in
+        // total before this rider's first FIFO turn: all other riders
+        // started at or before that same tail and then requeue behind it.
+        // At full depth that first append would evict a rider at the base.
+        if cohort.log.len() < depth
+            && let Some(page) = cohort.log.front()
+        {
+            Lap {
+                end: page.end,
+                seq: cohort.base,
+            }
+        } else {
+            Lap {
+                end: self.loc_rib.cohort_replay_lap_end(scan),
+                seq: cohort.base + cohort.log.len() as u64,
+            }
         }
     }
 
@@ -1786,6 +1819,13 @@ impl RibManager {
             .collect()
     }
 
+    #[cfg(test)]
+    pub(super) fn cohort_rider_backlog(&self, peer: PeerId) -> Option<u64> {
+        let (index, _, lap) = self.ride(peer)?;
+        let cohort = &self.initial_member_replays.cohorts[index];
+        Some(cohort.base + cohort.log.len() as u64 - lap.seq)
+    }
+
     /// Whether `peer` rides its cohort's scan.
     #[cfg(test)]
     pub(super) fn rides_cohort_scan(&self, peer: PeerId) -> bool {
@@ -1800,19 +1840,14 @@ impl RibManager {
         let (index, scan, lap) = self.ride(peer).expect("rider");
         let cohort = &self.initial_member_replays.cohorts[index];
         if lap.seq == cohort.base + cohort.log.len() as u64 {
-            #[cfg(test)]
-            let depth = self
-                .initial_member_replays
-                .cohort_log_pages
-                .unwrap_or(COHORT_LOG_PAGES);
-            #[cfg(not(test))]
-            let depth = COHORT_LOG_PAGES;
+            let depth = self.initial_member_replays.cohort_log_depth();
             if cohort.log.len() >= depth {
                 self.evict_cohort_laggards(index);
             }
             // A member that has seen every bucket takes only repairs: the
             // rest of the pass belongs to riders that joined later.
             let discover = !self.loc_rib.cohort_replay_lap_reached(scan, lap.end);
+            let end = self.loc_rib.cohort_replay_lap_end(scan);
             let page = self.loc_rib.take_cohort_replay_page(scan, discover);
             #[cfg(test)]
             {
@@ -1826,6 +1861,7 @@ impl RibManager {
             self.initial_member_replays.cohorts[index]
                 .log
                 .push_back(LogPage {
+                    end,
                     keys: page.keys,
                     shared: None,
                 });

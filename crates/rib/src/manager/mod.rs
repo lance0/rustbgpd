@@ -466,7 +466,7 @@ enum PrefixAnnouncers {
 
 #[derive(Default)]
 struct UnicastPrefixPeers {
-    prefixes: crate::fast_hash::FastMap<Prefix, PrefixAnnouncers>,
+    prefixes: crate::prefix_pages::PrefixPages<PrefixAnnouncers>,
     spills: Vec<smallvec::SmallVec<[AdjRibInEpoch; 2]>>,
     free_spills: Vec<u32>,
     peer_epochs: HashMap<PeerId, AdjRibInEpoch>,
@@ -496,6 +496,8 @@ impl UnicastPrefixPeers {
     }
 
     fn register(&mut self, peer: PeerId, prefix: Prefix) {
+        #[cfg(test)]
+        let before = crate::test_support::PREFIX_ROWS_MOVED.get();
         let epoch = self.epoch_for_peer(peer);
         match self.prefixes.get(&prefix).copied() {
             None => {
@@ -527,6 +529,9 @@ impl UnicastPrefixPeers {
                 }
             }
         }
+        #[cfg(test)]
+        crate::test_support::ANNOUNCER_MOVES
+            .update(|n| n + crate::test_support::PREFIX_ROWS_MOVED.get() - before);
     }
 
     fn epochs(&self, prefix: &Prefix) -> impl Iterator<Item = AdjRibInEpoch> + '_ {

@@ -374,14 +374,18 @@ impl Run {
 
     /// Establish an iBGP route-reflector client through the session FSM.
     async fn peer_up(&mut self, addr: Ipv4Addr) {
+        self.peer_up_with_policy(addr, export_chain(self.private))
+            .await;
+    }
+
+    async fn peer_up_with_policy(&mut self, addr: Ipv4Addr, policy: PolicyChain) {
         let mut peer_config = PeerConfig::new(LOCAL_ASN, LOCAL_ASN, Ipv4Addr::new(10, 0, 0, 1));
         peer_config.connect_retry_secs = 30;
         peer_config.families = families();
         let mut config = TransportConfig::new(peer_config, SocketAddr::new(IpAddr::V4(addr), 179));
         config.route_reflector_client = true;
         config.cluster_id = Some(CLUSTER_ID);
-        self.establish(addr, config, export_chain(self.private))
-            .await;
+        self.establish(addr, config, policy).await;
     }
 
     async fn establish(&mut self, addr: Ipv4Addr, config: TransportConfig, policy: PolicyChain) {
@@ -999,5 +1003,6 @@ async fn wire_parity_trace_detects_attribute_and_eor_perturbations() {
     assert_ne!(trace(&early), baseline, "premature EoR undetected");
 }
 
+mod bulk_growth;
 mod initial_replay;
 mod retirement_intake;
