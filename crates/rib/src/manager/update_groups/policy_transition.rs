@@ -1,3 +1,4 @@
+use super::super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use super::{
     BatchedMemberSupplement, BatchedTransitionCounters, BatchedTransitionInventory,
     CleanPolicyTransitionInventory, CleanPolicyTransitionInventoryBuilder, FastMap, GroupKey,
@@ -324,7 +325,7 @@ pub(in crate::manager) enum PrestagedInventoryOutcome {
     /// The prestaged walk cannot vouch for the current tables (none, for
     /// another pair, unfinished, a group recreated, or an RS ASN outside
     /// the walk's set): run the fenced walk.
-    Unusable,
+    Unusable(PacedFallbackCause),
 }
 
 /// Whether a source/destination pair is clean enough for the strict
@@ -659,7 +660,7 @@ impl RibManager {
             inventory, logs, ..
         } = self.take_optional_inventory_retirement();
         let Some(mut prestaged) = inventory else {
-            return PrestagedInventoryOutcome::Unusable;
+            return PrestagedInventoryOutcome::Unusable(PacedFallbackCause::InventoryMissing);
         };
         let usable = (prestaged.source, prestaged.destination) == (source, destination)
             && prestaged.complete
@@ -683,7 +684,7 @@ impl RibManager {
                 rs_asns,
             )
         } else {
-            PrestagedInventoryOutcome::Unusable
+            PrestagedInventoryOutcome::Unusable(PacedFallbackCause::InventoryIncomplete)
         };
         // Keys and first-write handles are Copy. Dropping the tables frees
         // their fixed set of shards without a second bucket walk.
@@ -757,6 +758,11 @@ impl RibManager {
         if let Some(mut probe) = prestaged.probe.take_if(|probe| {
             probe.cursor != prior_count || probe.encoded_lengths.len() != prior_count
         }) {
+            self.note_paced_fallback(
+                PacedJob::PolicyInventory,
+                PacedFallbackCause::ProofState,
+                None,
+            );
             probe.retire_with(&mut || checkpoint());
         }
         let mut removals = Vec::new();
@@ -809,6 +815,11 @@ impl RibManager {
                 &mut &checkpoint,
             )
         }) {
+            self.note_paced_fallback(
+                PacedJob::PolicyInventory,
+                PacedFallbackCause::DirtyProofRetired,
+                None,
+            );
             probe.retire_with(&mut || checkpoint());
         }
         let path = if dirty.is_empty() {

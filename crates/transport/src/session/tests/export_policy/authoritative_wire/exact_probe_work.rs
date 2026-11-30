@@ -287,3 +287,114 @@ async fn authoritative_reload_exact_probe_work_is_bounded_by_source_shapes() {
         )
     );
 }
+
+async fn change_proof_rows(
+    primary: &mpsc::Sender<RibUpdate>,
+    indices: std::ops::Range<u32>,
+    asn: u32,
+) {
+    let source = Ipv4Addr::new(192, 0, 2, 1);
+    let route = make_sourced_route(source, work_prefix(0), asn);
+    primary
+        .send(RibUpdate::RoutesReceived {
+            peer: PeerId::from_ipv4(source),
+            session_id: 0,
+            announced: indices
+                .map(|index| Route {
+                    prefix: Prefix::V4(work_prefix(index)),
+                    ..route.clone()
+                })
+                .collect(),
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn dirty_proof_repair_counts_one_retirement_at_the_production_slice() {
+    use super::dirty_prestage::{prepare, replace, settle};
+    use crate::session::tests::rib_park::counter;
+
+    for grow in [false, true] {
+        for changed in [1024_u32, 1025] {
+            let metrics = BgpMetrics::new();
+            let (primary, rx) = mpsc::channel(16);
+            let (query, queries) = mpsc::channel(8);
+            let actor = tokio::spawn(
+                rustbgpd_rib::RibManager::new(rx, queries, None, None, metrics.clone()).run(),
+            );
+            let source = PeerId::from_ipv4(Ipv4Addr::new(192, 0, 2, 1));
+            register_test_source(&primary, source, 0).await;
+            let initial = if grow { 1 } else { 1026 };
+            change_proof_rows(&primary, 0..initial, 65100).await;
+            settle(&primary, initial as usize).await;
+            let mut members = Vec::new();
+            for n in 0..2 {
+                members.push(probe_member(&primary, n, initial).await);
+            }
+            let peers = [members[0].0, members[1].0];
+            take_probe_work();
+            prepare(&primary, peers[0], NEW, true).await;
+            assert_eq!(
+                take_probe_work()[2],
+                initial as usize,
+                "complete unfenced proof"
+            );
+            let start = if grow { initial } else { 0 };
+            change_proof_rows(&primary, start..start + changed, 65101).await;
+            let rows = if grow { initial + changed } else { initial };
+            settle(&primary, rows as usize).await;
+            for (_, _, updates) in &mut members {
+                while updates.try_recv().is_ok() {}
+            }
+
+            take_probe_work();
+            replace(&primary, peers, NEW, true).await;
+            let retired = changed > 1024;
+            let expected_probes = if retired { rows } else { changed };
+            assert_eq!(
+                take_probe_work()[2],
+                expected_probes as usize,
+                "grow={grow} changed={changed}"
+            );
+            assert_eq!(
+                counter(
+                    &metrics,
+                    "bgp_rib_paced_fallback_total",
+                    &[
+                        ("job", "policy_inventory"),
+                        ("cause", "dirty_proof_retired")
+                    ]
+                ),
+                f64::from(u8::from(retired))
+            );
+            assert_eq!(
+                counter(
+                    &metrics,
+                    "bgp_rib_policy_transition_total",
+                    &[("outcome", "committed")]
+                ),
+                1.0
+            );
+            for (_, _, mut updates) in members {
+                let update = updates.try_recv().unwrap();
+                assert_eq!(update.announce.len(), rows as usize);
+                assert!(
+                    update
+                        .announce
+                        .iter()
+                        .all(|route| route.communities() == [NEW])
+                );
+                assert!(updates.try_recv().is_err());
+            }
+            drop((primary, query));
+            actor.await.unwrap();
+        }
+    }
+}

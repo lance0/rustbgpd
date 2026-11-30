@@ -40,6 +40,53 @@ fn non_unicast_wire(
     (announcements, withdrawals)
 }
 
+#[tokio::test]
+async fn synchronous_source_departure_counts_work_once_at_the_receiver_key_boundary() {
+    for (rows, deleted, expected) in [
+        (0, false, None),
+        (256, false, Some("small_departure")),
+        (257, false, None),
+        (257, true, Some("ineligible_shape")),
+    ] {
+        let (tx, rx) = mpsc::channel(16);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let mut receiver = join(&mut manager, 0, Shape::Grouped);
+        register_deferred_test_peer(&mut manager, &tx, peer_v4(SOURCE), 0);
+        seed(&mut manager, Shape::Grouped, rows);
+        assert_initial(&mut receiver, Shape::Grouped, rows);
+        assert_eq!(manager.outbound_peers.len(), 1, "one registered receiver");
+
+        if deleted {
+            manager.handle_update(RibUpdate::PeerDeleted {
+                peer: peer_v4(SOURCE),
+                label: None,
+                keep_series: false,
+            });
+        } else {
+            manager.handle_update(down(SOURCE));
+        }
+        assert_eq!(manager.source_departure.is_some(), rows == 257 && !deleted);
+        while manager.source_departure.is_some() {
+            manager.poll_source_departure_turn();
+        }
+        let mut missing = expected_rows(rows);
+        while let Ok(update) = receiver.try_recv().map(delivered) {
+            for &(prefix, id) in update.unicast_withdrawals() {
+                assert_eq!(id, 0);
+                assert!(missing.remove(&prefix), "unexpected withdrawal of {prefix}");
+            }
+        }
+        assert!(missing.is_empty());
+        // A repeated teardown has no second source table to retire.
+        manager.handle_update(down(SOURCE));
+        if let Some(cause) = expected {
+            assert_paced_fallbacks(&manager.metrics, &[("source_departure", cause, 1.0)]);
+        } else {
+            assert_paced_fallbacks(&manager.metrics, &[]);
+        }
+    }
+}
+
 fn large_source() -> RibManager {
     let (_, rx) = mpsc::channel(16);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());

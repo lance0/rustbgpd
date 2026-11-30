@@ -184,16 +184,29 @@ fn edits_behind_discovery_match_synchronous_exports_forward_and_back() {
         };
         (replaced, staged.next().unwrap())
     };
+    let fresh = (ROWS..ROWS * 16)
+        .map(overlap_prefix)
+        .find(|prefix| manager.loc_rib.behind_discovery_cursor(Prefix::V4(*prefix)))
+        .unwrap();
     for actor in [&mut manager, &mut control] {
         churn_fixture_source(
             actor,
             vec![
                 make_route_with_lp(replaced, OVERLAP_SOURCE, 211),
-                make_route_with_lp(overlap_prefix(ROWS), OVERLAP_SOURCE, 312),
+                make_route_with_lp(fresh, OVERLAP_SOURCE, 312),
             ],
             vec![withdrawn],
         );
     }
+    assert!(manager.loc_rib.behind_discovery_cursor(Prefix::V4(fresh)));
+    assert_eq!(
+        manager.group_ribs[&gid]
+            .table
+            .get(&Prefix::V4(fresh), 0)
+            .unwrap()
+            .local_pref(),
+        312
+    );
     compare_exports(&mut feeds, &mut controls, 2, 1);
     assert_eq!(
         manager.group_ribs[&gid]
@@ -294,6 +307,10 @@ fn exhausted_rewind_budget_hands_off_to_paged_retirement_and_fenced_discovery() 
             .unwrap()
             .unwrap_err()
             .contains("displaced")
+    );
+    crate::manager::tests::assert_paced_fallbacks(
+        &manager.metrics,
+        &[("destination_prestage", "lag", 1.0)],
     );
     assert!(manager.pending_destination_prestage.is_none());
     assert!(!manager.group_ribs.contains_key(&gid));

@@ -491,14 +491,18 @@ fn ingest_rounds(pcb: bool) -> (usize, usize, bool) {
             overflows += 1;
         }
     }
-    // A single-best founder's overflow restarts its scan, which is not a
-    // one-turn fallback.
-    let expected: &[_] = if pcb {
-        &[("per_client_best_build", "scan_repair_limit", 1.0)]
+    let job = if pcb {
+        "per_client_best_build"
     } else {
-        &[]
+        "first_group_build"
     };
-    crate::manager::tests::assert_paced_fallbacks(&manager.metrics, expected);
+    let count = f64::from(u32::try_from(overflows).unwrap());
+    let decisions: &[_] = if overflows == 0 {
+        &[]
+    } else {
+        &[(job, "scan_repair_limit", count)]
+    };
+    crate::manager::tests::assert_paced_fallbacks(&manager.metrics, decisions);
     (overflows, rounds, manager.grouped_member_of(peer).is_some())
 }
 

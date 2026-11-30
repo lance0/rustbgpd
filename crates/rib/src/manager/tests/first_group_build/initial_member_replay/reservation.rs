@@ -85,6 +85,18 @@ async fn sparse_reservation_refusal_recovers_a_withdrawal_queued_behind_it() {
     assert_eq!(actual, expected);
     drop(tx);
     let manager = actor.await.unwrap();
+    crate::manager::tests::assert_paced_fallbacks(
+        &manager.metrics,
+        &[("initial_replay", "allocation_failure", 1.0)],
+    );
+    assert_eq!(
+        crate::manager::tests::counter_metric_value(
+            &manager.metrics,
+            "bgp_update_group_recovery_fallback_total",
+            &[("cause", "allocation_failure")]
+        ),
+        1.0
+    );
     assert!(!manager.dirty_peers.contains(&peer));
     assert!(rx.is_empty());
 }

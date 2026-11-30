@@ -884,10 +884,14 @@ impl RibManager {
     fn settle_obsolete_first_group_writer(&mut self, writer: RibUpdate) {
         // Optional preparation names a particular cohort. Authoritative
         // writes and mandatory restores resolve against current registration.
-        if matches!(
-            operation(&writer),
-            RibUpdate::PrepareExportPolicyDestination { .. }
-        ) {
+        if let RibUpdate::PrepareExportPolicyDestination { peer, reply, .. } = operation(&writer) {
+            if !reply.is_closed() {
+                self.note_paced_fallback(
+                    PacedJob::DestinationPrestage,
+                    PacedFallbackCause::SourceChanged,
+                    *peer,
+                );
+            }
             Self::reject_obsolete_prepare(writer);
         } else {
             self.handle_update(writer);
@@ -1012,20 +1016,34 @@ impl RibManager {
                 && (outrun || self.loc_rib.registration_scan_rewinds() >= BEHIND_TURNS_BEFORE_SEAL))
             || (outrun && job.other_destination_waits)
         {
+            let cause = if !current {
+                PacedFallbackCause::SourceChanged
+            } else if self.group_ribs.contains_key(&job.gid) {
+                PacedFallbackCause::GroupChanged
+            } else if self.loc_rib.registration_scan_status() == RegistrationScanStatus::Overflow {
+                PacedFallbackCause::ScanRepairLimit
+            } else {
+                PacedFallbackCause::Lag
+            };
             if job.reload.is_some() {
-                let cause = if !current {
-                    PacedFallbackCause::SourceChanged
-                } else if self.group_ribs.contains_key(&job.gid) {
-                    PacedFallbackCause::GroupChanged
-                } else if self.loc_rib.registration_scan_status()
-                    == RegistrationScanStatus::Overflow
-                {
-                    PacedFallbackCause::ScanRepairLimit
-                } else {
-                    PacedFallbackCause::Lag
-                };
                 self.retire_reload_build(job, cause);
                 return;
+            }
+            // A policy mutation already counted its live founder's handoff. A
+            // departed or replaced registration has no remaining work to retry.
+            if current
+                || self
+                    .live_sessions
+                    .get(&job.peer)
+                    .and_then(|records| records.last())
+                    .is_some_and(|record| {
+                        job.founded_by(job.peer, record)
+                            && record.registration_wait_since.is_some()
+                            && !record.registration_policy_fallback
+                            && !record.outbound_tx.is_closed()
+                    })
+            {
+                self.note_paced_fallback(job.paced_job(), cause, job.peer);
             }
             self.clear_first_group_commit_frontier();
             // Input that passed a retained session end can overflow the
@@ -1162,11 +1180,6 @@ impl RibManager {
         record.registration_pcb_overflows = record.registration_pcb_overflows.saturating_add(1);
         if record.registration_pcb_overflows > PCB_OVERFLOW_RESTARTS {
             record.registration_policy_fallback = true;
-            self.note_paced_fallback(
-                PacedJob::PerClientBestBuild,
-                PacedFallbackCause::ScanRepairLimit,
-                job.peer,
-            );
             tracing::debug!(peer = %job.peer, "per-client-best build overflowed again; using the synchronous build");
             #[cfg(test)]
             super::slice_timing::record_work("pcb_build_overflow_fallback", 1);

@@ -282,3 +282,61 @@ fn frozen_group_release_marker_backpressure_recaptures_exact_admission_before_ch
         assert!(manager.next_selection_deferral_deadline().is_none());
     }
 }
+
+#[test]
+fn a_closed_group_member_awaiting_peer_down_has_no_missing_proof_handoff() {
+    let late = peer_v4(LATE);
+    let (tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_selection_deferral(SelectionDeferralConfig {
+            timeout: Duration::from_secs(60),
+            waiters: vec![SelectionDeferralWaiterConfig {
+                peer: peer_v4(WAITER).into(),
+                families: vec![FAMILY],
+            }],
+        });
+    let _source = connect(&mut manager, SOURCE, SOURCE_SESSION, 64, false);
+    let _observer = connect(&mut manager, OBSERVER, 146, 64, false);
+    receive(
+        &mut manager,
+        vec![make_indexed_route(2_049, SOURCE)],
+        vec![],
+    );
+    let _waiter = connect(&mut manager, WAITER, WAITER_SESSION, 64, true);
+    assert!(manager.selection_deferred(FAMILY));
+    let output = connect(&mut manager, LATE, LATE_SESSION, 8, false);
+    assert!(manager.retain_initial_group_admitted(late));
+    receive(
+        &mut manager,
+        (0..2_049).map(|i| make_indexed_route(i, SOURCE)).collect(),
+        vec![],
+    );
+    assert!(manager.grouped_member_of(late).is_some());
+    drop(output);
+    assert!(!manager.mark_outbound_dirty(late));
+    assert!(manager.retain_initial_group_admitted(late));
+    assert!(!manager.pending_group_admitted.contains_key(&late));
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: peer_v4(WAITER),
+        session_id: WAITER_SESSION,
+        afi: FAMILY.0,
+        safi: FAMILY.1,
+    });
+    tx.try_send(RibUpdate::PeerDown {
+        peer: late,
+        session_id: LATE_SESSION,
+    })
+    .unwrap();
+    assert!(manager.release_peer_batch(None, 64).contains(&late));
+    drain_unicast_release(&mut manager);
+    assert_eq!(manager.loc_rib.len(), 2_050);
+    assert!(!manager.dirty_peers.contains(&late));
+    assert_eq!(
+        counter_metric_value(
+            &manager.metrics,
+            "bgp_rib_paced_fallback_total",
+            &[("job", "release_fanout"), ("cause", "missing_proof")]
+        ),
+        0.0
+    );
+}

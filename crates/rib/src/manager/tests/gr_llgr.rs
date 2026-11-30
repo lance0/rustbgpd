@@ -1351,6 +1351,10 @@ async fn gr_expiry_without_reestablish_releases_peer_state() {
     // An empty session-list entry must not keep a departed peer alive.
     manager.live_sessions.insert(peer, Vec::new());
     manager.sweep_gr_stale(peer);
+    assert_paced_fallbacks(
+        &manager.metrics,
+        &[("source_departure", "ineligible_shape", 1.0)],
+    );
 
     assert!(
         !manager.ribs.contains_key(&peer),
@@ -1414,9 +1418,14 @@ async fn llgr_expiry_without_reestablish_releases_peer_state() {
     });
     manager.sweep_gr_stale(peer);
     assert!(manager.ribs.contains_key(&peer), "LLGR retains the rib");
+    assert_paced_fallbacks(&manager.metrics, &[]);
 
     // LLGR expires with the peer still gone.
     manager.sweep_llgr_stale(peer, &[(Afi::Ipv4, Safi::Unicast)]);
+    assert_paced_fallbacks(
+        &manager.metrics,
+        &[("source_departure", "ineligible_shape", 1.0)],
+    );
 
     assert!(
         !manager.ribs.contains_key(&peer),
@@ -3079,6 +3088,47 @@ fn received(source: PeerId, announced: Vec<Route>, withdrawn: Vec<(Prefix, u32)>
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn gr_entry_counts_a_synchronous_withdrawal_once_per_departure() {
+    for paths in [8, 32] {
+        let (_tx, mut manager) = direct_manager(None);
+        let source = retention_source();
+        let _out_rx = establish_peer(&mut manager, source);
+        announce_dual_stack(&mut manager, source);
+        let original = adj_route(&manager, source, retention_v6_prefix()).unwrap();
+        let rows = (0..paths)
+            .map(|path_id| {
+                let mut route = original.clone();
+                route.path_id = path_id;
+                route
+            })
+            .collect();
+        manager.handle_update(received(source, rows, vec![]));
+        drain_route_chunks(&mut manager);
+        assert_eq!(
+            manager.ribs[&source].len(),
+            usize::try_from(paths).unwrap() + 1
+        );
+        manager.handle_update(gr_with_llgr(source, 10, vec![V4_UNICAST], vec![], 0));
+        assert_eq!(manager.ribs[&source].len(), 1);
+        assert!(
+            adj_route(&manager, source, retention_v4_prefix())
+                .unwrap()
+                .is_stale
+        );
+        assert_paced_fallbacks(
+            &manager.metrics,
+            &[("source_departure", "ineligible_shape", 1.0)],
+        );
+        manager.sweep_gr_stale(source);
+        assert!(adj_route(&manager, source, retention_v4_prefix()).is_none());
+        assert_paced_fallbacks(
+            &manager.metrics,
+            &[("source_departure", "ineligible_shape", 2.0)],
+        );
+    }
+}
+
 /// GR expiry promotes the LLGR families and purges the rest; the gauge must
 /// drop the purged routes at that promotion, not keep its GR-entry value.
 #[tokio::test(start_paused = true)]
@@ -3096,7 +3146,12 @@ async fn gr_stale_gauge_drops_routes_purged_at_llgr_promotion() {
     ));
     assert_eq!(gr_gauges(&manager, source), (1.0, 2.0));
 
+    assert_paced_fallbacks(&manager.metrics, &[]);
     manager.sweep_gr_stale(source);
+    assert_paced_fallbacks(
+        &manager.metrics,
+        &[("source_departure", "ineligible_shape", 1.0)],
+    );
     assert_llgr_stale(
         adj_route(&manager, source, retention_v4_prefix()),
         "v4 promoted",
