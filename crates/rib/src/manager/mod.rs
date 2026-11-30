@@ -5516,23 +5516,51 @@ impl RibManager {
 
     /// Apply one queued actor unit before timer or idle-only work. Returning
     /// `true` keeps that work deferred until the primary backlog is empty.
-    async fn drain_ready_updates(&mut self) -> bool {
+    fn drain_ready_updates(&mut self) -> impl Future<Output = bool> {
+        self.drain_primary_unit(false)
+    }
+
+    async fn drain_primary_unit(&mut self, retiring: bool) -> bool {
         // Finish an older route batch before receiving its following EoR or
         // other primary message. Yielding between chunks preserves that FIFO
         // while giving operator reads and the executor their ordinary seam.
+        // A drained empty batch can return false after closing an older
+        // distribution window. Keep that work and any previously indexed
+        // read-ahead out of a combined admission and chunk.
+        let fresh_fifo = retiring
+            && self.pending_route_batches.is_empty()
+            && self.parked.len() <= 1
+            && self.parked.indexed_rows() == 0;
         if !self.traced_route_chunk() {
             let parked = self.first_group_deferred_intents.len();
             // A read-ahead that hashed rows or probed tables takes this
             // poll: it admits nothing, serves the queries below and yields.
-            let (update, read) = match self.take_overtake(RibInboundOvertakeSeam::Drain) {
-                Overtake::Admit(update) => (Some(*update), false),
-                Overtake::Read => (None, true),
-                Overtake::Keep => (self.try_recv_primary(), false),
+            let (update, read, fifo) = match self.take_overtake(RibInboundOvertakeSeam::Drain) {
+                Overtake::Admit(update) => (Some(*update), false, false),
+                Overtake::Read => (None, true, false),
+                Overtake::Keep => (self.try_recv_primary(), false, true),
             };
             if let Some(update) = update {
+                // OLD retirement shares the actor with already-admitted refresh
+                // answers. With only one successor inspected, a normal FIFO
+                // admission from a populated source may spend this turn on its
+                // first route chunk. Its successor stays parked, so finishing
+                // the chunk cannot admit a second message in this poll.
+                let can_start_chunk = fresh_fifo
+                    && fifo
+                    && self.parked.len() <= 1
+                    && self.fifo_unicast_chunk_before_barrier(&update);
                 self.traced(PostCommitWork::PrimaryUpdate, |manager| {
                     manager.handle_update(update);
                 });
+                if can_start_chunk
+                    && self
+                        .pending_route_batches
+                        .front()
+                        .is_some_and(PendingRoutesReceived::has_more)
+                {
+                    self.traced_route_chunk();
+                }
             } else if !read && parked == self.first_group_deferred_intents.len() {
                 return false;
             }
@@ -9148,7 +9176,8 @@ impl RibManager {
                     prestage_primary_since.get_or_insert_with(std::time::Instant::now);
                 let slice_owed = primary_since.elapsed() >= self.flush_poll_budget
                     && self.pending_route_batches.is_empty();
-                if !slice_owed && self.drain_ready_updates().await {
+                let retiring = self.transition_source_retiring().is_some();
+                if !slice_owed && self.drain_primary_unit(retiring).await {
                     continue;
                 }
                 prestage_primary_since = None;
