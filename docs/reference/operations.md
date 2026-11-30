@@ -2226,7 +2226,7 @@ promotion that retains every route and cleanup of an empty peer add zero.
 | `proof_budget` | The replay's proof fits under neither recovery cap, for a joiner that shares another registration's one-turn send. A joiner that sends alone reports `peer_limit` or `daemon_limit` instead |
 | `policy_evaluation` | The export policy could not be evaluated privately, page by page |
 | `source_changed` | A session or RPKI/ASPA snapshot the reload depends on changed |
-| `lag` | A build or destination preparation exceeded its lag or rewind budget, or a clean cohort reached its precommit time limit. For `initial_replay` and `grouped_resync`, the replay rewound more than 8 times: churn overflowed its repair log, or dirty marks, forced refreshes or releases arrived faster than its rescan could finish |
+| `lag` | A build or destination preparation exceeded its lag or rewind budget, or a clean cohort reached its precommit time limit. For `initial_replay` and `grouped_resync`, the replay rewound more than 8 times: churn overflowed its repair log, or dirty marks, forced refreshes or releases arrived faster than its rescan could finish. For `release_selection`, a prefix finished over budget after the walk discarded eight partial selections |
 | `slot_busy` | Another paced build held the build slot. For `source_retirement`, the slot already held another table, so the old table was released inside the commit |
 | `clean_transition` | A clean policy transition occupied or took over the requested slot |
 | `owed_row_cap` | The receiver fell behind the owed-row list cap during the job and was evicted to a whole-table resync; `bgp_rib_outbound_owing_fallback_total` counts the same eviction |
@@ -2244,8 +2244,10 @@ count. After eight re-arms the member takes a dirty resync with cause `lag`.
 
 For `release_selection`, `lag` counts each prefix that finishes beyond the
 1,024-step selection budget after eight partial selections have been
-discarded in the same walk. Reaching eight discards adds zero until a
-prefix actually needs the extra work.
+discarded in the same walk. All prefixes selected in one call share that
+budget, so even a small prefix counts if it crosses the end of what remains.
+Reaching eight discards adds zero until a prefix actually needs the extra
+work.
 
 A `grouped_resync` counts when a group member that fell behind, at a table of
 at least 10,000 live routes or retained advertised keys, still takes its table
