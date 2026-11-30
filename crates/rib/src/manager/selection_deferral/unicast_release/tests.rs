@@ -5,12 +5,18 @@ use crate::route::Route;
 use crate::test_support::{make_route, make_v6_route, peer_v4};
 use rustbgpd_telemetry::BgpMetrics;
 use rustbgpd_wire::{Ipv4Prefix, Ipv6Prefix};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use tokio::sync::mpsc;
 
 thread_local! {
     static POLL_STEPS: RefCell<Option<Vec<usize>>> = const { RefCell::new(None) };
+    // Counts discards independently of the walk's own limit.
+    static DISCARDS: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(super) fn note_discard() {
+    DISCARDS.set(DISCARDS.get() + 1);
 }
 
 pub(super) fn note_poll_steps(steps: usize) {
@@ -28,6 +34,10 @@ impl UnicastReleases {
 
     pub(in crate::manager) fn take_step_capture() -> Vec<usize> {
         POLL_STEPS.with_borrow_mut(|capture| capture.take().expect("step capture enabled"))
+    }
+
+    pub(in crate::manager) fn take_discards() -> usize {
+        DISCARDS.take()
     }
 
     pub(in crate::manager) fn seed_walk_discards(&mut self, afi: Afi, discards: u16) {
@@ -170,6 +180,35 @@ fn ipv6_prefix_after_limit_counts_only_an_over_budget_finish() {
             assert_paced_fallbacks(&manager.metrics, &[]);
         } else {
             assert_paced_fallbacks(&manager.metrics, &[("release_selection", "lag", 1.0)]);
+        }
+    }
+}
+
+#[test]
+fn small_prefix_after_limit_counts_when_it_crosses_the_remaining_budget() {
+    // The first prefix leaves 22 steps. Each prefix charges its paths, one
+    // source end and one commit.
+    for (paths, steps) in [(100, 1_104), (20, SELECTION_STEPS)] {
+        let mut manager = manager();
+        let first = v4_route(7);
+        let second = v4_route(8);
+        insert_paths(&mut manager, &first, 1_000);
+        insert_paths(&mut manager, &second, paths);
+        enqueue_walk(
+            &mut manager,
+            Afi::Ipv4,
+            &[first.prefix, second.prefix],
+            MAX_REARMS,
+        );
+        UnicastReleases::start_step_capture();
+        manager.advance_unicast_release();
+        assert!(manager.loc_rib.get(&first.prefix).is_some());
+        assert!(manager.loc_rib.get(&second.prefix).is_some());
+        assert_eq!(UnicastReleases::take_step_capture(), [steps]);
+        if steps > SELECTION_STEPS {
+            assert_paced_fallbacks(&manager.metrics, &[("release_selection", "lag", 1.0)]);
+        } else {
+            assert_paced_fallbacks(&manager.metrics, &[]);
         }
     }
 }

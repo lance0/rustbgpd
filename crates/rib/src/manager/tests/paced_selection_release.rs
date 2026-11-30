@@ -1948,17 +1948,226 @@ async fn check_replacement_after_partial_selection(paths: u32, receivers: u8, pr
         &[("job", "release_selection"), ("cause", "lag")],
     );
     if prior_discards == 0 {
-        assert_eq!(over_budget, [] as [usize; 0]);
+        assert_eq!(over_budget, [] as [usize; 0], "{steps:?}");
         assert!(fallbacks.abs() < f64::EPSILON);
     } else {
         assert_eq!(
             over_budget,
             [paths as usize + 2],
-            "one live source and the commit"
+            "one live source and the commit, receivers={receivers}: {steps:?}"
         );
         assert!((fallbacks - 1.0).abs() < f64::EPSILON);
     }
-    eprintln!(
-        "receivers={receivers} paths={paths} prior_discards={prior_discards} selection_steps={steps:?} fallbacks={fallbacks}"
+}
+
+fn crowded_paths(count: u32) -> Vec<Route> {
+    (0..count)
+        .map(|id| {
+            let mut row = candidate(0, SOURCE, 100);
+            row.path_id = id;
+            row
+        })
+        .collect()
+}
+
+/// A receiver's live rows as `(path_id, local_pref)`, across any marker.
+#[derive(Default)]
+struct LiveTable {
+    rows: BTreeMap<Prefix, (u32, u32)>,
+    markers: usize,
+}
+
+impl LiveTable {
+    fn receive(&mut self, update: &OutboundRouteUpdate) {
+        for &(prefix, _) in update.unicast_withdrawals() {
+            assert!(
+                self.rows.remove(&prefix).is_some(),
+                "withdrew {prefix} twice"
+            );
+        }
+        for route in update.announce.iter() {
+            let row = (route.path_id, route.local_pref());
+            assert_ne!(
+                self.rows.insert(route.prefix, row),
+                Some(row),
+                "announced {} unchanged",
+                route.prefix
+            );
+        }
+        if !update.end_of_rib.is_empty() {
+            assert_eq!(update.end_of_rib, [FAMILY]);
+            self.markers += 1;
+        }
+    }
+}
+
+/// Queue one ordinary change before every physical actor poll, faster than
+/// the walk lets the actor admit them. Each replaces a path of the crowded
+/// prefix, apart from one independent row. The walk must reach its discard
+/// limit and finish the prefix with changes still queued. The clock does not
+/// advance during these polls, so End-of-RIB is checked after the changes stop.
+#[tokio::test(start_paused = true)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one trace covers the discards, the forced finish and receiver settlement"
+)]
+async fn release_finishes_a_crowded_prefix_under_sustained_changes() {
+    use crate::manager::initial_member_replay::MAX_REARMS;
+    use crate::manager::selection_deferral::UnicastReleases;
+    use std::future::{Future, poll_fn};
+
+    // A fold takes six calls, more than the widest gap between changes.
+    const PATHS: u32 = 6_000;
+    const POLLS: u32 = 64;
+    let (tx, rx) = mpsc::channel(128);
+    let mut manager = gated_source(rx);
+    // Settle each change alone, so no window depends on elapsed real time.
+    manager.distribution_window_limits.messages = 1;
+    let metrics = manager.metrics.clone();
+    let mut receivers: Vec<_> = (0..8)
+        .map(|n| {
+            let outbound = private_receiver(&mut manager, Ipv4Addr::new(198, 51, 100, n));
+            (outbound, LiveTable::default())
+        })
+        .collect();
+    let other = Ipv4Addr::new(192, 0, 2, 3);
+    register_test_peer(&mut manager, peer_v4(other), 1);
+    let independent = make_indexed_route(9, other);
+    let other_key = independent.prefix;
+    let other_row = (independent.path_id, independent.local_pref());
+    let mut independent = Some(routes_from(peer_v4(other), 1, vec![independent], vec![]));
+    let candidates = crowded_paths(PATHS);
+    let key = candidates[0].prefix;
+    manager.handle_update(update(candidates, vec![]));
+    drain_route_chunks(&mut manager);
+    assert!(manager.loc_rib.is_empty());
+    let mut events = manager.route_events_tx.subscribe();
+
+    tx.try_send(source_end_of_rib()).unwrap();
+    UnicastReleases::take_discards();
+    UnicastReleases::start_step_capture();
+    let mut actor = Box::pin(manager.run_actor());
+    // Per poll: its release calls' steps, all discards so far and the
+    // messages left in the mailbox.
+    let mut trace = Vec::new();
+    let mut discards = 0;
+    let mut other_selected = None;
+    let mut finished = None;
+    for poll in 0..POLLS {
+        let change = independent
+            .take_if(|_| poll == 1)
+            .unwrap_or_else(|| update(vec![candidate(0, SOURCE, 600 + poll)], vec![]));
+        tx.try_send(change).unwrap();
+        let pending = poll_fn(|cx| Poll::Ready(actor.as_mut().poll(cx).is_pending())).await;
+        assert!(pending, "the actor stopped at poll {poll}");
+        let steps = UnicastReleases::take_step_capture();
+        UnicastReleases::start_step_capture();
+        discards += UnicastReleases::take_discards();
+        if finished.is_none() && steps.iter().any(|&n| n > 1_024) {
+            finished = Some(trace.len());
+            assert_paced_fallbacks(&metrics, &[("release_selection", "lag", 1.0)]);
+        } else if finished.is_none() {
+            assert_paced_fallbacks(&metrics, &[]);
+        }
+        trace.push((steps, discards, tx.max_capacity() - tx.capacity()));
+        while let Ok(event) = events.try_recv() {
+            if event.prefix == other_key && event.event_type == RouteEventType::Added {
+                other_selected.get_or_insert(trace.len() - 1);
+            }
+        }
+        for (outbound, table) in &mut receivers {
+            while let Ok(message) = outbound.try_recv() {
+                table.receive(&message);
+            }
+        }
+        // Give each poll the cooperative budget of its own task poll.
+        tokio::task::yield_now().await;
+    }
+    let limit = usize::from(MAX_REARMS);
+    assert_eq!(discards, limit, "{trace:?}");
+    let finished = finished.unwrap_or_else(|| panic!("never finished: {trace:?}"));
+    let (_, discarded, queued) = trace[finished];
+    assert_eq!(discarded, limit, "{trace:?}");
+    assert!(queued > 0, "no change was queued at the finish: {trace:?}");
+    assert!(
+        other_selected.is_some_and(|poll| poll < finished),
+        "independent row at {other_selected:?}: {trace:?}"
     );
+
+    // Stop the changes, but keep the mailbox open while the receivers drain.
+    let task = tokio::spawn(actor);
+    let last = (0, 600 + POLLS - 1);
+    let expected = BTreeMap::from([(key, last), (other_key, other_row)]);
+    for (outbound, table) in &mut receivers {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while table.markers == 0 || table.rows != expected {
+                table.receive(&outbound.recv().await.expect("live receiver"));
+            }
+        })
+        .await
+        .expect("receiver converges on the last replacement");
+    }
+    drop(tx);
+    let manager = task.await.unwrap();
+    let winner = manager.loc_rib.get(&key).unwrap();
+    assert_eq!((winner.path_id, winner.local_pref()), last);
+    assert!(!manager.selection_convergence_held(FAMILY));
+    for (outbound, table) in &mut receivers {
+        check_no_more_release_rows(outbound);
+        assert_eq!(table.markers, 1);
+    }
+    assert_eq!(UnicastReleases::take_discards(), 0);
+    let over_budget: Vec<_> = trace
+        .iter()
+        .flat_map(|(steps, ..)| steps.iter().copied())
+        .chain(UnicastReleases::take_step_capture())
+        .filter(|&steps| steps > 1_024)
+        .collect();
+    assert_eq!(
+        over_budget,
+        [PATHS as usize + 2],
+        "one live source and the commit: {trace:?}"
+    );
+    assert_paced_fallbacks(&metrics, &[("release_selection", "lag", 1.0)]);
+}
+
+/// Reevaluating a live receiver's export policy changes no candidate, but
+/// its notice still discards the partial selection of every current prefix.
+#[test]
+fn export_reevaluation_mid_selection_counts_as_the_eighth_discard() {
+    use crate::manager::initial_member_replay::MAX_REARMS;
+    use crate::manager::selection_deferral::UnicastReleases;
+
+    let mut manager = gated_source(mpsc::channel(1).1);
+    let mut outbound = private_receiver(&mut manager, TARGET);
+    let candidates = crowded_paths(1_100);
+    let key = candidates[0].prefix;
+    manager.handle_update(update(candidates, vec![]));
+    drain_route_chunks(&mut manager);
+    manager.handle_update(source_end_of_rib());
+    UnicastReleases::start_step_capture();
+    manager.advance_unicast_release();
+    manager
+        .unicast_release
+        .seed_walk_discards(FAMILY.0, MAX_REARMS - 1);
+
+    UnicastReleases::take_discards();
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReevaluatePeerExportPolicies {
+        peers: vec![peer_v4(TARGET)],
+        swaps: None,
+        reply,
+    });
+    assert_eq!(response.try_recv(), Ok(Ok(())));
+    assert_eq!(UnicastReleases::take_discards(), 1);
+    assert!(manager.loc_rib.get(&key).is_none());
+    assert_paced_fallbacks(&manager.metrics, &[]);
+
+    drain_unicast_release(&mut manager);
+    drain_resync_ticks(&mut manager);
+    assert_eq!(UnicastReleases::take_step_capture(), [1_024, 1_102]);
+    assert_paced_fallbacks(&manager.metrics, &[("release_selection", "lag", 1.0)]);
+    let mut table = InitialTable::default();
+    table.receive(&mut outbound);
+    assert_eq!((table.rows, table.markers), (BTreeSet::from([key]), 1));
 }

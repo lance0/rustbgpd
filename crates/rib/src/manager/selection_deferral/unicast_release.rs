@@ -403,6 +403,8 @@ impl RibManager {
             {
                 // Revisit a changing prefix after other queued and newly discovered work.
                 walk.discards += 1;
+                #[cfg(test)]
+                tests::note_discard();
                 walk.selection = None;
                 walk.retry = walk.keys.pop_front();
             }
