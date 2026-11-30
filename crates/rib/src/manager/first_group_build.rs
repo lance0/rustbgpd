@@ -953,21 +953,18 @@ impl RibManager {
     // while this job is building. GR and collision handling consult that queue.
     pub(super) fn advance_first_group_build(&mut self) {
         let mut job = self.first_group_build.take().expect("active first group");
+        let writer = job.writer.as_deref().map(operation);
         if job.reload.is_none()
-            && job
-                .writer
-                .as_deref()
-                .map(operation)
-                .is_some_and(|writer| match writer {
-                    RibUpdate::ReplacePeerExportPoliciesAuthoritatively { reply, .. } => {
-                        reply.is_closed()
-                    }
-                    RibUpdate::ApplyPacedExportPolicies { reply, .. } => reply.is_closed(),
-                    RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
-                        reply.is_closed() || !self.prepare_source_is_current(&job)
-                    }
-                    _ => false,
-                })
+            && writer.is_some_and(|writer| match writer {
+                RibUpdate::ReplacePeerExportPoliciesAuthoritatively { reply, .. } => {
+                    reply.is_closed()
+                }
+                RibUpdate::ApplyPacedExportPolicies { reply, .. } => reply.is_closed(),
+                RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
+                    reply.is_closed() || !self.prepare_source_is_current(&job)
+                }
+                _ => false,
+            })
         {
             self.release_first_group_writer(job);
             return;
