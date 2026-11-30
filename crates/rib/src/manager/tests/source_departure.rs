@@ -2134,6 +2134,15 @@ fn a_teardown_during_a_live_departure_stays_synchronous() {
 /// ends that turn and reaches the Loc-RIB before the departure finishes.
 #[tokio::test(start_paused = true)]
 async fn an_update_queued_inside_a_quiet_budget_loop_applies_before_the_departure_ends() {
+    struct ResetQuietClock;
+    impl Drop for ResetQuietClock {
+        fn drop(&mut self) {
+            set_quiet_unit_costs(None);
+        }
+    }
+
+    set_quiet_unit_costs(Some([Duration::from_millis(1), Duration::from_millis(9)]));
+    let _reset = ResetQuietClock;
     for shape in [Shape::Private, Shape::Grouped, Shape::FlowSpec] {
         Box::pin(departure(shape, 8, ROWS, ProbeArrival::InQuietLoop)).await;
         assert!(
