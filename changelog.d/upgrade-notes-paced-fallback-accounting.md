@@ -12,3 +12,6 @@
   cleanup errors. Historical cohort outcomes cannot identify the original
   refusal cause.
   [Dashboard queries and compatibility series](../docs/reference/operations.md#upgrading-policy-transition-dashboards).
+- `bgp_rib_outbound_owing_fallback_total` can read lower than on the previous
+  release: it no longer counts closed receivers, repeat evictions of the same
+  receiver, or refusals already handed to recovery.
