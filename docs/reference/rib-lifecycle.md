@@ -1146,12 +1146,12 @@ delivers routes, frees private tables or does both.
 | Readiness queries | Answered between polls and at checkpoints |
 | Unicast-only UPDATE from another peer | Can pass between pages if it shares no prefix with the job. A job that owes no unicast prefix checks no rows |
 | Installed export-chain reads | Can be served between pages |
-| Best-path lookups and explanations that name no receiver | Can be served between pages unless the job holds the prefix's family. A job with no input holds no family |
+| Best-path lookups and explanations that name no receiver | Can be served between pages unless the job holds the prefix's family. A job that only frees private tables holds no family |
 | Other operator reads and summaries | Wait |
-| Graceful-restart, LLGR, refresh-window and selection-deferral timers | Wait, and keep their original deadlines |
+| Graceful-restart, LLGR, refresh-window and selection-deferral timers | Wait, and keep their original deadlines. The attribute-GC timer also waits, but a sweep during an admitted UPDATE, or at the end of a job that does more than free private tables, clears its deadline |
 | End-of-RIB hold and conditional-advertisement timers | Run only if their expiry sends nothing |
 | Dirty resync, owed rows, initial replays and first-group builds | Wait |
-| End-of-RIB for the job's families | Waits until the job ends. If the departing peer had input, that includes its private pages, even after the last withdrawal. A job with no input holds no End-of-RIB itself, but marker retries wait |
+| End-of-RIB for the job's families | If the job delivers routes, waits until it ends, including any private pages after the last withdrawal. A job that only frees private tables holds no family, but marker retries still wait |
 | Session changes, commands and other primary messages | Stay in queue order behind the job |
 
 This hold has no fixed time limit, but the job cannot starve. Its detached
