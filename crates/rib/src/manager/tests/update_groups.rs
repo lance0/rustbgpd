@@ -6836,6 +6836,15 @@ async fn general_queries_served_between_precommit_polls_and_fenced_during_commit
     );
     assert_eq!(manager.route_page_advertised_version, accepted_version);
 
+    let queued = manager.query_rx.len();
+    assert!(queued > 0);
+    assert!(!manager.offer_paced_service());
+    assert_eq!(
+        manager.query_rx.len(),
+        queued,
+        "the due opportunity must retain the atomic read"
+    );
+
     // Terminal commit: the queued read is released by the ordinary
     // post-update drain, answers from the new generation, and the page
     // version has moved so the pre-commit continuation cannot resume.

@@ -565,12 +565,12 @@ async fn assert_injected_unicast_readiness_during_deferral(leased: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn injected_unicast_keeps_answering_readiness_during_selection_deferral() {
-    assert_injected_unicast_readiness_during_deferral(false).await;
+    Box::pin(assert_injected_unicast_readiness_during_deferral(false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn leased_unicast_keeps_answering_readiness_during_selection_deferral() {
-    assert_injected_unicast_readiness_during_deferral(true).await;
+    Box::pin(assert_injected_unicast_readiness_during_deferral(true)).await;
 }
 
 #[tokio::test(start_paused = true)]

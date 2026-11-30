@@ -267,10 +267,19 @@ impl RibManager {
     }
 
     pub(super) fn drain_summary_queries(&mut self) {
+        if !self.service_due() {
+            self.drain_summary_budget(QUERY_BUDGET_PER_CHUNK);
+        }
+    }
+
+    pub(super) fn drain_summary_budget(&mut self, limit: usize) {
         if self.unicast_release_partial() {
             return;
         }
-        for _ in 0..QUERY_BUDGET_PER_CHUNK {
+        for index in 0..limit {
+            if index > 0 && self.service_due() {
+                break;
+            }
             let query = match self.summary_rx.as_mut() {
                 Some(rx) => match rx.try_recv() {
                     Ok(query) => query,
@@ -389,7 +398,8 @@ impl RibManager {
             let started = std::time::Instant::now();
             summaries.view.retire(&mut || {
                 manager.replacement_checkpoint(false);
-                manager.drain_summary_queries();
+                // The actor cannot return to its service loop inside synchronous retirement.
+                manager.drain_summary_budget(QUERY_BUDGET_PER_CHUNK);
             });
             let retirement_us = started.elapsed().as_micros();
             tracing::debug!(target: "replacement_summary", operation, capture_us, retirement_us, peer_count,

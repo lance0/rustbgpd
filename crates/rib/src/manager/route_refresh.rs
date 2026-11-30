@@ -2817,7 +2817,7 @@ impl RibManager {
             {
                 self.deferred_refresh_cursor = Some(peer);
                 self.retry_pending_refresh(peer);
-                if poll_start.elapsed() >= self.flush_poll_budget {
+                if self.poll_budget_spent(poll_start) {
                     return peers[index + 1..]
                         .iter()
                         .any(|peer| self.pending_refresh.contains_key(peer));

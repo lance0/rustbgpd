@@ -52,6 +52,7 @@ use crate::fast_hash::ShardedMap;
 use peer_lifecycle::{PeerUpRegistration, SessionTeardownDisposition};
 mod route_refresh;
 mod selection_deferral;
+mod service_opportunity;
 mod slice_timing;
 mod source_departure;
 mod update_groups;
@@ -972,6 +973,7 @@ pub struct RibManager {
     /// fleet size (measured ~0.88 s of emission stagger at 700 members).
     /// Tests override this to force deterministic per-stride parking.
     flush_poll_budget: std::time::Duration,
+    service_deadline: Option<tokio::time::Instant>,
     /// Set by the actor's poll wrapper whenever the actor future returns
     /// `Pending`, whichever `select!` branch or await caused it; consumed by
     /// the primary run budget.
@@ -1220,6 +1222,8 @@ pub struct RibManager {
     rx: mpsc::Receiver<RibUpdate>,
     /// Priority channel for read-only queries (gRPC).
     query_rx: mpsc::Receiver<RibUpdate>,
+    /// An inspected general head retains its lane and its position until ordinary admission.
+    parked_general: Option<Box<RibUpdate>>,
     /// At most one mailbox of legacy general reads waits for a coherent view.
     release_general_reads: VecDeque<RibUpdate>,
     /// Independent primary-read bound. Startup expiry and primary closure
@@ -3298,6 +3302,7 @@ impl RibManager {
             #[cfg(test)]
             owing_log: HashMap::new(),
             flush_poll_budget: initial_flush_poll_budget(),
+            service_deadline: None,
             actor_suspended: Arc::default(),
             outbound_session_ids: HashMap::new(),
             live_sessions: HashMap::new(),
@@ -3476,6 +3481,7 @@ impl RibManager {
             metrics,
             rx,
             query_rx,
+            parked_general: None,
             release_general_reads: VecDeque::new(),
             release_primary_reads: VecDeque::new(),
             readiness_rx: None,
@@ -4516,23 +4522,25 @@ impl RibManager {
             self.handle_update(query);
             true
         } else if self.can_receive_first_group_general()
-            && self
-                .release_general_reads
-                .front()
-                .is_some_and(|q| !self.release_fences_read(q))
+            && let Some(query) = self.take_released_general()
         {
-            let query = self
-                .release_general_reads
-                .pop_front()
-                .expect("checked front");
-            if self.release_general_reads.is_empty() {
-                self.release_general_reads.shrink_to_fit();
-            }
             self.serve_general_query(query);
             true
         } else {
             false
         }
+    }
+
+    fn take_released_general(&mut self) -> Option<RibUpdate> {
+        let head = self.release_general_reads.front()?;
+        if self.release_fences_read(head) || !self.departure_read_allowed(head) {
+            return None;
+        }
+        let query = self.release_general_reads.pop_front();
+        if self.release_general_reads.is_empty() {
+            self.release_general_reads.shrink_to_fit();
+        }
+        query
     }
 
     /// Drain a bounded number of pending queries from the priority channel.
@@ -4545,15 +4553,43 @@ impl RibManager {
             return;
         }
         for _ in 0..limit {
-            if self.release_general_reads.len() >= self.query_rx.max_capacity()
-                || !self.can_receive_first_group_general()
-            {
+            if self.service_due() {
                 break;
             }
-            let Ok(query) = self.query_rx.try_recv() else {
+            if !self.can_receive_first_group_general() {
+                break;
+            }
+            if let Some(query) = self.take_released_general() {
+                self.serve_general_query(query);
+                continue;
+            }
+            if self.release_general_reads.len() >= self.query_rx.max_capacity() {
+                break;
+            }
+            let Some(query) = self.try_recv_general() else {
                 break;
             };
             self.serve_general_query(query);
+            if self.parked_general.is_some() {
+                break;
+            }
+        }
+    }
+
+    fn try_recv_general(&mut self) -> Option<RibUpdate> {
+        self.parked_general
+            .take()
+            .map(|q| *q)
+            .or_else(|| self.query_rx.try_recv().ok())
+    }
+
+    async fn recv_general(
+        parked: &mut Option<Box<RibUpdate>>,
+        rx: &mut mpsc::Receiver<RibUpdate>,
+    ) -> Option<RibUpdate> {
+        match parked.take() {
+            Some(query) => Some(*query),
+            None => rx.recv().await,
         }
     }
 
@@ -4562,6 +4598,10 @@ impl RibManager {
     /// through here so the post-commit query trace is consumed by the
     /// first general query dispatched, whichever path delivers it.
     fn serve_general_query(&mut self, query: RibUpdate) {
+        if self.pending_clean_policy_transition.is_some() && !Self::service_read(&query) {
+            self.parked_general = Some(Box::new(query));
+            return;
+        }
         self.retire_abandoned_destination_prestage();
         match self.first_group_intake(&query) {
             first_group_order::Intake::Apply => {}
@@ -4627,10 +4667,9 @@ impl RibManager {
     /// membership, installed policy, counters, and wire state untouched, so
     /// the primary state at this seam is exactly the pre-commit generation
     /// and a read answered here is what the same read would have returned
-    /// just before the transition was accepted. The query lane carries only
-    /// reads by construction (mutations arrive on the primary channel, which
-    /// stays fenced), so nothing served here can invalidate the parked
-    /// phase. The commit phase keeps the fence: membership and counters
+    /// just before the transition was accepted. A mutation sent on the public
+    /// general channel waits at its head until the transition settles.
+    /// The commit phase keeps the fence: membership and counters
     /// move per batch there, and its terminal poll advances the advertised
     /// page generation before any read can observe the new state.
     fn drain_general_queries_between_transition_polls(&mut self) {
@@ -4643,7 +4682,7 @@ impl RibManager {
                     distribution::CleanPolicyTransitionPollKind::Commit
                 )
             });
-        if pre_commit {
+        if pre_commit && !self.service_due() {
             self.drain_queries(QUERY_BUDGET_PER_CHUNK);
         }
     }
@@ -4987,7 +5026,7 @@ impl RibManager {
                 if !self.dirty_unit_remains(&attempted) {
                     return recovered;
                 }
-                if poll_start.elapsed() >= self.flush_poll_budget {
+                if self.poll_budget_spent(poll_start) {
                     return true;
                 }
                 continue;
@@ -5055,7 +5094,7 @@ impl RibManager {
             if !self.dirty_unit_remains(&attempted) {
                 return recovered;
             }
-            if poll_start.elapsed() >= self.flush_poll_budget {
+            if self.poll_budget_spent(poll_start) {
                 return true;
             }
         }
@@ -5362,9 +5401,7 @@ impl RibManager {
     pub(super) fn first_group_commit_frontier_reached(&self) -> bool {
         self.first_group_commit_remaining == Some(0)
             && self.pending_route_batches.is_empty()
-            && self.distribution_window.started.is_none()
-            && self.distribution_window.messages == 0
-            && self.pending_exact_export_withdrawals.is_empty()
+            && !self.distribution_window_open()
     }
 
     pub(super) fn clear_first_group_commit_frontier(&mut self) {
@@ -8551,7 +8588,14 @@ impl RibManager {
         let registration_wait_sleep = tokio::time::sleep(std::time::Duration::from_hours(24));
         tokio::pin!(registration_wait_sleep);
 
+        self.service_deadline = Some(tokio::time::Instant::now() + FLUSH_POLL_BUDGET);
         loop {
+            if self.service_due() {
+                let next = tokio::time::Instant::now() + FLUSH_POLL_BUDGET;
+                if self.offer_paced_service() {
+                    self.service_deadline = Some(next);
+                }
+            }
             if self.source_departure.is_some() {
                 // An UPDATE admitted between departure batches can lose the
                 // capacity notice lane. Fail stop as the loop top does.
@@ -8579,7 +8623,7 @@ impl RibManager {
                 // notice lane or a unit that would not fit ends the turn: the
                 // next unit may cost as much as the longest one so far.
                 let started = source_departure::quiet_clock();
-                let budget = source_departure::QUIET_LOOP_BUDGET.min(self.flush_poll_budget);
+                let budget = source_departure::QUIET_LOOP_BUDGET.min(self.remaining_poll_budget());
                 let mut first = true;
                 loop {
                     let unit = source_departure::quiet_clock();
@@ -8894,7 +8938,7 @@ impl RibManager {
             };
 
             let accept_summary = !self.unicast_release_partial();
-            let accept_general = query_rx_open
+            let accept_general = (query_rx_open || self.parked_general.is_some())
                 && !self.accepted_reload_build()
                 && self.release_general_reads.len() < self.query_rx.max_capacity()
                 && self.can_receive_first_group_general();
@@ -9018,7 +9062,7 @@ impl RibManager {
                 if self.drain_before_expiry(ExpiryTimer::RtcEor).await {
                     continue;
                 }
-                self.expire_eor_holds(bound);
+                self.fire_protocol_expiry(ExpiryTimer::RtcEor, bound);
                 continue;
             }
             if has_attr_gc_timer && attr_gc_sleep.deadline() <= now {
@@ -9096,7 +9140,7 @@ impl RibManager {
                 if self.drain_before_expiry(ExpiryTimer::Conditional).await {
                     continue;
                 }
-                let _ = self.fire_conditional_advertisement_timers(bound);
+                self.fire_protocol_expiry(ExpiryTimer::Conditional, bound);
                 continue;
             }
             if gr_due {
@@ -9104,15 +9148,7 @@ impl RibManager {
                 if self.drain_before_expiry(ExpiryTimer::GrStale).await {
                     continue;
                 }
-                let expired: Vec<PeerId> = self
-                    .gr_stale_deadlines
-                    .iter()
-                    .filter(|&(_, &deadline)| deadline <= bound)
-                    .map(|(&peer, _)| peer)
-                    .collect();
-                for peer in expired {
-                    self.sweep_gr_stale(peer);
-                }
+                self.fire_protocol_expiry(ExpiryTimer::GrStale, bound);
                 continue;
             }
             if llgr_due {
@@ -9120,7 +9156,7 @@ impl RibManager {
                 if self.drain_before_expiry(ExpiryTimer::LlgrStale).await {
                     continue;
                 }
-                self.sweep_expired_llgr_stale(bound);
+                self.fire_protocol_expiry(ExpiryTimer::LlgrStale, bound);
                 continue;
             }
             if refresh_due {
@@ -9128,7 +9164,7 @@ impl RibManager {
                 if self.drain_before_expiry(ExpiryTimer::RefreshWindow).await {
                     continue;
                 }
-                self.expire_refresh_windows(bound);
+                self.fire_protocol_expiry(ExpiryTimer::RefreshWindow, bound);
                 continue;
             }
             if selection_due {
@@ -9141,7 +9177,7 @@ impl RibManager {
                 {
                     continue;
                 }
-                self.expire_selection_deferral();
+                self.fire_protocol_expiry(ExpiryTimer::SelectionDeferral, now);
                 continue;
             }
 
@@ -9293,7 +9329,7 @@ impl RibManager {
                             None => self.summary_rx = None,
                         }
                     }
-                    query = self.query_rx.recv(), if accept_general => {
+                    query = Self::recv_general(&mut self.parked_general, &mut self.query_rx), if accept_general => {
                         match query {
                             Some(q) => self.serve_general_query(q),
                             None => query_rx_open = false,
@@ -9394,7 +9430,7 @@ impl RibManager {
                             None => self.summary_rx = None,
                         }
                     }
-                    query = self.query_rx.recv(), if accept_general => {
+                    query = Self::recv_general(&mut self.parked_general, &mut self.query_rx), if accept_general => {
                         match query {
                             Some(q) => self.serve_general_query(q),
                             None => query_rx_open = false,

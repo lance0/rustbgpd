@@ -2155,7 +2155,7 @@ impl RibManager {
                 self.replacement_checkpoint(false);
                 self.owing_cursor = Some(peer);
                 progressed |= self.owing_peer_step(peer);
-                if poll_start.elapsed() >= self.flush_poll_budget {
+                if self.poll_budget_spent(poll_start) {
                     return true;
                 }
             }

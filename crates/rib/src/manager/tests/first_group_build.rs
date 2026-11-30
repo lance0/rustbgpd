@@ -289,6 +289,25 @@ async fn held_writer_head_preserves_gr_expiry_cutoff_for_queued_refresh() {
     assert!(manager.first_group_commit_frontier_reached());
     assert_eq!(manager.expiry_cutoffs.remaining(timer), 2);
 
+    // The ready summary can run while this writer owns the fence; expiry
+    // still owes the pre-deadline EoR and refresh at the captured cutoff.
+    let (summary, rx) = mpsc::channel(1);
+    manager = manager.with_summary_queries(rx);
+    let (reply, mut view) = oneshot::channel();
+    summary
+        .try_send(crate::update::RibSummaryQuery::NeighborRibSnapshots {
+            peers: vec![source],
+            comparison: None,
+            include_retained: false,
+            reply,
+        })
+        .unwrap();
+    assert!(!manager.offer_paced_service());
+    assert!(view.try_recv().is_ok());
+    assert_eq!(manager.expiry_cutoffs.captured_at(timer), Some(now));
+    assert_eq!(manager.expiry_cutoffs.remaining(timer), 2);
+    assert!(manager.loc_rib.get(&kept).unwrap().is_stale);
+
     for _ in 0..64 {
         if manager.first_group_pending_writer().is_none() {
             break;
