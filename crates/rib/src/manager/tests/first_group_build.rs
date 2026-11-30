@@ -2168,7 +2168,9 @@ const SEAL_BUDGET: usize = crate::manager::first_group_build::BEHIND_TURNS_BEFOR
 #[tokio::test]
 async fn input_outrunning_the_build_behind_a_retained_session_end_seals_the_lane() {
     for (rows, discards) in [(2048, 0), (4096, 1), (16378, 1)] {
-        let seen = sealing(Passing::Endless(rows), 8192, true, usize::MAX, 2_000).await;
+        // A dense scan needs enough starting pages to remain active for the
+        // full pressure budget, including with two-chunk input.
+        let seen = sealing(Passing::Endless(rows), 16_384, true, usize::MAX, 2_000).await;
         eprintln!("endless x{rows}: {seen:?}");
         let commit = seen.commit_turn.unwrap_or_else(|| {
             panic!("x{rows}: the writer and the session end were postponed: {seen:?}")
@@ -2180,17 +2182,22 @@ async fn input_outrunning_the_build_behind_a_retained_session_end_seals_the_lane
             "x{rows}: {seen:?}"
         );
         let discards = seen.discards;
+        assert!(
+            usize::from(seen.max_behind_turns) >= SEAL_BUDGET,
+            "x{rows}: {seen:?}"
+        );
         // A build turn is every second owner turn until the seal, and a feed
         // that outruns the build keeps it behind on at least every other
-        // one (64 of 107 at two chunks, the slowest), so the budget is spent
+        // one, so the budget is spent
         // within four owner turns per behind turn.
         let sealed_at = seen.first_sealed_turn.unwrap();
         assert!(sealed_at <= 4 * SEAL_BUDGET, "x{rows}: {seen:?}");
         // Sealed, the table has stopped growing and every turn that is not
-        // a chunk of the message in flight is the build's. A page visits
-        // 1,024 buckets and the map has at most 16 buckets per 7 routes,
-        // so one pass is under three pages per 1,024 routes. A discarded
-        // table is retired and built again: three passes.
+        // a chunk of the message in flight is the build's. Discovery visits
+        // one slot per live prefix in packed storage. The group table may
+        // require empty bucket visits during retirement. Three pages per
+        // 1,024 routes covers either pass, with one retirement and a rebuild
+        // for each discard.
         let pass = 3 * seen.routes.div_ceil(1024) + 16;
         assert!(
             commit <= sealed_at + seen.sealed_chunk_turns + (1 + 2 * discards) * pass,
@@ -2230,7 +2237,9 @@ async fn a_burst_behind_a_retained_session_end_leaves_the_lane_open() {
         );
         // The sixteen-chunk message is ahead of the third peer's in the FIFO.
         assert!(
-            seen.marker_wait.is_some_and(|wait| wait <= 32) && commit > 12 + 32,
+            seen.marker_enqueued_turn
+                .zip(seen.marker_wait)
+                .is_some_and(|(enqueued, wait)| wait <= 32 && enqueued + wait < commit),
             "{feed:?}: {seen:?}"
         );
     }
@@ -2359,17 +2368,27 @@ fn other_destination(peer: PeerId, chain: u32) -> (RibUpdate, PolicyReply) {
     (update, response)
 }
 
-/// A founder's cold build on 16,384 routes, `parked` policy changes that
+/// A founder's cold build, `parked` policy changes that
 /// each need a different, cold destination behind it, and `feed` from
 /// another peer, stepped one `owner_turn` per iteration. Stops at `limit`
 /// turns, or once the live command has replied, the session end has been
 /// applied and the founder is grouped. Under an endless feed with a live
 /// command, the founder's next build having started stands in for the last.
+async fn waiting_destination(
+    feed: Passing,
+    parked: Parked,
+    session_end: bool,
+    limit: usize,
+) -> Waiting {
+    waiting_destination_on(8192, feed, parked, session_end, limit).await
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one scenario read top to bottom; splitting it would hide the order of events"
 )]
-async fn waiting_destination(
+async fn waiting_destination_on(
+    per_family: u16,
     feed: Passing,
     parked: Parked,
     session_end: bool,
@@ -2380,7 +2399,7 @@ async fn waiting_destination(
     } else {
         1
     };
-    let (mut manager, primary, mut receivers) = cold_build_with_policy_members(8192, members);
+    let (mut manager, primary, mut receivers) = cold_build_with_policy_members(per_family, members);
     let (incumbent, founder) = (receiver(1), receiver(100));
     let (mut response, mut abandoned) = (None, None);
     if parked != Parked::Nothing {
@@ -2477,10 +2496,10 @@ async fn waiting_destination(
             seen.restarted_turn = Some(turn);
         }
         if seen.replied_turn.is_none()
-            && response
-                .as_mut()
-                .is_some_and(|response| response.try_recv().is_ok())
+            && let Some(response) = response.as_mut()
+            && let Ok(result) = response.try_recv()
         {
+            assert!(result.is_ok(), "policy replacement failed: {result:?}");
             seen.replied_turn = Some(turn);
         }
         if seen.end_applied_turn.is_none() && !manager.outbound_peers.contains_key(&incumbent) {
@@ -2509,8 +2528,14 @@ async fn waiting_destination(
 async fn input_outrunning_a_founder_hands_its_slot_to_the_waiting_destination() {
     for rows in [2048, 4096, 16378] {
         for session_end in [false, true] {
-            let seen =
-                waiting_destination(Passing::Endless(rows), Parked::Live, session_end, 1_000).await;
+            let seen = waiting_destination_on(
+                16_384,
+                Passing::Endless(rows),
+                Parked::Live,
+                session_end,
+                1_000,
+            )
+            .await;
             eprintln!("endless x{rows}, session end {session_end}: {seen:?}");
             let replied = seen.replied_turn.unwrap_or_else(|| {
                 panic!("x{rows} {session_end}: the command waited for the feed: {seen:?}")
@@ -2528,7 +2553,7 @@ async fn input_outrunning_a_founder_hands_its_slot_to_the_waiting_destination() 
             if session_end {
                 assert!(
                     seen.end_applied_turn
-                        .is_some_and(|turn| turn <= replied + 2),
+                        .is_some_and(|turn| turn > replied && turn <= replied + 2),
                     "x{rows}: {seen:?}"
                 );
             }
@@ -2542,6 +2567,45 @@ async fn input_outrunning_a_founder_hands_its_slot_to_the_waiting_destination() 
             );
         }
     }
+}
+
+// With a smaller working set the dense scan can finish before the same
+// sustained two-chunk feed spends the pressure budget. The current owner
+// then commits, preserving the order of the queued command and session end.
+#[tokio::test]
+async fn a_dense_scan_finishes_before_retained_input_exhausts_its_pressure_budget() {
+    let feed = Passing::Endless(2048);
+    let writer = sealing(feed, 8192, true, usize::MAX, 2000).await;
+    let commit = writer.commit_turn.expect("the writer commits");
+    assert_eq!(writer.end_applied_turn, Some(commit + 1), "{writer:?}");
+    assert_eq!(writer.discards, 0, "{writer:?}");
+    assert!(
+        usize::from(writer.max_behind_turns) < SEAL_BUDGET && commit <= 4 * SEAL_BUDGET,
+        "{writer:?}"
+    );
+
+    let founder = waiting_destination(feed, Parked::Live, true, 1000).await;
+    let grouped = founder.founder_grouped_turn.expect("the founder publishes");
+    let replied = founder.replied_turn.expect("the parked command replies");
+    assert!(
+        grouped < replied && replied <= 8 * SEAL_BUDGET,
+        "{founder:?}"
+    );
+    assert!(
+        founder
+            .end_applied_turn
+            .is_some_and(|turn| turn > replied && turn <= replied + 2),
+        "{founder:?}"
+    );
+    assert_eq!(
+        (founder.discards, founder.sealed_turns),
+        (0, 0),
+        "{founder:?}"
+    );
+    assert!(
+        usize::from(founder.max_behind_turns) < SEAL_BUDGET,
+        "{founder:?}"
+    );
 }
 
 // A caller whose deadline lapsed while its command was parked has dropped

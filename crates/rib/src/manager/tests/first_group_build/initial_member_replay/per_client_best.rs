@@ -172,11 +172,15 @@ impl Run {
     /// Members 9 (the founder) and 1 share a published group. Member 1's
     /// replay is paced when `paced`, else one turn.
     fn start(paced: bool, shape: Shape) -> Self {
+        Self::with_rows(paced, shape, ROWS)
+    }
+
+    fn with_rows(paced: bool, shape: Shape, rows: u16) -> Self {
         let (mut manager, primary, _) = fixture(0);
         register_test_peer(&mut manager, peer_v4(THIRD), 0);
         for (i, source) in SOURCES[..3].iter().copied().enumerate() {
             // Every third preferred path is suppressed toward member 1.
-            let rows = (0..ROWS)
+            let rows = (0..rows)
                 .map(|n| input(prefixes(n)[0], source, PREFS[i], i == 0 && n % 3 == 0))
                 .collect();
             manager.handle_update(test_routes_received(peer_v4(source), rows));
@@ -240,6 +244,9 @@ impl Run {
                 break;
             }
             self.turn();
+            if !self.replaying() {
+                continue;
+            }
             if hot.len() < HOT {
                 hot.extend(self.table.keys().copied().take(HOT - hot.len()));
                 continue;
@@ -323,7 +330,11 @@ fn settle(manager: &mut RibManager) {
 
 /// The one-turn join of the same input, then the same changes in order.
 fn reference(shape: Shape, changes: &[Change]) -> Table {
-    let mut run = Run::start(false, shape);
+    reference_with_rows(shape, changes, ROWS)
+}
+
+fn reference_with_rows(shape: Shape, changes: &[Change], rows: u16) -> Table {
+    let mut run = Run::with_rows(false, shape, rows);
     settle(&mut run.manager);
     run.read();
     assert_eq!(run.markers, 1);
@@ -342,15 +353,22 @@ fn reference(shape: Shape, changes: &[Change]) -> Table {
 // change moves the RS view with no change to the shared row.
 #[test]
 fn per_client_best_paced_replay_matches_the_one_turn_join_under_churn() {
+    // Keep at least eight distinct churn turns after the first admitted page,
+    // including when a packed scan finds no vacant slots to visit.
+    const CHURN_ROWS: u16 = 12 * 1024;
     for shape in SHAPES {
         for seed in [1, 7, 42] {
-            let mut paced = Run::start(true, shape);
+            let mut paced = Run::with_rows(true, shape, CHURN_ROWS);
             let changes = paced.churn(seed, 4, 160);
-            assert!(changes.len() >= 32, "too few mid-replay changes");
+            assert!(
+                changes.len() >= 32,
+                "{shape:?} seed={seed}: only {} mid-replay changes",
+                changes.len()
+            );
             paced.assert_paced();
             assert_eq!(
                 paced.table,
-                reference(shape, &changes),
+                reference_with_rows(shape, &changes, CHURN_ROWS),
                 "{shape:?} seed={seed}: paced replay differs from the one-turn join"
             );
         }

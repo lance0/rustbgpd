@@ -77,7 +77,18 @@ impl Fleet {
     }
 
     fn with_members(rows: u16, sparse: bool, initial_tag: u32, members: u8) -> Self {
+        Self::with_loc_rib(rows, sparse, initial_tag, members, crate::LocRib::new())
+    }
+
+    fn with_loc_rib(
+        rows: u16,
+        sparse: bool,
+        initial_tag: u32,
+        members: u8,
+        loc_rib: crate::LocRib,
+    ) -> Self {
         let (mut manager, tx, _) = fixture(0);
+        manager.loc_rib = loc_rib;
         manager.first_group_build_min_routes = usize::MAX;
         let all = (0..rows)
             .map(|i| {
@@ -262,7 +273,12 @@ struct Measurement {
     retired_sync: usize,
 }
 
-async fn physical_work(rows: u16, restore: bool) -> Measurement {
+async fn physical_work(rows: u16, restore: bool, reserved: bool) -> Measurement {
+    let loc_rib = if reserved {
+        crate::LocRib::with_capacity(usize::from(rows))
+    } else {
+        crate::LocRib::new()
+    };
     let (initial, target) = if restore { (NEW, OLD) } else { (OLD, NEW) };
     let Fleet {
         mut manager,
@@ -270,7 +286,7 @@ async fn physical_work(rows: u16, restore: bool) -> Measurement {
         mut feeds,
         mut wire,
         ..
-    } = Fleet::new(rows, true, initial);
+    } = Fleet::with_loc_rib(rows, true, initial, 2, loc_rib);
     manager.first_group_build_min_routes = 1;
     let (update, mut reply) = command(&policy(target), restore, 2);
     tx.try_send(update).unwrap();
@@ -327,24 +343,35 @@ async fn physical_work(rows: u16, restore: bool) -> Measurement {
 }
 
 async fn check_physical_work(restore: bool) {
-    let small = physical_work(4096, restore).await;
-    let large = physical_work(8192, restore).await;
-    eprintln!("restore={restore}; 2048 live: {small:?}; 4096 live: {large:?}");
-    for (live, count) in [(2048, &small), (4096, &large)] {
-        assert!(
-            count.peak > 0 && count.peak <= PAGE,
-            "{live} live: {count:?}"
+    for reserved in [false, true] {
+        let small = physical_work(4096, restore, reserved).await;
+        let large = physical_work(8192, restore, reserved).await;
+        eprintln!(
+            "restore={restore}, reserved={reserved}; 2048 live: {small:?}; 4096 live: {large:?}"
         );
-        assert_eq!(count.sync_rows, 0, "{count:?}");
-        assert_eq!(count.retired_sync, 0, "{count:?}");
-        assert!(count.retired_slots > 0, "{count:?}");
-        assert!(
-            count.discovery > live,
-            "empty physical buckets must be charged: {count:?}"
-        );
-        assert!(count.repairs > 0 && count.staged >= live, "{count:?}");
+        for (live, count) in [(2048, &small), (4096, &large)] {
+            assert!(
+                count.peak > 0 && count.peak <= PAGE,
+                "{live} live: {count:?}"
+            );
+            assert_eq!(count.sync_rows, 0, "{count:?}");
+            assert_eq!(count.retired_sync, 0, "{count:?}");
+            assert!(count.retired_slots > 0, "{count:?}");
+            if reserved {
+                assert!(
+                    count.discovery > live,
+                    "empty hash buckets must be charged: {count:?}"
+                );
+            } else {
+                assert_eq!(
+                    count.discovery, live,
+                    "packed leaves skip vacancies: {count:?}"
+                );
+            }
+            assert!(count.repairs > 0 && count.staged >= live, "{count:?}");
+        }
+        assert!(large.polls > small.polls, "{small:?}, {large:?}");
     }
-    assert!(large.polls > small.polls, "{small:?}, {large:?}");
 }
 
 #[tokio::test]
