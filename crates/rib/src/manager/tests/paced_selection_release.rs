@@ -1948,7 +1948,7 @@ async fn check_replacement_after_partial_selection(paths: u32, receivers: u8, pr
         &[("job", "release_selection"), ("cause", "lag")],
     );
     if prior_discards == 0 {
-        assert!(over_budget.is_empty());
+        assert_eq!(over_budget, [] as [usize; 0]);
         assert!(fallbacks.abs() < f64::EPSILON);
     } else {
         assert_eq!(
