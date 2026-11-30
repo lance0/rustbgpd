@@ -215,3 +215,54 @@ fn in_place_shrink_of_sole_longest_row_lowers_maximum() {
         assert_eq!(outcome, expected, "shrink={shrink}");
     }
 }
+
+#[test]
+fn withdrawing_the_only_prestaged_row_commits_with_zero_maximum() {
+    let policy = community_chain(0xFDE8_0002);
+    let prefix = Prefix::V4(fixture_prefix(0));
+    let after_withdrawal = || {
+        let (mut manager, peers, mut receivers) = direct_clean_transition_manager(2, 1, None);
+        let probes = Arc::new(AtomicUsize::new(0));
+        install_prestage_test_encoder(&mut manager, peers[1], 2, 192, &probes);
+        let (source, destination) = complete_prestage(&mut manager, peers[0], &policy);
+        let prepared = manager.prestaged_inventory.as_ref().unwrap();
+        assert_eq!(prepared.announce.len(), 1);
+        assert_eq!(prepared.announce[0].prefix, prefix);
+        let proof = prepared.probe.as_ref().unwrap();
+        assert_eq!(proof.encoded_lengths, [256]);
+        assert_eq!(proof.maximum_length(), 256);
+
+        churn_fixture_source(&mut manager, vec![], vec![prefix]);
+        for receiver in &mut receivers {
+            let update = receiver.try_recv().map(delivered).unwrap();
+            assert_eq!(
+                update.unicast_withdrawals().copied().collect::<Vec<_>>(),
+                [(prefix, 0)]
+            );
+            assert!(update.announce.is_empty() && update.end_of_rib.is_empty());
+            assert!(receiver.is_empty());
+        }
+        (manager, peers, receivers, source, destination)
+    };
+
+    // Taking the reconciled proof consumes it. Inspect it on one fixture and
+    // drive an identical withdrawal through the whole cohort on a fresh one.
+    let (mut manager, _peers, _receivers, source, destination) = after_withdrawal();
+    let crate::manager::update_groups::PrestagedInventoryOutcome::Ready(rows, Some(proof)) =
+        manager.take_prestaged_transition_inventory(source, destination, &[])
+    else {
+        panic!("withdrawal of the last row must retain the completed proof");
+    };
+    let inventory = rows.finish(&mut |_| {});
+    assert!(inventory.announce.is_empty() && inventory.next_hop_override.is_empty());
+    assert!(proof.encoded_lengths.is_empty());
+    assert_eq!(proof.maximum_length(), 0);
+
+    let (mut manager, peers, receivers, _, destination) = after_withdrawal();
+    super::commit_source_retirement::commit_fenced(&mut manager, &peers, &policy);
+    for (peer, receiver) in peers.into_iter().zip(receivers) {
+        assert_eq!(manager.grouped_member_of(peer), Some(destination));
+        assert_eq!(manager.export_policy_for(peer), Some(&policy));
+        assert!(receiver.is_empty(), "empty commit emitted an UPDATE or EoR");
+    }
+}
