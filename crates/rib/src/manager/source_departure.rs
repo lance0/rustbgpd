@@ -4,6 +4,7 @@
 
 use super::distribution::ReleaseDistribution;
 use super::helpers::{LOCAL_PEER, prefix_family, unicast_deferral_exempt};
+use super::intake::{RouteInput, operation};
 use super::{Afi, HashSet, Overtake, PeerId, Prefix, RibManager, RibUpdate, Safi};
 use crate::adj_rib_in::AdjRibIn;
 use crate::route::{FlowSpecKey, Route};
@@ -82,7 +83,7 @@ pub(super) fn quiet_delivery_members(keys: usize) -> usize {
 
 #[derive(Clone, Copy)]
 enum PrimaryTurn {
-    AfterBatch,
+    AfterBatch(usize),
     CheckFrom(usize),
     Fenced,
 }
@@ -95,7 +96,7 @@ enum Exporters {
 }
 
 enum PrimaryHead {
-    Independent,
+    Independent(usize),
     CheckFrom(usize),
     Fenced,
 }
@@ -211,6 +212,9 @@ impl SourceDeparture {
         let rows = announced.len() + withdrawn.len();
         let end = (offset + KEYS_PER_PAGE).min(rows);
         for index in offset..end {
+            #[cfg(test)]
+            super::tests::source_departure::HEAD_KEY_INSPECTIONS
+                .set(super::tests::source_departure::HEAD_KEY_INSPECTIONS.get() + 1);
             let prefix = if index < announced.len() {
                 &announced[index].prefix
             } else {
@@ -227,7 +231,7 @@ impl SourceDeparture {
             }
         }
         if end == rows {
-            PrimaryHead::Independent
+            PrimaryHead::Independent(end)
         } else {
             PrimaryHead::CheckFrom(end)
         }
@@ -235,39 +239,16 @@ impl SourceDeparture {
 
     /// Whether a message of at most one seam's rows commutes with this
     /// departure: another source, and no key the departure still owes.
-    pub(super) fn independent(&self, update: &RibUpdate) -> bool {
-        matches!(self.classify(update, 0), PrimaryHead::Independent)
+    pub(super) fn independent(&self, update: &RibUpdate, shape: RouteInput) -> bool {
+        let op = operation(update);
+        matches!(self.classify(op, shape, 0), PrimaryHead::Independent(_))
     }
 
-    fn classify(&self, update: &RibUpdate, offset: usize) -> PrimaryHead {
-        match update {
-            RibUpdate::SessionRoutes { routes, .. } => self.classify(routes, offset),
-            RibUpdate::RoutesReceived {
-                peer,
-                announced,
-                withdrawn,
-                flowspec_announced,
-                flowspec_withdrawn,
-                evpn_announced,
-                evpn_withdrawn,
-                ..
-            } if flowspec_announced.is_empty()
-                && flowspec_withdrawn.is_empty()
-                && evpn_announced.is_empty()
-                && evpn_withdrawn.is_empty() =>
-            {
-                self.independent_routes(offset, *peer, announced, withdrawn)
-            }
-            RibUpdate::WireRoutesReceived(batch)
-                if batch.flowspec_announced.is_empty()
-                    && batch.flowspec_withdrawn.is_empty()
-                    && batch.evpn_announced.is_empty()
-                    && batch.evpn_withdrawn.is_empty() =>
-            {
-                self.independent_routes(offset, batch.peer, &batch.announced, &batch.withdrawn)
-            }
-            _ => PrimaryHead::Fenced,
-        }
+    fn classify(&self, op: &RibUpdate, shape: RouteInput, offset: usize) -> PrimaryHead {
+        let Some((peer, announced, withdrawn)) = shape.unicast_rows(op) else {
+            return PrimaryHead::Fenced;
+        };
+        self.independent_routes(offset, peer, announced, withdrawn)
     }
 }
 
@@ -451,7 +432,7 @@ impl RibManager {
         let primary = if pages == 1 {
             PrimaryTurn::CheckFrom(0)
         } else {
-            PrimaryTurn::AfterBatch
+            PrimaryTurn::AfterBatch(0)
         };
         let mut work = Box::new(SourceDeparture {
             source,
@@ -473,10 +454,17 @@ impl RibManager {
         // A queued head that cannot commute, such as the next PeerDown, waits
         // for the whole departure. Fence it now so the first page runs quiet.
         self.parked.peek(&mut self.rx);
-        if let Some(update) = self.parked.head()
-            && matches!(work.classify(update, 0), PrimaryHead::Fenced)
-        {
-            work.primary = PrimaryTurn::Fenced;
+        if let Some((update, shape)) = self.parked.classified_head() {
+            work.primary = match work.classify(operation(update), shape, 0) {
+                PrimaryHead::Fenced => PrimaryTurn::Fenced,
+                PrimaryHead::Independent(next) | PrimaryHead::CheckFrom(next) => {
+                    if pages == 1 {
+                        PrimaryTurn::CheckFrom(next)
+                    } else {
+                        PrimaryTurn::AfterBatch(next)
+                    }
+                }
+            };
         }
         self.source_departure = Some(work);
     }
@@ -550,8 +538,8 @@ impl RibManager {
         work.best = best;
         work.held = held;
         work.unicast = unicast;
-        if matches!(work.primary, PrimaryTurn::AfterBatch) {
-            work.primary = PrimaryTurn::CheckFrom(0);
+        if let PrimaryTurn::AfterBatch(offset) = work.primary {
+            work.primary = PrimaryTurn::CheckFrom(offset);
         }
     }
 
@@ -622,8 +610,8 @@ impl RibManager {
             return;
         }
         work.progress += std::mem::take(&mut work.page_rows);
-        if matches!(work.primary, PrimaryTurn::AfterBatch) {
-            work.primary = PrimaryTurn::CheckFrom(0);
+        if let PrimaryTurn::AfterBatch(offset) = work.primary {
+            work.primary = PrimaryTurn::CheckFrom(offset);
         }
     }
 
@@ -650,18 +638,24 @@ impl RibManager {
             .as_mut()
             .expect("departure owns the actor");
         if let PrimaryTurn::CheckFrom(offset) = work.primary {
-            work.primary = PrimaryTurn::AfterBatch;
+            work.primary = PrimaryTurn::AfterBatch(0);
             debug_assert!(work.page.is_none());
             self.parked.peek(&mut self.rx);
-            if let Some(update) = self.parked.head() {
-                match work.classify(update, offset) {
+            if let Some((update, shape)) = self.parked.classified_head() {
+                match work.classify(operation(update), shape, offset) {
                     PrimaryHead::CheckFrom(offset) => {
                         work.primary = PrimaryTurn::CheckFrom(offset);
                         return false;
                     }
                     PrimaryHead::Fenced => work.primary = PrimaryTurn::Fenced,
-                    PrimaryHead::Independent => {
+                    PrimaryHead::Independent(end) => {
+                        // A disjoint route stays at the FIFO head if a writer or replay holds it.
+                        work.primary = PrimaryTurn::AfterBatch(end);
                         if let Some(update) = self.try_recv_primary() {
+                            self.source_departure
+                                .as_mut()
+                                .expect("live departure")
+                                .primary = PrimaryTurn::AfterBatch(0);
                             self.handle_update(update);
                             return false;
                         }

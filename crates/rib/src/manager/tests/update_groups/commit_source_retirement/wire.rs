@@ -421,17 +421,25 @@ async fn optional_retirement_keeps_query_seams_and_one_chunk_per_physical_poll()
             assert_eq!(manager.distribution_window.messages, 1);
             assert_eq!(manager.pending_route_batches.len(), 1);
         }
+        let sentinel = fixture_prefix(230);
+        let source = if rows > limit {
+            register_test_peer(&mut manager, peer_v4(OVERLAP_RESTARTER), 0);
+            seed_overlap_restart(&mut manager, sentinel);
+            OVERLAP_RESTARTER
+        } else {
+            SOURCE
+        };
         let routes = (0..u32::try_from(rows).unwrap())
             .map(|i| {
                 let prefix = Ipv4Prefix::new(Ipv4Addr::from(0xc612_8000 + i), 32);
-                crate::test_support::make_route_with_lp(prefix, SOURCE, 100)
+                crate::test_support::make_route_with_lp(prefix, source, 100)
             })
             .collect();
-        tx.try_send(test_routes_received(peer_v4(SOURCE), routes))
+        tx.try_send(test_routes_received(peer_v4(source), routes))
             .unwrap();
         let next = if follows_with_eor {
             RibUpdate::EndOfRib {
-                peer: peer_v4(SOURCE),
+                peer: peer_v4(source),
                 session_id: 0,
                 afi: Afi::Ipv4,
                 safi: Safi::Unicast,
@@ -447,6 +455,15 @@ async fn optional_retirement_keeps_query_seams_and_one_chunk_per_physical_poll()
             general
                 .try_send(RibUpdate::QueryLocRibCount { reply })
                 .unwrap();
+            let (reply, mut stale) = oneshot::channel();
+            if rows > limit {
+                general
+                    .try_send(RibUpdate::LookupBestPath {
+                        prefix: Prefix::V4(sentinel),
+                        reply,
+                    })
+                    .unwrap();
+            }
             let before = group_work();
             assert!(
                 actor
@@ -464,7 +481,194 @@ async fn optional_retirement_keeps_query_seams_and_one_chunk_per_physical_poll()
                 "rows={rows}, following EoR={follows_with_eor}"
             );
             assert_eq!(work_since(&before, "optional_retirement_pages"), 0);
+            if rows > limit {
+                assert!(
+                    stale.try_recv().unwrap().unwrap().best.unwrap().is_stale,
+                    "queued EoR must leave the stale route installed"
+                );
+            }
             last_count = received;
         }
+        if rows > limit {
+            // The first two reads saw 1,024 and one new row respectively.
+            // An early EoR would also have removed the unrefreshed sentinel.
+            let (reply, mut count) = oneshot::channel();
+            general
+                .try_send(RibUpdate::QueryLocRibCount { reply })
+                .unwrap();
+            let (reply, mut stale) = oneshot::channel();
+            general
+                .try_send(RibUpdate::LookupBestPath {
+                    prefix: Prefix::V4(sentinel),
+                    reply,
+                })
+                .unwrap();
+            assert!(
+                actor
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            assert!(stale.try_recv().unwrap().is_none());
+            assert_eq!(
+                count.try_recv().unwrap(),
+                last_count - 1,
+                "EoR retires exactly the stale sentinel on poll three"
+            );
+        }
+    }
+}
+
+fn retirement_input_fixture() -> (
+    RibManager,
+    mpsc::Sender<RibUpdate>,
+    Vec<mpsc::Receiver<OutboundRouteUpdate>>,
+) {
+    let (mut manager, peers, receivers) = rs_fixture(2, 4);
+    let policy = one_prefix_chain(0xFDE8_2102);
+    complete_prestage(&mut manager, peers[0], &policy);
+    commit_fenced(&mut manager, &peers, &policy);
+    assert!(manager.transition_source_retiring().is_some());
+    crate::manager::tests::distribution_window::untimed_window(&mut manager);
+    let (tx, rx) = mpsc::channel(8);
+    manager.rx = rx;
+    (manager, tx, receivers)
+}
+
+fn retirement_eor(peer: PeerId) -> RibUpdate {
+    RibUpdate::EndOfRib {
+        peer,
+        session_id: 0,
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retirement_chunk_start_leaves_a_passed_session_end_at_the_head() {
+    let (mut manager, tx, _receivers) = retirement_input_fixture();
+    let other = peer_v4(OVERLAP_RESTARTER);
+    register_test_peer(&mut manager, other, 0);
+    tx.try_send(RibUpdate::PeerDown {
+        peer: other,
+        session_id: 0,
+    })
+    .unwrap();
+    let (key, permit) = send_metered_answer(&tx, vec![source_route(210, 200, false)], false);
+    assert!(manager.drain_primary_unit(true).await);
+    assert_eq!(
+        crate::manager::tests::inbound_overtake::overtakes(&manager),
+        [("drain".to_owned(), 1.0)]
+    );
+    assert!(
+        matches!(manager.parked.peek(&mut manager.rx), Some(RibUpdate::PeerDown { peer, .. }) if *peer == other)
+    );
+    assert!(manager.loc_rib.get(&key).is_none());
+    assert_eq!(permit.unfinished(), 1);
+    assert!(manager.drain_primary_unit(true).await);
+    assert_eq!(permit.unfinished(), 0);
+    assert!(manager.loc_rib.get(&key).is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn retirement_chunk_start_leaves_a_successor_beyond_the_expiry_cutoff_unread() {
+    let (mut manager, tx, _receivers) = retirement_input_fixture();
+    let (key, permit) = send_metered_answer(&tx, vec![source_route(210, 200, false)], false);
+    let now = tokio::time::Instant::now();
+    let timer = crate::manager::ExpiryTimer::GrStale;
+    manager
+        .expiry_cutoffs
+        .observe(timer, Some(now), now, manager.primary_backlog());
+    tx.try_send(retirement_eor(peer_v4(SOURCE))).unwrap();
+    // The ordinary expiry drain also disables combined work at its caller.
+    assert!(manager.drain_primary_unit(true).await);
+    assert_eq!(manager.expiry_cutoffs.remaining(timer), 0);
+    assert_eq!((manager.parked.len(), manager.rx.len()), (0, 1));
+    assert!(manager.loc_rib.get(&key).is_none());
+    assert_eq!(permit.unfinished(), 1);
+    assert!(manager.drain_primary_unit(true).await);
+    assert_eq!(permit.unfinished(), 0);
+    assert!(manager.loc_rib.get(&key).is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn retirement_chunk_start_defers_a_previously_indexed_fifo_head() {
+    let (mut manager, tx, _receivers) = retirement_input_fixture();
+    let other = peer_v4(OVERLAP_RESTARTER);
+    register_test_peer(&mut manager, other, 0);
+    let wide = |start: u8| {
+        (start..start + 17)
+            .map(|i| source_route(i, 200, false))
+            .collect()
+    };
+    let (first_key, first) = send_metered_answer(&tx, wide(40), false);
+    let (key, second) = send_metered_answer(&tx, wide(70), false);
+    let mut row = source_route(210, 200, false);
+    set_peer(&mut row, other);
+    let (small_key, small) = send_metered_answer(&tx, vec![row], false);
+    tx.try_send(retirement_eor(peer_v4(SOURCE))).unwrap();
+    assert!(manager.drain_primary_unit(true).await);
+    assert_eq!(
+        crate::manager::tests::inbound_overtake::overtakes(&manager),
+        [("drain".to_owned(), 1.0)]
+    );
+    assert!(manager.drain_primary_unit(true).await);
+    // The small chunk opened the window and admitted the first wide input.
+    assert!(manager.loc_rib.get(&small_key).is_some());
+    assert!(manager.loc_rib.get(&first_key).is_none());
+    assert_eq!((small.unfinished(), first.unfinished()), (1, 17));
+    assert_eq!(manager.pending_route_batches.len(), 1);
+    assert_eq!(
+        (manager.parked.len(), manager.parked.indexed_rows()),
+        (1, 17)
+    );
+    assert!(manager.drain_primary_unit(true).await);
+    assert!(manager.loc_rib.get(&first_key).is_some());
+    assert_eq!((small.unfinished(), first.unfinished()), (0, 0));
+    assert_eq!(
+        (manager.parked.len(), manager.parked.indexed_rows()),
+        (1, 17)
+    );
+    assert!(manager.pending_route_batches.is_empty());
+    assert!(manager.drain_primary_unit(true).await);
+    assert_eq!(second.unfinished(), 17);
+    assert!(manager.loc_rib.get(&key).is_none());
+    assert!(manager.drain_primary_unit(true).await);
+    assert_eq!(second.unfinished(), 0);
+    assert!(manager.loc_rib.get(&key).is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn retirement_chunk_start_requires_at_most_one_parked_head_before_and_after_admission() {
+    for context_first in [false, true] {
+        let (mut manager, tx, _receivers) = retirement_input_fixture();
+        let context = || RibUpdate::PeerAddPathLimits {
+            peer: peer_v4(SOURCE),
+            session_id: 0,
+            limits: vec![],
+        };
+        if context_first {
+            tx.try_send(context()).unwrap();
+        }
+        let rows = (40..57).map(|i| source_route(i, 200, false)).collect();
+        let (key, permit) = send_metered_answer(&tx, rows, false);
+        if !context_first {
+            tx.try_send(context()).unwrap();
+        }
+        tx.try_send(retirement_eor(peer_v4(SOURCE))).unwrap();
+        if context_first {
+            assert!(manager.drain_primary_unit(true).await);
+            assert_eq!(
+                (manager.parked.len(), manager.parked.indexed_rows()),
+                (2, 0)
+            );
+        }
+        assert!(manager.drain_primary_unit(true).await);
+        assert_eq!(manager.parked.len(), if context_first { 1 } else { 2 });
+        assert_eq!(permit.unfinished(), 17);
+        assert!(manager.loc_rib.get(&key).is_none());
+        assert!(manager.drain_primary_unit(true).await);
+        assert!(manager.loc_rib.get(&key).is_some());
+        assert_eq!(permit.unfinished(), 0);
     }
 }

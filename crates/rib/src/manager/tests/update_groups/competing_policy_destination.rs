@@ -434,6 +434,132 @@ fn refused_cold_batch_replies_without_displacing_founder_or_prepared_destination
 }
 
 #[tokio::test]
+async fn republished_founder_writer_precedes_eight_retained_policy_requests() {
+    use tokio::sync::oneshot::error::TryRecvError::Empty;
+
+    let (mut manager, peers, mut receivers) = direct_clean_transition_manager(4, 1, None);
+    let (primary, rx) = mpsc::channel(16);
+    manager.rx = rx;
+    let target = community_chain(0xfde8_8100);
+    let (reply, mut applied) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        peer: peers[2],
+        export_policy: Some(target.clone()),
+        reply,
+    });
+    assert_eq!(applied.try_recv().unwrap(), Ok(()));
+    manager.first_group_build_min_routes = 1;
+    let _founder = join_overlap_founder(&mut manager, 1);
+    let (reply, mut original) = oneshot::channel();
+    primary
+        .try_send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements: vec![
+                crate::update::PeerExportPolicyReplacement {
+                    peer: peers[0],
+                    export_policy: None,
+                },
+                crate::update::PeerExportPolicyReplacement {
+                    peer: peers[1],
+                    export_policy: Some(target),
+                },
+            ],
+            reply,
+        })
+        .unwrap();
+    assert!(manager.drain_ready_updates().await);
+    assert!(manager.first_group_pending_writer().is_some());
+    assert!(manager.first_group_deferred_intents.is_empty());
+
+    // The second target becomes cold before the held writer re-enters dispatch.
+    primary
+        .try_send(RibUpdate::PeerDown {
+            peer: peers[2],
+            session_id: 0,
+        })
+        .unwrap();
+    let mut younger = Vec::new();
+    for n in 0..8 {
+        let policy = community_chain(0xfde8_8200 + n);
+        let (reply, response) = oneshot::channel();
+        primary
+            .try_send(RibUpdate::ReplacePeerExportPolicy {
+                peer: peers[3],
+                export_policy: Some(policy.clone()),
+                reply,
+            })
+            .unwrap();
+        younger.push((policy, response));
+    }
+    for _ in 0..32 {
+        manager.advance_first_group_build();
+        if manager.first_group_commit_remaining.is_some() {
+            break;
+        }
+    }
+    assert_eq!(manager.first_group_commit_remaining, Some(9));
+    for left in (0..9).rev() {
+        assert!(manager.drain_ready_updates().await);
+        assert_eq!(manager.first_group_commit_remaining, Some(left));
+    }
+    assert_eq!(manager.current_session_id(peers[2]), None);
+    assert_eq!(manager.first_group_deferred_intents.len(), 8);
+    assert_eq!(original.try_recv(), Err(Empty));
+    manager.advance_first_group_build();
+    assert!(manager.optional_destination_retirement_active());
+    assert_eq!(manager.first_group_deferred_intents.len(), 9);
+    assert_eq!(original.try_recv(), Err(Empty));
+    assert!(
+        younger
+            .iter_mut()
+            .all(|(_, reply)| reply.try_recv() == Err(Empty))
+    );
+
+    let (reply, mut fresh) = oneshot::channel();
+    primary
+        .try_send(RibUpdate::ReplacePeerExportPolicy {
+            peer: peers[3],
+            export_policy: None,
+            reply,
+        })
+        .unwrap();
+    for _ in 0..32 {
+        if !manager.optional_destination_retirement_active() {
+            break;
+        }
+        manager.advance_optional_destination_retirement();
+    }
+    assert!(!manager.optional_destination_retirement_active());
+    assert!(manager.try_recv_primary().is_none());
+    let writer = manager.take_first_group_deferred_intent().unwrap();
+    assert!(matches!(
+        writer,
+        RibUpdate::ReplacePeerExportPoliciesAuthoritatively { .. }
+    ));
+    manager.handle_update(writer);
+    for _ in 0..32 {
+        if !manager.accepted_reload_build() {
+            break;
+        }
+        manager.advance_first_group_build();
+    }
+    assert!(!manager.accepted_reload_build());
+    original.try_recv().unwrap().unwrap();
+    for (policy, response) in &mut younger {
+        while receivers[3].try_recv().map(delivered).is_ok() {}
+        assert_eq!(response.try_recv(), Err(Empty));
+        assert!(manager.try_recv_primary().is_none());
+        let next = manager.take_first_group_deferred_intent().unwrap();
+        manager.handle_update(next);
+        assert_eq!(response.try_recv().unwrap(), Ok(()));
+        assert_eq!(manager.export_policy_for(peers[3]), Some(&*policy));
+        assert_eq!(fresh.try_recv(), Err(Empty));
+    }
+    assert!(manager.drain_ready_updates().await);
+    assert_eq!(fresh.try_recv().unwrap(), Ok(()));
+    assert!(manager.export_policy_for(peers[3]).is_none());
+}
+
+#[tokio::test]
 async fn occupied_policy_destination_can_commit_while_an_unrelated_founder_scans() {
     let (mut manager, members, _receivers) = direct_clean_transition_manager(3, 1, None);
     let policy = community_chain(0xfde8_2416);

@@ -3340,7 +3340,7 @@ async fn gr_eor_after_llgr_reconnect_resolves_mixed_paths() {
 #[tokio::test(start_paused = true)]
 async fn typed_family_readvertisement_moves_the_stale_gauge_bare_or_metered() {
     const VPN: (Afi, Safi) = (Afi::Ipv4, Safi::MplsVpn);
-    for metered in [false, true] {
+    for depth in 0..=2 {
         let (_tx, mut manager) = direct_manager(None);
         let source = retention_source();
         let _out_rx = establish_peer(&mut manager, source);
@@ -3357,17 +3357,16 @@ async fn typed_family_readvertisement_moves_the_stale_gauge_bare_or_metered() {
         assert_eq!(gr_gauges(&manager, source), (1.0, 1.0));
 
         let budget = crate::ingest_budget::IngestBudget::new();
-        let update = if metered {
-            readvertised().metered(&budget)
-        } else {
-            readvertised()
-        };
-        assert_eq!(matches!(update, RibUpdate::SessionRoutes { .. }), metered);
+        let update = (0..depth).fold(readvertised(), |routes, _| RibUpdate::SessionRoutes {
+            permit: budget.charge(1),
+            routes: Box::new(routes),
+        });
+        assert_eq!(budget.unfinished(), depth);
         manager.handle_update(update);
         assert_eq!(
             gr_gauges(&manager, source),
             (1.0, 0.0),
-            "metered {metered}: the re-advertised route is no longer stale"
+            "envelope depth {depth}: the re-advertised route is no longer stale"
         );
     }
 }
