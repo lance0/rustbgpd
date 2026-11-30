@@ -771,8 +771,7 @@ impl RibManager {
             let episode = dirty.then(|| {
                 self.dirty_since
                     .get(&peer)
-                    .map(|episode| episode.since)
-                    .unwrap_or_else(tokio::time::Instant::now)
+                    .map_or_else(tokio::time::Instant::now, |episode| episode.since)
             });
             if dirty {
                 self.refresh_eor_retry(peer);
@@ -1019,8 +1018,7 @@ impl RibManager {
         let since = self
             .dirty_since
             .get(&peer)
-            .map(|episode| episode.since)
-            .unwrap_or_else(tokio::time::Instant::now);
+            .map_or_else(tokio::time::Instant::now, |episode| episode.since);
         let previous = self.initial_member_replays.members.insert(
             peer,
             Replay {

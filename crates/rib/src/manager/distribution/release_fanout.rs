@@ -820,7 +820,7 @@ mod tests {
     use super::*;
     use crate::manager::HelperStaleExempt;
     use crate::manager::outbound_owing::OwedFamily;
-    use crate::manager::tests::register_test_peer;
+    use crate::manager::tests::registration_with_sender;
     use crate::test_support::peer_v4;
     use rustbgpd_telemetry::BgpMetrics;
     use rustbgpd_wire::Ipv4Prefix;
@@ -840,9 +840,14 @@ mod tests {
         let peers: Vec<_> = (1..=32)
             .map(|n| peer_v4(Ipv4Addr::new(192, 0, 2, n)))
             .collect();
-        for &peer in &peers {
-            register_test_peer(&mut manager, peer, 1);
-        }
+        let _receivers: Vec<_> = peers
+            .iter()
+            .map(|&peer| {
+                let (outbound, receiver) = mpsc::channel(8);
+                manager.handle_update(registration_with_sender(peer, 1, outbound));
+                receiver
+            })
+            .collect();
         let prefix = |i| Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(i), 32));
         // A page this wide fits 16 members in one poll's receiver-key budget.
         let keys = u32::try_from(RECEIVER_ROWS_PER_POLL / 16).unwrap();

@@ -16844,6 +16844,26 @@ fn install_prestage_test_encoder(
     encoder
 }
 
+fn assert_proof_drift_accounting(metrics: &BgpMetrics, seam: &str, owner_changes: bool) {
+    let proof_events = |cause| {
+        counter_metric_value(
+            metrics,
+            "bgp_rib_paced_fallback_total",
+            &[("job", "policy_inventory"), ("cause", cause)],
+        )
+    };
+    assert_eq!(
+        proof_events("proof_state"),
+        f64::from(u8::from(seam != "before_validate")),
+        "{seam}, owner change={owner_changes}"
+    );
+    assert_eq!(
+        proof_events("dirty_proof_retired"),
+        0.0,
+        "{seam}, owner change={owner_changes}"
+    );
+}
+
 /// Snapshot invalidation before the fence, after the cache is seeded, and
 /// immediately before Validate all preserve exact rejection. Early drift
 /// performs a full fenced probe; late drift emits nothing and falls back.
@@ -16921,23 +16941,7 @@ fn prestaged_probe_snapshot_drift_requires_fenced_probe_or_rejection() {
                     break outcome;
                 }
             };
-            let proof_events = |cause| {
-                counter_metric_value(
-                    &manager.metrics,
-                    "bgp_rib_paced_fallback_total",
-                    &[("job", "policy_inventory"), ("cause", cause)],
-                )
-            };
-            assert_eq!(
-                proof_events("proof_state"),
-                f64::from(u8::from(seam != "before_validate")),
-                "{seam}, owner change={owner_changes}"
-            );
-            assert_eq!(
-                proof_events("dirty_proof_retired"),
-                0.0,
-                "{seam}, owner change={owner_changes}"
-            );
+            assert_proof_drift_accounting(&manager.metrics, seam, owner_changes);
             if seam == "before_validate" {
                 assert_eq!(outcome, "fallback", "{seam}, owner={owner_changes}");
                 assert_eq!(probes.load(Ordering::Relaxed), 4);
