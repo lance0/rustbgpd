@@ -1335,21 +1335,19 @@ impl RibManager {
             self.initial_member_replays.blocked.push_back(peer);
             return;
         };
-        if self.initial_member_replays.members[&peer]
-            .changes
-            .has_pending()
-        {
-            self.send_initial_replay_change(peer, operation);
-            return;
-        }
-        let rs_control = self.rs_control_context(peer);
         let replay = self
             .initial_member_replays
             .members
             .get_mut(&peer)
             .expect("live replay");
+        if replay.changes.take_ordered_turn() {
+            self.send_initial_replay_change(peer, operation);
+            return;
+        }
         let reconcile = replay.mode == Mode::Reconcile;
-        if replay.carry.is_empty() && !self.fill_replay_carry(peer, gid, &mut operation) {
+        let carry_empty = replay.carry.is_empty();
+        let rs_control = self.rs_control_context(peer);
+        if carry_empty && !self.fill_replay_carry(peer, gid, &mut operation) {
             return;
         }
         let replay = self

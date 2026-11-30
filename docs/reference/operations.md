@@ -2196,7 +2196,7 @@ selection. Receiver delivery can still run in pages.
 | `source_departure` | Withdrawals and replacements after a source session ends |
 | `release_fanout` | Rows released by RFC 4724 selection deferral |
 | `grouped_resync` | The resync of a group member that fell behind, from 10,000 routes |
-| `source_retirement` | The old group's table after a clean export-policy reload commits, released in turns after the commit |
+| `source_retirement` | The old group's table, released in pages after a clean transition or a paced authoritative reload or rollback empties it |
 
 | `cause` | Meaning |
 |---------|---------|
@@ -2212,7 +2212,7 @@ selection. Receiver delivery can still run in pages.
 | `release_fanout` | A selection-release fan-out reached a replaying member |
 | `forced_resync` | An operator outbound refresh or an ORF IMMEDIATE change forced a resync of a replaying member |
 | `selection_release` | A family selection release, or a partial one, was pending |
-| `ineligible_shape` | For `initial_replay`, the registration's shape is not paced (see the lifecycle matrix). For `reload_build`, the batch cannot be built privately: its members are ungrouped, in different groups, take different policies or send more than one family, the source group is per-client-best or not plain unicast, or the destination group already exists. For `source_retirement`, the old table is per-client-best, stages VPN or EVPN routes, or holds denial or OTC entries, so it was released inside the commit |
+| `ineligible_shape` | For `initial_replay`, the registration's shape is not paced (see the lifecycle matrix). For `reload_build`, the batch cannot be built privately: its members are ungrouped, in different groups, take different policies or send more than one family, the source group is per-client-best or not plain unicast, or the destination group already exists. For `source_retirement`, the old table is per-client-best, stages VPN or EVPN routes, or holds OTC entries, so it was released inside the commit |
 | `ungrouped` | The member has no update group |
 | `replay_cap` | Every one of the 64 replay slots was taken |
 | `unpublished_table` | The member's group table was not published yet |
@@ -2225,7 +2225,7 @@ selection. Receiver delivery can still run in pages.
 | `source_changed` | A session or RPKI/ASPA snapshot the reload depends on changed |
 | `lag` | Ingest kept the reload behind for 64 turns, or rewound its scan 64 times. For `initial_replay` and `grouped_resync`, the replay rewound more than 8 times: churn overflowed its repair log, or dirty marks, forced refreshes or releases arrived faster than its rescan could finish |
 | `slot_busy` | Another paced build held the build slot. For `source_retirement`, the slot already held another table, so the old table was released inside the commit |
-| `clean_transition` | A clean policy transition was in progress. For `source_retirement`, an export-policy command (the next reload's preparation, a clean or authoritative batch, or a rollback restore) arrived while the old table was still being released, and finished the release in one turn before it ran |
+| `clean_transition` | A clean policy transition was in progress |
 | `owed_row_cap` | The receiver fell behind the owed-row list cap during the job and was evicted to a whole-table resync; `bgp_rib_outbound_owing_fallback_total` counts the same eviction |
 
 An `initial_replay` that loses track of its member's changes is not counted
@@ -2697,6 +2697,24 @@ them on its dedicated lane. The PeerManager half is a constant-time actor ping
 and does not fan out session-state queries. It cannot preempt an O(table)
 general query that was already executing when the request arrived; that actor
 call must return before either the transition or readiness probe can advance.
+
+### Export-policy reload source retirement
+
+A SIGHUP generation logs `reload policy batches complete` with its native
+`operation_id` and batch count. Match each `reload policy batch acknowledged`
+to the same operation and its one-based ordinal. A `batch_id` exactly one
+greater than `before` identifies that RIB command. Concurrent commands can
+advance the serial further and make that observation ambiguous.
+
+For each RIB `policy source batch complete`, `groups` counts committed
+`policy source disposition` events for that batch. Each records the old and
+new group IDs, the number of movers and the members remaining in the source.
+A retained source stays live. A synchronous source is released by batch
+completion. A paged source emits `policy source retirement complete` with the
+same batch and old group IDs after its last physical page, which can follow
+both the RIB acknowledgement and the SIGHUP settlement. A handoff needs its
+subsequent authoritative batch. Deferred residual work and untracked duplicate
+replacements cannot establish complete source retirement from these records.
 
 ### Policy artifact freshness
 

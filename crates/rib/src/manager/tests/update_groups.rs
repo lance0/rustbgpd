@@ -17556,7 +17556,7 @@ fn optional_eviction_detaches_both_change_logs_and_retires_the_completed_probe()
             .inventory_log
             .as_mut()
             .unwrap()
-            .insert(key, ());
+            .insert(key, None);
     }
     let mut retirement = manager.take_optional_inventory_retirement();
     assert!(manager.prestaged_inventory.is_none());
@@ -17573,9 +17573,10 @@ fn optional_eviction_detaches_both_change_logs_and_retires_the_completed_probe()
     assert_eq!(allowance, 0);
     assert_eq!(last.strong_count(), last_refs - 1);
 
-    // Two remaining row bodies, their vector allocation, the next-hop and
-    // encoded-length allocations, the encoder snapshot, and the two logs.
-    let mut allowance = 7;
+    // Two remaining row bodies, their vector allocation, the next-hop,
+    // block-index and encoded-length allocations, the encoder snapshot,
+    // and the two logs.
+    let mut allowance = 8;
     assert!(!retirement.retire_page(&mut allowance));
     assert_eq!(allowance, 0);
     let mut allowance = 2;
@@ -21323,6 +21324,7 @@ mod clean_destination_discovery;
 mod cohort_mover_retry;
 mod commit_source_retirement;
 mod competing_policy_destination;
+mod dirty_inventory_work;
 mod distinct_reload_controls;
 mod distinct_reload_scope_receipt;
 mod distinct_reload_work;

@@ -561,6 +561,48 @@ when the cohort had none to consume the mark. The first rs-control member then
 builds the index in the fence as before. A fallback after the take discards
 the memberless destination with its index.
 
+**Amended:** 2026-11-29 — the authoritative cohort that adopts its completed paced
+destination also hands its emptied source to this retirement owner, on forward
+apply and on rollback. Other cohorts in a synchronous batch retain their
+existing slot behavior. The retirement pages can release single-best policy
+denials and the RS-control index, including entries left by a discarded
+prestage after the indexed route changed. A source with other members keeps
+its table and the control index it still needs.
+
+**Amended:** 2026-11-29 — policy commands arriving during old-source
+retirement wait for the existing build slot. The actor retires at most one
+1,024-unit page per poll. With only destination preparations pending, plain
+route input can still update the installed table and reach its receivers.
+Other sessions can finish refreshes, send End-of-RIB, change slow state, leave
+or reconnect. Those events for a preparation's target and shutdown keep their order.
+The actor alternates that input with retirement pages under sustained ingest.
+An effective policy or limit change orders later input behind it. At the
+eight-intent bound, the next command stays at its lane head. Already admitted
+commands replay in order after the slot releases. A waiting command no longer
+forces a synchronous source retirement or emits its `clean_transition` fallback.
+
+**Amended:** 2026-11-29 — a completed destination prestage indexes its
+shared announcement vector in groups of 64 physical slab slots. Each group
+records its first output position and the slots that emitted a row. The first
+write to a key records its previous slot. The remaining walk skips that key,
+so withdrawal and slot reuse cannot leave two old rows for the same key.
+
+At the fence, the actor rechecks each logged key against the current source
+and destination. It locates an old payload row by its slot and verifies the
+prefix and path ID before changing it. The walk stops at its initial slab
+length because later appends are already in the write log. A replacement retains
+its position unless a removal moves its row.
+The tail row fills a removed row's position, and new rows are appended.
+The route, next-hop action and successful encoded length move together.
+Each receiver keeps its source exclusion and the ordered changes to each
+prefix. The encoder may pack independent prefixes in a different order
+within the same announcement envelope.
+
+The temporary index uses one mask and one offset per 64 visited slots for
+the whole cohort. The normal probe budget and its reserved dirty-row
+headroom still apply. A successful proof still computes its current maximum
+when installed in the cache.
+
 ## Context
 
 A live policy reload can move hundreds of route-reflector or route-server

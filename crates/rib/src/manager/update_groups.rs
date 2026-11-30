@@ -807,8 +807,8 @@ pub(in crate::manager) struct GroupRibOut {
     /// changed since a prestaged clean-transition inventory began walking
     /// this group; `None` while no such inventory tracks it. Both table
     /// writers ([`Self::apply_delta`], [`Self::commit_rs_transitions`])
-    /// record here, so the fenced re-check revisits exactly these keys.
-    pub(in crate::manager) inventory_log: Option<ShardedMap<(Prefix, u32), ()>>,
+    /// record the pre-write slab handle on first touch, even across slot reuse.
+    pub(in crate::manager) inventory_log: Option<policy_transition::InventoryLog>,
     /// Unicast keys whose staged row at path ID zero or source-control
     /// input changed since the join cohorts replaying this table last
     /// looked; `None` while no cohort holds resolved rows of it. Both table
@@ -1223,7 +1223,7 @@ impl GroupRibOut {
         let key = (delta.prefix, delta.path_id);
         self.rs_index_current = false;
         if let Some(log) = &mut self.inventory_log {
-            log.insert(key, ());
+            log.get_or_insert_with(key, || self.table.handle(&key.0, key.1));
         }
         if delta.path_id == 0
             && let Some(writes) = &mut self.cohort_writes
@@ -1361,13 +1361,8 @@ impl GroupRibOut {
     /// lookup indexes.
     fn set_rs_targets(&mut self, key: (Prefix, u32), targets: Option<RsTargets>) {
         if let Some(old) = self.rs_tagged.remove(&key) {
-            for asn in &old.asns {
-                if let Some(keys) = self.rs_named.get_mut(asn) {
-                    keys.remove(&key);
-                    if keys.is_empty() {
-                        self.rs_named.remove(asn);
-                    }
-                }
+            for asn in old.asns {
+                self.remove_rs_named_target(key, asn);
             }
             if old.all {
                 self.rs_all.remove(&key);
@@ -1381,6 +1376,15 @@ impl GroupRibOut {
                 self.rs_all.insert(key, ());
             }
             self.rs_tagged.insert(key, targets);
+        }
+    }
+
+    fn remove_rs_named_target(&mut self, key: (Prefix, u32), asn: u32) {
+        if let Some(keys) = self.rs_named.get_mut(&asn) {
+            keys.remove(&key);
+            if keys.is_empty() {
+                self.rs_named.remove(&asn);
+            }
         }
     }
 
@@ -1631,16 +1635,17 @@ impl GroupRibOut {
         }
     }
 
-    /// Drop a leaving member's rs-control state; the last one stops the
-    /// index maintenance and retires the index.
-    pub(in crate::manager) fn remove_rs_member(
+    /// Drop a leaving member's rs-control state. When all members are moving,
+    /// the emptied source's retirement owns the index.
+    fn remove_rs_member(
         &mut self,
         member: PeerId,
+        retire_with_table: bool,
         checkpoint: &mut impl FnMut(),
     ) {
         self.rs_members.remove(&member);
         self.rs_count_adjust.remove(&member);
-        if self.rs_members.is_empty() {
+        if self.rs_members.is_empty() && !retire_with_table {
             self.clear_rs_index(checkpoint);
         }
     }
@@ -1685,13 +1690,12 @@ impl GroupRibOut {
 
     /// Whether the slot's paged retirement
     /// ([`OptionalGroupRetirement::retire_page`]) can take this memberless
-    /// table: single-best plain unicast with no denial or OTC residue.
+    /// table: single-best plain unicast with no OTC residue.
     pub(in crate::manager) fn retires_in_pages(&self) -> bool {
         !self.per_client_best
             && !self.stages_vpn()
             && !self.owns_evpn_routes()
             && self.otc_blocked.is_empty()
-            && self.policy_filtered.is_empty()
     }
 
     /// Withdraw a prestaged control index's claim to be exact.
@@ -1853,7 +1857,7 @@ impl GroupRibOut {
             let key = (transition.prefix, transition.path_id);
             self.rs_index_current = false;
             if let Some(log) = &mut self.inventory_log {
-                log.insert(key, ());
+                log.get_or_insert_with(key, || self.table.handle(&key.0, key.1));
             }
             if transition.path_id == 0
                 && let Some(writes) = &mut self.cohort_writes
@@ -4938,14 +4942,19 @@ impl RibManager {
     }
 
     fn leave_group_without_gauge_refresh(&mut self, gid: usize, peer: PeerId) {
-        if self.leave_group_keeping_table(gid, peer) {
+        if self.leave_group_keeping_table(gid, peer, false) {
             self.remove_group_with_readiness(gid);
         }
     }
 
     /// Leave `gid` and return whether its table is now memberless. The caller
     /// owns the empty table's removal.
-    fn leave_group_keeping_table(&mut self, gid: usize, peer: PeerId) -> bool {
+    fn leave_group_keeping_table(
+        &mut self,
+        gid: usize,
+        peer: PeerId,
+        retire_with_table: bool,
+    ) -> bool {
         self.forget_peer_frozen_group_locals(peer);
         // A withdrawal the group queued to this member may not have
         // reached it; the member's own hold ledger keeps it for a flap after
@@ -4975,7 +4984,7 @@ impl RibManager {
                 || super::checkpoint_with_summary_reader(readiness, None, false, live);
             group.members.remove(&peer);
             group.visible_rejections.remove(&peer);
-            group.remove_rs_member(peer, &mut checkpoint);
+            group.remove_rs_member(peer, retire_with_table, &mut checkpoint);
             group.vpn_member_counts.remove(&peer);
             group.dirty_members.remove(&peer);
             if group.dirty_members.is_empty() {

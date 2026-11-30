@@ -13,6 +13,7 @@ enum Changes {
     None,
     DifferentKeys,
     WithdrawThenReannounce,
+    OrderedCutoff,
     SourceDeparture,
 }
 
@@ -117,6 +118,55 @@ async fn withdraw_then_reannounce(
     assert_eq!(rows[0].as_ref().unwrap().as_path(), reinserted.as_path());
 }
 
+async fn replace_path(tx: &mpsc::Sender<RibUpdate>, hot: Ipv4Prefix, asn: u32) {
+    let route = make_sourced_route(A, hot, asn);
+    update_source(tx, vec![route.clone()], vec![]).await;
+    let installed = winners(tx, vec![route.prefix]).await;
+    assert_eq!(installed[0].as_ref().unwrap().as_path(), route.as_path());
+}
+
+/// Queue twelve distinct exports behind a held page, then change the same
+/// prefix twice behind the eighth ordered repair's operation latch.
+async fn drive_ordered_cutoff(
+    session: &mut PeerSession,
+    tx: &mpsc::Sender<RibUpdate>,
+) -> Ipv4Prefix {
+    let page = session.outbound_rx.recv().await.expect("first replay page");
+    let hot = page
+        .announce
+        .iter()
+        .find_map(|row| match row.prefix {
+            Prefix::V4(key) if key.len == 32 => Some(key),
+            _ => None,
+        })
+        .unwrap();
+    assert!(page.latch.is_some());
+    let key = Prefix::V4(hot);
+    update_source(tx, vec![], vec![(key, 0)]).await;
+    assert!(winners(tx, vec![key]).await[0].is_none());
+    for asn in 65101..=65111 {
+        replace_path(tx, hot, asn).await;
+    }
+    session.test_drain_outbound(page).await;
+    for turn in 1..=8 {
+        let repair = session.outbound_rx.recv().await.expect("ordered repair");
+        assert!(repair.latch.is_some());
+        if turn == 8 {
+            assert_eq!(repair.announce.len(), 1);
+            assert_eq!(repair.announce[0].prefix, key);
+            assert_eq!(
+                repair.announce[0].as_path(),
+                make_sourced_route(A, hot, 65107).as_path()
+            );
+            for asn in [65200, 65201] {
+                replace_path(tx, hot, asn).await;
+            }
+        }
+        session.test_drain_outbound(repair).await;
+    }
+    hot
+}
+
 async fn change_admitted_prefixes(
     tx: &mpsc::Sender<RibUpdate>,
     removed: Ipv4Prefix,
@@ -192,6 +242,43 @@ fn check_restored(wire: &WireTrace, restored: Ipv4Prefix, equivalent: Ipv4Prefix
             assert_eq!(events.len(), 1, "unexpected repeat for {other:?}");
         }
     }
+}
+
+fn expected_ebgp_attrs(source_asn: u32) -> Attrs {
+    let mut bytes = Vec::new();
+    rustbgpd_wire::attribute::encode_path_attributes(
+        &[
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![LOCAL_ASN, source_asn])],
+            }),
+            PathAttribute::NextHop(Ipv4Addr::LOCALHOST),
+        ],
+        &mut bytes,
+        true,
+        false,
+    )
+    .unwrap();
+    (bytes, Vec::new())
+}
+
+fn check_ordered_cutoff(wire: &WireTrace, hot: Ipv4Prefix) {
+    let mut expected = WireTrace::default();
+    let old = expected_ebgp_attrs(65021);
+    for key in (0..ROUTES).map(prefix).chain([v4_prefix(1)]) {
+        expected.announce((1, 1), &wire_key(key).1, &old);
+    }
+    let (family, nlri) = wire_key(hot);
+    expected.withdraw(family, &nlri);
+    for asn in (65101..=65111).chain([65201]) {
+        expected.announce(family, &nlri, &expected_ebgp_attrs(asn));
+    }
+    expected.end_of_rib(family);
+    assert_eq!(wire.events[&wire_key(hot)], expected.events[&wire_key(hot)]);
+    assert!(
+        wire == &expected,
+        "wrong receiver table, NLRI, attributes, event count or EoR position"
+    );
 }
 
 fn check_wire(
@@ -367,6 +454,20 @@ async fn deliver_around_departure(
     }
 }
 
+async fn read_until_fence(mut wire: TcpStream, mut frames: Vec<Vec<u8>>) -> WireTrace {
+    loop {
+        let frame = read_single_raw_bgp_message(&mut wire).await;
+        if frame[18] == 2 {
+            // The fence is sent alone after all negotiated markers.
+            if frame.ends_with(&[25, 192, 0, 2, 128]) {
+                break;
+            }
+            frames.push(frame);
+        }
+    }
+    trace(&frames)
+}
+
 async fn replay(paced: bool, policy: bool, changes: Changes) -> WireTrace {
     let (tx, rx) = mpsc::channel(32);
     let (_queries, queries) = mpsc::channel(1);
@@ -395,26 +496,19 @@ async fn replay(paced: bool, policy: bool, changes: Changes) -> WireTrace {
         establish_member(&tx, paced, policy, changes, one_slot).await;
     // Hold the first page's real operation latch across every change, even after its writer
     // has sent the routes and the loopback receiver has decoded them.
-    let (mut frames, mut edits) = if changes == Changes::WithdrawThenReannounce {
+    let (frames, mut edits) = if changes == Changes::WithdrawThenReannounce {
         let (frames, edits) = edit_received_page(&mut session, &mut wire, &tx).await;
         (frames, Some(edits))
     } else {
         (Vec::new(), None)
     };
     let mut pages = usize::from(edits.is_some());
-    let reader = tokio::spawn(async move {
-        loop {
-            let frame = read_single_raw_bgp_message(&mut wire).await;
-            if frame[18] == 2 {
-                // The fence is sent alone after all negotiated markers.
-                if frame.ends_with(&[25, 192, 0, 2, 128]) {
-                    break;
-                }
-                frames.push(frame);
-            }
-        }
-        trace(&frames)
-    });
+    let reader = tokio::spawn(read_until_fence(wire, frames));
+    let hot = if changes == Changes::OrderedCutoff {
+        Some(drive_ordered_cutoff(&mut session, &tx).await)
+    } else {
+        None
+    };
     let mut ends = 0;
     while ends < family_count {
         let update = session.outbound_rx.recv().await.expect("live writer");
@@ -465,6 +559,10 @@ async fn replay(paced: bool, policy: bool, changes: Changes) -> WireTrace {
     let mut wire = reader.await.unwrap();
     actor.abort();
     let _ = actor.await;
+    if let Some(hot) = hot {
+        check_ordered_cutoff(&wire, hot);
+        return wire;
+    }
     assert_eq!(edits.is_some(), changes != Changes::None);
     if changes != Changes::SourceDeparture {
         check_wire(&mut wire, paced, changes, edits);
@@ -512,6 +610,16 @@ async fn held_page_delivers_withdraw_then_three_distinct_announcements_before_eo
     )
     .await
     .expect("separately applied updates reach the receiver");
+}
+
+#[tokio::test]
+async fn ordered_cutoff_delivers_queued_exports_and_latest_replacement_before_eor() {
+    tokio::time::timeout(
+        Duration::from_secs(45),
+        Box::pin(replay(true, false, Changes::OrderedCutoff)),
+    )
+    .await
+    .expect("ordered replay to finish");
 }
 
 // A large source departure mid-replay is a release pass. The member keeps its
