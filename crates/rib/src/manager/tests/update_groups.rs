@@ -3358,6 +3358,7 @@ async fn clean_policy_transition_builds_and_probes_once_per_wire_cohort() {
         1.0,
         "committed transition records exactly one terminal outcome",
     );
+    super::assert_paced_fallbacks(&metrics, &[("policy_inventory", "inventory_missing", 1.0)]);
     let transition_hits = (ROUTE_COUNT as u64, ROUTE_COUNT as u64);
     for &peer in &peers {
         assert_eq!(
@@ -3465,22 +3466,21 @@ async fn clean_policy_transition_builds_and_probes_once_per_wire_cohort() {
     handle.await.unwrap();
 }
 
-#[tokio::test]
-async fn clean_policy_transition_falls_back_for_distinct_runtime_group_edges() {
-    let RunningManager { tx, handle } = spawn_running_manager(32, BgpMetrics::new());
+async fn divergent_group_handoff_count(members: u8) -> f64 {
+    let metrics = BgpMetrics::new();
+    let RunningManager { tx, handle } = spawn_running_manager(32, metrics.clone());
     let probes = Arc::new(AtomicUsize::new(0));
     let reuses = Arc::new(AtomicUsize::new(0));
-    let peers = [
-        IpAddr::V4(Ipv4Addr::new(10, 40, 0, 1)),
-        IpAddr::V4(Ipv4Addr::new(10, 40, 0, 2)),
-    ];
+    let peers: Vec<_> = (1..=members)
+        .map(|last| IpAddr::V4(Ipv4Addr::new(10, 40, 0, last)))
+        .collect();
     let old_policies = [community_chain(0xFDE8_1001), community_chain(0xFDE8_1002)];
     let next_policy = community_chain(0xFDE8_1003);
     let mut receivers = Vec::new();
     for (index, peer) in peers.iter().copied().enumerate() {
         let mut spec = PeerUpSpec::ibgp(PeerId::from_addr(peer));
         spec.route_reflector_client = true;
-        spec.export_policy = Some(old_policies[index].clone());
+        spec.export_policy = Some(old_policies[usize::from(index + 1 == peers.len())].clone());
         receivers.push(
             peer_up_with_cohort_encoder(
                 &tx,
@@ -3500,7 +3500,7 @@ async fn clean_policy_transition_falls_back_for_distinct_runtime_group_edges() {
     }
     let source_groups = [
         query_update_group(&tx, PeerId::from_addr(peers[0])).await,
-        query_update_group(&tx, PeerId::from_addr(peers[1])).await,
+        query_update_group(&tx, PeerId::from_addr(peers[peers.len() - 1])).await,
     ];
     assert_ne!(source_groups[0], source_groups[1]);
 
@@ -3526,7 +3526,7 @@ async fn clean_policy_transition_falls_back_for_distinct_runtime_group_edges() {
         source_groups[0]
     );
     assert_eq!(
-        query_update_group(&tx, PeerId::from_addr(peers[1])).await,
+        query_update_group(&tx, PeerId::from_addr(peers[peers.len() - 1])).await,
         source_groups[1]
     );
     assert!(
@@ -3542,6 +3542,25 @@ async fn clean_policy_transition_falls_back_for_distinct_runtime_group_edges() {
 
     drop(tx);
     handle.await.unwrap();
+    counter_metric_value(
+        &metrics,
+        "bgp_rib_paced_fallback_total",
+        &[("job", "clean_transition"), ("cause", "group_changed")],
+    )
+}
+
+#[tokio::test]
+async fn clean_policy_transition_falls_back_for_distinct_runtime_group_edges() {
+    // Each actor returns one authoritative handoff after inspecting the last member.
+    let counts = [
+        divergent_group_handoff_count(8).await,
+        divergent_group_handoff_count(32).await,
+    ];
+    assert_eq!(
+        counts,
+        [1.0, 1.0],
+        "count each cohort handoff once at K=8 and K=32"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -4194,18 +4213,33 @@ async fn rejected_policy_transition_batches_leave_observability_idle() {
     }
 }
 
-#[test]
-fn cleanup_error_transition_outcome_records_once_and_resets_gauges() {
-    let (_tx, rx) = mpsc::channel(1);
-    let metrics = BgpMetrics::new();
-    let manager = RibManager::new(rx, dummy_query_rx(), None, None, metrics.clone());
-    metrics.set_rib_policy_transition_in_progress(true);
-
-    manager.finish_policy_transition_observability(
-        rustbgpd_telemetry::metrics::RibPolicyTransitionOutcome::FallbackCleanupError,
-        2,
-        std::time::Duration::from_millis(7),
+#[tokio::test(start_paused = true)]
+async fn cleanup_error_transition_outcome_records_once_and_resets_gauges() {
+    let (mut manager, peers, _receivers) = direct_clean_transition_manager(2, 1, None);
+    let metrics = manager.metrics.clone();
+    let target = community_chain(0xfde8_2115);
+    let response = start_clean_transition(&mut manager, &peers, &target);
+    for _ in 0..2 {
+        assert_eq!(step_parked_transition(&mut manager).1, "continue");
+    }
+    let destination = manager
+        .group_ribs
+        .values_mut()
+        .find(|group| group.export_chain.as_ref() == Some(&target) && group.members.is_empty())
+        .expect("transition owns an unpublished memberless destination");
+    // Seed the cleanup invariant violation. The watchdog still owns the initiating cause.
+    destination.members.insert(peers[0]);
+    let budget = super::super::MAX_PRECOMMIT_POLICY_TRANSITION_OWNERSHIP;
+    tokio::time::advance(budget).await;
+    Box::pin(manager.run_actor()).await;
+    assert!(
+        response
+            .await
+            .unwrap()
+            .unwrap_err()
+            .contains("unexpectedly gained members")
     );
+    assert_paced_fallbacks(&metrics, &[("clean_transition", "lag", 1.0)]);
 
     assert_metric(
         policy_transition_outcome_total(&metrics, "fallback_cleanup_error"),
@@ -4223,7 +4257,7 @@ fn cleanup_error_transition_outcome_records_once_and_resets_gauges() {
             "bgp_rib_policy_transition_last_duration_milliseconds",
             &[],
         ),
-        7.0,
+        budget.as_secs_f64() * 1_000.0,
         "cleanup error retains terminal duration",
     );
 }
@@ -4816,6 +4850,13 @@ async fn clean_policy_transition_falls_back_wholesale_on_member_ceiling_rejectio
         policy_transition_outcome_total(&metrics, "fallback_handoff"),
         1.0,
         "fallback handoff records exactly one terminal outcome",
+    );
+    super::assert_paced_fallbacks(
+        &metrics,
+        &[
+            ("policy_inventory", "inventory_missing", 1.0),
+            ("clean_transition", "exact_export", 1.0),
+        ],
     );
     apply_authoritative_policy_handoff(&tx, &peers, Some(next_policy.clone()), outcome).await;
 
@@ -6457,7 +6498,7 @@ pub(super) fn step_parked_transition(manager: &mut RibManager) -> (&'static str,
             }
             (kind, "committed")
         }
-        CleanPolicyTransitionAdvance::Fallback(mut failed) => {
+        CleanPolicyTransitionAdvance::Fallback(mut failed, _) => {
             failed
                 .discard_uncommitted_transition(manager)
                 .expect("fallback cleanup succeeds");
@@ -7421,7 +7462,7 @@ async fn healthy_transition_past_precommit_budget_hands_off_fail_closed() {
         .take()
         .expect("transition still owned");
     match manager.advance_clean_policy_transition(pending) {
-        CleanPolicyTransitionAdvance::Fallback(mut failed) => {
+        CleanPolicyTransitionAdvance::Fallback(mut failed, _) => {
             failed
                 .discard_uncommitted_transition(&mut manager)
                 .expect("fallback cleanup succeeds");
@@ -16880,6 +16921,23 @@ fn prestaged_probe_snapshot_drift_requires_fenced_probe_or_rejection() {
                     break outcome;
                 }
             };
+            let proof_events = |cause| {
+                counter_metric_value(
+                    &manager.metrics,
+                    "bgp_rib_paced_fallback_total",
+                    &[("job", "policy_inventory"), ("cause", cause)],
+                )
+            };
+            assert_eq!(
+                proof_events("proof_state"),
+                f64::from(u8::from(seam != "before_validate")),
+                "{seam}, owner change={owner_changes}"
+            );
+            assert_eq!(
+                proof_events("dirty_proof_retired"),
+                0.0,
+                "{seam}, owner change={owner_changes}"
+            );
             if seam == "before_validate" {
                 assert_eq!(outcome, "fallback", "{seam}, owner={owner_changes}");
                 assert_eq!(probes.load(Ordering::Relaxed), 4);
@@ -17148,6 +17206,11 @@ fn prestaged_probe_dirty_failure_discards_proof_and_fenced_probe_rejects() {
             1,
             "dirty row fails its re-probe"
         );
+        super::assert_paced_fallbacks(
+            &manager.metrics,
+            &[("policy_inventory", "dirty_proof_retired", 1.0)],
+        );
+
         let outcome = loop {
             let (_, outcome) = step_parked_transition(&mut manager);
             if outcome != "continue" {
@@ -17372,7 +17435,7 @@ fn prestaged_inventory_rs_control_tag_matches_fenced_walk() {
             match manager.take_prestaged_transition_inventory(source, destination, &cohort_asns) {
                 PrestagedInventoryOutcome::Ready(..) => "ready",
                 PrestagedInventoryOutcome::Degraded => "degraded",
-                PrestagedInventoryOutcome::Unusable => "unusable",
+                PrestagedInventoryOutcome::Unusable(_) => "unusable",
             };
         assert_eq!(outcome, expected, "cohort ASNs {cohort_asns:?}");
         if expected == "degraded" {

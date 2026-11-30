@@ -277,16 +277,19 @@ impl RibManager {
                     if missing_proof {
                         // The held initial dump omitted rows and its proof was
                         // refused. Only corrective replay can certify this member.
-                        self.set_group_recovery_fallback(
-                            peer,
-                            super::super::update_groups::RecoveryFallbackCause::MissingProof,
-                        );
-                        self.mark_outbound_dirty_inner(peer, false);
-                        self.note_paced_fallback(
-                            pass.paced_job(),
-                            PacedFallbackCause::MissingProof,
-                            peer,
-                        );
+                        if !self.outbound_channel_gone(peer) {
+                            self.set_group_recovery_fallback(
+                                peer,
+                                super::super::update_groups::RecoveryFallbackCause::MissingProof,
+                            );
+                        }
+                        if self.mark_outbound_dirty_inner(peer, false) {
+                            self.note_paced_fallback(
+                                pass.paced_job(),
+                                PacedFallbackCause::MissingProof,
+                                peer,
+                            );
+                        }
                     }
                     self.collect_owed_floors(peer, &mut pass.floors);
                     pass.groups.entry(gid).or_default().push(peer);
@@ -360,15 +363,8 @@ impl RibManager {
             Phase::Cap(after, over) => {
                 let peers = pass.peer_batch(self, after, RELEASE_MEMBERS_PER_POLL);
                 for &peer in &peers {
-                    let evicted = self.cap_release_owed_peer(peer, over, &mut pass.floors);
-                    if evicted {
-                        // The receiver recovers through its whole-table resync.
-                        self.note_paced_fallback(
-                            pass.paced_job(),
-                            PacedFallbackCause::OwedRowCap,
-                            peer,
-                        );
-                    }
+                    let evicted =
+                        self.cap_release_owed_peer(pass.paced_job(), peer, over, &mut pass.floors);
                     if evicted && pass.departure.is_some() {
                         // Cursor probes are fixed-size. Give an eviction its own
                         // recovery budget before continuing with the remaining peers.
@@ -781,12 +777,13 @@ impl RibManager {
                 )
             };
             if let Err(failure) = self.try_send_and_commit_outbound_update(peer, batch) {
-                self.mark_outbound_dirty(peer);
-                self.note_paced_fallback(
-                    PacedJob::ReleaseFanout,
-                    failure.paced_fallback_cause(),
-                    peer,
-                );
+                if self.mark_outbound_dirty(peer) {
+                    self.note_paced_fallback(
+                        PacedJob::ReleaseFanout,
+                        failure.paced_fallback_cause(),
+                        peer,
+                    );
+                }
             } else if self
                 .initial_group_admitted_counts(peer)
                 .map(|counts| counts[v6])

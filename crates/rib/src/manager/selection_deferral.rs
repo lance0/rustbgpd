@@ -5,6 +5,7 @@
 //! entries do not hold selection or completion markers. `EoR` completion is
 //! bound to the current classified session and the original startup deadline.
 
+use super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use crate::PeerId;
 use crate::fast_hash::ShardedMap;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -1703,6 +1704,13 @@ impl RibManager {
             || self.late_release_join_pending(peer, family)
     }
 
+    pub(super) fn mark_release_resync(&mut self, peer: PeerId, cause: PacedFallbackCause) {
+        let was_dirty = self.dirty_peers.contains(&peer);
+        if self.mark_outbound_dirty(peer) && !was_dirty {
+            self.note_paced_fallback(PacedJob::ReleaseFanout, cause, peer);
+        }
+    }
+
     /// The dirty ring owns a deferred forced resync too. A sibling gate's
     /// earlier partial resync did not cover the rows about to be selected.
     pub(super) fn wake_unicast_release_resync(&mut self, peer: PeerId, family: (Afi, Safi)) {
@@ -1712,7 +1720,7 @@ impl RibManager {
             .is_some_and(|families| families.contains(&family))
         {
             if self.force_outbound_peers.contains(&peer) && !self.dirty_peers.contains(&peer) {
-                self.mark_outbound_dirty(peer);
+                self.mark_release_resync(peer, PacedFallbackCause::ForcedResync);
             } else if self.dirty_peers.contains(&peer) {
                 self.set_selection_partial_caught_up(peer, false);
             }
@@ -1730,7 +1738,7 @@ impl RibManager {
             && !self.selection_partial_caught_up(peer)
         {
             // A force may have arrived after this peer's enrollment.
-            self.mark_outbound_dirty(peer);
+            self.mark_release_resync(peer, PacedFallbackCause::ForcedResync);
         }
         let missing_group_rows_admitted = self.take_release_missing_admitted(peer, family);
         if owed_marker {
@@ -1859,7 +1867,7 @@ impl RibManager {
             return;
         }
         if self.force_outbound_peers.contains(&peer) && !self.dirty_peers.contains(&peer) {
-            self.mark_outbound_dirty(peer);
+            self.mark_release_resync(peer, PacedFallbackCause::ForcedResync);
         }
         if self.dirty_peers.contains(&peer) {
             return;
@@ -1872,8 +1880,8 @@ impl RibManager {
                 family.1,
                 FamilyReplayKind::SelectionRelease,
             ) {
-                FamilyReplayOutcome::Failed => {
-                    self.mark_outbound_dirty(peer);
+                FamilyReplayOutcome::Failed(cause) => {
+                    self.mark_release_resync(peer, cause);
                     return;
                 }
                 FamilyReplayOutcome::NoReleaseRows => {
@@ -2046,6 +2054,13 @@ impl RibManager {
                 self.capture_clean_evpn_before_dirty(peer);
             }
             if self.complete_feed_deferred(peer) {
+                if self.dirty_peers.contains(&peer) {
+                    self.note_paced_fallback(
+                        PacedJob::ReleaseFanout,
+                        PacedFallbackCause::OutboundCredit,
+                        peer,
+                    );
+                }
                 return (None, false);
             }
             if let Some(feed) = self.prepare_complete_evpn_feed(peer, gid, None, false) {
@@ -2054,10 +2069,22 @@ impl RibManager {
             if let Some(handle) = self.evpn_recovery_handle(peer) {
                 self.evpn_recovery.fail_admission(handle);
             }
-            self.mark_outbound_dirty_inner(peer, false);
+            if self.mark_outbound_dirty_inner(peer, false) {
+                self.note_paced_fallback(
+                    PacedJob::ReleaseFanout,
+                    PacedFallbackCause::ProofState,
+                    peer,
+                );
+            }
             self.retry_evpn_recovery_reset(peer);
         } else if self.has_private_evpn_handoff(peer) {
-            self.mark_outbound_dirty_inner(peer, false);
+            if self.mark_outbound_dirty_inner(peer, false) {
+                self.note_paced_fallback(
+                    PacedJob::ReleaseFanout,
+                    PacedFallbackCause::GroupChanged,
+                    peer,
+                );
+            }
             return (None, true);
         }
         (None, false)

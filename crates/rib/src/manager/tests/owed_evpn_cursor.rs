@@ -897,6 +897,28 @@ fn owing_grouped(receivers: u8) -> (RibManager, Vec<Receiver>) {
     (manager, receivers)
 }
 
+#[test]
+fn a_closed_private_cursor_adds_no_recovery_handoff_at_the_list_cap() {
+    let (mut manager, mut receivers) = owing(2, 8, CREDIT);
+    let live = receivers[0].peer;
+    let gone = receivers[1].peer;
+    receivers[1].rx.close();
+    for round in 0..400 {
+        let base = 1000 + round * 64;
+        let fresh: Vec<_> = (base..base + 64).map(|i| (i, 0)).collect();
+        let gone_keys: Vec<_> = (base - 64..base).collect();
+        received(&mut manager, &fresh, &gone_keys);
+        if manager.owed_row_evicted.contains(&live) {
+            break;
+        }
+    }
+    assert!(manager.owed_row_evicted.contains(&live));
+    assert!(!manager.owed_row_evicted.contains(&gone));
+    assert!(!manager.owing_peers.contains(&gone));
+    assert_eq!(fallbacks(&manager), 1.0);
+    assert_paced_fallbacks(&manager.metrics, &[("owed_rows", "owed_row_cap", 1.0)]);
+}
+
 /// [`evict_stalled`] grouped ([`owing_grouped`]) or not.
 fn evict_stalled_in(grouped: bool, stalled: u8) -> (RibManager, Vec<Receiver>, Vec<(u32, u32)>) {
     if grouped {
@@ -3490,8 +3512,11 @@ fn a_private_handoff_resynced_inside_an_evpn_hold_withdraws_after_the_release() 
     assert!(manager.owed_row_evicted.is_empty());
 }
 
-#[test]
-fn late_unicast_join_waits_for_its_evicted_unit_to_admit_the_table() {
+fn late_unicast_join() -> (
+    RibManager,
+    Receiver,
+    [mpsc::Receiver<OutboundRouteUpdate>; 2],
+) {
     let mut manager = manager(CREDIT).with_selection_deferral(SelectionDeferralConfig {
         timeout: Duration::from_secs(60),
         waiters: vec![SelectionDeferralWaiterConfig {
@@ -3500,7 +3525,7 @@ fn late_unicast_join_waits_for_its_evicted_unit_to_admit_the_table() {
         }],
     });
     manager.test_force_ungrouped = false;
-    let _source = up_sized(&mut manager, peer_v4(SOURCE), 0, 256, &[V4]);
+    let source = up_sized(&mut manager, peer_v4(SOURCE), 0, 256, &[V4]);
     manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
         peer: peer_v4(WAITER),
         session_id: 7,
@@ -3511,7 +3536,7 @@ fn late_unicast_join_waits_for_its_evicted_unit_to_admit_the_table() {
         peer_llgr_families: vec![],
         local_llgr_stale_time: 0,
     });
-    let _waiter = up_sized(&mut manager, peer_v4(WAITER), 7, 256, &[V4]);
+    let waiter = up_sized(&mut manager, peer_v4(WAITER), 7, 256, &[V4]);
     received_unicast(&mut manager, 0..32);
     manager.expire_selection_deferral();
     assert!(manager.owed_release_open(V4));
@@ -3529,6 +3554,41 @@ fn late_unicast_join_waits_for_its_evicted_unit_to_admit_the_table() {
     assert!(manager.grouped_member_of(peer).is_some());
     assert!(manager.evpn_grouped_member_of(peer).is_none());
 
+    (manager, target, [source, waiter])
+}
+
+#[test]
+fn release_credit_refusal_counts_one_late_receiver_handoff() {
+    let (mut manager, mut target, _writers) = late_unicast_join();
+    let peer = target.peer;
+    let credit = manager.outbound_credit_handle(peer);
+    let charge = crate::outbound_credit::OutboundCharge::new(&credit, CREDIT);
+    drain_unicast_release(&mut manager);
+    assert_eq!(manager.next_late_release_join(), Some((0, peer)));
+    manager.recover_late_release_join();
+    assert!(manager.dirty_peers.contains(&peer));
+    let expected = &[("release_fanout", "outbound_credit", 1.0)];
+    super::assert_paced_fallbacks(&manager.metrics, expected);
+    assert_eq!(
+        super::counter_metric_value(
+            &manager.metrics,
+            "bgp_outbound_commit_refusals_total",
+            &[("peer", &peer.label()), ("reason", "outbound_credit")]
+        ),
+        1.0
+    );
+    drop(charge);
+    drain_one_unit_a_tick(&mut manager, std::slice::from_mut(&mut target));
+    assert_eq!(target.wire.unicast_table, unicast_table(32));
+    assert_eq!(target.wire.unicast_markers, 1);
+    assert_eq!(target.wire.unicast_rows_after_marker, 0);
+    super::assert_paced_fallbacks(&manager.metrics, expected);
+}
+
+#[test]
+fn late_unicast_join_waits_for_its_evicted_unit_to_admit_the_table() {
+    let (mut manager, mut target, _writers) = late_unicast_join();
+    let peer = target.peer;
     // The grouped receiver's private EVPN cursor falls behind the cap.
     manager.owe_whole_family(peer, FAMILY);
     let mut fresh = Vec::<(u32, u32)>::new();
@@ -3541,6 +3601,7 @@ fn late_unicast_join_waits_for_its_evicted_unit_to_admit_the_table() {
             break;
         }
     }
+    super::assert_paced_fallbacks(&manager.metrics, &[("owed_rows", "owed_row_cap", 1.0)]);
     assert!(manager.owed_row_evicted.contains(&peer));
     assert!(!manager.dirty_peers.contains(&peer));
     drain_unicast_release(&mut manager);

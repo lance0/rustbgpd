@@ -599,19 +599,22 @@ async fn outbound_dirty_oldest_seconds_is_max_over_current_episodes() {
         gauge_metric_value(&m.metrics, "bgp_rib_outbound_dirty_oldest_seconds", &[])
     };
     let [settled, old, young] = [70, 71, 72].map(|o| IpAddr::V4(Ipv4Addr::new(192, 0, 2, o)));
-    manager
-        .dirty_since
-        .insert(PeerId::from_addr(settled), tokio::time::Instant::now());
+    manager.dirty_since.insert(
+        PeerId::from_addr(settled),
+        crate::manager::DirtyEpisode::start(),
+    );
     tokio::time::advance(Duration::from_mins(15)).await;
     manager.dirty_peers.insert(PeerId::from_addr(old));
-    manager
-        .dirty_since
-        .insert(PeerId::from_addr(old), tokio::time::Instant::now());
+    manager.dirty_since.insert(
+        PeerId::from_addr(old),
+        crate::manager::DirtyEpisode::start(),
+    );
     tokio::time::advance(Duration::from_secs(95)).await;
     manager.dirty_peers.insert(PeerId::from_addr(young));
-    manager
-        .dirty_since
-        .insert(PeerId::from_addr(young), tokio::time::Instant::now());
+    manager.dirty_since.insert(
+        PeerId::from_addr(young),
+        crate::manager::DirtyEpisode::start(),
+    );
     tokio::time::advance(Duration::from_secs(5)).await;
 
     manager.sample_outbound_dirty_gauges();

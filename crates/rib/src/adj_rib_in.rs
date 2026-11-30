@@ -1247,6 +1247,19 @@ impl AdjRibIn {
         self.routes.len()
     }
 
+    /// Live path counts in GR retention's family-table order.
+    pub(crate) fn family_table_lengths(&self) -> [usize; 7] {
+        [
+            self.len(),
+            self.flowspec_len(),
+            self.evpn_len(),
+            self.bgpls_len(),
+            self.vpn_len(),
+            self.labeled_len(),
+            self.rtc_len(),
+        ]
+    }
+
     /// Unicast routes stored per AFI as `[IPv4, IPv6]`, read from the RPKI
     /// buckets every stored path identity is counted in.
     #[must_use]

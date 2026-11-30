@@ -292,9 +292,11 @@ impl RibManager {
     }
 
     /// Whether `peer` owes a one-turn resync its replay's fallback counted.
-    #[cfg(test)]
     pub(super) fn one_turn_resync_owed(&self, peer: PeerId) -> bool {
-        self.initial_member_replays.one_turn.contains_key(&peer)
+        self.initial_member_replays
+            .one_turn
+            .get(&peer)
+            .is_some_and(|(owner, _)| self.outbound_session_ids.get(&peer) == Some(owner))
     }
 
     /// Whether `peer`'s reconcile has passed every key (R1) and swept part
@@ -654,19 +656,20 @@ impl RibManager {
         }
     }
 
-    /// Count one paced job's fallback to a one-turn path.
+    /// Count a refusal, restart or handoff once at the decision.
     pub(super) fn note_paced_fallback(
         &self,
         job: PacedJob,
         cause: PacedFallbackCause,
-        peer: PeerId,
+        peer: impl Into<Option<PeerId>>,
     ) {
+        let peer = peer.into();
         self.metrics.record_rib_paced_fallback(job, cause);
         tracing::debug!(
-            %peer,
+            peer = peer.as_ref().map(tracing::field::display),
             job = job.as_str(),
             cause = cause.as_str(),
-            "paced job fell back to a one-turn path"
+            "paced job fallback"
         );
     }
 
@@ -768,7 +771,7 @@ impl RibManager {
             let episode = dirty.then(|| {
                 self.dirty_since
                     .get(&peer)
-                    .copied()
+                    .map(|episode| episode.since)
                     .unwrap_or_else(tokio::time::Instant::now)
             });
             if dirty {
@@ -811,7 +814,11 @@ impl RibManager {
                 replay.denials_done = false;
                 // Every reconcile row is a forced replay.
                 replay.forced |= cause == Cause::ForcedResync;
-                let rearms = replay.rearms;
+                let job = if replay.resync {
+                    PacedJob::GroupedResync
+                } else {
+                    PacedJob::InitialReplay
+                };
                 // A rider leaves its cohort's scan: the rescan is its own.
                 let (rode, universe) = (replay.lap.take().is_some(), replay.universe);
                 self.stop_replay_scan(peer, rode, universe);
@@ -823,12 +830,7 @@ impl RibManager {
                     self.force_outbound_peers.remove(&peer);
                     self.refresh_eor_retry(peer);
                 }
-                tracing::debug!(
-                    %peer,
-                    cause = cause.as_str(),
-                    rearms,
-                    "paced initial replay rewinds into a reconcile"
-                );
+                self.note_paced_fallback(job, cause, peer);
                 #[cfg(feature = "bench-internals")]
                 self.observe_initial_replay(peer, BenchReplayEvent::Reconciled(cause.as_str()));
                 #[cfg(test)]
@@ -887,7 +889,13 @@ impl RibManager {
     /// once the member is marked dirty again.
     pub(super) fn restore_resync_episode(&mut self, peer: PeerId) {
         if let Some(&(_, Some(since))) = self.initial_member_replays.one_turn.get(&peer) {
-            self.dirty_since.insert(peer, since);
+            self.dirty_since.insert(
+                peer,
+                super::DirtyEpisode {
+                    since,
+                    counted_reconcile_refusal: true,
+                },
+            );
         }
     }
 
@@ -922,29 +930,22 @@ impl RibManager {
         #[cfg(not(test))]
         let reference = false;
         let threshold = self.initial_member_replay_min_routes();
-        let large_live_table = self.loc_rib.len() >= threshold;
         // A small Loc-RIB can still owe a large admitted table's withdrawals.
+        let large_table = self.loc_rib.len() >= threshold
+            || self
+                .pending_group_admitted
+                .get(&peer)
+                .is_some_and(|proof| proof.len() >= threshold);
         // A running reconcile can rewind even after its admitted set shrinks.
         if reference
-            || (!live
-                && !large_live_table
-                && self
-                    .pending_group_admitted
-                    .get(&peer)
-                    .is_none_or(|proof| proof.len() < threshold))
+            || (!live && !large_table)
             || self.owed_row_evicted.contains(&peer)
             || self.held_rebuilds.iter().any(|peers| peers.contains(&peer))
             || record.selection_initial_pending
             || record.selection_partial_pending.contains(&true)
             || self.selection_resync_held(peer)
             || self.selection_release_resync_pending(peer)
-            || (!live
-                && session.is_some_and(|session| {
-                    self.initial_member_replays
-                        .one_turn
-                        .get(&peer)
-                        .is_some_and(|(owner, _)| *owner == session)
-                }))
+            || (!live && self.one_turn_resync_owed(peer))
         {
             return Err(None);
         }
@@ -981,9 +982,7 @@ impl RibManager {
         } else {
             return Ok(gid);
         };
-        // Below-threshold refusals have always been uncounted. Only eligible
-        // members with large retained proofs switch to a paced reconcile.
-        Err(large_live_table.then_some(cause))
+        Err(large_table.then_some(cause))
     }
 
     /// The resync tick's unit for dirty `peer`. An eligible grouped member
@@ -1020,7 +1019,7 @@ impl RibManager {
         let since = self
             .dirty_since
             .get(&peer)
-            .copied()
+            .map(|episode| episode.since)
             .unwrap_or_else(tokio::time::Instant::now);
         let previous = self.initial_member_replays.members.insert(
             peer,

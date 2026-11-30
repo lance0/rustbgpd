@@ -2570,7 +2570,7 @@ pub(super) fn finish_clean_transition(manager: &mut RibManager) {
                     let _ = reply.send(Ok(ExportPolicyCohortOutcome::Committed));
                 }
             }
-            CleanPolicyTransitionAdvance::Fallback(mut failed) => {
+            CleanPolicyTransitionAdvance::Fallback(mut failed, _) => {
                 failed
                     .discard_uncommitted_transition(manager)
                     .expect("fallback cleanup succeeds");

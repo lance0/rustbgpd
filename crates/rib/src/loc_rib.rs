@@ -512,6 +512,34 @@ impl LocRib {
             .map_or(0, |scan| scan.rewinds)
     }
 
+    /// Position a test insertion in a previously visited physical bucket.
+    #[cfg(test)]
+    pub(crate) fn behind_discovery_cursor(&self, prefix: Prefix) -> bool {
+        use std::hash::BuildHasher;
+        let scan = self
+            .registration_scans
+            .as_ref()
+            .unwrap()
+            .build
+            .as_ref()
+            .unwrap();
+        let [shard] = self.routes.shards() else {
+            panic!("fixture uses one shard")
+        };
+        let hash = crate::fast_hash::FastState::default().hash_one(prefix);
+        let bucket = if let Some(index) = shard.find_bucket_index(hash, |(key, _)| *key == prefix) {
+            index
+        } else {
+            let index =
+                usize::try_from(hash & u64::try_from(shard.num_buckets() - 1).unwrap()).unwrap();
+            if shard.get_bucket(index).is_some() {
+                return false;
+            }
+            index
+        };
+        scan.shard == 0 && bucket < scan.bucket
+    }
+
     #[cfg(test)]
     pub(crate) fn set_policy_discovery_rewinds(&mut self, gid: usize, count: u16) {
         let scans = self.registration_scans.as_mut().expect("active scan");

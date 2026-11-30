@@ -126,7 +126,10 @@ async fn a_departure_above_the_repair_cap_reconciles_every_live_replay() {
         assert!(rx.is_empty(), "output after End-of-RIB");
     }
     assert_eq!(units_since(&manager, before), [0; 3], "whole-table units");
-    crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
+    crate::manager::tests::assert_paced_fallbacks(
+        &manager.metrics,
+        &[("initial_replay", "scan_repair_limit", 3.0)],
+    );
 }
 
 // New prefixes overflow the scan, then the source withdraws keys the member
@@ -161,7 +164,10 @@ async fn a_reconcile_withdraws_admitted_keys_the_loc_rib_dropped_during_the_over
     let manager = actor.await.unwrap();
     assert!(rx.is_empty(), "output after End-of-RIB");
     assert_eq!(units_since(&manager, before), [0; 3], "whole-table units");
-    crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
+    crate::manager::tests::assert_paced_fallbacks(
+        &manager.metrics,
+        &[("initial_replay", "scan_repair_limit", 1.0)],
+    );
 }
 
 // One cell per cause that now rewinds: the replay stays live, keeps its
@@ -196,7 +202,10 @@ async fn every_reconcilable_cause_rewinds_without_a_whole_table_unit() {
         assert!(rx.is_empty(), "{cause:?}: output after End-of-RIB");
         assert!(!manager.force_outbound_peers.contains(&peer), "{cause:?}");
         assert_eq!(units_since(&manager, before), [0; 3], "{cause:?}");
-        crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
+        crate::manager::tests::assert_paced_fallbacks(
+            &manager.metrics,
+            &[("initial_replay", cause.as_str(), 1.0)],
+        );
     }
 }
 
@@ -222,7 +231,10 @@ async fn a_forced_outbound_refresh_mid_replay_reconciles_in_pages() {
     assert!(rx.is_empty(), "output after End-of-RIB");
     assert!(!manager.force_outbound_peers.contains(&peer));
     assert_eq!(units_since(&manager, before), [0; 3], "whole-table units");
-    crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
+    crate::manager::tests::assert_paced_fallbacks(
+        &manager.metrics,
+        &[("initial_replay", "forced_resync", 1.0)],
+    );
 }
 
 /// Paused time until the member's next row once the actor runs.
@@ -437,7 +449,10 @@ async fn a_replay_that_overflows_every_rescan_takes_one_lag_fallback() {
     }
     crate::manager::tests::assert_paced_fallbacks(
         &manager.metrics,
-        &[("initial_replay", "lag", 1.0)],
+        &[
+            ("initial_replay", "scan_repair_limit", 8.0),
+            ("initial_replay", "lag", 1.0),
+        ],
     );
     if announced {
         for &key in &burst {
@@ -571,5 +586,8 @@ async fn single_key_churn_before_every_turn_still_completes_the_reconcile() {
     }
     assert_eq!(markers, 1, "End-of-RIB count");
     assert_eq!(state, expected);
-    crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
+    crate::manager::tests::assert_paced_fallbacks(
+        &manager.metrics,
+        &[("initial_replay", "change_outside_scan", 1.0)],
+    );
 }

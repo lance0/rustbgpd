@@ -368,8 +368,25 @@ class PairedCells(unittest.TestCase):
                 self.assertEqual((row["timing_verdict"], row["path_verdict"]), ("PASS", "INVALID"))
                 self.assertIn("roster", row["reason"])
 
+    def test_both_legs_switch_to_archived_roster_for_one_window(self):
+        windows = copy.deepcopy(self.windows)
+        windows[-1]["fallbacks"] = dict.fromkeys(checker.LEGACY_FALLBACKS, 0)
+        self.write(self.on, True, windows)
+        self.write(self.off, False, windows)
+        row = self.result()["windows"]["departure"]
+        self.assertEqual((row["timing_verdict"], row["path_verdict"]), ("PASS", "INVALID"))
+        self.assertIn("roster changed", row["reason"])
+
+    def test_archived_complete_fallback_roster(self):
+        old = dict.fromkeys(checker.LEGACY_FALLBACKS, 0)
+        self.assertEqual(len(old), 232)
+        self.assertEqual(checker.counter_delta({"fallbacks": old}, "fallbacks"), old)
+        old["clean_transition/lag"] = 0
+        with self.assertRaisesRegex(ValueError, "roster"):
+            checker.counter_delta({"fallbacks": old}, "fallbacks")
+
     def test_rejects_extra_fallback_series_on_both_legs(self):
-        self.assertEqual(len(checker.LABELS["fallbacks"]), 232)
+        self.assertEqual(len(checker.LABELS["fallbacks"]), 432)
         for jobs in (checker.JOBS[:1], checker.JOBS):
             with self.subTest(jobs=jobs):
                 windows = copy.deepcopy(self.windows)

@@ -1,6 +1,7 @@
 //! One startup release producer per unicast AFI. A bounded key batch owns
 //! its group deltas through member admission; other batches reread live rows.
 
+use super::super::initial_member_replay::PacedFallbackCause;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::task::Poll;
@@ -173,24 +174,27 @@ impl RibManager {
         self.handoff_late_refresh(peer, family);
         if self.dirty_peers.contains(&peer) || self.force_outbound_peers.contains(&peer) {
             self.wake_unicast_release_resync(peer, family);
-        } else if self.grouped_member_of(peer).is_some()
-            && matches!(
-                self.send_route_refresh_response_inner(
-                    peer,
-                    family.0,
-                    family.1,
-                    FamilyReplayKind::SelectionRelease
-                ),
-                FamilyReplayOutcome::Committed | FamilyReplayOutcome::NoReleaseRows
-            )
-        {
-            self.settle_eor_of(
-                peer,
-                &[family],
-                crate::manager::eor_hold::EorTrigger::Release,
-            );
+        } else if self.grouped_member_of(peer).is_none() {
+            self.mark_release_resync(peer, PacedFallbackCause::Ungrouped);
         } else {
-            self.mark_outbound_dirty(peer);
+            match self.send_route_refresh_response_inner(
+                peer,
+                family.0,
+                family.1,
+                FamilyReplayKind::SelectionRelease,
+            ) {
+                FamilyReplayOutcome::Committed | FamilyReplayOutcome::NoReleaseRows => {
+                    self.settle_eor_of(
+                        peer,
+                        &[family],
+                        crate::manager::eor_hold::EorTrigger::Release,
+                    );
+                }
+                FamilyReplayOutcome::Failed(cause) => self.mark_release_resync(peer, cause),
+                FamilyReplayOutcome::Deferred => {
+                    self.mark_release_resync(peer, PacedFallbackCause::SelectionRelease);
+                }
+            }
         }
     }
 
