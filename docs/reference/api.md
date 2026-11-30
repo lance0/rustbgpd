@@ -17,11 +17,12 @@ For same-host administration, prefer UDS:
 
 ```bash
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
-  unix:///var/lib/rustbgpd/grpc.sock rustbgpd.v1.GlobalService/GetGlobal
+  -unix /var/lib/rustbgpd/grpc.sock rustbgpd.v1.GlobalService/GetGlobal
 ```
 
-grpcurl 1.8.7 through 1.9.1 cannot dial a `unix://` address. With those
-versions, replace it with `-unix /var/lib/rustbgpd/grpc.sock`.
+grpcurl 1.9.2 and 1.9.3 ignore `-unix` when dialing. On those versions,
+replace `-unix /var/lib/rustbgpd/grpc.sock` with
+`unix:///var/lib/rustbgpd/grpc.sock`, or upgrade to 1.9.4.
 
 The remaining examples below use
 [grpcurl](https://github.com/fullstorydev/grpcurl) against an explicit local
