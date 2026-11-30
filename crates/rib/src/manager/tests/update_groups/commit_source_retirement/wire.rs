@@ -384,6 +384,50 @@ async fn a_ready_refresh_answer_applies_its_first_chunk_before_yielding_for_opti
     }
 }
 
+fn queue_retirement_batch_and_successor(
+    manager: &mut RibManager,
+    tx: &mpsc::Sender<RibUpdate>,
+    rows: usize,
+    follows_with_eor: bool,
+    closes_prior_window: bool,
+) -> Ipv4Prefix {
+    if closes_prior_window {
+        manager.distribution_window_limits.messages = 2;
+        tx.try_send(test_routes_received(peer_v4(SOURCE), vec![]))
+            .unwrap();
+        manager.handle_update(test_routes_received(
+            peer_v4(SOURCE),
+            vec![source_route(219, 100, false)],
+        ));
+        assert!(manager.process_next_route_chunk());
+        assert_eq!(manager.distribution_window.messages, 1);
+        assert_eq!(manager.pending_route_batches.len(), 1);
+    }
+    let sentinel = fixture_prefix(230);
+    let source = if rows > crate::manager::ROUTES_RECEIVED_CHUNK_SIZE {
+        register_test_peer(manager, peer_v4(OVERLAP_RESTARTER), 0);
+        seed_overlap_restart(manager, sentinel);
+        OVERLAP_RESTARTER
+    } else {
+        SOURCE
+    };
+    let routes = (0..u32::try_from(rows).unwrap())
+        .map(|i| {
+            let prefix = Ipv4Prefix::new(Ipv4Addr::from(0xc612_8000 + i), 32);
+            crate::test_support::make_route_with_lp(prefix, source, 100)
+        })
+        .collect();
+    tx.try_send(test_routes_received(peer_v4(source), routes))
+        .unwrap();
+    let next = if follows_with_eor {
+        retirement_eor(peer_v4(source))
+    } else {
+        test_routes_received(peer_v4(SOURCE), vec![source_route(221, 100, false)])
+    };
+    tx.try_send(next).unwrap();
+    sentinel
+}
+
 #[tokio::test(start_paused = true)]
 async fn optional_retirement_keeps_query_seams_and_one_chunk_per_physical_poll() {
     use std::future::Future;
@@ -409,45 +453,13 @@ async fn optional_retirement_keeps_query_seams_and_one_chunk_per_physical_poll()
         manager.rx = rx;
         let (general, queries) = mpsc::channel(4);
         manager.query_rx = queries;
-        if closes_prior_window {
-            manager.distribution_window_limits.messages = 2;
-            tx.try_send(test_routes_received(peer_v4(SOURCE), vec![]))
-                .unwrap();
-            manager.handle_update(test_routes_received(
-                peer_v4(SOURCE),
-                vec![source_route(219, 100, false)],
-            ));
-            assert!(manager.process_next_route_chunk());
-            assert_eq!(manager.distribution_window.messages, 1);
-            assert_eq!(manager.pending_route_batches.len(), 1);
-        }
-        let sentinel = fixture_prefix(230);
-        let source = if rows > limit {
-            register_test_peer(&mut manager, peer_v4(OVERLAP_RESTARTER), 0);
-            seed_overlap_restart(&mut manager, sentinel);
-            OVERLAP_RESTARTER
-        } else {
-            SOURCE
-        };
-        let routes = (0..u32::try_from(rows).unwrap())
-            .map(|i| {
-                let prefix = Ipv4Prefix::new(Ipv4Addr::from(0xc612_8000 + i), 32);
-                crate::test_support::make_route_with_lp(prefix, source, 100)
-            })
-            .collect();
-        tx.try_send(test_routes_received(peer_v4(source), routes))
-            .unwrap();
-        let next = if follows_with_eor {
-            RibUpdate::EndOfRib {
-                peer: peer_v4(source),
-                session_id: 0,
-                afi: Afi::Ipv4,
-                safi: Safi::Unicast,
-            }
-        } else {
-            test_routes_received(peer_v4(SOURCE), vec![source_route(221, 100, false)])
-        };
-        tx.try_send(next).unwrap();
+        let sentinel = queue_retirement_batch_and_successor(
+            &mut manager,
+            &tx,
+            rows,
+            follows_with_eor,
+            closes_prior_window,
+        );
         let mut last_count = manager.loc_rib.len();
         let mut actor = Box::pin(manager.run_actor());
         for expected in increments {

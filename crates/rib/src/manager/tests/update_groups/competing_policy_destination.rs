@@ -433,6 +433,30 @@ fn refused_cold_batch_replies_without_displacing_founder_or_prepared_destination
     }
 }
 
+fn replay_republished_writer_after_retirement(manager: &mut RibManager) {
+    for _ in 0..32 {
+        if !manager.optional_destination_retirement_active() {
+            break;
+        }
+        manager.advance_optional_destination_retirement();
+    }
+    assert!(!manager.optional_destination_retirement_active());
+    assert!(manager.try_recv_primary().is_none());
+    let writer = manager.take_first_group_deferred_intent().unwrap();
+    assert!(matches!(
+        writer,
+        RibUpdate::ReplacePeerExportPoliciesAuthoritatively { .. }
+    ));
+    manager.handle_update(writer);
+    for _ in 0..32 {
+        if !manager.accepted_reload_build() {
+            break;
+        }
+        manager.advance_first_group_build();
+    }
+    assert!(!manager.accepted_reload_build());
+}
+
 #[tokio::test]
 async fn republished_founder_writer_precedes_eight_retained_policy_requests() {
     use tokio::sync::oneshot::error::TryRecvError::Empty;
@@ -522,27 +546,7 @@ async fn republished_founder_writer_precedes_eight_retained_policy_requests() {
             reply,
         })
         .unwrap();
-    for _ in 0..32 {
-        if !manager.optional_destination_retirement_active() {
-            break;
-        }
-        manager.advance_optional_destination_retirement();
-    }
-    assert!(!manager.optional_destination_retirement_active());
-    assert!(manager.try_recv_primary().is_none());
-    let writer = manager.take_first_group_deferred_intent().unwrap();
-    assert!(matches!(
-        writer,
-        RibUpdate::ReplacePeerExportPoliciesAuthoritatively { .. }
-    ));
-    manager.handle_update(writer);
-    for _ in 0..32 {
-        if !manager.accepted_reload_build() {
-            break;
-        }
-        manager.advance_first_group_build();
-    }
-    assert!(!manager.accepted_reload_build());
+    replay_republished_writer_after_retirement(&mut manager);
     original.try_recv().unwrap().unwrap();
     for (policy, response) in &mut younger {
         while receivers[3].try_recv().map(delivered).is_ok() {}

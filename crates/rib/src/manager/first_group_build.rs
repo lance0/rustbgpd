@@ -904,7 +904,7 @@ impl RibManager {
             RibUpdate::SessionRoutes { routes, .. } => Self::reject_obsolete_prepare(*routes),
             #[cfg(feature = "bench-internals")]
             RibUpdate::BenchVpnAdmissionWithCredit { update, .. } => {
-                Self::reject_obsolete_prepare(*update)
+                Self::reject_obsolete_prepare(*update);
             }
             _ => unreachable!("inspected preparation"),
         }
