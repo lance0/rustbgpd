@@ -1,10 +1,11 @@
-//! A non-GR source is detached and its keys selected at teardown. The actor
-//! distributes those changes over bounded key/member pages. A shared stage
+//! An ordinary unicast departure selects routes from its detached source in
+//! physical slot pages. The actor distributes changes over key/member pages. A shared stage
 //! owns the actor until its last member has consumed the previous group state.
 
 use super::distribution::ReleaseDistribution;
 use super::helpers::{LOCAL_PEER, prefix_family, unicast_deferral_exempt};
 use super::{Afi, HashSet, Overtake, PeerId, Prefix, RibManager, RibUpdate, Safi};
+use crate::adj_rib_in::AdjRibIn;
 use crate::route::{FlowSpecKey, Route};
 use std::collections::hash_set;
 
@@ -108,11 +109,15 @@ enum Page {
 }
 
 pub(super) struct SourceDeparture {
-    source: PeerId,
+    pub(super) source: PeerId,
     peers: Vec<PeerId>,
     // Retain the identities independently of the consuming iterator. FIFO
     // lookahead can prove a new unicast message independent in O(message rows).
     affected: HashSet<Prefix>,
+    detached: Option<Box<AdjRibIn>>,
+    // Sorted keys removed from the trie. A parked UPDATE needs the exact
+    // original source footprint through the final admission seam.
+    retired_prefixes: Vec<Prefix>,
     best: HashSet<Prefix>,
     held: HashSet<Prefix>,
     unicast: [Vec<Prefix>; 2],
@@ -123,7 +128,7 @@ pub(super) struct SourceDeparture {
     primary: PrimaryTurn,
     /// Receiver-keys of the open key page: its keys toward the whole roster.
     page_rows: usize,
-    /// Receiver-keys of the key pages completed since the departure began or
+    /// Input slots, retired conflict keys, and delivered receiver-keys since the departure began or
     /// last let a parked UPDATE pass. One may pass per
     /// [`RECEIVER_ROWS_PER_POLL`] of them, so the UPDATEs admitted during a
     /// departure are bounded by its own work, whatever its page width.
@@ -149,7 +154,9 @@ impl SourceDeparture {
         // A fenced head cannot run before the departure ends, so only an
         // empty FIFO keeps a seam for an arrival just after the empty
         // observation, even when the wider page could consume the remainder.
-        let seam = !matches!(self.primary, PrimaryTurn::Fenced);
+        // Another source-input page already guarantees a seam after these keys.
+        let seam = !matches!(self.primary, PrimaryTurn::Fenced)
+            && self.detached.as_ref().is_none_or(|rib| rib.is_empty());
         let private_width =
             (QUIET_PAGE_RECEIVER_KEYS / self.peers.len().max(1)).clamp(1, WIDE_KEYS_PER_PAGE);
         let page_width = |remaining: usize, queued_width: usize, quiet_width: usize| {
@@ -209,7 +216,13 @@ impl SourceDeparture {
             } else {
                 &withdrawn[index - announced.len()].0
             };
-            if self.affected.contains(prefix) {
+            if self.affected.contains(prefix)
+                || self.retired_prefixes.binary_search(prefix).is_ok()
+                || self
+                    .detached
+                    .as_ref()
+                    .is_some_and(|rib| rib.has_departing_prefix(prefix))
+            {
                 return PrimaryHead::Fenced;
             }
         }
@@ -328,15 +341,32 @@ impl RibManager {
         best: HashSet<Prefix>,
         fs_affected: &HashSet<FlowSpecKey>,
     ) {
-        debug_assert!(self.source_departure.is_none());
-        self.invalidate_flowspec_dependencies(&affected);
+        self.install_source_departure(source, affected, best, fs_affected, None);
+    }
+
+    pub(super) fn start_detached_source_departure(&mut self, source: PeerId, rib: AdjRibIn) {
+        self.install_source_departure(
+            source,
+            HashSet::new(),
+            HashSet::new(),
+            &HashSet::new(),
+            Some(Box::new(rib)),
+        );
+    }
+
+    fn departure_unicast_keys(
+        &mut self,
+        affected: &HashSet<Prefix>,
+        best: &HashSet<Prefix>,
+    ) -> (HashSet<Prefix>, [Vec<Prefix>; 2]) {
+        self.invalidate_flowspec_dependencies(affected);
         let _ = self.observe_conditional_advertisement_prefixes(affected.iter());
         let local = self.ribs.get(&LOCAL_PEER);
         let readiness = self.replacement_readiness.clone();
         let checkpoint = || super::replacement_readiness_checkpoint(&readiness, false);
         let mut held = HashSet::new();
         let mut unicast = [Vec::new(), Vec::new()];
-        for &key in &affected {
+        for &key in affected {
             checkpoint();
             if self.selection_deferred(prefix_family(&key))
                 && !best.contains(&key)
@@ -356,6 +386,21 @@ impl RibManager {
             self.fib_candidate_changes_tx
                 .send_modify(|generation| *generation = generation.wrapping_add(1));
         }
+        (held, unicast)
+    }
+
+    fn install_source_departure(
+        &mut self,
+        source: PeerId,
+        affected: HashSet<Prefix>,
+        best: HashSet<Prefix>,
+        fs_affected: &HashSet<FlowSpecKey>,
+        detached: Option<Box<AdjRibIn>>,
+    ) {
+        debug_assert!(self.source_departure.is_none());
+        let (held, unicast) = self.departure_unicast_keys(&affected, &best);
+        let readiness = self.replacement_readiness.clone();
+        let checkpoint = || super::replacement_readiness_checkpoint(&readiness, false);
         let flowspec = if fs_affected.is_empty() {
             HashSet::new()
         } else {
@@ -371,7 +416,14 @@ impl RibManager {
                 families.insert(prefix_family(key));
             }
         }
-        if families.is_empty() {
+        if let Some(rib) = &detached {
+            for (afi, count) in [Afi::Ipv4, Afi::Ipv6].into_iter().zip(rib.unicast_lens()) {
+                if count != 0 {
+                    families.insert((afi, Safi::Unicast));
+                }
+            }
+        }
+        if detached.is_none() && families.is_empty() {
             return;
         }
         let mut peers: Vec<_> = self
@@ -405,6 +457,8 @@ impl RibManager {
             source,
             peers,
             affected,
+            detached,
+            retired_prefixes: Vec::new(),
             best,
             held,
             unicast,
@@ -442,7 +496,73 @@ impl RibManager {
             && self.helper_stale_exempt.is_empty()
     }
 
+    pub(super) fn departure_input_page_due(&self) -> bool {
+        self.source_departure.as_ref().is_some_and(|work| {
+            work.detached.is_some() && work.page.is_none() && work.unicast.iter().all(Vec::is_empty)
+        })
+    }
+
+    fn select_departure_input_page(&mut self) {
+        let work = self
+            .source_departure
+            .as_mut()
+            .expect("departure owns the actor");
+        let rib = work.detached.as_mut().expect("detached source");
+        let mut affected = HashSet::new();
+        let readiness = self.replacement_readiness.clone();
+        #[cfg(feature = "bench-internals")]
+        let retirement = super::bench_support::retirement_begin(|| (rib.len(), 0));
+        let done = rib.retire_unicast_departure_page(
+            super::ROUTES_RECEIVED_CHUNK_SIZE,
+            &mut affected,
+            &mut work.retired_prefixes,
+            || {
+                work.progress += 1;
+                super::replacement_readiness_checkpoint_at(
+                    &readiness,
+                    "peer_adj_in_retirement",
+                    false,
+                );
+                #[cfg(test)]
+                if let Some(observer) = &self.replacement_readiness_test_hook {
+                    observer("peer_down_collect_unicast");
+                }
+            },
+        );
+        #[cfg(feature = "bench-internals")]
+        super::bench_support::retirement_page_end(1, retirement, rib.len(), done);
+        #[cfg(feature = "bench-internals")]
+        let selected_last_slot = rib.unicast_slots_retired();
+        if done {
+            work.detached = None;
+        }
+        let best = self.recompute_best(&affected);
+        #[cfg(feature = "bench-internals")]
+        if selected_last_slot && let Some(probe) = &self.departure_probe {
+            probe.selection_finished(false);
+        }
+        let (held, unicast) = self.departure_unicast_keys(&affected, &best);
+        let work = self
+            .source_departure
+            .as_mut()
+            .expect("departure owns the actor");
+        work.affected = affected;
+        work.best = best;
+        work.held = held;
+        work.unicast = unicast;
+        if matches!(work.primary, PrimaryTurn::AfterBatch) {
+            work.primary = PrimaryTurn::CheckFrom(0);
+        }
+    }
+
     pub(super) fn advance_source_departure(&mut self) {
+        if self.departure_input_page_due() {
+            let started = std::time::Instant::now();
+            self.with_peer_teardown_readiness(Self::select_departure_input_page);
+            self.metrics
+                .observe_rib_actor_work("source_departure_input", started.elapsed());
+            return;
+        }
         // Check again at every unit, including inside a pinned page.
         let quiet = self.source_departure_quiet();
         #[cfg(test)]
@@ -462,6 +582,7 @@ impl RibManager {
             page
         });
         let Some(mut page) = page else {
+            let source = work.source;
             self.source_departure = None;
             // The last admitted export can release the final strong reference
             // to a departed route's attributes. Use the same retirement owner
@@ -473,6 +594,7 @@ impl RibManager {
                 });
             });
             self.finish_source_departure_markers();
+            super::slice_timing::source_departure_finished(source);
             return;
         };
         let done = match &mut page {
@@ -587,6 +709,12 @@ impl RibManager {
     /// One departure unit or primary dispatch at the start of a poll.
     pub(super) fn poll_source_departure_turn(&mut self) -> bool {
         self.poll_source_departure_unit(true)
+    }
+
+    pub(super) fn retired_source_prefixes(&self) -> usize {
+        self.source_departure
+            .as_ref()
+            .map_or(0, |work| work.retired_prefixes.len())
     }
 
     /// Whether the live departure has a page in progress.

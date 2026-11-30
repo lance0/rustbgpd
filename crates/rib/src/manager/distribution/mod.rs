@@ -10098,6 +10098,8 @@ impl RibManager {
     /// Returns the set of prefixes that actually changed.
     /// Also emits route events to the broadcast channel.
     pub(super) fn recompute_best(&mut self, affected: &HashSet<Prefix>) -> HashSet<Prefix> {
+        #[cfg(test)]
+        super::tests::source_departure::count_selection(affected.len());
         if self.loc_rib.begin_bulk_candidate_changes(affected.len()) {
             self.recompute_best_inner::<true>(affected)
         } else {
@@ -10201,10 +10203,6 @@ impl RibManager {
         #[cfg(test)]
         crate::orr::rebuild_growth::record_selection(owned, reserved, &changed);
         self.publish_unicast_selection_counts();
-        #[cfg(feature = "bench-internals")]
-        if let Some(probe) = &self.departure_probe {
-            probe.selection_finished(false);
-        }
         changed
     }
 

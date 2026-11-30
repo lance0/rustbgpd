@@ -750,6 +750,53 @@ impl RibManager {
                     successor.flowspec_lens(),
                 )
             });
+        let (unicast, evpn, flowspec) = published;
+        crate::manager::helpers::set_rib_prefixes(
+            &self.metrics,
+            &peer.label(),
+            crate::manager::helpers::UNICAST_FAMILIES,
+            unicast,
+        );
+        self.metrics.set_rib_prefixes(
+            &peer.label(),
+            "l2vpn_evpn",
+            crate::manager::helpers::gauge_val(evpn),
+        );
+        crate::manager::helpers::set_rib_prefixes(
+            &self.metrics,
+            &peer.label(),
+            crate::manager::helpers::FLOWSPEC_FAMILIES,
+            flowspec,
+        );
+        // These jobs observe selection across prefixes. Retain their atomic
+        // teardown ordering while the ordinary unicast path selects by page.
+        if pace_departure && rib.needs_paged_unicast_retirement(super::ROUTES_RECEIVED_CHUNK_SIZE) {
+            use super::initial_member_replay::{PacedFallbackCause, PacedJob};
+            let cause = if self.source_departure.is_some() {
+                Some(PacedFallbackCause::SlotBusy)
+            } else if self
+                .selection_deferral
+                .as_ref()
+                .is_some_and(super::selection_deferral::SelectionDeferral::may_hold)
+            {
+                Some(PacedFallbackCause::SelectionRelease)
+            } else if self.outbound_limit_configured() {
+                Some(PacedFallbackCause::PrefixLimit)
+            } else if !rib.only_unicast_retirement()
+                || self.conditional_advertisements.any_defined()
+                || self.flowspec_validation_enabled()
+            {
+                Some(PacedFallbackCause::IneligibleShape)
+            } else {
+                None
+            };
+            if let Some(cause) = cause {
+                self.note_paced_fallback(PacedJob::SourceDeparture, cause, peer);
+            } else {
+                self.start_detached_source_departure(peer, rib);
+                return;
+            }
+        }
         self.with_peer_teardown_readiness(|manager| {
             let readiness = manager.replacement_readiness.clone();
             #[cfg(test)]
@@ -809,25 +856,11 @@ impl RibManager {
                 .map(crate::route::RtcRibRoute::key)
                 .collect();
             debug!(%peer, cleared = count, "peer adj-rib-in cleared");
-            let (unicast, evpn, flowspec) = published;
-            crate::manager::helpers::set_rib_prefixes(
-                &manager.metrics,
-                &peer.label(),
-                crate::manager::helpers::UNICAST_FAMILIES,
-                unicast,
-            );
-            manager.metrics.set_rib_prefixes(
-                &peer.label(),
-                "l2vpn_evpn",
-                crate::manager::helpers::gauge_val(evpn),
-            );
-            crate::manager::helpers::set_rib_prefixes(
-                &manager.metrics,
-                &peer.label(),
-                crate::manager::helpers::FLOWSPEC_FAMILIES,
-                flowspec,
-            );
             let mut changed = manager.recompute_best(&affected);
+            #[cfg(feature = "bench-internals")]
+            if let Some(probe) = &manager.departure_probe {
+                probe.selection_finished(false);
+            }
             if pace_departure && manager.large_source_departure(affected.len() + fs_affected.len())
             {
                 manager.start_source_departure(
@@ -981,6 +1014,14 @@ impl RibManager {
                 }
             });
         });
+        if pace_departure
+            && self
+                .source_departure
+                .as_ref()
+                .is_none_or(|work| work.source != peer)
+        {
+            super::slice_timing::source_departure_finished(peer);
+        }
     }
 
     /// Reclaim dead interned sets after the peer's last export stage retires.

@@ -822,6 +822,207 @@ async fn departure_under_a_small_stream(
     )
 }
 
+/// The daemon reports each actual source disposal at the end of the poll which
+/// owns it. Multiple small sources may finish together. A large source must
+/// finish retiring its conflict index before the stamp can appear.
+#[tokio::test(start_paused = true)]
+async fn source_departure_terminal_event_covers_sync_and_paced_disposal() {
+    use crate::manager::slice_timing::TimedActor;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tracing::instrument::WithSubscriber;
+
+    let (_tx, mut manager, _log) = fleet(3, 0);
+    for (peer, base, n) in [
+        (source(0), 0, 2049),
+        (source(1), 2049, 1),
+        (source(2), 2050, 1),
+    ] {
+        manager.handle_update(rows(peer, base, n));
+        drain_route_chunks(&mut manager);
+    }
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let terminals = || {
+        captured
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e: &&super::CapturedFields| {
+                e.0.get("message")
+                    .is_some_and(|msg| msg == "physical source departure setup poll")
+            })
+            .map(|e| {
+                for field in ["multiple", "elapsed_ns", "remaining_rows", "end_epoch_us"] {
+                    assert!(
+                        e.1.contains(field),
+                        "{field} must be an unquoted JSON primitive"
+                    );
+                }
+                e.0.clone()
+            })
+            .collect::<Vec<_>>()
+    };
+    let epoch_us = || {
+        u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_micros(),
+        )
+        .unwrap()
+    };
+    let before = epoch_us();
+    let recorder = manager.metrics.rib_actor_slice_recorder();
+    let actor = async {
+        tracing::callsite::rebuild_interest_cache();
+        for i in 1..3 {
+            manager.handle_update(down(source(i)));
+            assert!(manager.source_departure.is_none());
+        }
+        // A duplicate session notification has no source inventory to retire.
+        manager.handle_update(down(source(2)));
+        assert_eq!(terminals(), []);
+        tokio::task::yield_now().await;
+        let synchronous = terminals();
+        assert_eq!(synchronous.len(), 2);
+        assert_eq!(synchronous[0]["peer"], source(1).to_string());
+        assert_eq!(synchronous[1]["peer"], source(2).to_string());
+        assert_eq!(
+            synchronous[0]["end_epoch_us"],
+            synchronous[1]["end_epoch_us"]
+        );
+        assert_eq!(synchronous[0]["multiple"], "true");
+
+        manager.handle_update(down(source(0)));
+        assert!(manager.source_departure.is_some());
+        let mut saw_partial_index = false;
+        while manager.source_departure.is_some() {
+            tokio::task::yield_now().await;
+            assert_eq!(terminals().len(), 2, "source still owns its teardown");
+            saw_partial_index |= manager.retired_source_prefixes() != 0;
+            manager.poll_source_departure_turn();
+        }
+        assert!(saw_partial_index);
+        assert_eq!(terminals().len(), 2, "owner's poll is still running");
+    };
+    TimedActor::new(actor, recorder, Arc::default())
+        .with_subscriber(super::CaptureSubscriber {
+            level: tracing::Level::INFO,
+            events: Arc::clone(&captured),
+        })
+        .await;
+    let finished = terminals();
+    assert_eq!(finished.len(), 3);
+    assert_eq!(finished[2]["peer"], source(0).to_string());
+    assert_eq!(finished[2]["multiple"], "false");
+    let after = epoch_us();
+    for fields in finished {
+        eprintln!("source terminal in epoch interval {before}..={after}: {fields:?}");
+        assert_eq!(fields["phase"], "finish");
+        assert_eq!(fields["remaining_rows"], "0");
+        assert!(fields["elapsed_ns"].parse::<u64>().unwrap() > 0);
+        assert!((before..=after).contains(&fields["end_epoch_us"].parse::<u64>().unwrap()));
+    }
+}
+
+/// Keep a disjoint UPDATE ready at every physical actor poll. A broken
+/// scheduler must hit the explicit poll bound even if it keeps accepting work.
+#[tokio::test(start_paused = true)]
+async fn source_departure_finishes_with_sustained_ingest_at_every_poll() {
+    use std::cell::Cell;
+    use std::future::{Future, poll_fn};
+    const ROWS: u32 = 2048;
+    const STREAM: u32 = 100_000;
+    const POLL_LIMIT: u32 = 256;
+    thread_local! {
+        static FINISHED: Cell<bool> = const { Cell::new(false) };
+        static OVERLAPPED: Cell<bool> = const { Cell::new(false) };
+    }
+    let (tx, mut manager, _, wires) = wired_fleet(1, 8);
+    manager.handle_update(rows(source(0), 0, ROWS));
+    drain_route_chunks(&mut manager);
+    manager.handle_update(down(source(0)));
+    assert!(manager.source_departure.is_some());
+    FINISHED.set(false);
+    OVERLAPPED.set(false);
+    manager.actor_turn_check = Some(|m| {
+        if m.source_departure.is_none() {
+            FINISHED.set(true);
+        } else if m.loc_rib.get(&Prefix::V4(prefix(STREAM))).is_some() {
+            OVERLAPPED.set(true);
+        }
+    });
+    let mut actor = Box::pin(manager.run_actor());
+    let mut producer = Some(tx);
+    let mut polls = 0;
+    let manager = poll_fn(|cx| {
+        if FINISHED.get() {
+            producer.take();
+        } else {
+            assert!(
+                polls < POLL_LIMIT,
+                "source still owns the RIB after {polls} polls"
+            );
+            producer
+                .as_ref()
+                .unwrap()
+                .try_send(rows(OTHER, STREAM + polls, 1))
+                .unwrap();
+            polls += 1;
+        }
+        actor.as_mut().poll(cx)
+    })
+    .await;
+    assert!(OVERLAPPED.get());
+    assert_eq!(manager.loc_rib.len(), polls as usize);
+    assert!(manager.source_departure.is_none());
+    tokio::task::yield_now().await;
+    let expected: BTreeSet<_> = (0..ROWS)
+        .map(|i| format!("W {:?}", Prefix::V4(prefix(i))))
+        .collect();
+    for wire in wires {
+        let wire = wire.lock().unwrap();
+        let withdrawals: Vec<_> = wire
+            .iter()
+            .filter(|row| row.starts_with("W "))
+            .cloned()
+            .collect();
+        assert_eq!(withdrawals.len(), ROWS as usize);
+        assert_eq!(withdrawals.into_iter().collect::<BTreeSet<_>>(), expected);
+    }
+    eprintln!(
+        "source departure completed under continuous ingest in {polls}/{POLL_LIMIT} physical polls"
+    );
+}
+
+/// A sparse physical slab also earns service for a disjoint UPDATE behind
+/// a session end. There are no receiver-keys to earn this overtake.
+#[tokio::test(start_paused = true)]
+async fn source_departure_overtakes_during_vacant_input_pages() {
+    let (tx, mut manager, log) = fleet(3, 0);
+    let n = u32::try_from(crate::manager::source_departure::RECEIVER_ROWS_PER_POLL).unwrap() + 1;
+    manager.handle_update(rows(source(0), 0, n));
+    drain_route_chunks(&mut manager);
+    let mut remove = rows(source(0), 0, 0);
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut remove else {
+        unreachable!()
+    };
+    withdrawn.extend((0..n).map(|i| (Prefix::V4(prefix(i)), 0)));
+    manager.handle_update(remove);
+    drain_route_chunks(&mut manager);
+    assert!(manager.loc_rib.is_empty());
+    manager.handle_update(down(source(0)));
+    assert!(manager.source_departure.is_some());
+    let (manager, order) = Box::pin(run(
+        tx,
+        manager,
+        &log,
+        vec![down(source(1)), rows(OTHER, n, 1)],
+    ))
+    .await;
+    assert_eq!(departure_overtakes(&manager), 1, "{order:?}");
+    assert!(order[0].starts_with("routes:"));
+}
+
 /// A departure lets one parked UPDATE pass per [`RECEIVER_ROWS_PER_POLL`]
 /// receiver-keys of its own completed pages, so the UPDATEs it admits are
 /// bounded by its work and not by how many key pages that work is cut into.

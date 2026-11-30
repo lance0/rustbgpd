@@ -546,7 +546,7 @@ async fn trial(name: &str, mode: Mode, clients: u32, rows: usize) -> io::Result<
     if !(started <= queued
         && queued <= detach
         && detach <= selected
-        && selected <= applied
+        && detach <= applied
         && applied != last_published
         && observation.max_rib_poll_ns > 0
         && last_marker >= applied

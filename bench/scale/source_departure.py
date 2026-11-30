@@ -126,7 +126,7 @@ def witness(row, spec):
         )
     )
     require(
-        started <= queued <= detach <= selected <= applied, "invalid source-departure chronology"
+        started <= queued <= detach <= min(selected, applied), "invalid source-departure chronology"
     )
     require(queued <= last and applied != last, "ambiguous publication clocks")
     wire, probe = values["receiver_last_withdrawal_ns"], values["receiver_last_probe_ns"]

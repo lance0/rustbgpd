@@ -376,12 +376,13 @@ pub const RPKI_TASKS: [&str; 3] = [
 
 /// Closed labels for RIB ingest components. Distribution can serve readiness
 /// internally; these component durations do not bound readiness latency.
-const RIB_ACTOR_WORK_UNITS: [&str; 5] = [
+const RIB_ACTOR_WORK_UNITS: [&str; 6] = [
     "route_chunk",
     "distribute_flush",
     "exact_export_retire",
     "attribute_gc",
     "flowspec_validation",
+    "source_departure_input",
 ];
 
 /// Closed labels for the actor seam that served a readiness query.
@@ -2176,7 +2177,7 @@ impl BgpMetrics {
         let rib_actor_work_duration_seconds = HistogramVec::new(
             HistogramOpts::new(
                 "bgp_rib_actor_work_duration_seconds",
-                "Wall-clock duration of RIB actor work components: `route_chunk` covers chunk construction and processing excluding its drained-batch tail, `distribute_flush` covers one outbound pass for a distribution window (one route batch plus any already-queued unicast route messages that joined it, so one observation can cover many UPDATE messages) including its internal readiness servicing, `exact_export_retire` covers the rejection retirement when that window settles, `attribute_gc` covers deadline-triggered attribute collection outside ingest chunks, and `flowspec_validation` covers a receive-side validation slice including completed selection/distribution. Correlate with readiness waits; component durations do not bound probe latency or cover all actor work.",
+                "Wall-clock duration of RIB actor work components: `route_chunk` covers chunk construction and processing excluding its drained-batch tail, `distribute_flush` covers one outbound pass for a distribution window (one route batch plus any already-queued unicast route messages that joined it, so one observation can cover many UPDATE messages) including its internal readiness servicing, `exact_export_retire` covers the rejection retirement when that window settles, `attribute_gc` covers deadline-triggered attribute collection outside ingest chunks, and `flowspec_validation` covers a receive-side validation slice including completed selection/distribution. `source_departure_input` covers one detached unicast source input page, including selection or conflict-index retirement. Correlate with readiness waits; component durations do not bound probe latency or cover all actor work.",
             )
             .buckets(actor_buckets_with_250ms()),
             &["work_unit"],
@@ -7351,7 +7352,7 @@ impl BgpMetrics {
     /// Observe one RIB actor work component.
     ///
     /// `work_unit` is one of the bounded `route_chunk`, `distribute_flush`,
-    /// `exact_export_retire`, `attribute_gc`, or `flowspec_validation` labels.
+    /// `exact_export_retire`, `attribute_gc`, `flowspec_validation`, or `source_departure_input` labels.
     /// Components may service readiness internally or run consecutively; their
     /// durations do not bound readiness latency.
     pub fn observe_rib_actor_work(&self, work_unit: &str, duration: std::time::Duration) {
@@ -10349,7 +10350,8 @@ mod tests {
                 "distribute_flush",
                 "exact_export_retire",
                 "flowspec_validation",
-                "route_chunk"
+                "route_chunk",
+                "source_departure_input"
             ]
         );
         for (work_unit, (sample_count, buckets)) in &observed {
