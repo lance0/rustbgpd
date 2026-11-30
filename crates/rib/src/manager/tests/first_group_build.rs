@@ -289,6 +289,25 @@ async fn held_writer_head_preserves_gr_expiry_cutoff_for_queued_refresh() {
     assert!(manager.first_group_commit_frontier_reached());
     assert_eq!(manager.expiry_cutoffs.remaining(timer), 2);
 
+    // The ready summary can run while this writer owns the fence; expiry
+    // still owes the pre-deadline EoR and refresh at the captured cutoff.
+    let (summary, rx) = mpsc::channel(1);
+    manager = manager.with_summary_queries(rx);
+    let (reply, mut view) = oneshot::channel();
+    summary
+        .try_send(crate::update::RibSummaryQuery::NeighborRibSnapshots {
+            peers: vec![source],
+            comparison: None,
+            include_retained: false,
+            reply,
+        })
+        .unwrap();
+    assert!(!manager.offer_paced_service());
+    assert!(view.try_recv().is_ok());
+    assert_eq!(manager.expiry_cutoffs.captured_at(timer), Some(now));
+    assert_eq!(manager.expiry_cutoffs.remaining(timer), 2);
+    assert!(manager.loc_rib.get(&kept).unwrap().is_stale);
+
     for _ in 0..64 {
         if manager.first_group_pending_writer().is_none() {
             break;
@@ -3210,3 +3229,78 @@ mod policy_oracle;
 mod policy_work;
 mod rs_cohort_work;
 mod sustained_feed;
+
+#[tokio::test(start_paused = true)]
+async fn an_overdue_founder_applies_the_parked_general_head_before_the_younger_read() {
+    use std::cell::Cell;
+    use std::task::{Context, Waker};
+
+    thread_local! {
+        static BUILD_ACTIVE: Cell<bool> = const { Cell::new(false) };
+        static PARKED_SEAMS: Cell<usize> = const { Cell::new(0) };
+    }
+    let (mut manager, _primary, before) = fixture(4096);
+    let _output = join(&mut manager, receiver(1), 1, &DUAL);
+    assert!(manager.first_group_build.is_some());
+    let (general, rx) = mpsc::channel(2);
+    manager.query_rx = rx;
+    PARKED_SEAMS.set(0);
+    manager.actor_turn_check = Some(|manager| {
+        BUILD_ACTIVE.set(manager.first_group_build.is_some());
+        if BUILD_ACTIVE.get()
+            && manager.can_receive_first_group_general()
+            && matches!(
+                manager.parked_general.as_deref(),
+                Some(RibUpdate::InjectRoute { .. })
+            )
+            && manager.query_rx.len() == 1
+        {
+            PARKED_SEAMS.set(PARKED_SEAMS.get() + 1);
+        }
+    });
+    let mut actor = Box::pin(manager.run());
+    let mut poll = || {
+        assert!(
+            actor
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    };
+    poll();
+    assert!(BUILD_ACTIVE.get());
+    tokio::time::advance(super::super::FLUSH_POLL_BUDGET).await;
+
+    let (reply, mut applied) = oneshot::channel();
+    general
+        .try_send(RibUpdate::InjectRoute {
+            route: route(prefixes(6000)[0], SOURCE, 200),
+            reply,
+        })
+        .unwrap();
+    let (reply, mut count) = oneshot::channel();
+    general
+        .try_send(RibUpdate::QueryLocRibCount { reply })
+        .unwrap();
+    poll();
+    assert!(BUILD_ACTIVE.get(), "the founder still owns the build");
+    let first = applied.try_recv();
+    assert!(matches!(
+        count.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    poll();
+    assert_eq!(
+        first,
+        Ok(Ok(crate::update::InjectOutcome::Created)),
+        "parked seams={}, younger read={:?}",
+        PARKED_SEAMS.get(),
+        count.try_recv()
+    );
+    assert_eq!(PARKED_SEAMS.get(), 1);
+    assert_eq!(count.try_recv().unwrap(), before.len() + 1);
+    assert!(
+        BUILD_ACTIVE.get(),
+        "the read was served before the founder finished"
+    );
+}

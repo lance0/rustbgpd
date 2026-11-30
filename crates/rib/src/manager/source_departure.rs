@@ -494,6 +494,13 @@ impl RibManager {
             && self.helper_stale_exempt.is_empty()
     }
 
+    /// Whether the live departure has a page in progress.
+    pub(super) fn departure_page_open(&self) -> bool {
+        self.source_departure
+            .as_ref()
+            .is_some_and(|work| work.page.is_some())
+    }
+
     pub(super) fn departure_input_page_due(&self) -> bool {
         self.source_departure.as_ref().is_some_and(|work| {
             work.detached.is_some() && work.page.is_none() && work.unicast.iter().all(Vec::is_empty)
@@ -719,13 +726,6 @@ impl RibManager {
         self.source_departure
             .as_ref()
             .map_or(0, |work| work.retired_prefixes.len())
-    }
-
-    /// Whether the live departure has a page in progress.
-    pub(super) fn departure_page_open(&self) -> bool {
-        self.source_departure
-            .as_ref()
-            .is_some_and(|work| work.page.is_some())
     }
 
     /// Whether the open page restored RS counts for a member page that has

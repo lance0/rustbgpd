@@ -234,3 +234,250 @@ async fn source_departure_queued_refresh_brackets_only_the_surviving_table_after
     }
     assert!(pending.is_empty() && refresh_seen);
 }
+
+/// A real waiting read and a real helper grace deadline at the first unpinned
+/// seam. Both must progress while the withdrawal is still owned by departure.
+#[tokio::test(start_paused = true)]
+async fn due_service_replies_and_expires_grace_at_the_first_departure_seam() {
+    use std::task::{Context, Waker};
+    let mut missed = Vec::new();
+    for members in [8, 32] {
+        let (_tx, rx) = mpsc::channel(16);
+        let (queries, qr) = mpsc::channel(8);
+        let metrics = BgpMetrics::new();
+        let deadline = tokio::time::Instant::now() + super::super::FLUSH_POLL_BUDGET;
+        let mut manager =
+            RibManager::new(rx, qr, None, None, metrics.clone()).with_eor_grace(EorGraceConfig {
+                peers: vec![EorGracePeerConfig {
+                    peer: target(0).into(),
+                    deadline,
+                    families: vec![FAMILY],
+                }],
+                replay_owners: vec![],
+            });
+        manager.flush_poll_budget = Duration::ZERO;
+        manager.outbound_row_credit_override = None;
+        let rows = lost(257);
+        let mut outputs: Vec<_> = (0..members)
+            .map(|i| register(&mut manager, target(i)))
+            .collect();
+        seed(&mut manager, &rows);
+        for (i, output) in outputs.iter_mut().enumerate() {
+            assert_initial(output, &rows, i != 0);
+        }
+        manager.handle_update(down());
+        assert!(manager.source_departure.is_some());
+        let mut actor = Box::pin(manager.run());
+        assert!(
+            actor
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        let (reply, mut received) = oneshot::channel();
+        queries
+            .try_send(RibUpdate::QueryInstalledExportChain {
+                peer: target(0),
+                reply,
+            })
+            .unwrap();
+        tokio::time::advance(super::super::FLUSH_POLL_BUDGET).await;
+        assert!(
+            actor
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        missed.push(usize::from(received.try_recv().ok().flatten().is_none()));
+        let released = counter_metric_value(
+            &metrics,
+            "bgp_gr_eor_grace_released_total",
+            &[("peer", &target(0).to_string()), ("reason", "deadline")],
+        );
+        let output = outputs.last_mut().unwrap();
+        let mut outstanding = rows.clone();
+        while let Ok(update) = output.try_recv().map(delivered) {
+            for (key, _) in update.unicast_withdrawals() {
+                outstanding.remove(key);
+            }
+        }
+        assert!(
+            !outstanding.is_empty(),
+            "the last member is still owed withdrawals"
+        );
+        missed.push(usize::from(released.total_cmp(&1.0).is_ne()));
+    }
+    assert_eq!(
+        missed,
+        [0, 0, 0, 0],
+        "missed eligible reads and deadlines at K=8 and K=32"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_departure_inherits_the_elapsed_opportunity_from_a_clean_transition() {
+    use std::cell::Cell;
+    use std::task::{Context, Waker};
+
+    thread_local! {
+        static AT_DEPARTURE: Cell<bool> = const { Cell::new(false) };
+    }
+    let (tx, rx) = mpsc::channel(8);
+    let (read, qr) = mpsc::channel(8);
+    let (mut manager, peers, _receivers) =
+        super::update_groups::direct_clean_transition_manager(17, 32, None);
+    manager.rx = rx;
+    manager.query_rx = qr;
+    let donor = peer_v4(Ipv4Addr::new(192, 0, 2, 42));
+    assert_eq!(manager.current_session_id(donor), Some(0));
+    assert!(manager.departure_fanout_refusal(32, true).is_none());
+    let mut committed = super::update_groups::start_clean_transition(
+        &mut manager,
+        &peers,
+        &super::update_groups::community_chain(0xFDE8_6400),
+    );
+    manager.actor_turn_check = Some(|manager| AT_DEPARTURE.set(manager.source_departure.is_some()));
+    AT_DEPARTURE.set(false);
+    let mut actor = Box::pin(manager.run());
+    let mut poll = || {
+        assert!(
+            actor
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    };
+    poll();
+    assert!(matches!(
+        committed.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    tokio::time::advance(Duration::from_millis(20)).await;
+    tx.try_send(RibUpdate::PeerDown {
+        peer: donor,
+        session_id: 0,
+    })
+    .unwrap();
+    for _ in 0..4096 {
+        tokio::task::yield_now().await;
+        poll();
+        if AT_DEPARTURE.get() {
+            break;
+        }
+    }
+    assert_eq!(
+        committed.try_recv(),
+        Ok(Ok(crate::update::ExportPolicyCohortOutcome::Committed))
+    );
+    assert!(
+        AT_DEPARTURE.get(),
+        "a live departure must own the next poll"
+    );
+    let (reply, mut chain) = oneshot::channel();
+    read.try_send(RibUpdate::QueryInstalledExportChain {
+        peer: peers[0],
+        reply,
+    })
+    .unwrap();
+    tokio::time::advance(Duration::from_millis(5)).await;
+    poll();
+    assert!(chain.try_recv().unwrap().is_some());
+    assert!(
+        AT_DEPARTURE.get(),
+        "the read preceded the terminal departure"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_general_mutation_waits_for_departure_without_blocking_independent_primary_input() {
+    let (tx, rx) = mpsc::channel(4);
+    let (general, qr) = mpsc::channel(2);
+    let mut manager = RibManager::new(rx, qr, None, None, BgpMetrics::new());
+    let _outputs: Vec<_> = (0..8).map(|i| register(&mut manager, target(i))).collect();
+    seed(&mut manager, &lost(257));
+    manager.handle_update(down());
+    assert!(manager.source_departure.is_some());
+    let (reply, mut mutation) = oneshot::channel();
+    general
+        .try_send(RibUpdate::ReplacePeerExportPolicies {
+            replacements: vec![],
+            reply,
+        })
+        .unwrap();
+    let (reply, mut younger) = oneshot::channel();
+    general
+        .try_send(RibUpdate::QueryInstalledExportChain {
+            peer: target(0),
+            reply,
+        })
+        .unwrap();
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 40), 32);
+    tx.try_send(test_routes_received(
+        peer_v4(SURVIVOR),
+        vec![make_route(prefix, SURVIVOR)],
+    ))
+    .unwrap();
+    for _ in 0..2048 {
+        assert!(
+            manager.source_departure.is_some(),
+            "independent UPDATE must pass a live departure"
+        );
+        if !manager.departure_page_open() {
+            assert!(!manager.offer_paced_service());
+        }
+        manager.poll_source_departure_turn();
+        if manager.loc_rib.get(&Prefix::V4(prefix)).is_some() {
+            break;
+        }
+    }
+    assert_eq!(
+        manager.loc_rib.get(&Prefix::V4(prefix)).unwrap().peer,
+        peer_v4(SURVIVOR)
+    );
+    assert!(matches!(
+        mutation.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        younger.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    while manager.source_departure.is_some() {
+        manager.poll_source_departure_turn();
+    }
+    manager.drain_queries(1);
+    assert!(mutation.try_recv().is_ok());
+    assert!(matches!(
+        younger.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    manager.drain_queries(1);
+    assert!(younger.try_recv().unwrap().is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_overdue_maintenance_drain_leaves_departure_admission_to_a_terminal_seam() {
+    let (_tx, rx) = mpsc::channel(4);
+    let (general, qr) = mpsc::channel(4);
+    let mut manager = RibManager::new(rx, qr, None, None, BgpMetrics::new());
+    let _outputs: Vec<_> = (0..8).map(|i| register(&mut manager, target(i))).collect();
+    seed(&mut manager, &lost(257));
+    manager.service_deadline = Some(tokio::time::Instant::now());
+    general.try_send(down()).unwrap();
+    assert!(!manager.offer_paced_service());
+    let (reply, mut count) = oneshot::channel();
+    manager
+        .release_primary_reads
+        .push_back(RibUpdate::QueryLocRibCount { reply });
+    assert!(manager.serve_released_read());
+    manager.drain_queries(1);
+    assert!(count.try_recv().unwrap() > 0);
+    assert!(manager.source_departure.is_none());
+    assert!(matches!(
+        manager.parked_general.as_deref(),
+        Some(RibUpdate::PeerDown { .. })
+    ));
+    manager.drain_query_budget(1, true);
+    assert!(manager.source_departure.is_some());
+    assert!(manager.parked_general.is_none());
+}

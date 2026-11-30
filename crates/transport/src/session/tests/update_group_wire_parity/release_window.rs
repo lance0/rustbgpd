@@ -97,17 +97,29 @@ fn work_counts(metrics: &BgpMetrics) -> BTreeMap<String, u64> {
 
 #[tokio::test]
 async fn staged_release_preserves_receiver_history_across_an_open_ingest_window() {
-    run_release_window(true, false).await;
+    run_release_window(ReleaseOrder::Overlap, false).await;
 }
 
 #[tokio::test]
 async fn settled_ingest_preserves_late_receiver_history_before_release() {
-    run_release_window(false, false).await;
+    run_release_window(ReleaseOrder::Settled, false).await;
 }
 
 #[tokio::test]
 async fn late_markers_run_before_a_younger_update_spends_its_credit() {
-    run_release_window(true, true).await;
+    run_release_window(ReleaseOrder::Overlap, true).await;
+}
+
+#[tokio::test]
+async fn queued_gr_end_precedes_due_selection_expiry_on_each_receiver() {
+    run_release_window(ReleaseOrder::BeforeExpiry, false).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReleaseOrder {
+    Settled,
+    Overlap,
+    BeforeExpiry,
 }
 
 async fn queue_updates(
@@ -137,7 +149,7 @@ async fn queue_updates(
     (budget, younger)
 }
 
-async fn run_release_window(overlap: bool, queued_successor: bool) {
+async fn run_release_window(order: ReleaseOrder, queued_successor: bool) {
     let waiter = PeerId::from_ipv4(A);
     let (mut run, manager) = Run::unstarted(false);
     let mut actor = Box::pin(
@@ -163,12 +175,17 @@ async fn run_release_window(overlap: bool, queued_successor: bool) {
         afi: FAMILY.0,
         safi: FAMILY.1,
     };
-    if overlap {
+    if order != ReleaseOrder::Settled {
         run.send(eor()).await;
     }
     let (budget, younger) = queue_updates(&mut run, queued_successor).await;
 
-    if !overlap {
+    if order == ReleaseOrder::BeforeExpiry {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::time::resume();
+    }
+    if order == ReleaseOrder::Settled {
         tokio::select! {
             () = run.settle() => {}
             () = &mut actor => panic!("RIB stopped before release"),
@@ -177,6 +194,46 @@ async fn run_release_window(overlap: bool, queued_successor: bool) {
         run.send(eor()).await;
     }
 
+    drive_release(
+        &mut run,
+        &mut actor,
+        order,
+        &before,
+        &budget,
+        &younger,
+        queued_successor,
+    )
+    .await;
+    if order == ReleaseOrder::BeforeExpiry {
+        let releases = counter_samples(&run.metrics, "bgp_selection_deferral_releases_total");
+        assert!(
+            releases
+                .iter()
+                .any(|(labels, count)| labels["family"] == "ipv4_unicast"
+                    && labels["reason"] == "all_eor"
+                    && (*count - 1.0).abs() < f64::EPSILON)
+        );
+    }
+    run.manager = Some(tokio::spawn(actor));
+    run.routes(C, vec![], vec![Prefix::V4(v4_prefix(HELD))])
+        .await;
+    run.settle().await;
+
+    let frames = run.finish().await.frames;
+    for (addr, frames) in frames {
+        check_receiver(addr, &frames);
+    }
+}
+
+async fn drive_release(
+    run: &mut Run,
+    actor: &mut std::pin::Pin<Box<impl Future<Output = ()>>>,
+    order: ReleaseOrder,
+    before: &BTreeMap<String, u64>,
+    budget: &IngestBudget,
+    younger: &IngestBudget,
+    queued_successor: bool,
+) {
     let mut delivered = BTreeSet::new();
     let mut markers = BTreeSet::new();
     for _ in 0..256 {
@@ -207,7 +264,7 @@ async fn run_release_window(overlap: bool, queued_successor: bool) {
                 receiver.session.test_drain_outbound(update).await;
             }
         }
-        if overlap && first_delivery && !delivered.is_empty() {
+        if order == ReleaseOrder::Overlap && first_delivery && !delivered.is_empty() {
             assert!(
                 delivered.len() < run.receivers.len(),
                 "delivery is still staged"
@@ -229,15 +286,6 @@ async fn run_release_window(overlap: bool, queued_successor: bool) {
     assert_eq!(markers.len(), usize::from(MEMBERS - 1));
     assert!(!markers.contains(&member(1)));
     assert_eq!(budget.unfinished(), 0);
-    run.manager = Some(tokio::spawn(actor));
-    run.routes(C, vec![], vec![Prefix::V4(v4_prefix(HELD))])
-        .await;
-    run.settle().await;
-
-    let frames = run.finish().await.frames;
-    for (addr, frames) in frames {
-        check_receiver(addr, &frames);
-    }
 }
 
 fn check_receiver(addr: Ipv4Addr, frames: &[Vec<u8>]) {

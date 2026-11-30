@@ -2869,7 +2869,7 @@ impl RibManager {
                     }
                     cursor = end;
                     if cursor == pending.replacements.len()
-                        || poll_start.elapsed() >= manager.flush_poll_budget
+                        || manager.poll_budget_spent(poll_start)
                     {
                         break;
                     }
@@ -3092,7 +3092,7 @@ impl RibManager {
                         return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::InventoryRejected);
                     }
                     cursor = end;
-                    if cursor == snapshot.len() || poll_start.elapsed() >= manager.flush_poll_budget {
+                    if cursor == snapshot.len() || manager.poll_budget_spent(poll_start) {
                         break;
                     }
                 }
@@ -3298,7 +3298,7 @@ impl RibManager {
                     if cursor == pending.replacements.len() && active_probe.is_none() {
                         break;
                     }
-                    if poll_start.elapsed() >= manager.flush_poll_budget {
+                    if manager.poll_budget_spent(poll_start) {
                         break;
                     }
                 }
@@ -3445,7 +3445,7 @@ impl RibManager {
                         );
                     }
                     flushed += batch;
-                    if prepared.is_empty() || poll_start.elapsed() >= manager.flush_poll_budget {
+                    if prepared.is_empty() || manager.poll_budget_spent(poll_start) {
                         break;
                     }
                 }
@@ -8853,7 +8853,7 @@ impl RibManager {
             );
             self.stage_policy_transition_group_chunk(gid, &page[*cursor..end], memo);
             *cursor = end;
-            if started.elapsed() >= self.flush_poll_budget {
+            if self.poll_budget_spent(started) {
                 break;
             }
         }
@@ -8932,7 +8932,7 @@ impl RibManager {
                     manager.replacement_checkpoint(true);
                     return prestage.reply.take();
                 }
-                if poll_start.elapsed() >= manager.flush_poll_budget {
+                if manager.poll_budget_spent(poll_start) {
                     manager.pending_destination_prestage = Some(prestage);
                     return None;
                 }
@@ -9655,16 +9655,20 @@ impl RibManager {
         !self.pending_route_batches.is_empty()
     }
 
+    pub(in crate::manager) fn distribution_window_open(&self) -> bool {
+        self.distribution_window.started.is_some()
+            || self.distribution_window.messages != 0
+            || !self.pending_exact_export_withdrawals.is_empty()
+    }
+
     /// Close the distribution window: distribute everything it accumulated
     /// in one pass, then retire exact-export rejections for its withdrawals.
     /// A no-op when no window is open.
     pub(super) fn settle_distribution_window(&mut self) {
-        let window = std::mem::take(&mut self.distribution_window);
-        if window.started.is_none()
-            && window.messages == 0
-            && self.pending_exact_export_withdrawals.is_empty()
-        {
-            // No window is open: the accumulator is empty by construction.
+        let open = self.distribution_window_open();
+        // Hold ingest permits through distribution and withdrawal retirement.
+        let _window = std::mem::take(&mut self.distribution_window);
+        if !open {
             return;
         }
         self.flush_pending_distribute();
