@@ -715,7 +715,7 @@ impl RibManager {
             if let Some(history) = self.policy_filtered_routes.remove(&peer) {
                 private.add_denials(history);
             }
-            self.attach_private_departure(peer, private);
+            self.attach_private_departure(peer, private, had_input);
             if had_input
                 && self
                     .source_departure

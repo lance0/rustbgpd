@@ -65,11 +65,11 @@ impl PrivateTables {
         self.0.append(&mut other.0);
     }
 
-    /// Skip the inline attempt when the visible entries alone exceed a page. Sparse
-    /// indexes and multi-key denial buckets still pay their actual retirement work.
-    pub(super) fn may_fit_page(&self) -> bool {
-        self.0.iter().map(Table::visible_entries).sum::<usize>()
-            <= crate::loc_rib::REGISTRATION_PAGE_SIZE
+    /// Entries that can be counted without a walk, to skip an inline attempt that
+    /// cannot finish. Sparse indexes and multi-key denial buckets still pay their
+    /// actual retirement work.
+    pub(super) fn visible_entries(&self) -> usize {
+        self.0.iter().map(Table::visible_entries).sum()
     }
 
     pub(super) fn retire_page(&mut self, manager: &mut RibManager) -> usize {

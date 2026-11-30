@@ -1,6 +1,8 @@
 //! Interactions between private table retirement and RIB commands.
 
-use super::private_retirement_work::{down_member, fill_private, member};
+use super::private_retirement_work::{
+    down_member, fill_private, member, member_addr, recorded_pages,
+};
 use super::*;
 use crate::loc_rib::REGISTRATION_PAGE_SIZE;
 use crate::manager::private_departure::take_retired_work;
@@ -230,13 +232,13 @@ async fn private_departure_holds_advertised_reads_on_the_general_lane() {
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn private_departure_fences_a_selection_release_triggered_by_end_of_rib() {
+/// Selection waits for this source's End-of-RIB or `timeout`.
+fn deferred_selection(timeout: Duration) -> (RibManager, mpsc::Sender<RibUpdate>) {
     let (tx, rx) = mpsc::channel(8);
     let source = peer_v4(OTHER);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
         .with_selection_deferral(crate::SelectionDeferralConfig {
-            timeout: Duration::from_mins(1),
+            timeout,
             waiters: vec![crate::SelectionDeferralWaiterConfig {
                 peer: source.into(),
                 families: vec![V4],
@@ -254,6 +256,13 @@ async fn private_departure_fences_a_selection_release_triggered_by_end_of_rib() 
     });
     register_test_peer(&mut manager, source, 11);
     assert!(manager.selection_deferred(V4));
+    (manager, tx)
+}
+
+#[tokio::test(start_paused = true)]
+async fn private_departure_fences_a_selection_release_triggered_by_end_of_rib() {
+    let (mut manager, tx) = deferred_selection(Duration::from_mins(1));
+    let source = peer_v4(OTHER);
     manager.handle_update(
         crate::manager::tests::lifecycle::test_session_routes_received(
             source,
@@ -515,4 +524,436 @@ async fn private_departure_shares_one_physical_page_across_owners_and_departures
     eprintln!(
         "two departures and three private owners: peak={peak} total={total} physical_polls={polls}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn private_departure_keeps_the_same_source_fence_without_owed_keys() {
+    let (manager, tx) = at_private_seam();
+    let stale = crate::manager::tests::lifecycle::test_session_routes_received(
+        member(0),
+        1,
+        vec![make_route(probe_prefix(), member_addr(0))],
+    );
+    let end = finish_behind_head(manager, tx, stale).await;
+    assert!(end.source_departure.is_none());
+}
+
+thread_local! {
+    static HELD_DEAD_ATTRIBUTES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A route's last source can withdraw it while a detached row still holds its
+/// attributes. The sweep that withdrawal runs must not be the last one.
+#[tokio::test(start_paused = true)]
+async fn private_departure_schedules_one_sweep_for_attributes_its_rows_outlived() {
+    use crate::manager::ATTR_INTERN_GC_INTERVAL;
+
+    let metrics = BgpMetrics::new();
+    let (tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, metrics.clone());
+    manager.parked.strict_fifo = true;
+    register_test_peer(&mut manager, peer_v4(OTHER), 0);
+    let mut writer = join(&mut manager, 0, Shape::Private);
+    manager.handle_update(announce(OTHER, probe_prefix()));
+    drain_route_chunks(&mut manager);
+    // A queued export would hold the attributes as well.
+    while writer.try_recv().is_ok() {}
+    let key = Prefix::V4(probe_prefix());
+    // The export took the table's first slot, which the last row page frees.
+    assert!(Arc::ptr_eq(
+        &manager.ribs[&peer_v4(OTHER)]
+            .get(&key, 0)
+            .unwrap()
+            .attributes,
+        &manager.adj_ribs_out[&member(0)]
+            .get(&key, 0)
+            .unwrap()
+            .attributes,
+    ));
+    assert_eq!(manager.attr_intern.len(), 1);
+    let filler = fill_private(&mut manager, member(0), 4_096);
+    let mut withdraw = test_routes_received(peer_v4(OTHER), vec![]);
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut withdraw else {
+        unreachable!()
+    };
+    withdrawn.push((key, 0));
+    tx.try_send(down_member(0, 1)).unwrap();
+    tx.try_send(withdraw).unwrap();
+    HELD_DEAD_ATTRIBUTES.set(false);
+    manager.actor_turn_check = Some(|manager| {
+        if manager.source_departure.is_some() && manager.ribs[&peer_v4(OTHER)].is_empty() {
+            assert!(manager.loc_rib.is_empty());
+            HELD_DEAD_ATTRIBUTES.set(manager.attr_intern.len() == 1);
+        }
+    });
+    let actor = tokio::spawn(manager.run_actor());
+    let interned = || gauge_metric_value(&metrics, "bgp_rib_attr_intern_global_size", &[]);
+    let timer_sweeps = || {
+        histogram_sample_counts_by_label(
+            &metrics,
+            "bgp_rib_actor_work_duration_seconds",
+            "work_unit",
+        )["attribute_gc"]
+    };
+    // Paused time moves only when the actor is idle, so the job ends at zero.
+    tokio::time::sleep(ATTR_INTERN_GC_INTERVAL / 2).await;
+    assert_eq!(filler.strong_count(), 0);
+    let before = (interned(), timer_sweeps());
+    tokio::time::sleep(ATTR_INTERN_GC_INTERVAL / 2 + Duration::from_millis(1)).await;
+    assert!(
+        interned().abs() < f64::EPSILON,
+        "an idle actor kept dead attributes"
+    );
+    assert!(
+        HELD_DEAD_ATTRIBUTES.get(),
+        "the withdrawal's sweep must run while a detached row holds the attributes"
+    );
+    assert!((before.0 - 1.0).abs() < f64::EPSILON && before.1 == 0);
+    assert_eq!(timer_sweeps(), 1);
+    drop(tx);
+    actor.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn private_departure_arms_a_sweep_without_postponing_an_earlier_one() {
+    use crate::manager::ATTR_INTERN_GC_INTERVAL;
+
+    let now = tokio::time::Instant::now();
+    for earlier in [None, Some(now + Duration::from_millis(10))] {
+        let (mut manager, _tx) = at_private_seam();
+        manager.attr_intern_gc_deadline = earlier;
+        let sweeps = manager.attr_intern.sweeps;
+        while manager.source_departure.is_some() {
+            manager.advance_source_departure();
+        }
+        assert_eq!(
+            manager.attr_intern_gc_deadline,
+            Some(earlier.unwrap_or(now + ATTR_INTERN_GC_INTERVAL))
+        );
+        assert_eq!(manager.attr_intern.sweeps, sweeps, "the finish swept");
+    }
+}
+
+/// The finish event follows the peer's own routes, not its outbound cleanup.
+#[tokio::test(start_paused = true)]
+async fn departure_finish_event_depends_on_input_and_not_on_private_table_size() {
+    use tracing::instrument::WithSubscriber;
+
+    for had_input in [false, true] {
+        for rows in [1, 4_096] {
+            let metrics = BgpMetrics::new();
+            let (tx, rx) = mpsc::channel(8);
+            let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, metrics.clone());
+            let _writer = join(&mut manager, 0, Shape::Private);
+            if had_input {
+                manager.handle_update(
+                    crate::manager::tests::lifecycle::test_session_routes_received(
+                        member(0),
+                        1,
+                        vec![make_route(probe_prefix(), member_addr(0))],
+                    ),
+                );
+                drain_route_chunks(&mut manager);
+            }
+            let _old = fill_private(&mut manager, member(0), rows);
+            tx.try_send(down_member(0, 1)).unwrap();
+            drop(tx);
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let end = async {
+                tracing::callsite::rebuild_interest_cache();
+                Box::pin(timed_actor(manager)).await
+            }
+            .with_subscriber(crate::manager::tests::CaptureSubscriber {
+                level: tracing::Level::INFO,
+                events: Arc::clone(&events),
+            })
+            .await;
+            assert!(end.source_departure.is_none());
+            let finished: Vec<_> = events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| {
+                    event.0.get("message").map(String::as_str)
+                        == Some("physical source departure setup poll")
+                })
+                .map(|event| event.0["peer"].clone())
+                .collect();
+            let expected = vec![member(0).to_string(); usize::from(had_input)];
+            assert_eq!(finished, expected, "had_input={had_input} rows={rows}");
+            // Only later pages are recorded, never cleanup in the teardown turn.
+            let [input_pages, private_pages] = recorded_pages(&metrics);
+            assert_eq!(input_pages, 0);
+            assert_eq!(private_pages >= 4, rows > 1);
+            assert_eq!(private_pages == 0, rows == 1);
+        }
+    }
+}
+
+/// An advertised table that holds no rows must not add a page to a live job.
+/// Storage larger than the poll's allowance still has to be paged.
+#[test]
+fn an_empty_private_table_adds_a_page_only_for_storage_beyond_the_allowance() {
+    for (past_rows, paged) in [(0, false), (1, false), (4_096, true)] {
+        let metrics = BgpMetrics::new();
+        let (_tx, rx) = mpsc::channel(8);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, metrics.clone());
+        let _survivor = join(&mut manager, 1, Shape::Private);
+        let _departing = join(&mut manager, 0, Shape::Private);
+        let input = (0..512)
+            .map(|row| make_route(prefix(row), member_addr(0)))
+            .collect();
+        manager.handle_update(
+            crate::manager::tests::lifecycle::test_session_routes_received(member(0), 1, input),
+        );
+        drain_route_chunks(&mut manager);
+        let table = manager
+            .adj_ribs_out
+            .entry(member(0))
+            .or_insert_with(|| AdjRibOut::new(member(0)));
+        for row in 0..past_rows {
+            table.insert(make_route(prefix(row), OTHER));
+        }
+        for row in 0..past_rows {
+            table.withdraw(&Prefix::V4(prefix(row)), 0);
+        }
+        assert!(table.is_empty_all_families());
+        take_retired_work();
+        manager.handle_update(down_member(0, 1));
+        assert!(manager.source_departure.is_some());
+        assert!(!manager.adj_ribs_out.contains_key(&member(0)));
+        assert!(take_retired_work() <= REGISTRATION_PAGE_SIZE);
+        while manager.source_departure.is_some() {
+            manager.advance_source_departure();
+            assert!(take_retired_work() <= REGISTRATION_PAGE_SIZE);
+        }
+        let pages = recorded_pages(&metrics)[1];
+        assert_eq!(pages > 0, paged, "past_rows={past_rows} pages={pages}");
+    }
+}
+
+/// Losing this peer's route selects an alternate its own policy denies, before
+/// its registration is removed. The next session must report that denial again.
+#[test]
+fn departure_removes_denials_recorded_by_its_own_reselection() {
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let peer = member(0);
+    let denied = Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 8);
+    let up = |session_id, sender| {
+        let mut up = test_peer_up(peer, session_id, sender);
+        let RibUpdate::PeerUp {
+            export_policy,
+            peer_asn,
+            ..
+        } = &mut up
+        else {
+            unreachable!()
+        };
+        *export_policy = Some(crate::manager::tests::update_groups::peer_context_chain());
+        *peer_asn = 65_099;
+        up
+    };
+    let (first, _first_rx) = mpsc::channel(8);
+    manager.handle_update(up(1, first));
+    register_test_peer(&mut manager, peer_v4(OTHER), 0);
+    let route = |source, preference| {
+        let mut route = tagged(OTHER, 0, preference);
+        route.prefix = Prefix::V4(denied);
+        route.peer = source;
+        route
+    };
+    manager.handle_update(
+        crate::manager::tests::lifecycle::test_session_routes_received(
+            peer,
+            1,
+            vec![route(peer, 200)],
+        ),
+    );
+    manager.handle_update(test_routes_received(
+        peer_v4(OTHER),
+        vec![route(peer_v4(OTHER), 100)],
+    ));
+    drain_route_chunks(&mut manager);
+    let best = |manager: &RibManager| manager.loc_rib.get(&Prefix::V4(denied)).unwrap().peer;
+    let denials = |manager: &RibManager| {
+        manager
+            .route_event_history
+            .iter()
+            .filter(|event| event.event_type == RouteEventType::PolicyFiltered)
+            .count()
+    };
+    assert_eq!((best(&manager), denials(&manager)), (peer, 0));
+    assert!(!manager.policy_filtered_routes.contains_key(&peer));
+
+    manager.handle_update(down_member(0, 1));
+    assert_eq!(best(&manager), peer_v4(OTHER));
+    assert_eq!(denials(&manager), 1, "reselection must record the denial");
+    assert!(
+        !manager.policy_filtered_routes.contains_key(&peer),
+        "the ended session left its last denial behind"
+    );
+
+    let (second, _second_rx) = mpsc::channel(8);
+    manager.handle_update(up(2, second));
+    assert_eq!(denials(&manager), 2, "the new session's denial was hidden");
+}
+
+thread_local! {
+    static PENDING: Cell<fn(&RibManager) -> bool> = const { Cell::new(|_| false) };
+    /// Whether the job was live, and the overdue work still pending, at the
+    /// end of the last actor turn.
+    static TURN: Cell<(bool, bool)> = const { Cell::new((false, false)) };
+}
+
+/// Run a private-only departure and make other work overdue at its first seam.
+/// The work must wait at each later seam, then run without more time passing.
+async fn overdue_work_waits_for_the_job(
+    mut manager: RibManager,
+    tx: mpsc::Sender<RibUpdate>,
+    overdue: Duration,
+    pending: fn(&RibManager) -> bool,
+    mut at_seam: impl FnMut(),
+) {
+    let _writer = join(&mut manager, 0, Shape::Private);
+    let old = fill_private(&mut manager, member(0), 8 * 1_024);
+    assert!(pending(&manager));
+    tx.try_send(down_member(0, 1)).unwrap();
+    PENDING.set(pending);
+    TURN.set((false, false));
+    manager.actor_turn_check = Some(|manager| {
+        TURN.set((
+            manager
+                .source_departure
+                .as_ref()
+                .is_some_and(|job| job.private_only),
+            PENDING.get()(manager),
+        ));
+    });
+    let mut actor = Box::pin(timed_actor(manager));
+    let (mut advanced, mut seams) = (false, 0);
+    for _ in 0..128 {
+        assert!(
+            actor
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
+        let (live, pending) = TURN.get();
+        if live && !advanced {
+            tokio::time::advance(overdue).await;
+            advanced = true;
+        } else if live {
+            assert!(pending, "overdue work ran during the departure");
+            at_seam();
+            seams += 1;
+        }
+    }
+    assert!(seams >= 4, "the job ended after {seams} overdue seams");
+    assert_eq!(old.strong_count(), 0);
+    assert_eq!(TURN.get(), (false, false), "overdue work never ran");
+}
+
+/// GR, refresh-window and selection-deferral expiry keep their deadlines but
+/// fire only after a private-only job.
+#[tokio::test(start_paused = true)]
+async fn private_departure_holds_each_due_protocol_timer_until_it_ends() {
+    let source = peer_v4(OTHER);
+    let fixture = || {
+        let (tx, rx) = mpsc::channel(8);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        register_test_peer(&mut manager, source, 0);
+        manager.handle_update(announce(OTHER, probe_prefix()));
+        drain_route_chunks(&mut manager);
+        (manager, tx)
+    };
+
+    let (mut manager, tx) = fixture();
+    manager.handle_update(RibUpdate::PeerGracefulRestart {
+        session_id: 0,
+        peer: source,
+        restart_time: 2,
+        stale_routes_time: 360,
+        gr_families: vec![V4],
+        peer_notification_gr: false,
+        peer_llgr_capable: false,
+        peer_llgr_families: vec![],
+        llgr_stale_time: 0,
+    });
+    let gr = |manager: &RibManager| manager.loc_rib.get(&Prefix::V4(probe_prefix())).is_some();
+    Box::pin(overdue_work_waits_for_the_job(
+        manager,
+        tx,
+        Duration::from_secs(3),
+        gr,
+        || {},
+    ))
+    .await;
+
+    let (mut manager, tx) = fixture();
+    manager.handle_update(RibUpdate::BeginRouteRefresh {
+        peer: source,
+        session_id: 0,
+        afi: V4.0,
+        safi: V4.1,
+    });
+    let due = manager.next_refresh_deadline().expect("an open window");
+    Box::pin(overdue_work_waits_for_the_job(
+        manager,
+        tx,
+        due - tokio::time::Instant::now(),
+        gr,
+        || {},
+    ))
+    .await;
+
+    let (manager, tx) = deferred_selection(Duration::from_secs(2));
+    Box::pin(overdue_work_waits_for_the_job(
+        manager,
+        tx,
+        Duration::from_secs(3),
+        |manager| manager.selection_deferred(V4),
+        || {},
+    ))
+    .await;
+}
+
+/// A receiver whose channel filled owes rows, or a whole resync. The tick falls
+/// due during the job, and the rows go out only after the job.
+#[tokio::test(start_paused = true)]
+async fn private_departure_holds_owed_rows_and_a_dirty_resync_until_it_ends() {
+    for dirty in [false, true] {
+        let (tx, rx) = mpsc::channel(8);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        register_test_peer(&mut manager, peer_v4(OTHER), 0);
+        let mut survivor = join(&mut manager, 1, Shape::Private);
+        let mut sent = 0;
+        while !manager.owes(member(1), V4) {
+            manager.handle_update(announce(OTHER, prefix(sent)));
+            drain_route_chunks(&mut manager);
+            sent += 1;
+            assert!(sent <= 512, "the survivor's channel never filled");
+        }
+        if dirty {
+            manager.mark_outbound_dirty(member(1));
+        }
+        assert_eq!(manager.dirty_peers.contains(&member(1)), dirty);
+        let mut table = BTreeSet::new();
+        while let Ok(update) = survivor.try_recv().map(delivered) {
+            table.extend(update.announce.iter().map(|route| route.prefix));
+        }
+        assert!(table.len() < sent as usize);
+        Box::pin(overdue_work_waits_for_the_job(
+            manager,
+            tx,
+            2 * crate::manager::DIRTY_RESYNC_INTERVAL,
+            |manager| manager.dirty_peers.contains(&member(1)) || manager.owes(member(1), V4),
+            || assert!(survivor.try_recv().is_err(), "a row passed the job"),
+        ))
+        .await;
+        while let Ok(update) = survivor.try_recv().map(delivered) {
+            table.extend(update.announce.iter().map(|route| route.prefix));
+        }
+        assert_eq!(table, expected_rows(sent));
+    }
 }

@@ -3157,9 +3157,7 @@ impl RibManager {
         }
         self.attr_intern_gc_displaced = self.attr_intern_gc_displaced.saturating_add(displaced);
         let now = tokio::time::Instant::now();
-        let deadline = *self
-            .attr_intern_gc_deadline
-            .get_or_insert(now + ATTR_INTERN_GC_INTERVAL);
+        let deadline = self.arm_attr_gc();
         if self.attr_intern.capacity() <= ATTR_INTERN_GC_DISPLACED_LIMIT
             || self.attr_intern_gc_displaced >= ATTR_INTERN_GC_DISPLACED_LIMIT
             || now >= deadline
@@ -3169,6 +3167,13 @@ impl RibManager {
             // single large-table sweep exceeds the actor work budget.
             self.gc_attr_intern();
         }
+    }
+
+    /// Schedule a sweep without running one. An earlier deadline stands.
+    fn arm_attr_gc(&mut self) -> tokio::time::Instant {
+        *self
+            .attr_intern_gc_deadline
+            .get_or_insert_with(|| tokio::time::Instant::now() + ATTR_INTERN_GC_INTERVAL)
     }
 
     /// EVPN export staging interns policy output, so a committed row that

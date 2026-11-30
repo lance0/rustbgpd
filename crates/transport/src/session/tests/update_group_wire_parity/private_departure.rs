@@ -1,6 +1,7 @@
-//! Same-peer replacement submitted while the old advertised table is physically retiring.
+//! Same-peer replacement submitted after part of the old advertised table was freed.
+use std::pin::Pin;
 use std::sync::Weak;
-use std::task::{Context, Waker};
+use std::task::{Context, Poll, Waker};
 
 use super::*;
 
@@ -32,7 +33,9 @@ fn witness_policy() -> PolicyChain {
     }])
 }
 
-async fn setup(run: &mut Run) -> Weak<AttrSet> {
+/// Witnesses of A's advertised table: its first slot, which retires last, and
+/// the attributes its other rows share with the RIB.
+async fn setup(run: &mut Run) -> [Weak<AttrSet>; 2] {
     run.establish(A, config(A), export_chain(true)).await;
     register_test_source(&run.rib_tx, PeerId::from_ipv4(C), 0).await;
     let survivor = make_sourced_route(C, v4_prefix(SURVIVOR), 65_100);
@@ -41,25 +44,11 @@ async fn setup(run: &mut Run) -> Weak<AttrSet> {
 
     // A's first slot has a unique post-policy MED. Its lifetime witnesses the old
     // advertised table independently of the retirement job's own accounting.
-    let (reply, page) = oneshot::channel();
-    run.send(RibUpdate::QueryRoutesPage {
-        accept_releasing: false,
-        scope: rustbgpd_rib::RouteQueryScope::Advertised {
-            peer: PeerId::from_ipv4(A),
-        },
-        filter: None,
-        after: None,
-        expected_version: None,
-        page_size: 1,
-        reply,
-    })
-    .await;
     let old = {
-        let rows = page.await.unwrap().unwrap().routes;
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].prefix, survivor.prefix);
-        assert_eq!(rows[0].med(), 77);
-        Arc::downgrade(&rows[0].attributes)
+        let route = first_advertised(run).await;
+        assert_eq!(route.prefix, survivor.prefix);
+        assert_eq!(route.med(), 77);
+        Arc::downgrade(&route.attributes)
     };
 
     for first in (0..FILLER).step_by(256) {
@@ -79,6 +68,12 @@ async fn setup(run: &mut Run) -> Weak<AttrSet> {
     })
     .await;
     assert_eq!(count.await.unwrap(), FILLER as usize + 1);
+    let filler = {
+        let route = first_advertised(run).await;
+        assert_ne!(route.prefix, survivor.prefix);
+        Arc::downgrade(&route.attributes)
+    };
+    assert!(filler.strong_count() > FILLER as usize);
     run.routes(
         A,
         vec![make_sourced_route(A, v4_prefix(DEPARTING), 65_101)],
@@ -87,7 +82,27 @@ async fn setup(run: &mut Run) -> Weak<AttrSet> {
     .await;
     run.settle().await;
     run.establish(B, config(B), witness_policy()).await;
-    old
+    [old, filler]
+}
+
+/// The first route of A's advertised view, in prefix order.
+async fn first_advertised(run: &mut Run) -> Route {
+    let (reply, page) = oneshot::channel();
+    run.send(RibUpdate::QueryRoutesPage {
+        accept_releasing: false,
+        scope: rustbgpd_rib::RouteQueryScope::Advertised {
+            peer: PeerId::from_ipv4(A),
+        },
+        filter: None,
+        after: None,
+        expected_version: None,
+        page_size: 1,
+        reply,
+    })
+    .await;
+    let rows = page.await.unwrap().unwrap().routes;
+    assert_eq!(rows.len(), 1);
+    rows[0].clone()
 }
 
 fn registered_peers(metrics: &BgpMetrics) -> f64 {
@@ -140,12 +155,17 @@ fn check_old_wire(frames: &[Vec<u8>]) {
     assert_eq!(wire.eors[&(1, 1)], [BTreeMap::new()]);
 }
 
+/// One physical actor poll, with the actor held still between calls.
+fn poll_actor(actor: &mut Pin<Box<impl Future<Output = ()>>>) -> Poll<()> {
+    actor.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+}
+
 #[tokio::test]
 async fn reconnect_replays_exact_tcp_history_during_private_departure_retirement() {
     let (mut run, manager) = Run::unstarted(true);
     let mut actor = Box::pin(manager.run());
-    let old = tokio::select! {
-        old = Box::pin(setup(&mut run)) => old,
+    let [old, filler] = tokio::select! {
+        witnesses = Box::pin(setup(&mut run)) => witnesses,
         () = &mut actor => panic!("RIB stopped during setup"),
     };
 
@@ -161,22 +181,31 @@ async fn reconnect_replays_exact_tcp_history_during_private_departure_retirement
         "only A's installed export must own its modified attributes"
     );
 
+    // Stop at the first poll that frees part of the table after the teardown poll.
+    let metrics = run.metrics.clone();
+    let deregistered = || {
+        let removed = registered_before - registered_peers(&metrics);
+        (removed - 1.0).abs() < f64::EPSILON
+    };
+    let mut detached_rows = None;
     for _ in 0..256 {
-        assert!(
-            actor
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
-        if registered_peers(&run.metrics) < registered_before {
-            break;
+        assert!(poll_actor(&mut actor).is_pending());
+        if let Some(rows) = detached_rows {
+            if filler.strong_count() < rows {
+                break;
+            }
+        } else if deregistered() {
+            detached_rows = Some(filler.strong_count());
         }
         tokio::task::yield_now().await;
     }
-    assert!((registered_before - registered_peers(&run.metrics) - 1.0).abs() < f64::EPSILON);
+    assert!(
+        detached_rows.is_some_and(|rows| filler.strong_count() < rows),
+        "no later poll freed part of the old table"
+    );
     assert!(
         old.strong_count() > 0,
-        "peer removal freed the entire old table in one poll"
+        "the old table was freed before the replacement could arrive"
     );
 
     // Hold the actor between polls while the replacement FSM queues its own PeerUp.
@@ -191,17 +220,23 @@ async fn reconnect_replays_exact_tcp_history_during_private_departure_retirement
             .registered(),
         "the replacement PeerUp must have entered the actor FIFO"
     );
-    assert!(
-        old.strong_count() > 0,
-        "reconnect missed physical retirement"
-    );
+    assert!(old.strong_count() > 0);
+    let mut held_polls = 0;
+    for _ in 0..256 {
+        assert!(poll_actor(&mut actor).is_pending());
+        if old.strong_count() == 0 {
+            break;
+        }
+        assert!(
+            deregistered(),
+            "the replacement registered before the old table was freed"
+        );
+        held_polls += 1;
+        tokio::task::yield_now().await;
+    }
+    assert!(held_polls > 0 && old.strong_count() == 0);
     run.manager = Some(tokio::spawn(actor));
     run.settle().await;
-    assert_eq!(
-        old.strong_count(),
-        0,
-        "replacement replay must follow retirement"
-    );
 
     let key = |n| ((1, 1), vec![24, 10, 200, n]);
     let frames = run.finish().await.frames;
