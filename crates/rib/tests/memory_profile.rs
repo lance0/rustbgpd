@@ -1104,6 +1104,98 @@ fn adj_rib_out_first_adoption_tail_trim_reclaims_expected_slot_bytes() {
     assert!(slot_delta_bytes >= MIN_RECLAIMED_BYTES);
 }
 
+#[cfg(feature = "bench-internals")]
+#[path = "fixtures/sparse_dfz.rs"]
+mod sparse_dfz;
+
+#[cfg(feature = "bench-internals")]
+struct SparseIndexBytes {
+    announcer: usize,
+    loc_empty: usize,
+    loc: usize,
+}
+
+/// Live requested heap bytes retained by each actual index, with one announcer
+/// and one winner per prefix. Each owner starts empty; caller-owned input,
+/// route attributes, channels and metrics are allocated outside its window.
+#[cfg(feature = "bench-internals")]
+fn sparse_index_bytes(prefixes: &[Prefix]) -> SparseIndexBytes {
+    let announcer_bytes = {
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        let (_query_tx, query_rx) = tokio::sync::mpsc::channel(1);
+        let mut manager = rustbgpd_rib::RibManager::new(
+            rx,
+            query_rx,
+            None,
+            None,
+            rustbgpd_telemetry::BgpMetrics::new(),
+        );
+        let baseline = ALLOC.allocated();
+        let receipt = manager.bench_populate_unicast_prefix_peers(prefixes, 1);
+        let bytes = window_bytes(ALLOC.allocated(), baseline, "announcer index");
+        assert_eq!(receipt.entries, prefixes.len());
+        assert_eq!(receipt.spill_slots, 0);
+        bytes
+    };
+    let mut route = make_route(
+        Prefix::V4(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0)),
+        1,
+        &typical_attributes(1),
+    );
+    // Include and separately report the empty RIB’s preallocated journal.
+    let baseline = ALLOC.allocated();
+    let mut rib = LocRib::new();
+    let loc_empty = window_bytes(ALLOC.allocated(), baseline, "empty Loc-RIB");
+    for &prefix in prefixes {
+        route.prefix = prefix;
+        assert!(rib.recompute(prefix, std::iter::once(&route)));
+    }
+    let loc_bytes = window_bytes(ALLOC.allocated(), baseline, "Loc-RIB");
+    assert_eq!(rib.len(), prefixes.len());
+    SparseIndexBytes {
+        announcer: announcer_bytes,
+        loc_empty,
+        loc: loc_bytes,
+    }
+}
+
+#[cfg(feature = "bench-internals")]
+#[test]
+fn sparse_index_bytes_exclude_fixture_setup() {
+    let empty = sparse_index_bytes(&[]);
+    assert_eq!(empty.announcer, 0);
+    assert_eq!(empty.loc, empty.loc_empty);
+    let populated = sparse_index_bytes(&generate_prefixes(128));
+    assert!(populated.announcer > 0);
+    assert_eq!(populated.loc_empty, empty.loc_empty);
+    assert!(populated.loc > populated.loc_empty);
+}
+
+#[cfg(feature = "bench-internals")]
+#[test]
+#[ignore = "report-only 400k allocator profile paired with the sparse DFZ Criterion cells"]
+fn sparse_dfz_index_resident_bytes() {
+    let prefixes = sparse_dfz::prefixes();
+    assert_eq!(prefixes.len(), 400_000);
+    let mut lengths = [0_usize; 33];
+    let mut first_octets = [0_usize; 256];
+    for prefix in &prefixes {
+        let Prefix::V4(p) = prefix else {
+            panic!("expected an IPv4 DFZ prefix");
+        };
+        lengths[usize::from(p.len)] += 1;
+        first_octets[usize::from(p.addr.octets()[0])] += 1;
+    }
+    let bytes = sparse_index_bytes(&prefixes);
+    println!(
+        "{{\"kind\":\"sparse_dfz_index_resident_bytes\",\"prefixes\":{},\"announcers_per_prefix\":1,\"announcer_live_bytes\":{},\"loc_rib_empty_live_bytes\":{},\"loc_rib_live_bytes\":{},\"prefix_length_counts\":{lengths:?},\"first_octet_counts\":{first_octets:?}}}",
+        prefixes.len(),
+        bytes.announcer,
+        bytes.loc_empty,
+        bytes.loc
+    );
+}
+
 #[test]
 #[ignore = "manual high-N memory regression harness; use bench/compare-rib-memory.sh"]
 fn memory_profile_high_n() {

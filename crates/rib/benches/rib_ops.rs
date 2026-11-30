@@ -1640,35 +1640,13 @@ fn bench_export_policy_eval(c: &mut Criterion) {
     group.finish();
 }
 
+#[path = "../tests/fixtures/sparse_dfz.rs"]
+mod sparse_dfz;
+
 /// Synthetic IPv4 DFZ mix. Scatter each length across the unicast address
 /// space, then probe in a different order from installation. Setup is untimed.
 fn sparse_dfz_fixture() -> (LocRib, Vec<Prefix>, Vec<Route>) {
-    let mix = [
-        (16_u8, 8_000),
-        (18, 4_000),
-        (19, 8_000),
-        (20, 16_000),
-        (21, 20_000),
-        (22, 36_000),
-        (23, 48_000),
-        (24, 260_000),
-    ];
-    let mut prefixes = Vec::with_capacity(400_000);
-    for (len, count) in mix {
-        // An odd multiplier permutes the network numbers at each length.
-        let addresses =
-            (0_u32..).map(|i| Ipv4Addr::from(i.wrapping_mul(0x9e37_79b9) << (32 - len)));
-        prefixes.extend(
-            addresses
-                .filter(|addr| {
-                    (1..224).contains(&addr.octets()[0])
-                        && !addr.is_private()
-                        && !addr.is_loopback()
-                })
-                .take(count)
-                .map(|addr| Prefix::V4(Ipv4Prefix::new(addr, len))),
-        );
-    }
+    let prefixes = sparse_dfz::prefixes();
     let attributes = AttrSet::new(typical_attributes(1));
     let mut rib = LocRib::new();
     for &prefix in &prefixes {
