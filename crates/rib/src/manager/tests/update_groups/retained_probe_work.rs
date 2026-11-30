@@ -140,3 +140,78 @@ fn successful_prestaged_reload_bounds_fenced_length_visits() {
         }
     }
 }
+
+#[test]
+fn in_place_shrink_of_sole_longest_row_lowers_maximum() {
+    for (shrink, expected) in [(true, "committed"), (false, "fallback")] {
+        let (mut manager, peers, mut receivers) = direct_clean_transition_manager(2, 0, None);
+        let source_peer = Ipv4Addr::new(192, 0, 2, 42);
+        let long = |p: Ipv4Prefix| {
+            let mut route = crate::test_support::make_route(p, source_peer);
+            let mut attrs = route.attributes.iter().cloned().collect::<Vec<_>>();
+            attrs.push(PathAttribute::Communities(vec![0xFDE8_0002]));
+            route.attributes = AttrSet::new(attrs);
+            route
+        };
+        churn_fixture_source(
+            &mut manager,
+            vec![
+                long(fixture_prefix(0)),
+                crate::test_support::make_route(fixture_prefix(1), source_peer),
+            ],
+            vec![],
+        );
+        for receiver in &mut receivers {
+            while receiver.try_recv().map(delivered).is_ok() {}
+        }
+        let probes = Arc::new(AtomicUsize::new(0));
+        install_prestage_test_encoder(&mut manager, peers[0], 1, 65_535, &probes);
+        install_prestage_test_encoder(
+            &mut manager,
+            peers[1],
+            2,
+            192,
+            &Arc::new(AtomicUsize::new(0)),
+        );
+        let policy = community_chain(0xFDE8_2102);
+        complete_prestage(&mut manager, peers[0], &policy);
+        assert_eq!(
+            manager
+                .prestaged_inventory
+                .as_ref()
+                .unwrap()
+                .probe
+                .as_ref()
+                .unwrap()
+                .maximum_length(),
+            256
+        );
+        let replacement = if shrink {
+            crate::test_support::make_route_with_lp(fixture_prefix(0), source_peer, 300)
+        } else {
+            let mut route = long(fixture_prefix(0));
+            route.attributes = AttrSet::new(
+                route
+                    .attributes
+                    .iter()
+                    .cloned()
+                    .chain([PathAttribute::LocalPref(300)])
+                    .filter(|a| !matches!(a, PathAttribute::LocalPref(p) if *p != 300))
+                    .collect(),
+            );
+            route
+        };
+        churn_fixture_source(&mut manager, vec![replacement], vec![]);
+        for receiver in &mut receivers {
+            while receiver.try_recv().map(delivered).is_ok() {}
+        }
+        let _response = start_clean_transition(&mut manager, &peers, &policy);
+        let outcome = loop {
+            let (_, outcome) = step_parked_transition(&mut manager);
+            if outcome != "continue" {
+                break outcome;
+            }
+        };
+        assert_eq!(outcome, expected, "shrink={shrink}");
+    }
+}
