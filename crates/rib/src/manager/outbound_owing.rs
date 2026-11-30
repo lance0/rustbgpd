@@ -3742,11 +3742,17 @@ impl RibManager {
         bounded: bool,
         failure: OutboundCommitFailure,
     ) -> bool {
-        if bounded && failure == super::outbound_credit::CREDIT_REFUSAL {
+        if owes_refused_rows(bounded, failure) {
             self.note_paced_fallback(PacedJob::OwedRows, PacedFallbackCause::OutboundCredit, peer);
         }
         self.mark_dirty_after_family_send_failure(peer, failure)
     }
+}
+
+/// Whether [`RibManager::owing_send_failed`] counts `failure` as owed rows:
+/// a credit refusal of a credit-bounded pass. No other job counts it again.
+pub(super) fn owes_refused_rows(bounded: bool, failure: OutboundCommitFailure) -> bool {
+    bounded && failure == super::outbound_credit::CREDIT_REFUSAL
 }
 
 /// The budget a pass of `keys` keys, at most `rows_per_key` rows each, is

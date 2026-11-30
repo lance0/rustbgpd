@@ -13508,8 +13508,10 @@ impl RibManager {
                                     group_stage,
                                     &mut deferred_groups,
                                 );
-                                let owing_credit = owing_streamed
-                                    && failure == super::outbound_credit::CREDIT_REFUSAL;
+                                let owing_credit = super::outbound_owing::owes_refused_rows(
+                                    owing_streamed,
+                                    failure,
+                                );
                                 if (RELEASING || owing_credit)
                                     && !handed_over
                                     && self.dirty_peers.contains(&peer)
