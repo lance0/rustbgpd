@@ -311,6 +311,16 @@ impl RibManager {
             || self.release_helper_retirement_pending()
     }
 
+    /// A marker visit can release the member's proof of its actual admitted rows.
+    pub(in crate::manager) fn marker_waits_for_distribution(&self) -> bool {
+        self.unicast_distribution_pending()
+            && self
+                .unicast_release
+                .jobs
+                .front()
+                .is_some_and(|job| matches!(job.phase, Phase::Markers))
+    }
+
     pub(in crate::manager) fn release_delivery_pending(&self) -> bool {
         self.unicast_release.jobs.front().is_some_and(
             |job| matches!(&job.phase, Phase::Walk(walk) if walk.distribution.is_some()),
@@ -322,7 +332,7 @@ impl RibManager {
     // a parked group delta may never survive the rest of that caller's work.
     pub(super) fn finish_small_unicast_release(&mut self) {
         if self.small_unicast_release() {
-            while !self.unicast_release.jobs.is_empty() {
+            while !self.unicast_release.jobs.is_empty() && !self.marker_waits_for_distribution() {
                 self.advance_unicast_release();
             }
         }
@@ -599,6 +609,11 @@ impl RibManager {
             if job.terminal.is_none() {
                 return;
             }
+        }
+        // A window can still owe a shared withdrawal filtered by each member's proof.
+        if self.unicast_distribution_pending() {
+            self.unicast_release.jobs.push_front(job);
+            return;
         }
         let after = self.unicast_release.markers[&job.afi];
         let peers = self.release_peer_batch(after, PEERS_PER_STEP);

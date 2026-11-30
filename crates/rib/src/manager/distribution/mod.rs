@@ -9489,6 +9489,10 @@ impl RibManager {
         }
     }
 
+    pub(in crate::manager) fn unicast_distribution_pending(&self) -> bool {
+        !self.pending_distribute_changed.is_empty() || !self.pending_distribute_affected.is_empty()
+    }
+
     /// A route batch has drained. Extend the distribution window over the
     /// next already-queued eligible message, or settle it. Returns whether
     /// a route batch is queued again.
@@ -9536,6 +9540,7 @@ impl RibManager {
         // The ingest-stall fault injection must see every message on its
         // own receive; coalescing would bypass the stall.
         if (window.passed_head && window.messages >= 2)
+            || self.marker_waits_for_distribution()
             || self.test_ingest_stall.is_some()
             || self.primary_read_ahead_cutoff_reached()
             || !self.pending_route_batches.is_empty()
@@ -9607,8 +9612,7 @@ impl RibManager {
     /// messages, into one outbound batch per peer, while `recompute_best`
     /// still runs per chunk so Loc-RIB and route events stay live mid-window.
     fn flush_pending_distribute(&mut self) {
-        if self.pending_distribute_changed.is_empty() && self.pending_distribute_affected.is_empty()
-        {
+        if !self.unicast_distribution_pending() {
             return;
         }
         let changed = std::mem::take(&mut self.pending_distribute_changed);
