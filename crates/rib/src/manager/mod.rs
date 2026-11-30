@@ -50,6 +50,7 @@ mod replacement_summaries;
 use crate::PeerId;
 use crate::fast_hash::ShardedMap;
 use peer_lifecycle::{PeerUpRegistration, SessionTeardownDisposition};
+mod private_departure;
 mod route_refresh;
 mod selection_deferral;
 mod service_opportunity;
@@ -5924,7 +5925,11 @@ impl RibManager {
                     }
                     SessionTeardownDisposition::NoRegistration
                     | SessionTeardownDisposition::TeardownActive => {
-                        if self.source_departure.is_none() {
+                        if self
+                            .source_departure
+                            .as_ref()
+                            .is_none_or(|job| job.private_only)
+                        {
                             self.prune_exact_export_rejections();
                         }
                         self.ensure_all_route_pages_advanced(page_versions);
@@ -8671,7 +8676,8 @@ impl RibManager {
                 let mut first = true;
                 loop {
                     let unit = source_departure::quiet_clock();
-                    let input_page = self.departure_input_page_due();
+                    let retirement_page =
+                        self.departure_input_page_due() || self.departure_private_page_due();
                     let departed = self.poll_source_departure_unit(std::mem::take(&mut first));
                     #[cfg(test)]
                     {
@@ -8685,7 +8691,7 @@ impl RibManager {
                         longest_departure_unit = longest_departure_unit.max(now - unit);
                     }
                     if !departed
-                        || input_page
+                        || retirement_page
                         || self.source_departure.is_none()
                         || self.dampening_history.notice_failed()
                         || !self.source_departure_quiet()

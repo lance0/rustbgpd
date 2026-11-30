@@ -2,6 +2,9 @@
 //! family, keyed by `(Prefix, path_id)` for unicast so Add-Path and
 //! single-best export share one table.
 
+mod retirement;
+pub(crate) use retirement::{BucketCursor, RetiringAdjRibOut, retire_owned_iter};
+
 use crate::PeerId;
 use std::collections::BTreeMap;
 
@@ -3591,6 +3594,117 @@ mod tests {
         );
         assert_eq!(rib.len(), 1);
         assert_eq!(rib.bgpls_len(), 1);
+    }
+
+    #[test]
+    fn detached_retirement_pages_every_advertised_family_and_add_path() {
+        use std::sync::Arc;
+
+        let mut rib = AdjRibOut::new(PeerId::LOCAL).with_vpn_key_log();
+        let mut owners = Vec::new();
+        for id in 0..5 {
+            let mut route = make_route(prefix_a(), id);
+            route.peer = PeerId::LOCAL;
+            owners.push(Arc::downgrade(&route.attributes));
+            let source = LocalExportSource::from_route(&route);
+            let action = if id == 0 {
+                NextHopAction::Self_
+            } else {
+                NextHopAction::Specific(route.next_hop)
+            };
+            rib.insert_with_next_hop(route, Some(action), &mut || {});
+            rib.set_local_export_source((prefix_a(), id), source);
+        }
+        // This slab hole must consume the first unit.
+        rib.insert(make_route(prefix_b(), 0));
+        rib.withdraw(&prefix_b(), 0);
+        let flowspec = crate::test_support::make_flowspec_route(Ipv4Addr::LOCALHOST);
+        let evpn = evpn_mac_ip(7);
+        let bgpls = make_bgpls_route(BgpLsFamily::LinkState, bgpls_nlri(3), 1);
+        let vpn = make_vpn_route(vpn_nlri([10, 0, 1, 0], 24, 100), 1);
+        let labeled = labeled_host(4);
+        let rtc = make_rtc_route(102, 1);
+        for attrs in [
+            &flowspec.attributes,
+            &evpn.attributes,
+            &bgpls.attributes,
+            &vpn.attributes,
+            &labeled.attributes,
+            &rtc.attributes,
+        ] {
+            owners.push(Arc::downgrade(attrs));
+        }
+        rib.insert_flowspec(flowspec);
+        rib.insert_evpn(evpn);
+        rib.insert_bgpls(bgpls);
+        rib.insert_vpn(vpn);
+        rib.insert_labeled(labeled);
+        rib.insert_rtc(rtc);
+
+        let mut retired = RetiringAdjRibOut::new(rib);
+        let live = || {
+            owners
+                .iter()
+                .filter(|attrs| attrs.strong_count() != 0)
+                .count()
+        };
+        assert_eq!(live(), owners.len());
+        assert!(!retired.retire_page(&mut 0, &mut || {}));
+        assert!(!retired.retire_page(&mut 1, &mut || {}));
+        assert_eq!(live(), owners.len(), "the first slot was vacant");
+        for _ in 0..512 {
+            let before = live();
+            let mut budget = 1;
+            let done = retired.retire_page(&mut budget, &mut || {});
+            let after = live();
+            assert_eq!(after, retired.remaining_rows());
+            assert!(
+                before - after <= 1 - budget,
+                "real row drops exceed the page"
+            );
+            if done {
+                assert_eq!(after, 0);
+                return;
+            }
+        }
+        panic!("detached family and index retirement did not finish");
+    }
+
+    #[test]
+    fn sparse_private_rtc_map_charges_each_row_and_releases_its_allocation() {
+        fn work(capacity: usize) -> usize {
+            let mut table = AdjRibOut::new(PeerId::LOCAL);
+            table.rtc_routes.reserve(capacity);
+            for i in 1..=8 {
+                table.insert_rtc(make_rtc_route(i, 1));
+            }
+            for i in 2..8 {
+                assert!(table.remove_rtc(&make_rtc_route(i, 1).key()));
+            }
+            assert!(table.rtc_routes.capacity() >= capacity);
+            let mut owner = RetiringAdjRibOut::new(table);
+            assert_eq!(owner.remaining_rows(), 2);
+            for charged in 1..128 {
+                let before = owner.remaining_rows();
+                let mut budget = 1;
+                let finished = owner.retire_page(&mut budget, &mut || {});
+                let after = owner.remaining_rows();
+                assert!(before - after <= 1 - budget);
+                if before > 0 && after == 0 {
+                    assert!(
+                        !finished,
+                        "last RTC entry spent the unit before backing release"
+                    );
+                }
+                if finished {
+                    assert_eq!(after, 0);
+                    return charged;
+                }
+                assert_eq!(budget, 0);
+            }
+            panic!("sparse RTC retirement did not finish");
+        }
+        assert_eq!(work(256), work(32_768));
     }
 
     #[test]

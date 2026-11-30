@@ -1125,7 +1125,16 @@ prefix index identifies conflicting UPDATEs until delivery completes, then
 retires in pages as well. Ordinary route reads, session changes, and End-of-RIB
 stay ordered behind the departure.
 
-After an ordinary teardown retires the source’s Adj-RIB-In, the actor writes
+Ordinary teardown also detaches the departing receiver’s private advertised routes,
+its pending regroup baseline and its export-policy denial history. These rows
+become inaccessible immediately. Small teardowns can finish in the same
+poll. Across all departing sessions, the actor releases at most 1,024 entries
+per poll from those tables, including individual denied Add-Path keys. The
+existing departure job carries any remaining tables into later polls. An unrelated unicast update can pass between pages. Sparse
+standard hash tables can still require a long scan of empty buckets or a
+large backing allocation to be freed in one poll.
+
+When ordinary teardown finishes its detached tables, the actor writes
 an INFO event, `physical source departure setup poll`, with `phase="finish"`
 once synchronous cleanup or the final paged cleanup has completed. The `peer` identifies the retired source.
 `end_epoch_us` timestamps the end of the owning actor poll in Unix

@@ -6,6 +6,7 @@ use super::distribution::ReleaseDistribution;
 use super::helpers::{LOCAL_PEER, prefix_family, unicast_deferral_exempt};
 use super::initial_member_replay::PacedFallbackCause;
 use super::intake::{RouteInput, operation};
+use super::private_departure::PrivateTables;
 use super::{Afi, HashSet, Overtake, PeerId, Prefix, RibManager, RibUpdate, Safi};
 use crate::adj_rib_in::AdjRibIn;
 use crate::route::{FlowSpecKey, Route};
@@ -112,6 +113,9 @@ enum Page {
 
 pub(super) struct SourceDeparture {
     pub(super) source: PeerId,
+    private: PrivateTables,
+    // Outbound-only retirement has no deferred selection or attribute cleanup.
+    pub(super) private_only: bool,
     peers: Vec<PeerId>,
     // Retain the identities independently of the consuming iterator. FIFO
     // lookahead can prove a new unicast message independent in O(message rows).
@@ -138,6 +142,28 @@ pub(super) struct SourceDeparture {
 }
 
 impl SourceDeparture {
+    fn private_only(source: PeerId, private: PrivateTables) -> Self {
+        Self {
+            source,
+            private,
+            private_only: true,
+            peers: Vec::new(),
+            affected: HashSet::new(),
+            detached: None,
+            retired_prefixes: Vec::new(),
+            best: HashSet::new(),
+            held: HashSet::new(),
+            unicast: Default::default(),
+            exporters: [Exporters::Private; 2],
+            flowspec: HashSet::new().into_iter(),
+            families: HashSet::new(),
+            page: None,
+            primary: PrimaryTurn::CheckFrom(0),
+            page_rows: 0,
+            progress: 0,
+        }
+    }
+
     pub(super) fn holds_family(&self, family: (Afi, Safi)) -> bool {
         self.families.contains(&family)
     }
@@ -449,6 +475,8 @@ impl RibManager {
             peers,
             affected,
             detached,
+            private: PrivateTables::default(),
+            private_only: false,
             retired_prefixes: Vec::new(),
             best,
             held,
@@ -560,6 +588,30 @@ impl RibManager {
         }
     }
 
+    pub(super) fn attach_private_departure(&mut self, source: PeerId, mut tables: PrivateTables) {
+        if let Some(job) = self.source_departure.as_mut() {
+            job.private.append(&mut tables);
+        } else if !tables.is_empty() {
+            if tables.may_fit_page() {
+                tables.retire_page(self);
+            }
+            if !tables.is_empty() {
+                self.source_departure =
+                    Some(Box::new(SourceDeparture::private_only(source, tables)));
+            }
+        }
+    }
+
+    pub(super) fn departure_private_page_due(&self) -> bool {
+        self.source_departure.as_ref().is_some_and(|work| {
+            !work.private.is_empty()
+                && work.detached.is_none()
+                && work.page.is_none()
+                && work.unicast.iter().all(Vec::is_empty)
+                && work.flowspec.len() == 0
+        })
+    }
+
     pub(super) fn advance_source_departure(&mut self) {
         if self.departure_input_page_due() {
             let started = std::time::Instant::now();
@@ -587,17 +639,31 @@ impl RibManager {
             page
         });
         let Some(mut page) = page else {
+            if !work.private.is_empty() {
+                let mut tables = std::mem::take(&mut work.private);
+                let retired = tables.retire_page(self);
+                let work = self.source_departure.as_mut().expect("active departure");
+                work.private = tables;
+                work.progress += retired;
+                if let PrimaryTurn::AfterBatch(offset) = work.primary {
+                    work.primary = PrimaryTurn::CheckFrom(offset);
+                }
+                return;
+            }
+            let private_only = work.private_only;
             let source = work.source;
             self.source_departure = None;
             // The last admitted export can release the final strong reference
             // to a departed route's attributes. Use the same retirement owner
             // as synchronous teardown once the rejection proofs are consumed.
-            super::with_executor_handoff(|| {
-                self.with_replacement_readiness(|manager| {
-                    manager.prune_exact_export_rejections();
-                    manager.finish_peer_attribute_gc();
+            if !private_only {
+                super::with_executor_handoff(|| {
+                    self.with_replacement_readiness(|manager| {
+                        manager.prune_exact_export_rejections();
+                        manager.finish_peer_attribute_gc();
+                    });
                 });
-            });
+            }
             self.finish_source_departure_markers();
             super::slice_timing::source_departure_finished(source);
             return;

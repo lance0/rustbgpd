@@ -434,6 +434,13 @@ impl RetirementReadiness {
         self.entered
     }
 
+    /// The actor held the receiver between pages. Only this page's admissions
+    /// and callback intervals belong to the resumed cleanup owner.
+    pub(in crate::manager) fn resume(&mut self, now: tokio::time::Instant) {
+        self.entered = now;
+        self.last_callback = now;
+    }
+
     pub(in crate::manager) fn checkpoint(
         &mut self,
         now: tokio::time::Instant,

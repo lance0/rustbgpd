@@ -1,6 +1,8 @@
 //! Source loss through the actor FIFO, including its actual executor poll boundaries.
 
 mod eligibility;
+mod private_retirement;
+mod private_retirement_work;
 
 use std::cell::Cell;
 use std::future::{Future, poll_fn};
