@@ -343,6 +343,7 @@ fn modified_tail_length_follows_the_row_through_an_interior_removal() {
         192
     };
     assert_eq!(proof.encoded_lengths, expected);
+    assert_eq!(proof.maximum_length(), expected[index]);
     assert_eq!(rows.announce[index].local_pref(), 500);
     assert!(rows.announce[index].communities().contains(&0xFDE8_0002));
     assert!(rows.announce.iter().all(|route| route.prefix != removed));

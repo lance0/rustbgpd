@@ -17545,7 +17545,7 @@ fn optional_eviction_detaches_both_change_logs_and_retires_the_completed_probe()
     assert_eq!(inventory.announce.len(), 3);
     let last = Arc::downgrade(&inventory.announce.last().unwrap().attributes);
     let last_refs = last.strong_count();
-    assert_eq!(inventory.probe.as_ref().unwrap().encoded_lengths.len(), 3);
+    assert_eq!(inventory.probe.as_ref().unwrap().encoded_lengths, [64; 3]);
 
     let key = (Prefix::V4(fixture_prefix(200)), 0);
     for gid in [source, destination] {
@@ -17574,9 +17574,9 @@ fn optional_eviction_detaches_both_change_logs_and_retires_the_completed_probe()
     assert_eq!(last.strong_count(), last_refs - 1);
 
     // Two remaining row bodies, their vector allocation, the next-hop,
-    // block-index and encoded-length allocations, the encoder snapshot,
-    // and the two logs.
-    let mut allowance = 8;
+    // block-index and encoded-length allocations, one occupied length bucket,
+    // the encoder snapshot, and the two logs.
+    let mut allowance = 9;
     assert!(!retirement.retire_page(&mut allowance));
     assert_eq!(allowance, 0);
     let mut allowance = 2;
@@ -21330,6 +21330,7 @@ mod distinct_reload_scope_receipt;
 mod distinct_reload_work;
 mod optional_eviction_writer;
 mod prestaged_control_index;
+mod retained_probe_work;
 mod withdraw_source_exclusion;
 
 /// Removing interest in a refused route must not subtract it from the
