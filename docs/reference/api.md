@@ -16,10 +16,12 @@ return `UNIMPLEMENTED`. The default listener is a local Unix domain socket at
 For same-host administration, prefer UDS:
 
 ```bash
-grpcurl -plaintext -unix /var/lib/rustbgpd/grpc.sock \
-  -import-path . -proto proto/rustbgpd.proto \
-  rustbgpd.v1.GlobalService/GetGlobal
+grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
+  unix:///var/lib/rustbgpd/grpc.sock rustbgpd.v1.GlobalService/GetGlobal
 ```
+
+grpcurl 1.8.7 through 1.9.1 cannot dial a `unix://` address. With those
+versions, replace it with `-unix /var/lib/rustbgpd/grpc.sock`.
 
 The remaining examples below use
 [grpcurl](https://github.com/fullstorydev/grpcurl) against an explicit local
