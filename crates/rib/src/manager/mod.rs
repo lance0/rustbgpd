@@ -30,6 +30,7 @@ mod first_group_build;
 #[cfg(feature = "bench-internals")]
 pub use first_group_build::authoritative_reload_build_pages;
 mod first_group_order;
+mod intake;
 #[cfg(feature = "bench-internals")]
 pub use first_group_order::source_retirement_policy_deferrals;
 mod flowspec_validation;
@@ -1272,7 +1273,7 @@ pub struct RibManager {
     departure_units_this_turn: usize,
     /// The ingest permit of the session message being dispatched, for the
     /// batch it queues to take. Empty between dispatches.
-    dispatching_ingest_permit: Option<crate::ingest_budget::IngestPermit>,
+    dispatching_ingest_permits: smallvec::SmallVec<[crate::ingest_budget::IngestPermit; 1]>,
     /// An inbound EVPN chunk's private fanout parked at a receiver boundary.
     /// The route chunk queue finishes it before any other chunk, and it
     /// survives a purge of its source's batches: a parked withdrawal must
@@ -2933,7 +2934,7 @@ struct PendingRoutesReceived {
     fanout_parked: bool,
     /// The sending session's ingest budget for this message, returned when
     /// the batch is dropped: finished, or purged with its peer.
-    ingest_permit: Option<crate::ingest_budget::IngestPermit>,
+    ingest_permits: smallvec::SmallVec<[crate::ingest_budget::IngestPermit; 1]>,
 }
 
 impl PendingRoutesReceived {
@@ -2973,7 +2974,7 @@ impl PendingRoutesReceived {
             validated_with,
             phase: PendingRoutePhase::Withdrawn,
             fanout_parked: false,
-            ingest_permit: None,
+            ingest_permits: smallvec::SmallVec::new(),
         }
     }
 
@@ -3513,7 +3514,7 @@ impl RibManager {
             source_departure: None,
             #[cfg(test)]
             departure_units_this_turn: 0,
-            dispatching_ingest_permit: None,
+            dispatching_ingest_permits: smallvec::SmallVec::new(),
             pending_evpn_fanout: None,
             flowspec_validation: flowspec_validation::ValidationState::default(),
             pending_clean_policy_transition: None,
@@ -4439,10 +4440,7 @@ impl RibManager {
         }
         // The public envelope can be constructed directly. Classify the
         // operation dispatch will actually perform, including nested permits.
-        let mut update = update;
-        while let RibUpdate::SessionRoutes { routes, .. } = update {
-            update = routes;
-        }
+        let update = intake::operation(update);
         if update.actor_turn_kind() != rustbgpd_telemetry::metrics::RibActorTurnKind::Query {
             return false;
         }
@@ -5291,42 +5289,60 @@ impl RibManager {
                 .is_none_or(|update| !self.release_fences_read(update))
     }
 
-    fn admit_primary(&mut self, update: RibUpdate) -> Option<RibUpdate> {
+    fn admit_primary(&mut self, primary: impl Into<intake::Primary>) -> Option<RibUpdate> {
+        self.admit_fifo(primary.into())
+            .map(|primary| primary.update)
+    }
+
+    fn admit_fifo(&mut self, mut primary: intake::Primary) -> Option<intake::Primary> {
         self.retire_abandoned_destination_prestage();
         if self.first_group_commit_remaining == Some(0)
             || self.first_group_replay_due()
-            || (!self.release_primary_has_room() && self.release_fences_read(&update))
+            || (!self.release_primary_has_room() && self.release_fences_read(&primary.update))
         {
-            self.parked.put(update);
+            self.parked.put_classified(primary);
             return None;
         }
-        match self.first_group_primary_intake(&update) {
+        let input = primary.shape.map_or_else(
+            || intake::Input::new(&primary.update),
+            |shape| intake::Input::parked(&primary.update, shape),
+        );
+        let decision = self.primary_intake_for(&input);
+        primary.shape = input.cached();
+        match decision {
             first_group_order::Intake::Apply => {}
             first_group_order::Intake::Retain => {
                 self.charge_primary_admission();
-                self.retain_first_group_intent(update);
+                self.retain_first_group_intent(primary.update);
                 return None;
             }
             first_group_order::Intake::Hold => {
-                self.parked.put(update);
+                self.parked.put_classified(primary);
                 self.hold_first_group_primary_head();
                 return None;
             }
         }
         self.charge_primary_admission();
-        Some(update)
+        Some(primary)
     }
 
     /// The next queued primary update, the held lookahead first.
     fn try_recv_primary(&mut self) -> Option<RibUpdate> {
+        self.try_recv_fifo().map(|primary| primary.update)
+    }
+
+    fn try_recv_fifo(&mut self) -> Option<intake::Primary> {
         if self.release_delivery_pending()
             || self.first_group_commit_remaining == Some(0)
             || self.first_group_replay_due()
         {
             return None;
         }
-        let update = self.parked.take().or_else(|| self.rx.try_recv().ok())?;
-        self.admit_primary(update)
+        let primary = self
+            .parked
+            .take_classified()
+            .or_else(|| self.rx.try_recv().ok().map(Into::into))?;
+        self.admit_fifo(primary)
     }
 
     /// Coalescers admit from lookahead directly. Like ordinary receives,
@@ -5427,10 +5443,10 @@ impl RibManager {
     async fn recv_primary(
         parked: &mut parked_primaries::ParkedPrimaries,
         rx: &mut mpsc::Receiver<RibUpdate>,
-    ) -> Option<RibUpdate> {
-        match parked.take() {
-            Some(update) => Some(update),
-            None => rx.recv().await,
+    ) -> Option<intake::Primary> {
+        match parked.take_classified() {
+            Some(primary) => Some(primary),
+            None => rx.recv().await.map(Into::into),
         }
     }
 
@@ -5515,16 +5531,16 @@ impl RibManager {
         } else {
             Overtake::Read
         };
-        let Some(candidate) = self.parked.candidate() else {
+        let Some((candidate, shape)) = self.parked.candidate() else {
             return keep;
         };
         if !matches!(
-            self.first_group_primary_intake(candidate),
+            self.primary_intake_for(&intake::Input::parked(candidate, shape)),
             first_group_order::Intake::Apply
         ) || self
             .source_departure
             .as_ref()
-            .is_some_and(|work| !work.independent(candidate))
+            .is_some_and(|work| !work.independent(candidate, shape))
         {
             return keep;
         }
@@ -5562,9 +5578,9 @@ impl RibManager {
             // A read-ahead that hashed rows or probed tables takes this
             // poll: it admits nothing, serves the queries below and yields.
             let (update, read, fifo) = match self.take_overtake(RibInboundOvertakeSeam::Drain) {
-                Overtake::Admit(update) => (Some(*update), false, false),
+                Overtake::Admit(update) => (Some((*update).into()), false, false),
                 Overtake::Read => (None, true, false),
-                Overtake::Keep => (self.try_recv_primary(), false, true),
+                Overtake::Keep => (self.try_recv_fifo(), false, true),
             };
             if let Some(update) = update {
                 // OLD retirement shares the actor with already-admitted refresh
@@ -5577,7 +5593,7 @@ impl RibManager {
                     && self.parked.len() <= 1
                     && self.fifo_unicast_chunk_before_barrier(&update);
                 self.traced(PostCommitWork::PrimaryUpdate, |manager| {
-                    manager.handle_update(update);
+                    manager.handle_update(update.update);
                 });
                 if can_start_chunk
                     && self
@@ -5651,20 +5667,20 @@ impl RibManager {
         // replay slot without changing the queue. Unicast receipts, the bulk
         // of the input, and operator reads leave the waiters to the next
         // replay's end.
+        let op = intake::operation(&update);
         if !matches!(
-            update.unmetered(),
+            op,
             RibUpdate::RoutesReceived { .. } | RibUpdate::WireRoutesReceived(_)
-        ) && update.actor_turn_kind() != rustbgpd_telemetry::metrics::RibActorTurnKind::Query
+        ) && op.actor_turn_kind() != rustbgpd_telemetry::metrics::RibActorTurnKind::Query
         {
             self.set_registration_slot_wait(false);
         }
         // Only a following BGP-LS UPDATE may see the cache behind its inputs.
-        if self.orr_rebuild_owed_updates > 0
-            && !matches!(update.unmetered(), RibUpdate::BgpLsRoutesReceived { .. })
+        if self.orr_rebuild_owed_updates > 0 && !matches!(op, RibUpdate::BgpLsRoutesReceived { .. })
         {
             self.rebuild_orr_and_resync();
         }
-        let receipt_peer = match update.unmetered() {
+        let receipt_peer = match op {
             RibUpdate::BgpLsRoutesReceived { peer, .. }
             | RibUpdate::VpnRoutesReceived { peer, .. }
             | RibUpdate::LabeledRoutesReceived { peer, .. }
@@ -5722,9 +5738,9 @@ impl RibManager {
                 // A queued batch takes the permit and keeps it until its last
                 // chunk, parked fan-out and settling pass are done. A message
                 // applied or discarded within this turn returns it here.
-                self.dispatching_ingest_permit = Some(permit);
+                self.dispatching_ingest_permits.push(permit);
                 self.dispatch_update(*routes);
-                self.dispatching_ingest_permit = None;
+                self.dispatching_ingest_permits.clear();
             }
             RibUpdate::WireRoutesReceived(batch) => self.admit_received_batch(batch, true),
             batch @ RibUpdate::RoutesReceived { .. } => {
@@ -8241,7 +8257,7 @@ impl RibManager {
             self.parked.peek(&mut self.rx);
             if self.first_group_allows_lookahead()
                 && matches!(
-                    self.parked.head().map(RibUpdate::unmetered),
+                    self.parked.head().map(intake::operation),
                     Some(RibUpdate::BgpLsRoutesReceived { .. })
                 )
             {

@@ -144,26 +144,14 @@ pub(in crate::manager) struct DistributionWindow {
 impl DistributionWindow {
     /// Whether `update` may join an open window: unicast-only route input.
     /// Every other update is a barrier the window settles before.
-    fn admits(update: &RibUpdate) -> bool {
+    fn admits(update: &RibUpdate, cached: Option<super::intake::RouteInput>) -> bool {
+        let op = update.unmetered();
         matches!(
-            update.unmetered(),
-            RibUpdate::RoutesReceived {
-                flowspec_announced,
-                flowspec_withdrawn,
-                evpn_announced,
-                evpn_withdrawn,
-                ..
-            } | RibUpdate::WireRoutesReceived(crate::update::WireRoutesReceived {
-                flowspec_announced,
-                flowspec_withdrawn,
-                evpn_announced,
-                evpn_withdrawn,
-                ..
-            }) if flowspec_announced.is_empty()
-                && flowspec_withdrawn.is_empty()
-                && evpn_announced.is_empty()
-                && evpn_withdrawn.is_empty()
-        )
+            op,
+            RibUpdate::RoutesReceived { .. } | RibUpdate::WireRoutesReceived(_)
+        ) && cached
+            .unwrap_or_else(|| super::intake::RouteInput::inspect(op))
+            .admits_unicast()
     }
 }
 
@@ -9579,14 +9567,14 @@ impl RibManager {
     fn finish_route_batch(&mut self, drained: &mut PendingRoutesReceived) -> bool {
         self.distribution_window.messages += 1;
         self.distribution_window.holds_chunk |= drained
-            .ingest_permit
-            .as_ref()
+            .ingest_permits
+            .last()
             .is_some_and(crate::ingest_budget::IngestPermit::split_chunk);
         // The sending session's budget returns with the pass that distributes
         // these routes, which a window extended below runs in a later turn.
         self.distribution_window
             .permits
-            .extend(drained.ingest_permit.take());
+            .extend(drained.ingest_permits.drain(..));
         if self.extend_distribution_window() {
             return true;
         }
@@ -9635,7 +9623,10 @@ impl RibManager {
                 .is_some_and(|started| started.elapsed() >= limits.elapsed);
         self.parked.peek(&mut self.rx);
         if !self.first_group_allows_lookahead()
-            || !self.parked.head().is_some_and(DistributionWindow::admits)
+            || !self
+                .parked
+                .classified_head()
+                .is_some_and(|(op, shape)| DistributionWindow::admits(op, Some(shape)))
         {
             return false;
         }

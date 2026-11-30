@@ -1,6 +1,7 @@
 //! Keep config intents and session ends in admission order without buffering
 //! any primary route updates. The pending writer's old policy remains
 //! authoritative.
+use super::intake::{Input, operation, session_end};
 use super::{PeerId, RibManager, RibUpdate};
 use rustbgpd_telemetry::metrics::RibActorTurnKind;
 
@@ -55,26 +56,6 @@ impl HeldHead {
     }
 }
 
-fn operation(mut message: &RibUpdate) -> &RibUpdate {
-    loop {
-        match message {
-            RibUpdate::SessionRoutes { routes, .. } => message = routes,
-            #[cfg(feature = "bench-internals")]
-            RibUpdate::BenchVpnAdmissionWithCredit { update, .. } => message = update,
-            _ => return message,
-        }
-    }
-}
-
-fn session_end(message: &RibUpdate) -> bool {
-    matches!(
-        message,
-        RibUpdate::PeerDown { .. }
-            | RibUpdate::PeerGracefulRestart { .. }
-            | RibUpdate::LateSessionEnd(_)
-    )
-}
-
 fn ordered_peer(next: &RibUpdate) -> Option<PeerId> {
     match next {
         RibUpdate::PeerDeleted { peer, .. }
@@ -84,21 +65,6 @@ fn ordered_peer(next: &RibUpdate) -> Option<PeerId> {
         | RibUpdate::ReplayPeerOutbound { peer, .. }
         | RibUpdate::ConfirmPeerOutbound { peer, .. } => Some(*peer),
         _ => next.session_peer(),
-    }
-}
-
-fn plain_route_input(message: &RibUpdate) -> bool {
-    match message {
-        RibUpdate::WireRoutesReceived(batch) => {
-            batch.flowspec_announced.is_empty() && batch.flowspec_withdrawn.is_empty()
-        }
-        RibUpdate::RoutesReceived {
-            flowspec_announced,
-            flowspec_withdrawn,
-            ..
-        } => flowspec_announced.is_empty() && flowspec_withdrawn.is_empty(),
-        RibUpdate::VpnRoutesReceived { .. } | RibUpdate::LabeledRoutesReceived { .. } => true,
-        _ => false,
     }
 }
 
@@ -126,14 +92,19 @@ impl RibManager {
     /// commands can be teardown barriers, an End-of-RIB can release a
     /// selection deferral the teardown would re-arm, and a `FlowSpec` rule
     /// can be validated against the ended session's unicast route.
+    #[cfg(test)]
     pub(super) fn first_group_primary_intake(&self, message: &RibUpdate) -> Intake {
-        let intake = self.first_group_intake(message);
+        self.primary_intake_for(&Input::new(message))
+    }
+
+    pub(super) fn primary_intake_for(&self, input: &Input<'_>) -> Intake {
+        let next = input.op;
+        let intake = self.intake_for(input);
         if !self.session_end_retained() || self.first_group_replay_due() {
             return intake;
         }
-        let next = operation(message);
         let passes = match intake {
-            Intake::Apply => plain_route_input(next),
+            Intake::Apply => input.routes().passes_retained_end(),
             // Policy commands and session ends replay in admission order. A
             // family unlock or slow-state clear changes what later route
             // input exports, so it keeps the FIFO behind it.
@@ -223,9 +194,13 @@ impl RibManager {
     /// primary FIFO, so its reads are not held behind a retained session end.
     /// A hold leaves the complete original envelope at head.
     pub(super) fn first_group_intake(&self, message: &RibUpdate) -> Intake {
+        self.intake_for(&Input::new(message))
+    }
+
+    fn intake_for(&self, input: &Input<'_>) -> Intake {
+        let next = input.op;
         let writer = self.first_group_pending_writer().map(operation);
         let retiring_optional = self.optional_retirement_orders_intake();
-        let next = operation(message);
         let room = self.first_group_intent_has_room();
         if self.transition_source_retiring().is_some() {
             if self.first_group_held_head.general().is_some()
@@ -238,7 +213,7 @@ impl RibManager {
             }
             if self.source_retirement_holds_policy()
                 && (self.source_retirement_barrier()
-                    || !(plain_route_input(next)
+                    || !(input.routes().passes_retained_end()
                         || next.actor_turn_kind() == RibActorTurnKind::Query
                         || self.other_session_can_pass_prepares(next)))
             {
@@ -257,7 +232,7 @@ impl RibManager {
         }
         let kind = next.actor_turn_kind();
         if self.accepted_reload_build() {
-            return self.reload_route_intake(next);
+            return self.reload_route_intake(input);
         }
         // A late writer may rebuild the evicted table. Keep its original
         // request and reply until the last allocation releases the slot.
@@ -319,7 +294,13 @@ impl RibManager {
         {
             return behind_writer;
         }
-        Intake::Apply
+        // Peer-scoped state has already passed the writer and destination checks.
+        // A new, unclassified mutation cannot borrow that proof.
+        if peer.is_some() || input.independent_global_mutation() {
+            Intake::Apply
+        } else {
+            Intake::Hold
+        }
     }
 
     // A queued Prepare resolves its target's current group at replay. A different
@@ -336,28 +317,20 @@ impl RibManager {
             })
     }
 
-    fn reload_route_intake(&self, next: &RibUpdate) -> Intake {
-        let peer = match next {
-            RibUpdate::WireRoutesReceived(batch)
-                if batch.evpn_announced.is_empty() && batch.evpn_withdrawn.is_empty() =>
-            {
-                batch.peer
-            }
-            RibUpdate::RoutesReceived {
-                peer,
-                evpn_announced,
-                evpn_withdrawn,
-                ..
-            } if evpn_announced.is_empty() && evpn_withdrawn.is_empty() => *peer,
-            _ => return Intake::Hold,
-        };
+    fn reload_route_intake(&self, input: &Input<'_>) -> Intake {
+        let next = input.op;
+        if !input.routes().admits_unicast() {
+            return Intake::Hold;
+        }
+        let peer = next
+            .session_peer()
+            .expect("unicast receipt has a sending session");
         // A replayed reload can leave previously admitted commands behind it.
         // Only another session's teardown can be passed by ordinary unicast.
         // An older policy or family change can affect any source's exports.
-        let can_pass = plain_route_input(next)
-            && self.first_group_deferred_intents.iter().all(|intent| {
-                session_end(intent) && intent.session_peer().is_some_and(|ended| ended != peer)
-            });
+        let can_pass = self.first_group_deferred_intents.iter().all(|intent| {
+            session_end(intent) && intent.session_peer().is_some_and(|ended| ended != peer)
+        });
         if can_pass {
             Intake::Apply
         } else {
@@ -410,11 +383,12 @@ impl RibManager {
         if self.first_group_replay_due() {
             return false;
         }
-        if self
-            .parked
-            .head()
-            .is_some_and(|head| matches!(self.first_group_primary_intake(head), Intake::Hold))
-        {
+        if self.parked.classified_head().is_some_and(|(head, shape)| {
+            matches!(
+                self.primary_intake_for(&Input::parked(head, shape)),
+                Intake::Hold
+            )
+        }) {
             self.hold_first_group_primary_head();
             return false;
         }

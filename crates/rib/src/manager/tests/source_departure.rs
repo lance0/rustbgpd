@@ -1519,6 +1519,129 @@ fn assert_debt_markers(
     assert_eq!(&slow_table, expected);
 }
 
+thread_local! {
+    pub(in crate::manager) static HEAD_KEY_INSPECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fixed_parked_batch_is_classified_once_across_eight_and_thirty_two_conflict_pages() {
+    let mut inspections = Vec::new();
+    for (rows, checked, replay) in [
+        (528usize, 128, false),
+        (528, 512, false),
+        (1, 1, false),
+        (16, 16, false),
+        (16, 16, true),
+    ] {
+        let (tx, rx) = mpsc::channel(8);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let second = Ipv4Addr::new(198, 51, 100, 3);
+        for source in [SOURCE, OTHER, second] {
+            register_test_peer(&mut manager, peer_v4(source), 0);
+        }
+        let mut output = join(&mut manager, 0, Shape::Grouped);
+        seed(&mut manager, Shape::Grouped, 257);
+        assert_initial(&mut output, Shape::Grouped, 257);
+        let routes = (1024..1024 + u32::try_from(rows).unwrap())
+            .map(|index| make_route(prefix(index), OTHER))
+            .collect();
+        let head =
+            crate::update::WireRoutesReceived::new(test_routes_received(peer_v4(OTHER), routes), 0);
+        assert_eq!(head.announced.len(), rows);
+        tx.try_send(RibUpdate::WireRoutesReceived(head)).unwrap();
+        crate::manager::intake::BATCH_INSPECTIONS.set(0);
+        HEAD_KEY_INSPECTIONS.set(0);
+        manager.handle_update(down(SOURCE));
+        for _ in 0..128 {
+            if HEAD_KEY_INSPECTIONS.get() >= checked {
+                break;
+            }
+            manager.poll_source_departure_turn();
+        }
+        assert_eq!(HEAD_KEY_INSPECTIONS.get(), checked);
+        assert!(manager.source_departure.is_some());
+        assert_eq!(manager.parked.len(), 1);
+        assert!(manager.pending_route_batches.is_empty());
+        assert!(manager.loc_rib.get(&Prefix::V4(prefix(1024))).is_none());
+        inspections.push(crate::manager::intake::BATCH_INSPECTIONS.get());
+        if replay {
+            // A second retained end still owns the FIFO after the first started departure.
+            manager.retain_first_group_intent(down(second));
+            assert!(manager.first_group_replay_due());
+            for _ in 0..1024 {
+                if manager.source_departure.is_none() {
+                    break;
+                }
+                manager.poll_source_departure_turn();
+            }
+            assert!(manager.source_departure.is_none());
+            assert_eq!(manager.parked.len(), 1);
+            assert_eq!(HEAD_KEY_INSPECTIONS.get(), rows);
+            let end = manager.take_first_group_deferred_intent().unwrap();
+            assert!(matches!(end, RibUpdate::PeerDown { .. }));
+            manager.handle_update(end);
+        }
+        for _ in 0..128 {
+            if manager.parked.len() == 0
+                && manager.pending_route_batches.is_empty()
+                && manager.loc_rib.get(&Prefix::V4(prefix(1024))).is_some()
+            {
+                break;
+            }
+            if manager.source_departure.is_some() {
+                manager.poll_source_departure_turn();
+            } else {
+                manager.drain_ready_updates().await;
+            }
+        }
+        assert!(manager.loc_rib.get(&Prefix::V4(prefix(1024))).is_some());
+        assert_eq!(HEAD_KEY_INSPECTIONS.get(), rows);
+        assert_eq!(crate::manager::intake::BATCH_INSPECTIONS.get(), 1);
+    }
+    assert_eq!(inspections, [1, 1, 1, 1, 1]);
+}
+
+#[tokio::test]
+async fn departure_keeps_populated_vpn_and_mixed_evpn_receipts_behind_its_unicast_proof() {
+    let mut mixed = test_routes_received(peer_v4(OTHER), vec![make_route(prefix(900), OTHER)]);
+    let RibUpdate::RoutesReceived { evpn_withdrawn, .. } = &mut mixed else {
+        unreachable!()
+    };
+    evpn_withdrawn.push(make_evpn_imet(OTHER, 1).key());
+    let vpn = RibUpdate::VpnRoutesReceived {
+        peer: peer_v4(OTHER),
+        session_id: 0,
+        announced: vec![make_vpn_rib_route(OTHER, 1, 100, 100)],
+        withdrawn: vec![],
+    };
+    for routes in [mixed, vpn] {
+        let (tx, rx) = mpsc::channel(8);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        for source in [SOURCE, OTHER] {
+            register_test_peer(&mut manager, peer_v4(source), 0);
+        }
+        let mut output = join(&mut manager, 0, Shape::Grouped);
+        seed(&mut manager, Shape::Grouped, 257);
+        assert_initial(&mut output, Shape::Grouped, 257);
+        let budget = crate::ingest_budget::IngestBudget::new();
+        tx.try_send(RibUpdate::SessionRoutes {
+            permit: budget.charge(1),
+            routes: Box::new(routes),
+        })
+        .unwrap();
+        manager.handle_update(down(SOURCE));
+        assert!(manager.source_departure.is_some());
+        while manager.source_departure.is_some() {
+            manager.poll_source_departure_turn();
+            assert_eq!(manager.parked.len(), 1);
+            assert_eq!(budget.unfinished(), 1);
+        }
+        assert!(manager.drain_ready_updates().await);
+        drain_route_chunks(&mut manager);
+        assert_eq!(budget.unfinished(), 0);
+    }
+}
+
 /// The seventeenth identity is either disjoint or the only conflicting
 /// identity. An unchecked suffix must never let a partial message overtake
 /// departure. Rejecting all larger messages would also starve the disjoint case.

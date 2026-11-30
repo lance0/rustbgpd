@@ -577,7 +577,7 @@ impl RibManager {
         pending.source = source;
         pending.dampening_source = admitted;
         pending.original_unicast_withdrawals = original_unicast_withdrawals;
-        pending.ingest_permit = self.dispatching_ingest_permit.take();
+        pending.ingest_permits = std::mem::take(&mut self.dispatching_ingest_permits);
     }
 
     pub(super) fn record_dampening_input(
