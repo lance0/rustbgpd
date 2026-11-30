@@ -513,6 +513,24 @@ mod tests {
     }
 
     #[test]
+    fn removing_the_penultimate_prefix_releases_the_packed_page() {
+        let mut pages = PrefixPages::default();
+        let key = |slot| Prefix::V6(Ipv6Prefix::new(std::net::Ipv6Addr::from(slot), 128));
+        let (first, second, third) = (key(1_u128), key(2), key(3));
+        pages.insert(first, 11);
+        pages.insert(second, 22);
+        pages.insert(third, 33);
+        assert_eq!(pages.remove(&first), Some(11));
+        assert!(matches!(pages.leaves().next(), Some(Leaf::Packed(_))));
+        assert_eq!(pages.remove(&second), Some(22));
+        assert!(matches!(pages.leaves().next(), Some(Leaf::One((prefix, 33))) if *prefix == third));
+        assert_eq!(pages.capacity(), 1);
+        assert_eq!(pages.get(&third), Some(&33));
+        assert_eq!(pages.remove(&third), Some(33));
+        assert!(pages.leaves().next().is_none());
+    }
+
+    #[test]
     fn reserved_rows_remain_in_place_through_spill_update_and_delete() {
         let mut table = PrefixPages::with_capacity(16);
         let capacity = table.capacity();

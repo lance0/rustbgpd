@@ -1640,6 +1640,77 @@ fn bench_export_policy_eval(c: &mut Criterion) {
     group.finish();
 }
 
+/// Synthetic IPv4 DFZ mix. Scatter each length across the unicast address
+/// space, then probe in a different order from installation. Setup is untimed.
+fn sparse_dfz_fixture() -> (LocRib, Vec<Prefix>, Vec<Route>) {
+    let mix = [
+        (16_u8, 8_000),
+        (18, 4_000),
+        (19, 8_000),
+        (20, 16_000),
+        (21, 20_000),
+        (22, 36_000),
+        (23, 48_000),
+        (24, 260_000),
+    ];
+    let mut prefixes = Vec::with_capacity(400_000);
+    for (len, count) in mix {
+        // An odd multiplier permutes the network numbers at each length.
+        let addresses =
+            (0_u32..).map(|i| Ipv4Addr::from(i.wrapping_mul(0x9e37_79b9) << (32 - len)));
+        prefixes.extend(
+            addresses
+                .filter(|addr| {
+                    (1..224).contains(&addr.octets()[0])
+                        && !addr.is_private()
+                        && !addr.is_loopback()
+                })
+                .take(count)
+                .map(|addr| Prefix::V4(Ipv4Prefix::new(addr, len))),
+        );
+    }
+    let attributes = AttrSet::new(typical_attributes(1));
+    let mut rib = LocRib::new();
+    for &prefix in &prefixes {
+        let route = make_route_with_attributes(prefix, 1, Arc::clone(&attributes));
+        assert!(rib.recompute(prefix, std::iter::once(&route)));
+    }
+    assert_eq!(rib.len(), 400_000);
+    // 7,919 and 400,000 are coprime, so the walk visits every key once.
+    let probes: Vec<_> = (0..prefixes.len())
+        .map(|i| prefixes[(i * 7_919) % prefixes.len()])
+        .collect();
+    let routes = probes
+        .iter()
+        .map(|prefix| rib.get(prefix).expect("installed DFZ route").clone())
+        .collect();
+    (rib, probes, routes)
+}
+
+fn bench_sparse_dfz(c: &mut Criterion) {
+    // Keep the 400k table out of unrelated Criterion filters.
+    let mut fixture = None;
+    let mut group = c.benchmark_group("loc_rib_sparse_dfz_400000");
+    group.sample_size(10);
+    group.bench_function("lookup_hits", |b| {
+        let (rib, probes, _) = fixture.get_or_insert_with(sparse_dfz_fixture);
+        b.iter(|| {
+            for prefix in &*probes {
+                std::hint::black_box(rib.get(prefix));
+            }
+        });
+    });
+    group.bench_function("recompute_unchanged", |b| {
+        let (rib, _, routes) = fixture.get_or_insert_with(sparse_dfz_fixture);
+        b.iter(|| {
+            for route in &*routes {
+                std::hint::black_box(rib.recompute(route.prefix, std::iter::once(route)));
+            }
+        });
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_attr_intern_hashing,
@@ -1660,5 +1731,6 @@ criterion_group!(
     bench_export_policy_eval,
     bench_contested_prefix_selection,
     bench_full_table_load,
+    bench_sparse_dfz,
 );
 criterion_main!(benches);

@@ -381,6 +381,35 @@ fn a_late_rider_covers_new_pages_beyond_the_original_lap() {
 }
 
 #[test]
+fn removal_behind_cursor_keeps_the_swapped_row_discoverable() {
+    let (mut loc, target) = super::partial_registration_leaf();
+    loc.start_registration_scan();
+    let first = loc.take_registration_page();
+    assert_eq!(first.bucket_visits, REGISTRATION_PAGE_SIZE);
+    let mut seen: FastSet<_> = first.keys.into_iter().collect();
+    let removed = registration_route(target).prefix;
+    let last = registration_route(target + 6).prefix;
+    assert!(
+        seen.contains(&removed),
+        "the cursor reached the packed page"
+    );
+    assert!(!seen.contains(&last), "the cursor stopped inside the page");
+
+    // Removing a delivered row moves the last row into its packed Vec index.
+    assert!(loc.recompute(removed, std::iter::empty::<&Route>()));
+    while loc.registration_scan_status() == RegistrationScanStatus::Scanning {
+        seen.extend(loc.take_registration_page().keys);
+    }
+    assert!(
+        seen.contains(&last),
+        "swapped survivor skipped by discovery"
+    );
+    for prefix in loc.prefixes() {
+        assert!(seen.contains(&prefix), "{prefix:?} skipped by discovery");
+    }
+}
+
+#[test]
 fn packed_leaf_growth_preserves_both_riders_and_queues_the_new_key() {
     let (mut loc, target) = super::partial_registration_leaf();
     loc.start_cohort_replay_scan(1);
