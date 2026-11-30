@@ -1965,6 +1965,24 @@ mod shared_unicast_probe_cache_tests {
         }
     }
 
+    #[test]
+    fn prestaged_length_retirement_charges_each_occupied_bucket_once() {
+        let mut counts = EncodedLengthCounts::default();
+        for length in [64, 64, 192, 255, 256, 257, 4_096, 65_535, usize::MAX] {
+            counts.insert(length);
+        }
+        let mut budget = 3;
+        assert!(!counts.retire_page(&mut budget));
+        assert_eq!(budget, 0);
+        assert_eq!(counts.maximum(), 257);
+        let mut budget = 3;
+        assert!(counts.retire_page(&mut budget));
+        assert_eq!(budget, 1);
+        assert_eq!(counts.maximum(), 0);
+        assert!(counts.retire_page(&mut budget));
+        assert_eq!(budget, 1);
+    }
+
     struct RefusingSnapshot {
         profile: u64,
         rechecks: Arc<AtomicUsize>,
