@@ -141,6 +141,8 @@ pub enum PacedJob {
     InitialReplay,
     /// A departed source's withdrawals, delivered to members in pages.
     SourceDeparture,
+    /// Best-path selection during an IPv4 or IPv6 unicast release.
+    ReleaseSelection,
     /// A selection-release fan-out, delivered to members in pages.
     ReleaseFanout,
     /// A grouped member's resync after it fell behind, reconciled in pages.
@@ -160,12 +162,13 @@ pub enum PacedJob {
 
 impl PacedJob {
     /// Every job label.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::FirstGroupBuild,
         Self::PerClientBestBuild,
         Self::ReloadBuild,
         Self::InitialReplay,
         Self::SourceDeparture,
+        Self::ReleaseSelection,
         Self::ReleaseFanout,
         Self::GroupedResync,
         Self::SourceRetirement,
@@ -184,6 +187,7 @@ impl PacedJob {
             Self::ReloadBuild => "reload_build",
             Self::InitialReplay => "initial_replay",
             Self::SourceDeparture => "source_departure",
+            Self::ReleaseSelection => "release_selection",
             Self::ReleaseFanout => "release_fanout",
             Self::GroupedResync => "grouped_resync",
             Self::SourceRetirement => "source_retirement",
@@ -250,7 +254,7 @@ pub enum PacedFallbackCause {
     PolicyEvaluation,
     /// A session or validation snapshot the job depends on changed.
     SourceChanged,
-    /// Ingest kept the job behind for its whole turn budget.
+    /// The job reached its lag, restart, or precommit time limit.
     Lag,
     /// Another paced build held the build slot.
     SlotBusy,
