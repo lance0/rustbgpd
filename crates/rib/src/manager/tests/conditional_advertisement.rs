@@ -2192,3 +2192,50 @@ async fn ordinary_summary_and_general_drains_yield_to_the_due_service_opportunit
     assert!(manager.offer_paced_service());
     assert!(summary.try_recv().is_ok());
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_parked_general_mutation_waits_for_the_last_captured_primary_and_its_expiry() {
+    let (primary, rx) = mpsc::channel(2);
+    let (general, qr) = mpsc::channel(2);
+    let metrics = BgpMetrics::new();
+    let mut manager = RibManager::new(rx, qr, None, None, metrics.clone());
+    let _ = manager.install_conditional_advertisements(vec![absent_if(SETTLE)]);
+    tokio::time::advance(SETTLE).await;
+    let now = tokio::time::Instant::now();
+    manager.service_deadline = Some(now);
+    let (reply, mut counted) = oneshot::channel();
+    primary
+        .try_send(RibUpdate::QueryLocRibCount { reply })
+        .unwrap();
+    manager.expiry_cutoffs.observe(
+        super::super::ExpiryTimer::Conditional,
+        Some(now),
+        now,
+        manager.primary_backlog(),
+    );
+    let (reply, mut applied) = oneshot::channel();
+    general
+        .try_send(RibUpdate::ReplacePeerExportPolicies {
+            replacements: vec![],
+            reply,
+        })
+        .unwrap();
+    assert!(!manager.offer_paced_service());
+    assert!(
+        manager
+            .drain_before_expiry(super::super::ExpiryTimer::Conditional)
+            .await
+    );
+    assert!(counted.try_recv().is_ok());
+    assert!(manager.expiry_cutoffs.any_exhausted());
+    manager.drain_query_budget(1, true);
+    assert!(matches!(
+        applied.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(permitted_gauge(&metrics) < 0.5);
+    assert!(!manager.offer_paced_service());
+    assert!(permitted_gauge(&metrics) > 0.5);
+    manager.drain_query_budget(1, true);
+    assert!(applied.try_recv().unwrap().is_ok());
+}

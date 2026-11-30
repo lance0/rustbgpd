@@ -4545,6 +4545,10 @@ impl RibManager {
 
     /// Drain a bounded number of pending queries from the priority channel.
     fn drain_queries(&mut self, limit: usize) {
+        self.drain_query_budget(limit, false);
+    }
+
+    fn drain_query_budget(&mut self, limit: usize, after_paced_unit: bool) {
         if self.source_departure.is_some() || self.release_delivery_pending() {
             return;
         }
@@ -4553,10 +4557,24 @@ impl RibManager {
             return;
         }
         for _ in 0..limit {
-            if self.service_due() {
+            if !self.can_receive_first_group_general() {
                 break;
             }
-            if !self.can_receive_first_group_general() {
+            if self.service_due() {
+                // The service hook leaves mutations for ordinary admission after a paced unit.
+                if after_paced_unit
+                    && !self.expiry_cutoffs.armed()
+                    && !self.dampening_history.notice_failed()
+                    && self.orr_rebuild_owed_updates == 0
+                    && self.pending_clean_policy_transition.is_none()
+                    && self.first_group_commit_remaining != Some(0)
+                    && self.release_general_reads.is_empty()
+                    && let Some(head) = self
+                        .parked_general
+                        .take_if(|head| !Self::service_read(head))
+                {
+                    self.serve_general_query(*head);
+                }
                 break;
             }
             if let Some(query) = self.take_released_general() {
@@ -9192,7 +9210,7 @@ impl RibManager {
                 self.advance_unicast_release();
                 self.drain_readiness_queries(None);
                 if !self.release_delivery_pending() {
-                    self.drain_queries(QUERY_BUDGET_PER_CHUNK);
+                    self.drain_query_budget(QUERY_BUDGET_PER_CHUNK, true);
                 }
                 tokio::task::yield_now().await;
                 continue;
@@ -9210,7 +9228,7 @@ impl RibManager {
                 retirement_primary_due = true;
                 self.advance_optional_destination_retirement();
                 self.drain_readiness_queries(None);
-                self.drain_queries(QUERY_BUDGET_PER_CHUNK);
+                self.drain_query_budget(QUERY_BUDGET_PER_CHUNK, true);
                 tokio::task::yield_now().await;
                 continue;
             }
@@ -9252,7 +9270,7 @@ impl RibManager {
                     }
                     optional_registration_due = true;
                 }
-                self.drain_queries(QUERY_BUDGET_PER_CHUNK);
+                self.drain_query_budget(QUERY_BUDGET_PER_CHUNK, true);
                 tokio::task::yield_now().await;
                 continue;
             }
@@ -9279,14 +9297,14 @@ impl RibManager {
                 } else {
                     self.advance_pending_initial_registration();
                 }
-                self.drain_queries(QUERY_BUDGET_PER_CHUNK);
+                self.drain_query_budget(QUERY_BUDGET_PER_CHUNK, true);
                 tokio::task::yield_now().await;
                 continue;
             }
 
             if self.traced_route_chunk() {
                 self.drain_readiness_queries(None);
-                self.drain_queries(QUERY_BUDGET_PER_CHUNK);
+                self.drain_query_budget(QUERY_BUDGET_PER_CHUNK, true);
                 tokio::task::yield_now().await;
             } else if accept_primary
                 && let Some(passed) = match self.take_overtake(RibInboundOvertakeSeam::Receive) {
@@ -9310,6 +9328,10 @@ impl RibManager {
                         manager.handle_update(update);
                     });
                     self.drain_general_queries_if_unfenced();
+                }
+                // All primary admission and expiry decisions for this turn are complete.
+                if self.service_due() && self.parked_general.is_some() {
+                    self.drain_query_budget(1, true);
                 }
             } else if needs_timers || !accept_primary {
                 tokio::select! {

@@ -454,3 +454,30 @@ async fn a_general_mutation_waits_for_departure_without_blocking_independent_pri
     manager.drain_queries(1);
     assert!(younger.try_recv().unwrap().is_some());
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_overdue_maintenance_drain_leaves_departure_admission_to_a_terminal_seam() {
+    let (_tx, rx) = mpsc::channel(4);
+    let (general, qr) = mpsc::channel(4);
+    let mut manager = RibManager::new(rx, qr, None, None, BgpMetrics::new());
+    let _outputs: Vec<_> = (0..8).map(|i| register(&mut manager, target(i))).collect();
+    seed(&mut manager, &lost(257));
+    manager.service_deadline = Some(tokio::time::Instant::now());
+    general.try_send(down()).unwrap();
+    assert!(!manager.offer_paced_service());
+    let (reply, mut count) = oneshot::channel();
+    manager
+        .release_primary_reads
+        .push_back(RibUpdate::QueryLocRibCount { reply });
+    assert!(manager.serve_released_read());
+    manager.drain_queries(1);
+    assert!(count.try_recv().unwrap() > 0);
+    assert!(manager.source_departure.is_none());
+    assert!(matches!(
+        manager.parked_general.as_deref(),
+        Some(RibUpdate::PeerDown { .. })
+    ));
+    manager.drain_query_budget(1, true);
+    assert!(manager.source_departure.is_some());
+    assert!(manager.parked_general.is_none());
+}
