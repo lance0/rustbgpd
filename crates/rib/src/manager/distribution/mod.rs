@@ -1196,7 +1196,7 @@ pub(super) struct DestinationPrestage {
     /// The staging walk is done and the prestaged inventory walk
     /// ([`RibManager::extend_prestaged_transition_inventory`]) runs.
     staged: bool,
-    inventory_complete: bool,
+    pub(super) inventory_complete: bool,
     peer: PeerId,
     prefixes: Vec<Prefix>,
     cursor: usize,
