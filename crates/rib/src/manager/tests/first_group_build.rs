@@ -672,6 +672,7 @@ async fn last_waiter_down_retires_private_table_and_later_members_share_publishe
     assert!(canceled.is_empty());
     assert!(manager.grouped_member_of(peer).is_none());
     assert_eq!(manager.group_ribs.len(), before);
+    crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
 
     let mut founder = join(&mut manager, peer, 2, &DUAL);
     finish(&mut manager);

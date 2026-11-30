@@ -2312,6 +2312,41 @@ fn evpn_marker_receivers() -> (
 }
 
 #[test]
+fn evpn_release_hands_a_live_operation_to_dirty_recovery_once() {
+    let (mut manager, peer, gid, mut output) = fixture();
+    stage(&mut manager, gid, &received(100));
+    manager.owe_eor(peer, EVPN);
+    let operation = manager.begin_outbound_operation(peer, 1).unwrap();
+    for _ in 0..2 {
+        manager.finish_selection_marker_peer(EVPN, peer, false, true);
+        assert!(manager.dirty_peers.contains(&peer));
+        assert!(manager.eor.owes(peer, EVPN));
+        assert!(output.try_recv().is_err());
+    }
+    super::assert_paced_fallbacks(
+        &manager.metrics,
+        &[("release_fanout", "outbound_credit", 1.0)],
+    );
+    assert_eq!(
+        super::counter_metric_value(
+            &manager.metrics,
+            "bgp_outbound_commit_refusals_total",
+            &[("peer", &peer.label()), ("reason", "outbound_credit")]
+        ),
+        1.0
+    );
+    assert_eq!(
+        super::counter_metric_value(
+            &manager.metrics,
+            "bgp_rib_outbound_owing_fallback_total",
+            &[]
+        ),
+        0.0
+    );
+    drop(operation);
+}
+
+#[test]
 fn selection_release_wakes_a_receipt_only_evpn_end_of_refresh() {
     const LIMIT: usize = crate::manager::RESYNC_PEERS_PER_TICK;
     let (manager, gid, mut outputs) = evpn_marker_receivers();

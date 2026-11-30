@@ -13,14 +13,18 @@ import sys
 
 PHASES = ("join", "reload_b", "reload_a", "flap", "bulk_announce", "bulk_withdraw", "bulk", "departure")
 # Telemetry initializes every PacedJob × PacedFallbackCause, including zero series.
-JOBS = ("first_group_build", "per_client_best_build", "reload_build", "initial_replay",
+LEGACY_JOBS = ("first_group_build", "per_client_best_build", "reload_build", "initial_replay",
         "source_departure", "release_fanout", "grouped_resync", "source_retirement")
-CAUSES = ("group_changed", "already_dirty", "scan_repair_limit", "cohort_lag", "change_outside_scan",
+LEGACY_CAUSES = ("group_changed", "already_dirty", "scan_repair_limit", "cohort_lag", "change_outside_scan",
           "missing_proof", "peer_limit", "daemon_limit", "allocation_failure", "writer_unavailable",
           "commit_refused", "release_fanout", "forced_resync", "selection_release", "ineligible_shape",
           "ungrouped", "replay_cap", "unpublished_table", "prefix_limit", "retained_proof", "orf_pending",
           "proof_state", "proof_budget", "policy_evaluation", "source_changed", "lag", "slot_busy",
           "clean_transition", "owed_row_cap")
+JOBS = LEGACY_JOBS + ("clean_transition", "destination_prestage", "policy_inventory", "owed_rows")
+CAUSES = LEGACY_CAUSES + ("inventory_missing", "inventory_incomplete", "inventory_rejected",
+                         "dirty_proof_retired", "exact_export", "small_departure", "outbound_credit")
+LEGACY_FALLBACKS = {f"{job}/{cause}" for job in LEGACY_JOBS for cause in LEGACY_CAUSES}
 LABELS = {"fallbacks": {f"{job}/{cause}" for job in JOBS for cause in CAUSES},
           "transitions": {"committed", "fallback_handoff", "fallback_cleanup_error"}}
 MATRIX = Path(__file__).resolve().parent.parent / "matrix" / "verify-provenance.py"
@@ -412,7 +416,10 @@ def wait_result(samples, stamps, start, end):
 
 def counter_delta(row, key):
     values = row[key]
-    require(isinstance(values, dict) and values.keys() == LABELS[key], f"wrong {key} label roster")
+    require(isinstance(values, dict), f"wrong {key} label roster")
+    labels = values.keys()
+    require(labels == LABELS[key] or (key == "fallbacks" and labels == LEGACY_FALLBACKS),
+            f"wrong {key} label roster")
     for label in values:
         integer(values, label)
     return values
@@ -471,6 +478,7 @@ def grade_windows(on_windows, off_windows, samples, summary, peers, prefixes, st
     stamps = [s["sent_us"] for s in samples]
     results = {}
     observed_bounds = [{}, {}]
+    fallback_roster = None
     for phase, a, b in zip(PHASES, on_windows, off_windows, strict=True):
         row = results[phase] = {"timing_verdict": "INVALID", "path_verdict": "INVALID"}
         try:
@@ -541,6 +549,11 @@ def grade_windows(on_windows, off_windows, samples, summary, peers, prefixes, st
         try:
             for key in ("fallbacks", "transitions"):
                 on_counts, off_counts = counter_delta(a, key), counter_delta(b, key)
+                if key == "fallbacks":
+                    if fallback_roster is None:
+                        fallback_roster = on_counts.keys()
+                    require(on_counts.keys() == off_counts.keys() == fallback_roster,
+                            "fallback roster changed within run")
                 row[key] = {k: v for k, v in on_counts.items() if v}
                 if on_counts != off_counts:
                     row["off_" + key] = {k: v for k, v in off_counts.items() if v}

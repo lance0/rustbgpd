@@ -936,15 +936,16 @@ impl RibManager {
             let handed_over = departure
                 && (self.dirty_peers.contains(&peer) || self.force_outbound_peers.contains(&peer));
             if let Err(failure) = self.try_send_and_commit_outbound_update(peer, batch) {
-                if self.owing_send_failed(
-                    peer,
-                    whole_pass == crate::manager::outbound_owing::WholePass::Stage,
-                    failure,
-                ) {
+                let bounded = whole_pass == crate::manager::outbound_owing::WholePass::Stage;
+                if self.owing_send_failed(peer, bounded, failure) {
                     warn!(%peer, "outbound channel full — FlowSpec update deferred");
                 }
-                // A credit refusal owes the rows instead of going dirty.
-                if departure && !handed_over && self.dirty_peers.contains(&peer) {
+                // A bounded credit refusal already counted as owed rows.
+                if departure
+                    && !handed_over
+                    && !crate::manager::outbound_owing::owes_refused_rows(bounded, failure)
+                    && self.dirty_peers.contains(&peer)
+                {
                     self.note_paced_fallback(
                         super::super::initial_member_replay::PacedJob::SourceDeparture,
                         failure.paced_fallback_cause(),

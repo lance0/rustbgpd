@@ -14,6 +14,7 @@ use super::helpers::{
     AspaInvalidHopSummary, LlgrPeerConfig, gauge_val, validate_route_aspa_detailed,
     validate_route_rpki,
 };
+use super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use crate::route::BgpLsFamily;
 use crate::update::{GrRetentionFamilyState, GrRetentionPhase};
 
@@ -380,8 +381,8 @@ impl RibManager {
             .filter(|family| !gr_families.contains(family))
             .collect();
 
-        self.with_selection_readiness(|manager| {
-            manager.mark_gr_retention_with_readiness(peer, &retained, peer_notification_gr);
+        let original_rows = self.with_selection_readiness(|manager| {
+            manager.mark_gr_retention_with_readiness(peer, &retained, peer_notification_gr)
         });
         // No RTC membership rebuild here even when routes were deleted:
         // `clear_outbound_peer_state` below drops this peer's
@@ -421,6 +422,7 @@ impl RibManager {
             self.llgr_peer_config.insert(peer, llgr_config);
         }
 
+        self.note_gr_departure_if_rows_removed(peer, original_rows);
         self.metrics.set_gr_active(&peer.label(), true);
         self.publish_gr_stale_routes(peer);
         self.settle_selection_sessions();
@@ -442,7 +444,7 @@ impl RibManager {
         peer: PeerId,
         retained: &[(Afi, Safi)],
         retain_gr_stale: bool,
-    ) {
+    ) -> usize {
         const EVPN: (Afi, Safi) = (Afi::L2Vpn, Safi::Evpn);
         // A second reset must not renew the End-of-RIB wait for previously
         // stale routes (RFC 8538 §§4.1, 9). All GR families use the peer timer.
@@ -466,17 +468,10 @@ impl RibManager {
             || super::replacement_readiness_checkpoint_at(&readiness, "gr_intern_cleanup", false);
         inventory();
         // Every affected key is drawn from the table it was retained in.
-        let bounds = self.ribs.get(&peer).map_or([0; 7], |rib| {
-            [
-                rib.len(),
-                rib.flowspec_len(),
-                rib.evpn_len(),
-                rib.bgpls_len(),
-                rib.vpn_len(),
-                rib.labeled_len(),
-                rib.rtc_len(),
-            ]
-        });
+        let bounds = self
+            .ribs
+            .get(&peer)
+            .map_or([0; 7], crate::adj_rib_in::AdjRibIn::family_table_lengths);
         let mut affected = HashSet::with_capacity(bounds[0]);
         inventory();
         let mut fs_affected = HashSet::with_capacity(bounds[1]);
@@ -782,6 +777,21 @@ impl RibManager {
         super::retire_hash_set(&mut vpn_affected, &mut inventory);
         super::retire_hash_set(&mut labeled_affected, &mut inventory);
         super::retire_hash_set(&mut rtc_affected, &mut inventory);
+        bounds.into_iter().sum()
+    }
+
+    pub(super) fn note_gr_departure_if_rows_removed(&self, peer: PeerId, original: usize) {
+        let remaining = self
+            .ribs
+            .get(&peer)
+            .map_or(0, |rib| rib.family_table_lengths().into_iter().sum());
+        if remaining < original {
+            self.note_paced_fallback(
+                PacedJob::SourceDeparture,
+                PacedFallbackCause::IneligibleShape,
+                peer,
+            );
+        }
     }
 
     /// Returns the work done: route revalidations and routes whose state
@@ -981,7 +991,15 @@ impl RibManager {
         if let Some(llgr_config) = llgr_config {
             info!(%peer, "GR timer expired — promoting to LLGR stale phase");
 
+            let retained = self.retained_stale_count(peer);
             self.enter_llgr_phase(peer, &gr_families, &llgr_config, page_topology);
+            if self.retained_stale_count(peer) < retained {
+                self.note_paced_fallback(
+                    PacedJob::SourceDeparture,
+                    PacedFallbackCause::IneligibleShape,
+                    peer,
+                );
+            }
             // GR remains "active" for metrics until LLGR completes. The
             // promotion purged non-LLGR families and NO_LLGR routes.
             self.publish_gr_stale_routes(peer);
@@ -1191,6 +1209,11 @@ impl RibManager {
             self.recompute_rtc_keys(&rtc_affected);
         }
         if had_any {
+            self.note_paced_fallback(
+                PacedJob::SourceDeparture,
+                PacedFallbackCause::IneligibleShape,
+                peer,
+            );
             self.gc_attr_intern_with_checkpoint(&mut cleanup);
         }
         if had_rtc_swept {
@@ -1763,6 +1786,11 @@ impl RibManager {
             self.recompute_rtc_keys(&rtc_affected);
         }
         if had_any {
+            self.note_paced_fallback(
+                PacedJob::SourceDeparture,
+                PacedFallbackCause::IneligibleShape,
+                peer,
+            );
             self.gc_attr_intern_with_checkpoint(&mut cleanup);
         }
         if had_rtc_swept {

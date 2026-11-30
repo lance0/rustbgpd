@@ -56,6 +56,7 @@ EMITTER_FILES = frozenset({TELEMETRY, SETTLEMENT, CREDENTIALS})
 CUSTOM_COLLECTORS = frozenset(
     {
         (TELEMETRY, "JemallocCollector"),
+        (TELEMETRY, "OwingFallbacks"),
         (TELEMETRY, "SessionNotificationDepthCollector"),
         (TELEMETRY, "RpkiCacheEndOfDataAgeCollector"),
         (SETTLEMENT, "RuntimeConfigSettlementCollector"),
@@ -74,6 +75,7 @@ SPECIAL_REGISTRATIONS = {
     TELEMETRY: (
         "prometheus::process_collector::ProcessCollector::for_self()",
         "jemalloc_stats::JemallocCollector::new()",
+        "OwingFallbacks{descriptor:rib_outbound_owing_fallback,sources:owing_sources,}",
         "SessionNotificationDepthCollector::new(Arc::clone(&session_notification_outstanding_value),Arc::clone(&session_notification_outstanding_high_watermark_value),)",
         "RpkiCacheEndOfDataAgeCollector::new(Arc::clone(&rpki_cache_end_of_data_accepted_at,))",
     ),
@@ -562,6 +564,24 @@ def registered_metric_variables(
     return set(variables)
 
 
+def owing_fallback_inventory(source: str, definitions: dict[str, tuple[str, str]]) -> str:
+    """The registered legacy counter provides the family and its sample is replaced at scrape."""
+    variable = "rib_outbound_owing_fallback"
+    syntax, _ = DASHBOARD_CHECK.rust_lex(production_source(source))
+    collector = braced_body(syntax, r"\bimpl\s+Collector\s+for\s+OwingFallbacks\s*\{", "OwingFallbacks")
+    body = braced_body(collector, r"\bfn\s+collect\s*\([^)]*\)\s*->\s*Vec\s*<\s*MetricFamily\s*>\s*\{", "OwingFallbacks collect")
+    compact = re.sub(r"\s+", "", body)
+    if (
+        definitions.get(variable) != ("bgp_rib_outbound_owing_fallback_total", "ordinary")
+        or compact.count("families") != 3
+        or "letmutfamilies=self.descriptor.collect();" not in compact
+        or not compact.endswith("families[0].mut_metric()[0].set_counter(sample);families")
+        or "return" in compact
+    ):
+        raise ValueError("OwingFallbacks must return its projected counter family")
+    return variable
+
+
 def session_notification_depth_inventory(source: str) -> tuple[dict[str, str], set[str]]:
     """Validate the two fresh local gauges emitted by the atomic depth collector."""
     source = production_source(source)
@@ -822,11 +842,13 @@ def workspace_metric_inventory(
     rpki_cache_age, rpki_cache_age_variables = rpki_cache_end_of_data_age_inventory(
         sources[TELEMETRY]
     )
+    owing_variable = owing_fallback_inventory(sources[TELEMETRY], telemetry_definitions)
     expected_registered = (
         set(telemetry_definitions)
         - jemalloc_variables
         - session_depth_variables
         - rpki_cache_age_variables
+        - {owing_variable}
     )
     if registered != expected_registered:
         missing = sorted(
@@ -843,7 +865,7 @@ def workspace_metric_inventory(
         )
     telemetry = {
         telemetry_definitions[variable][0]: telemetry_definitions[variable][1]
-        for variable in registered
+        for variable in registered | {owing_variable}
     }
     telemetry.update(jemalloc)
     telemetry.update(session_depth)

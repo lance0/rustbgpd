@@ -4,6 +4,7 @@
 
 use super::distribution::ReleaseDistribution;
 use super::helpers::{LOCAL_PEER, prefix_family, unicast_deferral_exempt};
+use super::initial_member_replay::PacedFallbackCause;
 use super::{Afi, HashSet, Overtake, PeerId, Prefix, RibManager, RibUpdate, Safi};
 use crate::adj_rib_in::AdjRibIn;
 use crate::route::{FlowSpecKey, Route};
@@ -272,11 +273,20 @@ impl SourceDeparture {
 }
 
 impl RibManager {
-    pub(super) fn large_source_departure(&self, keys: usize) -> bool {
-        // One departure owns the actor at a time. A teardown reached while
-        // one is live keeps the synchronous path instead of replacing it.
-        self.source_departure.is_none()
-            && keys.saturating_mul(self.outbound_peers.len()) > PACED_DEPARTURE_RECEIVER_KEYS
+    pub(super) fn departure_fanout_refusal(
+        &self,
+        keys: usize,
+        ordinary: bool,
+    ) -> Option<PacedFallbackCause> {
+        if !ordinary {
+            Some(PacedFallbackCause::IneligibleShape)
+        } else if keys.saturating_mul(self.outbound_peers.len()) <= PACED_DEPARTURE_RECEIVER_KEYS {
+            Some(PacedFallbackCause::SmallDeparture)
+        } else if self.source_departure.is_some() {
+            Some(PacedFallbackCause::SlotBusy)
+        } else {
+            None
+        }
     }
 
     /// A private receiver that selects its own winner among all candidates,

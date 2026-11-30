@@ -421,7 +421,10 @@ fn a_rider_a_whole_log_behind_leaves_into_its_own_reconcile() {
     }
     assert!(manager.dirty_peers.is_empty());
     assert_eq!(manager.adj_rib_out_commit_stats.resync_builds, builds);
-    crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
+    crate::manager::tests::assert_paced_fallbacks(
+        &manager.metrics,
+        &[("initial_replay", "cohort_lag", 1.0)],
+    );
     assert_eq!(manager.cohort_scan_riders(), Vec::new());
 }
 
