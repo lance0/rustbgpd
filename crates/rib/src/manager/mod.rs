@@ -9130,7 +9130,9 @@ impl RibManager {
             }
 
             if self.unicast_release_runnable() {
-                if release_primary_due && self.drain_ready_updates().await {
+                if (release_primary_due || self.marker_waits_for_distribution())
+                    && self.drain_ready_updates().await
+                {
                     release_primary_due = false;
                     continue;
                 }

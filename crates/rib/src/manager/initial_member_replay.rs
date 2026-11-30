@@ -1123,9 +1123,7 @@ impl RibManager {
     fn advance_initial_member_replay(&mut self, peer: PeerId) {
         // The ingest owner publishes accumulated Loc-RIB changes to the group at
         // its window boundary. Never consume their repairs against the old table.
-        if !self.pending_distribute_changed.is_empty()
-            || !self.pending_distribute_affected.is_empty()
-        {
+        if self.unicast_distribution_pending() {
             self.initial_member_replays.ready.push_back(peer);
             return;
         }

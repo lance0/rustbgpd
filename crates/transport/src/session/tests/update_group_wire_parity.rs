@@ -312,6 +312,20 @@ fn evpn_keys(n: u8) -> Vec<rustbgpd_wire::EvpnRouteKey> {
         .collect()
 }
 
+fn unicast_update(from: Ipv4Addr, announced: Vec<Route>, withdrawn: Vec<Prefix>) -> RibUpdate {
+    RibUpdate::RoutesReceived {
+        peer: PeerId::from_addr(IpAddr::V4(from)),
+        session_id: 0,
+        announced,
+        withdrawn: withdrawn.into_iter().map(|prefix| (prefix, 0)).collect(),
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    }
+}
+
 struct Receiver {
     addr: Ipv4Addr,
     session: PeerSession,
@@ -322,8 +336,9 @@ struct Receiver {
 /// One real RIB manager plus real receiver sessions.
 struct Run {
     private: bool,
+    metrics: BgpMetrics,
     rib_tx: mpsc::Sender<RibUpdate>,
-    manager: tokio::task::JoinHandle<()>,
+    manager: Option<tokio::task::JoinHandle<()>>,
     receivers: Vec<Receiver>,
     settles: usize,
     shared_envelopes: usize,
@@ -344,6 +359,13 @@ struct RunOutput {
 
 impl Run {
     fn start(private: bool) -> Self {
+        let (mut run, manager) = Self::unstarted(private);
+        run.manager = Some(tokio::spawn(manager.run()));
+        run
+    }
+
+    fn unstarted(private: bool) -> (Self, rustbgpd_rib::RibManager) {
+        let metrics = BgpMetrics::new();
         let (rib_tx, rib_rx) = mpsc::channel(256);
         let (_query_tx, query_rx) = mpsc::channel(1);
         let manager = rustbgpd_rib::RibManager::new(
@@ -351,25 +373,26 @@ impl Run {
             query_rx,
             None,
             Some(CLUSTER_ID),
-            BgpMetrics::new(),
+            metrics.clone(),
         );
         let manager = if private {
             manager
         } else {
             manager.with_bench_evpn_group_ownership()
         };
-        let manager = tokio::spawn(manager.run());
-        Self {
+        let run = Self {
             private,
+            metrics,
             rib_tx,
-            manager,
+            manager: None,
             receivers: Vec::new(),
             settles: 0,
             shared_envelopes: 0,
             shared_vpn_envelopes: 0,
             shared_evpn_envelopes: 0,
             private_envelopes: 0,
-        }
+        };
+        (run, manager)
     }
 
     /// Establish an iBGP route-reflector client through the session FSM.
@@ -396,7 +419,7 @@ impl Run {
         let (commands, cmd_rx) = mpsc::channel(8);
         let mut session = PeerSession::new(
             config,
-            BgpMetrics::new(),
+            self.metrics.clone(),
             cmd_rx,
             self.rib_tx.clone(),
             None,
@@ -434,18 +457,7 @@ impl Run {
     }
 
     async fn routes(&mut self, from: Ipv4Addr, announced: Vec<Route>, withdrawn: Vec<Prefix>) {
-        self.send(RibUpdate::RoutesReceived {
-            peer: PeerId::from_addr(IpAddr::V4(from)),
-            session_id: 0,
-            announced,
-            withdrawn: withdrawn.into_iter().map(|prefix| (prefix, 0)).collect(),
-            flowspec_announced: vec![],
-            flowspec_withdrawn: vec![],
-            evpn_announced: vec![],
-            evpn_withdrawn: vec![],
-            validated_with: None,
-        })
-        .await;
+        self.send(unicast_update(from, announced, withdrawn)).await;
     }
 
     async fn vpn_routes(
@@ -544,7 +556,7 @@ impl Run {
             }
             frames.insert(receiver.addr, updates);
         }
-        self.manager.abort();
+        self.manager.expect("running RIB").abort();
         RunOutput {
             frames,
             shared_envelopes: self.shared_envelopes,
@@ -1000,4 +1012,5 @@ async fn wire_parity_trace_detects_attribute_and_eor_perturbations() {
 }
 
 mod initial_replay;
+mod release_window;
 mod retirement_intake;
