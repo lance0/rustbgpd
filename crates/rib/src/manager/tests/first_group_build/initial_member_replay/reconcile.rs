@@ -209,6 +209,41 @@ async fn every_reconcilable_cause_rewinds_without_a_whole_table_unit() {
     }
 }
 
+// A selection release reaches a late-joining member mid-replay. The replay's
+// rewind is the one decision; the release's dirty mark, which the replay
+// takes back, is not a second handoff.
+#[tokio::test(start_paused = true)]
+async fn a_selection_release_mid_replay_counts_one_decision() {
+    let (mut manager, tx, expected) = replay_fixture();
+    let peer = receiver(1);
+    let mut rx = member(&mut manager, peer, 1, false, false);
+    let first = first_page(&mut manager, &mut rx);
+    let mut state = inventory(&first);
+    let family = (Afi::Ipv4, Safi::Unicast);
+    manager.set_owed_release_open(family, true);
+    assert!(manager.track_late_release_join(peer));
+    manager.set_owed_release_open(family, false);
+    let before = whole_table_units(&manager);
+    // One resync tick while the replay is live: it serves the late join,
+    // then its dirty loop meets the release's mark.
+    let _ = manager.resync_dirty_peers_bounded();
+    assert!(manager.next_late_release_join().is_none());
+    assert!(manager.is_initial_member_replay(peer));
+    assert!(!manager.dirty_peers.contains(&peer));
+    drop(first);
+    let actor = tokio::spawn(manager.run_actor());
+    drive_to_marker(&mut rx, &mut state, &expected).await;
+    drop(tx);
+    let manager = actor.await.unwrap();
+    assert!(rx.is_empty(), "output after End-of-RIB");
+    assert!(!manager.dirty_peers.contains(&peer));
+    assert_eq!(units_since(&manager, before), [0; 3], "whole-table units");
+    crate::manager::tests::assert_paced_fallbacks(
+        &manager.metrics,
+        &[("initial_replay", "selection_release", 1.0)],
+    );
+}
+
 // A forced outbound refresh (for example a GSHUT toggle) reaches a member
 // mid-replay. Its reconcile resends every row forced; no whole-table unit.
 #[tokio::test(start_paused = true)]

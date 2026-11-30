@@ -1704,9 +1704,11 @@ impl RibManager {
             || self.late_release_join_pending(peer, family)
     }
 
+    /// A live initial replay takes the mark back and counts its own
+    /// decision, so only a member without one counts here.
     pub(super) fn mark_release_resync(&mut self, peer: PeerId, cause: PacedFallbackCause) {
         let was_dirty = self.dirty_peers.contains(&peer);
-        if self.mark_outbound_dirty(peer) && !was_dirty {
+        if self.mark_outbound_dirty(peer) && !was_dirty && !self.is_initial_member_replay(peer) {
             self.note_paced_fallback(PacedJob::ReleaseFanout, cause, peer);
         }
     }
