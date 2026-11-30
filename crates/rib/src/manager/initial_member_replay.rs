@@ -148,7 +148,7 @@ enum Mode {
 // repair log and certain completion. A rewind still pending is not counted
 // again. The shared lag bound replaces this with a forced bounded unit and a
 // paced restart.
-const MAX_REARMS: u16 = 8;
+pub(super) const MAX_REARMS: u16 = 8;
 
 #[expect(
     clippy::struct_excessive_bools,

@@ -37,7 +37,7 @@ fn held_families(rx: mpsc::Receiver<RibUpdate>, waiters: &[(PeerId, (Afi, Safi))
     )
 }
 
-fn gated_source(rx: mpsc::Receiver<RibUpdate>) -> RibManager {
+pub(in crate::manager) fn gated_source(rx: mpsc::Receiver<RibUpdate>) -> RibManager {
     let source = peer_v4(SOURCE);
     let mut manager = held_families(rx, &[(source, FAMILY)]);
     manager.test_force_ungrouped = true;
@@ -1755,4 +1755,210 @@ async fn a_selection_deferral_that_may_hold_keeps_the_overtake_lane_closed() {
             "armed={armed}"
         );
     }
+}
+
+async fn expect_release_rows(
+    outbound: &mut mpsc::Receiver<OutboundRouteUpdate>,
+    key: Prefix,
+    local_pref: u32,
+    other: Prefix,
+) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut rows = BTreeSet::new();
+        loop {
+            let update = outbound.recv().await.expect("live receiver");
+            apply(&mut rows, &update);
+            for row in update.announce.iter().filter(|row| row.prefix == key) {
+                assert_eq!(row.local_pref(), local_pref);
+            }
+            if !update.end_of_rib.is_empty() {
+                assert_eq!(update.end_of_rib, [FAMILY]);
+                assert_eq!(rows, BTreeSet::from([key, other]));
+                break;
+            }
+        }
+    })
+    .await
+    .expect("release reaches its marker");
+}
+
+fn check_no_more_release_rows(outbound: &mut mpsc::Receiver<OutboundRouteUpdate>) {
+    while let Ok(update) = outbound.try_recv() {
+        assert!(update.announce.is_empty() && update.end_of_rib.is_empty());
+        assert_eq!(update.unicast_withdrawals().count(), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn finite_mailbox_changes_before_release_deliver_current_winner_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static RELEASE_TURNS: AtomicUsize = AtomicUsize::new(0);
+    for paths in [1_100, 2_200] {
+        let (tx, rx) = mpsc::channel(16);
+        let mut manager = gated_source(rx);
+        let mut outbound = private_receiver(&mut manager, TARGET);
+        let candidates: Vec<_> = (0..paths)
+            .map(|id| {
+                let mut route = candidate(0, SOURCE, 100 + id);
+                route.path_id = id;
+                route
+            })
+            .collect();
+        let key = candidates[0].prefix;
+        let cold = make_indexed_route(9, SOURCE);
+        let cold_key = cold.prefix;
+        manager.handle_update(update(candidates, vec![]));
+        drain_route_chunks(&mut manager);
+        assert!(manager.loc_rib.is_empty());
+        RELEASE_TURNS.store(0, Ordering::Relaxed);
+        manager.actor_turn_check = Some(|m| {
+            if m.unicast_release_in_progress(FAMILY.0) {
+                RELEASE_TURNS.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let task = tokio::spawn(manager.run_actor());
+        tx.send(update(vec![cold], vec![(key, paths - 1)]))
+            .await
+            .unwrap();
+
+        // A FIFO reply confirms the withdrawal was handled while the family was held.
+        let (reply, received) = oneshot::channel();
+        tx.send(RibUpdate::QueryPeerOutboundState {
+            peer: peer_v4(SOURCE),
+            reply,
+        })
+        .await
+        .unwrap();
+        assert!(received.await.unwrap().selection_deferral[0].active);
+        assert!(outbound.try_recv().is_err());
+
+        tx.send(source_end_of_rib()).await.unwrap();
+        expect_release_rows(&mut outbound, key, 100 + paths - 2, cold_key).await;
+        drop(tx);
+        let manager = task.await.unwrap();
+        let winner = manager.loc_rib.get(&key).unwrap();
+        assert_eq!(
+            (winner.path_id, winner.local_pref()),
+            (paths - 2, 100 + paths - 2)
+        );
+        assert!(!manager.eor_pending(peer_v4(TARGET)).contains(&FAMILY));
+        check_no_more_release_rows(&mut outbound);
+        assert!(RELEASE_TURNS.load(Ordering::Relaxed) > 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_replacement_after_partial_selection_delivers_current_winner() {
+    check_replacement_after_partial_selection(2_200, 1, 0).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn release_finishes_one_key_after_the_eighth_discard() {
+    use crate::manager::initial_member_replay::MAX_REARMS;
+    for paths in [2_200, 3_300] {
+        for receivers in [8, 32] {
+            check_replacement_after_partial_selection(paths, receivers, MAX_REARMS - 1).await;
+        }
+    }
+}
+
+async fn check_replacement_after_partial_selection(paths: u32, receivers: u8, prior_discards: u16) {
+    use crate::manager::selection_deferral::UnicastReleases;
+    let (tx, rx) = mpsc::channel(16);
+    let mut manager = gated_source(rx);
+    let mut observers = vec![private_receiver(&mut manager, TARGET)];
+    observers.extend(
+        (1..receivers).map(|n| private_receiver(&mut manager, Ipv4Addr::new(198, 51, 100, n))),
+    );
+    let other = Ipv4Addr::new(192, 0, 2, 3);
+    register_test_peer(&mut manager, peer_v4(other), 1);
+    let candidates = (0..paths)
+        .map(|id| {
+            let mut row = candidate(0, SOURCE, if id == paths - 1 { 500 } else { 100 });
+            row.path_id = id;
+            row
+        })
+        .collect();
+    manager.handle_update(update(candidates, vec![]));
+    drain_route_chunks(&mut manager);
+    manager.handle_update(source_end_of_rib());
+
+    // Hand the actor a partially visited prefix, before its first publication.
+    let replacement = candidate(0, SOURCE, 600);
+    let key = replacement.prefix;
+    UnicastReleases::start_step_capture();
+    crate::adj_rib_in::AdjRibIn::take_path_visits();
+    let mut visits = 0;
+    for _ in 0..=2 {
+        manager.advance_unicast_release();
+        visits = crate::adj_rib_in::AdjRibIn::take_path_visits();
+        if visits != 0 {
+            break;
+        }
+    }
+    assert_eq!(visits, 1_024, "first page of the live fold");
+    manager
+        .unicast_release
+        .seed_walk_discards(FAMILY.0, prior_discards);
+    assert!(manager.loc_rib.get(&key).is_none());
+    assert!(manager.selection_convergence_held(FAMILY));
+    assert!(!manager.release_delivery_pending());
+
+    let mut events = manager.route_events_tx.subscribe();
+    tx.try_send(update(vec![replacement], vec![])).unwrap();
+    let unrelated = make_indexed_route(9, other);
+    let other_key = unrelated.prefix;
+    let mut input = update(vec![unrelated], vec![]);
+    let RibUpdate::RoutesReceived { peer, .. } = &mut input else {
+        unreachable!()
+    };
+    *peer = peer_v4(other);
+    tx.try_send(input).unwrap();
+
+    let task = tokio::spawn(manager.run_actor());
+    for observer in &mut observers {
+        expect_release_rows(observer, key, 600, other_key).await;
+    }
+    drop(tx);
+    let manager = task.await.unwrap();
+    let winner = manager.loc_rib.get(&key).unwrap();
+    assert_eq!((winner.path_id, winner.local_pref()), (0, 600));
+    assert!(!manager.eor_pending(peer_v4(TARGET)).contains(&FAMILY));
+    for observer in &mut observers {
+        check_no_more_release_rows(observer);
+    }
+    let mut publications = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if event.prefix == key
+            && matches!(
+                event.event_type,
+                RouteEventType::Added | RouteEventType::BestChanged | RouteEventType::Withdrawn
+            )
+        {
+            publications.push((event.event_type, event.path_id));
+        }
+    }
+    assert_eq!(publications, [(RouteEventType::Added, 0)]);
+    let steps = UnicastReleases::take_step_capture();
+    let over_budget: Vec<_> = steps.iter().copied().filter(|&n| n > 1_024).collect();
+    let fallbacks = counter_metric_value(
+        &manager.metrics,
+        "bgp_rib_paced_fallback_total",
+        &[("job", "release_selection"), ("cause", "lag")],
+    );
+    if prior_discards == 0 {
+        assert!(over_budget.is_empty());
+        assert!(fallbacks.abs() < f64::EPSILON);
+    } else {
+        assert_eq!(
+            over_budget,
+            [paths as usize + 2],
+            "one live source and the commit"
+        );
+        assert!((fallbacks - 1.0).abs() < f64::EPSILON);
+    }
+    eprintln!(
+        "receivers={receivers} paths={paths} prior_discards={prior_discards} selection_steps={steps:?} fallbacks={fallbacks}"
+    );
 }

@@ -1,7 +1,7 @@
 //! One startup release producer per unicast AFI. A bounded key batch owns
 //! its group deltas through member admission; other batches reread live rows.
 
-use super::super::initial_member_replay::PacedFallbackCause;
+use super::super::initial_member_replay::{MAX_REARMS, PacedFallbackCause, PacedJob};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::task::Poll;
@@ -62,6 +62,7 @@ struct Walk {
     keys: VecDeque<Prefix>,
     retry: Option<Prefix>,
     selection: Option<ReleaseSelection>,
+    discards: u16,
     distribution: Option<ReleaseDistribution>,
     rejection_retirement: Option<RetireReleaseRejections>,
     covered: HashSet<Prefix>,
@@ -401,6 +402,7 @@ impl RibManager {
                 && walk.keys.front().is_some_and(|key| affected.contains(key))
             {
                 // Revisit a changing prefix after other queued and newly discovered work.
+                walk.discards += 1;
                 walk.selection = None;
                 walk.retry = walk.keys.pop_front();
             }
@@ -577,6 +579,7 @@ impl RibManager {
                 keys: VecDeque::new(),
                 retry: None,
                 selection: None,
+                discards: 0,
                 distribution: None,
                 rejection_retirement: None,
                 covered: HashSet::new(),
@@ -647,6 +650,8 @@ impl RibManager {
             let mut committed = false;
             let mut removed_best = false;
             let mut budget = SELECTION_STEPS;
+            #[cfg(test)]
+            let mut charged = 0;
             while budget > 0
                 && walk.covered.len() < CHUNK_ROWS
                 && let Some(&key) = walk.keys.front()
@@ -654,16 +659,38 @@ impl RibManager {
                 let selection = walk
                     .selection
                     .get_or_insert_with(|| ReleaseSelection::new(key));
-                let Poll::Ready(withdrawn) = self.poll_release_selection(selection, &mut budget)
-                else {
+                // Once the walk has spent its restarts, finish this key against live inputs.
+                let available = if walk.discards >= MAX_REARMS {
+                    usize::MAX
+                } else {
+                    budget
+                };
+                let mut remaining = available;
+                let result = self.poll_release_selection(selection, &mut remaining);
+                let steps = available - remaining;
+                #[cfg(test)]
+                {
+                    charged += steps;
+                }
+                let Poll::Ready(withdrawn) = result else {
                     break;
                 };
+                if steps > budget {
+                    self.note_paced_fallback(
+                        PacedJob::ReleaseSelection,
+                        PacedFallbackCause::Lag,
+                        None,
+                    );
+                }
+                budget = budget.saturating_sub(steps);
                 removed_best |= withdrawn;
                 committed = true;
                 walk.keys.pop_front();
                 walk.selection = None;
                 walk.covered.insert(key);
             }
+            #[cfg(test)]
+            tests::note_poll_steps(charged);
             if committed {
                 self.advance_all_route_pages();
             }
@@ -721,3 +748,6 @@ impl RibManager {
         walk.exhausted && walk.keys.is_empty()
     }
 }
+
+#[cfg(test)]
+mod tests;

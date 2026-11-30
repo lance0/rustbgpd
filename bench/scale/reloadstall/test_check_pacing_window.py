@@ -378,15 +378,26 @@ class PairedCells(unittest.TestCase):
         self.assertIn("roster changed", row["reason"])
 
     def test_archived_complete_fallback_roster(self):
-        old = dict.fromkeys(checker.LEGACY_FALLBACKS, 0)
-        self.assertEqual(len(old), 232)
-        self.assertEqual(checker.counter_delta({"fallbacks": old}, "fallbacks"), old)
-        old["clean_transition/lag"] = 0
-        with self.assertRaisesRegex(ValueError, "roster"):
-            checker.counter_delta({"fallbacks": old}, "fallbacks")
+        for roster, size, extra in ((checker.LEGACY_FALLBACKS, 232, "clean_transition/lag"),
+                                    (checker.PRE_RELEASE_SELECTION_FALLBACKS, 432, "release_selection/lag")):
+            with self.subTest(size=size):
+                old = dict.fromkeys(roster, 0)
+                self.assertEqual(len(old), size)
+                self.assertEqual(checker.counter_delta({"fallbacks": old}, "fallbacks"), old)
+                windows = copy.deepcopy(self.windows)
+                for window in windows:
+                    window["fallbacks"] = old.copy()
+                self.write(self.on, True, windows)
+                self.write(self.off, False, windows)
+                self.assertEqual(self.result()["verdict"], "PASS")
+                self.write(self.off, False, self.windows)
+                self.assertIn("roster changed", self.result()["windows"]["join"]["reason"])
+                old[extra] = 0
+                with self.assertRaisesRegex(ValueError, "roster"):
+                    checker.counter_delta({"fallbacks": old}, "fallbacks")
 
     def test_rejects_extra_fallback_series_on_both_legs(self):
-        self.assertEqual(len(checker.LABELS["fallbacks"]), 432)
+        self.assertEqual(len(checker.LABELS["fallbacks"]), 468)
         for jobs in (checker.JOBS[:1], checker.JOBS):
             with self.subTest(jobs=jobs):
                 windows = copy.deepcopy(self.windows)

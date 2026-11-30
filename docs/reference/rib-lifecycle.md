@@ -1015,8 +1015,13 @@ releases each family. IPv4 and IPv6 unicast release in batches of at most
 Route input and timers are admitted between batches, not while a batch
 is being delivered
 (`input_queued_mid_release_precedes_the_last_batch_and_its_marker`, same
-file). So the release is paced between batches and runs in bounded turns
-inside one.
+file).
+
+Best-path selection normally spends at most 1,024 steps per call. If the
+walk discards eight partial selections across its prefixes, each subsequent
+call may finish one prefix beyond that budget. The extra work depends on the
+paths and announcer entries for that prefix. Each new walk starts its own
+discard count. End-of-RIB still follows the family's outstanding delivery.
 
 A per-client-best group releases the same way on main. Its prefixes are
 ranked in bounded steps, staged together as one group delta, and sent to

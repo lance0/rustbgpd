@@ -2159,7 +2159,8 @@ before the next episode.
 
 The RIB splits large jobs into bounded turns. `bgp_rib_paced_fallback_total{job,cause}`
 counts each decision to decline a paced path, restart a job from the beginning,
-or hand its remaining work to recovery. The successor can itself run in pages.
+finish a prefix over budget, or hand remaining work to recovery. The successor
+can itself run in pages.
 A cohort handoff counts once regardless of the number of members or routes.
 The `paced job fallback` debug event includes the job, cause and, for a
 peer-specific decision, the peer. [RIB lifecycle matrix](rib-lifecycle.md)
@@ -2191,7 +2192,8 @@ promotion that retains every route and cleanup of an empty peer add zero.
 | `reload_build` | An export-policy reload's destination table |
 | `initial_replay` | A grouped member's initial table |
 | `source_departure` | Withdrawals and replacements after a source session ends |
-| `release_fanout` | Rows released by RFC 4724 selection deferral |
+| `release_selection` | Best-path selection during IPv4 or IPv6 unicast release |
+| `release_fanout` | Delivery of rows released by RFC 4724 selection deferral |
 | `grouped_resync` | The resync of a group member that fell behind, from 10,000 routes |
 | `source_retirement` | The old group's table, released in pages after a clean transition or a paced authoritative reload or rollback empties it |
 | `clean_transition` | A fenced policy cohort handed back for authoritative application |
@@ -2239,6 +2241,11 @@ An `initial_replay` can restart as a paced reconcile. The RIB counts each
 new rewind, including one requested by a selection release, forced refresh
 or overflow. Further notifications covered by the pending rewind share its
 count. After eight re-arms the member takes a dirty resync with cause `lag`.
+
+For `release_selection`, `lag` counts each prefix that finishes beyond the
+1,024-step selection budget after eight partial selections have been
+discarded in the same walk. Reaching eight discards adds zero until a
+prefix actually needs the extra work.
 
 A `grouped_resync` counts when a group member that fell behind, at a table of
 at least 10,000 live routes or retained advertised keys, still takes its table
@@ -2690,7 +2697,7 @@ name it.
 | `bgp_rib_outbound_owed_drain_step_seconds{scope}` | Wall-clock duration of one owed-route drain step toward one receiver on the RIB actor. The closed `scope` set is `cursor` (up to 1,024 routes of an IPv4 or IPv6 unicast, labeled-unicast or VPN family, or of EVPN, owed whole, sent as a charged ordinary update), `keyed` (up to 1,024 routes of a receiver's owed set) and `whole` (one whole-family pass of a FlowSpec, BGP-LS or RT-Constrain family, including one sent for a waiting End-of-RIB). A step runs to completion, so every other peer's updates wait for it; a resync tick runs steps for about 25 ms. `cursor` and `keyed` steps do not grow with the table; a `whole` step does. Bucket edges include 0.05 and 0.25. Every series is exported at 0 from startup |
 | `bgp_rib_outbound_dirty_peers` | Peers currently marked dirty and awaiting outbound resync, sampled from the RIB's dirty set once per manager loop iteration. A group member whose resync reconciles in pages counts until the reconcile completes. A healthy episode returns to 0 within seconds; under steady churn it can stay above 0 while every peer keeps resyncing. `rbgp doctor` and `rbgp neighbor` identify the peers |
 | `bgp_rib_outbound_dirty_oldest_seconds` | Age in whole seconds of the oldest current dirty episode, 0 when no peer is dirty; sampled with `bgp_rib_outbound_dirty_peers`. An episode starts when a peer becomes dirty and ends when its resync completes, so the value tracks the longest-waiting peer, not churn. `BgpOutboundResyncStalled` fires at 900 seconds |
-| `bgp_rib_paced_fallback_total{job,cause}` | Paced RIB refusals, restarts and recovery handoffs by owning job and cause. See [Paced-job fallbacks](#paced-job-fallbacks) for the labels |
+| `bgp_rib_paced_fallback_total{job,cause}` | Paced RIB refusals, restarts, over-budget prefix selections and recovery handoffs by owning job and cause. See [Paced-job fallbacks](#paced-job-fallbacks) for the labels |
 | `bgp_rib_outbound_credit_rows` | Private-family rows held by ordinary outbound updates that are queued for, or being sent by, sessions, summed over every peer: the row credit in use. When a peer spends its credit, private-family changes become owed keys and drain from current state once credit returns. A credit refusal that reaches the commit boundary instead increments `bgp_outbound_commit_refusals_total{reason="outbound_credit"}` and schedules resync. Sampled once per manager loop iteration |
 | `bgp_rib_outbound_operations_live` | Whole-table outbound operations (initial advertisement, refresh response, resync, complete EVPN feed, operator replay) still queued or being sent, at most one per peer. They carry no row credit, so each is a whole table held for a peer until it is delivered. Sampled with `bgp_rib_outbound_credit_rows` |
 | `bgp_rib_ingest_channel_depth` | Queued `RibUpdate` messages (one per inbound UPDATE or control event, not routes) waiting for the RIB manager, sampled once per manager loop iteration: the ingest channel plus the updates the manager has already received and not yet admitted (one held while a distribution window decides whether to extend, or up to 1,024 read ahead while it looks for a small UPDATE that may pass queued session work). Producers block only when the channel itself is full, so a reading can exceed the channel capacity by up to 1,024; a sustained reading at or above the channel capacity means the channel is full or close to it |
