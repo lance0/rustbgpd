@@ -255,7 +255,7 @@ fn withdrawing_the_only_prestaged_row_commits_with_zero_maximum() {
     };
     let inventory = rows.finish(&mut |_| {});
     assert!(inventory.announce.is_empty() && inventory.next_hop_override.is_empty());
-    assert!(proof.encoded_lengths.is_empty());
+    assert_eq!(proof.encoded_lengths, [] as [usize; 0]);
     assert_eq!(proof.maximum_length(), 0);
 
     let (mut manager, peers, receivers, _, destination) = after_withdrawal();
