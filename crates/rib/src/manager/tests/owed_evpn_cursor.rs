@@ -898,25 +898,31 @@ fn owing_grouped(receivers: u8) -> (RibManager, Vec<Receiver>) {
 }
 
 #[test]
-fn a_closed_private_cursor_adds_no_recovery_handoff_at_the_list_cap() {
-    let (mut manager, mut receivers) = owing(2, 8, CREDIT);
-    let live = receivers[0].peer;
-    let gone = receivers[1].peer;
-    receivers[1].rx.close();
-    for round in 0..400 {
-        let base = 1000 + round * 64;
-        let fresh: Vec<_> = (base..base + 64).map(|i| (i, 0)).collect();
-        let gone_keys: Vec<_> = (base - 64..base).collect();
-        received(&mut manager, &fresh, &gone_keys);
-        if manager.owed_row_evicted.contains(&live) {
-            break;
+fn a_closed_cursor_adds_no_recovery_handoff_at_the_list_cap() {
+    for grouped in [false, true] {
+        let (mut manager, mut receivers) = if grouped {
+            owing_grouped(2)
+        } else {
+            owing(2, 8, CREDIT)
+        };
+        let live = receivers[0].peer;
+        let gone = receivers[1].peer;
+        receivers[1].rx.close();
+        for round in 0..400 {
+            let base = 1000 + round * 64;
+            let fresh: Vec<_> = (base..base + 64).map(|i| (i, 0)).collect();
+            let gone_keys: Vec<_> = (base - 64..base).collect();
+            received(&mut manager, &fresh, &gone_keys);
+            if manager.owed_row_evicted.contains(&live) {
+                break;
+            }
         }
+        assert!(manager.owed_row_evicted.contains(&live));
+        assert!(!manager.owed_row_evicted.contains(&gone));
+        assert!(!manager.owing_peers.contains(&gone));
+        assert_eq!(fallbacks(&manager), 1.0);
+        assert_paced_fallbacks(&manager.metrics, &[("owed_rows", "owed_row_cap", 1.0)]);
     }
-    assert!(manager.owed_row_evicted.contains(&live));
-    assert!(!manager.owed_row_evicted.contains(&gone));
-    assert!(!manager.owing_peers.contains(&gone));
-    assert_eq!(fallbacks(&manager), 1.0);
-    assert_paced_fallbacks(&manager.metrics, &[("owed_rows", "owed_row_cap", 1.0)]);
 }
 
 /// [`evict_stalled`] grouped ([`owing_grouped`]) or not.

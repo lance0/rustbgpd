@@ -2961,6 +2961,12 @@ impl RibManager {
     }
 
     fn evict_owed_cursor(&mut self, job: PacedJob, peer: PeerId, family: OwedFamily) {
+        if self.outbound_channel_gone(peer) {
+            self.owing_peers.remove(&peer);
+            drop(self.take_owing(peer));
+            self.drop_gone_dirty_peer(peer);
+            return;
+        }
         // A regrouped receiver must capture its group's table on the recovery tick.
         if self.grouped_member_of(peer).is_none() {
             self.owing_peers.remove(&peer);
