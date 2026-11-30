@@ -498,7 +498,8 @@ def grade_windows(on_windows, off_windows, samples, summary, peers, prefixes, st
                         f"{label}: invalid daemon memory at convergence")
                 row[label] = dict(start_us=start, end_us=end, completion_us=end-start, wire_rows=event["wire_rows"],
                                   rss_kib=event["rss_kib"], hwm_kib=event["hwm_kib"],
-                                  departure_input_pages=event.get("departure_input_pages"))
+                                  departure_input_pages=event.get("departure_input_pages"),
+                                  departure_private_pages=event.get("departure_private_pages"))
                 if phase in ("reload_b", "reload_a"):
                     reload = event["reload"]
                     require(integer(reload, "completed") == 1 and integer(reload, "refresh_replies") == integer(reload, "rib_eor_turns") == peers
