@@ -681,7 +681,6 @@ impl ParkedPrimaries {
     }
 
     /// Rows in the prefix index.
-    #[cfg(test)]
     pub(super) fn indexed_rows(&self) -> usize {
         self.ahead.hashed_rows
     }

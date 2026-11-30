@@ -8,6 +8,7 @@ const NEW: u32 = 0xfde8_0022;
 const SEED: u8 = 7;
 const BEFORE: u8 = 8;
 const AFTER: u8 = 9;
+const REMOVED: u8 = 10;
 const WITNESS_TAG: u32 = 0xfde8_1000;
 
 fn policy(tag: u32, deny_after: bool) -> PolicyChain {
@@ -35,9 +36,13 @@ fn policy(tag: u32, deny_after: bool) -> PolicyChain {
 }
 
 fn marker(n: u8) -> RibUpdate {
+    tagged_marker(n, WITNESS_TAG)
+}
+
+fn tagged_marker(n: u8, tag: u32) -> RibUpdate {
     let mut route = make_sourced_route(C, v4_prefix(n), 65_100);
     AttrSet::edit(&mut route.attributes, |attrs| {
-        attrs.push(PathAttribute::Communities(vec![WITNESS_TAG]));
+        attrs.push(PathAttribute::Communities(vec![tag]));
     });
     RibUpdate::RoutesReceived {
         peer: PeerId::from_ipv4(C),
@@ -80,8 +85,9 @@ async fn established_clients(overlap: bool) -> Run {
     run
 }
 
-async fn exercise(overlap: bool, restore: bool) -> BTreeMap<Ipv4Addr, WireTrace> {
-    let mut run = Box::pin(established_clients(overlap)).await;
+async fn stage_commit(
+    run: &mut Run,
+) -> oneshot::Receiver<Result<ExportPolicyCohortOutcome, String>> {
     let peers = [A, B].map(PeerId::from_ipv4);
     let (reply, prepared) = oneshot::channel();
     run.send(RibUpdate::PrepareExportPolicyDestination {
@@ -92,9 +98,7 @@ async fn exercise(overlap: bool, restore: bool) -> BTreeMap<Ipv4Addr, WireTrace>
     .await;
     prepared.await.unwrap().unwrap();
 
-    // In the overlap arm, enqueue the entire train before the actor can poll.
-    let initial = rustbgpd_rib::source_retirement_policy_deferrals();
-    let (reply, mut committed) = oneshot::channel();
+    let (reply, committed) = oneshot::channel();
     run.rib_tx
         .try_send(RibUpdate::ReplacePeerExportPolicies {
             replacements: peers
@@ -106,6 +110,14 @@ async fn exercise(overlap: bool, restore: bool) -> BTreeMap<Ipv4Addr, WireTrace>
             reply,
         })
         .unwrap();
+    committed
+}
+
+async fn exercise(overlap: bool, restore: bool) -> BTreeMap<Ipv4Addr, WireTrace> {
+    let mut run = Box::pin(established_clients(overlap)).await;
+    let peers = [A, B].map(PeerId::from_ipv4);
+    let initial = rustbgpd_rib::source_retirement_policy_deferrals();
+    let mut committed = stage_commit(&mut run).await;
     if !overlap {
         assert_eq!(
             (&mut committed).await.unwrap().unwrap(),
@@ -221,5 +233,163 @@ async fn effective_policy_waiting_for_retirement_preserves_per_receiver_tcp_upda
                 );
             }
         }
+    }
+}
+
+async fn chunk_intake_trace(overlap: bool) -> BTreeMap<Ipv4Addr, WireTrace> {
+    let mut run = Box::pin(established_clients(overlap)).await;
+    run.send(marker(REMOVED)).await;
+    run.settle().await;
+    let initial = rustbgpd_rib::source_retirement_policy_deferrals();
+    let mut committed = stage_commit(&mut run).await;
+    if !overlap {
+        assert_eq!(
+            (&mut committed).await.unwrap().unwrap(),
+            ExportPolicyCohortOutcome::Committed
+        );
+    }
+    let eor = || RibUpdate::EndOfRib {
+        peer: PeerId::from_ipv4(C),
+        session_id: 0,
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+    };
+    // Default native transport input: a FIFO EoR closes this one-row window.
+    run.rib_tx.try_send(marker(BEFORE)).unwrap();
+    run.rib_tx.try_send(eor()).unwrap();
+    if !overlap {
+        run.settle().await;
+    }
+    // Both replacements have the same source, key and value. Their exact
+    // wire result is stable even if the ordinary elapsed window closes
+    // between them. The actor test separately counts the coalescing seam.
+    run.rib_tx
+        .try_send(RibUpdate::WireRoutesReceived(
+            rustbgpd_rib::update::WireRoutesReceived::new(
+                tagged_marker(BEFORE, WITNESS_TAG + 2),
+                0,
+            ),
+        ))
+        .unwrap();
+    run.rib_tx
+        .try_send(tagged_marker(BEFORE, WITNESS_TAG + 2))
+        .unwrap();
+    run.rib_tx.try_send(eor()).unwrap();
+    // A withdrawal can use the existing chunk budget with an effective
+    // policy at the next FIFO slot. The policy only permits AFTER on B.
+    run.routes(C, vec![], vec![Prefix::V4(v4_prefix(REMOVED))])
+        .await;
+    let (reply, mut applied) = oneshot::channel();
+    run.rib_tx
+        .try_send(RibUpdate::ApplyPacedExportPolicies {
+            replacements: vec![PeerExportPolicyReplacement {
+                peer: PeerId::from_ipv4(A),
+                export_policy: Some(policy(NEW, true)),
+            }],
+            cost: None,
+            reply,
+        })
+        .unwrap();
+    if !overlap {
+        assert_eq!((&mut applied).await.unwrap().unwrap().applied, 1);
+    }
+    run.rib_tx.try_send(marker(AFTER)).unwrap();
+    if overlap {
+        assert_eq!(
+            committed.await.unwrap().unwrap(),
+            ExportPolicyCohortOutcome::Committed
+        );
+        assert_eq!(applied.await.unwrap().unwrap().applied, 1);
+        // This barrier was held by the OLD owner after the paired input.
+        assert_eq!(
+            rustbgpd_rib::source_retirement_policy_deferrals() - initial,
+            1
+        );
+    }
+    run.settle().await;
+    for receiver in &run.receivers {
+        run.rib_tx
+            .try_send(RibUpdate::RouteRefreshRequest {
+                peer: PeerId::from_ipv4(receiver.addr),
+                session_id: receiver.session.session_identity.id,
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+                queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            })
+            .unwrap();
+    }
+    run.settle().await;
+    run.routes(C, vec![], vec![Prefix::V4(v4_prefix(BEFORE))])
+        .await;
+    run.settle().await;
+    run.finish()
+        .await
+        .frames
+        .into_iter()
+        .map(|(peer, frames)| (peer, trace(&frames)))
+        .collect()
+}
+
+#[tokio::test]
+async fn single_chunk_retirement_intake_preserves_receiver_tcp_order() {
+    let serial = Box::pin(chunk_intake_trace(false)).await;
+    let overlap = Box::pin(chunk_intake_trace(true)).await;
+    assert_eq!(
+        overlap, serial,
+        "per-receiver NLRI, raw attributes, withdrawal and EoR coverage"
+    );
+    let key = ((1, 1), vec![24, 10, 200, BEFORE]);
+    assert_eq!(overlap.keys().copied().collect::<Vec<_>>(), vec![A, B]);
+    let removed = ((1, 1), vec![24, 10, 200, REMOVED]);
+    let later = ((1, 1), vec![24, 10, 200, AFTER]);
+    for (receiver, wire) in &overlap {
+        if *receiver == A {
+            assert!(
+                !wire.events.contains_key(&later),
+                "later route transiently escaped the policy barrier"
+            );
+        } else {
+            assert!(wire.state.contains_key(&later));
+        }
+        let removed_events = &wire.events[&removed];
+        assert!(
+            matches!(&removed_events[..], [(up,Some(_)),(down,None)] if up == &removed.1 && down == &removed.1)
+        );
+        assert!(!wire.state.contains_key(&removed));
+        let events = &wire.events[&key];
+        assert!(events.iter().all(|(nlri, _)| nlri == &key.1));
+        let tags: Vec<_> = events
+            .iter()
+            .map(|(_, attrs)| {
+                attrs.as_ref().map(|(raw, _)| {
+                    rustbgpd_wire::attribute::decode_path_attributes(raw, true, &[])
+                        .unwrap()
+                        .into_iter()
+                        .find_map(|a| {
+                            if let PathAttribute::Communities(tags) = a {
+                                Some(tags)
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap()
+                })
+            })
+            .collect();
+        assert_eq!(
+            tags,
+            vec![
+                Some(vec![WITNESS_TAG]),
+                Some(vec![WITNESS_TAG + 2]),
+                Some(vec![WITNESS_TAG + 2]),
+                None
+            ]
+        );
+        assert!(!wire.state.contains_key(&key));
+        assert_eq!(
+            wire.eors[&(1, 1)].last().unwrap().get(&key),
+            Some(&3),
+            "the refresh EoR follows the current replacement and precedes withdrawal"
+        );
     }
 }
