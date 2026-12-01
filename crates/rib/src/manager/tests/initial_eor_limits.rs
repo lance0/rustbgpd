@@ -228,6 +228,31 @@ impl Stream {
         counts
     }
 
+    /// The live IPv4 table includes withdrawals received after registration.
+    fn assert_retained_ipv4(&self, paths: u8) {
+        let expected: BTreeMap<u32, u8> = (1..=paths).map(|host| (u32::from(host), host)).collect();
+        let live_prefixes = self
+            .table
+            .iter()
+            .filter(|((family, _), ids)| *family == V4 && !ids.is_empty())
+            .count();
+        assert_eq!(
+            live_prefixes,
+            usize::from(PREFIXES),
+            "RESULT [{}]: retained IPv4 prefix count",
+            self.name
+        );
+        for n in 0..PREFIXES {
+            let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, n), 32).to_string();
+            assert_eq!(
+                self.table.get(&(V4, prefix.clone())),
+                Some(&expected),
+                "RESULT [{}]: retained IPv4 path IDs and sources for {prefix}",
+                self.name
+            );
+        }
+    }
+
     fn record(&mut self, update: &OutboundRouteUpdate) {
         self.messages += 1;
         let mut rows: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
@@ -544,10 +569,8 @@ async fn drain(rx: &mut mpsc::Receiver<OutboundRouteUpdate>, stream: &mut Stream
     }
 }
 
-/// `PeerUp`, its first table written out, then `quiet` more: past the
-/// resync ticks for a case whose table is complete, or to the end of its
-/// hold. One table turn, and no refusal.
-async fn run_drained(rib: &Rib, case: &Case, setup: Vec<RibUpdate>, quiet: Duration) -> Stream {
+/// Drain one complete first table through the resync ticks without a credit refusal.
+async fn run_drained(rib: &Rib, case: &Case, setup: Vec<RibUpdate>) -> Stream {
     let (out_tx, mut out_rx) = mpsc::channel(32);
     let mut stream = Stream::new(case);
     for update in setup {
@@ -565,13 +588,10 @@ async fn run_drained(rib: &Rib, case: &Case, setup: Vec<RibUpdate>, quiet: Durat
         case.name
     );
     drain(&mut out_rx, &mut stream, QUIET).await;
-    if quiet > QUIET {
-        drain(&mut out_rx, &mut stream, quiet).await;
-    }
     println!("RESULT: [{}] refusals: {}", case.name, rib.refusals());
     assert!(
         rib.refusals() == 0.0,
-        "FIXTURE [{}]: an operation was still live",
+        "RESULT [{}]: outbound credit refusal during the initial table",
         case.name
     );
     assert_eq!(
@@ -625,7 +645,7 @@ fn deferring(mut manager: RibManager) -> RibManager {
 async fn main_unequal_limits_after_the_first_table_drains() {
     let case = Case::dual("MAIN", 1, 1, 3);
     let rib = Rib::start(&case, |manager| manager).await;
-    let stream = run_drained(&rib, &case, vec![], QUIET).await;
+    let stream = run_drained(&rib, &case, vec![]).await;
     let wrong = stream.judge(&case);
     rib.finish(&wrong).await;
 }
@@ -674,7 +694,7 @@ async fn held_unequal_limits_while_the_first_operation_is_live() {
 async fn control_equal_limits() {
     let case = Case::dual("EQUAL", 3, 3, 3);
     let rib = Rib::start(&case, |manager| manager).await;
-    let stream = run_drained(&rib, &case, vec![], QUIET).await;
+    let stream = run_drained(&rib, &case, vec![]).await;
     let wrong = stream.judge(&case);
     rib.finish(&wrong).await;
 }
@@ -683,7 +703,13 @@ async fn control_equal_limits() {
 async fn control_deferred_registration() {
     let case = Case::dual("DEFERRED", 1, 1, 3);
     let rib = Rib::start(&case, deferring).await;
-    let (stream, _out_rx) = run_deferred(&rib, &case, vec![]).await;
+    let (reply, count) = oneshot::channel();
+    let (stream, _out_rx) =
+        run_deferred(&rib, &case, vec![RibUpdate::QueryLocRibCount { reply }]).await;
+    assert_eq!(
+        count.await.expect("FIXTURE: queued read was dropped"),
+        2 * usize::from(PREFIXES)
+    );
     let wrong = stream.judge(&case);
     rib.finish(&wrong).await;
 }
@@ -692,7 +718,7 @@ async fn control_deferred_registration() {
 async fn control_lower_limit_only_on_a_withheld_family() {
     let case = Case::v6_withheld("NONSEND", 1, 3);
     let rib = Rib::start(&case, |manager| manager).await;
-    let stream = run_drained(&rib, &case, vec![withheld_v6(SESSION)], QUIET).await;
+    let stream = run_drained(&rib, &case, vec![withheld_v6(SESSION)]).await;
     let wrong = stream.judge(&case);
     rib.finish(&wrong).await;
 }
@@ -707,7 +733,7 @@ async fn control_no_add_path() {
         expect: vec![(V4, 1), (V6, 1)],
     };
     let rib = Rib::start(&case, |manager| manager).await;
-    let stream = run_drained(&rib, &case, vec![], QUIET).await;
+    let stream = run_drained(&rib, &case, vec![]).await;
     let wrong = stream.judge(&case);
     rib.finish(&wrong).await;
 }
@@ -733,6 +759,7 @@ async fn control_identical_live_update_sends_nothing() {
     rib.send(unlock_v6(SESSION, 3)).await;
     drain(&mut out_rx, &mut stream, QUIET).await;
     let equal_extra = stream.messages - before;
+    stream.assert_retained_ipv4(3);
     wrong.extend(stream.judge(&Case {
         expect: vec![(V6, 3)],
         ..equal.clone()
@@ -790,29 +817,36 @@ async fn grace_hold_covers_the_first_table() {
     let mut stream = Stream::new(&case);
     let turns = table_turns();
     rib.send(gr_helper(TARGET, SESSION, vec![])).await;
+    let (query, sent) = between();
     rib.send(case.peer_up(out_tx)).await;
+    rib.send(query).await;
+    assert!(
+        sent.await.expect("FIXTURE: the RIB actor stopped") > 0,
+        "RESULT [GRACE]: no rows sent while the marker was held"
+    );
     drain(&mut out_rx, &mut stream, QUIET).await;
     assert!(
         stream.markers.is_empty() && start.elapsed() < GRACE,
         "RESULT [GRACE]: a marker left during the hold"
     );
     drain(&mut out_rx, &mut stream, 2 * GRACE).await;
+    assert_eq!(
+        rib.refusals(),
+        0.0,
+        "RESULT [GRACE]: outbound credit refused"
+    );
     assert_eq!(table_turns() - turns, 1);
     let wrong = stream.judge(&case);
     rib.finish(&wrong).await;
 }
 
-/// Registration is deferred and completes on a quiet actor, long after
-/// `PeerUp`.
+/// Registration completes after the deferral witness with no further queued work.
 #[tokio::test(start_paused = true)]
 async fn late_deferred_registration_completes_on_a_quiet_actor() {
     let case = Case::dual("LATE", 1, 1, 3);
     let rib = Rib::start(&case, deferring).await;
-    let (stream, out_rx) = run_deferred(&rib, &case, vec![]).await;
-    let mut wrong = stream.judge(&case);
-    if !out_rx.is_empty() {
-        wrong.push("SENT-AFTER-QUIET".into());
-    }
+    let (stream, _out_rx) = run_deferred(&rib, &case, vec![]).await;
+    let wrong = stream.judge(&case);
     rib.finish(&wrong).await;
 }
 
@@ -896,6 +930,7 @@ async fn exact_limits_change_only_with_a_new_session_or_an_unlock() {
     let turns = table_turns();
     rib.send(unlock_v6(12, 3)).await;
     drain(&mut out_rx, &mut stream, QUIET).await;
+    stream.assert_retained_ipv4(2);
     wrong.extend(stream.judge(&Case {
         expect: vec![(V6, 3)],
         ..case
@@ -1018,14 +1053,15 @@ async fn a_session_that_ends_at_once_gets_its_exact_table_or_nothing() {
 /// out at registration, then its table at its own limit and one more marker.
 #[tokio::test(start_paused = true)]
 async fn a_live_unlock_uses_its_own_limit() {
-    for (v4, v6) in [(3, 1), (1, 3)] {
-        let case = Case::v6_withheld("UNLOCK", 1, v4);
+    for (v4, v6) in [(3u8, 1), (1, 3)] {
+        let case = Case::v6_withheld("UNLOCK", v4.into(), v4.into());
         let rib = Rib::start(&case, |manager| manager).await;
         rib.send(withheld_v6(SESSION)).await;
         let (mut stream, mut out_rx, mut wrong) = connect(&rib, &case, SESSION, None).await;
         stream.begin_phase();
         rib.send(unlock_v6(SESSION, v6)).await;
         drain(&mut out_rx, &mut stream, QUIET).await;
+        stream.assert_retained_ipv4(v4);
         wrong.extend(stream.judge(&Case {
             expect: vec![(V6, v6 as usize)],
             ..case

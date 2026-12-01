@@ -302,6 +302,7 @@ enum Op {
         prefix: Ipv4Prefix,
         expected: usize,
     },
+    AssertNoOutput(Ipv4Addr),
     AssertLocRibAbsent(Ipv4Prefix),
     RtcDefaultAnnounce {
         peer: Ipv4Addr,
@@ -423,6 +424,7 @@ impl ReplaySchedule {
                 op,
                 Op::AssertMembership { .. }
                     | Op::AssertAnnouncedPaths { .. }
+                    | Op::AssertNoOutput(_)
                     | Op::AssertLocRibAbsent(_)
             );
             !assertion
@@ -1076,6 +1078,10 @@ async fn apply(oracle: &mut Oracle, op: &Op, force_ungrouped: bool) {
                 "unexpected newly announced Add-Path identities for {prefix}: {paths:?}"
             );
         }
+        Op::AssertNoOutput(peer) => {
+            let messages = oracle.drain_peer_available(*peer).await;
+            assert_eq!(messages, vec![], "displaced unlock sent output to {peer}");
+        }
         Op::AssertLocRibAbsent(prefix) => {
             let routes = oracle.best_routes().await;
             assert!(
@@ -1569,18 +1575,13 @@ fn add_path_membership_schedule(seed: u64) -> Schedule {
                 prefix,
                 expected: 2,
             },
-            // The predecessor generation's unlock cannot narrow the active
-            // session's cap or trigger its replay.
+            // The predecessor is displaced. Its unlock cannot emit even a marker to the current session.
             Op::UnlockIpv6 {
                 peer: RIGHT,
                 generation: 2,
                 limit: 1,
             },
-            Op::AssertAnnouncedPaths {
-                peer: RIGHT,
-                prefix,
-                expected: 0,
-            },
+            Op::AssertNoOutput(RIGHT),
             // A lower cap comes only with a new session, which starts at it.
             Op::PeerUpAddPath {
                 peer: RIGHT,

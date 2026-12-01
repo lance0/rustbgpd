@@ -580,7 +580,6 @@ fn register_deferred_test_peer(
     assert!(!manager.outbound_peers.contains_key(&peer));
 }
 
-/// Sendable families for dual-stack test peers.
 /// `families`, each with the same Add-Path send `limit`.
 fn add_path_limits(
     families: impl IntoIterator<Item = (Afi, Safi)>,
@@ -589,6 +588,7 @@ fn add_path_limits(
     families.into_iter().map(|family| (family, limit)).collect()
 }
 
+/// Sendable families for dual-stack test peers.
 fn dual_stack_sendable() -> Vec<(Afi, Safi)> {
     vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)]
 }

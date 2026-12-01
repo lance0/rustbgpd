@@ -3284,8 +3284,7 @@ fn peer_group_changed_mid_walk_invalidates_the_resumed_walk() {
 /// A listed Add-Path peer's withheld family becoming sendable, with its own
 /// send limit, changes what that peer is sent, so it invalidates the walk.
 /// An Add-Path peer is in no update group, so no regroup moves the walk's
-/// version. Red proof: not advancing the export-settings generation in
-/// `handle_peer_family_sendable` fails this test.
+/// version. The unlock advances the export-settings generation.
 #[test]
 fn add_path_family_unlocked_mid_walk_invalidates_the_resumed_walk() {
     let (mut manager, _receivers, first) = walk_started_with(1, |_| {});

@@ -492,8 +492,7 @@ async fn deferred_registration_stages_current_session_paths_limit() {
     handle.await.unwrap();
 }
 
-/// Registering any record but the newest makes the IPv6 assertions red: a
-/// superseded session's limit reaches the winner.
+/// Deferred registration must use the newest session's IPv6 limit.
 #[tokio::test]
 async fn deferred_registration_rejects_superseded_session_paths_limit() {
     let (tx, rx) = mpsc::channel(64);

@@ -1732,7 +1732,8 @@ is applied only to the matching negotiated Add-Path send direction. This is an
 experimental interoperability feature, not an adopted IETF standard.
 rustbgpd caps what it sends at the peer's advertised limit. Each sendable
 family's own limit applies from the session's first table, and the family's
-initial End-of-RIB follows that table. Limits that differ between families
+initial End-of-RIB follows that table, subject to the existing ORF and
+RT-Constrain cap exceptions. Limits that differ between families
 cause no second table or marker, and a withheld family's limit does not
 affect the others. rustbgpd also applies its own nonzero advertised limit
 locally to retained path identities per
