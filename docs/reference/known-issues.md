@@ -191,6 +191,29 @@ resolved.
     out as one operation per receiver that is not charged against the
     outbound credit, in one RIB turn that grows with the family's table.
 
+- **Bulk unicast input delays an unrelated UPDATE past the 50 ms target at
+  one measured route-server shape.** On main `7d24a5ac3` (untagged, after
+  v0.84.0), the longest wait in each run's bulk window was 115–123 ms over
+  five runs. The project's target is under 50 ms, so this is a miss, not a
+  pass. The range shows each run's worst wait, not a typical one.
+  All five runs used one lab host and the skewed pacing-window workload in
+  the [reload-stall harness](../../bench/scale/reloadstall/README.md): 700
+  route-server clients and a base table of 400,400 IPv4 prefixes in total
+  (not per client), plus the extra prefixes sent as bulk input. The bulk
+  window covers ordinary unicast announcements, their withdrawals and the
+  interval between them. A route-server session outside the 700 sent the
+  unrelated UPDATEs. Each wait ran from just before an UPDATE was sent
+  until another session outside the 700 received it or a newer one.
+  On this path, new prefixes can make in-memory hash tables grow. Growing
+  the index of announcing peers moves all its entries in one step. The
+  selected-route table, and an update group's export-policy denial table
+  when it is hashed, move about 1/16 of their entries per step once split,
+  so those steps also grow with the table. This growth has not been proven
+  to explain the whole wait.
+  There is no known workaround. These results do not cover other client
+  counts, table sizes, address families, hardware or versions. This entry
+  does not cover reloads.
+
 - **A GR helper can keep a deleted RTBH whose prefix still has another
   route until End-of-RIB.** This applies after a planned restart, when a
   receiver that is a Graceful Restart helper flaps while End-of-RIB toward
