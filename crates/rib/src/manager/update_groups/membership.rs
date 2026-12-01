@@ -976,10 +976,13 @@ impl RibManager {
     pub(in crate::manager) fn reload_build_pair(
         &mut self,
         replacements: &[crate::update::PeerExportPolicyReplacement],
-    ) -> Option<(usize, usize)> {
+    ) -> Option<(usize, usize, usize)> {
         use rustbgpd_wire::{Afi, Safi};
 
-        let first = replacements.first()?;
+        let exemplar = replacements
+            .iter()
+            .position(|r| !self.outbound_prefix_limits.contains_key(&r.peer))?;
+        let first = &replacements[exemplar];
         let policy = first.export_policy.as_ref();
         let source = self.grouped_member_of(first.peer)?;
         let group = self.group_ribs.get(&source)?;
@@ -999,9 +1002,14 @@ impl RibManager {
         let mut seen = HashSet::with_capacity(replacements.len());
         for replacement in replacements {
             let peer = replacement.peer;
+            if !seen.insert(peer) {
+                return None;
+            }
+            if self.outbound_prefix_limits.contains_key(&peer) {
+                continue;
+            }
             let families = self.peer_sendable_families.get(&peer)?;
-            if !seen.insert(peer)
-                || self.grouped_member_of(peer) != Some(source)
+            if self.grouped_member_of(peer) != Some(source)
                 || !self.shared_policy_transition_member_ready(peer)
                 || families.len() != 1
                 || !families.iter().all(|&family| {
@@ -1025,7 +1033,7 @@ impl RibManager {
         let dest = self
             .compute_update_group_membership_for_policy(first.peer, policy, None)
             .group_id()?;
-        (!self.group_ribs.contains_key(&dest)).then_some((source, dest))
+        (!self.group_ribs.contains_key(&dest)).then_some((source, dest, exemplar))
     }
 
     pub(in crate::manager) fn reload_group_table(

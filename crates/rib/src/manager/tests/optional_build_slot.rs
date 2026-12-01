@@ -50,6 +50,7 @@ fn prepare(
 ) -> oneshot::Receiver<Result<(), String>> {
     let (reply, response) = oneshot::channel();
     manager.handle_update(RibUpdate::PrepareExportPolicyDestination {
+        preparation: None,
         peer: neighbor(1),
         export_policy: Some(target.clone()),
         reply,

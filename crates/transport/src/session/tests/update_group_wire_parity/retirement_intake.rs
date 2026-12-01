@@ -91,6 +91,7 @@ async fn stage_commit(
     let peers = [A, B].map(PeerId::from_ipv4);
     let (reply, prepared) = oneshot::channel();
     run.send(RibUpdate::PrepareExportPolicyDestination {
+        preparation: None,
         peer: peers[0],
         export_policy: Some(policy(NEW, false)),
         reply,
@@ -101,6 +102,7 @@ async fn stage_commit(
     let (reply, committed) = oneshot::channel();
     run.rib_tx
         .try_send(RibUpdate::ReplacePeerExportPolicies {
+            preparation: None,
             replacements: peers
                 .map(|peer| PeerExportPolicyReplacement {
                     peer,
@@ -127,6 +129,7 @@ async fn exercise(overlap: bool, restore: bool) -> BTreeMap<Ipv4Addr, WireTrace>
     let (reply, mut pending) = oneshot::channel();
     run.rib_tx
         .try_send(RibUpdate::PrepareExportPolicyDestination {
+            preparation: None,
             peer: peers[0],
             export_policy: Some(policy(OLD, false)),
             reply,

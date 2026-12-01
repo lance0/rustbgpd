@@ -287,6 +287,7 @@ fn policy_reload(size: usize) -> Work {
     let work = checkpoints_in(|| {
         let (reply, mut response) = tokio::sync::oneshot::channel();
         manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+            preparation: None,
             replacements: replacements.clone(),
             reply,
         });
@@ -2143,6 +2144,7 @@ fn destination_prestage_churn(size: usize, prepare: bool) -> Work {
         assert_eq!(response.try_recv().unwrap(), Ok(()));
         let (reply, mut response) = oneshot::channel();
         manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+            preparation: None,
             replacements: (0..size)
                 .map(|index| crate::update::PeerExportPolicyReplacement {
                     peer: member(index),

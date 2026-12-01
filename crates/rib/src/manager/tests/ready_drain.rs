@@ -289,6 +289,7 @@ async fn timer_drain_preserves_newly_accepted_policy_transition_fence() {
     manager.outbound_peers.insert(peer, outbound_tx);
     let (reply, mut transition) = oneshot::channel();
     tx.try_send(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: vec![crate::update::PeerExportPolicyReplacement {
             peer,
             export_policy: None,

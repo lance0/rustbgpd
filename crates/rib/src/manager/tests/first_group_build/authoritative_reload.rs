@@ -1,4 +1,5 @@
 //! Cold authoritative replacement: physical actor polls and the synchronous export oracle.
+mod grouped_limit_work;
 mod memo_capacity;
 
 use std::future::{Future, poll_fn};
@@ -669,6 +670,7 @@ fn paced_authoritative_commit_retires_the_old_source_after_reply_in_bounded_page
 fn apply_empty_clean_batch(manager: &mut RibManager) {
     let (reply, mut rx) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: Vec::new(),
         reply,
     });

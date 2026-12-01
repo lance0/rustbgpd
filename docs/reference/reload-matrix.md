@@ -184,6 +184,16 @@ single-owner transaction, its one-cohort-plus-remainder partition, the
 RIB-local atomic commit boundary, and the compensating rollback used across
 session and RIB actors.
 
+When a batched export-policy change or rollback moves a client with an
+outbound prefix limit, that client's resync enforces its own limit. If
+every mover for a destination has a limit, building a new destination
+table can occupy one RIB turn, even when an unlimited client stays in
+the old group. Emptying the old group can also free its table in one
+turn. Either turn can delay updates to other groups. Account for the
+individual resyncs and repeated fleet bookkeeping when planning a
+large change. During startup, each command can also revisit family
+waiters for each client whose summary it captures.
+
 ## `[[neighbors]]`
 
 The diff key is the `(address, interface)` pair. Changing either is

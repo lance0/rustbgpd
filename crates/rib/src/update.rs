@@ -1125,16 +1125,23 @@ impl PeerExportPolicyRestoreReceipt {
 
 /// Result of attempting an optimized export-policy cohort transition.
 ///
-/// A handoff is fail-closed: the RIB has removed every uncommitted destination
+/// A whole-cohort handoff is fail-closed: the RIB has removed every uncommitted destination
 /// and has not changed any peer policy, group membership, counter, or wire
 /// state. The caller must then apply the replacements through one
 /// [`RibUpdate::ReplacePeerExportPoliciesAuthoritatively`] batch (or ordinary
 /// per-peer [`RibUpdate::ReplacePeerExportPolicy`] commands for genuinely
 /// single-peer operations).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExportPolicyCohortOutcome {
     /// The cohort transition committed atomically.
     Committed,
+    /// These registered peers remain unchanged and require individual admission in caller order.
+    CommittedExcept {
+        /// Registered peers that still need the ordinary admission writer.
+        peers: Vec<PeerId>,
+        /// Release this batch's completed preparation after the ordinary walk settles.
+        prepared_batch: Option<std::num::NonZeroU64>,
+    },
     /// The optimized transition was ineligible or became stale before commit.
     RequiresAuthoritativePerPeerApply,
 }
@@ -3827,10 +3834,12 @@ pub enum RibUpdate {
     /// Replace a cohort of peer export policies as one optimized RIB transaction.
     ///
     /// Clean, equivalent grouped-to-grouped unicast members may share one
-    /// transition inventory and exact-probe plan. Every unsupported or
-    /// ambiguous batch returns a wholesale per-peer handoff before its first
-    /// emission.
+    /// transition inventory and exact-probe plan. A partial commit returns the
+    /// limited members that still need individual admission. A precommit
+    /// fallback hands the caller its whole batch.
     ReplacePeerExportPolicies {
+        /// Identity of the optional preparation issued by this transaction.
+        preparation: Option<std::num::NonZeroU64>,
         /// Replacements in caller transaction order.
         replacements: Vec<PeerExportPolicyReplacement>,
         /// Response channel for failure or the committed/per-peer-handoff outcome.
@@ -3933,6 +3942,8 @@ pub enum RibUpdate {
     /// [`RibUpdate::DiscardPreparedExportPolicyDestination`] if its cohort
     /// transaction fails before the transition command is sent.
     PrepareExportPolicyDestination {
+        /// Identity of the optional preparation issued by this transaction.
+        preparation: Option<std::num::NonZeroU64>,
         /// Exemplar cohort member; its peer flags seed the group profile.
         peer: PeerId,
         /// The destination export chain (`None` = permit-all resolved).
@@ -3941,16 +3952,17 @@ pub enum RibUpdate {
         /// reason the preparation was skipped.
         reply: oneshot::Sender<Result<(), String>>,
     },
-    /// Discard a previously prepared, still-unowned destination group after
-    /// the cohort transaction failed before its transition was sent, so an
-    /// orphaned staged table does not keep consuming per-churn staging
-    /// work. A destination that gained members (the transition committed)
-    /// is never removed.
+    /// Release an unused prepared destination when its cohort fails or its
+    /// individual admission walk settles. A scoped release identifies the
+    /// original preparation even if the same group has since been prepared
+    /// again. Occupied groups keep their tables.
     DiscardPreparedExportPolicyDestination {
         /// The exemplar peer passed to the matching prepare.
         peer: PeerId,
         /// The destination export chain passed to the matching prepare.
         export_policy: Option<PolicyChain>,
+        /// Restrict settlement of a partial clean batch to its own completed preparation.
+        prepared_batch: Option<std::num::NonZeroU64>,
     },
     /// Re-evaluate installed export policies after their shared dataset
     /// contents change. Each affected group is staged once, then its members

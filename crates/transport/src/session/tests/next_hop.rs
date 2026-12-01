@@ -4433,6 +4433,7 @@ async fn action_only_replacement_frames(
             session
                 .rib_tx
                 .send(RibUpdate::ReplacePeerExportPolicies {
+                    preparation: None,
                     replacements: replacements(),
                     reply,
                 })

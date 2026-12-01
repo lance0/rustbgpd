@@ -508,9 +508,14 @@ pub(super) struct SelectionDeferral {
 
 impl SelectionDeferral {
     fn blocking_waiters(gate: &FamilyGate) -> usize {
+        #[cfg(test)]
+        super::grouped_move_work::count("waiter scans", 1);
         gate.waiters
             .values()
             .filter(|state| {
+                #[cfg(test)]
+                super::grouped_move_work::count("waiter entries visited", 1);
+
                 matches!(
                     state,
                     WaiterState::UnclassifiedSession { .. }
@@ -716,6 +721,9 @@ impl SelectionDeferral {
                 .unwrap_or(u64::MAX);
         let mut rows = Vec::with_capacity(self.active.len() + self.released.len());
         for (&(afi, safi), gate) in &self.active {
+            #[cfg(test)]
+            super::grouped_move_work::count("active peer-key lookups", 1);
+
             let (waiter_state, waiter_session_id) = gate
                 .waiters
                 .get(&peer)
@@ -733,6 +741,9 @@ impl SelectionDeferral {
             });
         }
         for (&(afi, safi), released) in &self.released {
+            #[cfg(test)]
+            super::grouped_move_work::count("released peer-key lookups", 1);
+
             let (waiter_state, waiter_session_id) = released
                 .waiters
                 .get(&peer)

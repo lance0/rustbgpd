@@ -182,6 +182,7 @@ pub(super) async fn prepare(
         let (reply, result) = oneshot::channel();
         primary
             .send(RibUpdate::PrepareExportPolicyDestination {
+                preparation: None,
                 peer: exemplar,
                 export_policy: Some(tagged(target)),
                 reply,
@@ -208,6 +209,7 @@ pub(super) async fn replace(
         let (reply, result) = oneshot::channel();
         primary
             .send(RibUpdate::ReplacePeerExportPolicies {
+                preparation: None,
                 replacements,
                 reply,
             })
@@ -446,3 +448,5 @@ async fn dirty_prestaged_held_multi_key_histories_match_authoritative() {
         "wire attribute bytes and withdrawals in order per prefix and receiver"
     );
 }
+
+mod limited_clean_wire;

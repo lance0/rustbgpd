@@ -188,6 +188,7 @@ async fn content_equal_policy_fanout_skips_unaffected_peers() {
                 RibUpdate::ReplacePeerExportPolicies {
                     replacements,
                     reply,
+                    ..
                 } => {
                     for replacement in replacements {
                         if replacement.peer == a {
@@ -305,6 +306,7 @@ async fn export_only_snapshot_uses_one_batched_rib_commit_and_preserves_priors()
                 RibUpdate::ReplacePeerExportPolicies {
                     replacements,
                     reply,
+                    ..
                 } => {
                     assert_eq!(replacements.len(), peers.len());
                     batch_count.fetch_add(1, Ordering::SeqCst);
@@ -456,6 +458,7 @@ async fn export_only_snapshot_selects_largest_local_policy_pair() {
                 RibUpdate::ReplacePeerExportPolicies {
                     replacements,
                     reply,
+                    ..
                 } => {
                     batches.push(
                         replacements
@@ -690,6 +693,7 @@ async fn export_only_snapshot_partitions_first_eligible_cohort_and_stable_remain
                 RibUpdate::ReplacePeerExportPolicies {
                     replacements,
                     reply,
+                    ..
                 } => {
                     batches.push(
                         replacements
@@ -1737,6 +1741,7 @@ async fn export_only_snapshot_reasserts_prior_import_after_remainder_ack_loss() 
                 RibUpdate::ReplacePeerExportPolicies {
                     replacements,
                     reply,
+                    ..
                 } => {
                     batches.push(
                         replacements
@@ -1901,6 +1906,7 @@ async fn authoritative_remainder_batches_each_shared_export_pair() {
                 RibUpdate::ReplacePeerExportPolicies {
                     replacements,
                     reply,
+                    ..
                 } => {
                     commands.push(("cohort", addrs(&replacements)));
                     let _ = reply.send(Ok(rustbgpd_rib::ExportPolicyCohortOutcome::Committed));
@@ -2645,6 +2651,7 @@ async fn timed_remainder_pair_batches(
                 RibUpdate::ReplacePeerExportPolicies {
                     replacements,
                     reply,
+                    ..
                 } => {
                     commands.push(("cohort", replacement_addrs(&replacements), at));
                     let _ = reply.send(Ok(rustbgpd_rib::ExportPolicyCohortOutcome::Committed));
@@ -3897,6 +3904,7 @@ async fn unit_route_refreshes_do_not_spend_the_next_units_stall_timeout() {
                 RibUpdate::ReplacePeerExportPolicies {
                     replacements,
                     reply,
+                    ..
                 } => {
                     commands.push(("cohort", replacements.len(), at));
                     let _ = reply.send(Ok(rustbgpd_rib::ExportPolicyCohortOutcome::Committed));

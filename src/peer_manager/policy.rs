@@ -3,6 +3,7 @@ use rustbgpd_rib::PeerId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use rustbgpd_api::peer_types::{
@@ -199,6 +200,13 @@ struct PolicySnapshotPhaseTimings {
     convergence_check_us: u64,
     refresh_count: usize,
     authoritative_fallback: bool,
+}
+
+fn next_preparation_id() -> Option<std::num::NonZeroU64> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .ok()
+        .and_then(std::num::NonZeroU64::new)
 }
 
 fn elapsed_us(started: Instant) -> u64 {
@@ -2584,7 +2592,12 @@ impl PeerManager {
             .peers
             .get(&peer_keys[0])
             .is_some_and(|managed| managed.transport_config.per_client_best);
-        let prestaged = if prestage_excluded {
+        let preparation = if prestage_excluded {
+            None
+        } else {
+            next_preparation_id()
+        };
+        let prestaged = if preparation.is_none() {
             false
         } else {
             let (reply_tx, reply_rx) = oneshot::channel();
@@ -2594,6 +2607,7 @@ impl PeerManager {
             let round_trip = async move {
                 if rib_tx
                     .send(RibUpdate::PrepareExportPolicyDestination {
+                        preparation,
                         peer,
                         export_policy,
                         reply: reply_tx,
@@ -2674,7 +2688,8 @@ impl PeerManager {
                     .await;
                 if let Err(error) = import_result {
                     if prestaged {
-                        self.discard_prepared_export_destination(targets[0]).await;
+                        self.discard_prepared_export_destination(targets[0], None)
+                            .await;
                     }
                     // The session refused the change outright: nothing was
                     // installed, so no retry intent is owed and the unwind
@@ -2751,7 +2766,8 @@ impl PeerManager {
             };
             if let Err(error) = apply_result {
                 if prestaged {
-                    self.discard_prepared_export_destination(targets[0]).await;
+                    self.discard_prepared_export_destination(targets[0], None)
+                        .await;
                 }
                 // A failed session command is not proof that the session kept
                 // its prior chain (the reply may fail after a partial local
@@ -2974,6 +2990,7 @@ impl PeerManager {
         let send_result = self
             .send_rib_update(
                 RibUpdate::ReplacePeerExportPolicies {
+                    preparation: preparation.filter(|_| prestaged),
                     replacements: replacements.clone(),
                     reply: reply_tx,
                 },
@@ -2992,8 +3009,30 @@ impl PeerManager {
         {
             b.acknowledged(&self.metrics, stamp, "clean");
         }
+        let mut discard_on_failure = prestaged;
         let rib_result = match cohort_result {
             Ok(ExportPolicyCohortOutcome::Committed) => Ok(()),
+            Ok(ExportPolicyCohortOutcome::CommittedExcept {
+                peers,
+                prepared_batch,
+            }) => {
+                discard_on_failure = false;
+                self.operator_read_seam = super::OperatorReadSeam::CommitBatches;
+                let outcome = self
+                    .walk_paced_export_policies(
+                        &peer_keys,
+                        &replacements,
+                        &peers,
+                        &mut LazyRibBudget::default(),
+                        context.operator_reads,
+                    )
+                    .await;
+                if let Some(batch) = prepared_batch {
+                    self.discard_prepared_export_destination(targets[0], Some(batch))
+                        .await;
+                }
+                outcome
+            }
             Ok(ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply) => {
                 phase_timings.authoritative_fallback = true;
                 // A fallback that never reached the transition's staging
@@ -3002,7 +3041,8 @@ impl PeerManager {
                 // ordinary join path (memberless-only removal, so this is a
                 // no-op whenever the group is actually in use).
                 if prestaged {
-                    self.discard_prepared_export_destination(targets[0]).await;
+                    self.discard_prepared_export_destination(targets[0], None)
+                        .await;
                 }
                 // The cohort's own budget: the remainder walk anchors the
                 // forward budget at its first command, so it is not charged
@@ -3019,8 +3059,9 @@ impl PeerManager {
         };
         phase_timings.cohort_rib_transition_us = elapsed_us(rib_transition_started);
         if let Err(error) = rib_result {
-            if prestaged {
-                self.discard_prepared_export_destination(targets[0]).await;
+            if let Some(id) = preparation.filter(|_| discard_on_failure) {
+                self.discard_prepared_export_destination(targets[0], Some(id))
+                    .await;
             }
             let rollback = self
                 .restore_resolved_policies(captured, context, require_clean_convergence)
@@ -3286,25 +3327,30 @@ impl PeerManager {
         })
     }
 
-    /// Fire-and-forget cleanup of a prepared clean-transition destination
-    /// after the cohort failed before its transition committed. The RIB only
-    /// removes a memberless group, so a race with a committed transition is
-    /// harmless — callers still restrict this to pre-commit failure paths.
-    /// Reads stay queued while a full RIB lane holds the send: the cohort's
-    /// transition did not commit, and the caller is unwinding it or falling
-    /// back to per-peer applies.
-    async fn discard_prepared_export_destination(&mut self, target: &ResolvedPeerPolicy) {
-        let _ = self
-            .send_rib_update(
-                RibUpdate::DiscardPreparedExportPolicyDestination {
-                    peer: self.rib_peer_of(&PeerKey::new(target.address, target.interface.clone())),
-                    export_policy: target.export_policy.clone(),
-                },
-                OperatorReadAdmission::Fenced {
-                    reason: "the cohort transition did not commit",
-                },
-            )
-            .await;
+    /// An ordinary handoff releases its completed preparation through the
+    /// existing deferred RIB queue, even if the primary mailbox is full.
+    async fn discard_prepared_export_destination(
+        &mut self,
+        target: &ResolvedPeerPolicy,
+        prepared_batch: Option<std::num::NonZeroU64>,
+    ) {
+        let update = RibUpdate::DiscardPreparedExportPolicyDestination {
+            peer: self.rib_peer_of(&PeerKey::new(target.address, target.interface.clone())),
+            export_policy: target.export_policy.clone(),
+            prepared_batch,
+        };
+        if prepared_batch.is_some() {
+            let _ = self.defer_rib_update(None, update);
+        } else {
+            let _ = self
+                .send_rib_update(
+                    update,
+                    OperatorReadAdmission::Fenced {
+                        reason: "the cohort transition did not commit",
+                    },
+                )
+                .await;
+        }
     }
 
     /// Await the cohort RIB reply while admitting the dedicated read-only

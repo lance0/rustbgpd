@@ -2216,6 +2216,7 @@ async fn a_parked_general_mutation_waits_for_the_last_captured_primary_and_its_e
     let (reply, mut applied) = oneshot::channel();
     general
         .try_send(RibUpdate::ReplacePeerExportPolicies {
+            preparation: None,
             replacements: vec![],
             reply,
         })

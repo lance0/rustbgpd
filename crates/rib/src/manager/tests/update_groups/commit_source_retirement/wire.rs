@@ -64,6 +64,7 @@ async fn routes_pass_an_optional_prepare_and_follow_an_effective_policy_on_eithe
             &general,
             !restore,
             RibUpdate::PrepareExportPolicyDestination {
+                preparation: None,
                 peer: peers[0],
                 export_policy: Some(one_prefix_chain(0xFDE8_2101)),
                 reply,

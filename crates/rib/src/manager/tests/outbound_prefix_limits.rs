@@ -314,7 +314,7 @@ fn explain_export(
     response.try_recv().unwrap().unwrap()
 }
 
-fn advertised_prefixes(manager: &mut RibManager, peer: PeerId) -> HashSet<Prefix> {
+pub(super) fn advertised_prefixes(manager: &mut RibManager, peer: PeerId) -> HashSet<Prefix> {
     let (reply, mut response) = oneshot::channel();
     manager.handle_query_routes_page_versioned(
         crate::update::RouteQueryScope::Advertised { peer },
