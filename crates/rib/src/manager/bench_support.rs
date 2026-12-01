@@ -2583,7 +2583,7 @@ impl RibManager {
                 orr_vantage: None,
                 per_client_best: false,
                 interpret_rfc1997: true,
-                add_path_send_families: vec![(Afi::Ipv4, Safi::Unicast)],
+                add_path_send_families: vec![((Afi::Ipv4, Safi::Unicast), send_max)],
                 add_path_send_max: send_max,
                 negotiated_orf_recv: Vec::new(),
                 negotiated_llgr_families: Vec::new(),

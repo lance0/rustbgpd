@@ -199,8 +199,8 @@ enum Next {
     Authoritative,
 }
 
-// The OPEN metadata, PeerUp and Add-Path limits in the order emitted by PeerSession.
-fn reconnect_registration(peer: PeerId, session_id: u64, up: RibUpdate) -> [RibUpdate; 10] {
+// The OPEN metadata and PeerUp in the order emitted by PeerSession.
+fn reconnect_registration(peer: PeerId, session_id: u64, up: RibUpdate) -> [RibUpdate; 9] {
     let encoder = super::super::exportability::MockExactExportEncoder::accepting(1);
     [
         RibUpdate::SetPeerExportContext {
@@ -258,11 +258,6 @@ fn reconnect_registration(peer: PeerId, session_id: u64, up: RibUpdate) -> [RibU
             )],
         },
         up,
-        RibUpdate::PeerAddPathLimits {
-            peer,
-            session_id,
-            limits: vec![],
-        },
     ]
 }
 

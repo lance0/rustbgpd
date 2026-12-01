@@ -2579,7 +2579,7 @@ async fn hot_applied_ipv6_next_hop_unlocks_only_a_withheld_family() {
 }
 
 /// A withheld family that negotiated Add-Path send carries its effective
-/// send limit, as `PeerAddPathLimits` would have at establishment.
+/// send limit, as `PeerUp` would have at establishment.
 #[tokio::test]
 async fn hot_applied_ipv6_next_hop_carries_the_add_path_send_limit() {
     let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
@@ -3886,7 +3886,7 @@ async fn check_mpls_set_next_hop_keeps_link_local(safi: Safi, add_path: bool) {
                 orr_vantage: None,
                 per_client_best: false,
                 interpret_rfc1997: true,
-                add_path_send_families: add_path_families.clone(),
+                add_path_send_families: add_path_families.iter().map(|&f| (f, 1)).collect(),
                 add_path_send_max: u32::from(add_path),
                 negotiated_orf_recv: vec![],
                 negotiated_llgr_families: vec![],

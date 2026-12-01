@@ -2809,9 +2809,10 @@ If both are enabled, `Both` is advertised.
 draft-abraitis-idr-addpath-paths-limit-04). rustbgpd advertises the value only
 for families where Add-Path receive is enabled. A remote Paths-Limit tuple caps
 the corresponding outbound Add-Path family at the smaller of `send_max` and
-the peer's value; it does not affect other families. Every family Add-Path
-receive is advertised for (IPv4/IPv6 unicast, VPNv4/VPNv6 and IPv4/IPv6
-labeled unicast) also gets `receive_max` applied locally to the path IDs
+the peer's value; it does not affect other families. Each cap applies from
+the session's first table, before that family's initial End-of-RIB. Every
+family Add-Path receive is advertised for (IPv4/IPv6 unicast, VPNv4/VPNv6
+and IPv4/IPv6 labeled unicast) also gets `receive_max` applied locally to the path IDs
 retained per prefix (per RD + prefix for VPN). Accepted IDs count; for
 unicast, rejected IDs also count when `max_prefixes_received_ipv4_unicast` or
 `max_prefixes_received_ipv6_unicast` enables received identity tracking for

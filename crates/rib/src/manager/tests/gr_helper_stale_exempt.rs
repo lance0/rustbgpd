@@ -136,7 +136,7 @@ fn register_with(
         }
         if add_path {
             *per_client_best = true;
-            *add_path_send_families = vec![FAMILY];
+            *add_path_send_families = add_path_limits([FAMILY], 2);
             *add_path_send_max = 2;
         }
     }

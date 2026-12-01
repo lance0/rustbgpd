@@ -3024,10 +3024,12 @@ pub enum RibUpdate {
         /// carrying either community are suppressed at staging. Resolved
         /// in config (default `!route_server_client`).
         interpret_rfc1997: bool,
-        /// Families for which this peer negotiated Add-Path Send/Both.
-        /// Multi-path export is only enabled for these families.
-        add_path_send_families: Vec<(Afi, Safi)>,
-        /// Maximum paths per prefix to send via Add-Path (0 = single-best only).
+        /// Sendable families for which this peer negotiated Add-Path
+        /// Send/Both, each with its effective send limit after applying the
+        /// peer's Paths-Limit. Multi-path export is only enabled for these
+        /// families.
+        add_path_send_families: Vec<((Afi, Safi), u32)>,
+        /// Lowest limit in `add_path_send_families` (0 = single-best only).
         add_path_send_max: u32,
         /// Families for which the peer negotiated sending us Address-Prefix ORF
         /// entries (RFC 5291/5292). Initial advertisement for these families is
@@ -3040,15 +3042,6 @@ pub enum RibUpdate {
         /// §4.6 `NO_EXPORT` + `LOCAL_PREF`-0 form instead, applied in
         /// transport.
         negotiated_llgr_families: Vec<(Afi, Safi)>,
-    },
-    /// Family-local effective Add-Path caps after applying peer Paths-Limit.
-    PeerAddPathLimits {
-        /// Peer address.
-        peer: PeerId,
-        /// Transport session identity; stale sessions are ignored.
-        session_id: u64,
-        /// Effective limit per negotiated Add-Path send family.
-        limits: Vec<((Afi, Safi), u32)>,
     },
     /// A negotiated family that the session withheld from `PeerUp`'s
     /// `sendable_families` became exportable mid-session, e.g. eBGP IPv6
@@ -3063,7 +3056,7 @@ pub enum RibUpdate {
         /// The family to start exporting.
         family: (Afi, Safi),
         /// Effective Add-Path send limit when Add-Path send was negotiated
-        /// for `family`, as `PeerAddPathLimits` would have carried it.
+        /// for `family`, as `PeerUp` would have carried it.
         add_path_send_limit: Option<u32>,
     },
     /// Peer pushed Address-Prefix ORF entries via ROUTE-REFRESH (RFC 5291).
@@ -4716,7 +4709,6 @@ impl RibUpdate {
             | Self::RtcRoutesReceived { peer, .. }
             | Self::PeerDown { peer, .. }
             | Self::PeerUp { peer, .. }
-            | Self::PeerAddPathLimits { peer, .. }
             | Self::PeerFamilySendable { peer, .. }
             | Self::PeerOrfUpdate { peer, .. }
             | Self::PeerSlowState { peer, .. }
@@ -4771,8 +4763,7 @@ impl RibUpdate {
             | Self::ReleasePeer { .. }
             | Self::RebindPeer { .. }
             | Self::PeerGracefulRestart { .. } => RibActorTurnKind::PeerLifecycle,
-            Self::PeerAddPathLimits { .. }
-            | Self::PeerFamilySendable { .. }
+            Self::PeerFamilySendable { .. }
             | Self::PeerOrfUpdate { .. }
             | Self::PeerSlowState { .. }
             | Self::SetPeerSessionExportPolicy { .. }

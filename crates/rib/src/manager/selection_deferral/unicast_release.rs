@@ -207,8 +207,8 @@ impl RibManager {
         for (index, afi) in [Afi::Ipv4, Afi::Ipv6].into_iter().enumerate() {
             let family = (afi, Safi::Unicast);
             if self.late_release_join_pending(peer, family) {
-                // An existing session can repeat its initial dump on a Paths-Limit
-                // change. Its earlier obligation survives a refusal of this one.
+                // A repeated initial dump keeps its earlier obligation, so a
+                // refusal of this one cannot drop it.
                 pending = true;
             } else if self.owed_release_open(family)
                 && self

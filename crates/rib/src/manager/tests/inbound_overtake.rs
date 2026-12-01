@@ -1718,39 +1718,53 @@ async fn an_update_behind_a_live_family_unlock_follows_its_end_of_rib() {
     assert_eq!(sequences[0], sequences[1]);
 }
 
-/// Every session sends `PeerAddPathLimits` right after its `PeerUp`. With
-/// no Paths-Limit entry it changes nothing a receiver is sent, so a small
-/// UPDATE passes it even though its session is registered or about to be;
-/// with an entry it can resend that session's table, and keeps FIFO.
+/// An Add-Path session's `PeerUp` carries its limits, so it is passed like
+/// any other session's: an UPDATE passes it only on prefixes its table does
+/// not hold, and never from its own session.
 #[tokio::test(start_paused = true)]
-async fn an_empty_paths_limit_message_is_passed_and_one_with_entries_is_not() {
-    let joiner = peer_v4(source(1));
-    let limits = |limits: Vec<((Afi, Safi), u32)>| RibUpdate::PeerAddPathLimits {
-        peer: joiner,
-        session_id: STAGED,
-        limits,
+async fn an_add_path_peer_up_is_passed_except_by_its_own_session_or_prefixes() {
+    const HELD: u32 = 500_000;
+    let add_path_up = |peer: Ipv4Addr| {
+        let mut up = registering_peer_up(peer_v4(peer), STAGED);
+        let RibUpdate::PeerUp {
+            sendable_families,
+            add_path_send_families,
+            add_path_send_max,
+            ..
+        } = &mut up
+        else {
+            unreachable!()
+        };
+        *sendable_families = dual_stack_sendable();
+        *add_path_send_families = vec![
+            ((Afi::Ipv4, Safi::Unicast), 4),
+            ((Afi::Ipv6, Safi::Unicast), 2),
+        ];
+        *add_path_send_max = 2;
+        up
     };
-    let (tx, manager, log) = fleet(2, 8);
-    let queue = vec![
-        rows(source(0), 0, MEMBER_ROWS),
-        registering_peer_up(joiner, STAGED),
-        limits(Vec::new()),
-        rows(OTHER, 900_000, 1),
-    ];
-    let (manager, order) = Box::pin(run(tx, manager, &log, queue)).await;
-    assert_eq!(position(&order, 1), 0, "{order:?}");
-    assert_eq!(overtakes(&manager), [("receive".to_owned(), 1.0)]);
-
-    Box::pin(assert_fifo(
-        "Paths-Limit entries behind their PeerUp",
-        vec![
+    for (case, joiner, last, passes) in [
+        ("unrelated prefix", source(1), 900_000, true),
+        ("prefix in the joiner's table", source(1), HELD, false),
+        ("own session", OTHER, 900_000, false),
+    ] {
+        let (tx, mut manager, log) = fleet(2, 8);
+        manager.handle_update(rows(source(1), HELD, 1));
+        drain_route_chunks(&mut manager);
+        let queue = vec![
             rows(source(0), 0, MEMBER_ROWS),
-            registering_peer_up(joiner, STAGED),
-            limits(vec![((Afi::Ipv4, Safi::Unicast), 4)]),
-        ],
-        rows(OTHER, 900_000, 1),
-    ))
-    .await;
+            add_path_up(joiner),
+            rows(OTHER, last, 1),
+        ];
+        let (manager, order) = Box::pin(run(tx, manager, &log, queue)).await;
+        let (at, passed): (usize, &[(String, f64)]) = if passes {
+            (0, &[("receive".to_owned(), 1.0)])
+        } else {
+            (2, &[])
+        };
+        assert_eq!(position(&order, 1), at, "{case}: {order:?}");
+        assert_eq!(overtakes(&manager), passed, "{case}");
+    }
 }
 
 /// The window an overtaken UPDATE opens takes in one queued table, the

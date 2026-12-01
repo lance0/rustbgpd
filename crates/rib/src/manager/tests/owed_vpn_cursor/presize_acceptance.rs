@@ -223,7 +223,7 @@ fn peer_up_with(
     {
         *policy = export_policy;
         if add_path != 0 {
-            *add_path_send_families = families.to_vec();
+            *add_path_send_families = add_path_limits(families.to_vec(), add_path);
         }
         *add_path_send_max = add_path;
     }

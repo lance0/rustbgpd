@@ -217,7 +217,7 @@ impl Receiver {
                 per_client_best: false,
                 interpret_rfc1997: true,
                 add_path_send_families: if scenario.add_path {
-                    vec![(Afi::Ipv4, Safi::Unicast)]
+                    vec![((Afi::Ipv4, Safi::Unicast), 2)]
                 } else {
                     vec![]
                 },

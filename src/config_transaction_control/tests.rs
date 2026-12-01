@@ -10794,7 +10794,7 @@ async fn config_transaction_plan_matches_real_post_apply_heterogeneous_update_gr
             peer_manager.install_established_policy_test_peer(neighbor.clone(), session_id),
         );
         // Production PeerUp negotiated-state fixture; wire OPEN is out of scope.
-        let add_path = (index == 4).then_some(vec![(Afi::Ipv4, Safi::Unicast)]);
+        let add_path = (index == 4).then_some(vec![((Afi::Ipv4, Safi::Unicast), 4)]);
         rib_tx
             .send(rustbgpd_rib::RibUpdate::PeerUp {
                 supersedes: None,

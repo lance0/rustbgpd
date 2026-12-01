@@ -472,7 +472,7 @@ fn target_with_policy(
         *per_client_best = mode != 2;
         *sendable_families = vec![FAMILY];
         if mode == 2 {
-            *add_path_send_families = vec![FAMILY];
+            *add_path_send_families = add_path_limits([FAMILY], 4);
             *add_path_send_max = 4;
         }
     }
@@ -1206,7 +1206,7 @@ fn held_add_path_prefix_keeps_capacity_until_its_last_actual_path_leaves() {
     } = &mut registration
     {
         *per_client_best = true;
-        *add_path_send_families = vec![FAMILY];
+        *add_path_send_families = add_path_limits([FAMILY], 2);
         *add_path_send_max = 2;
     }
     manager.handle_update(registration);
@@ -2281,7 +2281,7 @@ fn assert_late_waiter_private_counts(ipv6: bool, refuse_capture: bool, fresh_cha
         {
             *sendable_families = vec![family];
             *per_client_best = true;
-            *add_path_send_families = vec![family];
+            *add_path_send_families = add_path_limits([family], 2);
             *add_path_send_max = 2;
         }
         up
@@ -2727,7 +2727,7 @@ fn late_waiter_private_refused_capture_keeps_known_capacity_and_recovers_intent(
         {
             *sendable_families = vec![family];
             *per_client_best = true;
-            *add_path_send_families = vec![family];
+            *add_path_send_families = add_path_limits([family], 2);
             *add_path_send_max = 2;
         }
         up
@@ -2979,7 +2979,7 @@ fn assert_refused_proof_rtbh_replacement(add_path: bool, held_counts: bool) {
             *sendable_families = vec![FAMILY];
             if add_path {
                 *per_client_best = true;
-                *add_path_send_families = vec![FAMILY];
+                *add_path_send_families = add_path_limits([FAMILY], 2);
                 *add_path_send_max = 2;
             }
         }

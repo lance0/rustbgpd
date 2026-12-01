@@ -1220,7 +1220,7 @@ async fn add_path_peer_up_with_encoder(
         is_ebgp: true,
         route_reflector_client: false,
         orr_vantage: None,
-        add_path_send_families: ipv4_sendable(),
+        add_path_send_families: add_path_limits(ipv4_sendable(), send_max),
         add_path_send_max: send_max,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),

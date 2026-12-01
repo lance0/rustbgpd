@@ -410,9 +410,11 @@ async fn seed_three_dual_stack_candidates(
     (v4, v6)
 }
 
+/// Add-Path for IPv4 and IPv6 unicast at `limits`, in that order.
 fn dual_stack_add_path_peer_up(
     peer: PeerId,
     session_id: u64,
+    limits: [u32; 2],
     outbound_tx: mpsc::Sender<OutboundRouteUpdate>,
 ) -> RibUpdate {
     RibUpdate::PeerUp {
@@ -429,8 +431,8 @@ fn dual_stack_add_path_peer_up(
         orr_vantage: None,
         per_client_best: false,
         interpret_rfc1997: true,
-        add_path_send_families: dual_stack_sendable(),
-        add_path_send_max: 1,
+        add_path_send_families: dual_stack_sendable().into_iter().zip(limits).collect(),
+        add_path_send_max: limits[0].min(limits[1]),
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     }
@@ -464,7 +466,7 @@ fn path_count(state: &HashMap<(Prefix, u32), Route>, prefix: Prefix) -> usize {
         .count()
 }
 
-/// Restoring the `outbound_session_ids`-only acceptance guard makes the IPv6
+/// Starting the session's record without its exact limits makes the IPv6
 /// assertion red: the deferred first dump falls back to the scalar limit.
 #[tokio::test]
 async fn deferred_registration_stages_current_session_paths_limit() {
@@ -476,17 +478,8 @@ async fn deferred_registration_stages_current_session_paths_limit() {
     let peer = PeerId::from_addr("192.0.2.70".parse().unwrap());
     let (out_tx, mut out_rx) = mpsc::channel(32);
 
-    tx.try_send(dual_stack_add_path_peer_up(peer, 7, out_tx))
+    tx.try_send(dual_stack_add_path_peer_up(peer, 7, [1, 2], out_tx))
         .unwrap();
-    tx.try_send(RibUpdate::PeerAddPathLimits {
-        peer,
-        session_id: 7,
-        limits: vec![
-            ((Afi::Ipv4, Safi::Unicast), 1),
-            ((Afi::Ipv6, Safi::Unicast), 2),
-        ],
-    })
-    .unwrap();
 
     let initial = receive_dual_stack_dump(&mut out_rx).await;
     assert_eq!(path_count(&initial, Prefix::V4(v4)), 1);
@@ -499,8 +492,7 @@ async fn deferred_registration_stages_current_session_paths_limit() {
     handle.await.unwrap();
 }
 
-/// Weakening newest-record ownership to ignore session identity makes the
-/// IPv6 assertions red: a superseded session stages its limit into the winner.
+/// Deferred registration must use the newest session's IPv6 limit.
 #[tokio::test]
 async fn deferred_registration_rejects_superseded_session_paths_limit() {
     let (tx, rx) = mpsc::channel(64);
@@ -512,25 +504,10 @@ async fn deferred_registration_rejects_superseded_session_paths_limit() {
     let (old_tx, mut old_rx) = mpsc::channel(32);
     let (new_tx, mut new_rx) = mpsc::channel(32);
 
-    tx.try_send(dual_stack_add_path_peer_up(peer, 7, old_tx))
+    tx.try_send(dual_stack_add_path_peer_up(peer, 7, [1, 2], old_tx))
         .unwrap();
-    tx.try_send(dual_stack_add_path_peer_up(peer, 8, new_tx))
+    tx.try_send(dual_stack_add_path_peer_up(peer, 8, [1, 1], new_tx))
         .unwrap();
-    tx.try_send(RibUpdate::PeerAddPathLimits {
-        peer,
-        session_id: 8,
-        limits: vec![
-            ((Afi::Ipv4, Safi::Unicast), 1),
-            ((Afi::Ipv6, Safi::Unicast), 1),
-        ],
-    })
-    .unwrap();
-    tx.try_send(RibUpdate::PeerAddPathLimits {
-        peer,
-        session_id: 7,
-        limits: vec![((Afi::Ipv6, Safi::Unicast), 2)],
-    })
-    .unwrap();
 
     let initial = receive_dual_stack_dump(&mut new_rx).await;
     assert_eq!(path_count(&initial, Prefix::V4(v4)), 1);
@@ -1572,7 +1549,7 @@ fn assert_one_dual_stack_eor(out_rx: &mut mpsc::Receiver<OutboundRouteUpdate>) {
     let update = out_rx
         .try_recv()
         .map(delivered)
-        .expect("effective limit change triggers one resync");
+        .expect("registration sends its markers");
     assert!(update.announce.is_empty());
     assert_eq!(update.unicast_withdrawals().count(), 0);
     assert_eq!(
@@ -1584,154 +1561,12 @@ fn assert_one_dual_stack_eor(out_rx: &mut mpsc::Receiver<OutboundRouteUpdate>) {
             out_rx.try_recv().map(delivered),
             Err(mpsc::error::TryRecvError::Empty)
         ),
-        "effective limit change must trigger exactly one resync"
+        "registration must send its markers exactly once"
     );
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one lifecycle pins stale, idempotent, changed, and reverted family-limit updates"
-)]
-fn paths_limit_updates_resync_only_for_effective_unicast_changes() {
-    let (_tx, rx) = mpsc::channel(1);
-    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
-    let peer = PeerId::from_addr("192.0.2.1".parse().unwrap());
-    let (out_tx, mut out_rx) = mpsc::channel(16);
-    let v4 = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24));
-    let v6 = Prefix::V6(Ipv6Prefix::new("2001:db8::".parse().unwrap(), 32));
-
-    manager.handle_update(RibUpdate::PeerUp {
-        supersedes: None,
-        peer,
-        session_id: 7,
-        peer_asn: 65100,
-        peer_router_id: Ipv4Addr::UNSPECIFIED,
-        outbound_tx: out_tx,
-        export_policy: None,
-        sendable_families: dual_stack_sendable(),
-        is_ebgp: true,
-        route_reflector_client: false,
-        orr_vantage: None,
-        per_client_best: false,
-        interpret_rfc1997: true,
-        add_path_send_families: dual_stack_sendable(),
-        add_path_send_max: 8,
-        negotiated_orf_recv: vec![],
-        negotiated_llgr_families: vec![],
-    });
-    assert_one_dual_stack_eor(&mut out_rx);
-
-    // A stale session must neither alter stored limits nor trigger a resync.
-    manager.handle_update(RibUpdate::PeerAddPathLimits {
-        peer,
-        session_id: 6,
-        limits: vec![((Afi::Ipv4, Safi::Unicast), 1)],
-    });
-    assert!(!manager.peer_add_path_send_limits.contains_key(&peer));
-    assert!(matches!(
-        out_rx.try_recv().map(delivered),
-        Err(mpsc::error::TryRecvError::Empty)
-    ));
-
-    // Explicit scalar-equivalent limits are stored but do not change the
-    // effective caps, so the PeerUp EoR is not repeated.
-    manager.handle_update(RibUpdate::PeerAddPathLimits {
-        peer,
-        session_id: 7,
-        limits: vec![
-            ((Afi::Ipv4, Safi::Unicast), 8),
-            ((Afi::Ipv6, Safi::Unicast), 8),
-        ],
-    });
-    assert_eq!(manager.add_path_send_max_for_prefix(peer, &v4), 8);
-    assert_eq!(manager.add_path_send_max_for_prefix(peer, &v6), 8);
-    assert!(matches!(
-        out_rx.try_recv().map(delivered),
-        Err(mpsc::error::TryRecvError::Empty)
-    ));
-
-    // An empty exact map also means scalar fallback for every negotiated
-    // send family and remains idempotent while replacing the stored map.
-    manager.handle_update(RibUpdate::PeerAddPathLimits {
-        peer,
-        session_id: 7,
-        limits: vec![],
-    });
-    assert!(
-        manager
-            .peer_add_path_send_limits
-            .get(&peer)
-            .is_some_and(HashMap::is_empty)
-    );
-    assert_eq!(manager.add_path_send_max_for_prefix(peer, &v4), 8);
-    assert_eq!(manager.add_path_send_max_for_prefix(peer, &v6), 8);
-    assert!(matches!(
-        out_rx.try_recv().map(delivered),
-        Err(mpsc::error::TryRecvError::Empty)
-    ));
-
-    // A family divergence installs the exact map and performs one resync.
-    manager.handle_update(RibUpdate::PeerAddPathLimits {
-        peer,
-        session_id: 7,
-        limits: vec![
-            ((Afi::Ipv4, Safi::Unicast), 2),
-            ((Afi::Ipv6, Safi::Unicast), 5),
-        ],
-    });
-    assert_one_dual_stack_eor(&mut out_rx);
-    assert_eq!(manager.add_path_send_max_for_prefix(peer, &v4), 2);
-    assert_eq!(manager.add_path_send_max_for_prefix(peer, &v6), 5);
-
-    // An identical retransmission replaces the map without another resync.
-    manager.handle_update(RibUpdate::PeerAddPathLimits {
-        peer,
-        session_id: 7,
-        limits: vec![
-            ((Afi::Ipv4, Safi::Unicast), 2),
-            ((Afi::Ipv6, Safi::Unicast), 5),
-        ],
-    });
-    assert!(matches!(
-        out_rx.try_recv().map(delivered),
-        Err(mpsc::error::TryRecvError::Empty)
-    ));
-
-    // Synthetic differing same-session maps pin the comparison and storage
-    // guard only; production emits one immutable map per negotiation. Each
-    // effective change still requests exactly one replay, and reverting an
-    // override restores scalar fallback in the stored/effective view.
-    manager.handle_update(RibUpdate::PeerAddPathLimits {
-        peer,
-        session_id: 7,
-        limits: vec![
-            ((Afi::Ipv4, Safi::Unicast), 3),
-            ((Afi::Ipv6, Safi::Unicast), 5),
-        ],
-    });
-    assert_one_dual_stack_eor(&mut out_rx);
-    assert_eq!(manager.add_path_send_max_for_prefix(peer, &v4), 3);
-    assert_eq!(manager.add_path_send_max_for_prefix(peer, &v6), 5);
-
-    manager.handle_update(RibUpdate::PeerAddPathLimits {
-        peer,
-        session_id: 7,
-        limits: vec![],
-    });
-    assert_one_dual_stack_eor(&mut out_rx);
-    assert!(
-        manager
-            .peer_add_path_send_limits
-            .get(&peer)
-            .is_some_and(HashMap::is_empty)
-    );
-    assert_eq!(manager.add_path_send_max_for_prefix(peer, &v4), 8);
-    assert_eq!(manager.add_path_send_max_for_prefix(peer, &v6), 8);
-}
-
-#[test]
-fn paths_limit_ignores_entries_outside_negotiated_send_families() {
+fn paths_limit_applies_only_to_the_listed_send_families() {
     let (_tx, rx) = mpsc::channel(1);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
     let peer = PeerId::from_addr("192.0.2.2".parse().unwrap());
@@ -1753,35 +1588,20 @@ fn paths_limit_ignores_entries_outside_negotiated_send_families() {
         orr_vantage: None,
         per_client_best: false,
         interpret_rfc1997: true,
-        add_path_send_families: vec![(Afi::Ipv4, Safi::Unicast)],
+        add_path_send_families: vec![((Afi::Ipv4, Safi::Unicast), 8)],
         add_path_send_max: 8,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
     assert_one_dual_stack_eor(&mut out_rx);
 
-    manager.handle_update(RibUpdate::PeerAddPathLimits {
-        peer,
-        session_id: 7,
-        limits: vec![((Afi::Ipv6, Safi::Unicast), 2)],
-    });
-
-    assert!(
-        manager
-            .peer_add_path_send_limits
-            .get(&peer)
-            .is_some_and(HashMap::is_empty),
-        "an unnegotiated family must not survive into the exact limit map"
+    assert_eq!(
+        manager.peer_add_path_send_limits[&peer],
+        HashMap::from([((Afi::Ipv4, Safi::Unicast), 8)]),
+        "a family outside the send list has no exact limit"
     );
     assert_eq!(manager.add_path_send_max_for_prefix(peer, &v4), 8);
     assert_eq!(manager.add_path_send_max_for_prefix(peer, &v6), 0);
-    assert!(
-        matches!(
-            out_rx.try_recv().map(delivered),
-            Err(mpsc::error::TryRecvError::Empty)
-        ),
-        "rejecting an inert foreign-family limit must not replay the table"
-    );
 }
 
 #[test]
@@ -1791,7 +1611,7 @@ fn paths_limit_survives_collision_failback() {
     let peer = PeerId::from_addr("192.0.2.3".parse().unwrap());
     let v4 = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24));
     let v6 = Prefix::V6(Ipv6Prefix::new("2001:db8::".parse().unwrap(), 32));
-    let peer_up = |session_id, outbound_tx| RibUpdate::PeerUp {
+    let peer_up = |session_id, limits: [u32; 2], outbound_tx| RibUpdate::PeerUp {
         supersedes: None,
         peer,
         session_id,
@@ -1805,39 +1625,23 @@ fn paths_limit_survives_collision_failback() {
         orr_vantage: None,
         per_client_best: false,
         interpret_rfc1997: true,
-        add_path_send_families: dual_stack_sendable(),
+        add_path_send_families: dual_stack_sendable().into_iter().zip(limits).collect(),
         add_path_send_max: 8,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     };
 
-    // Survivor session comes up and sends its one per-family limit map.
+    // Survivor session comes up with its per-family limits.
     let (survivor_tx, _survivor_rx) = mpsc::channel(16);
-    manager.handle_update(peer_up(7, survivor_tx));
-    manager.handle_update(RibUpdate::PeerAddPathLimits {
-        peer,
-        session_id: 7,
-        limits: vec![
-            ((Afi::Ipv4, Safi::Unicast), 2),
-            ((Afi::Ipv6, Safi::Unicast), 5),
-        ],
-    });
+    manager.handle_update(peer_up(7, [2, 5], survivor_tx));
     assert_eq!(manager.add_path_send_max_for_prefix(peer, &v4), 2);
     assert_eq!(manager.add_path_send_max_for_prefix(peer, &v6), 5);
 
     // RFC 4271 §6.8 collision window: the loser's PeerUp replaces the
-    // registration (clearing the stored limits), sends its own map, then
-    // goes down — the registration fails back to the survivor.
+    // registration and its limits, then goes down — the registration fails
+    // back to the survivor.
     let (loser_tx, _loser_rx) = mpsc::channel(16);
-    manager.handle_update(peer_up(8, loser_tx));
-    manager.handle_update(RibUpdate::PeerAddPathLimits {
-        peer,
-        session_id: 8,
-        limits: vec![
-            ((Afi::Ipv4, Safi::Unicast), 1),
-            ((Afi::Ipv6, Safi::Unicast), 1),
-        ],
-    });
+    manager.handle_update(peer_up(8, [1, 1], loser_tx));
     assert_eq!(manager.add_path_send_max_for_prefix(peer, &v4), 1);
     manager.handle_update(RibUpdate::PeerDown {
         peer,
@@ -1928,20 +1732,13 @@ async fn paths_limit_drives_dual_stack_initial_churn_withdraw_and_refresh() {
         orr_vantage: None,
         per_client_best: false,
         interpret_rfc1997: true,
-        add_path_send_families: vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)],
-        add_path_send_max: 1,
-        negotiated_orf_recv: vec![],
-        negotiated_llgr_families: vec![],
-    })
-    .await
-    .unwrap();
-    tx.send(RibUpdate::PeerAddPathLimits {
-        peer: target,
-        session_id: 7,
-        limits: vec![
+        add_path_send_families: vec![
             ((Afi::Ipv4, Safi::Unicast), 1),
             ((Afi::Ipv6, Safi::Unicast), 2),
         ],
+        add_path_send_max: 1,
+        negotiated_orf_recv: vec![],
+        negotiated_llgr_families: vec![],
     })
     .await
     .unwrap();
@@ -1952,15 +1749,6 @@ async fn paths_limit_drives_dual_stack_initial_churn_withdraw_and_refresh() {
     let _ = sync_rx.await.unwrap();
     let mut wire = HashMap::new();
     apply_unicast_updates(&mut out_rx, &mut wire);
-    // The limits' resync waits for the initial dump to be sent, then runs
-    // on the resync tick (paused time: each sleep advances the clock).
-    for _ in 0..40 {
-        if wire.keys().filter(|(p, _)| *p == Prefix::V6(v6)).count() == 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        apply_unicast_updates(&mut out_rx, &mut wire);
-    }
     assert_eq!(wire.keys().filter(|(p, _)| *p == Prefix::V4(v4)).count(), 1);
     assert_eq!(wire.keys().filter(|(p, _)| *p == Prefix::V6(v6)).count(), 2);
     let initial = wire.clone();
@@ -4991,14 +4779,12 @@ fn add_path_otc_blocked_path_keeps_its_rank() {
             local_role: Some(rustbgpd_wire::BgpRole::Customer),
         });
         let (outbound_tx, mut out_rx) = mpsc::channel(64);
-        let mut registration = dual_stack_add_path_peer_up(target, 0, outbound_tx);
-        if let RibUpdate::PeerUp {
-            add_path_send_max, ..
-        } = &mut registration
-        {
-            *add_path_send_max = send_max;
-        }
-        manager.handle_update(registration);
+        manager.handle_update(dual_stack_add_path_peer_up(
+            target,
+            0,
+            [send_max; 2],
+            outbound_tx,
+        ));
         while out_rx.try_recv().is_ok() {}
 
         for (source, local_pref) in [(marked_source, 200), (clean_source, 100)] {

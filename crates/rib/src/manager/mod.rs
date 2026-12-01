@@ -916,9 +916,10 @@ pub struct RibManager {
     outbound_roster_generation: u64,
     /// Advances whenever a registered peer's export settings change without
     /// a session reset: its outbound prefix limits, conditional
-    /// advertisement gate, peer group, Add-Path send limits, sendable
-    /// families or ORF state. Folded into the export-disposition walk's
-    /// policy version so a paged walk detects such a change between pages.
+    /// advertisement gate, peer group, sendable families (and an unlocked
+    /// family's Add-Path send limit) or ORF state. Folded into the
+    /// export-disposition walk's policy version so a paged walk detects such
+    /// a change between pages.
     export_settings_generation: u64,
     /// Families for which each registered outbound peer advertised the
     /// Long-Lived Graceful Restart capability (RFC 9494). Gates the
@@ -2341,11 +2342,10 @@ pub(super) struct LiveSessionRecord {
     rs_control_asn: Option<u32>,
     add_path_send_families: Vec<(Afi, Safi)>,
     add_path_send_max: u32,
-    /// Per-family Paths-Limit caps (RFC-draft Paths-Limit), filtered to the
-    /// negotiated send families. Empty at `PeerUp`; the session emits its
-    /// `PeerAddPathLimits` exactly once, and the handler mirrors the accepted
-    /// map here so a collision failback replays it instead of clamping every
-    /// family back to the scalar `add_path_send_max`.
+    /// Per-family Paths-Limit caps (RFC-draft Paths-Limit), one per family
+    /// in `add_path_send_families`. Set from `PeerUp`, and by a family
+    /// unlock, so every registration of this session, a collision failback
+    /// included, starts from its exact limits.
     add_path_send_limits: HashMap<(Afi, Safi), u32>,
     /// Present only while another session owns this peer's outbound state.
     suspended_orf: Option<Box<SuspendedOrf>>,
@@ -6004,76 +6004,6 @@ impl RibManager {
                     negotiated_llgr_families,
                 },
             ),
-            RibUpdate::PeerAddPathLimits {
-                peer,
-                session_id,
-                limits,
-            } => {
-                // Transport emits this once per session from the immutable
-                // OPEN negotiation, immediately after PeerUp. Idempotency
-                // suppresses duplicate delivery; this is not a runtime cap
-                // reconfiguration surface (a decrease requires a new session
-                // so excess advertised path IDs are withdrawn by teardown).
-                let Some(send_families) = self
-                    .newest_live_session_mut(peer, session_id)
-                    .map(|record| record.add_path_send_families.clone())
-                else {
-                    return;
-                };
-                let mut rejected_families = Vec::new();
-                let new_limits: HashMap<_, _> = limits
-                    .into_iter()
-                    .filter(|(family, _)| {
-                        let accepted = send_families.contains(family);
-                        if !accepted {
-                            rejected_families.push(*family);
-                        }
-                        accepted
-                    })
-                    .collect();
-                if !rejected_families.is_empty() {
-                    rejected_families.sort_by_key(|(afi, safi)| (*afi as u16, *safi as u8));
-                    rejected_families.dedup();
-                    warn!(
-                        %peer,
-                        ?rejected_families,
-                        "ignoring Paths-Limit entries outside the negotiated Add-Path send families"
-                    );
-                }
-                // Stage the immutable negotiated map before registration. A
-                // deferred initial dump installs this record later; a stale
-                // superseded session cannot mutate the newest record.
-                self.newest_live_session_mut(peer, session_id)
-                    .expect("newest live session checked above")
-                    .add_path_send_limits
-                    .clone_from(&new_limits);
-
-                if self.outbound_session_ids.get(&peer).copied() == Some(session_id) {
-                    let page_versions = self.route_page_versions_snapshot();
-                    let scalar_limit = self.peer_add_path_send_max.get(&peer).copied().unwrap_or(0);
-                    let effective_limit_changed = self
-                        .peer_add_path_send_families
-                        .get(&peer)
-                        .is_some_and(|families| {
-                            families.iter().any(|family| {
-                                let old = self
-                                    .peer_add_path_send_limits
-                                    .get(&peer)
-                                    .and_then(|limits| limits.get(family))
-                                    .copied()
-                                    .unwrap_or(scalar_limit);
-                                let new = new_limits.get(family).copied().unwrap_or(scalar_limit);
-                                old != new
-                            })
-                        });
-                    self.peer_add_path_send_limits.insert(peer, new_limits);
-                    if effective_limit_changed {
-                        self.advance_export_settings();
-                        self.send_initial_table(peer);
-                    }
-                    self.ensure_advertised_pages_advanced(page_versions);
-                }
-            }
             RibUpdate::PeerOrfUpdate {
                 peer,
                 session_id,

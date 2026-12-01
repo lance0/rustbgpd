@@ -100,7 +100,7 @@ fn up_with(
         add_path_send_families: if add_path == 0 {
             vec![]
         } else {
-            families.iter().filter(vpn).copied().collect()
+            add_path_limits(families.iter().filter(vpn).copied(), add_path)
         },
         add_path_send_max: add_path,
         negotiated_orf_recv: vec![],

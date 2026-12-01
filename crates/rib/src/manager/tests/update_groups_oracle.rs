@@ -1501,6 +1501,7 @@ impl Oracle {
                 .filter(|(_, safi)| {
                     *safi == Safi::Unicast || (features.add_path_vpn && *safi == Safi::MplsVpn)
                 })
+                .map(|family| (family, features.add_path_send_max))
                 .collect()
         } else {
             Vec::new()
@@ -1548,17 +1549,14 @@ impl Oracle {
         self.quiesce().await;
     }
 
-    pub(super) async fn peer_add_path_limits(
-        &mut self,
-        peer: Ipv4Addr,
-        session_id: u64,
-        limit: u32,
-    ) {
+    /// Unlock IPv6 unicast, with its Add-Path send limit, on one session.
+    pub(super) async fn peer_ipv6_sendable(&mut self, peer: Ipv4Addr, session_id: u64, limit: u32) {
         self.tx
-            .send(RibUpdate::PeerAddPathLimits {
+            .send(RibUpdate::PeerFamilySendable {
                 peer: peer_v4(peer),
                 session_id,
-                limits: vec![((Afi::Ipv4, Safi::Unicast), limit)],
+                family: (Afi::Ipv6, Safi::Unicast),
+                add_path_send_limit: Some(limit),
             })
             .await
             .unwrap();

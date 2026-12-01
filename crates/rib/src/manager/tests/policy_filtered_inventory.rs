@@ -150,7 +150,11 @@ fn register_target(
         orr_vantage: None,
         per_client_best: grouped,
         interpret_rfc1997: true,
-        add_path_send_families: if grouped { Vec::new() } else { vec![FAMILY] },
+        add_path_send_families: if grouped {
+            Vec::new()
+        } else {
+            add_path_limits([FAMILY], u32::MAX)
+        },
         add_path_send_max: if grouped { 0 } else { u32::MAX },
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: vec![FAMILY],

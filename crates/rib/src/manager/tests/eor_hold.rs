@@ -801,7 +801,7 @@ fn connect_ungrouped(
         orr_vantage: None,
         per_client_best: false,
         interpret_rfc1997: true,
-        add_path_send_families: vec![V4],
+        add_path_send_families: add_path_limits([V4], 2),
         add_path_send_max: 2,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
