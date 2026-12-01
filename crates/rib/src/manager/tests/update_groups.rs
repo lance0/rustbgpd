@@ -14,6 +14,7 @@ use rustbgpd_policy::{
 
 use super::*;
 
+mod reserved_refusals;
 #[path = "update_groups_harness.rs"]
 mod update_groups_harness;
 use crate::attr_set::AttrSet;
@@ -18237,6 +18238,19 @@ fn batched_authoritative_apply_announces_only_changed_slots() {
         entries: vec![statement],
         default_action: PolicyAction::Permit,
     }]);
+    // Represent earlier refusals through the ordinary ledger writer. The
+    // shared winner's source receives this key only in its lane supplement.
+    let changed = ExactExportKey::Unicast(Prefix::V4(shared_prefix), 0);
+    let untouched =
+        ExactExportKey::Unicast(Prefix::V4(Ipv4Prefix::new(Ipv4Addr::LOCALHOST, 32)), 0);
+    for &peer in &fleet.members {
+        for key in [&changed, &untouched] {
+            fleet
+                .manager
+                .set_exact_export_rejection(peer, key.clone(), true);
+        }
+    }
+    let work_before = reserved_refusals::work();
     let passes_before = fleet.manager.adj_rib_out_commit_stats.metrics_handle_clones;
 
     let (reply, mut response) = oneshot::channel();
@@ -18248,6 +18262,24 @@ fn batched_authoritative_apply_announces_only_changed_slots() {
         });
     assert_eq!(response.try_recv().unwrap(), Ok(vec![]));
 
+    let work_after = reserved_refusals::work();
+    assert_eq!(work_after[3] - work_before[3], 1, "one private supplement");
+    assert_eq!(
+        work_after[4] - work_before[4],
+        4,
+        "one real clear per member"
+    );
+    assert_eq!(
+        work_after[5] - work_before[5],
+        4,
+        "only untouched records recounted"
+    );
+    for peer in &fleet.members {
+        assert_eq!(
+            fleet.manager.peer_unexportable[peer],
+            HashSet::from([untouched.clone()])
+        );
+    }
     let stats = fleet.manager.policy_transition_stats;
     assert_eq!(stats.batched_authoritative_shared_members, 4);
     assert_eq!(stats.batched_authoritative_fallback_members, 0);
@@ -18293,6 +18325,10 @@ fn batched_authoritative_apply_skips_unregistered_and_degrades_dead_channels() {
     let mut fleet = batched_pcb_fleet(Some(&old_policy));
     // Kill the last member's outbound channel before the batch.
     let dead = fleet.members[3];
+    let key = ExactExportKey::Unicast(Prefix::V4(fleet.shared_prefix), 0);
+    fleet
+        .manager
+        .set_exact_export_rejection(dead, key.clone(), true);
     drop(fleet.receivers.pop().unwrap());
     let unregistered = peer_v4(Ipv4Addr::new(10, 40, 9, 9));
     let mut replacements = batch_replacements(&fleet.members, &next_policy);
@@ -18326,6 +18362,7 @@ fn batched_authoritative_apply_skips_unregistered_and_degrades_dead_channels() {
     let destination_gid = fleet.manager.grouped_member_of(fleet.members[0]).unwrap();
     assert_eq!(fleet.manager.grouped_member_of(dead), Some(destination_gid));
     assert!(!fleet.manager.dirty_peers.contains(&dead));
+    assert!(fleet.manager.peer_unexportable[&dead].contains(&key));
     for receiver in &mut fleet.receivers {
         let shared = receiver.try_recv().map(delivered).unwrap();
         assert_eq!(shared.announce.len(), 5);
