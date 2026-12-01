@@ -4,6 +4,7 @@ mod pcb;
 #[cfg(test)]
 pub(super) use pcb::RANK_DISCARDS_BEFORE_FORCED;
 
+use super::intake::operation;
 use std::collections::{BTreeSet, VecDeque};
 
 use rustbgpd_policy::{PolicyChain, PolicyHitCounters};
@@ -461,7 +462,7 @@ impl RibManager {
             peer,
             export_policy,
             reply,
-        } = update
+        } = operation(update)
         {
             return !reply.is_closed()
                 && export_policy.is_none()
@@ -504,7 +505,7 @@ impl RibManager {
     }
 
     pub(super) fn reserve_first_group_writer(&mut self, update: RibUpdate) {
-        let prepare_source = match &update {
+        let prepare_source = match operation(&update) {
             RibUpdate::PrepareExportPolicyDestination { peer, .. } => self
                 .grouped_member_of(*peer)
                 .zip(self.outbound_session_ids.get(peer))
@@ -866,7 +867,8 @@ impl RibManager {
     }
 
     fn prepare_source_is_current(&self, job: &FirstGroupBuild) -> bool {
-        let Some(RibUpdate::PrepareExportPolicyDestination { peer, .. }) = job.writer.as_deref()
+        let Some(RibUpdate::PrepareExportPolicyDestination { peer, .. }) =
+            job.writer.as_deref().map(operation)
         else {
             return true;
         };
@@ -882,12 +884,33 @@ impl RibManager {
     fn settle_obsolete_first_group_writer(&mut self, writer: RibUpdate) {
         // Optional preparation names a particular cohort. Authoritative
         // writes and mandatory restores resolve against current registration.
-        if let RibUpdate::PrepareExportPolicyDestination { reply, .. } = writer {
-            let _ = reply.send(Err(
-                "source registration changed during destination preparation".into(),
-            ));
+        if let RibUpdate::PrepareExportPolicyDestination { peer, reply, .. } = operation(&writer) {
+            if !reply.is_closed() {
+                self.note_paced_fallback(
+                    PacedJob::DestinationPrestage,
+                    PacedFallbackCause::SourceChanged,
+                    *peer,
+                );
+            }
+            Self::reject_obsolete_prepare(writer);
         } else {
             self.handle_update(writer);
+        }
+    }
+
+    fn reject_obsolete_prepare(writer: RibUpdate) {
+        match writer {
+            RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
+                let _ = reply.send(Err(
+                    "source registration changed during destination preparation".into(),
+                ));
+            }
+            RibUpdate::SessionRoutes { routes, .. } => Self::reject_obsolete_prepare(*routes),
+            #[cfg(feature = "bench-internals")]
+            RibUpdate::BenchVpnAdmissionWithCredit { update, .. } => {
+                Self::reject_obsolete_prepare(*update);
+            }
+            _ => unreachable!("inspected preparation"),
         }
     }
 
@@ -930,8 +953,9 @@ impl RibManager {
     // while this job is building. GR and collision handling consult that queue.
     pub(super) fn advance_first_group_build(&mut self) {
         let mut job = self.first_group_build.take().expect("active first group");
+        let writer = job.writer.as_deref().map(operation);
         if job.reload.is_none()
-            && job.writer.as_deref().is_some_and(|writer| match writer {
+            && writer.is_some_and(|writer| match writer {
                 RibUpdate::ReplacePeerExportPoliciesAuthoritatively { reply, .. } => {
                     reply.is_closed()
                 }
@@ -989,20 +1013,34 @@ impl RibManager {
                 && (outrun || self.loc_rib.registration_scan_rewinds() >= BEHIND_TURNS_BEFORE_SEAL))
             || (outrun && job.other_destination_waits)
         {
+            let cause = if !current {
+                PacedFallbackCause::SourceChanged
+            } else if self.group_ribs.contains_key(&job.gid) {
+                PacedFallbackCause::GroupChanged
+            } else if self.loc_rib.registration_scan_status() == RegistrationScanStatus::Overflow {
+                PacedFallbackCause::ScanRepairLimit
+            } else {
+                PacedFallbackCause::Lag
+            };
             if job.reload.is_some() {
-                let cause = if !current {
-                    PacedFallbackCause::SourceChanged
-                } else if self.group_ribs.contains_key(&job.gid) {
-                    PacedFallbackCause::GroupChanged
-                } else if self.loc_rib.registration_scan_status()
-                    == RegistrationScanStatus::Overflow
-                {
-                    PacedFallbackCause::ScanRepairLimit
-                } else {
-                    PacedFallbackCause::Lag
-                };
                 self.retire_reload_build(job, cause);
                 return;
+            }
+            // A policy mutation already counted its live founder's handoff. A
+            // departed or replaced registration has no remaining work to retry.
+            if current
+                || self
+                    .live_sessions
+                    .get(&job.peer)
+                    .and_then(|records| records.last())
+                    .is_some_and(|record| {
+                        job.founded_by(job.peer, record)
+                            && record.registration_wait_since.is_some()
+                            && !record.registration_policy_fallback
+                            && !record.outbound_tx.is_closed()
+                    })
+            {
+                self.note_paced_fallback(job.paced_job(), cause, job.peer);
             }
             self.clear_first_group_commit_frontier();
             // Input that passed a retained session end can overflow the
@@ -1139,11 +1177,6 @@ impl RibManager {
         record.registration_pcb_overflows = record.registration_pcb_overflows.saturating_add(1);
         if record.registration_pcb_overflows > PCB_OVERFLOW_RESTARTS {
             record.registration_policy_fallback = true;
-            self.note_paced_fallback(
-                PacedJob::PerClientBestBuild,
-                PacedFallbackCause::ScanRepairLimit,
-                job.peer,
-            );
             tracing::debug!(peer = %job.peer, "per-client-best build overflowed again; using the synchronous build");
             #[cfg(test)]
             super::slice_timing::record_work("pcb_build_overflow_fallback", 1);
@@ -1277,7 +1310,7 @@ impl RibManager {
     fn release_abandoned_reservation(&mut self, job: &mut FirstGroupBuild) {
         if job.other_destination_waits
             && matches!(
-                self.first_group_deferred_intents.front().map(RibUpdate::unmetered),
+                self.first_group_deferred_intents.front().map(operation),
                 Some(RibUpdate::ReplacePeerExportPoliciesAuthoritatively { reply, .. })
                     if reply.is_closed()
             )

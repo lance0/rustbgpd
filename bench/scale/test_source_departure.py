@@ -59,6 +59,10 @@ class SourceDepartureTests(unittest.TestCase):
         received_early = dict(self.row, receiver_last_withdrawal_ns=19, receiver_last_probe_ns=24)
         self.assertEqual(runner.witness(received_early, self.spec)[0], "PASS")
 
+    def test_commuting_update_may_apply_between_selection_pages(self):
+        overlap = dict(self.row, selection_finished_ns=17, source_detach_selection_ns=9)
+        self.assertEqual(runner.witness(overlap, self.spec)[0], "PASS")
+
     def test_probe_receipt_and_durations_must_match_their_causal_boundaries(self):
         for mutation in (
             {"receiver_last_probe_ns": 15},  # Before the sentinel was selected.
@@ -66,7 +70,7 @@ class SourceDepartureTests(unittest.TestCase):
             {"source_detach_selection_ns": 5},  # 12 - 8 = 4.
             {"departure_queued_ns": 6, "convergence_ns": 18},  # UPDATE queued first.
             {"detach_started_ns": 4, "source_detach_selection_ns": 8},
-            {"selection_finished_ns": 17, "source_detach_selection_ns": 9},
+            {"selection_finished_ns": 7, "source_detach_selection_ns": 1},
         ):
             with self.subTest(mutation=mutation), self.assertRaises(runner.InvalidReceipt):
                 runner.witness({**self.row, **mutation}, self.spec)

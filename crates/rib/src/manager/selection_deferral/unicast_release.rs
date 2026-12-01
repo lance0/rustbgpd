@@ -1,6 +1,7 @@
 //! One startup release producer per unicast AFI. A bounded key batch owns
 //! its group deltas through member admission; other batches reread live rows.
 
+use super::super::initial_member_replay::{MAX_REARMS, PacedFallbackCause, PacedJob};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::task::Poll;
@@ -61,6 +62,7 @@ struct Walk {
     keys: VecDeque<Prefix>,
     retry: Option<Prefix>,
     selection: Option<ReleaseSelection>,
+    discards: u16,
     distribution: Option<ReleaseDistribution>,
     rejection_retirement: Option<RetireReleaseRejections>,
     covered: HashSet<Prefix>,
@@ -173,24 +175,27 @@ impl RibManager {
         self.handoff_late_refresh(peer, family);
         if self.dirty_peers.contains(&peer) || self.force_outbound_peers.contains(&peer) {
             self.wake_unicast_release_resync(peer, family);
-        } else if self.grouped_member_of(peer).is_some()
-            && matches!(
-                self.send_route_refresh_response_inner(
-                    peer,
-                    family.0,
-                    family.1,
-                    FamilyReplayKind::SelectionRelease
-                ),
-                FamilyReplayOutcome::Committed | FamilyReplayOutcome::NoReleaseRows
-            )
-        {
-            self.settle_eor_of(
-                peer,
-                &[family],
-                crate::manager::eor_hold::EorTrigger::Release,
-            );
+        } else if self.grouped_member_of(peer).is_none() {
+            self.mark_release_resync(peer, PacedFallbackCause::Ungrouped);
         } else {
-            self.mark_outbound_dirty(peer);
+            match self.send_route_refresh_response_inner(
+                peer,
+                family.0,
+                family.1,
+                FamilyReplayKind::SelectionRelease,
+            ) {
+                FamilyReplayOutcome::Committed | FamilyReplayOutcome::NoReleaseRows => {
+                    self.settle_eor_of(
+                        peer,
+                        &[family],
+                        crate::manager::eor_hold::EorTrigger::Release,
+                    );
+                }
+                FamilyReplayOutcome::Failed(cause) => self.mark_release_resync(peer, cause),
+                FamilyReplayOutcome::Deferred => {
+                    self.mark_release_resync(peer, PacedFallbackCause::SelectionRelease);
+                }
+            }
         }
     }
 
@@ -311,6 +316,16 @@ impl RibManager {
             || self.release_helper_retirement_pending()
     }
 
+    /// A marker visit can release the member's proof of its actual admitted rows.
+    pub(in crate::manager) fn marker_waits_for_distribution(&self) -> bool {
+        self.unicast_distribution_pending()
+            && self
+                .unicast_release
+                .jobs
+                .front()
+                .is_some_and(|job| matches!(job.phase, Phase::Markers))
+    }
+
     pub(in crate::manager) fn release_delivery_pending(&self) -> bool {
         self.unicast_release.jobs.front().is_some_and(
             |job| matches!(&job.phase, Phase::Walk(walk) if walk.distribution.is_some()),
@@ -322,7 +337,7 @@ impl RibManager {
     // a parked group delta may never survive the rest of that caller's work.
     pub(super) fn finish_small_unicast_release(&mut self) {
         if self.small_unicast_release() {
-            while !self.unicast_release.jobs.is_empty() {
+            while !self.unicast_release.jobs.is_empty() && !self.marker_waits_for_distribution() {
                 self.advance_unicast_release();
             }
         }
@@ -387,6 +402,9 @@ impl RibManager {
                 && walk.keys.front().is_some_and(|key| affected.contains(key))
             {
                 // Revisit a changing prefix after other queued and newly discovered work.
+                walk.discards += 1;
+                #[cfg(test)]
+                tests::note_discard();
                 walk.selection = None;
                 walk.retry = walk.keys.pop_front();
             }
@@ -563,6 +581,7 @@ impl RibManager {
                 keys: VecDeque::new(),
                 retry: None,
                 selection: None,
+                discards: 0,
                 distribution: None,
                 rejection_retirement: None,
                 covered: HashSet::new(),
@@ -600,6 +619,11 @@ impl RibManager {
                 return;
             }
         }
+        // A window can still owe a shared withdrawal filtered by each member's proof.
+        if self.unicast_distribution_pending() {
+            self.unicast_release.jobs.push_front(job);
+            return;
+        }
         let after = self.unicast_release.markers[&job.afi];
         let peers = self.release_peer_batch(after, PEERS_PER_STEP);
         for &peer in &peers {
@@ -628,6 +652,8 @@ impl RibManager {
             let mut committed = false;
             let mut removed_best = false;
             let mut budget = SELECTION_STEPS;
+            #[cfg(test)]
+            let mut charged = 0;
             while budget > 0
                 && walk.covered.len() < CHUNK_ROWS
                 && let Some(&key) = walk.keys.front()
@@ -635,16 +661,38 @@ impl RibManager {
                 let selection = walk
                     .selection
                     .get_or_insert_with(|| ReleaseSelection::new(key));
-                let Poll::Ready(withdrawn) = self.poll_release_selection(selection, &mut budget)
-                else {
+                // Once the walk has spent its restarts, finish this key against live inputs.
+                let available = if walk.discards >= MAX_REARMS {
+                    usize::MAX
+                } else {
+                    budget
+                };
+                let mut remaining = available;
+                let result = self.poll_release_selection(selection, &mut remaining);
+                let steps = available - remaining;
+                #[cfg(test)]
+                {
+                    charged += steps;
+                }
+                let Poll::Ready(withdrawn) = result else {
                     break;
                 };
+                if steps > budget {
+                    self.note_paced_fallback(
+                        PacedJob::ReleaseSelection,
+                        PacedFallbackCause::Lag,
+                        None,
+                    );
+                }
+                budget = budget.saturating_sub(steps);
                 removed_best |= withdrawn;
                 committed = true;
                 walk.keys.pop_front();
                 walk.selection = None;
                 walk.covered.insert(key);
             }
+            #[cfg(test)]
+            tests::note_poll_steps(charged);
             if committed {
                 self.advance_all_route_pages();
             }
@@ -702,3 +750,6 @@ impl RibManager {
         walk.exhausted && walk.keys.is_empty()
     }
 }
+
+#[cfg(test)]
+mod tests;

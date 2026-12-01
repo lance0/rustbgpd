@@ -23,6 +23,10 @@ definition with `-import-path . -proto proto/rustbgpd.proto`: run them from a
 source checkout, or point `-import-path` at a directory holding
 `proto/rustbgpd.proto`.
 
+grpcurl 1.9.2 and 1.9.3 ignore `-unix` when dialing. On those versions,
+replace `-unix /var/lib/rustbgpd/grpc.sock` with
+`unix:///var/lib/rustbgpd/grpc.sock`, or upgrade to 1.9.4.
+
 ---
 
 ## Origin Story: Why rustbgpd Exists

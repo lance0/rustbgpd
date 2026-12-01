@@ -973,7 +973,7 @@ impl RibManager {
         let Some(mut fanout) = self.pending_evpn_fanout.take() else {
             return false;
         };
-        let budget = self.flush_poll_budget;
+        let budget = self.remaining_poll_budget();
         let parked = self.evpn_fanout_step(&mut fanout, Some(budget));
         if parked {
             self.pending_evpn_fanout = Some(fanout);

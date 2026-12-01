@@ -807,8 +807,8 @@ pub(in crate::manager) struct GroupRibOut {
     /// changed since a prestaged clean-transition inventory began walking
     /// this group; `None` while no such inventory tracks it. Both table
     /// writers ([`Self::apply_delta`], [`Self::commit_rs_transitions`])
-    /// record here, so the fenced re-check revisits exactly these keys.
-    pub(in crate::manager) inventory_log: Option<ShardedMap<(Prefix, u32), ()>>,
+    /// record the pre-write slab handle on first touch, even across slot reuse.
+    pub(in crate::manager) inventory_log: Option<policy_transition::InventoryLog>,
     /// Unicast keys whose staged row at path ID zero or source-control
     /// input changed since the join cohorts replaying this table last
     /// looked; `None` while no cohort holds resolved rows of it. Both table
@@ -1223,7 +1223,7 @@ impl GroupRibOut {
         let key = (delta.prefix, delta.path_id);
         self.rs_index_current = false;
         if let Some(log) = &mut self.inventory_log {
-            log.insert(key, ());
+            log.get_or_insert_with(key, || self.table.handle(&key.0, key.1));
         }
         if delta.path_id == 0
             && let Some(writes) = &mut self.cohort_writes
@@ -1857,7 +1857,7 @@ impl GroupRibOut {
             let key = (transition.prefix, transition.path_id);
             self.rs_index_current = false;
             if let Some(log) = &mut self.inventory_log {
-                log.insert(key, ());
+                log.get_or_insert_with(key, || self.table.handle(&key.0, key.1));
             }
             if transition.path_id == 0
                 && let Some(writes) = &mut self.cohort_writes
@@ -4594,7 +4594,7 @@ impl RibManager {
             self.capture_group_admitted_keys(peer);
         }
         if self.dirty_peers.insert(peer) {
-            self.dirty_since.insert(peer, tokio::time::Instant::now());
+            self.dirty_since.insert(peer, super::DirtyEpisode::start());
             self.refresh_eor_retry(peer);
         }
         if let Some(gid) = self.grouped_member_of(peer)

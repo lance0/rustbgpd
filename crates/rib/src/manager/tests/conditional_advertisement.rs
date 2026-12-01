@@ -85,7 +85,7 @@ fn definition(
     }
 }
 
-fn absent_if(settle: Duration) -> ConditionalAdvertisement {
+pub(super) fn absent_if(settle: Duration) -> ConditionalAdvertisement {
     definition(ConditionalAdvertiseIf::Absent, None, settle)
 }
 
@@ -922,6 +922,84 @@ async fn run_loop_fires_the_settle_timer() {
 
     drop(tx);
     handle.await.unwrap();
+}
+
+/// The definition changes before any member commits. A primary predecessor
+/// delays the early expiry and is still counted at the authoritative cutoff.
+#[tokio::test(start_paused = true)]
+async fn service_fires_an_unattached_settle_during_precommit_only_with_fifo_authority() {
+    use std::task::{Context, Waker};
+    for queued in [false, true] {
+        let (mut manager, peers, _outputs) =
+            super::update_groups::direct_clean_transition_manager(17, 2, None);
+        let (primary, rx) = mpsc::channel(4);
+        manager.rx = rx;
+        manager.flush_poll_budget = Duration::ZERO;
+        let metrics = manager.metrics.clone();
+        let _ = manager.install_conditional_advertisements(vec![absent_if(SETTLE)]);
+        let policy = super::update_groups::community_chain(0xFDE8_6200);
+        let mut committed =
+            super::update_groups::start_clean_transition(&mut manager, &peers, &policy);
+        let mut actor = Box::pin(manager.run());
+        assert!(
+            actor
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        let (reply, mut preceding) = oneshot::channel();
+        if queued {
+            primary
+                .try_send(RibUpdate::QueryLocRibCount { reply })
+                .unwrap();
+        }
+        tokio::time::advance(SETTLE + super::super::FLUSH_POLL_BUDGET).await;
+        assert!(
+            actor
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert!(matches!(
+            committed.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(permitted_gauge(&metrics) > 0.5, !queued);
+        if queued {
+            assert!(matches!(
+                preceding.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn service_expires_an_unbound_grace_window_before_the_first_member_commits() {
+    let (manager, peers, _outputs) =
+        super::update_groups::direct_clean_transition_manager(17, 2, None);
+    let deadline = Instant::now() + super::super::FLUSH_POLL_BUDGET;
+    let mut manager = manager.with_eor_grace(crate::EorGraceConfig {
+        peers: vec![crate::EorGracePeerConfig {
+            peer: crate::EorGraceTarget::Interface("swp1".into()),
+            deadline,
+            families: vec![(Afi::Ipv4, Safi::Unicast)],
+        }],
+        replay_owners: vec![],
+    });
+    let mut committed = super::update_groups::start_clean_transition(
+        &mut manager,
+        &peers,
+        &super::update_groups::community_chain(0xFDE8_6200),
+    );
+    tokio::time::advance(super::super::FLUSH_POLL_BUDGET).await;
+    manager.offer_paced_service();
+    assert!(manager.next_eor_grace_deadline().is_none());
+    assert!(manager.pending_clean_policy_transition.is_some());
+    assert!(matches!(
+        committed.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
 }
 
 /// A capture taken during selection deferral has no deadline. When the
@@ -2068,4 +2146,96 @@ async fn a_retiring_copy_reaps_a_published_namesake_and_is_never_scanned() {
     let (observed, applied, _) = manager.conditional_advertisement_state(COPY).unwrap();
     assert_eq!(applied, AppliedConditionalState::Pending);
     assert_ne!(observed, ConditionObservation::Present, "never scanned");
+}
+
+#[tokio::test(start_paused = true)]
+async fn ordinary_summary_and_general_drains_yield_to_the_due_service_opportunity() {
+    let (_primary, rx) = mpsc::channel(2);
+    let (general_tx, general_rx) = mpsc::channel(2);
+    let (summary_tx, summary_rx) = mpsc::channel(2);
+    let metrics = BgpMetrics::new();
+    let mut manager = RibManager::new(rx, general_rx, None, None, metrics.clone());
+    manager.summary_rx = Some(summary_rx);
+    let _ = manager.install_conditional_advertisements(vec![absent_if(SETTLE)]);
+    manager.service_deadline = Some(tokio::time::Instant::now() + super::super::FLUSH_POLL_BUDGET);
+    let (reply, mut general) = oneshot::channel();
+    general_tx
+        .try_send(RibUpdate::QueryLocRibCount { reply })
+        .unwrap();
+    let (reply, mut summary) = oneshot::channel();
+    summary_tx
+        .try_send(crate::update::RibSummaryQuery::NeighborRibSnapshots {
+            peers: vec![],
+            comparison: None,
+            include_retained: false,
+            reply,
+        })
+        .unwrap();
+    tokio::time::advance(SETTLE + super::super::FLUSH_POLL_BUDGET).await;
+    manager.drain_queries(super::super::QUERY_BUDGET_PER_CHUNK);
+    assert!(matches!(
+        general.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        summary.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(permitted_gauge(&metrics) < 0.5);
+    assert!(!manager.offer_paced_service());
+    assert!(general.try_recv().is_ok());
+    assert!(permitted_gauge(&metrics) > 0.5);
+    assert!(matches!(
+        summary.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(manager.offer_paced_service());
+    assert!(summary.try_recv().is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_parked_general_mutation_waits_for_the_last_captured_primary_and_its_expiry() {
+    let (primary, rx) = mpsc::channel(2);
+    let (general, qr) = mpsc::channel(2);
+    let metrics = BgpMetrics::new();
+    let mut manager = RibManager::new(rx, qr, None, None, metrics.clone());
+    let _ = manager.install_conditional_advertisements(vec![absent_if(SETTLE)]);
+    tokio::time::advance(SETTLE).await;
+    let now = tokio::time::Instant::now();
+    manager.service_deadline = Some(now);
+    let (reply, mut counted) = oneshot::channel();
+    primary
+        .try_send(RibUpdate::QueryLocRibCount { reply })
+        .unwrap();
+    manager.expiry_cutoffs.observe(
+        super::super::ExpiryTimer::Conditional,
+        Some(now),
+        now,
+        manager.primary_backlog(),
+    );
+    let (reply, mut applied) = oneshot::channel();
+    general
+        .try_send(RibUpdate::ReplacePeerExportPolicies {
+            replacements: vec![],
+            reply,
+        })
+        .unwrap();
+    assert!(!manager.offer_paced_service());
+    assert!(
+        manager
+            .drain_before_expiry(super::super::ExpiryTimer::Conditional)
+            .await
+    );
+    assert!(counted.try_recv().is_ok());
+    assert!(manager.expiry_cutoffs.any_exhausted());
+    manager.drain_query_budget(1, true);
+    assert!(matches!(
+        applied.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(permitted_gauge(&metrics) < 0.5);
+    assert!(!manager.offer_paced_service());
+    assert!(permitted_gauge(&metrics) > 0.5);
+    manager.drain_query_budget(1, true);
+    assert!(applied.try_recv().unwrap().is_ok());
 }

@@ -210,12 +210,18 @@ fn bgpls_sendable() -> Vec<(Afi, Safi)> {
 }
 
 /// Field capture for one tracing event: `str` and `u64` values keep their
-/// own rendering, everything else falls back to `Debug`.
+/// own rendering, everything else falls back to `Debug`. The set preserves
+/// the primitive numeric/boolean fields, which JSON writers serialize unquoted.
 #[derive(Debug, Default)]
-struct CapturedFields(BTreeMap<String, String>);
+struct CapturedFields(BTreeMap<String, String>, BTreeSet<&'static str>);
 
 impl tracing::field::Visit for CapturedFields {
     fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.1.insert(field.name());
+        self.0.insert(field.name().to_string(), value.to_string());
+    }
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        self.1.insert(field.name());
         self.0.insert(field.name().to_string(), value.to_string());
     }
     fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
@@ -514,7 +520,14 @@ fn ipv4_sendable() -> Vec<(Afi, Safi)> {
 /// session, so a test that sends them registers first, as
 /// transport does when the session reaches Established.
 fn registering_peer_up(peer: PeerId, session_id: u64) -> RibUpdate {
-    let (outbound_tx, _outbound_rx) = mpsc::channel(8);
+    registration_with_sender(peer, session_id, mpsc::channel(8).0)
+}
+
+pub(in crate::manager) fn registration_with_sender(
+    peer: PeerId,
+    session_id: u64,
+    outbound_tx: mpsc::Sender<OutboundRouteUpdate>,
+) -> RibUpdate {
     RibUpdate::PeerUp {
         supersedes: None,
         peer,
@@ -1452,6 +1465,7 @@ fn route_chunk_and_its_coalesced_flush_are_observed_as_separate_work_units() {
             ("exact_export_retire".to_owned(), 1),
             ("attribute_gc".to_owned(), 0),
             ("flowspec_validation".to_owned(), 0),
+            ("source_departure_input".to_owned(), 0),
         ]),
         "one announce batch is one chunk plus one drained-batch tail"
     );
@@ -1848,7 +1862,7 @@ mod owed_evpn_cursor;
 mod owed_labeled_cursor;
 mod owed_row_cursor;
 mod owed_vpn_cursor;
-mod paced_selection_release;
+pub(in crate::manager) mod paced_selection_release;
 mod paged_query;
 mod peer_identity;
 mod peer_metric_series;

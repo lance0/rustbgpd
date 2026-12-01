@@ -289,6 +289,25 @@ async fn held_writer_head_preserves_gr_expiry_cutoff_for_queued_refresh() {
     assert!(manager.first_group_commit_frontier_reached());
     assert_eq!(manager.expiry_cutoffs.remaining(timer), 2);
 
+    // The ready summary can run while this writer owns the fence; expiry
+    // still owes the pre-deadline EoR and refresh at the captured cutoff.
+    let (summary, rx) = mpsc::channel(1);
+    manager = manager.with_summary_queries(rx);
+    let (reply, mut view) = oneshot::channel();
+    summary
+        .try_send(crate::update::RibSummaryQuery::NeighborRibSnapshots {
+            peers: vec![source],
+            comparison: None,
+            include_retained: false,
+            reply,
+        })
+        .unwrap();
+    assert!(!manager.offer_paced_service());
+    assert!(view.try_recv().is_ok());
+    assert_eq!(manager.expiry_cutoffs.captured_at(timer), Some(now));
+    assert_eq!(manager.expiry_cutoffs.remaining(timer), 2);
+    assert!(manager.loc_rib.get(&kept).unwrap().is_stale);
+
     for _ in 0..64 {
         if manager.first_group_pending_writer().is_none() {
             break;
@@ -672,6 +691,7 @@ async fn last_waiter_down_retires_private_table_and_later_members_share_publishe
     assert!(canceled.is_empty());
     assert!(manager.grouped_member_of(peer).is_none());
     assert_eq!(manager.group_ribs.len(), before);
+    crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
 
     let mut founder = join(&mut manager, peer, 2, &DUAL);
     finish(&mut manager);
@@ -1560,6 +1580,98 @@ async fn session_end_of_a_peer_the_writer_does_not_name_applies_at_once() {
     assert!(!manager.outbound_peers.contains_key(&receiver(2)));
 }
 
+#[tokio::test]
+async fn nested_prepare_owns_both_credits_until_the_founder_checks_its_source() {
+    for source_closes in [false, true] {
+        let (mut manager, primary, mut receivers) = cold_build_with_policy_members(2048, 1);
+        let source_changes = |manager: &RibManager| {
+            super::counter_metric_value(
+                &manager.metrics,
+                "bgp_rib_paced_fallback_total",
+                &[("job", "destination_prestage"), ("cause", "source_changed")],
+            )
+        };
+        let before = source_changes(&manager);
+        let budget = crate::ingest_budget::IngestBudget::new();
+        let wrap = |update| RibUpdate::SessionRoutes {
+            permit: budget.charge(1),
+            routes: Box::new(update),
+        };
+        let (reply, mut prepared) = oneshot::channel();
+        primary
+            .try_send(wrap(wrap(RibUpdate::PrepareExportPolicyDestination {
+                peer: receiver(1),
+                export_policy: None,
+                reply,
+            })))
+            .unwrap();
+        let update = manager
+            .try_recv_primary()
+            .expect("Prepare admitted in FIFO order");
+        manager.handle_update(update);
+        assert_eq!(budget.unfinished(), 2);
+        assert!(matches!(
+            prepared.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(manager.first_group_pending_writer().is_some());
+        if source_closes {
+            receivers[0].close();
+        }
+        commit_claimed_writer(&mut manager);
+        assert_eq!(budget.unfinished(), 0);
+        let delta = source_changes(&manager) - before;
+        assert_eq!(delta, f64::from(u8::from(source_closes)));
+        let result = prepared.try_recv().unwrap();
+        if source_closes {
+            assert!(result.unwrap_err().contains("source registration changed"));
+        } else {
+            result.unwrap();
+            assert!(manager.prepared_destination.is_some());
+        }
+    }
+}
+
+#[tokio::test]
+async fn wrapped_session_end_keeps_its_credit_and_precedes_the_next_primary_read() {
+    let incumbent = receiver(1);
+    let (mut manager, primary, _receivers) = cold_build_with_policy_members(2048, 2);
+    let mut committed = clear_policy(&mut manager, incumbent);
+    let budget = crate::ingest_budget::IngestBudget::new();
+    let end = RibUpdate::PeerDown {
+        peer: incumbent,
+        session_id: 1,
+    };
+    let wrap = |update| RibUpdate::SessionRoutes {
+        permit: budget.charge(1),
+        routes: Box::new(update),
+    };
+    primary.try_send(wrap(wrap(end))).unwrap();
+    let (reply, mut observed_group) = oneshot::channel();
+    primary
+        .try_send(RibUpdate::QueryPeerUpdateGroup {
+            peer: incumbent,
+            reply,
+        })
+        .unwrap();
+    while manager.drain_ready_updates().await {}
+    assert_eq!(manager.first_group_deferred_intents.len(), 1);
+    assert_eq!(budget.unfinished(), 2);
+    assert!(matches!(
+        observed_group.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+
+    commit_claimed_writer(&mut manager);
+    assert_eq!(committed.try_recv().unwrap(), Ok(()));
+    let end = manager.take_first_group_deferred_intent().unwrap();
+    manager.handle_update(end);
+    assert_eq!(budget.unfinished(), 0);
+    assert!(!manager.outbound_peers.contains_key(&incumbent));
+    assert!(manager.drain_ready_updates().await);
+    assert_eq!(observed_group.try_recv().unwrap(), "");
+}
+
 type Answered = Box<dyn FnMut(&RibManager) -> bool>;
 
 // `message` reaches the primary FIFO behind a retained session end. It holds
@@ -1796,12 +1908,18 @@ async fn only_plain_route_input_from_another_peer_passes_a_retained_session_end(
     assert!(manager.drain_ready_updates().await);
     assert!(manager.session_end_retained());
     let passing = [
+        other_route_input(|update| {
+            let RibUpdate::RoutesReceived { evpn_withdrawn, .. } = update else {
+                unreachable!()
+            };
+            evpn_withdrawn.push(make_evpn_imet(OTHER, 1).key());
+        }),
         other_marker().1,
         RibUpdate::WireRoutesReceived(crate::update::WireRoutesReceived::new(other_marker().1, 0)),
         RibUpdate::VpnRoutesReceived {
             peer: other,
             session_id: 0,
-            announced: vec![],
+            announced: vec![make_vpn_rib_route(OTHER, 1, 100, 100)],
             withdrawn: vec![],
         },
         RibUpdate::LabeledRoutesReceived {
@@ -3111,3 +3229,78 @@ mod policy_oracle;
 mod policy_work;
 mod rs_cohort_work;
 mod sustained_feed;
+
+#[tokio::test(start_paused = true)]
+async fn an_overdue_founder_applies_the_parked_general_head_before_the_younger_read() {
+    use std::cell::Cell;
+    use std::task::{Context, Waker};
+
+    thread_local! {
+        static BUILD_ACTIVE: Cell<bool> = const { Cell::new(false) };
+        static PARKED_SEAMS: Cell<usize> = const { Cell::new(0) };
+    }
+    let (mut manager, _primary, before) = fixture(4096);
+    let _output = join(&mut manager, receiver(1), 1, &DUAL);
+    assert!(manager.first_group_build.is_some());
+    let (general, rx) = mpsc::channel(2);
+    manager.query_rx = rx;
+    PARKED_SEAMS.set(0);
+    manager.actor_turn_check = Some(|manager| {
+        BUILD_ACTIVE.set(manager.first_group_build.is_some());
+        if BUILD_ACTIVE.get()
+            && manager.can_receive_first_group_general()
+            && matches!(
+                manager.parked_general.as_deref(),
+                Some(RibUpdate::InjectRoute { .. })
+            )
+            && manager.query_rx.len() == 1
+        {
+            PARKED_SEAMS.set(PARKED_SEAMS.get() + 1);
+        }
+    });
+    let mut actor = Box::pin(manager.run());
+    let mut poll = || {
+        assert!(
+            actor
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    };
+    poll();
+    assert!(BUILD_ACTIVE.get());
+    tokio::time::advance(super::super::FLUSH_POLL_BUDGET).await;
+
+    let (reply, mut applied) = oneshot::channel();
+    general
+        .try_send(RibUpdate::InjectRoute {
+            route: route(prefixes(6000)[0], SOURCE, 200),
+            reply,
+        })
+        .unwrap();
+    let (reply, mut count) = oneshot::channel();
+    general
+        .try_send(RibUpdate::QueryLocRibCount { reply })
+        .unwrap();
+    poll();
+    assert!(BUILD_ACTIVE.get(), "the founder still owns the build");
+    let first = applied.try_recv();
+    assert!(matches!(
+        count.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    poll();
+    assert_eq!(
+        first,
+        Ok(Ok(crate::update::InjectOutcome::Created)),
+        "parked seams={}, younger read={:?}",
+        PARKED_SEAMS.get(),
+        count.try_recv()
+    );
+    assert_eq!(PARKED_SEAMS.get(), 1);
+    assert_eq!(count.try_recv().unwrap(), before.len() + 1);
+    assert!(
+        BUILD_ACTIVE.get(),
+        "the read was served before the founder finished"
+    );
+}

@@ -124,6 +124,72 @@ fn flowspec_departure_refusal_keeps_old_until_recovery_withdraws_it_once() {
     }
 }
 
+/// Spends the peer's whole credit at the commit's encoder snapshot: after
+/// the owing gate let a bounded pass stage, before credit admission.
+struct ChargeOnSnapshot {
+    encoder: Arc<dyn crate::update::ExactExportEncoder>,
+    credit: Arc<crate::outbound_credit::OutboundCredit>,
+    charge: std::sync::Mutex<Option<OutboundCharge>>,
+}
+
+impl crate::update::ExactExportEncoder for ChargeOnSnapshot {
+    fn owner_id(&self) -> u64 {
+        self.encoder.owner_id()
+    }
+
+    fn snapshot(&self) -> Arc<dyn crate::update::ExactExportSnapshot> {
+        self.charge
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| OutboundCharge::new(&self.credit, CREDIT));
+        self.encoder.snapshot()
+    }
+}
+
+/// A credit refusal past a bounded gate owes the page's rows and counts
+/// once, as owed rows; the departure page does not count it again.
+#[test]
+fn flowspec_departure_credit_refusal_past_a_bounded_gate_counts_once() {
+    let (mut manager, peer, mut output) = target();
+    let initial = rule(1);
+    let key = initial.selection_key();
+    announce(&mut manager, peer, vec![initial]);
+    assert!(output.try_recv().is_ok());
+    let credit = manager.outbound_credit_handle(peer);
+    assert_eq!(credit.rows(), 0);
+    let hook = Arc::new(ChargeOnSnapshot {
+        encoder: Arc::clone(&manager.peer_export_encoders[&peer]),
+        credit: Arc::clone(&credit),
+        charge: std::sync::Mutex::new(None),
+    });
+    manager.peer_export_encoders.insert(peer, hook.clone());
+
+    manager.distribute_flowspec_departure_page(&HashSet::from([key.clone()]), &[peer]);
+    assert!(
+        hook.charge.lock().unwrap().is_some(),
+        "the bounded pass reached admission"
+    );
+    assert!(manager.adj_ribs_out[&peer].get_flowspec(&key).is_some());
+    assert!(output.try_recv().is_err());
+    crate::manager::tests::assert_paced_fallbacks(
+        &manager.metrics,
+        &[("owed_rows", "outbound_credit", 1.0)],
+    );
+
+    hook.charge.lock().unwrap().take();
+    assert_eq!(credit.rows(), 0);
+    manager.resync_dirty_peers_bounded();
+    let withdrawn: Vec<_> = std::iter::from_fn(|| output.try_recv().ok())
+        .flat_map(|update| update.flowspec_withdraw)
+        .collect();
+    assert_eq!(withdrawn.as_slice(), std::slice::from_ref(&key));
+    assert!(manager.adj_ribs_out[&peer].get_flowspec(&key).is_none());
+    crate::manager::tests::assert_paced_fallbacks(
+        &manager.metrics,
+        &[("owed_rows", "outbound_credit", 1.0)],
+    );
+}
+
 #[test]
 fn flowspec_departure_with_an_outstanding_recovery_operation_uses_ordinary_staging() {
     let (mut manager, peer, mut output) = target();

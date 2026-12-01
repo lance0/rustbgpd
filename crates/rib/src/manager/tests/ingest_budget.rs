@@ -157,16 +157,22 @@ fn queued_batch_holds_its_permit_until_its_last_chunk() {
     let _source_rx = connect_peer(&mut manager, SOURCE, 1, false, false);
     let budget = IngestBudget::new();
     let routes = 2 * ROUTES_RECEIVED_CHUNK_SIZE + 1;
-    manager.handle_update(metered(
-        received(SOURCE, 1, host_routes(SOURCE, 0, routes)),
-        &budget,
-    ));
+    let outer = IngestBudget::new();
+    manager.handle_update(RibUpdate::SessionRoutes {
+        permit: outer.charge(routes),
+        routes: Box::new(metered(
+            received(SOURCE, 1, host_routes(SOURCE, 0, routes)),
+            &budget,
+        )),
+    });
+    assert_eq!(outer.unfinished(), routes);
     assert_eq!(budget.unfinished(), routes, "queued, nothing ingested");
     assert!(manager.process_next_route_chunk());
     assert!(manager.process_next_route_chunk());
     assert_eq!(budget.unfinished(), routes, "two of three chunks ingested");
+    assert_eq!(outer.unfinished(), routes);
     while manager.process_next_route_chunk() {}
-    assert_eq!(budget.unfinished(), 0);
+    assert_eq!((budget.unfinished(), outer.unfinished()), (0, 0));
 }
 
 /// A message that joins an open distribution window is not finished when its
@@ -522,7 +528,7 @@ fn fleet_metered(update: RibUpdate, budget: &Arc<IngestBudget>, fleet: &FleetIng
 async fn fleet_rows_return_from_every_reachable_holder_without_new_input() {
     // A queued multi-chunk batch: its last chunk and pass return the rows.
     let rows = 2 * ROUTES_RECEIVED_CHUNK_SIZE + 1;
-    // It is larger than one message's fleet share, so it charges the share.
+    // It is larger than the whole bound, so it charges all of it.
     let share = crate::ingest_budget::FLEET_BATCH_SHARE_ROUTES;
     let fleet = FleetIngest::with_rows(share);
     let (_tx, mut manager) = test_manager();

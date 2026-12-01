@@ -7,7 +7,10 @@
 //! peer, so the comparison is the peer's whole wire sequence per prefix,
 //! End-of-RIB included, not only its final state. The final state must be
 //! the same in all three orders, and going ahead must produce a sequence
-//! strict order or unread input already produces.
+//! strict order or unread input already produces. A fourth run holds the
+//! routes as an oversized batch admitted in chunks, with the command landing
+//! between two chunks; it must send what going ahead of the whole message
+//! sends.
 //!
 //! Each run uses a real RIB actor and the session's real encoder and writer;
 //! the test reads the peer end of the TCP stream.
@@ -39,6 +42,11 @@ enum Command {
 enum Order {
     /// The command goes ahead of the held routes (the code under test).
     Ahead,
+    /// The held message is an oversized batch admitted in chunks: the
+    /// fillers' chunk is already in the RIB, and the command goes ahead of
+    /// the held chunk carrying the session's path, so it lands between two
+    /// parts of one UPDATE.
+    AheadMidBatch,
     /// The command waits behind the held routes, as plain session order.
     Fifo,
     /// The parent's behavior: no fleet hold, the session's path is still
@@ -345,7 +353,9 @@ fn about(events: &[String], prefix: Prefix) -> Vec<String> {
 /// session's own path for the contested prefix is held for the fleet bound,
 /// the command is given, then the held input is admitted. Returns the
 /// peer's events before the command and after it.
-async fn run(scenario: Scenario, order: Order) -> (Vec<String>, Vec<String>) {
+/// `two_paths`: the session holds two paths for the prefix (IDs 1 and 2) in
+/// place of one filler, so the old fixed-size cut fell between them.
+async fn run(scenario: Scenario, order: Order, two_paths: bool) -> (Vec<String>, Vec<String>) {
     let (rib_tx, rib_rx) = mpsc::channel(256);
     let (_query_tx, query_rx) = mpsc::channel(8);
     let actor = tokio::spawn(
@@ -368,27 +378,26 @@ async fn run(scenario: Scenario, order: Order) -> (Vec<String>, Vec<String>) {
     }
 
     // The session's own path for the prefix, with enough other rows to need
-    // fleet rows, waits for a bound other sessions hold.
-    let fleet = FleetIngest::with_rows(64);
-    let others = fleet.acquire(64).await.unwrap();
+    // fleet rows, waits for a bound other sessions hold. Mid-batch, the
+    // bound is one chunk of the fillers: their chunk takes it, and the
+    // session's path, the last row, waits for it to return.
+    let (fleet, others) = if order == Order::AheadMidBatch {
+        (FleetIngest::with_rows(FILLERS as usize), None)
+    } else {
+        let fleet = FleetIngest::with_rows(64);
+        let others = fleet.acquire(64).await.unwrap();
+        (fleet, Some(others))
+    };
     receiver.session.set_fleet_ingest(fleet);
     let session = &mut receiver.session;
     let peer = session.rib_peer();
     let session_id = session.session_identity.id;
-    let mut held = vec![path(
-        PEER,
-        prefix,
-        if scenario.held_is_best { 1 } else { 5 },
-    )];
-    held.extend((0..FILLERS).map(|i| {
-        let filler = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0x0a64_0000 + (i << 8)), 24));
-        path(PEER, filler, 1)
-    }));
-    for route in &mut held {
-        route.peer = peer;
-    }
     session
-        .deliver_routes_to_rib(routes_received(peer, session_id, held))
+        .deliver_routes_to_rib(routes_received(
+            peer,
+            session_id,
+            held_routes(peer, prefix, scenario.held_is_best, two_paths),
+        ))
         .unwrap();
     assert!(
         session.held_for_fleet_only(),
@@ -416,8 +425,15 @@ async fn run(scenario: Scenario, order: Order) -> (Vec<String>, Vec<String>) {
             add_path_send_limit: None,
         },
     };
+    if order == Order::AheadMidBatch {
+        assert_eq!(
+            session.rib_backlog.len(),
+            1,
+            "the fillers' chunk is admitted, the session's path is held"
+        );
+    }
     match order {
-        Order::Ahead => {
+        Order::Ahead | Order::AheadMidBatch => {
             session
                 .send_to_rib_ahead_of_held_routes(command, then)
                 .unwrap();
@@ -445,6 +461,34 @@ async fn run(scenario: Scenario, order: Order) -> (Vec<String>, Vec<String>) {
     drop(rib_tx);
     actor.abort();
     (before, after)
+}
+
+/// The session's held message: the fillers, then its own path for `prefix`,
+/// or with `two_paths` one filler fewer and two paths for `prefix`, so the
+/// message has 21 rows and its prefix's rows end at rows 20 and 21.
+fn held_routes(peer: PeerId, prefix: Prefix, held_is_best: bool, two_paths: bool) -> Vec<Route> {
+    let fillers = if two_paths { FILLERS - 1 } else { FILLERS };
+    let mut held: Vec<_> = (0..fillers)
+        .map(|i| {
+            let filler = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0x0a64_0000 + (i << 8)), 24));
+            path(PEER, filler, 1)
+        })
+        .collect();
+    let own = path(PEER, prefix, if held_is_best { 1 } else { 5 });
+    if two_paths {
+        for path_id in [1, 2] {
+            held.push(Route {
+                path_id,
+                ..own.clone()
+            });
+        }
+    } else {
+        held.push(own);
+    }
+    for route in &mut held {
+        route.peer = peer;
+    }
+    held
 }
 
 /// The parent-equivalent run: the session's own path arrives as an UPDATE
@@ -638,9 +682,15 @@ struct Expected {
 }
 
 async fn compare(scenario: Scenario, expected: Expected) {
-    let (ahead_before, ahead_after) = Box::pin(run(scenario, Order::Ahead)).await;
-    let (fifo_before, fifo_after) = Box::pin(run(scenario, Order::Fifo)).await;
-    let (unread_before, unread_after) = Box::pin(run(scenario, Order::Unread)).await;
+    let (ahead_before, ahead_after) = Box::pin(run(scenario, Order::Ahead, false)).await;
+    let (fifo_before, fifo_after) = Box::pin(run(scenario, Order::Fifo, false)).await;
+    let (unread_before, unread_after) = Box::pin(run(scenario, Order::Unread, false)).await;
+    let (mid_before, mid_after) = Box::pin(run(scenario, Order::AheadMidBatch, false)).await;
+    // Two held paths for the prefix where a fixed-size cut fell between
+    // them: both stay in the held chunk, so the command lands ahead of the
+    // whole prefix, exactly as ahead of the whole message.
+    let (_, two_ahead) = Box::pin(run(scenario, Order::Ahead, true)).await;
+    let (_, two_mid) = Box::pin(run(scenario, Order::AheadMidBatch, true)).await;
     let prefix = contested(scenario.command);
     assert_eq!(
         ahead_before, fifo_before,
@@ -648,6 +698,10 @@ async fn compare(scenario: Scenario, expected: Expected) {
     );
     assert_eq!(
         ahead_before, unread_before,
+        "{scenario:?}: same starting point"
+    );
+    assert_eq!(
+        ahead_before, mid_before,
         "{scenario:?}: same starting point"
     );
     let ahead = about(&ahead_after, prefix);
@@ -660,6 +714,19 @@ async fn compare(scenario: Scenario, expected: Expected) {
     assert_eq!(ahead, expected.ahead, "{scenario:?}: ahead");
     assert_eq!(fifo, expected.fifo, "{scenario:?}: strict order");
     assert_eq!(unread, expected.unread, "{scenario:?}: unread input");
+    // Between two chunks of one UPDATE the command sends what it sends
+    // ahead of the whole message: the chunks are complete route input, as
+    // two UPDATEs would be.
+    assert_eq!(
+        about(&mid_after, prefix),
+        expected.ahead,
+        "{scenario:?}: ahead, mid-batch"
+    );
+    assert_eq!(
+        about(&two_mid, prefix),
+        about(&two_ahead, prefix),
+        "{scenario:?}: two held paths, mid-batch against ahead"
+    );
     let fifo_final = final_state(fifo_before.iter().chain(&fifo_after));
     assert_eq!(
         final_state(ahead_before.iter().chain(&ahead_after)),
@@ -670,6 +737,11 @@ async fn compare(scenario: Scenario, expected: Expected) {
         final_state(unread_before.iter().chain(&unread_after)),
         fifo_final,
         "{scenario:?}: final Adj-RIB-Out, unread against FIFO"
+    );
+    assert_eq!(
+        final_state(mid_before.iter().chain(&mid_after)),
+        fifo_final,
+        "{scenario:?}: final Adj-RIB-Out, mid-batch against FIFO"
     );
     assert!(
         ahead == fifo || ahead == unread,

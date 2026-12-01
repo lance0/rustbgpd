@@ -768,7 +768,7 @@ against what it holds.
   8 rewinds take one resync counted `lag`. Tests:
   [`grouped_resync.rs`](../../crates/rib/src/manager/tests/first_group_build/initial_member_replay/grouped_resync.rs).
 - Any other member is resent its table in one whole-table operation
-  outside the credit. When the live Loc-RIB has at least 10,000 routes,
+  outside the credit. When the live Loc-RIB or retained advertised proof has at least 10,000 entries,
   `bgp_rib_paced_fallback_total` counts these refusals under
   `grouped_resync`. Reasons include a shape whose initial table is not paged,
   a lost admitted-key proof, an outbound prefix limit, a regroup that still
@@ -1015,8 +1015,13 @@ releases each family. IPv4 and IPv6 unicast release in batches of at most
 Route input and timers are admitted between batches, not while a batch
 is being delivered
 (`input_queued_mid_release_precedes_the_last_batch_and_its_marker`, same
-file). So the release is paced between batches and runs in bounded turns
-inside one.
+file).
+
+Best-path selection normally spends at most 1,024 steps per call. If the
+walk discards eight partial selections across its prefixes, each subsequent
+call may finish one prefix beyond that budget. The extra work depends on the
+paths and announcer entries for that prefix. Each new walk starts its own
+discard count. End-of-RIB still follows the family's outstanding delivery.
 
 A per-client-best group releases the same way on main. Its prefixes are
 ranked in bounded steps, staged together as one group delta, and sent to
@@ -1117,16 +1122,33 @@ remains fails the registration over to the survivor
 [`peer_lifecycle.rs`](../../crates/rib/src/manager/peer_lifecycle.rs)).
 
 **The teardown turn.** An ordinary non-GR `PeerDown` detaches the source's
-Adj-RIB-In, collects the affected keys, recomputes best paths and removes
-its outbound state and group membership. Selection and cleanup still grow
-with the source table. During cleanup of 1,230,000 keys on a hosted VM,
+Adj-RIB-In and removes its outbound state and group membership. For a source
+with more than 1,024 physical unicast slots, the actor visits up to 1,024 slots
+per poll, including vacancies. It selects a prefix after visiting its last
+path and distributes that page before selecting the next one. The detached
+prefix index identifies conflicting UPDATEs until delivery completes, then
+retires in pages as well. Ordinary route reads, session changes, and End-of-RIB
+stay ordered behind the departure.
+
+After an ordinary teardown retires the source’s Adj-RIB-In, the actor writes
+an INFO event, `physical source departure setup poll`, with `phase="finish"`
+once synchronous cleanup or the final paged cleanup has completed. The `peer` identifies the retired source.
+`end_epoch_us` timestamps the end of the owning actor poll in Unix
+microseconds. `elapsed_ns` measures the entire poll. `remaining_rows`
+is zero and `multiple` reports whether several sources completed in that
+poll. Receivers observe their final withdrawals and negotiated markers on
+their own session writers.
+
+Mixed-family sources (including retained VPN, labeled or EVPN storage),
+selection deferral, conditional advertisement, FlowSpec validation and
+outbound prefix limits retain synchronous selection. During cleanup of 1,230,000 keys on a hosted VM,
 unicast readiness checkpoints were under 2 ms apart and in-process replies
 arrived within 50 ms. The corresponding VPN figures were under 10 ms and
 within 82 ms. These figures cover cleanup only.
 [Teardown implementation](../../crates/rib/src/manager/peer_lifecycle.rs)
 and [cleanup receipt](../perf/peer-teardown-cleanup-readiness-7ff33596-2026-10-16.md).
 
-**Delivery after source loss.** The actor adds the counts of affected
+**Delivery after source loss.** Paged source input also pages delivery. For other sources the actor adds the counts of affected
 unicast prefixes and FlowSpec keys and multiplies by the outbound peer count
 at teardown. When the product exceeds 256 and no other departure is active,
 it distributes those families in pages. Smaller fanouts and a teardown

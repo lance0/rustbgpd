@@ -7,11 +7,38 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::reason_labels::{PacedFallbackCause, PacedJob};
 use prometheus::{
     HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
     core::{Collector, Desc},
     proto::MetricFamily,
 };
+
+/// Compatibility view of the canonical decisions that handed an owed cursor to resync.
+struct OwingFallbacks {
+    descriptor: IntCounter,
+    sources: Vec<IntCounter>,
+}
+
+impl Collector for OwingFallbacks {
+    fn desc(&self) -> Vec<&Desc> {
+        self.descriptor.desc()
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        use prometheus::core::Number;
+        let mut families = self.descriptor.collect();
+        let mut sample = prometheus::proto::Counter::default();
+        sample.set_value(
+            self.sources
+                .iter()
+                .map(|counter| counter.get().into_f64())
+                .sum(),
+        );
+        families[0].mut_metric()[0].set_counter(sample);
+        families
+    }
+}
 
 #[derive(Debug)]
 struct SessionNotificationDepthCollector {
@@ -376,12 +403,13 @@ pub const RPKI_TASKS: [&str; 3] = [
 
 /// Closed labels for RIB ingest components. Distribution can serve readiness
 /// internally; these component durations do not bound readiness latency.
-const RIB_ACTOR_WORK_UNITS: [&str; 5] = [
+const RIB_ACTOR_WORK_UNITS: [&str; 6] = [
     "route_chunk",
     "distribute_flush",
     "exact_export_retire",
     "attribute_gc",
     "flowspec_validation",
+    "source_departure_input",
 ];
 
 /// Closed labels for the actor seam that served a readiness query.
@@ -801,7 +829,6 @@ struct BgpMetricsInner {
     rib_stale_session_message_ignored: IntCounterVec,
     rib_outbound_registration_failover: IntCounterVec,
     rib_dirty_resync: IntCounterVec,
-    rib_outbound_owing_fallback: IntCounter,
     rib_outbound_owing_flips: IntCounter,
     rib_outbound_eviction_recovery_seconds: HistogramVec,
     rib_outbound_owed_drain_step_seconds: HistogramVec,
@@ -1979,11 +2006,7 @@ impl BgpMetrics {
 
         let rib_outbound_owing_fallback = IntCounter::new(
             "bgp_rib_outbound_owing_fallback_total",
-            "Peers that owed private-family keys and fell back to a whole-peer \
-             resync instead: a drain refused for a reason other than capacity \
-             or credit, a gated batch refused for credit, or a receiver that \
-             fell behind the cap of its unicast, labeled-unicast, VPN or \
-             EVPN owed-row list.",
+            "Sum of paced fallback decisions for owed-row recovery, including release and departure cursor evictions.",
         )
         .expect("valid metric definition");
         let rib_outbound_owing_flips = IntCounter::new(
@@ -2181,7 +2204,7 @@ impl BgpMetrics {
         let rib_actor_work_duration_seconds = HistogramVec::new(
             HistogramOpts::new(
                 "bgp_rib_actor_work_duration_seconds",
-                "Wall-clock duration of RIB actor work components: `route_chunk` covers chunk construction and processing excluding its drained-batch tail, `distribute_flush` covers one outbound pass for a distribution window (one route batch plus any already-queued unicast route messages that joined it, so one observation can cover many UPDATE messages) including its internal readiness servicing, `exact_export_retire` covers the rejection retirement when that window settles, `attribute_gc` covers deadline-triggered attribute collection outside ingest chunks, and `flowspec_validation` covers a receive-side validation slice including completed selection/distribution. Correlate with readiness waits; component durations do not bound probe latency or cover all actor work.",
+                "Wall-clock duration of RIB actor work components: `route_chunk` covers chunk construction and processing excluding its drained-batch tail, `distribute_flush` covers one outbound pass for a distribution window (one route batch plus any already-queued unicast route messages that joined it, so one observation can cover many UPDATE messages) including its internal readiness servicing, `exact_export_retire` covers the rejection retirement when that window settles, `attribute_gc` covers deadline-triggered attribute collection outside ingest chunks, and `flowspec_validation` covers a receive-side validation slice including completed selection/distribution. `source_departure_input` covers one detached unicast source input page, including selection or conflict-index retirement. Correlate with readiness waits; component durations do not bound probe latency or cover all actor work.",
             )
             .buckets(actor_buckets_with_250ms()),
             &["work_unit"],
@@ -2321,16 +2344,21 @@ impl BgpMetrics {
         let rib_paced_fallback = IntCounterVec::new(
             Opts::new(
                 "bgp_rib_paced_fallback_total",
-                "Paced RIB jobs that handed their work to a one-turn path (dirty \
-                 resync, one-turn initial table or synchronous group build), by job \
-                 and cause.",
+                "Paced RIB decisions to decline a path, restart, finish a prefix over budget, or hand work to recovery, by job and cause.",
             ),
             &["job", "cause"],
         )
         .expect("valid metric definition");
-        for job in crate::reason_labels::PacedJob::ALL {
-            for cause in crate::reason_labels::PacedFallbackCause::ALL {
-                rib_paced_fallback.with_label_values(&[job.as_str(), cause.as_str()]);
+        let mut owing_sources = Vec::new();
+        for job in PacedJob::ALL {
+            for cause in PacedFallbackCause::ALL {
+                let counter = rib_paced_fallback.with_label_values(&[job.as_str(), cause.as_str()]);
+                if job == PacedJob::OwedRows
+                    || (cause == PacedFallbackCause::OwedRowCap
+                        && matches!(job, PacedJob::ReleaseFanout | PacedJob::SourceDeparture))
+                {
+                    owing_sources.push(counter);
+                }
             }
         }
 
@@ -3731,7 +3759,10 @@ impl BgpMetrics {
             .register(Box::new(rib_dirty_resync.clone()))
             .expect("metric not already registered");
         registry
-            .register(Box::new(rib_outbound_owing_fallback.clone()))
+            .register(Box::new(OwingFallbacks {
+                descriptor: rib_outbound_owing_fallback,
+                sources: owing_sources,
+            }))
             .expect("metric not already registered");
         registry
             .register(Box::new(rib_outbound_owing_flips.clone()))
@@ -4329,7 +4360,6 @@ impl BgpMetrics {
             rib_stale_session_message_ignored,
             rib_outbound_registration_failover,
             rib_dirty_resync,
-            rib_outbound_owing_fallback,
             rib_outbound_owing_flips,
             rib_outbound_eviction_recovery_seconds,
             rib_outbound_owed_drain_step_seconds,
@@ -6246,7 +6276,7 @@ impl BgpMetrics {
             .inc();
     }
 
-    /// Record one paced RIB job's fallback to a one-turn path.
+    /// Record one paced RIB refusal, restart or recovery handoff.
     pub fn record_rib_paced_fallback(
         &self,
         job: crate::reason_labels::PacedJob,
@@ -6445,12 +6475,6 @@ impl BgpMetrics {
             "unbounded dirty-resync outcome label: {outcome:?}"
         );
         self.0.rib_dirty_resync.with_label_values(&[outcome]).inc();
-    }
-
-    /// Record a peer that owed private-family keys falling back to a
-    /// whole-peer resync.
-    pub fn record_rib_outbound_owing_fallback(&self) {
-        self.0.rib_outbound_owing_fallback.inc();
     }
 
     /// Record a private family a peer began to owe whole.
@@ -7366,7 +7390,7 @@ impl BgpMetrics {
     /// Observe one RIB actor work component.
     ///
     /// `work_unit` is one of the bounded `route_chunk`, `distribute_flush`,
-    /// `exact_export_retire`, `attribute_gc`, or `flowspec_validation` labels.
+    /// `exact_export_retire`, `attribute_gc`, `flowspec_validation`, or `source_departure_input` labels.
     /// Components may service readiness internally or run consecutively; their
     /// durations do not bound readiness latency.
     pub fn observe_rib_actor_work(&self, work_unit: &str, duration: std::time::Duration) {
@@ -10364,7 +10388,8 @@ mod tests {
                 "distribute_flush",
                 "exact_export_retire",
                 "flowspec_validation",
-                "route_chunk"
+                "route_chunk",
+                "source_departure_input"
             ]
         );
         for (work_unit, (sample_count, buckets)) in &observed {
@@ -12812,6 +12837,7 @@ mod tests {
         use crate::reason_labels::{PacedFallbackCause, PacedJob};
         let metrics = BgpMetrics::new();
         metrics.record_rib_paced_fallback(PacedJob::InitialReplay, PacedFallbackCause::Lag);
+        metrics.record_rib_paced_fallback(PacedJob::ReleaseSelection, PacedFallbackCause::Lag);
         let families = metrics.registry().gather();
         let family = families
             .iter()
@@ -12826,9 +12852,38 @@ mod tests {
             assert_eq!(labels.len(), 2);
             assert_eq!(labels[0].name(), "cause");
             assert_eq!(labels[1].name(), "job");
-            let hit = labels[0].value() == "lag" && labels[1].value() == "initial_replay";
+            let hit = labels[0].value() == "lag"
+                && matches!(labels[1].value(), "initial_replay" | "release_selection");
             assert_eq!(metric.get_counter().get_value(), f64::from(u8::from(hit)));
         }
+    }
+
+    #[test]
+    fn legacy_owing_fallback_sums_only_cursor_handoffs() {
+        use crate::reason_labels::{PacedFallbackCause as Cause, PacedJob as Job};
+        let metrics = BgpMetrics::new();
+        let value = || {
+            metrics
+                .registry()
+                .gather()
+                .into_iter()
+                .find(|family| family.name() == "bgp_rib_outbound_owing_fallback_total")
+                .unwrap()
+                .get_metric()[0]
+                .get_counter()
+                .get_value()
+        };
+        assert_eq!(value(), 0.0);
+        for (job, cause) in [
+            (Job::OwedRows, Cause::OutboundCredit),
+            (Job::ReleaseFanout, Cause::OwedRowCap),
+            (Job::SourceDeparture, Cause::OwedRowCap),
+        ] {
+            metrics.record_rib_paced_fallback(job, cause);
+        }
+        metrics.record_rib_paced_fallback(Job::ReleaseFanout, Cause::OutboundCredit);
+        metrics.record_rib_paced_fallback(Job::CleanTransition, Cause::GroupChanged);
+        assert_eq!(value(), 3.0);
     }
 
     #[test]

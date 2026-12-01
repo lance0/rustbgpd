@@ -624,6 +624,28 @@ that completes in pages under sustained churn. Providing that recovery
 for every admitted shape is part of the follow-up, together with
 work-count, wire and memory validation.
 
+**Amended:** 2026-11-29 — a completed destination prestage indexes its
+shared announcement vector in groups of 64 physical slab slots. Each group
+records its first output position and the slots that emitted a row. The first
+write to a key records its previous slot. The remaining walk skips that key,
+so withdrawal and slot reuse cannot leave two old rows for the same key.
+
+At the fence, the actor rechecks each logged key against the current source
+and destination. It locates an old payload row by its slot and verifies the
+prefix and path ID before changing it. The walk stops at its initial slab
+length because later appends are already in the write log. A replacement retains
+its position unless a removal moves its row.
+The tail row fills a removed row's position, and new rows are appended.
+The route, next-hop action and successful encoded length move together.
+Each receiver keeps its source exclusion and the ordered changes to each
+prefix. The encoder may pack independent prefixes in a different order
+within the same announcement envelope.
+
+The temporary index uses one mask and one offset per 64 visited slots for
+the whole cohort. The normal probe budget and its reserved dirty-row
+headroom still apply. A successful proof still computes its current maximum
+when installed in the cache.
+
 ## Context
 
 A live policy reload can move hundreds of route-reflector or route-server

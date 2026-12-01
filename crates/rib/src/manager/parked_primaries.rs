@@ -45,6 +45,7 @@
 //! stream of small UPDATEs, and a burst of tables with none behind it, pay
 //! no hashing at all.
 
+use super::intake::{RouteInput, operation};
 use std::collections::{HashMap, VecDeque};
 
 use tokio::sync::mpsc;
@@ -113,40 +114,16 @@ enum Parked<'a> {
 }
 
 /// The passable allowlist. A kind not named here is a barrier.
-fn classify(update: &RibUpdate) -> Parked<'_> {
-    match update.unmetered() {
-        RibUpdate::RoutesReceived {
+fn classify(update: &RibUpdate, shape: RouteInput) -> Parked<'_> {
+    let op = update.unmetered();
+    if let Some((peer, announced, withdrawn)) = shape.unicast_rows(op) {
+        return Parked::Routes {
             peer,
             announced,
             withdrawn,
-            flowspec_announced,
-            flowspec_withdrawn,
-            evpn_announced,
-            evpn_withdrawn,
-            ..
-        } if flowspec_announced.is_empty()
-            && flowspec_withdrawn.is_empty()
-            && evpn_announced.is_empty()
-            && evpn_withdrawn.is_empty() =>
-        {
-            Parked::Routes {
-                peer: *peer,
-                announced,
-                withdrawn,
-            }
-        }
-        RibUpdate::WireRoutesReceived(batch)
-            if batch.flowspec_announced.is_empty()
-                && batch.flowspec_withdrawn.is_empty()
-                && batch.evpn_announced.is_empty()
-                && batch.evpn_withdrawn.is_empty() =>
-        {
-            Parked::Routes {
-                peer: batch.peer,
-                announced: &batch.announced,
-                withdrawn: &batch.withdrawn,
-            }
-        }
+        };
+    }
+    match op {
         RibUpdate::PeerUp { peer, .. } | RibUpdate::PeerDown { peer, .. } => Parked::Reset(*peer),
         // Sent once per session right after its `PeerUp`. With no entry it
         // installs an empty map and changes no effective limit, so it
@@ -224,12 +201,13 @@ struct Entry {
     /// Strictly increasing from head to tail.
     seq: u64,
     update: RibUpdate,
+    shape: RouteInput,
     indexed: Indexed,
 }
 
 /// Unicast rows of a passable route message; zero for any other message.
-fn route_rows(update: &RibUpdate) -> usize {
-    match classify(update) {
+fn route_rows(update: &RibUpdate, shape: RouteInput) -> usize {
+    match classify(update, shape) {
         Parked::Routes {
             announced,
             withdrawn,
@@ -278,8 +256,13 @@ impl Ahead {
     /// registered now, and a parked `PeerUp` ahead says it soon will be. A
     /// context change of a live session takes effect for later exports
     /// without resyncing earlier ones, so nothing may pass it.
-    fn count(&mut self, update: &RibUpdate, live: &impl Fn(PeerId, u64) -> bool) -> bool {
-        match classify(update) {
+    fn count(
+        &mut self,
+        update: &RibUpdate,
+        shape: RouteInput,
+        live: &impl Fn(PeerId, u64) -> bool,
+    ) -> bool {
+        match classify(update, shape) {
             Parked::Routes {
                 peer,
                 announced,
@@ -307,8 +290,8 @@ impl Ahead {
     }
 
     /// Undo [`Self::count`] of a message that was not a barrier.
-    fn uncount(&mut self, update: &RibUpdate) {
-        match classify(update) {
+    fn uncount(&mut self, update: &RibUpdate, shape: RouteInput) {
+        match classify(update, shape) {
             Parked::Routes {
                 peer,
                 announced,
@@ -327,12 +310,12 @@ impl Ahead {
     }
 
     /// Put a counted route message's rows in the prefix index.
-    fn hash(&mut self, update: &RibUpdate) {
+    fn hash(&mut self, update: &RibUpdate, shape: RouteInput) {
         if let Parked::Routes {
             announced,
             withdrawn,
             ..
-        } = classify(update)
+        } = classify(update, shape)
         {
             for prefix in prefixes(announced, withdrawn) {
                 *self.prefixes.entry(prefix).or_default() += 1;
@@ -341,12 +324,12 @@ impl Ahead {
         }
     }
 
-    fn unhash(&mut self, update: &RibUpdate) {
+    fn unhash(&mut self, update: &RibUpdate, shape: RouteInput) {
         if let Parked::Routes {
             announced,
             withdrawn,
             ..
-        } = classify(update)
+        } = classify(update, shape)
         {
             for prefix in prefixes(announced, withdrawn) {
                 forget(&mut self.prefixes, &prefix);
@@ -357,12 +340,12 @@ impl Ahead {
 
     /// Whether `update` could pass by what is counted alone: its shape, its
     /// session and the kinds ahead. Decides whether hashing is worth it.
-    fn could_pass(&self, update: &RibUpdate) -> bool {
+    fn could_pass(&self, update: &RibUpdate, shape: RouteInput) -> bool {
         let Parked::Routes {
             peer,
             announced,
             withdrawn,
-        } = classify(update)
+        } = classify(update, shape)
         else {
             return false;
         };
@@ -376,12 +359,17 @@ impl Ahead {
     /// route message ahead or with the table of a session whose `PeerUp` or
     /// `PeerDown` is ahead; and the table lookups spent deciding. Every
     /// route message ahead must be hashed.
-    fn passes(&self, update: &RibUpdate, ribs: &HashMap<PeerId, AdjRibIn>) -> (bool, usize) {
+    fn passes(
+        &self,
+        update: &RibUpdate,
+        shape: RouteInput,
+        ribs: &HashMap<PeerId, AdjRibIn>,
+    ) -> (bool, usize) {
         let Parked::Routes {
             announced,
             withdrawn,
             ..
-        } = classify(update)
+        } = classify(update, shape)
         else {
             return (false, 0);
         };
@@ -415,9 +403,9 @@ pub(super) fn take_count_visits() -> usize {
     COUNT_VISITS.replace(0)
 }
 
-fn small_routes(update: &RibUpdate) -> bool {
+fn small_routes(update: &RibUpdate, shape: RouteInput) -> bool {
     matches!(
-        classify(update),
+        classify(update, shape),
         Parked::Routes { announced, withdrawn, .. }
             if announced.len() + withdrawn.len() <= OVERTAKE_ROWS
     )
@@ -483,6 +471,10 @@ impl ParkedPrimaries {
         self.entries.front().map(|entry| &entry.update)
     }
 
+    pub(super) fn classified_head(&self) -> Option<(&RibUpdate, RouteInput)> {
+        self.entries.front().map(|head| (&head.update, head.shape))
+    }
+
     /// The FIFO head, receiving it without waiting when nothing is parked.
     pub(super) fn peek(&mut self, rx: &mut mpsc::Receiver<RibUpdate>) -> Option<&RibUpdate> {
         if self.entries.is_empty()
@@ -495,6 +487,10 @@ impl ParkedPrimaries {
 
     /// Remove the FIFO head.
     pub(super) fn take(&mut self) -> Option<RibUpdate> {
+        self.take_classified().map(|primary| primary.update)
+    }
+
+    pub(super) fn take_classified(&mut self) -> Option<super::intake::Primary> {
         let entry = self.entries.pop_front()?;
         if self.candidate == Some(entry.seq) {
             self.candidate = None;
@@ -502,18 +498,27 @@ impl ParkedPrimaries {
         if self.entries.is_empty() {
             self.tail_pending = false;
         }
-        Some(self.release(entry))
+        Some(super::intake::Primary {
+            shape: Some(entry.shape),
+            update: self.release(entry),
+        })
     }
 
     /// Park a message at the front: one just received with nothing parked,
     /// or a head just taken, which keeps its FIFO position.
     pub(super) fn put(&mut self, update: RibUpdate) {
+        self.put_classified(update.into());
+    }
+
+    pub(super) fn put_classified(&mut self, primary: super::intake::Primary) {
+        let super::intake::Primary { update, shape } = primary;
         let seq = match self.entries.front() {
             Some(head) => head.seq - 1,
             None => self.take_seq(),
         };
         self.entries.push_front(Entry {
             seq,
+            shape: shape.unwrap_or_else(|| RouteInput::inspect(operation(&update))),
             update,
             indexed: Indexed::No,
         });
@@ -530,10 +535,10 @@ impl ParkedPrimaries {
     fn release(&mut self, entry: Entry) -> RibUpdate {
         match entry.indexed {
             Indexed::No => self.uncounted -= 1,
-            Indexed::Counted => self.ahead.uncount(&entry.update),
+            Indexed::Counted => self.ahead.uncount(&entry.update, entry.shape),
             Indexed::Hashed => {
-                self.ahead.unhash(&entry.update);
-                self.ahead.uncount(&entry.update);
+                self.ahead.unhash(&entry.update, entry.shape);
+                self.ahead.uncount(&entry.update, entry.shape);
             }
             Indexed::Barrier => self.ahead.barriers -= 1,
         }
@@ -566,7 +571,7 @@ impl ParkedPrimaries {
             #[cfg(test)]
             COUNT_VISITS.set(COUNT_VISITS.get() + 1);
             let entry = &mut self.entries[at];
-            entry.indexed = if self.ahead.count(&entry.update, live) {
+            entry.indexed = if self.ahead.count(&entry.update, entry.shape, live) {
                 Indexed::Counted
             } else {
                 Indexed::Barrier
@@ -594,18 +599,18 @@ impl ParkedPrimaries {
             if entry.indexed != Indexed::Counted {
                 continue;
             }
-            let rows = route_rows(&entry.update);
+            let rows = route_rows(&entry.update, entry.shape);
             if rows == 0 {
                 continue;
             }
             if rows > INSPECT_WORK_PER_SEAM {
-                self.ahead.uncount(&entry.update);
+                self.ahead.uncount(&entry.update, entry.shape);
                 self.ahead.barriers += 1;
                 entry.indexed = Indexed::Barrier;
             } else if *work > 0 && *work + rows > INSPECT_WORK_PER_SEAM {
                 return false;
             } else {
-                self.ahead.hash(&entry.update);
+                self.ahead.hash(&entry.update, entry.shape);
                 entry.indexed = Indexed::Hashed;
                 *work += rows;
             }
@@ -615,12 +620,12 @@ impl ParkedPrimaries {
             return true;
         };
         // Worst case: every row of the tail against every reset session.
-        let probes = self.ahead.resets.len() * route_rows(&tail.update);
+        let probes = self.ahead.resets.len() * route_rows(&tail.update, tail.shape);
         if *work > 0 && *work + probes > INSPECT_WORK_PER_SEAM {
             return false;
         }
         self.tail_pending = false;
-        let (passes, lookups) = self.ahead.passes(&tail.update, ribs);
+        let (passes, lookups) = self.ahead.passes(&tail.update, tail.shape, ribs);
         *work += lookups;
         if passes {
             self.candidate = Some(tail.seq);
@@ -643,7 +648,12 @@ impl ParkedPrimaries {
         ribs: &HashMap<PeerId, AdjRibIn>,
         live: &impl Fn(PeerId, u64) -> bool,
     ) -> usize {
-        if self.peek(rx).is_none_or(small_routes) {
+        self.peek(rx);
+        if self
+            .entries
+            .front()
+            .is_none_or(|head| small_routes(&head.update, head.shape))
+        {
             return 0;
         }
         let (mut messages, mut work) = (0, 0);
@@ -668,10 +678,12 @@ impl ParkedPrimaries {
                 break;
             };
             messages += 1;
-            self.tail_pending = self.ahead.could_pass(&update);
+            let shape = RouteInput::inspect(operation(&update));
+            self.tail_pending = self.ahead.could_pass(&update, shape);
             let seq = self.take_seq();
             self.entries.push_back(Entry {
                 seq,
+                shape,
                 update,
                 indexed: Indexed::No,
             });
@@ -681,7 +693,6 @@ impl ParkedPrimaries {
     }
 
     /// Rows in the prefix index.
-    #[cfg(test)]
     pub(super) fn indexed_rows(&self) -> usize {
         self.ahead.hashed_rows
     }
@@ -706,14 +717,15 @@ impl ParkedPrimaries {
         let small_head = self
             .entries
             .front()
-            .is_some_and(|head| small_routes(&head.update));
+            .is_some_and(|head| small_routes(&head.update, head.shape));
         (at > 0 && !small_head).then_some(at)
     }
 
     /// The first parked message that may pass what is ahead of it. `None`
     /// when it is the head itself.
-    pub(super) fn candidate(&self) -> Option<&RibUpdate> {
-        self.candidate_at().map(|at| &self.entries[at].update)
+    pub(super) fn candidate(&self) -> Option<(&RibUpdate, RouteInput)> {
+        self.candidate_at()
+            .map(|at| (&self.entries[at].update, self.entries[at].shape))
     }
 
     /// Remove the message [`Self::candidate`] returned.

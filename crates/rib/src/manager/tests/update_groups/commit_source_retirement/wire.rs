@@ -1,4 +1,5 @@
 use super::*;
+use crate::ingest_budget::IngestBudget;
 use crate::manager::tests::lifecycle::test_routes_received;
 use crate::update::PeerExportPolicyReplacement;
 
@@ -147,5 +148,539 @@ async fn routes_pass_an_optional_prepare_and_follow_an_effective_policy_on_eithe
         assert_eq!(manager.export_policy_for(peers[0]), Some(&deny));
         assert_marker(&mut receivers[0], &after, 0);
         assert_marker(&mut receivers[1], &after, 1);
+    }
+}
+
+// Poll the real actor once at a time. Record both the RIB's selected marker
+// and the first copy of each announced prefix on an established receiver.
+fn observe_retirement_input(
+    mut manager: RibManager,
+    receivers: &mut [mpsc::Receiver<OutboundRouteUpdate>],
+    marker: &Route,
+    permits: &[(Prefix, Arc<IngestBudget>)],
+) -> Vec<(Prefix, usize, usize, Option<usize>)> {
+    use std::future::Future;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::task::{Context, Waker};
+
+    let (general, queries) = mpsc::channel(4);
+    manager.query_rx = queries;
+    let mut applied = None;
+    let poll = Arc::new(AtomicUsize::new(0));
+    let dispatches = Arc::new(Mutex::new(Vec::new()));
+    manager.test_primary_update_hook = Some(Arc::new({
+        let poll = Arc::clone(&poll);
+        let dispatches = Arc::clone(&dispatches);
+        move |update| {
+            let announced = match update {
+                RibUpdate::RoutesReceived { announced, .. } => announced,
+                RibUpdate::WireRoutesReceived(batch) => &batch.announced,
+                _ => return,
+            };
+            dispatches
+                .lock()
+                .unwrap()
+                .push((announced[0].prefix, poll.load(Ordering::Relaxed)));
+        }
+    }));
+    let mut actor = Box::pin(manager.run_actor());
+    let mut sent = std::collections::HashMap::new();
+    let mut finished = std::collections::HashMap::new();
+    for turn in 1..=100 {
+        let (reply, mut best) = oneshot::channel();
+        general
+            .try_send(RibUpdate::LookupBestPath {
+                prefix: marker.prefix,
+                reply,
+            })
+            .unwrap();
+        poll.store(turn, Ordering::Relaxed);
+        assert!(
+            actor
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        let selected = best
+            .try_recv()
+            .expect("general query served at every primary seam")
+            .expect("preseeded prefix")
+            .best
+            .expect("installed best");
+        assert_eq!(selected.peer, marker.peer);
+        if selected.local_pref() == marker.local_pref() {
+            applied.get_or_insert(turn);
+        }
+        for receiver in receivers.iter_mut() {
+            while let Ok(update) = receiver.try_recv().map(delivered) {
+                for row in update.announce.iter() {
+                    if update.announce_source_exclusion != Some(row.peer) {
+                        sent.entry(row.prefix).or_insert(turn);
+                    }
+                }
+            }
+        }
+        for (key, budget) in permits {
+            if budget.unfinished() == 0 {
+                finished.entry(*key).or_insert(turn);
+            }
+        }
+        if sent.contains_key(&marker.prefix) {
+            break;
+        }
+    }
+    assert_eq!(
+        applied,
+        Some(sent[&marker.prefix]),
+        "RIB application and emission"
+    );
+    dispatches
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(key, turn)| (*key, *turn, finished[key], sent.get(key).copied()))
+        .collect()
+}
+
+/// Populate every replying session before committing the new policy. A normal
+/// refresh repeats the identical values. The changed-input control must also
+/// distribute its new value on the matching receiver.
+fn seeded_refresh_replies(
+    manager: &mut RibManager,
+    receivers: &mut [mpsc::Receiver<OutboundRouteUpdate>],
+    answers: u8,
+    unchanged: bool,
+) -> Vec<Vec<Route>> {
+    (0..answers)
+        .map(|i| {
+            let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 80 + i));
+            register_test_peer(manager, peer, 0);
+            let first = 40 + 17 * i;
+            let make = |lp| {
+                (first..first + 17)
+                    .map(|k| {
+                        let mut route = source_route(k, lp, false);
+                        set_peer(&mut route, peer);
+                        if lp == 150 {
+                            AttrSet::edit(&mut route.attributes, |attrs| {
+                                attrs.push(PathAttribute::Communities(vec![0xFE4C_0011]));
+                            });
+                        }
+                        route
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let seed = make(100);
+            manager.handle_update(test_routes_received(peer, seed.clone()));
+            drain_route_chunks(manager);
+            for receiver in receivers.iter_mut() {
+                while receiver.try_recv().map(delivered).is_ok() {}
+            }
+            if unchanged { seed } else { make(150) }
+        })
+        .collect()
+}
+
+fn send_metered_answer(
+    tx: &mpsc::Sender<RibUpdate>,
+    rows: Vec<Route>,
+    history: bool,
+) -> (Prefix, Arc<IngestBudget>) {
+    let first = rows.first().unwrap();
+    let (peer, key, count) = (first.peer, first.prefix, rows.len());
+    let update = test_routes_received(peer, rows);
+    let update = if history {
+        RibUpdate::WireRoutesReceived(crate::update::WireRoutesReceived::new(update, 0))
+    } else {
+        update
+    };
+    let permit = IngestBudget::new();
+    tx.try_send(update.metered(&permit)).unwrap();
+    assert_eq!(permit.unfinished(), count);
+    (key, permit)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ready_refresh_answer_applies_its_first_chunk_before_yielding_for_optional_retirement() {
+    let mut measured = Vec::new();
+    for (answers, strict_fifo, history, unchanged) in [
+        (1, false, false, true),
+        (8, false, false, true),
+        (8, true, false, true),
+        (8, false, true, false),
+        (8, false, false, false),
+    ] {
+        let (mut manager, peers, mut receivers) = rs_fixture(2, 32);
+        manager.parked.strict_fifo = strict_fifo;
+        let replies = seeded_refresh_replies(&mut manager, &mut receivers, answers, unchanged);
+        let other = peer_v4(Ipv4Addr::new(192, 0, 2, 43));
+        register_test_peer(&mut manager, other, 0);
+        let mut seed = source_route(220, 100, false);
+        set_peer(&mut seed, other);
+        manager.handle_update(test_routes_received(seed.peer, vec![seed]));
+        drain_route_chunks(&mut manager);
+        let active = one_prefix_chain(0xFDE8_2102);
+        complete_prestage(&mut manager, peers[0], &active);
+        commit_fenced(&mut manager, &peers, &active);
+        assert!(manager.transition_source_retiring().is_some());
+        // Give the populated OLD owner's primary sequence its normal optional
+        // service slot, independent of machine speed.
+        manager.flush_poll_budget = std::time::Duration::MAX;
+        for rx in &mut receivers {
+            while rx.try_recv().map(delivered).is_ok() {}
+        }
+        let (tx, rx) = mpsc::channel(32);
+        manager.rx = rx;
+        let mut permits = Vec::new();
+        for rows in replies {
+            let peer = rows[0].peer;
+            permits.push(send_metered_answer(&tx, rows, history));
+            tx.try_send(RibUpdate::EndOfRib {
+                peer,
+                session_id: 0,
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+            })
+            .unwrap();
+        }
+        let mut marker = source_route(220, 150, false);
+        set_peer(&mut marker, other);
+        AttrSet::edit(&mut marker.attributes, |attrs| {
+            attrs.push(PathAttribute::Communities(vec![0xFE4C_0012]));
+        });
+        permits.push(send_metered_answer(&tx, vec![marker.clone()], history));
+        let observations = observe_retirement_input(manager, &mut receivers, &marker, &permits);
+        let (last, _, marker_poll, emitted) = *observations.last().unwrap();
+        assert_eq!((last, emitted), (marker.prefix, Some(marker_poll)));
+        assert_eq!(observations.len(), permits.len());
+        let mut lag = Vec::new();
+        for ((key, started, finished, emitted), (expected, budget)) in
+            observations[..usize::from(answers)].iter().zip(&permits)
+        {
+            assert_eq!(key, expected);
+            assert_eq!(budget.unfinished(), 0);
+            assert_eq!(*emitted, (!unchanged).then_some(*finished));
+            lag.push(finished - started);
+        }
+        eprintln!(
+            "post-commit replies={answers} strict_fifo={strict_fifo} wire_history={history} unchanged={unchanged} marker_poll={marker_poll} dispatch_to_settle={lag:?}"
+        );
+        measured.push((answers, lag, marker_poll));
+    }
+    for (answers, lag, marker_poll) in measured {
+        assert_eq!(
+            lag,
+            vec![0; usize::from(answers)],
+            "the admitted FIFO replies each finish their chunk before yielding"
+        );
+        assert_eq!(
+            marker_poll,
+            2 * usize::from(answers) + 2,
+            "one poll per reply, one per EoR, then marker admission and delivery"
+        );
+    }
+}
+
+fn queue_retirement_batch_and_successor(
+    manager: &mut RibManager,
+    tx: &mpsc::Sender<RibUpdate>,
+    rows: usize,
+    follows_with_eor: bool,
+    closes_prior_window: bool,
+) -> Ipv4Prefix {
+    if closes_prior_window {
+        manager.distribution_window_limits.messages = 2;
+        tx.try_send(test_routes_received(peer_v4(SOURCE), vec![]))
+            .unwrap();
+        manager.handle_update(test_routes_received(
+            peer_v4(SOURCE),
+            vec![source_route(219, 100, false)],
+        ));
+        assert!(manager.process_next_route_chunk());
+        assert_eq!(manager.distribution_window.messages, 1);
+        assert_eq!(manager.pending_route_batches.len(), 1);
+    }
+    let sentinel = fixture_prefix(230);
+    let source = if rows > crate::manager::ROUTES_RECEIVED_CHUNK_SIZE {
+        register_test_peer(manager, peer_v4(OVERLAP_RESTARTER), 0);
+        seed_overlap_restart(manager, sentinel);
+        OVERLAP_RESTARTER
+    } else {
+        SOURCE
+    };
+    let routes = (0..u32::try_from(rows).unwrap())
+        .map(|i| {
+            let prefix = Ipv4Prefix::new(Ipv4Addr::from(0xc612_8000 + i), 32);
+            crate::test_support::make_route_with_lp(prefix, source, 100)
+        })
+        .collect();
+    tx.try_send(test_routes_received(peer_v4(source), routes))
+        .unwrap();
+    let next = if follows_with_eor {
+        retirement_eor(peer_v4(source))
+    } else {
+        test_routes_received(peer_v4(SOURCE), vec![source_route(221, 100, false)])
+    };
+    tx.try_send(next).unwrap();
+    sentinel
+}
+
+#[tokio::test(start_paused = true)]
+async fn optional_retirement_keeps_query_seams_and_one_chunk_per_physical_poll() {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+    let limit = crate::manager::ROUTES_RECEIVED_CHUNK_SIZE;
+    // A following ordinary UPDATE keeps its existing coalescing opportunity;
+    // a large preceding batch keeps each full chunk in a separate poll.
+    for (rows, follows_with_eor, closes_prior_window, increments) in [
+        (limit, true, false, vec![limit]),
+        (573, true, false, vec![573]),
+        (limit + 1, true, false, vec![limit, 1]),
+        (17, false, false, vec![0, 17, 1]),
+        (17, true, true, vec![0, 17]),
+    ] {
+        let (mut manager, peers, _receivers) = rs_fixture(2, 4);
+        let active = one_prefix_chain(0xFDE8_2102);
+        complete_prestage(&mut manager, peers[0], &active);
+        commit_fenced(&mut manager, &peers, &active);
+        assert!(manager.transition_source_retiring().is_some());
+        manager.flush_poll_budget = std::time::Duration::MAX;
+        crate::manager::tests::distribution_window::untimed_window(&mut manager);
+        let (tx, rx) = mpsc::channel(4);
+        manager.rx = rx;
+        let (general, queries) = mpsc::channel(4);
+        manager.query_rx = queries;
+        let sentinel = queue_retirement_batch_and_successor(
+            &mut manager,
+            &tx,
+            rows,
+            follows_with_eor,
+            closes_prior_window,
+        );
+        let mut last_count = manager.loc_rib.len();
+        let mut actor = Box::pin(manager.run_actor());
+        for expected in increments {
+            let (reply, mut count) = oneshot::channel();
+            general
+                .try_send(RibUpdate::QueryLocRibCount { reply })
+                .unwrap();
+            let (reply, mut stale) = oneshot::channel();
+            if rows > limit {
+                general
+                    .try_send(RibUpdate::LookupBestPath {
+                        prefix: Prefix::V4(sentinel),
+                        reply,
+                    })
+                    .unwrap();
+            }
+            let before = group_work();
+            assert!(
+                actor
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            // An independent general query served after this poll's route work.
+            let received = count
+                .try_recv()
+                .expect("query answered in each service unit");
+            assert_eq!(
+                received - last_count,
+                expected,
+                "rows={rows}, following EoR={follows_with_eor}"
+            );
+            assert_eq!(work_since(&before, "optional_retirement_pages"), 0);
+            if rows > limit {
+                assert!(
+                    stale.try_recv().unwrap().unwrap().best.unwrap().is_stale,
+                    "queued EoR must leave the stale route installed"
+                );
+            }
+            last_count = received;
+        }
+        if rows > limit {
+            // The first two reads saw 1,024 and one new row respectively.
+            // An early EoR would also have removed the unrefreshed sentinel.
+            let (reply, mut count) = oneshot::channel();
+            general
+                .try_send(RibUpdate::QueryLocRibCount { reply })
+                .unwrap();
+            let (reply, mut stale) = oneshot::channel();
+            general
+                .try_send(RibUpdate::LookupBestPath {
+                    prefix: Prefix::V4(sentinel),
+                    reply,
+                })
+                .unwrap();
+            assert!(
+                actor
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            assert!(stale.try_recv().unwrap().is_none());
+            assert_eq!(
+                count.try_recv().unwrap(),
+                last_count - 1,
+                "EoR retires exactly the stale sentinel on poll three"
+            );
+        }
+    }
+}
+
+fn retirement_input_fixture() -> (
+    RibManager,
+    mpsc::Sender<RibUpdate>,
+    Vec<mpsc::Receiver<OutboundRouteUpdate>>,
+) {
+    let (mut manager, peers, receivers) = rs_fixture(2, 4);
+    let policy = one_prefix_chain(0xFDE8_2102);
+    complete_prestage(&mut manager, peers[0], &policy);
+    commit_fenced(&mut manager, &peers, &policy);
+    assert!(manager.transition_source_retiring().is_some());
+    crate::manager::tests::distribution_window::untimed_window(&mut manager);
+    let (tx, rx) = mpsc::channel(8);
+    manager.rx = rx;
+    (manager, tx, receivers)
+}
+
+fn retirement_eor(peer: PeerId) -> RibUpdate {
+    RibUpdate::EndOfRib {
+        peer,
+        session_id: 0,
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retirement_chunk_start_leaves_a_passed_session_end_at_the_head() {
+    let (mut manager, tx, _receivers) = retirement_input_fixture();
+    let other = peer_v4(OVERLAP_RESTARTER);
+    register_test_peer(&mut manager, other, 0);
+    tx.try_send(RibUpdate::PeerDown {
+        peer: other,
+        session_id: 0,
+    })
+    .unwrap();
+    let (key, permit) = send_metered_answer(&tx, vec![source_route(210, 200, false)], false);
+    assert!(manager.drain_primary_unit(true).await);
+    assert_eq!(
+        crate::manager::tests::inbound_overtake::overtakes(&manager),
+        [("drain".to_owned(), 1.0)]
+    );
+    assert!(
+        matches!(manager.parked.peek(&mut manager.rx), Some(RibUpdate::PeerDown { peer, .. }) if *peer == other)
+    );
+    assert!(manager.loc_rib.get(&key).is_none());
+    assert_eq!(permit.unfinished(), 1);
+    assert!(manager.drain_primary_unit(true).await);
+    assert_eq!(permit.unfinished(), 0);
+    assert!(manager.loc_rib.get(&key).is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn retirement_chunk_start_leaves_a_successor_beyond_the_expiry_cutoff_unread() {
+    let (mut manager, tx, _receivers) = retirement_input_fixture();
+    let (key, permit) = send_metered_answer(&tx, vec![source_route(210, 200, false)], false);
+    let now = tokio::time::Instant::now();
+    let timer = crate::manager::ExpiryTimer::GrStale;
+    manager
+        .expiry_cutoffs
+        .observe(timer, Some(now), now, manager.primary_backlog());
+    tx.try_send(retirement_eor(peer_v4(SOURCE))).unwrap();
+    // The ordinary expiry drain also disables combined work at its caller.
+    assert!(manager.drain_primary_unit(true).await);
+    assert_eq!(manager.expiry_cutoffs.remaining(timer), 0);
+    assert_eq!((manager.parked.len(), manager.rx.len()), (0, 1));
+    assert!(manager.loc_rib.get(&key).is_none());
+    assert_eq!(permit.unfinished(), 1);
+    assert!(manager.drain_primary_unit(true).await);
+    assert_eq!(permit.unfinished(), 0);
+    assert!(manager.loc_rib.get(&key).is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn retirement_chunk_start_defers_a_previously_indexed_fifo_head() {
+    let (mut manager, tx, _receivers) = retirement_input_fixture();
+    let other = peer_v4(OVERLAP_RESTARTER);
+    register_test_peer(&mut manager, other, 0);
+    let wide = |start: u8| {
+        (start..start + 17)
+            .map(|i| source_route(i, 200, false))
+            .collect()
+    };
+    let (first_key, first) = send_metered_answer(&tx, wide(40), false);
+    let (key, second) = send_metered_answer(&tx, wide(70), false);
+    let mut row = source_route(210, 200, false);
+    set_peer(&mut row, other);
+    let (small_key, small) = send_metered_answer(&tx, vec![row], false);
+    tx.try_send(retirement_eor(peer_v4(SOURCE))).unwrap();
+    assert!(manager.drain_primary_unit(true).await);
+    assert_eq!(
+        crate::manager::tests::inbound_overtake::overtakes(&manager),
+        [("drain".to_owned(), 1.0)]
+    );
+    assert!(manager.drain_primary_unit(true).await);
+    // The small chunk opened the window and admitted the first wide input.
+    assert!(manager.loc_rib.get(&small_key).is_some());
+    assert!(manager.loc_rib.get(&first_key).is_none());
+    assert_eq!((small.unfinished(), first.unfinished()), (1, 17));
+    assert_eq!(manager.pending_route_batches.len(), 1);
+    assert_eq!(
+        (manager.parked.len(), manager.parked.indexed_rows()),
+        (1, 17)
+    );
+    assert!(manager.drain_primary_unit(true).await);
+    assert!(manager.loc_rib.get(&first_key).is_some());
+    assert_eq!((small.unfinished(), first.unfinished()), (0, 0));
+    assert_eq!(
+        (manager.parked.len(), manager.parked.indexed_rows()),
+        (1, 17)
+    );
+    assert!(manager.pending_route_batches.is_empty());
+    assert!(manager.drain_primary_unit(true).await);
+    assert_eq!(second.unfinished(), 17);
+    assert!(manager.loc_rib.get(&key).is_none());
+    assert!(manager.drain_primary_unit(true).await);
+    assert_eq!(second.unfinished(), 0);
+    assert!(manager.loc_rib.get(&key).is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn retirement_chunk_start_requires_at_most_one_parked_head_before_and_after_admission() {
+    for context_first in [false, true] {
+        let (mut manager, tx, _receivers) = retirement_input_fixture();
+        let context = || RibUpdate::PeerAddPathLimits {
+            peer: peer_v4(SOURCE),
+            session_id: 0,
+            limits: vec![],
+        };
+        if context_first {
+            tx.try_send(context()).unwrap();
+        }
+        let rows = (40..57).map(|i| source_route(i, 200, false)).collect();
+        let (key, permit) = send_metered_answer(&tx, rows, false);
+        if !context_first {
+            tx.try_send(context()).unwrap();
+        }
+        tx.try_send(retirement_eor(peer_v4(SOURCE))).unwrap();
+        if context_first {
+            assert!(manager.drain_primary_unit(true).await);
+            assert_eq!(
+                (manager.parked.len(), manager.parked.indexed_rows()),
+                (2, 0)
+            );
+        }
+        assert!(manager.drain_primary_unit(true).await);
+        assert_eq!(manager.parked.len(), if context_first { 1 } else { 2 });
+        assert_eq!(permit.unfinished(), 17);
+        assert!(manager.loc_rib.get(&key).is_none());
+        assert!(manager.drain_primary_unit(true).await);
+        assert!(manager.loc_rib.get(&key).is_some());
+        assert_eq!(permit.unfinished(), 0);
     }
 }

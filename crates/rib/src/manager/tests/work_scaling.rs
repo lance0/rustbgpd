@@ -2063,8 +2063,9 @@ fn destination_prestage_churn(size: usize, prepare: bool) -> Work {
     }
     let mut changed: BTreeSet<_> = (0..size).map(|index| prefix(1, index)).collect();
     if prepare {
-        let Prefix::V4(captured) = manager.prestaged_inventory.as_ref().unwrap().announce[0].prefix
-        else {
+        let captured_rows = &manager.prestaged_inventory.as_ref().unwrap().announce;
+        assert_eq!(captured_rows.len(), 1, "churn starts after the first slot");
+        let Prefix::V4(captured) = captured_rows[0].prefix else {
             unreachable!("IPv4 fixture")
         };
         if !changed.contains(&captured) {
@@ -2119,7 +2120,11 @@ fn destination_prestage_churn(size: usize, prepare: bool) -> Work {
     if prepare {
         let before: usize = encoders.iter().map(|encoder| encoder.probe_count()).sum();
         let inventory = checkpoints_in(|| {
-            while manager.prestaged_inventory.as_ref().unwrap().announce.len() < routes {
+            while manager
+                .pending_destination_prestage
+                .as_ref()
+                .is_some_and(|prestage| !prestage.inventory_complete)
+            {
                 manager.advance_destination_prestage();
             }
         });
@@ -2132,7 +2137,9 @@ fn destination_prestage_churn(size: usize, prepare: bool) -> Work {
         work.insert("prestage probe checkpoints", probes[ALL]);
         let after: usize = encoders.iter().map(|encoder| encoder.probe_count()).sum();
         work.insert("prestage exact probes", after - before);
-        assert_eq!(after - before, routes, "one probe per destination row");
+        // The one changed key already visited stays in the inventory. The
+        // other changed keys are first evaluated at commit.
+        assert_eq!(after - before, routes - (changed.len() - 1));
         assert_eq!(response.try_recv().unwrap(), Ok(()));
         let (reply, mut response) = oneshot::channel();
         manager.handle_update(RibUpdate::ReplacePeerExportPolicies {

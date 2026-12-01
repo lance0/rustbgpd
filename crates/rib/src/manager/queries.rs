@@ -4499,7 +4499,7 @@ impl RibManager {
         crate::update::OutboundResyncState {
             pending,
             dirty_secs: reconciling
-                .or_else(|| self.dirty_since.get(&peer).copied())
+                .or_else(|| self.dirty_since.get(&peer).map(|episode| episode.since))
                 .filter(|_| pending)
                 .map(|since| since.elapsed().as_secs()),
             advertised_count_pending: self.private_unicast_admission_incomplete(peer)

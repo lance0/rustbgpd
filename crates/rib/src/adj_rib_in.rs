@@ -911,6 +911,81 @@ impl AdjRibIn {
         checkpoint.checkpoint(RetirementProgress::Boundary);
     }
 
+    /// A large detached unicast slab, including holes left by previous withdrawals.
+    pub(crate) fn needs_paged_unicast_retirement(&self, page: usize) -> bool {
+        self.routes.slot_count() > page
+    }
+
+    pub(crate) fn only_unicast_retirement(&self) -> bool {
+        self.flowspec_len() == 0
+            && self.evpn_routes.routes.retirement_finished()
+            && self.bgpls_len() == 0
+            && self.vpn_routes.routes.retirement_finished()
+            && self.labeled_routes.routes.retirement_finished()
+            && self.rtc_len() == 0
+    }
+
+    #[cfg(feature = "bench-internals")]
+    pub(crate) fn unicast_slots_retired(&self) -> bool {
+        self.routes.retirement_finished()
+    }
+
+    /// Empty path lists remain as a conflict index until the last outbound
+    /// page has been delivered.
+    pub(crate) fn has_departing_prefix(&self, prefix: &Prefix) -> bool {
+        self.prefix_index.get(prefix).is_some()
+    }
+
+    /// Retire one physical page. Each prefix is selected once, after its last
+    /// path retires. Return true after the conflict index has also retired.
+    pub(crate) fn retire_unicast_departure_page(
+        &mut self,
+        budget: usize,
+        prefixes: &mut std::collections::HashSet<Prefix>,
+        retired_prefixes: &mut Vec<Prefix>,
+        mut visit: impl FnMut(),
+    ) -> bool {
+        if self.routes.retirement_finished() {
+            // Move sorted conflict identities into a trivially droppable array.
+            // Reserve once before the first page so no later poll copies earlier keys.
+            let start = retired_prefixes.len();
+            if start == 0 {
+                retired_prefixes.reserve_exact(
+                    self.prefix_index.family_len(Afi::Ipv4)
+                        + self.prefix_index.family_len(Afi::Ipv6),
+                );
+            }
+            retired_prefixes.extend(self.release_prefixes_from(None).take(budget));
+            for prefix in &retired_prefixes[start..] {
+                visit();
+                self.prefix_index.remove(prefix);
+            }
+            return retired_prefixes.len() - start < budget;
+        }
+        for _ in 0..budget {
+            if self.routes.retirement_finished() {
+                break;
+            }
+            visit();
+            if let Some(route) = self.routes.pop_retiring_slot() {
+                let ids = self
+                    .prefix_index
+                    .get_mut(&route.prefix)
+                    .expect("departing path indexed");
+                let removed = ids.remove(route.path_id);
+                debug_assert!(removed.is_some());
+                if !self.llgr_stale_local_tags.is_empty() {
+                    self.llgr_stale_local_tags
+                        .remove(&(route.prefix, route.path_id));
+                }
+                if ids.is_empty() {
+                    prefixes.insert(route.prefix);
+                }
+            }
+        }
+        false
+    }
+
     /// Create a new empty Adj-RIB-In for the given peer.
     #[must_use]
     pub fn new(peer: PeerId) -> Self {
@@ -1170,6 +1245,19 @@ impl AdjRibIn {
     #[must_use]
     pub fn len(&self) -> usize {
         self.routes.len()
+    }
+
+    /// Live path counts in GR retention's family-table order.
+    pub(crate) fn family_table_lengths(&self) -> [usize; 7] {
+        [
+            self.len(),
+            self.flowspec_len(),
+            self.evpn_len(),
+            self.bgpls_len(),
+            self.vpn_len(),
+            self.labeled_len(),
+            self.rtc_len(),
+        ]
     }
 
     /// Unicast routes stored per AFI as `[IPv4, IPv6]`, read from the RPKI
@@ -4313,6 +4401,97 @@ mod tests {
                 "PATH_INDEX N={n} budget={budget} insert={insert} replace={replace} lookup={lookup} absent={absent} remove={remove}"
             );
         }
+    }
+
+    #[test]
+    fn source_departure_retires_holes_and_add_path_siblings_before_releasing_conflicts() {
+        let peer = Ipv4Addr::new(10, 0, 0, 1);
+        let mut rib = AdjRibIn::new(PeerId::from_ipv4(peer));
+        let key = crowded_path_routes(0).0.prefix;
+        for id in 0..10 {
+            rib.insert(crowded_path_routes(id).0);
+        }
+        for id in 5..10 {
+            assert!(rib.withdraw(&key, id));
+        }
+        assert!(rib.needs_paged_unicast_retirement(5));
+        assert!(rib.only_unicast_retirement());
+        let mut retired = Vec::new();
+        for page in 0..4 {
+            let mut affected = std::collections::HashSet::new();
+            let mut visits = 0;
+            assert!(
+                !rib.retire_unicast_departure_page(3, &mut affected, &mut retired, || visits += 1)
+            );
+            assert_eq!(visits, if page == 3 { 1 } else { 3 });
+            assert_eq!(affected.contains(&key), page == 3);
+            assert!(rib.has_departing_prefix(&key));
+        }
+        assert!(rib.retire_unicast_departure_page(
+            3,
+            &mut std::collections::HashSet::new(),
+            &mut retired,
+            || {}
+        ));
+        assert!(!rib.has_departing_prefix(&key));
+        assert_eq!(retired, [key]);
+    }
+
+    #[test]
+    fn source_departure_retains_exact_conflicts_across_ordered_dual_stack_pages() {
+        use rustbgpd_wire::{Ipv4Prefix, Ipv6Prefix};
+        let v4 = |len| Prefix::V4(Ipv4Prefix::new("10.0.0.0".parse().unwrap(), len));
+        let v6 = |len| Prefix::V6(Ipv6Prefix::new("2001:db8::".parse().unwrap(), len));
+        let keys = [v6(48), v4(16), v6(32), v4(8)];
+        let mut rib = AdjRibIn::new(PeerId::from_ipv4(Ipv4Addr::LOCALHOST));
+        for key in keys {
+            let mut route = crowded_path_routes(0).0;
+            route.prefix = key;
+            rib.insert(route);
+        }
+        let mut retired = Vec::new();
+        let mut done = false;
+        while !done {
+            done = rib.retire_unicast_departure_page(
+                1,
+                &mut std::collections::HashSet::new(),
+                &mut retired,
+                || {},
+            );
+            for key in keys {
+                assert!(rib.has_departing_prefix(&key) || retired.binary_search(&key).is_ok());
+            }
+            for other in [v4(24), v6(64)] {
+                assert!(
+                    !rib.has_departing_prefix(&other) && retired.binary_search(&other).is_err()
+                );
+            }
+        }
+        assert_eq!(retired, [v4(8), v4(16), v6(32), v6(48)]);
+        eprintln!(
+            "sorted conflict inventory uses {} bytes per prefix",
+            std::mem::size_of::<Prefix>()
+        );
+    }
+
+    #[test]
+    fn source_departure_leaves_retained_non_unicast_slabs_on_their_retirement_path() {
+        let addr = Ipv4Addr::new(10, 0, 0, 1);
+        let mut rib = AdjRibIn::new(PeerId::from_ipv4(addr));
+        let key = insert_evpn_imet(&mut rib, addr, 1, vec![]);
+        assert!(rib.withdraw_evpn(&key));
+        assert!(!rib.only_unicast_retirement());
+        let (_, vpn, labeled) = crowded_path_routes(0);
+        let mut rib = AdjRibIn::new(PeerId::from_ipv4(addr));
+        let key = vpn.key();
+        rib.insert_vpn(vpn);
+        assert!(rib.withdraw_vpn(&key));
+        assert!(!rib.only_unicast_retirement());
+        let mut rib = AdjRibIn::new(PeerId::from_ipv4(addr));
+        let key = labeled.key();
+        rib.insert_labeled(labeled);
+        assert!(rib.withdraw_labeled(&key));
+        assert!(!rib.only_unicast_retirement());
     }
 
     #[test]

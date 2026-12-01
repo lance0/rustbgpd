@@ -1,3 +1,4 @@
+use super::initial_member_replay::PacedFallbackCause;
 use crate::PeerId;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -40,7 +41,7 @@ pub(super) enum FamilyReplayOutcome {
     /// families leave their outstanding rows with the owed-key drain.
     NoReleaseRows,
     Deferred,
-    Failed,
+    Failed(PacedFallbackCause),
 }
 
 /// Append to `withdraw` every `held` key the answer neither announces nor
@@ -1125,7 +1126,7 @@ impl RibManager {
                         .is_some_and(|owed| self.owes_held_rebuild(peer, owed))
                 {
                     self.defer_refresh_answer(peer, family, suppress_eor);
-                    return FamilyReplayOutcome::Failed;
+                    return FamilyReplayOutcome::Failed(PacedFallbackCause::MissingProof);
                 }
                 (suppress_eor, self.eor.behind_orf_table(peer, family))
             }
@@ -1136,7 +1137,7 @@ impl RibManager {
                     if matches!(replay_kind, FamilyReplayKind::SelectionRelease) {
                         self.recover_initial_member_replay(
                             peer,
-                            super::initial_member_replay::PacedFallbackCause::SelectionRelease,
+                            PacedFallbackCause::SelectionRelease,
                         );
                     }
                     return FamilyReplayOutcome::Deferred;
@@ -1174,8 +1175,8 @@ impl RibManager {
                 if !self.retain_initial_group_admitted(peer) {
                     return FamilyReplayOutcome::NoReleaseRows;
                 }
-                self.mark_outbound_dirty(peer);
-                return FamilyReplayOutcome::Failed;
+                self.mark_release_resync(peer, PacedFallbackCause::MissingProof);
+                return FamilyReplayOutcome::Failed(PacedFallbackCause::MissingProof);
             }
         }
         // A refresh or replay response is one whole-table operation, with
@@ -1184,6 +1185,7 @@ impl RibManager {
         // selection release is the diff of a family whose ordinary changes
         // were frozen: an ordinary envelope, admitted against credit.
         let mut own_operation = None;
+        let mut admission_failure = OutboundCommitFailure::WriterUnavailable;
         let latched =
             operation.is_some() || !matches!(replay_kind, FamilyReplayKind::SelectionRelease);
         let operation = match operation {
@@ -1199,6 +1201,7 @@ impl RibManager {
             ) {
                 Ok(operation) => Some(own_operation.insert(operation)),
                 Err(failure) => {
+                    admission_failure = failure;
                     let _ = self.outbound_commit_failed(peer, failure);
                     None
                 }
@@ -1209,6 +1212,7 @@ impl RibManager {
             // nothing, and the caller leaves the peer dirty.
             None if !latched => {
                 if self.outbound_credit_exhausted(peer) {
+                    admission_failure = super::outbound_credit::CREDIT_REFUSAL;
                     self.refuse_outbound_for_credit(peer);
                     None
                 } else {
@@ -1222,7 +1226,8 @@ impl RibManager {
             Some(operation) => {
                 let refresh = matches!(replay_kind, FamilyReplayKind::PeerRefresh { .. });
                 let owed = refresh && self.owes(peer, family);
-                if refresh && self.absorb_owed_family(peer, family, operation).is_err() {
+                if refresh && let Err(failure) = self.absorb_owed_family(peer, family, operation) {
+                    admission_failure = failure;
                     None
                 } else {
                     // The absorbed keys were the rest of the family's initial
@@ -1265,7 +1270,7 @@ impl RibManager {
                     debug!(%peer, ?family, "outbound replay deferred: outbound credit or capacity unavailable");
                 }
             }
-            return FamilyReplayOutcome::Failed;
+            return FamilyReplayOutcome::Failed(admission_failure.paced_fallback_cause());
         };
         // RFC 7313 §4: once any owed rows have been absorbed, an ordinary
         // answer may start only if the initial EoR has actually been admitted.
@@ -1281,7 +1286,7 @@ impl RibManager {
                 self.mark_outbound_dirty(peer);
             }
             self.defer_refresh_answer(peer, family, suppress_eor);
-            return FamilyReplayOutcome::Failed;
+            return FamilyReplayOutcome::Failed(PacedFallbackCause::WriterUnavailable);
         }
         if !latched {
             self.note_outbound_staging(peer);
@@ -1306,7 +1311,7 @@ impl RibManager {
             clean_evpn_feed
         } else if let Some(gid) = owned_evpn {
             if !self.capture_shared_evpn_admitted(peer) {
-                return FamilyReplayOutcome::Failed;
+                return FamilyReplayOutcome::Failed(PacedFallbackCause::MissingProof);
             }
             let Some(feed) = self.prepare_complete_evpn_feed(peer, gid, None, false) else {
                 if let Some(handle) = self.evpn_recovery_handle(peer) {
@@ -1314,7 +1319,7 @@ impl RibManager {
                 }
                 self.mark_outbound_dirty_inner(peer, false);
                 self.retry_evpn_recovery_reset(peer);
-                return FamilyReplayOutcome::Failed;
+                return FamilyReplayOutcome::Failed(PacedFallbackCause::ProofState);
             };
             Some(feed)
         } else {
@@ -1332,7 +1337,7 @@ impl RibManager {
             }
             self.mark_outbound_dirty_inner(peer, false);
             self.retry_evpn_recovery_reset(peer);
-            return FamilyReplayOutcome::Failed;
+            return FamilyReplayOutcome::Failed(PacedFallbackCause::ProofState);
         }
         let mut evpn_complete_feed = None;
         let mut unicast = super::distribution::UnicastDistributionResult::default();
@@ -2416,7 +2421,7 @@ impl RibManager {
                 &self.replacement_readiness,
             );
             self.replacement_checkpoint(true);
-            return FamilyReplayOutcome::Failed;
+            return FamilyReplayOutcome::Failed(PacedFallbackCause::WriterUnavailable);
         }
         if matches!(replay_kind, FamilyReplayKind::SelectionRelease) {
             // Ordinary release already committed every changed slot; only
@@ -2656,7 +2661,7 @@ impl RibManager {
                 &self.replacement_readiness,
             );
             self.replacement_checkpoint(true);
-            return FamilyReplayOutcome::Failed;
+            return FamilyReplayOutcome::Failed(failure.paced_fallback_cause());
         }
         self.update_policy_filtered_routes_for_prefixes(
             peer,
@@ -2817,7 +2822,7 @@ impl RibManager {
             {
                 self.deferred_refresh_cursor = Some(peer);
                 self.retry_pending_refresh(peer);
-                if poll_start.elapsed() >= self.flush_poll_budget {
+                if self.poll_budget_spent(poll_start) {
                     return peers[index + 1..]
                         .iter()
                         .any(|peer| self.pending_refresh.contains_key(peer));

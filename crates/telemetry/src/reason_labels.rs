@@ -141,6 +141,8 @@ pub enum PacedJob {
     InitialReplay,
     /// A departed source's withdrawals, delivered to members in pages.
     SourceDeparture,
+    /// Best-path selection during an IPv4 or IPv6 unicast release.
+    ReleaseSelection,
     /// A selection-release fan-out, delivered to members in pages.
     ReleaseFanout,
     /// A grouped member's resync after it fell behind, reconciled in pages.
@@ -148,19 +150,32 @@ pub enum PacedJob {
     /// The emptied source group of a clean export-policy transition,
     /// retired in pages after the commit.
     SourceRetirement,
+    /// A fenced export-policy cohort.
+    CleanTransition,
+    /// An optional destination prepared before a policy transition.
+    DestinationPrestage,
+    /// The prepared inventory for a clean policy transition.
+    PolicyInventory,
+    /// A receiver draining its shared owed-row cursor.
+    OwedRows,
 }
 
 impl PacedJob {
     /// Every job label.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 13] = [
         Self::FirstGroupBuild,
         Self::PerClientBestBuild,
         Self::ReloadBuild,
         Self::InitialReplay,
         Self::SourceDeparture,
+        Self::ReleaseSelection,
         Self::ReleaseFanout,
         Self::GroupedResync,
         Self::SourceRetirement,
+        Self::CleanTransition,
+        Self::DestinationPrestage,
+        Self::PolicyInventory,
+        Self::OwedRows,
     ];
 
     /// Canonical job label shared by metrics and diagnostics.
@@ -172,15 +187,19 @@ impl PacedJob {
             Self::ReloadBuild => "reload_build",
             Self::InitialReplay => "initial_replay",
             Self::SourceDeparture => "source_departure",
+            Self::ReleaseSelection => "release_selection",
             Self::ReleaseFanout => "release_fanout",
             Self::GroupedResync => "grouped_resync",
             Self::SourceRetirement => "source_retirement",
+            Self::CleanTransition => "clean_transition",
+            Self::DestinationPrestage => "destination_prestage",
+            Self::PolicyInventory => "policy_inventory",
+            Self::OwedRows => "owed_rows",
         }
     }
 }
 
-/// Why a paced RIB job handed its work to a one-turn path: the dirty
-/// resync, a one-turn initial table, or a synchronous group build.
+/// Why a paced RIB job declined, retried, or handed off its work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PacedFallbackCause {
     /// The member's group or its published table changed under the job.
@@ -227,7 +246,7 @@ pub enum PacedFallbackCause {
     RetainedProof,
     /// The member's initial table waits for its ORF ROUTE-REFRESH.
     OrfPending,
-    /// The member's admitted-proof record could not start a replay.
+    /// An admitted proof could not start replay, or a prestaged export proof became invalid.
     ProofState,
     /// The replay's proof fits under neither recovery cap.
     ProofBudget,
@@ -235,7 +254,7 @@ pub enum PacedFallbackCause {
     PolicyEvaluation,
     /// A session or validation snapshot the job depends on changed.
     SourceChanged,
-    /// Ingest kept the job behind for its whole turn budget.
+    /// The job reached its lag, restart, or precommit time limit.
     Lag,
     /// Another paced build held the build slot.
     SlotBusy,
@@ -243,11 +262,25 @@ pub enum PacedFallbackCause {
     CleanTransition,
     /// The receiver fell behind the shared owed-row cap and was evicted.
     OwedRowCap,
+    /// No prepared inventory was available.
+    InventoryMissing,
+    /// The prepared inventory was incomplete or no longer covered the cohort.
+    InventoryIncomplete,
+    /// The fenced inventory failed its route or group checks.
+    InventoryRejected,
+    /// A dirty prestaged export proof could no longer certify the payload.
+    DirtyProofRetired,
+    /// An exact export probe or encoded length rejected a route.
+    ExactExport,
+    /// A source departure fits the synchronous receiver-key threshold.
+    SmallDeparture,
+    /// A page could not acquire outbound queue credit.
+    OutboundCredit,
 }
 
 impl PacedFallbackCause {
     /// Every bounded fallback cause.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 36] = [
         Self::GroupChanged,
         Self::AlreadyDirty,
         Self::ScanRepairLimit,
@@ -277,6 +310,13 @@ impl PacedFallbackCause {
         Self::SlotBusy,
         Self::CleanTransition,
         Self::OwedRowCap,
+        Self::InventoryMissing,
+        Self::InventoryIncomplete,
+        Self::InventoryRejected,
+        Self::DirtyProofRetired,
+        Self::ExactExport,
+        Self::SmallDeparture,
+        Self::OutboundCredit,
     ];
 
     /// Canonical cause label shared by metrics and diagnostics.
@@ -312,6 +352,13 @@ impl PacedFallbackCause {
             Self::SlotBusy => "slot_busy",
             Self::CleanTransition => "clean_transition",
             Self::OwedRowCap => "owed_row_cap",
+            Self::InventoryMissing => "inventory_missing",
+            Self::InventoryIncomplete => "inventory_incomplete",
+            Self::InventoryRejected => "inventory_rejected",
+            Self::DirtyProofRetired => "dirty_proof_retired",
+            Self::ExactExport => "exact_export",
+            Self::SmallDeparture => "small_departure",
+            Self::OutboundCredit => "outbound_credit",
         }
     }
 }

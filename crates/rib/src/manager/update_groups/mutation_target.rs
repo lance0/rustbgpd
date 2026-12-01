@@ -45,7 +45,7 @@ impl RibManager {
         update: &RibUpdate,
         held: usize,
     ) -> bool {
-        let (replacements, clean) = match update.unmetered() {
+        let (replacements, clean) = match crate::manager::intake::operation(update) {
             RibUpdate::ReplacePeerExportPolicies { replacements, .. }
                 if replacements.len() >= 2 =>
             {
@@ -165,7 +165,7 @@ impl RibManager {
                     )
             })
         };
-        match update.unmetered() {
+        match crate::manager::intake::operation(update) {
             RibUpdate::ReplacePeerExportPolicy {
                 peer,
                 export_policy,

@@ -13,6 +13,7 @@ use tracing::{debug, info, warn};
 use super::distribution::OutboundCommitBatch;
 use super::eor_hold::{EorHold, EorTrigger};
 use super::helpers::prefix_family;
+use super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use super::{
     ExactExportKey, LiveSessionRecord, MAX_LIVE_SESSIONS_PER_PEER, PolicyFilteredRouteKey,
     RibManager,
@@ -750,6 +751,57 @@ impl RibManager {
                     successor.flowspec_lens(),
                 )
             });
+        let (unicast, evpn, flowspec) = published;
+        crate::manager::helpers::set_rib_prefixes(
+            &self.metrics,
+            &peer.label(),
+            crate::manager::helpers::UNICAST_FAMILIES,
+            unicast,
+        );
+        self.metrics.set_rib_prefixes(
+            &peer.label(),
+            "l2vpn_evpn",
+            crate::manager::helpers::gauge_val(evpn),
+        );
+        crate::manager::helpers::set_rib_prefixes(
+            &self.metrics,
+            &peer.label(),
+            crate::manager::helpers::FLOWSPEC_FAMILIES,
+            flowspec,
+        );
+        // These jobs observe selection across prefixes. Retain their atomic
+        // teardown ordering while the ordinary unicast path selects by page.
+        let input_refused = if pace_departure
+            && rib.needs_paged_unicast_retirement(super::ROUTES_RECEIVED_CHUNK_SIZE)
+        {
+            let cause = if self.source_departure.is_some() {
+                Some(PacedFallbackCause::SlotBusy)
+            } else if self
+                .selection_deferral
+                .as_ref()
+                .is_some_and(super::selection_deferral::SelectionDeferral::may_hold)
+            {
+                Some(PacedFallbackCause::SelectionRelease)
+            } else if self.outbound_limit_configured() {
+                Some(PacedFallbackCause::PrefixLimit)
+            } else if !rib.only_unicast_retirement()
+                || self.conditional_advertisements.any_defined()
+                || self.flowspec_validation_enabled()
+            {
+                Some(PacedFallbackCause::IneligibleShape)
+            } else {
+                None
+            };
+            if let Some(cause) = cause {
+                self.note_paced_fallback(PacedJob::SourceDeparture, cause, peer);
+                true
+            } else {
+                self.start_detached_source_departure(peer, rib);
+                return;
+            }
+        } else {
+            false
+        };
         self.with_peer_teardown_readiness(|manager| {
             let readiness = manager.replacement_readiness.clone();
             #[cfg(test)]
@@ -809,27 +861,32 @@ impl RibManager {
                 .map(crate::route::RtcRibRoute::key)
                 .collect();
             debug!(%peer, cleared = count, "peer adj-rib-in cleared");
-            let (unicast, evpn, flowspec) = published;
-            crate::manager::helpers::set_rib_prefixes(
-                &manager.metrics,
-                &peer.label(),
-                crate::manager::helpers::UNICAST_FAMILIES,
-                unicast,
-            );
-            manager.metrics.set_rib_prefixes(
-                &peer.label(),
-                "l2vpn_evpn",
-                crate::manager::helpers::gauge_val(evpn),
-            );
-            crate::manager::helpers::set_rib_prefixes(
-                &manager.metrics,
-                &peer.label(),
-                crate::manager::helpers::FLOWSPEC_FAMILIES,
-                flowspec,
-            );
             let mut changed = manager.recompute_best(&affected);
-            if pace_departure && manager.large_source_departure(affected.len() + fs_affected.len())
-            {
+            #[cfg(feature = "bench-internals")]
+            if let Some(probe) = &manager.departure_probe {
+                probe.selection_finished(false);
+            }
+            let keys = affected.len() + fs_affected.len();
+            let fanout_refusal = manager.departure_fanout_refusal(keys, pace_departure);
+            if !input_refused {
+                // The detached input and its receiver delivery belong to this one teardown.
+                let cause = if !evpn_affected.is_empty()
+                    || !bgpls_affected.is_empty()
+                    || !vpn_affected.is_empty()
+                    || !labeled_affected.is_empty()
+                    || !rtc_affected.is_empty()
+                {
+                    Some(PacedFallbackCause::IneligibleShape)
+                } else if keys != 0 {
+                    fanout_refusal
+                } else {
+                    None
+                };
+                if let Some(cause) = cause {
+                    manager.note_paced_fallback(PacedJob::SourceDeparture, cause, peer);
+                }
+            }
+            if fanout_refusal.is_none() {
                 manager.start_source_departure(
                     peer,
                     std::mem::take(&mut affected),
@@ -981,6 +1038,14 @@ impl RibManager {
                 }
             });
         });
+        if pace_departure
+            && self
+                .source_departure
+                .as_ref()
+                .is_none_or(|work| work.source != peer)
+        {
+            super::slice_timing::source_departure_finished(peer);
+        }
     }
 
     /// Reclaim dead interned sets after the peer's last export stage retires.
@@ -2374,14 +2439,15 @@ impl RibManager {
                         retained.push(family);
                     }
                 }
-                self.with_selection_readiness(|manager| {
+                let original_rows = self.with_selection_readiness(|manager| {
                     // PeerUp carries no terminal cause. N alone cannot establish a graceful end.
-                    manager.mark_gr_retention_with_readiness(peer, &retained, false);
+                    manager.mark_gr_retention_with_readiness(peer, &retained, false)
                 });
                 if let Some(llgr_config) = llgr_config {
                     self.enter_llgr_phase(peer, &llgr_only, &llgr_config, None);
                     self.llgr_peer_config.insert(peer, llgr_config);
                 }
+                self.note_gr_departure_if_rows_removed(peer, original_rows);
             }
             // Transport recreates the outbound channel whenever a session
             // ends, so one connection never registers twice.

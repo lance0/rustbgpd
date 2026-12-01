@@ -420,6 +420,29 @@ impl RibManager {
         }
     }
 
+    /// Releasing these windows may only clear the grace hold. The active
+    /// departure still owns every owed family, so no marker can be emitted.
+    pub(super) fn grace_expiry_keeps_wire_held(&self, bound: tokio::time::Instant) -> bool {
+        self.helper_stale_exempt.is_empty()
+            && self.hold_exempt_withdrawn.is_empty()
+            && self
+                .eor_grace_deadlines
+                .iter()
+                .filter(|&(_, &due)| due <= bound)
+                .all(|(target, _)| {
+                    self.eor_grace
+                        .get(target)
+                        .and_then(|state| state.peer)
+                        .is_none_or(|peer| {
+                            self.eor.families(peer).all(|family| {
+                                self.source_departure
+                                    .as_ref()
+                                    .is_some_and(|work| work.holds_family(family))
+                            })
+                        })
+                })
+    }
+
     pub(super) fn next_eor_grace_deadline(&mut self) -> Option<tokio::time::Instant> {
         self.eor_grace_deadlines.min()
     }

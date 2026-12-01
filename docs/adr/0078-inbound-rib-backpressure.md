@@ -357,19 +357,84 @@ them.
 
 Sessions therefore share one bound of 16,384 route entries on bulk input
 queued for the RIB. A route-bearing message takes its entries from the bound
-before it is sent, at most 1,536 for one message, so an oversized Extended
-Message never needs the whole bound free or holds it. The entries travel in
-the same permit as the session budget and return on the same paths. A
-message that cannot take them waits at the head of its session's held
-messages, in session order and in the bound's arrival order, and the session
-reads nothing more meanwhile, as for a full channel. A message of at most 16
-entries from a session with at most 16 unfinished takes none, so a small
-UPDATE from an otherwise quiet peer never waits for other sessions' bulk
-input to be admitted. The excess this allows is at most 16 entries per
-session, and each oversized message in flight may exceed its 1,536-entry
-charge, at most one per session. `bgp_inbound_rib_backpressure_total` counts
-these holds as `cause="fleet_budget"`; the full channel is
+before it is sent. The entries travel in the same permit as the session
+budget and return on the same paths. A message that cannot take them waits
+at the head of its session's held messages, in session order and in the
+bound's arrival order, and the session reads nothing more meanwhile, as for
+a full channel. A message of at most 16 entries from a session with at most
+16 unfinished takes none, so a small UPDATE from an otherwise quiet peer
+never waits for other sessions' bulk input to be admitted. The excess this
+allows is at most 16 entries per session. `bgp_inbound_rib_backpressure_total`
+counts these holds as `cause="fleet_budget"`; the full channel is
 `cause="channel_full"`.
+
+Unicast route input of more than 1,536 entries is sent to the RIB as chunks
+of about 1,536 entries. An RFC 8654 Extended Message can carry about 16,000
+IPv4 /24 routes. Each chunk is a message of its own, charged its actual
+entries, and takes them in the bound's arrival order once the chunk before it
+is admitted. Other sessions' messages that ask in between are admitted
+between the chunks, and nothing later from the session passes them. The rows
+queued ahead of a small UPDATE then stay within the bound plus the bypass. As
+first merged, the bound charged each message at most 1,536 entries and sent
+it whole, so ten Extended Messages could queue about 164,000 entries and an
+unrelated UPDATE waited about 1.0 s.
+
+Every entry of one prefix, withdrawals and announcements of any path ID,
+stays in one chunk. The RIB applies a chunk as it applies one message,
+withdrawals first, so each prefix goes through the same steps as in the whole
+UPDATE. A distribution pass, a stale-route deadline, or an export-policy
+change or IPv6 unlock that goes ahead of the held chunks can fall between two
+chunks; it then separates prefixes, as it would between two UPDATEs, and
+never splits one. A prefix whose entries are all in an admitted chunk sees
+what the whole UPDATE sent before the deadline or command would produce, and
+a prefix in a held chunk sees what the whole UPDATE sent after it would
+produce. Splitting a prefix's entries instead (a withdrawal of one path ID
+and an announcement of another, or two Add-Path paths) would send a
+single-best receiver a transient withdrawal or the worse path first.
+
+The chunk size is one session budget. At the RIB's measured rate of about
+1.0M entries/s one chunk is about 1.5 ms of work, and the bound holds ten of
+them, enough to keep the RIB busy while a waiting session is woken. It is
+above a full standard UPDATE of /24s (about 1,013 routes), so typical
+standard input is not split. Splitting counts entries, not bytes: a standard
+UPDATE of very short prefixes, such as 3,617 bytes withdrawing 511 IPv4 and
+1,026 IPv6 prefixes of /10 or shorter, is split too.
+
+Chunks of split UPDATEs share distribution passes, as whole messages did.
+Transport marks every chunk. Past its usual bounds (1,024 affected prefixes,
+4,096 routes, 256 messages, 5 ms), a window still takes the queued head when
+it is a chunk of any session's split UPDATE, already received with its
+entries from the bound, while the window stays within 16,384 routes, the
+fleet bound. A whole message charged at most the bound produced a pass of
+that size before. Chunks therefore coalesce in arrival order, whichever
+sessions they come from. A window that holds a chunk also takes a small
+message past its bounds, one of at most 16 entries (the bypass width), so
+another peer's UPDATE queued between chunks does not end the shared pass;
+measured, such UPDATEs ended 265 of 298 windows in the extended bulk phases.
+Without a chunk in the window, a small message gets the usual bounds, and
+any other message at the head always does. The window never waits for a chunk: it holds the entries of the
+chunks it took, and a chunk still waiting for entries in transport finds the
+queue empty, so the window settles and returns them. Without this, every
+1,536-entry chunk passes the 1,024-prefix bound and settles its own window:
+175 passes in place of 16 for sixteen Extended Messages, and bulk completion
+took 43% longer.
+
+Some input carries more than 1,536 entries and is not cut further: route
+input of the other families (BGP-LS, VPN, labeled unicast, RT-Constrain), a
+message carrying `FlowSpec` or EVPN entries, and a chunk for one prefix with
+more than 1,536 entries of its own (an Add-Path source sending that many
+paths). Every message is charged its actual entries, capped at the bound, so
+the entries queued stay within the bound for this input too. A message larger
+than the whole bound takes all of it: it is admitted alone, in arrival order,
+once everything admitted before it has finished, and the next bulk message
+waits for it to finish, so at most one such message is in flight across the
+fleet. A message only waits for entries other messages hold, and those
+finish without new input, so this cannot deadlock against a session's own
+budget, which never holds back input already read. A session
+that ends while holding chunks still delivers them before its session end,
+and each held chunk waits for its own entries from the bound first, so the
+session end reaches the RIB later than one queued behind a single held
+message.
 
 A hold for the bound alone, with room in the channel, is the RIB's ordinary
 pace during a burst, not the overload the 2026-11-03 amendment handles, so

@@ -58,7 +58,9 @@ pub(super) fn main(args: &[String]) {
 
 fn run(args: &[String]) -> io::Result<()> {
     let [name, clients, rows] = args else {
-        return Err(invalid_stat("usage: rrharness source-departure <grouped-unicast|private-unicast|private-flowspec> <receivers> <rows>"));
+        return Err(invalid_stat(
+            "usage: rrharness source-departure <grouped-unicast|private-unicast|private-flowspec> <receivers> <rows>",
+        ));
     };
     let mode = parse_mode(name)?;
     let clients = clients.parse::<u32>().map_err(invalid_number)?;
@@ -222,7 +224,7 @@ async fn verify_peers(
             _ => {
                 return Err(invalid_stat(format!(
                     "unexpected receiver {peer} group {label:?}"
-                )))
+                )));
             }
         }
     }
@@ -546,7 +548,7 @@ async fn trial(name: &str, mode: Mode, clients: u32, rows: usize) -> io::Result<
     if !(started <= queued
         && queued <= detach
         && detach <= selected
-        && selected <= applied
+        && detach <= applied
         && applied != last_published
         && observation.max_rib_poll_ns > 0
         && last_marker >= applied
@@ -572,7 +574,7 @@ async fn trial(name: &str, mode: Mode, clients: u32, rows: usize) -> io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustbgpd_telemetry::reason_labels::OutboundCommitRefusal;
+    use rustbgpd_telemetry::reason_labels::{OutboundCommitRefusal, PacedFallbackCause, PacedJob};
 
     #[test]
     fn recovery_rejects_a_dirty_seed_and_reports_transient_departure_work() {
@@ -583,7 +585,7 @@ mod tests {
         metrics.record_outbound_commit_refusal("192.0.2.1", OutboundCommitRefusal::OutboundCredit);
         metrics.record_outbound_route_drop("192.0.2.2");
         metrics.record_rib_outbound_owing_flip();
-        metrics.record_rib_outbound_owing_fallback();
+        metrics.record_rib_paced_fallback(PacedJob::OwedRows, PacedFallbackCause::OwedRowCap);
         metrics.record_rib_dirty_resync("cleared");
         metrics.observe_rib_outbound_owed_drain_step("keyed", std::time::Duration::ZERO);
         let after = RecoveryCounts::read(&metrics);

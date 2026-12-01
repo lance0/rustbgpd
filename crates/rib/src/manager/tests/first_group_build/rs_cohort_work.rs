@@ -523,6 +523,15 @@ fn a_refused_proof_reservation_counts_its_one_turn_send() {
         &manager.metrics,
         &[("initial_replay", "peer_limit", 1.0)],
     );
+    // The initial send also lacked a complete recovery proof for the session.
+    assert_eq!(
+        crate::manager::tests::counter_metric_value(
+            &manager.metrics,
+            "bgp_update_group_recovery_fallback_total",
+            &[("cause", "peer_limit")],
+        ),
+        1.0
+    );
 }
 
 // A table the per-peer proof limit refuses can never start a paced replay,

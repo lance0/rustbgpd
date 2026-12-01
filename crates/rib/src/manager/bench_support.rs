@@ -556,12 +556,22 @@ pub(in crate::manager) fn retirement_begin(
 }
 
 pub(in crate::manager) fn retirement_end(phase: usize, sample: Option<RetirementSample>) {
+    retirement_page_end(phase, sample, 0, true);
+}
+
+/// Sum the active page durations and disposed keys, counting one retirement when it ends.
+pub(in crate::manager) fn retirement_page_end(
+    phase: usize,
+    sample: Option<RetirementSample>,
+    remaining: usize,
+    done: bool,
+) {
     if let Some(sample) = sample {
         let elapsed = sample.started.map(|started| started.elapsed());
         let offset = phase * 4;
-        RETIREMENT_COUNTS[offset].fetch_add(1, Ordering::Relaxed);
+        RETIREMENT_COUNTS[offset].fetch_add(u64::from(done), Ordering::Relaxed);
         RETIREMENT_COUNTS[offset + 1].fetch_add(
-            u64::try_from(sample.keys).expect("retirement inventory fits u64"),
+            u64::try_from(sample.keys - remaining).expect("retirement inventory fits u64"),
             Ordering::Relaxed,
         );
         RETIREMENT_COUNTS[offset + 2].fetch_add(

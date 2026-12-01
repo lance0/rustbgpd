@@ -878,6 +878,24 @@ impl RibManager {
         })
     }
 
+    pub(super) fn due_conditional_timers_have_receivers(&self, bound: Instant) -> bool {
+        let conditions = &self.conditional_advertisements;
+        if conditions.attachments.is_empty() {
+            return false;
+        }
+        self.outbound_peers
+            .keys()
+            .filter_map(|peer| conditions.attachments.get(&peer.endpoint()?))
+            .flatten()
+            .any(|name| {
+                conditions
+                    .definitions
+                    .get(name)
+                    .and_then(|state| state.deadline)
+                    .is_some_and(|due| due <= bound)
+            })
+    }
+
     /// Earliest armed settle deadline.
     pub(super) fn next_conditional_advertisement_deadline(&self) -> Option<Instant> {
         self.conditional_advertisements

@@ -1,5 +1,7 @@
 //! Source loss through the actor FIFO, including its actual executor poll boundaries.
 
+mod eligibility;
+
 use std::cell::Cell;
 use std::future::{Future, poll_fn};
 
@@ -234,6 +236,7 @@ fn assert_departed(updates: &[OutboundRouteUpdate], shape: Shape, rows: u32) -> 
 }
 
 struct PollCounts {
+    max_input: [usize; 2],
     inspected: usize,
     emitted: usize,
     envelope: usize,
@@ -344,6 +347,16 @@ fn waiting_poll_limit(shape: Shape, arrival: ProbeArrival) -> usize {
     }
 }
 
+thread_local! {
+    /// Physical input visits and prefixes submitted to production best-path selection.
+    static INPUT_WORK: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
+}
+
+pub(in crate::manager) fn count_selection(prefixes: usize) {
+    let [visits, selected] = INPUT_WORK.get();
+    INPUT_WORK.set([visits, selected + prefixes]);
+}
+
 async fn departure(shape: Shape, count: u8, rows: u32, arrival: ProbeArrival) -> PollCounts {
     let (tx, rx) = mpsc::channel(16);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
@@ -372,6 +385,14 @@ async fn departure(shape: Shape, count: u8, rows: u32, arrival: ProbeArrival) ->
         assert_initial(rx, shape, rows);
     }
     assert!(manager.dirty_peers.is_empty());
+    manager.replacement_readiness_test_hook = Some(Arc::new(|stage| {
+        if stage == "peer_down_collect_unicast" {
+            let [visits, selected] = INPUT_WORK.get();
+            INPUT_WORK.set([visits + 1, selected]);
+        }
+    }));
+    INPUT_WORK.set([0; 2]);
+    let (mut max_input, mut total_input) = ([0; 2], [0; 2]);
     pace_for_arrival(&mut manager, arrival);
     WINNER_DURING_DEPARTURE.set(false);
     manager.actor_turn_check = Some(observe_winner);
@@ -386,6 +407,10 @@ async fn departure(shape: Shape, count: u8, rows: u32, arrival: ProbeArrival) ->
         // The bound holds while admissible work waits; a fenced head is not.
         let waiting = PROBE_SENT.get() && !WINNER_DURING_DEPARTURE.get();
         let result = actor.as_mut().poll(cx);
+        for (i, n) in INPUT_WORK.replace([0; 2]).into_iter().enumerate() {
+            max_input[i] = max_input[i].max(n);
+            total_input[i] += n;
+        }
         let work = take_receiver_rows();
         if waiting {
             most = most.max(work);
@@ -404,13 +429,42 @@ async fn departure(shape: Shape, count: u8, rows: u32, arrival: ProbeArrival) ->
         result
     })
     .await;
+    if shape == Shape::Grouped && rows > ROWS {
+        eprintln!(
+            "source input K={count} rows={rows} max_visits_and_selection_per_poll={max_input:?} total={total_input:?}"
+        );
+        assert!(total_input.iter().all(|&n| n >= rows as usize));
+    }
     assert!(end.source_departure.is_none());
     assert_eq!(
         end.loc_rib.get(&Prefix::V4(probe_prefix())).unwrap().peer,
         peer_v4(OTHER)
     );
+    let limit = waiting_poll_limit(shape, arrival);
+    assert!(
+        most <= limit && most_sent <= limit,
+        "{shape:?} K={count}: {most} receiver-keys and {most_sent} withdrawals in one physical actor poll, limit {limit}"
+    );
+    assert!(end.dirty_peers.is_empty());
+    check_departure_counts(
+        shape,
+        count,
+        rows,
+        &streams,
+        (most, total, most_sent, polls, max_input),
+    )
+}
+
+fn check_departure_counts(
+    shape: Shape,
+    count: u8,
+    rows: u32,
+    streams: &[Vec<OutboundRouteUpdate>],
+    counts: (usize, usize, usize, usize, [usize; 2]),
+) -> PollCounts {
+    let (most, total, most_sent, polls, max_input) = counts;
     let mut interleaved = false;
-    for updates in &streams {
+    for updates in streams {
         interleaved |= assert_departed(updates, shape, rows);
     }
     assert!(
@@ -434,29 +488,6 @@ async fn departure(shape: Shape, count: u8, rows: u32, arrival: ProbeArrival) ->
             "{shape:?} K={count}: receiver-key inspection witness too small: {total}"
         );
     }
-    let limit = waiting_poll_limit(shape, arrival);
-    assert!(
-        most <= limit && most_sent <= limit,
-        "{shape:?} K={count}: {most} receiver-keys and {most_sent} withdrawals in one physical actor poll, limit {limit}"
-    );
-    assert!(end.dirty_peers.is_empty());
-    poll_counts(
-        shape,
-        count,
-        rows,
-        &streams,
-        (most, total, most_sent, polls),
-    )
-}
-
-fn poll_counts(
-    shape: Shape,
-    count: u8,
-    rows: u32,
-    streams: &[Vec<OutboundRouteUpdate>],
-    counts: (usize, usize, usize, usize),
-) -> PollCounts {
-    let (most, total, most_sent, polls) = counts;
     let withdrawal_sizes = streams
         .iter()
         .flatten()
@@ -468,6 +499,7 @@ fn poll_counts(
         withdrawal_sizes.clone().sum::<usize>()
     );
     PollCounts {
+        max_input,
         inspected: most,
         emitted: most_sent,
         envelope: withdrawal_sizes.max().unwrap(),
@@ -519,8 +551,43 @@ async fn check_sizes(shape: Shape) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn grouped_source_departure_bounds_input_visits_through_exact_delivery() {
+    let mut peaks = Vec::new();
+    for count in [8, 32] {
+        for rows in [2048, 4096] {
+            let work = Box::pin(departure(
+                Shape::Grouped,
+                count,
+                rows,
+                ProbeArrival::Prequeued,
+            ))
+            .await;
+            peaks.push(work.max_input);
+        }
+    }
+    assert!(
+        peaks
+            .iter()
+            .flatten()
+            .all(|&peak| peak <= crate::manager::ROUTES_RECEIVED_CHUNK_SIZE),
+        "source input work per executor poll at K 8/32 and 2048/4096 rows: {peaks:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn grouped_source_departure_yields_to_an_unrelated_update() {
     check_sizes(Shape::Grouped).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn paged_source_departure_delivers_the_exact_private_rs_and_mixed_receiver_tables() {
+    for shape in [Shape::Private, Shape::RsControl, Shape::Mixed] {
+        let counts = Box::pin(departure(shape, 8, 2048, ProbeArrival::Prequeued)).await;
+        assert_eq!(
+            counts.max_input,
+            [crate::manager::ROUTES_RECEIVED_CHUNK_SIZE; 2]
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -715,6 +782,7 @@ fn queued_departure(shape: Shape, count: u16, rows: u32, head: RibUpdate) -> Pol
             .max(manager.adj_rib_out_commit_stats.owed_peer_scans - scans);
     }
     PollCounts {
+        max_input: [0; 2],
         inspected,
         emitted,
         envelope,
@@ -1116,6 +1184,15 @@ fn collect_table(receiver: &mut mpsc::Receiver<OutboundRouteUpdate>) -> BTreeMap
 
 #[tokio::test(start_paused = true)]
 async fn refresh_between_departures_sees_reselected_routes_and_reconnect_owns_its_initial_table() {
+    Box::pin(check_mid_departure_reconnect(false)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn source_departure_reconnect_during_add_path_slot_selection_gets_the_surviving_table() {
+    Box::pin(check_mid_departure_reconnect(true)).await;
+}
+
+async fn check_mid_departure_reconnect(during_slots: bool) {
     use rustbgpd_policy::{Policy, PolicyAction, PolicyChain};
 
     let (tx, rx) = mpsc::channel(16);
@@ -1144,7 +1221,7 @@ async fn refresh_between_departures_sees_reselected_routes_and_reconnect_owns_it
     };
     *export_policy = Some(policy);
     manager.handle_update(up);
-    let source_rows = 320;
+    let source_rows = 2049;
     let extra = source_rows;
     let stable = source_rows + 1;
     for (addr, announcements) in [
@@ -1167,11 +1244,18 @@ async fn refresh_between_departures_sees_reselected_routes_and_reconnect_owns_it
         manager.handle_update(test_routes_received(peer_v4(addr), announcements));
         drain_route_chunks(&mut manager);
     }
+    // The newer, less preferred sibling is in the first physical page to
+    // retire. The original winner for this prefix is in the last one.
+    let mut sibling = tagged(SOURCE, 0, 50);
+    sibling.path_id = 7;
+    manager.handle_update(test_routes_received(peer_v4(SOURCE), vec![sibling]));
+    drain_route_chunks(&mut manager);
     let table = collect_table(&mut receiver);
     assert_eq!(table.len(), usize::try_from(source_rows + 2).unwrap());
     assert!((0..source_rows).all(|i| table[&Prefix::V4(prefix(i))] == peer_v4(SOURCE)));
 
-    tx.try_send(down(SOURCE)).unwrap();
+    manager.handle_update(down(SOURCE));
+    advance_to_reconnect(&mut manager, source_rows, during_slots);
     tx.try_send(RibUpdate::RouteRefreshRequest {
         peer,
         session_id: 1,
@@ -1208,6 +1292,31 @@ async fn refresh_between_departures_sees_reselected_routes_and_reconnect_owns_it
     assert_eq!(end.loc_rib.len(), 1);
     assert!(end.source_departure.is_none());
     assert_refresh_then_reconnect(&mut receiver, &mut rejoined, table, source_rows);
+}
+
+/// Cross either one source-slot page or part of the subsequent conflict-index
+/// retirement before admitting the reconnect on the primary FIFO.
+fn advance_to_reconnect(manager: &mut RibManager, source_rows: u32, during_slots: bool) {
+    if during_slots {
+        manager.poll_source_departure_turn();
+        assert_eq!(manager.retired_source_prefixes(), 0);
+        assert!(
+            manager
+                .loc_rib
+                .get(&Prefix::V4(prefix(source_rows - 1)))
+                .is_none()
+        );
+        assert_eq!(
+            manager.loc_rib.get(&Prefix::V4(prefix(0))).unwrap().peer,
+            peer_v4(SOURCE)
+        );
+    } else {
+        while manager.retired_source_prefixes() == 0 {
+            assert!(manager.source_departure.is_some());
+            manager.poll_source_departure_turn();
+        }
+        assert!(manager.retired_source_prefixes() < source_rows as usize);
+    }
 }
 
 fn assert_refresh_then_reconnect(
@@ -1408,6 +1517,129 @@ fn assert_debt_markers(
     }
     assert_eq!(markers, 1);
     assert_eq!(&slow_table, expected);
+}
+
+thread_local! {
+    pub(in crate::manager) static HEAD_KEY_INSPECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fixed_parked_batch_is_classified_once_across_eight_and_thirty_two_conflict_pages() {
+    let mut inspections = Vec::new();
+    for (rows, checked, replay) in [
+        (528usize, 128, false),
+        (528, 512, false),
+        (1, 1, false),
+        (16, 16, false),
+        (16, 16, true),
+    ] {
+        let (tx, rx) = mpsc::channel(8);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let second = Ipv4Addr::new(198, 51, 100, 3);
+        for source in [SOURCE, OTHER, second] {
+            register_test_peer(&mut manager, peer_v4(source), 0);
+        }
+        let mut output = join(&mut manager, 0, Shape::Grouped);
+        seed(&mut manager, Shape::Grouped, 257);
+        assert_initial(&mut output, Shape::Grouped, 257);
+        let routes = (1024..1024 + u32::try_from(rows).unwrap())
+            .map(|index| make_route(prefix(index), OTHER))
+            .collect();
+        let head =
+            crate::update::WireRoutesReceived::new(test_routes_received(peer_v4(OTHER), routes), 0);
+        assert_eq!(head.announced.len(), rows);
+        tx.try_send(RibUpdate::WireRoutesReceived(head)).unwrap();
+        crate::manager::intake::BATCH_INSPECTIONS.set(0);
+        HEAD_KEY_INSPECTIONS.set(0);
+        manager.handle_update(down(SOURCE));
+        for _ in 0..128 {
+            if HEAD_KEY_INSPECTIONS.get() >= checked {
+                break;
+            }
+            manager.poll_source_departure_turn();
+        }
+        assert_eq!(HEAD_KEY_INSPECTIONS.get(), checked);
+        assert!(manager.source_departure.is_some());
+        assert_eq!(manager.parked.len(), 1);
+        assert!(manager.pending_route_batches.is_empty());
+        assert!(manager.loc_rib.get(&Prefix::V4(prefix(1024))).is_none());
+        inspections.push(crate::manager::intake::BATCH_INSPECTIONS.get());
+        if replay {
+            // A second retained end still owns the FIFO after the first started departure.
+            manager.retain_first_group_intent(down(second));
+            assert!(manager.first_group_replay_due());
+            for _ in 0..1024 {
+                if manager.source_departure.is_none() {
+                    break;
+                }
+                manager.poll_source_departure_turn();
+            }
+            assert!(manager.source_departure.is_none());
+            assert_eq!(manager.parked.len(), 1);
+            assert_eq!(HEAD_KEY_INSPECTIONS.get(), rows);
+            let end = manager.take_first_group_deferred_intent().unwrap();
+            assert!(matches!(end, RibUpdate::PeerDown { .. }));
+            manager.handle_update(end);
+        }
+        for _ in 0..128 {
+            if manager.parked.len() == 0
+                && manager.pending_route_batches.is_empty()
+                && manager.loc_rib.get(&Prefix::V4(prefix(1024))).is_some()
+            {
+                break;
+            }
+            if manager.source_departure.is_some() {
+                manager.poll_source_departure_turn();
+            } else {
+                manager.drain_ready_updates().await;
+            }
+        }
+        assert!(manager.loc_rib.get(&Prefix::V4(prefix(1024))).is_some());
+        assert_eq!(HEAD_KEY_INSPECTIONS.get(), rows);
+        assert_eq!(crate::manager::intake::BATCH_INSPECTIONS.get(), 1);
+    }
+    assert_eq!(inspections, [1, 1, 1, 1, 1]);
+}
+
+#[tokio::test]
+async fn departure_keeps_populated_vpn_and_mixed_evpn_receipts_behind_its_unicast_proof() {
+    let mut mixed = test_routes_received(peer_v4(OTHER), vec![make_route(prefix(900), OTHER)]);
+    let RibUpdate::RoutesReceived { evpn_withdrawn, .. } = &mut mixed else {
+        unreachable!()
+    };
+    evpn_withdrawn.push(make_evpn_imet(OTHER, 1).key());
+    let vpn = RibUpdate::VpnRoutesReceived {
+        peer: peer_v4(OTHER),
+        session_id: 0,
+        announced: vec![make_vpn_rib_route(OTHER, 1, 100, 100)],
+        withdrawn: vec![],
+    };
+    for routes in [mixed, vpn] {
+        let (tx, rx) = mpsc::channel(8);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        for source in [SOURCE, OTHER] {
+            register_test_peer(&mut manager, peer_v4(source), 0);
+        }
+        let mut output = join(&mut manager, 0, Shape::Grouped);
+        seed(&mut manager, Shape::Grouped, 257);
+        assert_initial(&mut output, Shape::Grouped, 257);
+        let budget = crate::ingest_budget::IngestBudget::new();
+        tx.try_send(RibUpdate::SessionRoutes {
+            permit: budget.charge(1),
+            routes: Box::new(routes),
+        })
+        .unwrap();
+        manager.handle_update(down(SOURCE));
+        assert!(manager.source_departure.is_some());
+        while manager.source_departure.is_some() {
+            manager.poll_source_departure_turn();
+            assert_eq!(manager.parked.len(), 1);
+            assert_eq!(budget.unfinished(), 1);
+        }
+        assert!(manager.drain_ready_updates().await);
+        drain_route_chunks(&mut manager);
+        assert_eq!(budget.unfinished(), 0);
+    }
 }
 
 /// The seventeenth identity is either disjoint or the only conflicting
@@ -1884,7 +2116,10 @@ fn a_teardown_during_a_live_departure_stays_synchronous() {
     let (mut manager, _receivers) = private_receivers_with_unrelated_table();
     manager.handle_update(down(SOURCE));
     assert!(manager.source_departure.is_some());
-    assert!(!manager.large_source_departure(usize::MAX));
+    assert_eq!(
+        manager.departure_fanout_refusal(usize::MAX, true),
+        Some(crate::manager::initial_member_replay::PacedFallbackCause::SlotBusy)
+    );
     // The FIFO fences a second PeerDown. A direct call must neither replace
     // the live departure nor start a second one.
     manager.handle_update(down(OTHER));
@@ -1899,6 +2134,15 @@ fn a_teardown_during_a_live_departure_stays_synchronous() {
 /// ends that turn and reaches the Loc-RIB before the departure finishes.
 #[tokio::test(start_paused = true)]
 async fn an_update_queued_inside_a_quiet_budget_loop_applies_before_the_departure_ends() {
+    struct ResetQuietClock;
+    impl Drop for ResetQuietClock {
+        fn drop(&mut self) {
+            set_quiet_unit_costs(None);
+        }
+    }
+
+    set_quiet_unit_costs(Some([Duration::from_millis(1), Duration::from_millis(9)]));
+    let _reset = ResetQuietClock;
     for shape in [Shape::Private, Shape::Grouped, Shape::FlowSpec] {
         Box::pin(departure(shape, 8, ROWS, ProbeArrival::InQuietLoop)).await;
         assert!(

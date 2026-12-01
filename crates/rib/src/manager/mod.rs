@@ -30,6 +30,7 @@ mod first_group_build;
 #[cfg(feature = "bench-internals")]
 pub use first_group_build::authoritative_reload_build_pages;
 mod first_group_order;
+mod intake;
 #[cfg(feature = "bench-internals")]
 pub use first_group_order::source_retirement_policy_deferrals;
 mod flowspec_validation;
@@ -51,6 +52,7 @@ use crate::fast_hash::ShardedMap;
 use peer_lifecycle::{PeerUpRegistration, SessionTeardownDisposition};
 mod route_refresh;
 mod selection_deferral;
+mod service_opportunity;
 mod slice_timing;
 mod source_departure;
 mod update_groups;
@@ -688,6 +690,21 @@ enum FullPassPath {
     Member,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirtyEpisode {
+    since: tokio::time::Instant,
+    counted_reconcile_refusal: bool,
+}
+
+impl DirtyEpisode {
+    fn start() -> Self {
+        Self {
+            since: tokio::time::Instant::now(),
+            counted_reconcile_refusal: false,
+        }
+    }
+}
+
 /// Central RIB manager that owns all Adj-RIB-In, Loc-RIB, and Adj-RIB-Out state.
 ///
 /// Runs as a single tokio task, receiving updates via an mpsc channel.
@@ -950,7 +967,7 @@ pub struct RibManager {
     dirty_peers: BTreeSet<PeerId>,
     /// When each peer's current dirty episode began. Written when a peer
     /// enters `dirty_peers`; meaningful only while it is still there.
-    dirty_since: HashMap<PeerId, tokio::time::Instant>,
+    dirty_since: HashMap<PeerId, DirtyEpisode>,
     /// Ring position of the dirty-resync round-robin: the last peer
     /// attempted. Selection resumes strictly after it (wrapping), so peers
     /// whose sends keep failing cannot monopolize every tick while
@@ -971,6 +988,7 @@ pub struct RibManager {
     /// fleet size (measured ~0.88 s of emission stagger at 700 members).
     /// Tests override this to force deterministic per-stride parking.
     flush_poll_budget: std::time::Duration,
+    service_deadline: Option<tokio::time::Instant>,
     /// Set by the actor's poll wrapper whenever the actor future returns
     /// `Pending`, whichever `select!` branch or await caused it; consumed by
     /// the primary run budget.
@@ -1219,6 +1237,8 @@ pub struct RibManager {
     rx: mpsc::Receiver<RibUpdate>,
     /// Priority channel for read-only queries (gRPC).
     query_rx: mpsc::Receiver<RibUpdate>,
+    /// An inspected general head retains its lane and its position until ordinary admission.
+    parked_general: Option<Box<RibUpdate>>,
     /// At most one mailbox of legacy general reads waits for a coherent view.
     release_general_reads: VecDeque<RibUpdate>,
     /// Independent primary-read bound. Startup expiry and primary closure
@@ -1257,7 +1277,7 @@ pub struct RibManager {
     departure_units_this_turn: usize,
     /// The ingest permit of the session message being dispatched, for the
     /// batch it queues to take. Empty between dispatches.
-    dispatching_ingest_permit: Option<crate::ingest_budget::IngestPermit>,
+    dispatching_ingest_permits: smallvec::SmallVec<[crate::ingest_budget::IngestPermit; 1]>,
     /// An inbound EVPN chunk's private fanout parked at a receiver boundary.
     /// The route chunk queue finishes it before any other chunk, and it
     /// survives a purge of its source's batches: a parked withdrawal must
@@ -2918,7 +2938,7 @@ struct PendingRoutesReceived {
     fanout_parked: bool,
     /// The sending session's ingest budget for this message, returned when
     /// the batch is dropped: finished, or purged with its peer.
-    ingest_permit: Option<crate::ingest_budget::IngestPermit>,
+    ingest_permits: smallvec::SmallVec<[crate::ingest_budget::IngestPermit; 1]>,
 }
 
 impl PendingRoutesReceived {
@@ -2958,7 +2978,7 @@ impl PendingRoutesReceived {
             validated_with,
             phase: PendingRoutePhase::Withdrawn,
             fanout_parked: false,
-            ingest_permit: None,
+            ingest_permits: smallvec::SmallVec::new(),
         }
     }
 
@@ -3297,6 +3317,7 @@ impl RibManager {
             #[cfg(test)]
             owing_log: HashMap::new(),
             flush_poll_budget: initial_flush_poll_budget(),
+            service_deadline: None,
             actor_suspended: Arc::default(),
             outbound_session_ids: HashMap::new(),
             live_sessions: HashMap::new(),
@@ -3475,6 +3496,7 @@ impl RibManager {
             metrics,
             rx,
             query_rx,
+            parked_general: None,
             release_general_reads: VecDeque::new(),
             release_primary_reads: VecDeque::new(),
             readiness_rx: None,
@@ -3498,7 +3520,7 @@ impl RibManager {
             source_departure: None,
             #[cfg(test)]
             departure_units_this_turn: 0,
-            dispatching_ingest_permit: None,
+            dispatching_ingest_permits: smallvec::SmallVec::new(),
             pending_evpn_fanout: None,
             flowspec_validation: flowspec_validation::ValidationState::default(),
             pending_clean_policy_transition: None,
@@ -4424,10 +4446,7 @@ impl RibManager {
         }
         // The public envelope can be constructed directly. Classify the
         // operation dispatch will actually perform, including nested permits.
-        let mut update = update;
-        while let RibUpdate::SessionRoutes { routes, .. } = update {
-            update = routes;
-        }
+        let update = intake::operation(update);
         if update.actor_turn_kind() != rustbgpd_telemetry::metrics::RibActorTurnKind::Query {
             return false;
         }
@@ -4518,18 +4537,8 @@ impl RibManager {
             self.handle_update(query);
             true
         } else if self.can_receive_first_group_general()
-            && self
-                .release_general_reads
-                .front()
-                .is_some_and(|q| !self.release_fences_read(q))
+            && let Some(query) = self.take_released_general()
         {
-            let query = self
-                .release_general_reads
-                .pop_front()
-                .expect("checked front");
-            if self.release_general_reads.is_empty() {
-                self.release_general_reads.shrink_to_fit();
-            }
             self.serve_general_query(query);
             true
         } else {
@@ -4537,8 +4546,24 @@ impl RibManager {
         }
     }
 
+    fn take_released_general(&mut self) -> Option<RibUpdate> {
+        let head = self.release_general_reads.front()?;
+        if self.release_fences_read(head) || !self.departure_read_allowed(head) {
+            return None;
+        }
+        let query = self.release_general_reads.pop_front();
+        if self.release_general_reads.is_empty() {
+            self.release_general_reads.shrink_to_fit();
+        }
+        query
+    }
+
     /// Drain a bounded number of pending queries from the priority channel.
     fn drain_queries(&mut self, limit: usize) {
+        self.drain_query_budget(limit, false);
+    }
+
+    fn drain_query_budget(&mut self, limit: usize, after_paced_unit: bool) {
         if self.source_departure.is_some() || self.release_delivery_pending() {
             return;
         }
@@ -4547,15 +4572,57 @@ impl RibManager {
             return;
         }
         for _ in 0..limit {
-            if self.release_general_reads.len() >= self.query_rx.max_capacity()
-                || !self.can_receive_first_group_general()
-            {
+            if !self.can_receive_first_group_general() {
                 break;
             }
-            let Ok(query) = self.query_rx.try_recv() else {
+            if self.service_due() {
+                // The service hook leaves mutations for ordinary admission after a paced unit.
+                if after_paced_unit
+                    && !self.expiry_cutoffs.armed()
+                    && !self.dampening_history.notice_failed()
+                    && self.orr_rebuild_owed_updates == 0
+                    && self.pending_clean_policy_transition.is_none()
+                    && self.first_group_commit_remaining != Some(0)
+                    && self.release_general_reads.is_empty()
+                    && let Some(head) = self
+                        .parked_general
+                        .take_if(|head| !Self::service_read(head))
+                {
+                    self.serve_general_query(*head);
+                }
+                break;
+            }
+            if let Some(query) = self.take_released_general() {
+                self.serve_general_query(query);
+                continue;
+            }
+            if self.release_general_reads.len() >= self.query_rx.max_capacity() {
+                break;
+            }
+            let Some(query) = self.try_recv_general() else {
                 break;
             };
             self.serve_general_query(query);
+            if self.parked_general.is_some() {
+                break;
+            }
+        }
+    }
+
+    fn try_recv_general(&mut self) -> Option<RibUpdate> {
+        self.parked_general
+            .take()
+            .map(|q| *q)
+            .or_else(|| self.query_rx.try_recv().ok())
+    }
+
+    async fn recv_general(
+        parked: &mut Option<Box<RibUpdate>>,
+        rx: &mut mpsc::Receiver<RibUpdate>,
+    ) -> Option<RibUpdate> {
+        match parked.take() {
+            Some(query) => Some(*query),
+            None => rx.recv().await,
         }
     }
 
@@ -4564,6 +4631,10 @@ impl RibManager {
     /// through here so the post-commit query trace is consumed by the
     /// first general query dispatched, whichever path delivers it.
     fn serve_general_query(&mut self, query: RibUpdate) {
+        if self.pending_clean_policy_transition.is_some() && !Self::service_read(&query) {
+            self.parked_general = Some(Box::new(query));
+            return;
+        }
         self.retire_abandoned_destination_prestage();
         match self.first_group_intake(&query) {
             first_group_order::Intake::Apply => {}
@@ -4629,10 +4700,9 @@ impl RibManager {
     /// membership, installed policy, counters, and wire state untouched, so
     /// the primary state at this seam is exactly the pre-commit generation
     /// and a read answered here is what the same read would have returned
-    /// just before the transition was accepted. The query lane carries only
-    /// reads by construction (mutations arrive on the primary channel, which
-    /// stays fenced), so nothing served here can invalidate the parked
-    /// phase. The commit phase keeps the fence: membership and counters
+    /// just before the transition was accepted. A mutation sent on the public
+    /// general channel waits at its head until the transition settles.
+    /// The commit phase keeps the fence: membership and counters
     /// move per batch there, and its terminal poll advances the advertised
     /// page generation before any read can observe the new state.
     fn drain_general_queries_between_transition_polls(&mut self) {
@@ -4645,7 +4715,7 @@ impl RibManager {
                     distribution::CleanPolicyTransitionPollKind::Commit
                 )
             });
-        if pre_commit {
+        if pre_commit && !self.service_due() {
             self.drain_queries(QUERY_BUDGET_PER_CHUNK);
         }
     }
@@ -4772,7 +4842,7 @@ impl RibManager {
             oldest_pending_secs: self
                 .dirty_peers
                 .iter()
-                .filter_map(|peer| self.dirty_since.get(peer).copied())
+                .filter_map(|peer| self.dirty_since.get(peer).map(|episode| episode.since))
                 .chain(self.resync_reconciles().map(|(_, since)| since))
                 .map(|since| now.saturating_duration_since(since).as_secs())
                 .max()
@@ -4989,7 +5059,7 @@ impl RibManager {
                 if !self.dirty_unit_remains(&attempted) {
                     return recovered;
                 }
-                if poll_start.elapsed() >= self.flush_poll_budget {
+                if self.poll_budget_spent(poll_start) {
                     return true;
                 }
                 continue;
@@ -4998,7 +5068,7 @@ impl RibManager {
             let withheld: Vec<PeerId> = self.dirty_peers.difference(&selected).copied().collect();
             // A withheld peer re-marked during this pass continues its
             // episode; keep its original start time.
-            let withheld_since: Vec<(PeerId, tokio::time::Instant)> = withheld
+            let withheld_since: Vec<_> = withheld
                 .iter()
                 .filter_map(|peer| self.dirty_since.get(peer).map(|since| (*peer, *since)))
                 .collect();
@@ -5018,10 +5088,21 @@ impl RibManager {
             let recovery = evicted || rebuilds.contains(&true);
             #[cfg(feature = "bench-internals")]
             self.bench_group_capture_resync_slice(last);
+            let previously_counted = self.one_turn_resync_owed(last)
+                || self
+                    .dirty_since
+                    .get(&last)
+                    .is_some_and(|episode| episode.counted_reconcile_refusal);
             let built = self.distribute_changes_without_stale_flush(recovery.then_some(last));
             let still_dirty = self.dirty_peers.contains(&last);
             if built || !still_dirty {
-                self.grouped_resync_ran(last, built, fallback);
+                self.grouped_resync_ran(last, built, fallback.filter(|_| !previously_counted));
+            }
+            if still_dirty
+                && (previously_counted || (built && fallback.is_some()))
+                && let Some(episode) = self.dirty_since.get_mut(&last)
+            {
+                episode.counted_reconcile_refusal = true;
             }
             if evicted && still_dirty {
                 self.owed_row_evicted.insert(last);
@@ -5057,7 +5138,7 @@ impl RibManager {
             if !self.dirty_unit_remains(&attempted) {
                 return recovered;
             }
-            if poll_start.elapsed() >= self.flush_poll_budget {
+            if self.poll_budget_spent(poll_start) {
                 return true;
             }
         }
@@ -5265,42 +5346,60 @@ impl RibManager {
                 .is_none_or(|update| !self.release_fences_read(update))
     }
 
-    fn admit_primary(&mut self, update: RibUpdate) -> Option<RibUpdate> {
+    fn admit_primary(&mut self, primary: impl Into<intake::Primary>) -> Option<RibUpdate> {
+        self.admit_fifo(primary.into())
+            .map(|primary| primary.update)
+    }
+
+    fn admit_fifo(&mut self, mut primary: intake::Primary) -> Option<intake::Primary> {
         self.retire_abandoned_destination_prestage();
         if self.first_group_commit_remaining == Some(0)
             || self.first_group_replay_due()
-            || (!self.release_primary_has_room() && self.release_fences_read(&update))
+            || (!self.release_primary_has_room() && self.release_fences_read(&primary.update))
         {
-            self.parked.put(update);
+            self.parked.put_classified(primary);
             return None;
         }
-        match self.first_group_primary_intake(&update) {
+        let input = primary.shape.map_or_else(
+            || intake::Input::new(&primary.update),
+            |shape| intake::Input::parked(&primary.update, shape),
+        );
+        let decision = self.primary_intake_for(&input);
+        primary.shape = input.cached();
+        match decision {
             first_group_order::Intake::Apply => {}
             first_group_order::Intake::Retain => {
                 self.charge_primary_admission();
-                self.retain_first_group_intent(update);
+                self.retain_first_group_intent(primary.update);
                 return None;
             }
             first_group_order::Intake::Hold => {
-                self.parked.put(update);
+                self.parked.put_classified(primary);
                 self.hold_first_group_primary_head();
                 return None;
             }
         }
         self.charge_primary_admission();
-        Some(update)
+        Some(primary)
     }
 
     /// The next queued primary update, the held lookahead first.
     fn try_recv_primary(&mut self) -> Option<RibUpdate> {
+        self.try_recv_fifo().map(|primary| primary.update)
+    }
+
+    fn try_recv_fifo(&mut self) -> Option<intake::Primary> {
         if self.release_delivery_pending()
             || self.first_group_commit_remaining == Some(0)
             || self.first_group_replay_due()
         {
             return None;
         }
-        let update = self.parked.take().or_else(|| self.rx.try_recv().ok())?;
-        self.admit_primary(update)
+        let primary = self
+            .parked
+            .take_classified()
+            .or_else(|| self.rx.try_recv().ok().map(Into::into))?;
+        self.admit_fifo(primary)
     }
 
     /// Coalescers admit from lookahead directly. Like ordinary receives,
@@ -5346,9 +5445,7 @@ impl RibManager {
     pub(super) fn first_group_commit_frontier_reached(&self) -> bool {
         self.first_group_commit_remaining == Some(0)
             && self.pending_route_batches.is_empty()
-            && self.distribution_window.started.is_none()
-            && self.distribution_window.messages == 0
-            && self.pending_exact_export_withdrawals.is_empty()
+            && !self.distribution_window_open()
     }
 
     pub(super) fn clear_first_group_commit_frontier(&mut self) {
@@ -5401,10 +5498,10 @@ impl RibManager {
     async fn recv_primary(
         parked: &mut parked_primaries::ParkedPrimaries,
         rx: &mut mpsc::Receiver<RibUpdate>,
-    ) -> Option<RibUpdate> {
-        match parked.take() {
-            Some(update) => Some(update),
-            None => rx.recv().await,
+    ) -> Option<intake::Primary> {
+        match parked.take_classified() {
+            Some(primary) => Some(primary),
+            None => rx.recv().await.map(Into::into),
         }
     }
 
@@ -5489,16 +5586,16 @@ impl RibManager {
         } else {
             Overtake::Read
         };
-        let Some(candidate) = self.parked.candidate() else {
+        let Some((candidate, shape)) = self.parked.candidate() else {
             return keep;
         };
         if !matches!(
-            self.first_group_primary_intake(candidate),
+            self.primary_intake_for(&intake::Input::parked(candidate, shape)),
             first_group_order::Intake::Apply
         ) || self
             .source_departure
             .as_ref()
-            .is_some_and(|work| !work.independent(candidate))
+            .is_some_and(|work| !work.independent(candidate, shape))
         {
             return keep;
         }
@@ -5516,23 +5613,51 @@ impl RibManager {
 
     /// Apply one queued actor unit before timer or idle-only work. Returning
     /// `true` keeps that work deferred until the primary backlog is empty.
-    async fn drain_ready_updates(&mut self) -> bool {
+    fn drain_ready_updates(&mut self) -> impl Future<Output = bool> {
+        self.drain_primary_unit(false)
+    }
+
+    async fn drain_primary_unit(&mut self, retiring: bool) -> bool {
         // Finish an older route batch before receiving its following EoR or
         // other primary message. Yielding between chunks preserves that FIFO
         // while giving operator reads and the executor their ordinary seam.
+        // A drained empty batch can return false after closing an older
+        // distribution window. Keep that work and any previously indexed
+        // read-ahead out of a combined admission and chunk.
+        let fresh_fifo = retiring
+            && self.pending_route_batches.is_empty()
+            && self.parked.len() <= 1
+            && self.parked.indexed_rows() == 0;
         if !self.traced_route_chunk() {
             let parked = self.first_group_deferred_intents.len();
             // A read-ahead that hashed rows or probed tables takes this
             // poll: it admits nothing, serves the queries below and yields.
-            let (update, read) = match self.take_overtake(RibInboundOvertakeSeam::Drain) {
-                Overtake::Admit(update) => (Some(*update), false),
-                Overtake::Read => (None, true),
-                Overtake::Keep => (self.try_recv_primary(), false),
+            let (update, read, fifo) = match self.take_overtake(RibInboundOvertakeSeam::Drain) {
+                Overtake::Admit(update) => (Some((*update).into()), false, false),
+                Overtake::Read => (None, true, false),
+                Overtake::Keep => (self.try_recv_fifo(), false, true),
             };
             if let Some(update) = update {
+                // OLD retirement shares the actor with already-admitted refresh
+                // answers. With only one successor inspected, a normal FIFO
+                // admission from a populated source may spend this turn on its
+                // first route chunk. Its successor stays parked, so finishing
+                // the chunk cannot admit a second message in this poll.
+                let can_start_chunk = fresh_fifo
+                    && fifo
+                    && self.parked.len() <= 1
+                    && self.fifo_unicast_chunk_before_barrier(&update);
                 self.traced(PostCommitWork::PrimaryUpdate, |manager| {
-                    manager.handle_update(update);
+                    manager.handle_update(update.update);
                 });
+                if can_start_chunk
+                    && self
+                        .pending_route_batches
+                        .front()
+                        .is_some_and(PendingRoutesReceived::has_more)
+                {
+                    self.traced_route_chunk();
+                }
             } else if !read && parked == self.first_group_deferred_intents.len() {
                 return false;
             }
@@ -5597,20 +5722,20 @@ impl RibManager {
         // replay slot without changing the queue. Unicast receipts, the bulk
         // of the input, and operator reads leave the waiters to the next
         // replay's end.
+        let op = intake::operation(&update);
         if !matches!(
-            update.unmetered(),
+            op,
             RibUpdate::RoutesReceived { .. } | RibUpdate::WireRoutesReceived(_)
-        ) && update.actor_turn_kind() != rustbgpd_telemetry::metrics::RibActorTurnKind::Query
+        ) && op.actor_turn_kind() != rustbgpd_telemetry::metrics::RibActorTurnKind::Query
         {
             self.set_registration_slot_wait(false);
         }
         // Only a following BGP-LS UPDATE may see the cache behind its inputs.
-        if self.orr_rebuild_owed_updates > 0
-            && !matches!(update.unmetered(), RibUpdate::BgpLsRoutesReceived { .. })
+        if self.orr_rebuild_owed_updates > 0 && !matches!(op, RibUpdate::BgpLsRoutesReceived { .. })
         {
             self.rebuild_orr_and_resync();
         }
-        let receipt_peer = match update.unmetered() {
+        let receipt_peer = match op {
             RibUpdate::BgpLsRoutesReceived { peer, .. }
             | RibUpdate::VpnRoutesReceived { peer, .. }
             | RibUpdate::LabeledRoutesReceived { peer, .. }
@@ -5668,9 +5793,9 @@ impl RibManager {
                 // A queued batch takes the permit and keeps it until its last
                 // chunk, parked fan-out and settling pass are done. A message
                 // applied or discarded within this turn returns it here.
-                self.dispatching_ingest_permit = Some(permit);
+                self.dispatching_ingest_permits.push(permit);
                 self.dispatch_update(*routes);
-                self.dispatching_ingest_permit = None;
+                self.dispatching_ingest_permits.clear();
             }
             RibUpdate::WireRoutesReceived(batch) => self.admit_received_batch(batch, true),
             batch @ RibUpdate::RoutesReceived { .. } => {
@@ -8187,7 +8312,7 @@ impl RibManager {
             self.parked.peek(&mut self.rx);
             if self.first_group_allows_lookahead()
                 && matches!(
-                    self.parked.head().map(RibUpdate::unmetered),
+                    self.parked.head().map(intake::operation),
                     Some(RibUpdate::BgpLsRoutesReceived { .. })
                 )
             {
@@ -8507,7 +8632,14 @@ impl RibManager {
         let registration_wait_sleep = tokio::time::sleep(std::time::Duration::from_hours(24));
         tokio::pin!(registration_wait_sleep);
 
+        self.service_deadline = Some(tokio::time::Instant::now() + FLUSH_POLL_BUDGET);
         loop {
+            if self.service_due() {
+                let next = tokio::time::Instant::now() + FLUSH_POLL_BUDGET;
+                if self.offer_paced_service() {
+                    self.service_deadline = Some(next);
+                }
+            }
             if self.source_departure.is_some() {
                 // An UPDATE admitted between departure batches can lose the
                 // capacity notice lane. Fail stop as the loop top does.
@@ -8535,10 +8667,11 @@ impl RibManager {
                 // notice lane or a unit that would not fit ends the turn: the
                 // next unit may cost as much as the longest one so far.
                 let started = source_departure::quiet_clock();
-                let budget = source_departure::QUIET_LOOP_BUDGET.min(self.flush_poll_budget);
+                let budget = source_departure::QUIET_LOOP_BUDGET.min(self.remaining_poll_budget());
                 let mut first = true;
                 loop {
                     let unit = source_departure::quiet_clock();
+                    let input_page = self.departure_input_page_due();
                     let departed = self.poll_source_departure_unit(std::mem::take(&mut first));
                     #[cfg(test)]
                     {
@@ -8552,6 +8685,7 @@ impl RibManager {
                         longest_departure_unit = longest_departure_unit.max(now - unit);
                     }
                     if !departed
+                        || input_page
                         || self.source_departure.is_none()
                         || self.dampening_history.notice_failed()
                         || !self.source_departure_quiet()
@@ -8680,7 +8814,8 @@ impl RibManager {
                         });
                         None
                     }
-                    distribution::CleanPolicyTransitionAdvance::Fallback(mut failed) => {
+                    distribution::CleanPolicyTransitionAdvance::Fallback(mut failed, cause) => {
+                        manager.note_paced_fallback(initial_member_replay::PacedJob::CleanTransition, cause, None);
                         let cleanup = failed.discard_uncommitted_transition(manager);
                         manager.record_policy_transition_poll(kind, started.elapsed());
                         let member_count = failed.member_count();
@@ -8848,7 +8983,7 @@ impl RibManager {
             };
 
             let accept_summary = !self.unicast_release_partial();
-            let accept_general = query_rx_open
+            let accept_general = (query_rx_open || self.parked_general.is_some())
                 && !self.accepted_reload_build()
                 && self.release_general_reads.len() < self.query_rx.max_capacity()
                 && self.can_receive_first_group_general();
@@ -8972,7 +9107,7 @@ impl RibManager {
                 if self.drain_before_expiry(ExpiryTimer::RtcEor).await {
                     continue;
                 }
-                self.expire_eor_holds(bound);
+                self.fire_protocol_expiry(ExpiryTimer::RtcEor, bound);
                 continue;
             }
             if has_attr_gc_timer && attr_gc_sleep.deadline() <= now {
@@ -9050,7 +9185,7 @@ impl RibManager {
                 if self.drain_before_expiry(ExpiryTimer::Conditional).await {
                     continue;
                 }
-                let _ = self.fire_conditional_advertisement_timers(bound);
+                self.fire_protocol_expiry(ExpiryTimer::Conditional, bound);
                 continue;
             }
             if gr_due {
@@ -9058,15 +9193,7 @@ impl RibManager {
                 if self.drain_before_expiry(ExpiryTimer::GrStale).await {
                     continue;
                 }
-                let expired: Vec<PeerId> = self
-                    .gr_stale_deadlines
-                    .iter()
-                    .filter(|&(_, &deadline)| deadline <= bound)
-                    .map(|(&peer, _)| peer)
-                    .collect();
-                for peer in expired {
-                    self.sweep_gr_stale(peer);
-                }
+                self.fire_protocol_expiry(ExpiryTimer::GrStale, bound);
                 continue;
             }
             if llgr_due {
@@ -9074,7 +9201,7 @@ impl RibManager {
                 if self.drain_before_expiry(ExpiryTimer::LlgrStale).await {
                     continue;
                 }
-                self.sweep_expired_llgr_stale(bound);
+                self.fire_protocol_expiry(ExpiryTimer::LlgrStale, bound);
                 continue;
             }
             if refresh_due {
@@ -9082,7 +9209,7 @@ impl RibManager {
                 if self.drain_before_expiry(ExpiryTimer::RefreshWindow).await {
                     continue;
                 }
-                self.expire_refresh_windows(bound);
+                self.fire_protocol_expiry(ExpiryTimer::RefreshWindow, bound);
                 continue;
             }
             if selection_due {
@@ -9095,12 +9222,14 @@ impl RibManager {
                 {
                     continue;
                 }
-                self.expire_selection_deferral();
+                self.fire_protocol_expiry(ExpiryTimer::SelectionDeferral, now);
                 continue;
             }
 
             if self.unicast_release_runnable() {
-                if release_primary_due && self.drain_ready_updates().await {
+                if (release_primary_due || self.marker_waits_for_distribution())
+                    && self.drain_ready_updates().await
+                {
                     release_primary_due = false;
                     continue;
                 }
@@ -9108,7 +9237,7 @@ impl RibManager {
                 self.advance_unicast_release();
                 self.drain_readiness_queries(None);
                 if !self.release_delivery_pending() {
-                    self.drain_queries(QUERY_BUDGET_PER_CHUNK);
+                    self.drain_query_budget(QUERY_BUDGET_PER_CHUNK, true);
                 }
                 tokio::task::yield_now().await;
                 continue;
@@ -9126,7 +9255,7 @@ impl RibManager {
                 retirement_primary_due = true;
                 self.advance_optional_destination_retirement();
                 self.drain_readiness_queries(None);
-                self.drain_queries(QUERY_BUDGET_PER_CHUNK);
+                self.drain_query_budget(QUERY_BUDGET_PER_CHUNK, true);
                 tokio::task::yield_now().await;
                 continue;
             }
@@ -9148,7 +9277,8 @@ impl RibManager {
                     prestage_primary_since.get_or_insert_with(std::time::Instant::now);
                 let slice_owed = primary_since.elapsed() >= self.flush_poll_budget
                     && self.pending_route_batches.is_empty();
-                if !slice_owed && self.drain_ready_updates().await {
+                let retiring = self.transition_source_retiring().is_some();
+                if !slice_owed && self.drain_primary_unit(retiring).await {
                     continue;
                 }
                 prestage_primary_since = None;
@@ -9167,7 +9297,7 @@ impl RibManager {
                     }
                     optional_registration_due = true;
                 }
-                self.drain_queries(QUERY_BUDGET_PER_CHUNK);
+                self.drain_query_budget(QUERY_BUDGET_PER_CHUNK, true);
                 tokio::task::yield_now().await;
                 continue;
             }
@@ -9194,14 +9324,14 @@ impl RibManager {
                 } else {
                     self.advance_pending_initial_registration();
                 }
-                self.drain_queries(QUERY_BUDGET_PER_CHUNK);
+                self.drain_query_budget(QUERY_BUDGET_PER_CHUNK, true);
                 tokio::task::yield_now().await;
                 continue;
             }
 
             if self.traced_route_chunk() {
                 self.drain_readiness_queries(None);
-                self.drain_queries(QUERY_BUDGET_PER_CHUNK);
+                self.drain_query_budget(QUERY_BUDGET_PER_CHUNK, true);
                 tokio::task::yield_now().await;
             } else if accept_primary
                 && let Some(passed) = match self.take_overtake(RibInboundOvertakeSeam::Receive) {
@@ -9226,6 +9356,10 @@ impl RibManager {
                     });
                     self.drain_general_queries_if_unfenced();
                 }
+                // All primary admission and expiry decisions for this turn are complete.
+                if self.service_due() && self.parked_general.is_some() {
+                    self.drain_query_budget(1, true);
+                }
             } else if needs_timers || !accept_primary {
                 tokio::select! {
                     // A saturated legacy FIFO cannot poll recv for closure.
@@ -9244,7 +9378,7 @@ impl RibManager {
                             None => self.summary_rx = None,
                         }
                     }
-                    query = self.query_rx.recv(), if accept_general => {
+                    query = Self::recv_general(&mut self.parked_general, &mut self.query_rx), if accept_general => {
                         match query {
                             Some(q) => self.serve_general_query(q),
                             None => query_rx_open = false,
@@ -9345,7 +9479,7 @@ impl RibManager {
                             None => self.summary_rx = None,
                         }
                     }
-                    query = self.query_rx.recv(), if accept_general => {
+                    query = Self::recv_general(&mut self.parked_general, &mut self.query_rx), if accept_general => {
                         match query {
                             Some(q) => self.serve_general_query(q),
                             None => query_rx_open = false,

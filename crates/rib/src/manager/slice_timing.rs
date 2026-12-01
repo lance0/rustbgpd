@@ -19,7 +19,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rustbgpd_telemetry::metrics::{RibActorSliceRecorder, RibActorSliceStage};
 
@@ -28,6 +28,7 @@ const SAMPLE_EVERY: u32 = 64;
 
 struct Active {
     recorder: Box<RibActorSliceRecorder>,
+    finished_departures: Vec<crate::PeerId>,
     /// Start of the open slice.
     mark: Instant,
 }
@@ -179,6 +180,33 @@ fn cut(stage: Stage, now: Instant) {
     });
 }
 
+/// A finished source must be reported at the end of its physical poll. A
+/// synchronous dispatch can finish several sources before the next suspension.
+pub(super) fn source_departure_finished(peer: crate::PeerId) {
+    ACTIVE.with_borrow_mut(|active| {
+        if let Some(active) = active {
+            active.finished_departures.push(peer);
+        }
+    });
+}
+
+fn record_finished_departures(peers: &[crate::PeerId], elapsed: std::time::Duration) {
+    if peers.is_empty() {
+        return;
+    }
+    let Ok(since_epoch) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return;
+    };
+    let end_epoch_us = u64::try_from(since_epoch.as_micros()).unwrap_or(u64::MAX);
+    let elapsed_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+    for peer in peers {
+        tracing::info!(
+            %peer, phase = "finish", remaining_rows = 0_u64, multiple = peers.len() > 1,
+            elapsed_ns, end_epoch_us, "physical source departure setup poll"
+        );
+    }
+}
+
 /// Collapse a checkpoint name into the closed `stage` label set.
 fn classify(name: &str) -> RibActorSliceStage {
     if name.starts_with("selection_") {
@@ -266,6 +294,7 @@ impl<F: Future> TimedActor<F> {
         ACTIVE.with_borrow_mut(|active| {
             *active = Some(Active {
                 recorder,
+                finished_departures: Vec::new(),
                 mark: started,
             });
         });
@@ -285,6 +314,7 @@ impl<F: Future> TimedActor<F> {
             active
                 .recorder
                 .observe(RibActorSliceStage::ActorPoll, ended.duration_since(started));
+            record_finished_departures(&active.finished_departures, ended.duration_since(started));
             active.recorder.flush();
             this.recorder = Some(active.recorder);
         }

@@ -8,7 +8,7 @@
 //! drops it. Every wait is a handshake on the fleet's count or the backlog.
 use super::*;
 use rustbgpd_rib::ingest_budget::{
-    FLEET_BYPASS_ROWS, FLEET_INGEST_ROUTES, FleetIngest, IngestBudget,
+    FLEET_BATCH_SHARE_ROUTES, FLEET_BYPASS_ROWS, FLEET_INGEST_ROUTES, FleetIngest, IngestBudget,
 };
 
 /// Rows per bulk message: a member answering a Route Refresh with a full
@@ -74,6 +74,19 @@ fn tag_rows(update: &RibUpdate) -> (u64, usize) {
     }
 }
 
+/// The first withdrawn row's index in `rows_message`'s numbering.
+fn first_row(update: &RibUpdate) -> usize {
+    match update.unmetered() {
+        RibUpdate::RoutesReceived { withdrawn, .. } => match withdrawn.first() {
+            Some((Prefix::V4(prefix), _)) => {
+                usize::try_from((u32::from(prefix.addr) & 0x00ff_ffff) >> 8).unwrap()
+            }
+            _ => panic!("a withdrawal"),
+        },
+        _ => panic!("not a route message"),
+    }
+}
+
 /// Run each session's fleet wait once, as the run loop's arm does, if it
 /// has completed.
 async fn pump(sessions: &mut [PeerSession]) {
@@ -93,14 +106,15 @@ async fn pump(sessions: &mut [PeerSession]) {
     }
 }
 
-/// Rows the RIB would apply ahead of the idle session's one-row UPDATE when
-/// `k` sessions each deliver one bulk message first.
-fn rows_ahead_of_small_update(k: u8, fleet: &FleetIngest) -> usize {
+/// Rows, and messages, the RIB would apply ahead of the idle session's
+/// one-row UPDATE when `k` sessions each deliver one message of `rows` rows
+/// first.
+fn rows_ahead_of_small_update(k: u8, rows: usize, fleet: &FleetIngest) -> (usize, usize) {
     let (rib_tx, mut rib_rx) = mpsc::channel(4096);
     let mut members: Vec<_> = (1..=k).map(|i| fleet_session(i, &rib_tx, fleet)).collect();
     for (index, session) in members.iter_mut().enumerate() {
         let tag = u8::try_from(index + 1).unwrap();
-        let bulk = rows_message(session, tag, BULK);
+        let bulk = rows_message(session, tag, rows);
         session.deliver_routes_to_rib(bulk).unwrap();
     }
     let mut idle = fleet_session(200, &rib_tx, fleet);
@@ -110,14 +124,15 @@ fn rows_ahead_of_small_update(k: u8, fleet: &FleetIngest) -> usize {
         idle.rib_backlog.is_empty(),
         "the small UPDATE is never held"
     );
-    let mut ahead = 0;
+    let (mut ahead, mut messages) = (0, 0);
     loop {
         let update = rib_rx.try_recv().expect("the small UPDATE is queued");
         let (tag, rows) = tag_rows(&update);
         if tag == 200 {
-            return ahead;
+            return (ahead, messages);
         }
         ahead += rows;
+        messages += 1;
     }
 }
 
@@ -128,8 +143,8 @@ fn rows_ahead_of_small_update(k: u8, fleet: &FleetIngest) -> usize {
 async fn rows_ahead_of_a_small_update_stay_within_the_fleet_bound() {
     let mut table = Vec::new();
     for k in [8_u8, 16, 32] {
-        let bounded = rows_ahead_of_small_update(k, &FleetIngest::new());
-        let unbounded = rows_ahead_of_small_update(k, &FleetIngest::disabled());
+        let (bounded, _) = rows_ahead_of_small_update(k, BULK, &FleetIngest::new());
+        let (unbounded, _) = rows_ahead_of_small_update(k, BULK, &FleetIngest::disabled());
         table.push((k, unbounded, bounded));
         assert_eq!(
             unbounded,
@@ -527,19 +542,52 @@ async fn an_acquisition_armed_for_one_message_is_not_reused_by_the_next() {
     drop(holder);
 }
 
-/// A batch larger than the whole bound charges only one message's share
-/// (`FLEET_BATCH_SHARE_ROUTES`): it is admitted once that much is free and
-/// never holds the bound. Another peer's bulk message and an idle peer's
-/// small UPDATE both move while it is in flight, and nothing from the
-/// oversized batch's session passes it.
-/// Red proof: charging the oversized batch its full count (capped at the
-/// bound) admits it only after every other message has returned its rows,
-/// and the other peer's bulk message then waits for it to finish.
+/// Rows in one RFC 8654 Extended Message of /24 withdrawals: the most one
+/// decoded UPDATE carries.
+const EXTENDED: usize = 16_373;
+
+/// Work count: with every session queuing one Extended Message, the rows
+/// admitted ahead of an unrelated one-row UPDATE stay within the bound plus
+/// the bypass, flat from 8 to 32 sessions. Each message is admitted in
+/// chunks charged their actual rows.
+/// Red on the parent: there each message was charged at most 1,536 rows and
+/// sent whole, so about ten whole messages (about 164k rows) were ahead.
 #[tokio::test]
-async fn an_oversized_batch_takes_a_bounded_share_and_others_progress() {
+async fn rows_ahead_of_a_small_update_stay_within_the_bound_with_extended_messages() {
+    let mut table = Vec::new();
+    for k in [8_u8, 16, 32] {
+        let (bounded, messages) = rows_ahead_of_small_update(k, EXTENDED, &FleetIngest::new());
+        table.push((k, bounded, messages));
+        assert!(
+            bounded <= FLEET_INGEST_ROUTES + FLEET_BYPASS_ROWS,
+            "k={k}: {bounded} rows ahead of the small UPDATE in {messages} messages"
+        );
+    }
+    assert!(
+        table.windows(2).all(|pair| pair[0].1 == pair[1].1),
+        "flat in the session count: {table:?}"
+    );
+    eprintln!("extended work count (k, rows ahead, messages ahead): {table:?}");
+    // Unpaced input keeps its message boundaries: nothing is split.
+    assert_eq!(
+        rows_ahead_of_small_update(8, EXTENDED, &FleetIngest::disabled()),
+        (8 * EXTENDED, 8)
+    );
+}
+
+/// Progress and order: an Extended Message is admitted chunk by chunk, each
+/// chunk taking its own rows in the fleet's arrival order. Another peer's
+/// bulk message, which asks after the batch's first chunk, is admitted
+/// before the batch's second; an idle peer's small UPDATE does not wait at
+/// all; the chunks reach the RIB in order, each carrying at most one chunk
+/// of rows; and nothing later from the batch's session passes them.
+/// Red without chunking: the whole message is admitted at once for its
+/// share, so the other peer's message comes after all of its rows.
+#[tokio::test]
+async fn an_extended_message_is_admitted_in_chunks_beside_another_peer() {
     let cap = 3 * BULK;
     let fleet = FleetIngest::with_rows(cap);
-    let share = rustbgpd_rib::ingest_budget::FLEET_BATCH_SHARE_ROUTES;
+    let chunk = fleet.chunk_rows().expect("paced");
     let (rib_tx, mut rib_rx) = mpsc::channel(256);
     let mut holder = fleet_session(1, &rib_tx, &fleet);
     for _ in 0..3 {
@@ -549,17 +597,14 @@ async fn an_oversized_batch_takes_a_bounded_share_and_others_progress() {
     let mut held: VecDeque<_> = std::iter::from_fn(|| rib_rx.try_recv().ok()).collect();
     assert_eq!((held.len(), fleet.available()), (3, Some(0)), "exhausted");
 
-    // The oversized batch, then a small message from the same session.
     let mut sessions = [
         fleet_session(2, &rib_tx, &fleet),
         fleet_session(3, &rib_tx, &fleet),
     ];
-    let oversized = rows_message(&sessions[0], 2, 3 * cap);
-    sessions[0].deliver_routes_to_rib(oversized).unwrap();
+    let extended = rows_message(&sessions[0], 2, EXTENDED);
+    sessions[0].deliver_routes_to_rib(extended).unwrap();
     let trailing = rows_message(&sessions[0], 4, 1);
     sessions[0].deliver_routes_to_rib(trailing).unwrap();
-    // Another peer's bulk message waits behind it in the fleet's order; an
-    // idle peer's small UPDATE does not wait at all.
     let bulk = rows_message(&sessions[1], 3, BULK);
     sessions[1].deliver_routes_to_rib(bulk).unwrap();
     let mut idle = fleet_session(5, &rib_tx, &fleet);
@@ -568,96 +613,139 @@ async fn an_oversized_batch_takes_a_bounded_share_and_others_progress() {
     assert_eq!(
         tag_rows(&rib_rx.try_recv().unwrap()),
         (5, 1),
-        "the small UPDATE is queued"
+        "the small UPDATE is queued at once"
     );
 
-    // Returns until the oversized batch is admitted: its share, not its rows.
-    // Its session's small message keeps its place behind it.
-    let mut returns = 0;
-    while sessions[0].rib_backlog.len() == 2 {
-        assert!(
-            returns < share.div_ceil(BULK),
-            "admitted within its share's worth of returns"
-        );
-        drop(held.pop_front());
-        returns += 1;
+    // The RIB finishes each message as it receives it; when it has nothing,
+    // one of the holder's messages finishes.
+    let mut order = Vec::new();
+    for _ in 0..1000 {
+        if sessions
+            .iter()
+            .all(|session| session.rib_backlog.is_empty())
+        {
+            break;
+        }
+        let mut received = false;
+        while let Ok(update) = rib_rx.try_recv() {
+            let (tag, rows) = tag_rows(&update);
+            order.push((tag, first_row(&update), rows));
+            received = true;
+        }
+        if !received {
+            assert!(held.pop_front().is_some(), "stalled: {order:?}");
+        }
         pump(&mut sessions).await;
     }
-    let mut queued: Vec<_> = std::iter::from_fn(|| rib_rx.try_recv().ok()).collect();
-    let tags = |queued: &[RibUpdate]| {
-        queued
-            .iter()
-            .map(|update| tag_rows(update).0)
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        tags(&queued),
-        vec![2],
-        "the oversized batch alone is admitted"
-    );
+    order.extend(std::iter::from_fn(|| rib_rx.try_recv().ok()).map(|update| {
+        let (tag, rows) = tag_rows(&update);
+        (tag, first_row(&update), rows)
+    }));
+    assert!(order.iter().all(|&(_, _, rows)| rows <= chunk), "{order:?}");
+    let chunks: Vec<_> = order
+        .iter()
+        .filter(|(tag, _, _)| *tag == 2)
+        .map(|&(_, first, rows)| (first, rows))
+        .collect();
+    let expected: Vec<_> = (0..EXTENDED)
+        .step_by(chunk)
+        .map(|first| (first, chunk.min(EXTENDED - first)))
+        .collect();
+    assert_eq!(chunks, expected, "every chunk, in order");
+    let position = |tag| order.iter().position(|(t, _, _)| *t == tag).unwrap();
+    let second_chunk = order
+        .iter()
+        .position(|&(tag, first, _)| tag == 2 && first == chunk)
+        .unwrap();
     assert!(
-        !sessions[1].rib_backlog.is_empty(),
-        "the bulk message waits its turn"
+        position(3) < second_chunk,
+        "the other peer moves beside the batch: {order:?}"
     );
-
-    // With the oversized batch still in flight, one more return admits the
-    // other peer's bulk message, and the trailing small message after it.
-    drop(held.pop_front());
-    pump(&mut sessions).await;
+    let last_chunk = order.iter().rposition(|(tag, _, _)| *tag == 2).unwrap();
     assert!(
-        sessions[1].rib_backlog.is_empty(),
-        "bulk moves beside the oversized batch"
+        position(4) > last_chunk,
+        "nothing of its session passes it: {order:?}"
     );
-    assert!(sessions[0].rib_backlog.is_empty());
-    queued.extend(std::iter::from_fn(|| rib_rx.try_recv().ok()));
-    let tags = tags(&queued);
-    assert!(tags.contains(&3), "{tags:?}");
-    let position = |tag| tags.iter().position(|t| *t == tag).unwrap();
-    assert!(
-        position(2) < position(4),
-        "nothing of its session passes it: {tags:?}"
-    );
-
-    // The oversized batch finishes and everything returns.
-    drop(queued);
     drop(held);
     assert_eq!(fleet.available(), Some(cap), "finished: the fleet is full");
-
-    drop(holder);
-    drop(sessions);
-    drop(idle);
+    drop((holder, sessions, idle));
 }
 
-/// An oversized batch returns its rows however its session ends: one
-/// session ends while waiting for rows (part of them already assigned to its
-/// acquisition), another while holding rows on a message the RIB has not
-/// taken; then the RIB goes away, and the fleet is full again.
+/// Cancellation mid-batch: an Extended Message has its first chunk in the
+/// RIB, its second waiting with part of its rows already assigned, and the
+/// rest held. The session sends its end and its task is dropped. The
+/// hand-off delivers the remaining chunks in order, each taking its own
+/// rows, then the session end; once the RIB finishes them the fleet and the
+/// session's budget are whole. A second batch, cancelled the same way after
+/// the RIB is gone, returns everything at once.
 #[tokio::test]
-async fn an_oversized_batch_returns_its_rows_when_its_session_ends() {
+async fn cancelling_a_partly_admitted_batch_returns_every_row() {
     let cap = 3 * BULK;
     let fleet = FleetIngest::with_rows(cap);
+    let chunk = fleet.chunk_rows().expect("paced");
     let (rib_tx, mut rib_rx) = mpsc::channel(256);
-    let mut exhausting = fleet_session(6, &rib_tx, &fleet);
-    for _ in 0..3 {
-        let message = rows_message(&exhausting, 6, BULK);
-        exhausting.deliver_routes_to_rib(message).unwrap();
-    }
-    let mut waiting = [fleet_session(7, &rib_tx, &fleet)];
-    let oversized = rows_message(&waiting[0], 7, 3 * cap);
-    waiting[0].deliver_routes_to_rib(oversized).unwrap();
-    drop(rib_rx.try_recv().unwrap());
-    pump(&mut waiting).await;
-    assert!(
-        waiting[0].fleet_acquire.is_some(),
-        "waiting with part of its rows"
+    let mut holder = fleet_session(1, &rib_tx, &fleet);
+    let bulk = rows_message(&holder, 1, BULK);
+    holder.deliver_routes_to_rib(bulk).unwrap();
+    let held = rib_rx.try_recv().unwrap();
+
+    let mut session = fleet_session(2, &rib_tx, &fleet);
+    let budget = session.ingest_budget.clone().unwrap();
+    let extended = rows_message(&session, 2, EXTENDED);
+    session.deliver_routes_to_rib(extended).unwrap();
+    let admitted = rib_rx.try_recv().unwrap();
+    assert_eq!((tag_rows(&admitted), first_row(&admitted)), ((2, chunk), 0));
+    assert!(session.fleet_acquire.is_some(), "the second chunk waits");
+    assert_eq!(session.rib_backlog.len(), EXTENDED.div_ceil(chunk) - 1);
+    assert_eq!(
+        fleet.available(),
+        Some(0),
+        "the waiting chunk holds what is free"
     );
-    let [waiting] = waiting;
-    drop(waiting);
-    drop(exhausting);
-    drop(rib_tx);
+    let peer = session.rib_peer();
+    let session_id = session.session_identity.id;
+    session
+        .send_to_rib(RibUpdate::PeerDown { peer, session_id })
+        .unwrap();
+    drop(session);
+
+    drop((held, admitted));
+    let mut handed = Vec::new();
+    loop {
+        let update = tokio::time::timeout(Duration::from_secs(5), rib_rx.recv())
+            .await
+            .expect("the hand-off delivers")
+            .unwrap();
+        if matches!(update, RibUpdate::LateSessionEnd(_)) {
+            break;
+        }
+        let (tag, rows) = tag_rows(&update);
+        handed.push((tag, first_row(&update), rows));
+    }
+    let expected: Vec<_> = (chunk..EXTENDED)
+        .step_by(chunk)
+        .map(|first| (2, first, chunk.min(EXTENDED - first)))
+        .collect();
+    assert_eq!(handed, expected, "the rest of the batch, in order");
+    assert_eq!(
+        fleet.available(),
+        Some(cap),
+        "every chunk returned its rows"
+    );
+    assert_eq!(budget.unfinished(), 0, "and its session budget");
+
+    // The RIB is gone: the hand-off ends and the held chunks return at once.
+    let bulk = rows_message(&holder, 1, BULK);
+    holder.deliver_routes_to_rib(bulk).unwrap();
+    let mut session = fleet_session(3, &rib_tx, &fleet);
+    let budget = session.ingest_budget.clone().unwrap();
+    let extended = rows_message(&session, 3, EXTENDED);
+    session.deliver_routes_to_rib(extended).unwrap();
+    assert!(session.fleet_acquire.is_some(), "a chunk waits");
+    drop(session);
     drop(rib_rx);
     for _ in 0..1000 {
-        if fleet.available() == Some(cap) {
+        if fleet.available() == Some(cap) && budget.unfinished() == 0 {
             break;
         }
         tokio::task::yield_now().await;
@@ -665,6 +753,290 @@ async fn an_oversized_batch_returns_its_rows_when_its_session_ends() {
     assert_eq!(
         fleet.available(),
         Some(cap),
-        "every ended session returned its rows"
+        "every chunk returned its rows"
     );
+    assert_eq!(budget.unfinished(), 0, "and its session budget");
+    drop(holder);
+}
+
+/// Every prefix of length 0 to `max_len`, then `extra` one bit longer.
+fn shortest(max_len: u8, extra: u32) -> Vec<(u8, u128)> {
+    let mut all: Vec<_> = (0..=max_len)
+        .flat_map(|len| (0..1_u128 << len).map(move |bits| (len, bits)))
+        .collect();
+    all.extend((0..u128::from(extra)).map(|bits| (max_len + 1, bits)));
+    all
+}
+
+/// Splitting counts rows, not bytes: a standard-size UPDATE of short
+/// prefixes can carry more rows than one chunk. This one is 3,617 bytes and
+/// withdraws 511 distinct IPv4 prefixes (/0 to /8) and 1,026 distinct IPv6
+/// prefixes (/0 to /9 and three /10s), 1,537 rows in all. It reaches the RIB
+/// as two chunks, every row exactly once and no prefix in both.
+#[tokio::test]
+async fn a_standard_size_update_of_short_prefixes_is_split_by_rows() {
+    use rustbgpd_wire::{Ipv4NlriEntry, MpUnreachNlri, NlriEntry};
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.negotiated_families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+    install_test_negotiated_session(&mut session, negotiated);
+    session.ingest_budget = Some(IngestBudget::new());
+    let fleet = FleetIngest::new();
+    session.set_fleet_ingest(fleet.clone());
+
+    let v4: Vec<_> = shortest(8, 0)
+        .into_iter()
+        .map(|(len, bits)| Ipv4NlriEntry {
+            path_id: 0,
+            prefix: Ipv4Prefix::new(
+                Ipv4Addr::from(
+                    u32::try_from(bits)
+                        .unwrap()
+                        .checked_shl(32 - u32::from(len))
+                        .unwrap_or(0),
+                ),
+                len,
+            ),
+        })
+        .collect();
+    let v6: Vec<_> = shortest(9, 3)
+        .into_iter()
+        .map(|(len, bits)| NlriEntry {
+            path_id: 0,
+            prefix: Prefix::V6(Ipv6Prefix::new(
+                Ipv6Addr::from(bits.checked_shl(128 - u32::from(len)).unwrap_or(0)),
+                len,
+            )),
+        })
+        .collect();
+    assert_eq!((v4.len(), v6.len()), (511, 1_026));
+    let attrs = vec![PathAttribute::MpUnreachNlri(Box::new(MpUnreachNlri {
+        afi: Afi::Ipv6,
+        safi: Safi::Unicast,
+        withdrawn: v6,
+        flowspec_withdrawn: vec![],
+        evpn_withdrawn: vec![],
+        bgpls_withdrawn: vec![],
+        labeled_withdrawn: vec![],
+        vpn_withdrawn: vec![],
+        rtc_withdrawn: vec![],
+        vpn_flowspec_withdrawn: vec![],
+    }))];
+    let update = UpdateMessage::build(&[], &v4, &attrs, true, false, Ipv4UnicastMode::Body);
+    let wire = rustbgpd_wire::encode_message(&Message::Update(update.clone())).unwrap();
+    assert_eq!(wire.len(), 3_617, "a standard-size message");
+    session.process_update(update).await;
+
+    let chunks: Vec<Vec<Prefix>> = std::iter::from_fn(|| rib_rx.try_recv().ok())
+        .filter_map(|update| match update.unmetered() {
+            RibUpdate::RoutesReceived { withdrawn, .. } => {
+                Some(withdrawn.iter().map(|(prefix, _)| *prefix).collect())
+            }
+            _ => None,
+        })
+        .collect();
+    let sizes: Vec<_> = chunks.iter().map(Vec::len).collect();
+    assert_eq!(sizes, vec![1_536, 1], "split by rows");
+    let all: std::collections::HashSet<_> = chunks.iter().flatten().collect();
+    assert_eq!(all.len(), 1_537, "every row once");
+}
+
+/// End-of-RIB and End-of-RIB-Refresh sent after an Extended Message queue
+/// behind its held chunks and reach the RIB after the last one, so a
+/// deadline the RIB runs meanwhile sees the markers only once every chunk
+/// is applied.
+#[tokio::test]
+async fn markers_after_an_extended_message_follow_its_last_chunk() {
+    let cap = 3 * BULK;
+    let fleet = FleetIngest::with_rows(cap);
+    let (rib_tx, mut rib_rx) = mpsc::channel(256);
+    let mut holder = fleet_session(1, &rib_tx, &fleet);
+    for _ in 0..3 {
+        let message = rows_message(&holder, 1, BULK);
+        holder.deliver_routes_to_rib(message).unwrap();
+    }
+    let mut held: VecDeque<_> = std::iter::from_fn(|| rib_rx.try_recv().ok()).collect();
+    let mut sessions = [fleet_session(2, &rib_tx, &fleet)];
+    let extended = rows_message(&sessions[0], 2, EXTENDED);
+    sessions[0].deliver_routes_to_rib(extended).unwrap();
+    let peer = sessions[0].rib_peer();
+    let session_id = sessions[0].session_identity.id;
+    sessions[0]
+        .send_to_rib(RibUpdate::EndOfRib {
+            peer,
+            session_id,
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+        })
+        .unwrap();
+    sessions[0]
+        .send_to_rib(RibUpdate::EndRouteRefresh {
+            peer,
+            session_id,
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+        })
+        .unwrap();
+    let mut order = Vec::new();
+    for _ in 0..1000 {
+        let mut received = false;
+        while let Ok(update) = rib_rx.try_recv() {
+            order.push(match update.unmetered() {
+                RibUpdate::RoutesReceived { .. } => "chunk",
+                RibUpdate::EndOfRib { .. } => "end-of-rib",
+                RibUpdate::EndRouteRefresh { .. } => "end-of-rib-refresh",
+                _ => "other",
+            });
+            received = true;
+        }
+        if sessions[0].rib_backlog.is_empty() && !received {
+            break;
+        }
+        if !received {
+            drop(held.pop_front());
+        }
+        pump(&mut sessions).await;
+    }
+    let chunks = EXTENDED.div_ceil(FLEET_BATCH_SHARE_ROUTES);
+    let mut expected = vec!["chunk"; chunks];
+    expected.extend(["end-of-rib", "end-of-rib-refresh"]);
+    assert_eq!(order, expected);
+    drop((held, holder));
+}
+
+/// A route message withdrawing `paths` Add-Path IDs of each prefix in
+/// `prefixes`, a prefix group of `paths` rows each.
+fn paths_message(session: &PeerSession, tag: u8, prefixes: u8, paths: u32) -> RibUpdate {
+    let mut update = rows_message(session, tag, 0);
+    if let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update {
+        for prefix in 0..prefixes {
+            let address = Ipv4Addr::new(tag, prefix, 0, 0);
+            let prefix = Prefix::V4(Ipv4Prefix::new(address, 24));
+            withdrawn.extend((0..paths).map(|path_id| (prefix, path_id)));
+        }
+    }
+    update
+}
+
+/// A prefix group larger than a chunk is charged its actual rows, so two of
+/// them from one session queue no more rows than they hold, and another
+/// peer's bulk message is admitted as soon as one returns. A group larger
+/// than the whole bound takes all of it: it is admitted alone, after the
+/// rows ahead of it return, and a later peer waits for it to finish.
+/// Red when an oversized group is charged one chunk's share: the two groups
+/// hold 3,072 rows for 4,096 queued, and the group above the bound shares
+/// the bound with the later peer.
+#[tokio::test]
+async fn an_oversized_prefix_group_is_charged_its_actual_rows() {
+    let paths = 2_048;
+    let cap = 5_000;
+    let fleet = FleetIngest::with_rows(cap);
+    let (rib_tx, mut rib_rx) = mpsc::channel(64);
+    let mut sessions = [
+        fleet_session(1, &rib_tx, &fleet),
+        fleet_session(2, &rib_tx, &fleet),
+    ];
+    let groups = paths_message(&sessions[0], 1, 2, paths);
+    sessions[0].deliver_routes_to_rib(groups).unwrap();
+    let queued: Vec<_> = std::iter::from_fn(|| rib_rx.try_recv().ok()).collect();
+    let rows: Vec<_> = queued.iter().map(|update| tag_rows(update).1).collect();
+    assert_eq!(rows, vec![2_048, 2_048], "one chunk per prefix group");
+    assert_eq!(
+        fleet.available(),
+        Some(cap - 2 * 2_048),
+        "the rows charged are the rows queued"
+    );
+    let bulk = rows_message(&sessions[1], 3, BULK);
+    sessions[1].deliver_routes_to_rib(bulk).unwrap();
+    assert_eq!(sessions[1].rib_backlog.len(), 1, "waits for rows");
+    let mut queued = VecDeque::from(queued);
+    drop(queued.pop_front());
+    pump(&mut sessions).await;
+    assert_eq!(
+        tag_rows(&rib_rx.try_recv().unwrap()),
+        (3, BULK),
+        "the other peer moves once one group returns"
+    );
+    drop(queued);
+    assert_eq!(fleet.available(), Some(cap), "every row returned");
+
+    // A group larger than the whole bound.
+    let cap = 3_000;
+    let fleet = FleetIngest::with_rows(cap);
+    let (rib_tx, mut rib_rx) = mpsc::channel(64);
+    let mut holder = fleet_session(1, &rib_tx, &fleet);
+    let first = rows_message(&holder, 1, BULK);
+    holder.deliver_routes_to_rib(first).unwrap();
+    let first = rib_rx.try_recv().unwrap();
+    let mut sessions = [
+        fleet_session(2, &rib_tx, &fleet),
+        fleet_session(3, &rib_tx, &fleet),
+    ];
+    let group = paths_message(&sessions[0], 2, 1, 4_000);
+    sessions[0].deliver_routes_to_rib(group).unwrap();
+    let later = rows_message(&sessions[1], 3, BULK);
+    sessions[1].deliver_routes_to_rib(later).unwrap();
+    assert!(
+        sessions
+            .iter()
+            .all(|session| !session.rib_backlog.is_empty())
+    );
+    drop(first);
+    pump(&mut sessions).await;
+    let group = rib_rx.try_recv().expect("the group is admitted");
+    assert_eq!(tag_rows(&group), (2, 4_000));
+    assert_eq!(fleet.available(), Some(0), "it holds the whole bound");
+    assert!(rib_rx.try_recv().is_err(), "admitted alone");
+    assert!(!sessions[1].rib_backlog.is_empty(), "the later peer waits");
+    drop(group);
+    pump(&mut sessions).await;
+    assert_eq!(
+        tag_rows(&rib_rx.try_recv().unwrap()),
+        (3, BULK),
+        "then moves"
+    );
+    drop((holder, sessions));
+}
+
+/// Every chunk of a split UPDATE is marked, so the RIB coalesces admitted
+/// chunks past its window bounds; an unsplit message is not marked.
+#[tokio::test]
+async fn every_chunk_of_a_split_update_is_marked() {
+    let fleet = FleetIngest::new();
+    let (rib_tx, mut rib_rx) = mpsc::channel(64);
+    let mut session = fleet_session(1, &rib_tx, &fleet);
+    let extended = rows_message(&session, 1, EXTENDED);
+    session.deliver_routes_to_rib(extended).unwrap();
+    let after = rows_message(&session, 2, 10);
+    session.deliver_routes_to_rib(after).unwrap();
+    let marks: Vec<_> = std::iter::from_fn(|| rib_rx.try_recv().ok())
+        .map(|update| match update {
+            RibUpdate::SessionRoutes { permit, .. } => permit.split_chunk(),
+            _ => panic!("a metered message"),
+        })
+        .collect();
+    let mut expected = vec![true; EXTENDED.div_ceil(FLEET_BATCH_SHARE_ROUTES)];
+    expected.push(false);
+    assert_eq!(marks, expected);
+}
+
+/// A message over a chunk that `into_row_chunks` returns whole, here one
+/// Add-Path prefix group, is delivered as one message and not marked, so
+/// the RIB keeps it under its normal window bounds. Red when every output
+/// of a split attempt is marked.
+#[tokio::test]
+async fn a_message_that_does_not_split_is_not_marked() {
+    let fleet = FleetIngest::new();
+    let (rib_tx, mut rib_rx) = mpsc::channel(64);
+    let mut session = fleet_session(1, &rib_tx, &fleet);
+    let rows = FLEET_BATCH_SHARE_ROUTES + 464;
+    let group = paths_message(&session, 1, 1, u32::try_from(rows).unwrap());
+    session.deliver_routes_to_rib(group).unwrap();
+    let update = rib_rx.try_recv().expect("delivered");
+    assert!(rib_rx.try_recv().is_err(), "delivered whole");
+    assert_eq!(tag_rows(&update), (1, rows));
+    match update {
+        RibUpdate::SessionRoutes { permit, .. } => assert!(!permit.split_chunk()),
+        _ => panic!("a metered message"),
+    }
 }

@@ -162,6 +162,19 @@ mod tests {
         with self.assertRaisesRegex(ValueError, "inventory is not fully static"):
             CHECK.workspace_metric_inventory(sources, self.lock_text)
 
+    def test_projected_owing_counter_requires_emission_and_registration(self):
+        source = self.sources[CHECK.TELEMETRY]
+        for old, new in (
+            ("self.descriptor.collect()", "Vec::new()"),
+            ("set_counter(sample)", "clear_counter()"),
+            ("descriptor: rib_outbound_owing_fallback,", "descriptor: another_counter,"),
+        ):
+            with self.subTest(mutation=old):
+                self.assertIn(old, source)
+                mutated = {**self.sources, CHECK.TELEMETRY: source.replace(old, new)}
+                with self.assertRaises(ValueError):
+                    CHECK.workspace_metric_inventory(mutated, self.lock_text)
+
     def test_unclassified_emitter_file_is_rejected(self):
         sources = dict(self.sources)
         sources["src/new_metric_emitter.rs"] = '''

@@ -2157,26 +2157,33 @@ before the next episode.
 
 ### Paced-job fallbacks
 
-The RIB splits large unicast work into bounded turns: a cold group's first
-table, a per-client-best founder's table, an export-policy reload's destination
-table, a member's initial table, a source departure, a selection-release
-fan-out, the resync of a group member that fell behind, and the release of
-the old group's table after a clean export-policy reload. When one of these jobs cannot continue, it hands its work to a
-one-turn path: the member's dirty resync, a one-turn initial table, a
-synchronous group build, or a synchronous table release. The table stays exact, but that turn's work grows with
-the table and other peers wait behind it. See the
-[RIB lifecycle matrix](rib-lifecycle.md) for which shapes are paced.
+The RIB splits large jobs into bounded turns. `bgp_rib_paced_fallback_total{job,cause}`
+counts each decision to decline a paced path, restart a job from the beginning,
+finish a prefix over budget, or hand remaining work to recovery. The successor
+can itself run in pages.
+A cohort handoff counts once regardless of the number of members or routes.
+The `paced job fallback` debug event includes the job, cause and, for a
+peer-specific decision, the peer. [RIB lifecycle matrix](rib-lifecycle.md)
 
-`bgp_rib_paced_fallback_total{job,cause}` counts each such fallback once, and
-the daemon logs a `paced job fell back to a one-turn path` debug event with
-the `peer`, `job` and `cause`. A count means the fallback was chosen; a build
-fallback still counts if its session ends before the one-turn path runs. An
-initial table below the pacing threshold (10,000 routes) is sent in one turn by
+An initial table below the pacing threshold (10,000 routes) is sent in one turn by
 design and is not counted, and neither is an initial table that carries no
 unicast routes (an EVPN-only or VPN-only session, or unicast held by selection
 deferral), nor a reload batch that leaves every member's policy unchanged. A
 selection-held session is excluded even when it is sent locally injected
 routes that are exempt from the hold.
+
+For `source_departure`, a non-GR source with more than 1,024 physical unicast
+slots normally retires its input in pages. `slot_busy` means another
+departure owns the cursor. `selection_release` means selection deferral may
+hold a family, and `prefix_limit` means an outbound prefix limit is
+configured. `ineligible_shape` covers other route families (including
+retained EVPN, VPN or labeled storage), configured conditional advertisements,
+or enabled FlowSpec validation. These causes count synchronous input
+selection. Receiver delivery can still run in pages. If the detached input
+was refused, its subsequent receiver delivery adds no second departure
+count. Deletion, failover, session replacement, GR entry and stale-route expiry count
+`ineligible_shape` when they synchronously remove routes. GR-to-LLGR
+promotion that retains every route and cleanup of an empty peer add zero.
 
 | `job` | Paced work |
 |-------|------------|
@@ -2185,14 +2192,19 @@ routes that are exempt from the hold.
 | `reload_build` | An export-policy reload's destination table |
 | `initial_replay` | A grouped member's initial table |
 | `source_departure` | Withdrawals and replacements after a source session ends |
-| `release_fanout` | Rows released by RFC 4724 selection deferral |
+| `release_selection` | Best-path selection during IPv4 or IPv6 unicast release |
+| `release_fanout` | Delivery of rows released by RFC 4724 selection deferral |
 | `grouped_resync` | The resync of a group member that fell behind, from 10,000 routes |
 | `source_retirement` | The old group's table, released in pages after a clean transition or a paced authoritative reload or rollback empties it |
+| `clean_transition` | A fenced policy cohort handed back for authoritative application |
+| `destination_prestage` | Optional preparation of a clean policy destination |
+| `policy_inventory` | A fenced rebuild after a missing or incomplete inventory, or retirement of a retained export proof |
+| `owed_rows` | A receiver's owed-row drain or gated stream handed to resync |
 
 | `cause` | Meaning |
 |---------|---------|
 | `group_changed` | The member's group, or the group table the job builds, changed under it |
-| `already_dirty` | The member was already marked for an outbound resync that it could not take in pages |
+| `already_dirty` | An existing dirty mark made the member restart its replay or hand it to resync |
 | `scan_repair_limit` | More rows changed behind the job's scan than its repair log holds (4,096) |
 | `cohort_lag` | A joiner fell 64 pages behind the Loc-RIB scan it shares with the other joiners of its group, because its writer stayed full while theirs drained, and left that scan |
 | `change_outside_scan` | A change reached the member outside its scan's repair scope |
@@ -2210,29 +2222,36 @@ routes that are exempt from the hold.
 | `prefix_limit` | The member has an outbound prefix limit |
 | `retained_proof` | The member's admitted-key proof is held while its initial table waits on selection deferral |
 | `orf_pending` | The member's initial table waits for its ORF ROUTE-REFRESH (RFC 5291) |
-| `proof_state` | The member's admitted-key proof could not start a replay |
+| `proof_state` | A member’s proof could not start a replay or seal a complete feed. For `policy_inventory`, a retained export proof became invalid before reuse. |
 | `proof_budget` | The replay's proof fits under neither recovery cap, for a joiner that shares another registration's one-turn send. A joiner that sends alone reports `peer_limit` or `daemon_limit` instead |
 | `policy_evaluation` | The export policy could not be evaluated privately, page by page |
 | `source_changed` | A session or RPKI/ASPA snapshot the reload depends on changed |
-| `lag` | Ingest kept the reload behind for 64 turns, or rewound its scan 64 times. For `initial_replay` and `grouped_resync`, the replay rewound more than 8 times: churn overflowed its repair log, or dirty marks, forced refreshes or releases arrived faster than its rescan could finish |
+| `lag` | A build or destination preparation exceeded its lag or rewind budget, or a clean cohort reached its precommit time limit. For `initial_replay` and `grouped_resync`, the replay rewound more than 8 times: churn overflowed its repair log, or dirty marks, forced refreshes or releases arrived faster than its rescan could finish. For `release_selection`, a prefix finished over budget after the walk discarded eight partial selections |
 | `slot_busy` | Another paced build held the build slot. For `source_retirement`, the slot already held another table, so the old table was released inside the commit |
-| `clean_transition` | A clean policy transition was in progress |
+| `clean_transition` | A clean policy transition occupied or took over the requested slot |
 | `owed_row_cap` | The receiver fell behind the owed-row list cap during the job and was evicted to a whole-table resync; `bgp_rib_outbound_owing_fallback_total` counts the same eviction |
+| `inventory_missing`, `inventory_incomplete` | A dense scan started because a prepared inventory was absent, unfinished or no longer covered the cohort |
+| `inventory_rejected` | The fenced inventory failed a check on group state or route identity |
+| `dirty_proof_retired` | Dirty-row reconciliation discarded a completed export proof. More than 1,024 rows needed probing or the changed-row probe failed. Withdrawals alone require no new encoded lengths. |
+| `exact_export` | The cohort could not prove exact export of its announcements |
+| `small_departure` | A nonempty source departure took the synchronous path at or below 256 receiver-keys (affected unicast prefixes and FlowSpec keys times registered outbound peers) |
+| `outbound_credit` | Outbound queue credit refused a page or a gated stream |
 
-An `initial_replay` that loses track of its member's changes is not counted
-when it recovers in pages: it rewinds into a paced reconcile, which rescans the
-table against what the member was sent, withdraws what is gone and still sends
-End-of-RIB once, after the complete table. That covers `scan_repair_limit`, `cohort_lag`,
-`change_outside_scan`, `release_fanout`, `selection_release` and
-`forced_resync`. Those causes count for `initial_replay` only when the member
-cannot reconcile: its admitted-key proof is gone, it is already marked for a
-resync it could not take in pages, or an ORF filter is installed on a forced
-resync. A replay that rewinds more than 8 times, whether its repair log
-overflowed or new dirty marks or refreshes kept arriving, takes the resync
-with cause `lag`, so churn cannot hold its End-of-RIB back indefinitely.
+An `initial_replay` can restart as a paced reconcile. The RIB counts each
+new rewind, including one requested by a selection release, forced refresh
+or overflow. Further notifications covered by the pending rewind share its
+count. After eight re-arms the member takes a dirty resync with cause `lag`.
+
+For `release_selection`, `lag` counts each prefix that finishes beyond the
+1,024-step selection budget after eight partial selections have been
+discarded in the same walk. All prefixes selected in one call share that
+budget, so even a small prefix counts if it crosses the end of what remains.
+Reaching eight discards adds zero until a prefix actually needs the extra
+work.
 
 A `grouped_resync` counts when a group member that fell behind, at a table of
-at least 10,000 routes, still takes its table in one turn: `ineligible_shape`
+at least 10,000 live routes or retained advertised keys, still takes its table
+in one turn: `ineligible_shape`
 (its initial table would not be paged either, or a route toward it is
 OTC-blocked), `group_changed` (it still owes a regroup's withdrawals, or its
 group changed during the reconcile), `prefix_limit`, `orf_pending`,
@@ -2241,6 +2260,58 @@ run. A reconcile that falls back after it
 starts counts its own cause once, as an `initial_replay` does. A selection
 hold, an owed-row cap eviction and a table below the threshold are not
 counted.
+
+#### Upgrading policy-transition dashboards
+
+The existing outcome series keeps its definition. Apply this mapping to
+samples from binaries that export `job="clean_transition"`. The new
+series exists at zero from startup. During a rolling upgrade, group by
+instance and start the comparison window after that instance restarted
+on the new version.
+
+| `bgp_rib_policy_transition_total` outcome | Corresponding paced event |
+|---|---|
+| `committed` | A completed cohort contributes zero terminal `clean_transition` fallbacks. Its inventory may have used a replacement scan or discarded a dirty proof. |
+| `fallback_handoff` | One `clean_transition` event under the original refusal cause. Cleanup succeeded. |
+| `fallback_cleanup_error` | One `clean_transition` event under the original refusal cause. Cleanup failed. |
+
+For either fallback outcome, group the new series by the initiating cause.
+Member and slot checks report `ineligible_shape`, `group_changed`,
+`already_dirty`, `forced_resync`, `orf_pending`, `selection_release` or
+`slot_busy`. Inventory and send checks report `inventory_rejected`,
+`exact_export`, `source_changed`, `writer_unavailable` or `commit_refused`.
+The precommit watchdog reports `lag`.
+
+```promql
+sum by (instance, cause) (increase(bgp_rib_paced_fallback_total{job="clean_transition"}[15m]))
+```
+
+To count discarded proofs, query `increase(bgp_rib_paced_fallback_total{job="policy_inventory",cause="dirty_proof_retired"}[15m])`.
+An existing proof discarded for incomplete lengths or encoder owner or generation
+drift instead adds one `policy_inventory/proof_state` event. A cold probe with
+no prior proof adds neither event. Both series count decisions to discard proof.
+The subsequent probe can commit, reject an export or stop before reducing the
+lengths, so neither counter measures the rows scanned.
+
+Keep the outcome query for committed cohorts, handoffs and cleanup errors.
+
+```promql
+sum by (instance, outcome) (increase(bgp_rib_policy_transition_total[15m]))
+```
+
+Compare the sum across causes with the sum of `fallback_handoff` and
+`fallback_cleanup_error`. Adding the new series to those outcomes counts
+the same decisions twice. Historical outcome samples have no
+per-cause breakdown. A prepared-inventory replacement, a Prepare refusal
+and a later authoritative reload refusal each have their own job label.
+
+The compatibility series `bgp_rib_outbound_owing_fallback_total` sums
+`owed_rows` decisions and release or departure cursor evictions at scrape
+time. `bgp_update_group_recovery_fallback_total` records a conservative proof recovery
+when complete withdrawal evidence is missing. A live session with a
+recorded recovery cause suppresses repeats until it leaves recovery. `bgp_outbound_commit_refusals_total` counts
+refused transaction attempts by peer and reason. Use those series for the
+proof and writer states that explain a handoff.
 
 Occasional fallbacks are expected: a regroup or a flap during a join takes
 one. A rate that tracks ingest, such as `scan_repair_limit` on every first
@@ -2628,11 +2699,11 @@ name it.
 | `bgp_rib_outbound_owed_drain_step_seconds{scope}` | Wall-clock duration of one owed-route drain step toward one receiver on the RIB actor. The closed `scope` set is `cursor` (up to 1,024 routes of an IPv4 or IPv6 unicast, labeled-unicast or VPN family, or of EVPN, owed whole, sent as a charged ordinary update), `keyed` (up to 1,024 routes of a receiver's owed set) and `whole` (one whole-family pass of a FlowSpec, BGP-LS or RT-Constrain family, including one sent for a waiting End-of-RIB). A step runs to completion, so every other peer's updates wait for it; a resync tick runs steps for about 25 ms. `cursor` and `keyed` steps do not grow with the table; a `whole` step does. Bucket edges include 0.05 and 0.25. Every series is exported at 0 from startup |
 | `bgp_rib_outbound_dirty_peers` | Peers currently marked dirty and awaiting outbound resync, sampled from the RIB's dirty set once per manager loop iteration. A group member whose resync reconciles in pages counts until the reconcile completes. A healthy episode returns to 0 within seconds; under steady churn it can stay above 0 while every peer keeps resyncing. `rbgp doctor` and `rbgp neighbor` identify the peers |
 | `bgp_rib_outbound_dirty_oldest_seconds` | Age in whole seconds of the oldest current dirty episode, 0 when no peer is dirty; sampled with `bgp_rib_outbound_dirty_peers`. An episode starts when a peer becomes dirty and ends when its resync completes, so the value tracks the longest-waiting peer, not churn. `BgpOutboundResyncStalled` fires at 900 seconds |
-| `bgp_rib_paced_fallback_total{job,cause}` | Paced RIB jobs (first-group build, per-client-best build, reload build, initial replay, source departure, selection release) that handed their work to a one-turn path. See [Paced-job fallbacks](#paced-job-fallbacks) for the labels |
+| `bgp_rib_paced_fallback_total{job,cause}` | Paced RIB refusals, restarts, over-budget prefix selections and recovery handoffs by owning job and cause. See [Paced-job fallbacks](#paced-job-fallbacks) for the labels |
 | `bgp_rib_outbound_credit_rows` | Private-family rows held by ordinary outbound updates that are queued for, or being sent by, sessions, summed over every peer: the row credit in use. When a peer spends its credit, private-family changes become owed keys and drain from current state once credit returns. A credit refusal that reaches the commit boundary instead increments `bgp_outbound_commit_refusals_total{reason="outbound_credit"}` and schedules resync. Sampled once per manager loop iteration |
 | `bgp_rib_outbound_operations_live` | Whole-table outbound operations (initial advertisement, refresh response, resync, complete EVPN feed, operator replay) still queued or being sent, at most one per peer. They carry no row credit, so each is a whole table held for a peer until it is delivered. Sampled with `bgp_rib_outbound_credit_rows` |
 | `bgp_rib_ingest_channel_depth` | Queued `RibUpdate` messages (one per inbound UPDATE or control event, not routes) waiting for the RIB manager, sampled once per manager loop iteration: the ingest channel plus the updates the manager has already received and not yet admitted (one held while a distribution window decides whether to extend, or up to 1,024 read ahead while it looks for a small UPDATE that may pass queued session work). Producers block only when the channel itself is full, so a reading can exceed the channel capacity by up to 1,024; a sustained reading at or above the channel capacity means the channel is full or close to it |
-| `bgp_inbound_rib_backpressure_total{peer,cause}` | Park episodes in which a session had to hold an inbound route message before the RIB admitted it, stopping its socket reads so TCP paces the peer. `cause` is `channel_full` (the RIB's input channel was full, ADR-0078) or `fleet_budget` (bulk route input queued for the RIB across all sessions had reached its 16,384-route bound; one message charges at most 1,536 routes of it, so an oversized Extended Message never waits for the whole bound). `fleet_budget` episodes are ordinary pacing during a burst from many peers at once, such as every member answering a Route Refresh after a reload; a sustained `channel_full` rate means the RIB is not keeping up. A session pausing for its own ingest budget is not counted |
+| `bgp_inbound_rib_backpressure_total{peer,cause}` | Park episodes in which a session had to hold an inbound route message before the RIB admitted it, stopping its socket reads so TCP paces the peer. `cause` is `channel_full` (the RIB's input channel was full, ADR-0078) or `fleet_budget` (bulk route input queued for the RIB across all sessions had reached its 16,384-route bound; an UPDATE of more than 1,536 unicast routes, such as an Extended Message, takes the bound in chunks of about 1,536, and every message is charged its actual routes, capped at the bound). `fleet_budget` episodes are ordinary pacing during a burst from many peers at once, such as every member answering a Route Refresh after a reload; a sustained `channel_full` rate means the RIB is not keeping up. A session pausing for its own ingest budget is not counted |
 | `bgp_rib_inbound_overtake_total{seam}` | Small unicast UPDATEs (at most 16 routes) the RIB admitted ahead of other sessions' queued bring-up, teardown and route messages, so an unrelated peer's change does not wait for a flap's whole fan-out. The closed `seam` set is `departure` (between two key pages of a paced source departure, once it has completed 16,384 receiver-keys of its own work), `drain` (between queued updates while paced work is pending) and `receive` (at the ordinary receive). A session's own messages always keep their order, and so do two sessions' messages for the same prefix. It stays flat while a conditional advertisement is defined, any outbound prefix limit is configured, RFC 9117 FlowSpec validation is enabled or a planned restart's selection deferral may still hold a family, because the queue then keeps strict arrival order. Report-only: a flat counter during a flap means every queued UPDATE kept arrival order, which is the behavior before this counter existed. See [RIB lifecycle](rib-lifecycle.md#overview) |
 | `bgp_rib_policy_transition_in_progress` | Whether the RIB actor owns an atomic export-policy transition (`1` = in progress). Mutations remain fenced until the transition is terminal; general RIB queries are served from the pre-commit state between the pre-commit polls and wait only through the commit batches, while the dedicated core-readiness lane remains responsive throughout |
 | `bgp_rib_policy_transition_last_duration_milliseconds` | Monotonic elapsed duration of the most recently completed atomic export-policy transition; retained across idle periods for post-event diagnosis |
@@ -2645,7 +2716,7 @@ name it.
 | `bgp_policy_routes_total{peer,policy,direction,action}` | Routes evaluated through an import or export policy chain, attributed to the denying member (`policy`), `chain_default_permit` for a nonempty-chain Permit, or `inline` for an anonymous denial or an absent or empty chain |
 | `bgp_policy_eval_errors_total{direction,kind}` | Policy evaluation errors by `kind`. With `direction` `import` or `export`, each one denied a route (fail closed); the per-chain policy and term are in `rbgp policy stats`. `direction="condition"` is described under [Conditional advertisement state](#conditional-advertisement-state) |
 | `bgp_rib_outbound_prefix_limit_actor_duration_seconds{operation}` | Duration of complete synchronous outbound prefix-limit work on the RIB actor. The closed `operation` set is `apply` (one active transaction after its identity/epoch gates, including the live-peer precondition recheck and any successful installation) and `recovery` (one non-empty scheduled batch that replays at least one live peer/family). An apply whose live precondition recheck rejects still contributes its real scan time; discarded, missing, superseded, idempotent, and empty paths do not contribute samples |
-| `bgp_rib_actor_work_duration_seconds{work_unit}` | Wall-clock duration of RIB actor work components. The closed `work_unit` set is `route_chunk` (construction and processing of one bounded route chunk, excluding its drained-batch tail), `distribute_flush` (one outbound pass across the peer set per distribution window: a route batch plus any unicast-only route messages that were already queued when it drained, up to 256 messages, 4,096 routes, 1,024 changed prefixes or 5 ms, so one observation can cover many UPDATE messages and the series count is windows, not messages; includes readiness servicing at peer boundaries), `exact_export_retire` (retiring exact-export rejections when that window settles), `attribute_gc` (deadline-triggered attribute-intern collection outside ingest chunks), and `flowspec_validation` (a receive-side feasibility slice, including completed selection/distribution). Validation slices cap candidate visits; dependency discovery, peer inventory, and distribution add work outside that visit count. Count-triggered collection remains included in its route chunk. Compare the `le="0.2"` bucket against the series count to count components above 200 ms; `le="0.25"` is an edge too, for a 250 ms bound. These are component timings for correlation with readiness waits, not uninterrupted stalls, a bound on probe latency, or coverage of all actor work |
+| `bgp_rib_actor_work_duration_seconds{work_unit}` | Wall-clock duration of RIB actor work components. The closed `work_unit` set includes `source_departure_input` (one detached unicast source slot or conflict-index page including best-path selection), `route_chunk` (construction and processing of one bounded route chunk, excluding its drained-batch tail), `distribute_flush` (one outbound pass across the peer set per distribution window: a route batch plus any unicast-only route messages that were already queued when it drained, up to 256 messages, 4,096 routes, 1,024 changed prefixes or 5 ms, so one observation can cover many UPDATE messages and the series count is windows, not messages; includes readiness servicing at peer boundaries), `exact_export_retire` (retiring exact-export rejections when that window settles), `attribute_gc` (deadline-triggered attribute-intern collection outside ingest chunks), and `flowspec_validation` (a receive-side feasibility slice, including completed selection/distribution). Validation slices cap candidate visits; dependency discovery, peer inventory, and distribution add work outside that visit count. Count-triggered collection remains included in its route chunk. Compare the `le="0.2"` bucket against the series count to count components above 200 ms; `le="0.25"` is an edge too, for a 250 ms bound. These are component timings for correlation with readiness waits, not uninterrupted stalls, a bound on probe latency, or coverage of all actor work |
 | `bgp_systemd_watchdog_pings_skipped_total` | Liveness samples that withheld the systemd `WATCHDOG=1` ping because PeerManager or the RIB gave no answer within the sample deadline (5 s under the shipped unit): a timeout, a closed channel or a dropped reply. A ping that the notify socket refused is counted too. A RIB "stalled" answer is not counted and keeps the ping. Zero without a systemd watchdog. Under the shipped `WatchdogSec=5min`, a count that keeps rising means PID 1 aborts the daemon about five minutes after the last delivered ping; a silent actor adds one every 6 seconds and logs a WARN naming it. The counter also moves during a stop, once the peer manager starts draining sessions; systemd no longer enforces the watchdog by then. The shipped `BgpSystemdWatchdogPingsSkipped` rule fires once skipping has continued for about two and a half minutes (at least 15 skips in two minutes, sustained for another minute); a single transient skip does not fire it |
 | `bgp_rib_actor_turn_duration_seconds{kind}` | Wall-clock duration of one RIB actor turn: the synchronous handling of one inbound RIB message from any lane (primary updates, general queries, operator summaries), labelled by message kind. The closed `kind` set is `routes`, `end_of_rib`, `peer_up`, `peer_down`, `peer_lifecycle`, `peer_state`, `outbound_policy`, `outbound_replay`, `route_refresh`, `injection`, `validation`, `dampening`, `query`. `peer_lifecycle` is neighbor deletion, release, rebind and graceful-restart entry; `peer_state` is per-session context such as policy, ADD-PATH, ORF and slow-peer state; `outbound_policy` is export-policy replacement and re-evaluation, outbound prefix limits and conditional advertisement; `outbound_replay` is a forced outbound replay or refresh; `injection` is API route, FlowSpec and EVPN injection and lease expiry; `validation` is RPKI and ASPA table updates; `query` covers every read, explain and subscription. A turn never yields, so it lies within one actor poll; readiness queries answered at checkpoints inside it are included in its time. Operator summaries answered at synchronous replacement checkpoints count toward the turn or work unit that holds the replacement. The dispatcher observes only queries served as separate turns. VPN, BGP-LS, labeled and RTC messages are processed and distributed inside their `routes` turn. Unicast, FlowSpec and EVPN messages are only admitted there; their chunk processing and distribution windows run later and appear as `route_chunk` and `distribute_flush` in `bgp_rib_actor_work_duration_seconds`. A clean policy transition's later polls appear in `bgp_rib_policy_transition_actor_poll_duration_seconds`. Attribute GC and FlowSpec validation slices are their own work units (`attribute_gc`, `flowspec_validation`). Other timer expiries (GR and LLGR stale sweeps, refresh windows, End-of-RIB holds, selection deferral, conditional advertisement), dirty-resync ticks, destination pre-staging and deferred initial table dumps are not message turns, and no histogram covers the whole unit; they show in `bgp_rib_actor_slice_seconds`. Use this histogram to find which message kind holds the actor. Bucket edges include 200 ms and 250 ms. A turn of 200 ms or longer (the `/readyz` deadline, an exact bucket edge) also logs `slow RIB actor turn` at WARN with `kind`, `elapsed_ms`, and `peer`, `routes` (the batch size, or the departing peer's unicast routes) or `members` (cohort size) where they apply. The log is limited to one line per 10 seconds and its `suppressed` field counts the slow turns not logged; the histogram counts all of them. All series are exported at 0 from startup |
 | `bgp_rib_readiness_query_wait_seconds{seam}` | Wall-clock delay from admission to the dedicated RIB readiness lane until actor service. The closed `seam` set is `actor_loop` (ordinary drains, including in-pass ingest servicing and the registration, regroup and outbound-teardown units that run with no policy transition), `policy_transition_fence` (frozen-count checkpoints, including policy commands, initial table export, route refresh and detached peer cleanup), `selection_release` (synchronous selection-deferral release checkpoints), and `peer_teardown` (source-key collection and removal recomputation/distribution, including an injection lease expiry batch). Records service even after a caller times out, but queries canceled before admission or never served contribute no sample. Excludes channel admission wait, the prior peer-manager probe, and reply delivery; it is not full `/readyz` latency or a probe-timeout rate |

@@ -1863,6 +1863,27 @@ impl RibManager {
         }
     }
 
+    /// The admitted head can start a chunk without opening another message's
+    /// window. Inspect one available successor and leave it in its FIFO slot.
+    pub(in crate::manager) fn fifo_unicast_chunk_before_barrier(
+        &mut self,
+        current: &super::super::intake::Primary,
+    ) -> bool {
+        if !super::DistributionWindow::admits(&current.update, current.shape)
+            || current
+                .update
+                .session_peer()
+                .is_none_or(|peer| !self.ribs.contains_key(&peer))
+            || self.primary_read_ahead_cutoff_reached()
+        {
+            return false;
+        }
+        self.parked.peek(&mut self.rx);
+        self.parked
+            .classified_head()
+            .is_some_and(|(next, shape)| !super::DistributionWindow::admits(next, Some(shape)))
+    }
+
     pub(in crate::manager) fn process_announce_chunk(
         &mut self,
         peer: PeerId,

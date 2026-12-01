@@ -4510,7 +4510,21 @@ impl RibUpdate {
     /// returned unchanged and is never held back by the budget.
     #[must_use]
     pub fn metered(self, budget: &Arc<crate::ingest_budget::IngestBudget>) -> Self {
-        let routes = match &self {
+        let Some(routes) = self.route_rows() else {
+            return self;
+        };
+        Self::SessionRoutes {
+            permit: budget.charge(routes),
+            routes: Box::new(self),
+        }
+    }
+
+    /// Announced and withdrawn entries of every family in a route-bearing
+    /// message, as [`Self::metered`] charges them; `None` for any other
+    /// message.
+    #[must_use]
+    pub fn route_rows(&self) -> Option<usize> {
+        let routes = match self {
             Self::WireRoutesReceived(batch) => {
                 batch.announced.len()
                     + batch.withdrawn.len()
@@ -4555,12 +4569,127 @@ impl RibUpdate {
                 withdrawn,
                 ..
             } => announced.len() + withdrawn.len(),
-            _ => return self,
+            _ => return None,
         };
-        Self::SessionRoutes {
-            permit: budget.charge(routes),
-            routes: Box::new(self),
+        Some(routes)
+    }
+
+    /// Split unicast-only route input of more than `max_rows` rows into
+    /// chunks of about `max_rows` rows, each a complete message of the same
+    /// session. Every row of one prefix (its withdrawals and announcements,
+    /// of any path ID) stays in one chunk, so a chunk exceeds `max_rows` only
+    /// when one prefix alone has more rows. The RIB applies each chunk as it
+    /// applies one message, withdrawals before announcements, so every
+    /// prefix goes through the same steps as in the whole message, and a
+    /// distribution pass between two chunks only separates prefixes, as one
+    /// between two UPDATEs does. Prefixes fill the chunks in order of first
+    /// appearance; within a chunk, rows keep their order, and an
+    /// original-wire batch keeps its original withdrawals first and counted.
+    ///
+    /// Returned whole, as its one element: any other message, one within
+    /// `max_rows`, and one carrying `FlowSpec` or EVPN rows.
+    ///
+    /// # Panics
+    ///
+    /// Never: every prefix is counted and given its chunk before any row is
+    /// placed.
+    #[must_use]
+    pub fn into_row_chunks(self, max_rows: usize) -> Vec<Self> {
+        let (wire, batch) = match self {
+            Self::WireRoutesReceived(batch) => (true, batch),
+            batch @ Self::RoutesReceived { .. } => (false, WireRoutesReceived::new(batch, 0)),
+            update => return vec![update],
+        };
+        let rebuild = |batch: WireRoutesReceived| {
+            if wire {
+                Self::WireRoutesReceived(batch)
+            } else {
+                Self::RoutesReceived {
+                    peer: batch.peer,
+                    session_id: batch.session_id,
+                    announced: batch.announced,
+                    withdrawn: batch.withdrawn,
+                    flowspec_announced: batch.flowspec_announced,
+                    flowspec_withdrawn: batch.flowspec_withdrawn,
+                    evpn_announced: batch.evpn_announced,
+                    evpn_withdrawn: batch.evpn_withdrawn,
+                    validated_with: batch.validated_with,
+                }
+            }
+        };
+        let total = batch.announced.len() + batch.withdrawn.len();
+        if total <= max_rows
+            || !batch.flowspec_announced.is_empty()
+            || !batch.flowspec_withdrawn.is_empty()
+            || !batch.evpn_announced.is_empty()
+            || !batch.evpn_withdrawn.is_empty()
+        {
+            return vec![rebuild(batch)];
         }
+        let WireRoutesReceived {
+            peer,
+            session_id,
+            announced,
+            withdrawn,
+            original_unicast_withdrawals,
+            validated_with,
+            ..
+        } = batch;
+        let prefixes = || {
+            withdrawn
+                .iter()
+                .map(|(prefix, _)| *prefix)
+                .chain(announced.iter().map(|route| route.prefix))
+        };
+        // Each prefix's rows, then its chunk, in order of first appearance.
+        let mut groups: HashMap<Prefix, (usize, usize)> = HashMap::with_capacity(total);
+        for prefix in prefixes() {
+            groups.entry(prefix).or_insert((0, usize::MAX)).0 += 1;
+        }
+        let (mut last, mut filled) = (0, 0);
+        for prefix in prefixes() {
+            let group = groups.get_mut(&prefix).expect("counted above");
+            if group.1 == usize::MAX {
+                if filled > 0 && filled + group.0 > max_rows {
+                    last += 1;
+                    filled = 0;
+                }
+                filled += group.0;
+                group.1 = last;
+            }
+        }
+        let mut chunks: Vec<_> = (0..=last)
+            .map(|_| WireRoutesReceived {
+                peer,
+                session_id,
+                announced: Vec::new(),
+                withdrawn: Vec::new(),
+                original_unicast_withdrawals: 0,
+                flowspec_announced: Vec::new(),
+                flowspec_withdrawn: Vec::new(),
+                evpn_announced: Vec::new(),
+                evpn_withdrawn: Vec::new(),
+                validated_with: validated_with.clone(),
+            })
+            .collect();
+        for (index, row) in withdrawn.into_iter().enumerate() {
+            let chunk = &mut chunks[groups[&row.0].1];
+            chunk.original_unicast_withdrawals += usize::from(index < original_unicast_withdrawals);
+            chunk.withdrawn.push(row);
+        }
+        for route in announced {
+            chunks[groups[&route.prefix].1].announced.push(route);
+        }
+        let chunks: Vec<_> = chunks.into_iter().map(rebuild).collect();
+        debug_assert_eq!(
+            chunks
+                .iter()
+                .map(|chunk| chunk.route_rows().unwrap_or(0))
+                .sum::<usize>(),
+            total,
+            "the chunks carry exactly the batch's rows"
+        );
+        chunks
     }
 
     /// The message itself, without a session's ingest permit around it.

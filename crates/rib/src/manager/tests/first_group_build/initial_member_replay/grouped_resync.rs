@@ -317,12 +317,12 @@ impl Lagged {
         work("grouped_resync_reconciles") - self.reconciles
     }
 
-    /// Paced throughout: one reconcile, no whole-table unit, no fallback.
-    fn assert_paced(&mut self) {
+    /// One reconcile enrollment and no whole-table unit, including after rewinds.
+    fn assert_paced(&mut self, decisions: &[(&str, &str, f64)]) {
         self.assert_exact();
         assert_eq!(self.units(), [0; 3], "whole-table units");
         assert_eq!(self.reconciles(), 1, "reconciles enrolled");
-        crate::manager::tests::assert_paced_fallbacks(&self.manager.metrics, &[]);
+        crate::manager::tests::assert_paced_fallbacks(&self.manager.metrics, decisions);
     }
 }
 
@@ -359,7 +359,7 @@ fn a_lagged_member_reconciles_its_table_in_pages_under_churn() {
         }
     });
     assert!(n >= 32, "too few mid-reconcile changes: {n}");
-    lagged.assert_paced();
+    lagged.assert_paced(&[]);
     assert_eq!(lagged.manager.outbound_convergence().pending_peers, 0);
     assert!(
         lagged.listing().is_ok(),
@@ -404,7 +404,7 @@ fn a_grouped_resync_sends_one_page_per_turn_from_8_to_32_pages() {
         );
         // R1's bucket visits and R2's proof sweep, each about once per row.
         assert!(total <= 4 * usize::from(rows), "pages={pages}: {total}");
-        lagged.assert_paced();
+        lagged.assert_paced(&[]);
     }
 }
 
@@ -430,11 +430,10 @@ fn a_full_writer_parks_the_reconcile_without_a_dirty_mark() {
         lagged.read();
     }
     assert!(parked > 0, "the writer never filled");
-    lagged.assert_paced();
+    lagged.assert_paced(&[]);
 }
 
-// A second dirty mark mid-reconcile restarts the rescan; it is not a
-// fallback, and the force bit of a forced mark holds.
+// A second dirty mark restarts the scan once and preserves any forced resend.
 #[test]
 fn a_second_dirty_mark_mid_reconcile_rewinds_it() {
     for forced in [false, true] {
@@ -453,7 +452,12 @@ fn a_second_dirty_mark_mid_reconcile_rewinds_it() {
         assert!(lagged.reconciling(), "forced={forced}");
         assert!(!lagged.manager.dirty_peers.contains(&lagged.peer));
         lagged.settle(|_, _| {});
-        lagged.assert_paced();
+        let cause = if forced {
+            "forced_resync"
+        } else {
+            "already_dirty"
+        };
+        lagged.assert_paced(&[("grouped_resync", cause, 1.0)]);
     }
 }
 
@@ -514,7 +518,12 @@ fn a_lagged_member_with_a_large_old_table_withdraws_one_page_per_turn() {
             }
         }
         lagged.assert_exact();
-        crate::manager::tests::assert_paced_fallbacks(&lagged.manager.metrics, &[]);
+        let counts: &[_] = if remarked {
+            &[("grouped_resync", "already_dirty", 1.0)]
+        } else {
+            &[]
+        };
+        crate::manager::tests::assert_paced_fallbacks(&lagged.manager.metrics, counts);
         measurements.push((pages, peak, lagged.units()[0], remarked));
     }
     // Eight pages are below the production threshold even before the withdrawals.
@@ -554,7 +563,7 @@ fn a_source_departure_mid_reconcile_reaches_the_member_as_repairs() {
     }
     lagged.model.retain(|_, paths| !paths.is_empty());
     lagged.settle(|_, _| {});
-    lagged.assert_paced();
+    lagged.assert_paced(&[]);
 }
 
 // A ROUTE-REFRESH mid-reconcile waits for the reconcile, then is answered
@@ -747,10 +756,32 @@ fn an_ineligible_member_takes_one_counted_resync() {
     crate::manager::tests::assert_paced_fallbacks(&small.manager.metrics, &[]);
 }
 
-// A large retained proof does not change how a below-threshold Loc-RIB
-// accounts for receivers already ineligible for paced recovery.
 #[test]
-fn a_large_retained_proof_preserves_ineligible_resync_accounting() {
+fn refused_reconcile_retries_count_once_until_the_dirty_episode_ends() {
+    let mut lagged = Lagged::new(V4_ROWS, 2, 30);
+    let peer = lagged.peer;
+    lagged.manager.set_group_recovery_fallback(
+        peer,
+        crate::manager::update_groups::RecoveryFallbackCause::PeerLimit,
+    );
+    let encoder = lagged.manager.peer_export_encoders.remove(&peer).unwrap();
+    for _ in 0..2 {
+        lagged.manager.resync_dirty_peers_bounded();
+        assert!(lagged.manager.dirty_peers.contains(&peer));
+    }
+    assert_eq!(lagged.units()[0], 2, "both retries built the refused table");
+    lagged.manager.peer_export_encoders.insert(peer, encoder);
+    lagged.settle(|_, _| {});
+    lagged.assert_exact();
+    crate::manager::tests::assert_paced_fallbacks(
+        &lagged.manager.metrics,
+        &[("grouped_resync", "peer_limit", 1.0)],
+    );
+}
+
+// The retained withdrawals cross the threshold despite a small live table.
+#[test]
+fn a_large_retained_proof_counts_ineligible_resync() {
     use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
 
     let rows = u16::try_from(REGISTRATION_PAGE_SIZE + 1).unwrap();
@@ -778,7 +809,10 @@ fn a_large_retained_proof_preserves_ineligible_resync_accounting() {
     lagged.assert_exact();
     assert_eq!(lagged.units()[0], 1);
     assert_eq!(lagged.reconciles(), 0);
-    crate::manager::tests::assert_paced_fallbacks(&lagged.manager.metrics, &[]);
+    crate::manager::tests::assert_paced_fallbacks(
+        &lagged.manager.metrics,
+        &[("grouped_resync", "prefix_limit", 1.0)],
+    );
 }
 
 // A marker the member already owes is held through the reconcile and sent
@@ -846,7 +880,7 @@ fn a_tick_leaves_a_dirty_mark_to_the_live_reconcile() {
         assert!(lagged.reconciling(), "forced={forced}");
         assert!(!lagged.manager.dirty_peers.contains(&lagged.peer));
         lagged.settle(|_, _| {});
-        lagged.assert_paced();
+        lagged.assert_paced(&[("grouped_resync", "already_dirty", 1.0)]);
     }
 }
 
@@ -867,7 +901,7 @@ fn a_tick_leaves_a_dirty_mark_to_the_live_initial_replay() {
         .collect();
     let before = whole_table_units(&manager);
     assert!(manager.mark_outbound_dirty(peer));
-    let since = manager.dirty_since[&peer];
+    let since = manager.dirty_since[&peer].since;
     manager.resync_dirty_peers_bounded();
     assert!(manager.is_initial_member_replay(peer));
     assert!(!manager.dirty_peers.contains(&peer));
@@ -905,7 +939,10 @@ fn a_tick_leaves_a_dirty_mark_to_the_live_initial_replay() {
     assert!(!manager.neighbor_rib_snapshot(peer).outbound_resync.pending);
     let after = whole_table_units(&manager);
     assert_eq!([0, 1, 2].map(|i| after[i] - before[i]), [0; 3]);
-    crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
+    crate::manager::tests::assert_paced_fallbacks(
+        &manager.metrics,
+        &[("initial_replay", "already_dirty", 1.0)],
+    );
 }
 
 // A member marked dirty again faster than its reconcile can finish cannot
@@ -928,7 +965,10 @@ fn a_member_remarked_faster_than_its_reconcile_takes_one_lag_resync() {
     assert_eq!(lagged.units()[0], 1, "one counted resync");
     crate::manager::tests::assert_paced_fallbacks(
         &lagged.manager.metrics,
-        &[("grouped_resync", "lag", 1.0)],
+        &[
+            ("grouped_resync", "already_dirty", 8.0),
+            ("grouped_resync", "lag", 1.0),
+        ],
     );
 }
 
@@ -1036,7 +1076,7 @@ fn a_denial_history_reconciles_one_page_per_turn_from_8_to_32_pages() {
                 .all(|key| key.prefix < prefixes(DENIED)[0]),
             "pages={pages}: a departed denial outlived the reconcile"
         );
-        lagged.assert_paced();
+        lagged.assert_paced(&[]);
     }
 }
 
