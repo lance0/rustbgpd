@@ -222,6 +222,34 @@ enum Entry {
     Ordinary,
 }
 
+// This matrix needs the initial receiver keys, but never uses a delta history
+// or a private copy of each route's attributes for that initial snapshot.
+fn check_initial_keys(manager: &RibManager, initial: u32, feeds: &mut [Feed]) {
+    use std::collections::HashSet;
+
+    let expected: HashSet<_> = manager
+        .loc_rib
+        .iter()
+        .filter(|r| r.local_pref() < cutoff(initial))
+        .map(|r| r.prefix)
+        .collect();
+    let mut actual = HashSet::with_capacity(expected.len());
+    for rx in feeds {
+        actual.clear();
+        while let Ok(update) = rx.try_recv().map(delivered) {
+            for &(prefix, path_id) in update.unicast_withdrawals() {
+                assert_eq!(path_id, 0);
+                actual.remove(&prefix);
+            }
+            for row in update.announce.iter() {
+                assert_eq!(row.path_id, 0);
+                actual.insert(row.prefix);
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "the work comparison observes commands and their return values in the same actor fixture"
@@ -235,12 +263,9 @@ async fn route_work(
     width: usize,
 ) -> Work {
     let (initial, target) = if restore { (NEW, OLD) } else { (OLD, NEW) };
-    let Fleet {
-        mut manager,
-        tx,
-        mut feeds,
-        ..
-    } = Fleet::with_members(rows, false, initial, movers + u8::from(stayer));
+    let (mut manager, tx, mut feeds) =
+        Fleet::connect_members(rows, false, initial, movers + u8::from(stayer));
+    check_initial_keys(&manager, initial, &mut feeds);
     let peers: Vec<_> = (1..=movers).map(receiver).collect();
     let source = manager.grouped_member_of(peers[0]).unwrap();
     let old_rows = manager.group_ribs[&source].table.len();
@@ -342,7 +367,11 @@ async fn route_work(
     assert_eq!(work.build_count, 1);
     assert_eq!(work.build_rows, usize::from(rows));
     assert_eq!(work.peak_build, usize::from(rows));
-    let target_rows = expected_table(&manager, target).len();
+    let target_rows = manager
+        .loc_rib
+        .iter()
+        .filter(|r| r.local_pref() < cutoff(target))
+        .count();
     let per_peer = [
         usize::from(rows),
         target_rows,
@@ -362,6 +391,7 @@ async fn route_work(
 }
 
 #[tokio::test]
+#[ignore = "full route-work matrix runs in the required scale / receipt checks"]
 async fn limited_moves_match_ordinary_one_client_work_in_both_directions() {
     for rows in [12_288, 24_576] {
         for stayer in [false, true] {

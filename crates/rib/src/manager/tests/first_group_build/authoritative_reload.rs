@@ -78,6 +78,31 @@ impl Fleet {
     }
 
     fn with_members(rows: u16, sparse: bool, initial_tag: u32, members: u8) -> Self {
+        let (manager, tx, feeds) = Self::connect_members(rows, sparse, initial_tag, members);
+        let mut f = Self {
+            manager,
+            tx,
+            feeds,
+            wire: vec![Wire::new(); usize::from(members)],
+            last_deltas: Vec::new(),
+        };
+        f.read();
+        let accepted = f
+            .manager
+            .loc_rib
+            .iter()
+            .filter(|r| r.local_pref() < cutoff(initial_tag))
+            .count();
+        assert!(f.wire.iter().all(|view| view.len() == accepted));
+        f
+    }
+
+    fn connect_members(
+        rows: u16,
+        sparse: bool,
+        initial_tag: u32,
+        members: u8,
+    ) -> (RibManager, mpsc::Sender<RibUpdate>, Vec<Feed>) {
         let (mut manager, tx, _) = fixture(0);
         manager.first_group_build_min_routes = usize::MAX;
         let all = (0..rows)
@@ -125,26 +150,11 @@ impl Fleet {
             assert_eq!(manager.peer_rs_control[&peer], 64512);
             feeds.push(rx);
         }
-        let mut f = Self {
-            manager,
-            tx,
-            feeds,
-            wire: vec![Wire::new(); usize::from(members)],
-            last_deltas: Vec::new(),
-        };
-        f.read();
-        let accepted = f
-            .manager
-            .loc_rib
-            .iter()
-            .filter(|r| r.local_pref() < cutoff(initial_tag))
-            .count();
-        assert!(f.wire.iter().all(|view| view.len() == accepted));
         assert_eq!(
-            f.manager.grouped_member_of(receiver(1)),
-            f.manager.grouped_member_of(receiver(2))
+            manager.grouped_member_of(receiver(1)),
+            manager.grouped_member_of(receiver(2))
         );
-        f
+        (manager, tx, feeds)
     }
 
     fn read(&mut self) {

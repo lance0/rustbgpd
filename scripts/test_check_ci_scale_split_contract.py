@@ -616,6 +616,7 @@ class ScaleSplitContractTests(unittest.TestCase):
     def test_semantic_mutations_fail_closed(self) -> None:
         cases = (
             ("  core:\n", "  renamed_core:\n"),
+            ('"$test_name" -- --ignored --exact --nocapture', '"$test_name" -- --exact --nocapture'),
             ("  core_tests:\n", "  renamed_core_tests:\n"),
             ("  bench_smoke:\n", "  renamed_bench_smoke:\n"),
             ("  scale_receipts:\n", "  renamed_scale:\n"),
