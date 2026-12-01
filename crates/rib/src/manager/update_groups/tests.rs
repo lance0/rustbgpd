@@ -6659,6 +6659,118 @@ fn stable_denial_rechecks_live_identity_and_label_after_prestaging() {
     }
 }
 
+/// Comparing both denial sets needs every term: the counts, one identity per
+/// prefix on both sides, and a bounded walk of each identity map. Live staging
+/// always writes one identity into a fresh map, so write the others directly.
+#[test]
+fn stable_denial_proof_needs_equal_counts_and_single_bounded_identities() {
+    let build = |rows: &[(Prefix, &[PeerId])]| {
+        let mut group = empty_group();
+        for &(prefix, sources) in rows {
+            let keys: Vec<_> = sources
+                .iter()
+                .map(|&source_peer| {
+                    let key = PolicyFilteredRouteKey {
+                        prefix,
+                        path_id: 0,
+                        source_peer,
+                        target_peer: GROUP_FILTERED_PLACEHOLDER,
+                    };
+                    (key, None)
+                })
+                .collect();
+            group.record_policy_filtered(&HashSet::from([prefix]), &keys, &mut || {});
+        }
+        group
+    };
+    let admitted = |old, new| {
+        let mut manager = staging_manager();
+        manager.group_ribs.extend([(1, old), (2, new)]);
+        manager
+            .begin_clean_policy_transition_inventory(1, 2)
+            .is_some()
+    };
+    let one = || build(&[(prefix(1), &[OTHER1])]);
+    let mut roomy = [one(), one()];
+    assert!(admitted(one(), one()));
+    // Equal sizes walk the old set, so try every pair in both directions. A
+    // two-identity map can yield either identity first, so try each.
+    for other in [
+        build(&[(prefix(1), &[OTHER1]), (prefix(2), &[OTHER1])]),
+        build(&[(prefix(1), &[OTHER1, OTHER2])]),
+        build(&[(prefix(1), &[OTHER2, OTHER1])]),
+    ] {
+        let copy = |group: &GroupRibOut| {
+            let mut copy = empty_group();
+            for (prefix, paths) in group.policy_filtered.iter() {
+                copy.policy_filtered.insert(*prefix, paths.clone());
+            }
+            copy
+        };
+        for source in [OTHER1, OTHER2] {
+            assert!(!admitted(copy(&other), build(&[(prefix(1), &[source])])));
+            assert!(!admitted(build(&[(prefix(1), &[source])]), copy(&other)));
+        }
+    }
+    for group in &mut roomy {
+        group
+            .policy_filtered
+            .get_mut(&prefix(1))
+            .unwrap()
+            .reserve(64);
+    }
+    let [old, new] = roomy;
+    assert!(!admitted(old, new));
+}
+
+/// Equal denials must not admit a group that the clean path refuses.
+#[test]
+fn stable_denials_do_not_admit_unsupported_group_state() {
+    type Edit<'a> = &'a dyn Fn(&mut GroupRibOut);
+
+    let key = PolicyFilteredRouteKey {
+        prefix: prefix(1),
+        path_id: 0,
+        source_peer: OTHER1,
+        target_peer: GROUP_FILTERED_PLACEHOLDER,
+    };
+    let blocked = route(prefix(2), OTHER1);
+    let edits: [(&str, Edit); 4] = [
+        ("plain", &|_| {}),
+        ("dirty member", &|group| {
+            group.dirty_members.insert(MEMBER);
+        }),
+        ("tombstone", &|group| {
+            group.tombstones.insert((prefix(2), 0));
+        }),
+        ("OTC-blocked route", &|group| {
+            let prefixes = HashSet::from([prefix(2)]);
+            group.record_otc_blocked(&prefixes, std::slice::from_ref(&blocked), &mut || {});
+        }),
+    ];
+    for (case, edit) in edits {
+        for edited in [1, 2] {
+            let mut manager = staging_manager();
+            for gid in [1, 2] {
+                let mut group = empty_group();
+                group.record_policy_filtered(
+                    &HashSet::from([prefix(1)]),
+                    &[(key, None)],
+                    &mut || {},
+                );
+                if gid == edited {
+                    edit(&mut group);
+                }
+                manager.group_ribs.insert(gid, group);
+            }
+            let admitted = manager
+                .begin_clean_policy_transition_inventory(1, 2)
+                .is_some();
+            assert_eq!(admitted, case == "plain", "{case} on side {edited}");
+        }
+    }
+}
+
 /// Probing a large sparse source is cheap when the destination's walk is
 /// small. If both retain the allocation, a single live row still cannot
 /// authorize an unbounded bucket scan under the fence.
@@ -6697,6 +6809,19 @@ fn stable_denial_proof_bounds_physical_buckets_on_the_walked_side() {
         manager
             .begin_clean_policy_transition_inventory(1, 3)
             .is_none()
+    );
+    // With no denial left there is nothing to walk, whatever is allocated.
+    for gid in [1, 3] {
+        manager
+            .group_ribs
+            .get_mut(&gid)
+            .unwrap()
+            .record_policy_filtered(&HashSet::from([growth_prefix(0)]), &[], &mut || {});
+    }
+    assert!(
+        manager
+            .begin_clean_policy_transition_inventory(1, 3)
+            .is_some()
     );
 }
 

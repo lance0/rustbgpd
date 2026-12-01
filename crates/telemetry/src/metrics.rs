@@ -843,7 +843,6 @@ struct BgpMetricsInner {
     rib_policy_transition_last_duration_milliseconds: IntGauge,
     rib_policy_transition_actor_poll_duration_seconds: HistogramVec,
     rib_policy_transition_outcomes: IntCounterVec,
-    rib_policy_transition_inventory_rejections: IntCounter,
     readiness_probe_failures: IntCounterVec,
     systemd_watchdog_pings_skipped: IntCounter,
     rib_stalled: IntGauge,
@@ -2134,10 +2133,6 @@ impl BgpMetrics {
             &["outcome"],
         )
         .expect("valid metric definition");
-        let rib_policy_transition_inventory_rejections = IntCounter::new(
-            "bgp_rib_policy_transition_inventory_rejections_total",
-            "Clean export-policy transition inventories rejected before emission, including a target denial history that disagrees with its group.",
-        ).expect("valid metric definition");
         for outcome in RibPolicyTransitionOutcome::ALL {
             rib_policy_transition_outcomes.with_label_values(&[outcome.as_str()]);
         }
@@ -3810,9 +3805,6 @@ impl BgpMetrics {
             ))
             .expect("metric not already registered");
         registry
-            .register(Box::new(rib_policy_transition_inventory_rejections.clone()))
-            .expect("register policy transition inventory rejections");
-        registry
             .register(Box::new(rib_policy_transition_outcomes.clone()))
             .expect("metric not already registered");
         registry
@@ -4374,7 +4366,6 @@ impl BgpMetrics {
             rib_policy_transition_last_duration_milliseconds,
             rib_policy_transition_actor_poll_duration_seconds,
             rib_policy_transition_outcomes,
-            rib_policy_transition_inventory_rejections,
             readiness_probe_failures,
             systemd_watchdog_pings_skipped,
             rib_stalled,
@@ -6511,12 +6502,6 @@ impl BgpMetrics {
             .rib_outbound_owed_drain_step_seconds
             .with_label_values(&[scope])
             .observe(duration.as_secs_f64());
-    }
-
-    /// Record a failed clean inventory proof before the caller chooses the
-    /// authoritative apply path.
-    pub fn record_rib_policy_transition_inventory_rejection(&self) {
-        self.0.rib_policy_transition_inventory_rejections.inc();
     }
 
     /// Record one terminal actor-owned RIB export-policy transition.

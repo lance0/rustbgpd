@@ -356,6 +356,7 @@ fn clean_inventory_pair(old: &GroupRibOut, new: &GroupRibOut) -> bool {
 /// under the fence. Never walk a sparse table just because few denials remain.
 fn stable_denials(old: &GroupRibOut, new: &GroupRibOut) -> Result<(), &'static str> {
     // One short proof per cohort. The other table is only probed by key.
+    // It counts ordered entries or hash buckets: 64 buckets hold 56 entries.
     const SCAN_LIMIT: usize = 64;
     let old = &old.policy_filtered;
     let new = &new.policy_filtered;
@@ -1033,16 +1034,14 @@ impl RibManager {
         self.replacement_checkpoint(true);
     }
 
-    /// Record the fenced handoff once, after optional preparation and before emission.
-    pub(in crate::manager) fn note_degraded_clean_inventory(
+    /// Say why the fenced inventory was refused. The actor loop counts the
+    /// handoff once, as `clean_transition/inventory_rejected`.
+    pub(in crate::manager) fn debug_refused_clean_inventory(
         &self,
         source: usize,
         destination: usize,
         history_target: Option<PeerId>,
     ) {
-        use crate::manager::initial_member_replay::{PacedFallbackCause, PacedJob};
-        self.metrics
-            .record_rib_policy_transition_inventory_rejection();
         tracing::debug!(
             source,
             destination,
@@ -1059,9 +1058,7 @@ impl RibManager {
                             .unwrap_or("advertised inventory or group state differs")
                     })
             },
-            job = PacedJob::ReloadBuild.as_str(),
-            cause = PacedFallbackCause::IneligibleShape.as_str(),
-            "clean export-policy inventory degraded; handing cohort to authoritative apply"
+            "clean export-policy inventory refused; handing cohort to authoritative apply"
         );
     }
 
@@ -1103,9 +1100,9 @@ impl RibManager {
             })
     }
 
-    /// Commit one member’s policy history and evaluation counts. A verified
+    /// Commit one member's policy history and evaluation counts. A verified
     /// nonempty denial history stays in place; the destination group owns
-    /// the denial totals and the target’s own-source exclusions.
+    /// the denial totals and the target's own-source exclusions.
     pub(in crate::manager) fn commit_clean_policy_transition_verdicts(
         &mut self,
         peer: PeerId,

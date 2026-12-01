@@ -3043,7 +3043,7 @@ impl RibManager {
                             return CleanPolicyTransitionAdvance::Continue(pending);
                         }
                         super::update_groups::PrestagedInventoryOutcome::Degraded => {
-                            manager.note_degraded_clean_inventory(source, destination, None);
+                            manager.debug_refused_clean_inventory(source, destination, None);
                             pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory { source, destination, keys, cursor, inventory });
                             return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::InventoryRejected);
                         }
@@ -3051,7 +3051,7 @@ impl RibManager {
                             let Some(snapshot) =
                                 manager.begin_clean_policy_transition_inventory(source, destination)
                             else {
-                                manager.note_degraded_clean_inventory(source, destination, None);
+                                manager.debug_refused_clean_inventory(source, destination, None);
                                 pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory { source, destination, keys, cursor, inventory });
                                 return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::InventoryRejected);
                             };
@@ -3089,7 +3089,7 @@ impl RibManager {
                         )
                         .is_none()
                     {
-                        manager.note_degraded_clean_inventory(source, destination, None);
+                        manager.debug_refused_clean_inventory(source, destination, None);
                         pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory { source, destination, keys, cursor, inventory });
                         return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::InventoryRejected);
                     }
@@ -3211,7 +3211,7 @@ impl RibManager {
                         let replacement = &pending.replacements[cursor];
                         let peer = replacement.peer;
                         if !manager.clean_denial_history_matches(peer, destination) {
-                            manager.note_degraded_clean_inventory(source, destination, Some(peer));
+                            manager.debug_refused_clean_inventory(source, destination, Some(peer));
                             pending.phase = Some(CleanPolicyTransitionPhase::ProbeAndPrepare { source, destination, inventory, cursor, probe_cache, prepared, active_probe, full_probe_count });
                             return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::InventoryRejected);
                         }
