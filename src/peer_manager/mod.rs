@@ -3396,9 +3396,29 @@ impl PeerManager {
             PeerManagerCommand::GetGlobalPolicyChains { reply } => {
                 let _ = reply.send(global_policy_chains_from_config(&self.current_config));
             }
+            PeerManagerCommand::SequentialHonor {
+                setting,
+                rows,
+                reply,
+            } => {
+                use rustbgpd_api::peer_types::SequentialHonor;
+                let prior = self.installed_policy_routes_reachability();
+                let result = match setting {
+                    SequentialHonor::GracefulShutdown(enabled) => {
+                        boxed(|| self.set_honor_graceful_shutdown(enabled, Some(*rows))).await
+                    }
+                    SequentialHonor::Blackhole(enabled) => {
+                        boxed(|| self.set_honor_blackhole(enabled, Some(*rows))).await
+                    }
+                };
+                if result.is_ok() {
+                    self.reap_retired_policy_routes(&prior);
+                }
+                let _ = reply.send(result);
+            }
             PeerManagerCommand::SetHonorGracefulShutdown { enabled, reply } => {
                 let policy_routes_prior = self.installed_policy_routes_reachability();
-                let result = boxed(|| self.set_honor_graceful_shutdown(enabled)).await;
+                let result = boxed(|| self.set_honor_graceful_shutdown(enabled, None)).await;
                 if result.is_ok() {
                     self.reap_retired_policy_routes(&policy_routes_prior);
                 }
@@ -3406,7 +3426,7 @@ impl PeerManager {
             }
             PeerManagerCommand::SetHonorBlackhole { enabled, reply } => {
                 let policy_routes_prior = self.installed_policy_routes_reachability();
-                let result = boxed(|| self.set_honor_blackhole(enabled)).await;
+                let result = boxed(|| self.set_honor_blackhole(enabled, None)).await;
                 if result.is_ok() {
                     self.reap_retired_policy_routes(&policy_routes_prior);
                 }

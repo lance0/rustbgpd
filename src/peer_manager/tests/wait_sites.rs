@@ -1605,11 +1605,11 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
             .map(drop)
             .map_err(|error| error.to_string()),
         Drive::HonorGracefulShutdown => manager
-            .set_honor_graceful_shutdown(true)
+            .set_honor_graceful_shutdown(true, None)
             .await
             .map_err(|error| error.to_string()),
         Drive::HonorBlackhole => manager
-            .set_honor_blackhole(true)
+            .set_honor_blackhole(true, None)
             .await
             .map_err(|error| error.to_string()),
         Drive::CatalogPolicyRefresh => {

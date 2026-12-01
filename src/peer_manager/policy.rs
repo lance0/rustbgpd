@@ -1,3 +1,4 @@
+use rustbgpd_api::peer_types::{HonorPolicyRows, RemoteAsnMode};
 use rustbgpd_rib::PeerId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -1010,6 +1011,9 @@ fn record_import_validation_refresh_metrics(
 /// Reasons reported for a peer an honor fan-out left owing follow-up work.
 const HONOR_REFRESH_OWED: &str = "route refresh owed";
 const HONOR_EXPORT_APPLY_OWED: &str = "export apply owed";
+
+#[cfg(test)]
+use super::tests::reload_generation::scoped_honor_work as honor_work;
 
 impl PeerManager {
     pub(super) fn installed_policy_routes_reachability(&self) -> InstalledPolicyRoutesReachability {
@@ -6260,13 +6264,75 @@ impl PeerManager {
             )
     }
 
+    pub(super) fn honor_neighbor(
+        &self,
+        config: &mut Config,
+        peer: &PeerKey,
+        managed: &ManagedPeerState,
+        rows: Option<&mut HonorPolicyRows>,
+    ) -> Option<crate::config::Neighbor> {
+        // Only this unpublished clone is borrowed. Resolve the live identity without
+        // reading a prior static owner, then restore the catalog before policy evaluation.
+        let saved = rows.as_ref().map(|_| std::mem::take(&mut config.neighbors));
+        let mut neighbor = Self::policy_resolution_neighbor(config, peer.address, managed);
+        if let Some(neighbors) = saved {
+            config.neighbors = neighbors;
+        }
+        if let Some(rows) = rows
+            && !managed.is_dynamic
+        {
+            #[cfg(test)]
+            let rows = &mut honor_work::TracedRows(rows, peer);
+            let row = rows
+                .remove(&(Some(peer.address), peer.interface.clone()))
+                .or_else(|| {
+                    let port = peer.interface.as_ref()?;
+                    #[cfg(test)]
+                    if matches!(peer.address, IpAddr::V6(ip) if ip.is_unicast_link_local()) {
+                        honor_work::bound_owner();
+                    }
+                    (matches!(peer.address, IpAddr::V6(ip) if ip.is_unicast_link_local())
+                        && self.unnumbered_bound_peer(port).as_ref() == Some(peer))
+                    .then(|| rows.remove(&(None, Some(port.clone()))))
+                    .flatten()
+                })?;
+            #[cfg(test)]
+            honor_work::consume(&row);
+            neighbor.remote_asn = match row.asn_mode {
+                RemoteAsnMode::Numeric => row.remote_asn.into(),
+                RemoteAsnMode::External => crate::config::RemoteAsn::External,
+                RemoteAsnMode::Internal => crate::config::RemoteAsn::Internal,
+            };
+            neighbor.peer_group = row.peer_group;
+            neighbor.import_policy_chain = row.import_names;
+            neighbor.export_policy_chain = row.export_names;
+            let statements = |rules: Vec<_>| {
+                #[cfg(test)]
+                let rules = honor_work::TracedStatements(rules);
+                rules
+                    .into_iter()
+                    .map(crate::policy_admin::api_statement_to_config)
+                    .collect()
+            };
+            neighbor.import_policy = statements(row.import);
+            neighbor.export_policy = statements(row.export);
+        }
+        Some(neighbor)
+    }
+
     /// The follow-up an honor fan-out left `peer` owing after its apply
     /// returned: the session state was unconfirmed (a timed-out or lost state
     /// query), so its Route Refresh or its RIB export apply was deferred. A
     /// positively known-down peer owes nothing until it re-establishes under
     /// the new chains (deferred `PeerUp` adoption).
-    fn honor_follow_up_owed(&self, peer: &PeerKey) -> Option<&'static str> {
-        let managed = self.peers.get(peer)?;
+    pub(super) fn honor_follow_up_owed(
+        &self,
+        peer: &PeerKey,
+        sequential: bool,
+    ) -> Option<&'static str> {
+        let Some(managed) = self.peers.get(peer) else {
+            return sequential.then_some("peer disappeared before policy settlement");
+        };
         if managed.policy_known_down {
             None
         } else if managed.pending_refresh {
@@ -6281,9 +6347,14 @@ impl PeerManager {
     pub(super) async fn set_honor_graceful_shutdown(
         &mut self,
         enabled: bool,
+        mut rows: Option<HonorPolicyRows>,
     ) -> Result<(), HonorKnobPartial> {
         // An unchanged value is a re-drive: retarget only the peers still
         // behind the snapshot, and leave the snapshot itself alone.
+        #[cfg(test)]
+        if rows.is_some() {
+            honor_work::command();
+        }
         let redrive = self.current_config.global.honor_graceful_shutdown == enabled;
 
         // Best-effort fan-out: precompute every EBGP peer's resolved chains
@@ -6324,10 +6395,19 @@ impl PeerManager {
             let Some(managed) = self.peers.get(&peer_key) else {
                 continue;
             };
-            let neighbor = Self::policy_resolution_neighbor(&next_config, address, managed);
+            let Some(neighbor) =
+                self.honor_neighbor(&mut next_config, &peer_key, managed, rows.as_mut())
+            else {
+                failures.push((peer_key, "no applied policy record for static peer".into()));
+                continue;
+            };
             // ADR-0112: feed this peer's pinned RFC 8212 classification back in
             // so a re-resolution cannot drop enforcement on a wildcard-accepted
             // session whose sentinel ASN was replaced at OPEN.
+            #[cfg(test)]
+            if rows.is_some() {
+                honor_work::resolution();
+            }
             let chains = next_config
                 .effective_policy_for_neighbor(&neighbor, managed.rfc8212_external)
                 .map(|resolved| (resolved.import, resolved.export));
@@ -6382,7 +6462,7 @@ impl PeerManager {
                      advances anyway; the next SIGHUP retargets it"
                 );
                 failures.push((peer_key, format!("hot-apply: {e}")));
-            } else if let Some(owed) = self.honor_follow_up_owed(&peer_key) {
+            } else if let Some(owed) = self.honor_follow_up_owed(&peer_key, rows.is_some()) {
                 warn!(
                     peer = %address,
                     owed,
@@ -6419,9 +6499,14 @@ impl PeerManager {
     pub(super) async fn set_honor_blackhole(
         &mut self,
         enabled: bool,
+        mut rows: Option<HonorPolicyRows>,
     ) -> Result<(), HonorKnobPartial> {
         // An unchanged value is a re-drive: retarget only the peers still
         // behind the snapshot, and leave the snapshot itself alone.
+        #[cfg(test)]
+        if rows.is_some() {
+            honor_work::command();
+        }
         let redrive = self.current_config.global.honor_blackhole == enabled;
 
         let mut next_config = self.current_config.clone();
@@ -6445,10 +6530,19 @@ impl PeerManager {
             let Some(managed) = self.peers.get(&peer_key) else {
                 continue;
             };
-            let neighbor = Self::policy_resolution_neighbor(&next_config, address, managed);
+            let Some(neighbor) =
+                self.honor_neighbor(&mut next_config, &peer_key, managed, rows.as_mut())
+            else {
+                failures.push((peer_key, "no applied policy record for static peer".into()));
+                continue;
+            };
             // ADR-0112: feed this peer's pinned RFC 8212 classification back in
             // so a re-resolution cannot drop enforcement on a wildcard-accepted
             // session whose sentinel ASN was replaced at OPEN.
+            #[cfg(test)]
+            if rows.is_some() {
+                honor_work::resolution();
+            }
             let chains = next_config
                 .effective_policy_for_neighbor(&neighbor, managed.rfc8212_external)
                 .map(|resolved| (resolved.import, resolved.export));
@@ -6503,7 +6597,7 @@ impl PeerManager {
                      advances anyway; the next SIGHUP retargets it"
                 );
                 failures.push((peer_key, format!("hot-apply: {e}")));
-            } else if let Some(owed) = self.honor_follow_up_owed(&peer_key) {
+            } else if let Some(owed) = self.honor_follow_up_owed(&peer_key, rows.is_some()) {
                 warn!(
                     peer = %address,
                     owed,
