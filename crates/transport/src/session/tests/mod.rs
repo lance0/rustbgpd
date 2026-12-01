@@ -2335,6 +2335,7 @@ mod held_route_overtake;
 mod import_policy;
 mod inbound_update;
 mod ingest_budget;
+mod initial_eor_limits;
 mod interface_down;
 mod labeled;
 mod link_local_scope;
