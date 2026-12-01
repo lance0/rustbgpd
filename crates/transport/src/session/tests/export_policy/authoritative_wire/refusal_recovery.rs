@@ -1,0 +1,228 @@
+//! Exercise the registration's native export encoder and read only the
+//! decoded output. No refusal keys are seeded into the RIB.
+use super::*;
+
+fn adjusted_policy() -> PolicyChain {
+    let entries = [0, 1]
+        .map(|i| {
+            let mut st = retention_statement(Some(Prefix::V4(v4_prefix(i))), PolicyAction::Permit);
+            st.modifications.communities_add.push(NEW);
+            if i == 0 {
+                st.modifications.set_next_hop =
+                    Some(rustbgpd_policy::NextHopAction::Specific(SOURCE.into()));
+            }
+            st
+        })
+        .into();
+    PolicyChain::new(vec![Policy {
+        entries,
+        default_action: PolicyAction::Deny,
+    }])
+}
+
+async fn assert_phase(
+    primary: &mpsc::Sender<RibUpdate>,
+    members: &mut [Member; 2],
+    states: &mut [BTreeSet<Ipv4Prefix>; 2],
+    announced: &[u8],
+    withdrawn: &[u8],
+    tag: u32,
+    inventory: &[u8],
+) {
+    for (member, state) in members.iter_mut().zip(states) {
+        let (reply, response) = oneshot::channel();
+        primary
+            .send(RibUpdate::QueryAdvertisedCount {
+                peer: PeerId::from_addr(member.session.peer_ip),
+                reply,
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.await.unwrap(), inventory.len());
+        let delta = member.read_delta().await;
+        assert_eq!(
+            delta.announce.keys().copied().collect::<BTreeSet<_>>(),
+            announced.iter().copied().map(v4_prefix).collect()
+        );
+        assert_eq!(
+            delta.withdraw,
+            withdrawn.iter().copied().map(v4_prefix).collect()
+        );
+        for prefix in &delta.withdraw {
+            assert!(
+                state.remove(prefix),
+                "withdrew a prefix absent from this receiver"
+            );
+        }
+        state.extend(delta.announce.keys().copied());
+        assert_eq!(*state, inventory.iter().copied().map(v4_prefix).collect());
+        for attrs in delta.announce.values() {
+            assert_eq!(attrs.len(), 4, "unexpected decoded attributes: {attrs:?}");
+            assert!(attrs.contains(&PathAttribute::Origin(Origin::Igp)));
+            assert!(attrs.contains(&PathAttribute::NextHop(SOURCE)));
+            assert!(attrs.contains(&PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![65009])],
+            })));
+            assert!(attrs.contains(&PathAttribute::Communities(vec![tag])));
+        }
+    }
+}
+
+async fn send_input(primary: &mpsc::Sender<RibUpdate>, announced: Vec<Route>, withdraw: bool) {
+    primary
+        .send(RibUpdate::RoutesReceived {
+            peer: PeerId::from_ipv4(SOURCE),
+            session_id: 0,
+            announced,
+            withdrawn: if withdraw {
+                vec![(Prefix::V4(v4_prefix(0)), 0)]
+            } else {
+                vec![]
+            },
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        })
+        .await
+        .unwrap();
+}
+
+async fn change_policy(primary: &mpsc::Sender<RibUpdate>, peers: [PeerId; 2], restore: bool) {
+    let previous = group(primary, peers[0]).await.unwrap();
+    assert!(previous.starts_with("group:"));
+    assert_eq!(group(primary, peers[1]).await.unwrap(), previous);
+    let next = if restore {
+        policy(OLD)
+    } else {
+        adjusted_policy()
+    };
+    let replacements = peers
+        .map(|peer| PeerExportPolicyReplacement {
+            peer,
+            export_policy: Some(next.clone()),
+        })
+        .into();
+    if restore {
+        let (reply, response) = oneshot::channel();
+        primary
+            .send(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+                replacements,
+                reply,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            response.await.unwrap().unwrap(),
+            [peers[1], peers[0]].map(|peer| PeerExportPolicyRestoreReceipt::Restored { peer })
+        );
+    } else {
+        let (reply, response) = oneshot::channel();
+        primary
+            .send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                replacements,
+                reply,
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.await.unwrap().unwrap(), []);
+    }
+    let destination = group(primary, peers[0]).await.unwrap();
+    assert_ne!(destination, previous);
+    assert_eq!(group(primary, peers[1]).await.unwrap(), destination);
+}
+
+#[test]
+fn native_refusal_then_reload_withdraw_and_restore_has_exact_receiver_deltas() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let events = super::super::super::notification::capture_session_logs(|| {
+        runtime.block_on(exercise_receiver_history());
+    });
+    let batches: Vec<_> = events
+        .iter()
+        .filter(|e| e.contains_key("shared_members"))
+        .collect();
+    assert_eq!(
+        batches.len(),
+        2,
+        "apply and restore batch receipts: {events:?}"
+    );
+    for batch in batches {
+        for (field, expected) in [
+            ("shared_members", "2"),
+            ("emits_attempted", "2"),
+            ("emits_succeeded", "2"),
+            ("emits_degraded", "0"),
+            ("lagging_members", "0"),
+        ] {
+            assert_eq!(batch[field], expected, "{field} in batch {batch:?}");
+        }
+    }
+}
+
+async fn exercise_receiver_history() {
+    let (primary, rx) = mpsc::channel(64);
+    let (query, queries) = mpsc::channel(8);
+    let metrics = BgpMetrics::new();
+    let actor =
+        tokio::spawn(rustbgpd_rib::RibManager::new(rx, queries, None, None, metrics.clone()).run());
+    let mut members = [
+        Member::register_with_role(&primary, 2, true).await,
+        Member::register_with_role(&primary, 3, true).await,
+    ];
+    let mut states = [BTreeSet::new(), BTreeSet::new()];
+    let peers = members
+        .each_ref()
+        .map(|member| PeerId::from_addr(member.session.peer_ip));
+    register_test_source(&primary, PeerId::from_ipv4(SOURCE), 0).await;
+    let mut route = make_sourced_route(SOURCE, v4_prefix(0), 65009);
+    route.next_hop = "2001:db8::9".parse().unwrap();
+    let attrs = route
+        .attributes
+        .iter()
+        .filter(|attr| !matches!(attr, PathAttribute::NextHop(_)))
+        .cloned()
+        .collect();
+    route.attributes = AttrSet::new(attrs);
+    send_input(
+        &primary,
+        vec![route, make_sourced_route(SOURCE, v4_prefix(1), 65009)],
+        false,
+    )
+    .await;
+    assert_phase(&primary, &mut members, &mut states, &[1], &[], OLD, &[1]).await;
+    let counters = counter_samples(&metrics, "bgp_exact_export_rejections_total");
+    for peer in peers {
+        let peer = peer.addr().to_string();
+        assert!(
+            counters.iter().any(|(labels, count)| {
+                labels["peer"] == peer
+                    && labels["family"] == "ipv4_unicast"
+                    && labels["reason"] == "ipv4_requires_extended_next_hop"
+                    && (*count - 1.0).abs() < f64::EPSILON
+            }),
+            "{peer}: missing native refusal: {counters:?}"
+        );
+    }
+    change_policy(&primary, peers, false).await;
+    assert_phase(
+        &primary,
+        &mut members,
+        &mut states,
+        &[0, 1],
+        &[],
+        NEW,
+        &[0, 1],
+    )
+    .await;
+    send_input(&primary, vec![], true).await;
+    assert_phase(&primary, &mut members, &mut states, &[], &[0], NEW, &[1]).await;
+    change_policy(&primary, peers, true).await;
+    assert_phase(&primary, &mut members, &mut states, &[1], &[], OLD, &[1]).await;
+    drop((primary, query, members));
+    actor.await.unwrap();
+}

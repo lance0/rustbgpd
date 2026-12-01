@@ -7911,6 +7911,86 @@ impl RibManager {
         })
     }
 
+    /// Retire only refusals covered by this member's reserved announcements.
+    /// A shared winner is never advertised to its source. Its private lane, if
+    /// changed, has a separate supplement with its own send reservation.
+    fn clear_reserved_batch_refusals(
+        &mut self,
+        peer: PeerId,
+        inventory: &super::update_groups::BatchedTransitionInventory,
+        shared_sources: &mut Option<FastMap<(Prefix, u32), PeerId>>,
+    ) {
+        let Some(records) = self.peer_unexportable.get(&peer) else {
+            return;
+        };
+        let mut cleared = Vec::new();
+        let mut remember = |key| {
+            if cleared.len() == cleared.capacity() {
+                self.replacement_checkpoint(true);
+                cleared.reserve(1);
+                self.replacement_checkpoint(true);
+            }
+            cleared.push(key);
+        };
+        if records.capacity() < inventory.announce.len() {
+            let sources = shared_sources.get_or_insert_with(|| {
+                self.replacement_checkpoint(true);
+                let mut index = FastMap::default();
+                index.reserve(inventory.announce.len());
+                self.replacement_checkpoint(true);
+                for row in inventory.announce.iter() {
+                    self.replacement_checkpoint(false);
+                    #[cfg(test)]
+                    super::slice_timing::record_work("reserved_index", 1);
+                    index.insert((row.prefix, row.path_id), row.peer);
+                }
+                index
+            });
+            for key in records {
+                self.replacement_checkpoint(false);
+                #[cfg(test)]
+                super::slice_timing::record_work("reserved_record", 1);
+                if let ExactExportKey::Unicast(prefix, path_id) = key
+                    && sources
+                        .get(&(*prefix, *path_id))
+                        .is_some_and(|source| *source != peer)
+                {
+                    remember((*prefix, *path_id));
+                }
+            }
+        } else {
+            for row in inventory.announce.iter() {
+                self.replacement_checkpoint(false);
+                #[cfg(test)]
+                super::slice_timing::record_work("reserved_shared", 1);
+                if row.peer != peer
+                    && records.contains(&ExactExportKey::Unicast(row.prefix, row.path_id))
+                {
+                    remember((row.prefix, row.path_id));
+                }
+            }
+        }
+        if let Some(supplement) = inventory.supplements.get(&peer) {
+            for (row, _) in &supplement.announce {
+                self.replacement_checkpoint(false);
+                #[cfg(test)]
+                super::slice_timing::record_work("reserved_supplement", 1);
+                if records.contains(&ExactExportKey::Unicast(row.prefix, row.path_id)) {
+                    remember((row.prefix, row.path_id));
+                }
+            }
+        }
+        for &(prefix, path_id) in &cleared {
+            self.replacement_checkpoint(false);
+            #[cfg(test)]
+            super::slice_timing::record_work("reserved_clear", 1);
+            self.set_exact_export_rejection(peer, ExactExportKey::Unicast(prefix, path_id), false);
+        }
+        self.replacement_checkpoint(true);
+        drop(cleared);
+        self.replacement_checkpoint(true);
+    }
+
     /// Commit one qualifying cohort through the shared batched
     /// transition: reuse or build the destination table, derive the shared
     /// old→new delta plus ADR-0126 per-member exceptions once, move the
@@ -8198,6 +8278,7 @@ impl RibManager {
                 .expect("installed destination")
                 .tombstones = tombstones;
         }
+        let mut shared_sources = None;
         for &peer in members {
             self.replacement_checkpoint(false);
             if lagging.contains(&peer)
@@ -8229,6 +8310,9 @@ impl RibManager {
                 );
                 self.pending_extra_withdraws.insert(peer, extras);
             }
+            if !self.peer_unexportable.is_empty() && prepared.contains_key(&peer) {
+                self.clear_reserved_batch_refusals(peer, &inventory, &mut shared_sources);
+            }
             self.commit_clean_policy_transition_member(
                 peer,
                 source,
@@ -8242,6 +8326,11 @@ impl RibManager {
                 // above dropped the source-side flag).
                 self.mark_outbound_dirty(peer);
             }
+        }
+        if shared_sources.is_some() {
+            self.replacement_checkpoint(true);
+            drop(shared_sources);
+            self.replacement_checkpoint(true);
         }
         receipt.membership_commit_us = receipt
             .membership_commit_us

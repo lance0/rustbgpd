@@ -3060,7 +3060,7 @@ fn sync_peer_up(
 }
 
 /// `peer`'s BMP Adj-RIB-Out (post-policy) count for `family`.
-fn bmp_advertised(manager: &mut RibManager, peer: PeerId, family: (Afi, Safi)) -> u64 {
+pub(super) fn bmp_advertised(manager: &mut RibManager, peer: PeerId, family: (Afi, Safi)) -> u64 {
     let (reply, mut result) = oneshot::channel();
     manager.handle_update(RibUpdate::QueryBmpPeerStats { reply });
     let counts = result.try_recv().unwrap().adj_rib_out_post;

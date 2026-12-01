@@ -945,3 +945,14 @@ semantics for both newly created and already-maintained destinations.
 - The measured completion win is retained together with its measured delivery-
   gap regression. Neither the ADR nor the microbenchmark receipts turn that
   regression into a success claim.
+
+### Exact-export refusals on reserved announcements
+
+A prepared member of a batched unicast transition clears an existing exact-export
+refusal immediately before moving groups when its reserved envelopes announce
+that key. The shared announcement excludes its source. A changed per-client
+lane has its own member-specific announcement. Degraded members retain their
+refusals for recovery. The ordinary refusal writer updates the source slot, and
+the destination join recounts the remaining refusals. Selection and clears can
+both grow with the number of members times the number of changed rows in a
+single actor turn.

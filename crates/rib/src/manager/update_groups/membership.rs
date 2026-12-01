@@ -1302,6 +1302,8 @@ impl RibManager {
                 let mut counts = [0; 4];
                 for key in keys {
                     checkpoint(false);
+                    #[cfg(test)]
+                    crate::manager::slice_timing::record_work("reserved_join", 1);
                     if let Some(slot) =
                         group.visible_rejected_slot(peer, key, rs_control, filter.as_ref())
                     {
