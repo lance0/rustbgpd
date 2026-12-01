@@ -766,6 +766,53 @@ reloadstall <n_peers> <total_prefixes> <daemon_port> <daemon_pid> \
   decoded marker. Qualification requires each valid full-size window and
   the lifetime maximum to be below 50 ms.
 
+- `RELOADSTALL_CHANGED_ROW=S|X` runs one leg of the
+  `one-changed-row-per-reply` campaign. **This report-only stress case isn't
+  a typical client mix and can't pass the pacing finish line. It has never
+  been run live.** Only its unit and checker tests have run.
+
+  All 700 clients connect before the two reloads. There is no join, flap,
+  bulk change, departure or denial. In both arms, each producer sends its
+  first row alone in an UPDATE with a MED, then its other rows without one.
+  `S` always sends MED 1000. `X` sends 1001 after the first reload and 1002
+  after the second. Rows, messages and bytes are the same in both arms. Each
+  refresh reply still ends with one test-added End-of-RIB.
+
+  Run four legs in the order S, X, X, S, with the same binaries. Give each
+  leg its own new `ARTIFACTS_DIR` in one otherwise empty folder:
+
+  ```sh
+  N_PEERS=700 TOTAL_PREFIXES=400400 RELOADS=2 GEN_UPDATE_WAIT=1 \
+    RELOADSTALL_UPDATE_WAIT=1 RELOADSTALL_PACING_FIRST_SOURCE_ROWS=200000 \
+    RELOADSTALL_CHANGED_ROW=S ARTIFACTS_DIR="$ROOT/changed-row-1-S" \
+    bash bench/scale/matrix/run-matrix.sh rustbgpd
+  # Then X in changed-row-2-X, X in changed-row-3-X and S in changed-row-4-S.
+  python3 bench/scale/reloadstall/check_changed_row.py "$ROOT"
+  ```
+
+  Run the compiler sampler for each leg, as described above, and save
+  `compiler-watch.json` beside `reloadstall.log`. The harness refuses any
+  other `GEN_*` or `RELOADSTALL_*` setting, any extra argument and any reload
+  count other than two. The matrix sets `RELOADSTALL_DAEMON_LOG` and
+  `RELOADSTALL_RELOAD_METRICS_ADDR` itself. It also refuses pacing windows,
+  denials, flaps, joiners, query load and existing leg folders.
+
+  Each reload is graded over the first 500 probes sent from its SIGHUP, in
+  both arms. The window doesn't shrink when a reload finishes early or grow
+  when it finishes late. During it, the harness scrapes `/metrics` 19 times,
+  once after every 25 probes. One of those scrapes must show that the reload
+  finished. If work finishes after the 500th probe is sent, or no scrape
+  shows that it finished in time, the leg is INVALID.
+
+  All records start with `changed_row_` and use schema
+  `reloadstall-changed-row-v1`. The checker accepts only these four legs, so
+  they can't be pooled or compared with other modes. It reports each reload
+  separately. For each one, it compares the range of the two S maxima with
+  the range of the two X maxima, and reports `UNDECIDED` if they overlap or
+  touch. It never reports pass or fail, and two legs per arm can't show
+  statistical significance. It exits 0 for a report. For missing or bad data,
+  it prints `INVALID` with no results and exits 2. Keep an invalid leg and stop.
+
 - `RELOADSTALL_SESSION_NOTIFICATION_METRICS_ADDR` — optional B2 receipt seam,
   valid only with `--flapstorm`. It must be a loopback socket address with a
   nonzero port. The exact 700-peer/400400-prefix/50-flap shape polls the

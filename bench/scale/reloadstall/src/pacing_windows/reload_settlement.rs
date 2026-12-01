@@ -161,6 +161,17 @@ impl Retirement {
     }
 }
 
+fn retirement_line(
+    label: &str,
+    phase: &str,
+    id: u64,
+    before: ClockAnchor,
+    after: ClockAnchor,
+) -> String {
+    let at = after.hi;
+    format!("{label}_retirement {{\"phase\":\"{phase}\",\"operation_id\":{id},\"before\":{},\"after\":{},\"observed_us\":{at}}}",before.json(),after.json())
+}
+
 impl TerminalLog {
     pub(super) async fn reload(mut self, ctx: &Ctx, phase: &str) -> Result<u64, String> {
         let mut retirement = Retirement::default();
@@ -173,7 +184,8 @@ impl TerminalLog {
         clock_offsets(self.before, after)?;
         let id = retirement.operation.expect("matched SIGHUP");
         let at = after.hi;
-        println!("pacing_retirement {{\"phase\":\"{phase}\",\"operation_id\":{id},\"before\":{},\"after\":{},\"observed_us\":{at}}}",self.before.json(),after.json());
+        let label = ctx.pacing.as_ref().unwrap().label();
+        println!("{}", retirement_line(label, phase, id, self.before, after));
         Ok(at)
     }
 }
@@ -190,6 +202,19 @@ mod tests {
         r#"{"fields":{"message":"reload policy batches complete","operation_id":7,"batches":1}}"#;
     const SETTLED: &str = r#"{"fields":{"message":"runtime config settlement settled","operation_id":7,"kind":"sighup"}}"#;
     const RELEASE: &str = r#"{"fields":{"message":"policy source retirement complete","batch_id":4,"source_group":5}}"#;
+
+    #[test]
+    fn retirement_line_keeps_its_exact_text() {
+        let anchor = |at| ClockAnchor {
+            lo: at,
+            epoch: at + 1_000,
+            hi: at + 2,
+        };
+        assert_eq!(
+            retirement_line("pacing", "reload_b", 7, anchor(10), anchor(90)),
+            r#"pacing_retirement {"phase":"reload_b","operation_id":7,"before":[10,1010,12],"after":[90,1090,92],"observed_us":92}"#
+        );
+    }
 
     fn feed(lines: &[&str]) -> Result<Retirement, String> {
         let mut r = Retirement::default();
