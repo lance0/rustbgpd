@@ -620,8 +620,8 @@ run once. Members get the shared result, each less its own routes
 [ADR-0126](../adr/0126-shared-group-per-client-best.md)).
 
 **Private receivers.** The same pass stages each private receiver in turn,
-so its cost grows with receivers times changed rows. Two known waits
-remain on main.
+so its cost grows with receivers times changed rows. Two known
+private-receiver waits remain on main.
 
 - *EVPN fanout: bounded turns, not one turn.* An inbound EVPN chunk is
   committed to every private receiver. Once the 25 ms flush budget is
@@ -653,9 +653,11 @@ The writer's queued bytes are bounded
 ([receipt](../perf/writer-byte-budget-2026-11-07.md)).
 
 What "paced by read gate and window" in the matrix rests on: the read gate
-test above and the window thresholds. No public receipt times an unrelated peer's wait at a
-stated receiver count on main; the figures in known issues are single
-untimed harness runs and say so.
+test above and the window thresholds. No public receipt times an unrelated
+peer's wait at a stated receiver count on main. The read gate and window
+thresholds do not bound the time of one pass or of one table-growth step.
+The bulk-input wait in [known issues](known-issues.md) comes from five
+timed runs at one shape and is over the 50 ms target.
 
 ## Receiver falls behind
 
