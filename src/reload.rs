@@ -202,7 +202,7 @@ pub(crate) async fn apply_outbound_prefix_limits_if_changed(
     apply_outbound_prefix_limits(rib_tx, desired).await
 }
 
-fn honor_policy_rows(config: &Config) -> Box<HonorPolicyRows> {
+fn honor_policy_rows(config: &Config) -> HonorPolicyRows {
     let mut rows = HonorPolicyRows::new();
     for peer in config.neighbors.all() {
         #[cfg(test)]
@@ -232,7 +232,7 @@ fn honor_policy_rows(config: &Config) -> Box<HonorPolicyRows> {
             },
         );
     }
-    Box::new(rows)
+    rows
 }
 
 /// Build a `PeerManagerNeighborConfig` from transport config components.
@@ -4331,7 +4331,7 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
         let dispatch = dispatch_actor_mutation_step(peer_mgr_tx, &progress, |reply| {
             PeerManagerCommand::SequentialHonor {
                 setting: SequentialHonor::GracefulShutdown(enabled),
-                rows: honor_policy_rows(&working_config),
+                rows: Box::new(honor_policy_rows(&working_config)),
                 reply,
             }
         })
@@ -4361,7 +4361,7 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
         let dispatch = dispatch_actor_mutation_step(peer_mgr_tx, &progress, |reply| {
             PeerManagerCommand::SequentialHonor {
                 setting: SequentialHonor::Blackhole(enabled),
-                rows: honor_policy_rows(&working_config),
+                rows: Box::new(honor_policy_rows(&working_config)),
                 reply,
             }
         })
@@ -7628,22 +7628,16 @@ hold_time = 90
             };
             let (peer_mgr_tx, mut peer_mgr_rx) = mpsc::channel(1);
             let actor = tokio::spawn(async move {
-                match peer_mgr_rx.recv().await.expect("honor command") {
-                    PeerManagerCommand::SequentialHonor {
-                        setting: SequentialHonor::GracefulShutdown(enabled),
-                        reply,
-                        ..
-                    }
-                    | PeerManagerCommand::SequentialHonor {
-                        setting: SequentialHonor::Blackhole(enabled),
-                        reply,
-                        ..
-                    } => {
-                        assert!(enabled);
-                        reply.send(Err(partial)).unwrap();
-                    }
-                    _ => panic!("unexpected command"),
-                }
+                let PeerManagerCommand::SequentialHonor {
+                    setting:
+                        SequentialHonor::GracefulShutdown(true) | SequentialHonor::Blackhole(true),
+                    reply,
+                    ..
+                } = peer_mgr_rx.recv().await.expect("honor command")
+                else {
+                    panic!("expected an enabled honor command");
+                };
+                reply.send(Err(partial)).unwrap();
             });
             let trace: SighupReloadTraceHandle = Arc::new(Mutex::new(SighupReloadTrace::default()));
             let outcome = reload_config_recorded(
@@ -15967,6 +15961,6 @@ peer_group = "ix"
 pub(crate) mod scoped_honor;
 
 #[cfg(test)]
-pub(crate) fn scoped_honor_rows_for_test(config: &Config) -> Box<HonorPolicyRows> {
+pub(crate) fn scoped_honor_rows_for_test(config: &Config) -> HonorPolicyRows {
     honor_policy_rows(config)
 }

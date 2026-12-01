@@ -27,7 +27,7 @@ fn marker_fixture() -> Config {
 async fn honor_command(
     harness: &mut GenerationHarness,
     graceful: bool,
-    rows: Box<HonorPolicyRows>,
+    rows: HonorPolicyRows,
 ) -> Result<(), HonorKnobPartial> {
     let (reply, received) = oneshot::channel();
     let setting = if graceful {
@@ -37,7 +37,7 @@ async fn honor_command(
     };
     let command = PeerManagerCommand::SequentialHonor {
         setting,
-        rows,
+        rows: Box::new(rows),
         reply,
     };
     let _ = Box::pin(harness.mgr.dispatch_command(command)).await;
@@ -55,6 +55,21 @@ async fn scoped_honor_applies_acknowledged_policy_to_session_rib_and_receiver() 
     for graceful in [false, true] {
         Box::pin(apply_and_inspect(graceful)).await;
     }
+}
+
+fn assert_installed_policies(harness: &GenerationHarness, target: &PeerKey) {
+    let managed = &harness.mgr.peers[target];
+    assert_permitted_med(managed.import_policy.as_ref().unwrap(), 21);
+    assert_permitted_med(managed.export_policy.as_ref().unwrap(), 22);
+    let session = &harness.counters[&target.address];
+    assert_permitted_med(
+        session.installed_import.lock().unwrap().as_ref().unwrap(),
+        21,
+    );
+    assert_permitted_med(
+        session.installed_export.lock().unwrap().as_ref().unwrap(),
+        22,
+    );
 }
 
 async fn apply_and_inspect(graceful: bool) {
@@ -101,18 +116,7 @@ async fn apply_and_inspect(graceful: bool) {
     honor_command(&mut harness, graceful, scoped_honor_rows_for_test(&current))
         .await
         .unwrap();
-    let managed = &harness.mgr.peers[&target];
-    assert_permitted_med(managed.import_policy.as_ref().unwrap(), 21);
-    assert_permitted_med(managed.export_policy.as_ref().unwrap(), 22);
-    let session = &harness.counters[&target.address];
-    assert_permitted_med(
-        session.installed_import.lock().unwrap().as_ref().unwrap(),
-        21,
-    );
-    assert_permitted_med(
-        session.installed_export.lock().unwrap().as_ref().unwrap(),
-        22,
-    );
+    assert_installed_policies(&harness, &target);
     let rib = rib_installed_export_chain(&rib_tx, peer).await.unwrap();
     assert_eq!(
         rib.evaluate(&sample_route()).modifications.set_med,
@@ -285,7 +289,7 @@ async fn scoped_honor_selects_fresh_and_rebuilt_static_rows_and_preserves_asn_mo
     let mut new_row = applied.neighbors[0].clone();
     new_row.address = "10.9.0.5".into();
     applied.neighbors.push(new_row);
-    for row in applied.neighbors.iter_mut() {
+    for row in &mut applied.neighbors {
         row.peer_group = Some("second".into());
     }
     for peer in applied.resolved_neighbors().unwrap() {

@@ -6344,6 +6344,7 @@ impl PeerManager {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "preserve fan-out order")]
     pub(super) async fn set_honor_graceful_shutdown(
         &mut self,
         enabled: bool,
@@ -6496,6 +6497,7 @@ impl PeerManager {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "preserve fan-out order")]
     pub(super) async fn set_honor_blackhole(
         &mut self,
         enabled: bool,

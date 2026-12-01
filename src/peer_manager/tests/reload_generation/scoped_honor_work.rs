@@ -134,7 +134,7 @@ async fn dispatch(harness: &mut GenerationHarness, config: &Config, h: usize) {
                 .mgr
                 .dispatch_command(PeerManagerCommand::SequentialHonor {
                     setting,
-                    rows: crate::reload::scoped_honor_rows_for_test(config),
+                    rows: Box::new(crate::reload::scoped_honor_rows_for_test(config)),
                     reply,
                 }),
         )
@@ -153,23 +153,36 @@ fn session_counts(harness: &GenerationHarness) -> (u32, u32, u32) {
     })
 }
 
-fn assert_cell(config: &Config, width: usize, h: usize, c: Counts) {
-    let n = config.neighbors.len();
-    let e = n - 1;
+fn assert_cell(config: &Config, width: usize, commands: usize, counts: Counts) {
+    let neighbors = config.neighbors.len();
+    let eligible = neighbors - 1;
     // The last (inline-policy) neighbor is an ineligible iBGP peer.
-    let s = (n / 2 - 1) * 2 * width;
-    assert_eq!(c.commands, h);
-    assert_eq!((c.addressed, c.owner_queries, c.bound), (h * e, 0, 0));
+    let statements = (neighbors / 2 - 1) * 2 * width;
+    assert_eq!(counts.commands, commands);
     assert_eq!(
-        (c.rows, c.resolutions, c.conversions),
-        (h * e, h * e, h * s)
+        (counts.addressed, counts.owner_queries, counts.bound),
+        (commands * eligible, 0, 0)
     );
-    assert_eq!(c.elements, h * (n / 2 * 4 + s * (2 + 2 * width)));
-    assert_eq!(c.bytes, h * (e * 5 + n / 2 * 4 * 8 + s * (15 + 24 * width)));
+    assert_eq!(
+        (counts.rows, counts.resolutions, counts.conversions),
+        (
+            commands * eligible,
+            commands * eligible,
+            commands * statements
+        )
+    );
+    assert_eq!(
+        counts.elements,
+        commands * (neighbors / 2 * 4 + statements * (2 + 2 * width))
+    );
+    assert_eq!(
+        counts.bytes,
+        commands * (eligible * 5 + neighbors / 2 * 4 * 8 + statements * (15 + 24 * width))
+    );
     let mut expected = BTreeMap::new();
-    for neighbor in config.neighbors.iter().take(e) {
-        if h > 0 {
-            expected.insert(key(neighbor.address.parse().unwrap()), h);
+    for neighbor in config.neighbors.iter().take(eligible) {
+        if commands > 0 {
+            expected.insert(key(neighbor.address.parse().unwrap()), commands);
         }
     }
     let mut observed = BTreeMap::new();

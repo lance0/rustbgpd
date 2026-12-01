@@ -136,7 +136,7 @@ mod scoped_request {
         let (reply, received) = oneshot::channel();
         let _ = Box::pin(mgr.dispatch_command(PeerManagerCommand::SequentialHonor {
             setting: SequentialHonor::Blackhole(enabled),
-            rows: scoped_honor_rows_for_test(working),
+            rows: Box::new(scoped_honor_rows_for_test(working)),
             reply,
         }))
         .await;

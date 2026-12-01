@@ -227,9 +227,12 @@ async fn source_work_tracks_rows_commands_and_nested_data() {
     for n in [8, 32] {
         for h in 0..=2 {
             for width in [1, 3] {
-                tokio::time::timeout(std::time::Duration::from_secs(15), count_cell(n, h, width))
-                    .await
-                    .unwrap();
+                Box::pin(tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    count_cell(n, h, width),
+                ))
+                .await
+                .unwrap();
             }
         }
     }
@@ -394,7 +397,7 @@ async fn rejected_peer_effect_exits_before_honor_and_retry_uses_the_applied_mix(
     }
     // The independent listener edit selects the sequential path.
     desired.neighbors[6].ttl_security = Some(true);
-    let first = partial_round(&prior, &desired, true).await;
+    let first = Box::pin(partial_round(&prior, &desired, true)).await;
     let SighupCompletion::KnownPartial { failures } = first.0.completion else {
         panic!("the earlier acknowledged edit must survive the second rejection")
     };
@@ -416,7 +419,7 @@ async fn rejected_peer_effect_exits_before_honor_and_retry_uses_the_applied_mix(
         description(&first.0.runtime, rejected),
         description(&prior, rejected)
     );
-    let retry = partial_round(&first.0.runtime, &desired, false).await;
+    let retry = Box::pin(partial_round(&first.0.runtime, &desired, false)).await;
     assert!(matches!(retry.0.completion, SighupCompletion::Complete));
     assert_eq!(retry.1, [rejected]);
     assert_eq!(

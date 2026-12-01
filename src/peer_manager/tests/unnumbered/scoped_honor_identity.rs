@@ -38,8 +38,7 @@ fn assert_marker(chain: &rustbgpd_policy::PolicyChain, expected_med: u32) {
     );
 }
 
-#[tokio::test]
-async fn scoped_honor_keeps_named_policy_for_exact_address_and_bound_interface_only() {
+fn scoped_policy_config() -> String {
     let mut config =
         String::from("[[neighbors]]\naddress='fe80::2'\ninterface='eth9'\nremote_asn=65002\n");
     for (name, marker) in [("bound", 10), ("addressed", 20), ("unbound", 30)] {
@@ -53,7 +52,12 @@ async fn scoped_honor_keeps_named_policy_for_exact_address_and_bound_interface_o
             .unwrap();
         }
     }
+    config
+}
 
+#[tokio::test]
+async fn scoped_honor_keeps_named_policy_for_exact_address_and_bound_interface_only() {
+    let config = scoped_policy_config();
     for graceful_shutdown in [true, false] {
         let mut h = harness_with(
             &["swp1", "swp2"],
@@ -113,7 +117,7 @@ async fn scoped_honor_keeps_named_policy_for_exact_address_and_bound_interface_o
             assert_marker(expected.import.as_ref().unwrap(), marker + 1);
             assert_marker(expected.export.as_ref().unwrap(), marker + 2);
         }
-        let rows = *crate::reload::scoped_honor_rows_for_test(&applied);
+        let rows = crate::reload::scoped_honor_rows_for_test(&applied);
         for (port, marker) in [("swp1", "bound"), ("swp2", "unbound")] {
             let row = &rows[&(None, Some(port.to_owned()))];
             assert_eq!(row.import_names, [format!("{marker}-in")]);
