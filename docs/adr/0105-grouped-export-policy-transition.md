@@ -581,49 +581,6 @@ eight-intent bound, the next command stays at its lane head. Already admitted
 commands replay in order after the slot releases. A waiting command no longer
 forces a synchronous source retirement or emits its `clean_transition` fallback.
 
-**Amended 2026-11-29.** A single-best unicast cohort can keep a small set
-of existing export denials across a reload. The source and destination
-must agree on each denied prefix, source peer, path ID and policy label.
-This proof checks the live inventories at preparation and under the fence.
-It walks the cheaper denial index and probes the other by key. Each member
-must already hold exactly its target-stamped denials after excluding its
-own routes. A successful commit retains that history and applies the
-destination’s counts by policy label and source. Renaming the policy
-changes the counter label and therefore takes authoritative apply, even
-when the same prefix is denied. The retired source’s denial records share
-its existing page budget. The per-client-best exclusion in ADR-0126
-Decision 8 still applies.
-
-The shared proof runs within one actor poll, and the fenced path also
-checks each member’s history. The implementation caps the walked outer
-index at **64 ordered entries or physical hash buckets**, and requires a
-single identity in each checked prefix bucket. The bound also caps the
-number of denial identities each member can be asked to verify. Counting
-live prefixes alone would allow a sparse hash table to scan far more
-buckets. The value 64 is a conservative work limit for this synchronous
-proof. The one-denial timing fixture does not establish a latency bound
-at 64 denials. Above the limit, on changed identities, or when history
-differs, the RIB refuses the shared transition before emission. The
-inventory rejection increments
-`bgp_rib_policy_transition_inventory_rejections_total` and logs the
-cause. The authoritative owner separately accounts for any one-turn
-fallback it selects.
-
-Supporting larger stable denial sets requires a paged proof of both group
-equality and each member’s filtered history. The proposed follow-up would
-compare prefix, source, path ID and label once per cohort, under the
-existing transition page budget. Denied-only changes need entries in the
-change log because they have no advertised slot. A member’s proof must
-also account for its own-source exclusion. A valid stamp for a member’s
-history could be reused until a denial or its stamped history changes.
-A missing or invalid stamp would require a paged exact comparison before
-writer admission. The fenced commit would validate the recorded revisions.
-A changed revision would send the proof back to its change log. Log
-overflow or repeated invalidation must switch to an authoritative recovery
-that completes in pages under sustained churn. Providing that recovery
-for every admitted shape is part of the follow-up, together with
-work-count, wire and memory validation.
-
 **Amended:** 2026-11-29 — a completed destination prestage indexes its
 shared announcement vector in groups of 64 physical slab slots. Each group
 records its first output position and the slots that emitted a row. The first
@@ -645,6 +602,54 @@ The temporary index uses one mask and one offset per 64 visited slots for
 the whole cohort. The normal probe budget and its reserved dirty-row
 headroom still apply. A successful proof still computes its current maximum
 when installed in the cache.
+
+**Amended:** 2026-12-01 — a single-best unicast cohort can keep a small,
+unchanged set of export denials across a reload. The source and destination
+must agree on each denied prefix, source peer, path ID and policy label. A
+denied prefix has no advertised row, so the write log above does not record
+a denial. The RIB therefore compares the live denials themselves, before
+preparation and again under the fence, and does so on the full fenced walk
+too. It walks the cheaper denial index and probes the other by key. Before
+reserving each member's writer slot, it also checks that the member's
+history holds exactly the group's denials, stamped with that member and
+without its own routes. No route, policy or session change runs between
+these fenced checks and the commit. The timers that can run between polls
+cannot change routes, denials or what a receiver is sent.
+
+A commit keeps that history and adds the destination's denials to the
+member's counters by policy label, leaving out its own routes. It publishes
+no denial events, as the authoritative batch publishes none for an unchanged
+denial. Renaming the policy changes the counter label, so that reload still
+takes authoritative apply. The retired source's denials share its existing
+page budget. Any other difference hands the cohort off before anything is
+sent, as `clean_transition/inventory_rejected`, and a debug line gives the
+reason. Groups with OTC-blocked routes are refused under the same cause.
+Members of VPN and per-client-best groups are still refused earlier, as
+`ineligible_shape` (ADR-0126 Decision 8 covers per-client best).
+
+The shared proof runs in one actor poll. Its walk covers at most **64 ordered
+entries or physical hash buckets**, and each checked prefix must hold a single
+identity in a map of bounded size. The bucket limit is the tighter one for
+ordinary groups: 57 denials grow a hash table to 128 buckets, so two such
+groups share a reload only up to 56. A table that a paged build published
+uses an ordered index, and a pair reaches 64 when either side has one. A
+clean commit moves its members to an ordinary table, so with 57 to 64 denials
+the next reload hands off. Counting only live entries would let a sparse
+hash table scan far more buckets. The limit also caps each member's history
+check. These checks add up across members, within the existing poll budget.
+The value 64 is a deliberate work limit. It is not a latency bound, and the
+cost at the limit has not been timed.
+
+A dataset's contents can change without a table write. The staged verdicts
+then change only when the separate re-evaluation restages them, and this
+proof compares only staged verdicts. A reload generation publishes its
+datasets after the policy phase has settled every prepared destination, and
+its re-evaluation then restages the groups that its members joined.
+
+Larger unchanged denial sets still take the authoritative handoff. Sharing
+them would need a paged proof of both the group sets and each member's
+history, with entries for denied-only changes in the change log, and a
+recovery that also completes in pages under sustained churn.
 
 ## Context
 

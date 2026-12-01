@@ -318,8 +318,9 @@ remain visible without automatically blocking a release whose agreed gates pass.
   700-client × 400,400-route mixed run is now measured: shared cohort work cuts
   median completion p50 116.185x and median completion maximum 149.261x, while
   full-fleet delivery gaps regress 2.070x / 2.899x. The shared-cohort speedup
-  applies to permit-set-preserving (attribute-only) reloads — a policy that
-  filters even one route takes the authoritative fallback path. Member resync
+  applies to permit-set-preserving (attribute-only) reloads. A small,
+  unchanged set of single-best export denials can stay on that path; any other
+  denial takes the authoritative fallback. Member resync
   and the post-commit flush are now chunked (#935: commit/flush at most eight
   members per actor poll, dirty resync at most eight peers per tick); post-fix
   the reload `/readyz` peak at the 500-client × 1M shape fell from 1.6–2.4 s

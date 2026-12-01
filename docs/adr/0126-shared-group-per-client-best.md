@@ -338,7 +338,7 @@ like any grouped member: the destination group's table *and lane* are built
 once per group (one candidate walk per prefix), members diff against
 regroup baselines. Per-client-best groups are **excluded from the ADR-0105
 narrow fast path**. A per-client-best denial can substitute a different
-runner-up for each receiver. ADR-0105’s stable-denial proof checks one
+runner-up for each receiver. ADR-0105's stable-denial proof checks one
 single-best identity per prefix and does not cover these substitutions.
 Per-client-best groups take the ordinary authoritative/regroup
 machinery behind the same fences; the 60-second pre-commit ownership budget
