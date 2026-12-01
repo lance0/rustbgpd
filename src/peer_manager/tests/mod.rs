@@ -2084,7 +2084,7 @@ mod policy_failures;
 mod policy_stats;
 mod queries;
 mod recovery;
-mod reload_generation;
+pub(super) mod reload_generation;
 mod rfc8212;
 mod session_crash;
 mod session_wait_rounds;

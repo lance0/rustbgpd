@@ -15,6 +15,8 @@ use crate::ra_discovery::{Command, DiscoveryEvent, Endpoint, LinkEvent, LinkStat
 #[path = "unnumbered_mutation_state.rs"]
 mod mutation_state;
 
+mod scoped_honor_identity;
+
 #[path = "unnumbered_wait_rounds.rs"]
 mod wait_rounds;
 

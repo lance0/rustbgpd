@@ -894,7 +894,33 @@ impl std::fmt::Display for ConfiguredOwnerPublicationError {
 
 impl std::error::Error for ConfiguredOwnerPublicationError {}
 
+/// Policy inputs carried only by one sequential honor operation.
+pub struct HonorPolicyRow {
+    pub remote_asn: u32,
+    pub asn_mode: RemoteAsnMode,
+    pub peer_group: Option<String>,
+    pub import_names: Vec<String>,
+    pub export_names: Vec<String>,
+    pub import: Vec<PolicyStatementDefinition>,
+    pub export: Vec<PolicyStatementDefinition>,
+}
+
+/// An absent address denotes an interface-only stanza.
+pub type HonorPolicyRows =
+    std::collections::BTreeMap<(Option<IpAddr>, Option<String>), HonorPolicyRow>;
+
+pub enum SequentialHonor {
+    GracefulShutdown(bool),
+    Blackhole(bool),
+}
+
 pub enum PeerManagerCommand {
+    /// Apply an honor setting using the neighbor effects already acknowledged by this reload.
+    SequentialHonor {
+        setting: SequentialHonor,
+        rows: Box<HonorPolicyRows>,
+        reply: oneshot::Sender<Result<(), HonorKnobPartial>>,
+    },
     /// Begin, publish or discard one final configured-owner authority scope.
     ConfiguredOwnerPublication {
         operation: ConfiguredOwnerPublicationOperation,

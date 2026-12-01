@@ -21,6 +21,7 @@ use rustbgpd_api::peer_types::{
     ConfigPersistCommitOutcome, ConfiguredOwnerPublicationOperation,
     ConfiguredOwnerPublicationReceipt,
 };
+use rustbgpd_api::peer_types::{HonorPolicyRow, HonorPolicyRows, RemoteAsnMode, SequentialHonor};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{error, info, warn};
 
@@ -199,6 +200,39 @@ pub(crate) async fn apply_outbound_prefix_limits_if_changed(
         return Ok(());
     }
     apply_outbound_prefix_limits(rib_tx, desired).await
+}
+
+fn honor_policy_rows(config: &Config) -> HonorPolicyRows {
+    let mut rows = HonorPolicyRows::new();
+    for peer in config.neighbors.all() {
+        #[cfg(test)]
+        scoped_honor::visit_source_row();
+        let addr = (!peer.is_interface_only())
+            .then(|| peer.address.parse().expect("validated neighbor address"));
+        let statements = |rules: &[crate::config::PolicyStatementConfig]| {
+            let iter = rules.iter();
+            #[cfg(test)]
+            let iter = iter.inspect(|_| scoped_honor::visit_source_statement());
+            iter.map(policy_admin::config_statement_to_api).collect()
+        };
+        rows.insert(
+            (addr, peer.interface.clone()),
+            HonorPolicyRow {
+                remote_asn: peer.remote_asn.resolve(config.global.asn),
+                asn_mode: match peer.remote_asn {
+                    crate::config::RemoteAsn::Asn(_) => RemoteAsnMode::Numeric,
+                    crate::config::RemoteAsn::External => RemoteAsnMode::External,
+                    crate::config::RemoteAsn::Internal => RemoteAsnMode::Internal,
+                },
+                peer_group: peer.peer_group.clone(),
+                import_names: peer.import_policy_chain.clone(),
+                export_names: peer.export_policy_chain.clone(),
+                import: statements(&peer.import_policy),
+                export: statements(&peer.export_policy),
+            },
+        );
+    }
+    rows
 }
 
 /// Build a `PeerManagerNeighborConfig` from transport config components.
@@ -4295,7 +4329,11 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
     if honor_graceful_shutdown_step {
         let enabled = new_config.global.honor_graceful_shutdown;
         let dispatch = dispatch_actor_mutation_step(peer_mgr_tx, &progress, |reply| {
-            PeerManagerCommand::SetHonorGracefulShutdown { enabled, reply }
+            PeerManagerCommand::SequentialHonor {
+                setting: SequentialHonor::GracefulShutdown(enabled),
+                rows: Box::new(honor_policy_rows(&working_config)),
+                reply,
+            }
         })
         .await;
         working_config = match settle_honor_step(
@@ -4321,7 +4359,11 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
     if honor_blackhole_step {
         let enabled = new_config.global.honor_blackhole;
         let dispatch = dispatch_actor_mutation_step(peer_mgr_tx, &progress, |reply| {
-            PeerManagerCommand::SetHonorBlackhole { enabled, reply }
+            PeerManagerCommand::SequentialHonor {
+                setting: SequentialHonor::Blackhole(enabled),
+                rows: Box::new(honor_policy_rows(&working_config)),
+                reply,
+            }
         })
         .await;
         working_config = match settle_honor_step(
@@ -6460,7 +6502,11 @@ local_vtep_ip = "10.0.0.1"
         let (peer_mgr_tx, mut peer_mgr_rx) = mpsc::channel(8);
         let peer_mgr = tokio::spawn(async move {
             match peer_mgr_rx.recv().await {
-                Some(PeerManagerCommand::SetHonorGracefulShutdown { enabled, reply }) => {
+                Some(PeerManagerCommand::SequentialHonor {
+                    setting: SequentialHonor::GracefulShutdown(enabled),
+                    reply,
+                    ..
+                }) => {
                     let _ = reply.send(Ok(()));
                     enabled
                 }
@@ -6849,8 +6895,11 @@ table_id = 5000
             .unwrap();
             let (peer_mgr_tx, mut peer_mgr_rx) = mpsc::channel(8);
             let peer_mgr = tokio::spawn(async move {
-                let Some(PeerManagerCommand::SetHonorGracefulShutdown { enabled, reply }) =
-                    peer_mgr_rx.recv().await
+                let Some(PeerManagerCommand::SequentialHonor {
+                    setting: SequentialHonor::GracefulShutdown(enabled),
+                    reply,
+                    ..
+                }) = peer_mgr_rx.recv().await
                 else {
                     panic!("expected independent honor knob change");
                 };
@@ -6920,8 +6969,11 @@ table_id = 5000
             let (held_tx, held_rx) = tokio::sync::oneshot::channel();
             let (release_tx, release_rx) = tokio::sync::oneshot::channel();
             let actor = tokio::spawn(async move {
-                let Some(PeerManagerCommand::SetHonorGracefulShutdown { reply, .. }) =
-                    peer_mgr_rx.recv().await
+                let Some(PeerManagerCommand::SequentialHonor {
+                    setting: SequentialHonor::GracefulShutdown(_),
+                    reply,
+                    ..
+                }) = peer_mgr_rx.recv().await
                 else {
                     panic!("expected accepted honor change before FIB failure");
                 };
@@ -7381,7 +7433,11 @@ hold_time = 90
         let (peer_mgr_tx, mut peer_mgr_rx) = mpsc::channel(8);
         let peer_mgr = tokio::spawn(async move {
             match peer_mgr_rx.recv().await {
-                Some(PeerManagerCommand::SetHonorGracefulShutdown { enabled, reply }) => {
+                Some(PeerManagerCommand::SequentialHonor {
+                    setting: SequentialHonor::GracefulShutdown(enabled),
+                    reply,
+                    ..
+                }) => {
                     let _ = reply.send(Ok(()));
                     enabled
                 }
@@ -7462,7 +7518,11 @@ hold_time = 90
         let (peer_mgr_tx, mut peer_mgr_rx) = mpsc::channel(8);
         let peer_mgr = tokio::spawn(async move {
             match peer_mgr_rx.recv().await {
-                Some(PeerManagerCommand::SetHonorBlackhole { enabled, reply }) => {
+                Some(PeerManagerCommand::SequentialHonor {
+                    setting: SequentialHonor::Blackhole(enabled),
+                    reply,
+                    ..
+                }) => {
                     let _ = reply.send(Ok(()));
                     enabled
                 }
@@ -7568,14 +7628,16 @@ hold_time = 90
             };
             let (peer_mgr_tx, mut peer_mgr_rx) = mpsc::channel(1);
             let actor = tokio::spawn(async move {
-                match peer_mgr_rx.recv().await.expect("honor command") {
-                    PeerManagerCommand::SetHonorGracefulShutdown { enabled, reply }
-                    | PeerManagerCommand::SetHonorBlackhole { enabled, reply } => {
-                        assert!(enabled);
-                        reply.send(Err(partial)).unwrap();
-                    }
-                    _ => panic!("unexpected command"),
-                }
+                let PeerManagerCommand::SequentialHonor {
+                    setting:
+                        SequentialHonor::GracefulShutdown(true) | SequentialHonor::Blackhole(true),
+                    reply,
+                    ..
+                } = peer_mgr_rx.recv().await.expect("honor command")
+                else {
+                    panic!("expected an enabled honor command");
+                };
+                reply.send(Err(partial)).unwrap();
             });
             let trace: SighupReloadTraceHandle = Arc::new(Mutex::new(SighupReloadTrace::default()));
             let outcome = reload_config_recorded(
@@ -7660,8 +7722,11 @@ hold_time = 90
         );
         let (peer_mgr_tx, mut peer_mgr_rx) = mpsc::channel(1);
         let actor = tokio::spawn(async move {
-            let Some(PeerManagerCommand::SetHonorGracefulShutdown { reply, .. }) =
-                peer_mgr_rx.recv().await
+            let Some(PeerManagerCommand::SequentialHonor {
+                setting: SequentialHonor::GracefulShutdown(_),
+                reply,
+                ..
+            }) = peer_mgr_rx.recv().await
             else {
                 panic!("expected the graceful-shutdown step first");
             };
@@ -7674,8 +7739,11 @@ hold_time = 90
                     )],
                 }))
                 .unwrap();
-            let Some(PeerManagerCommand::SetHonorBlackhole { enabled, reply }) =
-                peer_mgr_rx.recv().await
+            let Some(PeerManagerCommand::SequentialHonor {
+                setting: SequentialHonor::Blackhole(enabled),
+                reply,
+                ..
+            }) = peer_mgr_rx.recv().await
             else {
                 panic!("a partial graceful-shutdown step must not halt the reload");
             };
@@ -7770,10 +7838,20 @@ hold_time = 90
                     let reply = match (graceful, command) {
                         (
                             true,
-                            Some(PeerManagerCommand::SetHonorGracefulShutdown { enabled, reply }),
+                            Some(PeerManagerCommand::SequentialHonor {
+                                setting: SequentialHonor::GracefulShutdown(enabled),
+                                reply,
+                                ..
+                            }),
                         )
-                        | (false, Some(PeerManagerCommand::SetHonorBlackhole { enabled, reply })) =>
-                        {
+                        | (
+                            false,
+                            Some(PeerManagerCommand::SequentialHonor {
+                                setting: SequentialHonor::Blackhole(enabled),
+                                reply,
+                                ..
+                            }),
+                        ) => {
                             assert!(enabled, "a re-drive keeps the knob value");
                             reply
                         }
@@ -7913,8 +7991,22 @@ hold_time = 90
         let (peer_mgr_tx, mut peer_mgr_rx) = mpsc::channel(1);
         let actor = tokio::spawn(async move {
             match (graceful, peer_mgr_rx.recv().await.expect("honor command")) {
-                (true, PeerManagerCommand::SetHonorGracefulShutdown { reply, .. })
-                | (false, PeerManagerCommand::SetHonorBlackhole { reply, .. }) => drop(reply),
+                (
+                    true,
+                    PeerManagerCommand::SequentialHonor {
+                        setting: SequentialHonor::GracefulShutdown(_),
+                        reply,
+                        ..
+                    },
+                )
+                | (
+                    false,
+                    PeerManagerCommand::SequentialHonor {
+                        setting: SequentialHonor::Blackhole(_),
+                        reply,
+                        ..
+                    },
+                ) => drop(reply),
                 _ => panic!("unexpected honor command"),
             }
         });
@@ -8345,11 +8437,19 @@ hold_time = 90
             let mut commands = Vec::new();
             for _ in 0..2 {
                 match peer_mgr_rx.recv().await {
-                    Some(PeerManagerCommand::SetHonorGracefulShutdown { enabled, reply }) => {
+                    Some(PeerManagerCommand::SequentialHonor {
+                        setting: SequentialHonor::GracefulShutdown(enabled),
+                        reply,
+                        ..
+                    }) => {
                         let _ = reply.send(Ok(()));
                         commands.push(("gshut", enabled));
                     }
-                    Some(PeerManagerCommand::SetHonorBlackhole { enabled, reply }) => {
+                    Some(PeerManagerCommand::SequentialHonor {
+                        setting: SequentialHonor::Blackhole(enabled),
+                        reply,
+                        ..
+                    }) => {
                         let _ = reply.send(Ok(()));
                         commands.push(("blackhole", enabled));
                     }
@@ -8447,10 +8547,16 @@ hold_time = 90
             PeerManagerCommand::SetFibTablesSnapshot { tables, .. } => {
                 format!("SetFibTablesSnapshot({})", tables.len())
             }
-            PeerManagerCommand::SetHonorGracefulShutdown { enabled, .. } => {
+            PeerManagerCommand::SequentialHonor {
+                setting: SequentialHonor::GracefulShutdown(enabled),
+                ..
+            } => {
                 format!("SetHonorGracefulShutdown({enabled})")
             }
-            PeerManagerCommand::SetHonorBlackhole { enabled, .. } => {
+            PeerManagerCommand::SequentialHonor {
+                setting: SequentialHonor::Blackhole(enabled),
+                ..
+            } => {
                 format!("SetHonorBlackhole({enabled})")
             }
             _ => "Other".to_string(),
@@ -10971,8 +11077,16 @@ import_policy_chain = ["origin-guard"]
                     | PeerManagerCommand::SyncExplainConfig { reply, .. } => {
                         let _ = reply.send(());
                     }
-                    PeerManagerCommand::SetHonorGracefulShutdown { reply, .. }
-                    | PeerManagerCommand::SetHonorBlackhole { reply, .. } => {
+                    PeerManagerCommand::SequentialHonor {
+                        setting: SequentialHonor::GracefulShutdown(_),
+                        reply,
+                        ..
+                    }
+                    | PeerManagerCommand::SequentialHonor {
+                        setting: SequentialHonor::Blackhole(_),
+                        reply,
+                        ..
+                    } => {
                         let _ = reply.send(Ok(()));
                     }
                     _ => {}
@@ -15840,4 +15954,13 @@ peer_group = "ix"
         std::fs::remove_file(&path_a).ok();
         std::fs::remove_file(&path_b).ok();
     }
+}
+
+#[cfg(test)]
+#[path = "reload/tests/scoped_honor.rs"]
+pub(crate) mod scoped_honor;
+
+#[cfg(test)]
+pub(crate) fn scoped_honor_rows_for_test(config: &Config) -> HonorPolicyRows {
+    honor_policy_rows(config)
 }

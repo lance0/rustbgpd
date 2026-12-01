@@ -81,7 +81,7 @@ fn config_add_path_to_api(add_path: Option<&AddPathConfig>) -> Option<AddPathDef
     })
 }
 
-fn api_statement_to_config(statement: PolicyStatementDefinition) -> PolicyStatementConfig {
+pub fn api_statement_to_config(statement: PolicyStatementDefinition) -> PolicyStatementConfig {
     PolicyStatementConfig {
         action: statement.action,
         prefix: statement.prefix,
@@ -110,7 +110,7 @@ fn api_statement_to_config(statement: PolicyStatementDefinition) -> PolicyStatem
     }
 }
 
-fn config_statement_to_api(statement: &PolicyStatementConfig) -> PolicyStatementDefinition {
+pub fn config_statement_to_api(statement: &PolicyStatementConfig) -> PolicyStatementDefinition {
     PolicyStatementDefinition {
         action: statement.action.clone(),
         prefix: statement.prefix.clone(),
