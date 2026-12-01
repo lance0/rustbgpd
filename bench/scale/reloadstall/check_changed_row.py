@@ -163,6 +163,10 @@ def check_reads(record, window):
     for (sent, finished), mark, limit in zip(reads, marks, [*marks[1:], window[-1]["sent_us"]], strict=True):
         require(sent == mark, f"metrics read at the wrong probe: {sent}, expected {mark}")
         require(sent <= finished < limit, f"metrics read for {mark} finished at {finished}, not before {limit}")
+    # This can't show that it was the first read to see completion. The records
+    # don't include what each read saw.
+    require(record["applied_us"] in [finished for _, finished in reads],
+            "applied_us isn't when a metrics read finished")
 
 
 def reload_times(record, receipt, groups, events):
@@ -210,7 +214,10 @@ def reload_result(arm, round_number, record, receipt, groups, samples, stamps, e
     exact(record, dict(receivers=PEERS, expected_rows=TABLE_ROWS, wire_rows=TABLE_ROWS), "wrong inventory")
     before = integer(record, "announced_before")
     announced = integer(record, "announced_after", before) - before
-    # The daemon may combine X's changes with the new table, so X has no exact total.
+    # Every receiver needs the new table at least once. The daemon may combine
+    # X's changes with it, so X has no exact total or upper limit.
+    require(arm == "S" or announced >= TABLE_ROWS,
+            f"X receivers decoded {announced} announced rows, expected at least {TABLE_ROWS}")
     require(arm == "X" or announced == TABLE_ROWS,
             f"S receivers decoded {announced} announced rows, expected {TABLE_ROWS}")
     med = FIRST_MED + (round_number if arm == "X" else 0)

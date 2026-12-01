@@ -33,9 +33,10 @@ def event(stamp, message, **fields):
 def window_fields(sends, start):
     """What the harness records for the 500 probes sent from `start`."""
     first = next(i for i, sent in enumerate(sends) if sent >= start)
-    marks = [sends[first + mark - 1] for mark in range(25, 500, 25)]
+    reads = [[sends[first + mark - 1], sends[first + mark - 1] + 100_000] for mark in range(25, 500, 25)]
+    # The first read finishes before this fixture's reload settles. The second sees it finished.
     return dict(window_end_us=sends[first + 499], first_seq=first + 1, last_seq=first + 500,
-                metrics_reads=[[sent, sent + 100_000] for sent in marks])
+                metrics_reads=reads, applied_us=reads[1][1])
 
 
 def reload_record(number, arm):
@@ -48,7 +49,7 @@ def reload_record(number, arm):
         phase=checker.RELOADS[number], start_us=start, window_end_us=window["window_end_us"], probes=500,
         first_seq=window["first_seq"], last_seq=window["last_seq"], metrics_reads=window["metrics_reads"],
         announced_before=TABLE + number * rows, announced_after=TABLE + (number + 1) * rows,
-        applied_us=start + 900_000, wire_end_us=start + 800_000, receivers=700,
+        applied_us=window["applied_us"], wire_end_us=start + 800_000, receivers=700,
         expected_rows=TABLE, wire_rows=TABLE, first_row_meds={str(med): 488_601},
         refresh_requests=700, refresh_replies=700, reply_rows=400_400, reply_messages=2_320,
         reply_markers=700, reply_bytes=1_692_253, rib_eor_turns=700, sighup_applied=1,
@@ -401,6 +402,22 @@ class ChangedRowCampaign(unittest.TestCase):
             self.read_at(2, 9, sent=wrong)
             self.invalid("reload_b: metrics read at the wrong probe")
 
+    def test_rule_applied_time_is_when_a_metrics_read_finished(self):
+        for leg, number in ((1, 0), (2, 1)):
+            reads = reload_record(number, "S")["metrics_reads"]
+            self.set(leg, "reload", number, applied_us=reads[18][1])
+            self.assertEqual(checker.report(self.root)["status"], "REPORT_ONLY")
+            self.reset()
+            # Each of these is inside the window, so the window rule allows it.
+            for name, at in (("window end", ENDS[number]), ("just after the last read", reads[18][1] + 1),
+                             ("just before the first read", reads[0][1] - 1),
+                             ("just after a middle read", reads[9][1] + 1),
+                             ("when a read's probe was sent", reads[9][0])):
+                with self.subTest(leg=leg, name=name):
+                    self.assertTrue(STARTS[number] <= at <= ENDS[number])
+                    self.set(leg, "reload", number, applied_us=at)
+                    self.invalid(f"{checker.RELOADS[number]}: applied_us isn't when a metrics read finished")
+
     def test_rule_metrics_reads_are_19_integer_pairs(self):
         reads = reload_record(0, "X")["metrics_reads"]
         for wrong in (reads[:-1], reads + [reads[-1]], [], {}, [read + [1] for read in reads],
@@ -425,6 +442,20 @@ class ChangedRowCampaign(unittest.TestCase):
         for leg in (1, 2):
             self.decode_extra(leg, 4)
             self.invalid("receivers decoded fleet rows after the last window")
+
+    def test_rule_x_reloads_decode_at_least_one_table(self):
+        for leg in (2, 3):
+            for first, phase in ((1, "reload_b"), (3, "reload_a")):
+                with self.subTest(leg=leg, phase=phase):
+                    # The fixture's X reloads normally add 488,601 rows beyond the table.
+                    for extra in (0, 1, TABLE):
+                        self.decode_extra(leg, first, extra - 488_601)
+                        reload = checker.report(self.root)["legs"][leg - 1]["reloads"][phase]
+                        self.assertEqual(reload["announced_rows"], TABLE + extra)
+                        self.reset()
+                    self.decode_extra(leg, first, -1 - 488_601)
+                    self.invalid(f"{phase}: X receivers decoded {TABLE - 1} announced rows, "
+                                 f"expected at least {TABLE}")
 
     def test_x_rows_are_reported_without_a_required_total(self):
         self.decode_extra(2, 1)
@@ -481,8 +512,8 @@ class ChangedRowCampaign(unittest.TestCase):
                     self.invalid(f"{checker.RELOADS[number]}: work finished outside the window")
         self.set(3, "reload", applied_us=None)
         self.invalid("invalid applied_us")
-        # The exact window edge is still inside.
-        self.set(3, "reload", applied_us=ENDS[0], wire_end_us=ENDS[0])
+        # The last UPDATE can still arrive exactly at the end of the window.
+        self.set(3, "reload", wire_end_us=ENDS[0])
         self.assertEqual(self.main()[0], 0)
 
     def test_rule_daemon_work_outside_window(self):

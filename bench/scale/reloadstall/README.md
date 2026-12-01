@@ -810,7 +810,10 @@ reloadstall <n_peers> <total_prefixes> <daemon_port> <daemon_pid> \
   probes was sent and when its read finished. Each read must finish before
   the next of those probes is sent, and the last must finish before the
   500th is sent. The harness never skips or moves a read, so a late one
-  makes the leg INVALID. One of the reads must show that the reload finished.
+  makes the leg INVALID. One of the reads must show that the reload finished,
+  and `applied_us` must equal a recorded read finish time. This can't prove
+  that it was the first read to show completion, because the records don't
+  include each read's counters.
   If work finishes after the 500th probe is sent, or no read shows that it
   finished in time, the leg is INVALID. A gap over 40 ms between probes is
   also INVALID, including just before the first one and after the 500th.
@@ -821,22 +824,26 @@ reloadstall <n_peers> <total_prefixes> <daemon_port> <daemon_pid> \
   count can't change between the windows or after the last one. Each `S`
   reload must add exactly 279,879,600 rows, one full table for every
   receiver. Any other total could mean that `S` replies also sent something.
-  The `X` total is only reported, because the daemon may combine updates.
+  Each `X` reload must add at least 279,879,600 rows, because every receiver
+  needs the new table at least once. `X` has no exact total or upper limit,
+  because the daemon may combine updates.
 
   All records start with `changed_row_` and use schema
   `reloadstall-changed-row-v1`. The checker accepts only these four legs, so
   they can't be pooled or compared with other modes. The four real leg
   folders must be the only entries in the root, and each must hold only a
-  real `rustbgpd` folder. Symlinks there are refused. So are duplicate keys
-  in any JSON record the checker parses. It reports each reload
-  separately. For each one, it compares the range of the two S maxima with
-  the range of the two X maxima, and reports `UNDECIDED` if they overlap or
-  touch. `X_ABOVE_S` and `X_BELOW_S` only mean that the ranges don't overlap,
-  even if the gap is only 1 µs. The checker never reports pass or fail, and
-  two legs per arm can't show statistical significance. `X` makes receivers
-  on the daemon's host decode more UPDATEs, so an S/X difference can include
-  observer load. The checker exits 0 for a report. For missing or bad data,
-  it prints `INVALID` with no results and exits 2. Keep an invalid leg and stop.
+  real `rustbgpd` folder. Extra files, folders and symlinks directly inside
+  the root or a leg are refused. Extra files inside `rustbgpd` are allowed.
+  Duplicate keys in any JSON record the checker parses are refused. It
+  reports each reload separately. For each one, it compares the range of the
+  two S maxima with the range of the two X maxima, and reports `UNDECIDED`
+  if they overlap or touch. `X_ABOVE_S` and `X_BELOW_S` only mean that the
+  ranges don't overlap, even if the gap is only 1 µs. The checker never
+  reports pass or fail, and two legs per arm can't show statistical
+  significance. `X` makes receivers on the daemon's host decode more
+  UPDATEs, so an S/X difference can include observer load. The checker exits
+  0 for a report. For missing or bad data, it prints `INVALID` with no
+  results and exits 2. Keep an invalid leg and stop.
 
 - `RELOADSTALL_SESSION_NOTIFICATION_METRICS_ADDR` — optional B2 receipt seam,
   valid only with `--flapstorm`. It must be a loopback socket address with a
