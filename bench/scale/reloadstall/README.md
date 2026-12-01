@@ -779,7 +779,8 @@ reloadstall <n_peers> <total_prefixes> <daemon_port> <daemon_pid> \
   refresh reply still ends with one test-added End-of-RIB.
 
   Run four legs in the order S, X, X, S, with the same binaries. Give each
-  leg its own new `ARTIFACTS_DIR` in one otherwise empty folder:
+  leg its own new `ARTIFACTS_DIR` in one otherwise empty folder outside the
+  source tree:
 
   ```sh
   N_PEERS=700 TOTAL_PREFIXES=400400 RELOADS=2 GEN_UPDATE_WAIT=1 \
@@ -795,22 +796,46 @@ reloadstall <n_peers> <total_prefixes> <daemon_port> <daemon_pid> \
   other `GEN_*` or `RELOADSTALL_*` setting, any extra argument and any reload
   count other than two. The matrix sets `RELOADSTALL_DAEMON_LOG` and
   `RELOADSTALL_RELOAD_METRICS_ADDR` itself. It also refuses pacing windows,
-  denials, flaps, joiners, query load and existing leg folders.
+  denials, flaps, joiners, query load and existing leg folders. For this
+  mode only, it also refuses `RUSTBGPD_WORKER_THREADS`, `RUST_LOG`,
+  `MALLOC_CONF`, `_RJEM_MALLOC_CONF` and any `RUSTBGPD_BENCH_*` variable that
+  is set, even if it's empty. The daemon could inherit them, and the recorded
+  inputs don't include them. Build and run from a clean source tree. The
+  checker rejects a leg unless its provenance says the tree was clean.
 
   Each reload is graded over the first 500 probes sent from its SIGHUP, in
   both arms. The window doesn't shrink when a reload finishes early or grow
-  when it finishes late. During it, the harness scrapes `/metrics` 19 times,
-  once after every 25 probes. One of those scrapes must show that the reload
-  finished. If work finishes after the 500th probe is sent, or no scrape
-  shows that it finished in time, the leg is INVALID.
+  when it finishes late. During it, the harness reads `/metrics` 19 times,
+  after probes 25, 50 and so on up to 475. It records when each of those
+  probes was sent and when its read finished. Each read must finish before
+  the next of those probes is sent, and the last must finish before the
+  500th is sent. The harness never skips or moves a read, so a late one
+  makes the leg INVALID. One of the reads must show that the reload finished.
+  If work finishes after the 500th probe is sent, or no read shows that it
+  finished in time, the leg is INVALID. A gap over 40 ms between probes is
+  also INVALID, including just before the first one and after the 500th.
+
+  The harness counts every announced row that the fleet receivers decode,
+  including repeats, but not the probe route or End-of-RIB. It records the
+  count just before each SIGHUP, right after each window and at the end. The
+  count can't change between the windows or after the last one. Each `S`
+  reload must add exactly 279,879,600 rows, one full table for every
+  receiver. Any other total could mean that `S` replies also sent something.
+  The `X` total is only reported, because the daemon may combine updates.
 
   All records start with `changed_row_` and use schema
   `reloadstall-changed-row-v1`. The checker accepts only these four legs, so
-  they can't be pooled or compared with other modes. It reports each reload
+  they can't be pooled or compared with other modes. The four real leg
+  folders must be the only entries in the root, and each must hold only a
+  real `rustbgpd` folder. Symlinks there are refused. So are duplicate keys
+  in any JSON record the checker parses. It reports each reload
   separately. For each one, it compares the range of the two S maxima with
   the range of the two X maxima, and reports `UNDECIDED` if they overlap or
-  touch. It never reports pass or fail, and two legs per arm can't show
-  statistical significance. It exits 0 for a report. For missing or bad data,
+  touch. `X_ABOVE_S` and `X_BELOW_S` only mean that the ranges don't overlap,
+  even if the gap is only 1 µs. The checker never reports pass or fail, and
+  two legs per arm can't show statistical significance. `X` makes receivers
+  on the daemon's host decode more UPDATEs, so an S/X difference can include
+  observer load. The checker exits 0 for a report. For missing or bad data,
   it prints `INVALID` with no results and exits 2. Keep an invalid leg and stop.
 
 - `RELOADSTALL_SESSION_NOTIFICATION_METRICS_ADDR` — optional B2 receipt seam,

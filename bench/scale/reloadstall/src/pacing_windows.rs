@@ -37,6 +37,8 @@ struct Inventory {
     meds: Vec<u32>,
     /// Newest fleet UPDATE, even one that repeats known rows.
     last_at: u64,
+    /// Every announced row decoded, including repeats. Probes never reach the fleet.
+    announced: u64,
 }
 
 impl Inventory {
@@ -49,6 +51,7 @@ impl Inventory {
             changed_at: 0,
             meds: Vec::new(),
             last_at: 0,
+            announced: 0,
         }
     }
 
@@ -265,6 +268,7 @@ impl Fleet {
     ) -> Result<(), String> {
         let mut inventory = self.peers[peer as usize].lock().unwrap();
         inventory.last_at = at;
+        inventory.announced += nlri.v4_ann.len() as u64;
         if eor {
             let seen = inventory.counts[1] + inventory.counts[2];
             if inventory.eor || seen != inventory.eor_target {

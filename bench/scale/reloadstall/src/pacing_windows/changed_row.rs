@@ -7,12 +7,12 @@
 //!
 //! Each reload is graded over the first [`WINDOW_PROBES`] probes sent from its
 //! SIGHUP. Inside that window the harness does the same work on both arms: a
-//! fixed number of `/metrics` scrapes. It reads everything else after the window.
+//! fixed schedule of `/metrics` reads. It reads everything else after the window.
 use super::*;
 
 const WINDOW_PROBES: usize = 500;
-/// One scrape each time this many more window probes have been sent.
-const SCRAPE_EVERY: usize = 25;
+/// One `/metrics` read each time this many more window probes have been sent.
+const READ_EVERY: usize = 25;
 const FIRST_MED: u32 = 1_000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -165,6 +165,55 @@ impl Fleet {
         let newest = |peer: &Mutex<Inventory>| peer.lock().unwrap().last_at;
         self.peers.iter().map(newest).max().unwrap_or_default()
     }
+
+    /// Every row announced to any receiver so far, including repeats.
+    fn announced_rows(&self) -> u64 {
+        let rows = |peer: &Mutex<Inventory>| peer.lock().unwrap().announced;
+        self.peers.iter().map(rows).sum()
+    }
+
+    fn quiet_since(&self, settled: u64, place: &str) -> Result<(), String> {
+        if self.last_update() == settled {
+            Ok(())
+        } else {
+            Err(format!("fleet UPDATE outside a window {place}"))
+        }
+    }
+}
+
+/// Everything that must happen before SIGHUP, in order. Returns the window's
+/// start and how many announced rows the receivers had decoded by then.
+fn start_reload(
+    ctx: &Ctx,
+    fleet: &Fleet,
+    name: &str,
+    (round, generation): (u32, u32),
+    settled: u64,
+    sighup: impl FnOnce() -> std::io::Result<()>,
+) -> Result<(u64, u64), String> {
+    fleet.quiet_since(settled, &format!("before {name}"))?;
+    fleet.round.store(round, Ordering::Relaxed);
+    fleet.generation.store(generation, Ordering::Relaxed);
+    let announced = fleet.announced_rows();
+    let start = now_us(ctx);
+    sighup().map_err(|e| e.to_string())?;
+    Ok((start, announced))
+}
+
+/// Make every scheduled read, even a late one. Return each with when its probe
+/// was sent and when the read finished, so the checker can refuse late ones.
+async fn scheduled_reads<T>(
+    ctx: &Ctx,
+    start: u64,
+    read: impl AsyncFn() -> Result<T, String>,
+) -> Result<Vec<([u64; 2], T)>, String> {
+    let mut reads = Vec::new();
+    for mark in (READ_EVERY..WINDOW_PROBES).step_by(READ_EVERY) {
+        let (_, _, sent) = update_wait::window(ctx, start, mark).await?;
+        let value = read().await?;
+        reads.push(([sent, now_us(ctx)], value));
+    }
+    Ok(reads)
 }
 
 /// Every session state change the daemon has counted, over all peers.
@@ -271,32 +320,30 @@ pub(super) async fn run(
     ] {
         std::fs::copy(path, policies[0]).map_err(|e| e.to_string())?;
         let log = TerminalLog::open(ctx, fleet)?.ok_or("missing daemon log")?;
-        if fleet.last_update() != settled {
-            return Err(format!("fleet UPDATE outside a window before {name}"));
-        }
-        fleet.round.store(round, Ordering::Relaxed);
-        fleet.generation.store(generation, Ordering::Relaxed);
-        let start = now_us(ctx);
-        // SAFETY: main requires the supplied positive, native daemon PID.
-        if unsafe { libc::kill(pid, libc::SIGHUP) } != 0 {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
+        let next = (round, generation);
+        let (start, announced_before) = start_reload(ctx, fleet, name, next, settled, || {
+            // SAFETY: main requires the supplied positive, native daemon PID.
+            match unsafe { libc::kill(pid, libc::SIGHUP) } {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        })?;
+        let reads = scheduled_reads(ctx, start, async || counters(metrics, None).await).await?;
+        let (first, last, window_end) = update_wait::window(ctx, start, WINDOW_PROBES).await?;
+        // Rows decoded from here to the next SIGHUP are outside both windows.
+        let announced_after = fleet.announced_rows();
+        update_wait::bracket(ctx).await?;
         let mut applied = None;
-        let mut scrapes = 0;
-        for mark in (SCRAPE_EVERY..WINDOW_PROBES).step_by(SCRAPE_EVERY) {
-            update_wait::window(ctx, start, mark).await?;
-            let now = counters(metrics, None).await?;
-            scrapes += 1;
+        for ([_, finished], now) in &reads {
             let turns = now.eor_turns.checked_sub(before.eor_turns);
             if applied.is_none()
                 && turns == Some(u64::from(n))
                 && reload_applied(before.sighup, now.sighup)?
             {
-                applied = Some(now_us(ctx));
+                applied = Some(*finished);
             }
         }
-        let (first, last, window_end) = update_wait::window(ctx, start, WINDOW_PROBES).await?;
-        update_wait::bracket(ctx).await?;
+        let read_times: Vec<_> = reads.iter().map(|(times, _)| times).collect();
 
         // Everything below is outside the window. Waiting here never extends it:
         // late work is recorded with its own time, and the run stops.
@@ -314,7 +361,7 @@ pub(super) async fn run(
             .collect();
         settled = fleet.last_update();
         println!(
-            "changed_row_reload {{\"phase\":\"{name}\",\"start_us\":{start},\"window_end_us\":{window_end},\"probes\":{WINDOW_PROBES},\"first_seq\":{first},\"last_seq\":{last},\"scrapes\":{scrapes},\"applied_us\":{},\"wire_end_us\":{settled},\"receivers\":{n},\"expected_rows\":{expected},\"wire_rows\":{wire_rows},\"first_row_meds\":{{{}}},\"refresh_requests\":{requests},\"refresh_replies\":{replied},\"reply_rows\":{rows},\"reply_messages\":{messages},\"reply_markers\":{markers},\"reply_bytes\":{bytes},\"rib_eor_turns\":{},\"sighup_applied\":{},\"established\":{established},\"session_transitions\":{},\"fallbacks\":{},\"transitions\":{},\"groups_before\":{:?},\"groups_after\":{:?}}}",
+            "changed_row_reload {{\"phase\":\"{name}\",\"start_us\":{start},\"window_end_us\":{window_end},\"probes\":{WINDOW_PROBES},\"first_seq\":{first},\"last_seq\":{last},\"metrics_reads\":{read_times:?},\"announced_before\":{announced_before},\"announced_after\":{announced_after},\"applied_us\":{},\"wire_end_us\":{settled},\"receivers\":{n},\"expected_rows\":{expected},\"wire_rows\":{wire_rows},\"first_row_meds\":{{{}}},\"refresh_requests\":{requests},\"refresh_replies\":{replied},\"reply_rows\":{rows},\"reply_messages\":{messages},\"reply_markers\":{markers},\"reply_bytes\":{bytes},\"rib_eor_turns\":{},\"sighup_applied\":{},\"established\":{established},\"session_transitions\":{},\"fallbacks\":{},\"transitions\":{},\"groups_before\":{:?},\"groups_after\":{:?}}}",
             applied.map_or_else(|| "null".to_owned(), |at| at.to_string()),
             meds.join(","),
             after.eor_turns.checked_sub(before.eor_turns).ok_or("EoR counter decreased")?,
@@ -333,12 +380,11 @@ pub(super) async fn run(
     }
 
     update_wait::bracket(ctx).await?;
-    if fleet.last_update() != settled {
-        return Err("fleet UPDATE outside a window after reload_a".into());
-    }
+    fleet.quiet_since(settled, "after reload_a")?;
+    let announced_end = fleet.announced_rows();
     update_wait::finish(ctx, probe).await;
     println!(
-        "changed_row_lifetime {{\"start_unix_us\":{start_unix_us},\"end_unix_us\":{}}}",
+        "changed_row_lifetime {{\"start_unix_us\":{start_unix_us},\"end_unix_us\":{},\"announced_end\":{announced_end}}}",
         wall_us()
     );
     close_fleet(slots).await;
@@ -591,6 +637,216 @@ mod tests {
                 assert!(!f.meds_current(peer, &inventory));
             }
         }
+    }
+
+    /// Four established clients. Two rows per producer, except three for the first.
+    fn small_fleet(arm: Arm) -> Arc<Ctx> {
+        let mut ctx = crate::tests::finish_test_ctx();
+        let inner = Arc::get_mut(&mut ctx).unwrap();
+        inner.n_peers = 4;
+        inner.wait_probe = Some(update_wait::WaitProbe::new(4));
+        inner.pacing = Some(fleet(arm, 4, 8, 0));
+        for observer in &ctx.obs {
+            observer.established.store(true, Ordering::Relaxed);
+        }
+        ctx
+    }
+
+    fn announce(f: &Fleet, peer: u32, source: u32, first: bool, community: u32, med: u32, at: u64) {
+        let (start, len) = f.slice(source);
+        let (keys, extra) = if first {
+            (start..start + 1, Some(PathAttribute::Med(med)))
+        } else {
+            (start + 1..start + len, None)
+        };
+        let mut attrs =
+            rs_fixture_attrs(source, PathAttribute::Communities(vec![community])).to_vec();
+        attrs.extend(extra);
+        let nlri = UnicastNlri {
+            v4_ann: keys.map(base_prefix).collect(),
+            ..Default::default()
+        };
+        f.observe(peer, &nlri, &attrs, false, at).unwrap();
+    }
+
+    /// Send every receiver every other producer's rows.
+    fn announce_table(f: &Fleet, community: u32, med: u32, at: u64) {
+        for peer in 0..4 {
+            for source in (0..3).filter(|&source| source != peer) {
+                announce(f, peer, source, true, community, med, at);
+                announce(f, peer, source, false, community, med, at);
+            }
+        }
+    }
+
+    async fn ready_now(ctx: &Ctx) -> Option<(u64, u64)> {
+        // The first check runs on the first poll, so a ready fleet never waits.
+        tokio::time::timeout(Duration::from_millis(20), ready(ctx, 0..4))
+            .await
+            .ok()
+            .map(Result::unwrap)
+    }
+
+    #[tokio::test]
+    async fn ready_waits_for_the_new_meds_after_the_new_table() {
+        for (arm, med) in [(Arm::Same, 1_000), (Arm::Changed, 1_001)] {
+            let ctx = small_fleet(arm);
+            let f = ctx.pacing.as_ref().unwrap();
+            for peer in 0..4 {
+                f.observe(peer, &UnicastNlri::default(), &[], true, 1)
+                    .unwrap();
+            }
+            assert_eq!(ready_now(&ctx).await, None, "no rows yet");
+            announce_table(f, COMMUNITY_GEN_A, 1_000, 2);
+            assert_eq!(ready_now(&ctx).await, Some((24, 2)));
+
+            f.round.store(1, Ordering::Relaxed);
+            f.generation.store(2, Ordering::Relaxed);
+            announce_table(f, COMMUNITY_GEN_B, 1_000, 3);
+            let early = (arm == Arm::Same).then_some((24, 3));
+            assert_eq!(ready_now(&ctx).await, early, "{arm:?}: new table, old MEDs");
+            announce_table(f, COMMUNITY_GEN_B, med, 4);
+            let end = if arm == Arm::Same { 3 } else { 4 };
+            assert_eq!(ready_now(&ctx).await, Some((24, end)));
+        }
+    }
+
+    #[test]
+    fn a_reload_is_set_up_counted_and_stamped_before_sighup() {
+        let ctx = small_fleet(Arm::Changed);
+        let f = ctx.pacing.as_ref().unwrap();
+        announce(f, 3, 0, true, COMMUNITY_GEN_A, 1_000, 5);
+        let mut signaled = None;
+        let next = (1, 2);
+        let (start, announced) = start_reload(&ctx, f, "reload_b", next, 5, || {
+            let at = now_us(&ctx);
+            let round = f.round.load(Ordering::Relaxed);
+            let generation = f.generation.load(Ordering::Relaxed);
+            signaled = Some((at, round, generation));
+            // A row that arrives as soon as SIGHUP is sent belongs to the window.
+            announce(f, 3, 0, true, COMMUNITY_GEN_B, 1_000, 9);
+            std::thread::sleep(Duration::from_millis(2));
+            Ok(())
+        })
+        .unwrap();
+        let (at, round, generation) = signaled.unwrap();
+        assert_eq!(
+            (round, generation),
+            next,
+            "set the round and generation first"
+        );
+        assert!(start <= at, "stamp the start before SIGHUP");
+        assert_eq!(announced, 1, "count the rows before SIGHUP");
+        assert_eq!(f.announced_rows(), 2);
+
+        // A failed signal isn't a reload.
+        let failed = || Err(std::io::Error::other("no such process"));
+        assert!(start_reload(&ctx, f, "reload_a", (2, 1), 9, failed).is_err());
+    }
+
+    #[test]
+    fn a_fleet_update_before_sighup_stops_the_reload() {
+        let ctx = small_fleet(Arm::Same);
+        let f = ctx.pacing.as_ref().unwrap();
+        announce(f, 3, 0, true, COMMUNITY_GEN_A, 1_000, 5);
+        // This repeat changes nothing except when the last UPDATE arrived.
+        announce(f, 3, 0, true, COMMUNITY_GEN_A, 1_000, 6);
+        let signal = || panic!("sent SIGHUP after a late UPDATE");
+        assert_eq!(
+            start_reload(&ctx, f, "reload_a", (2, 1), 5, signal),
+            Err("fleet UPDATE outside a window before reload_a".into())
+        );
+        assert_eq!(f.round.load(Ordering::Relaxed), 0);
+        assert!(f.quiet_since(5, "").is_err());
+        assert_eq!(f.quiet_since(6, ""), Ok(()));
+    }
+
+    #[test]
+    fn repeated_rows_are_counted_though_the_inventory_stays_the_same() {
+        for arm in [Arm::Same, Arm::Changed] {
+            let f = fleet(arm, 4, 8, 0);
+            announce_table(&f, COMMUNITY_GEN_A, 1_000, 2);
+            assert_eq!(f.announced_rows(), 24);
+            let state = |f: &Fleet| {
+                let inventory = f.peers[3].lock().unwrap();
+                (
+                    inventory.counts,
+                    inventory.meds.clone(),
+                    inventory.changed_at,
+                )
+            };
+            let before = state(&f);
+            announce(&f, 3, 0, true, COMMUNITY_GEN_A, 1_000, 3);
+            assert_eq!(f.announced_rows(), 25, "a repeated first row");
+            announce(&f, 3, 0, false, COMMUNITY_GEN_A, 1_000, 4);
+            assert_eq!(f.announced_rows(), 27, "two repeated ordinary rows");
+            assert_eq!(state(&f), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_reader_counts_repeats_but_not_probes_or_markers() {
+        let ctx = small_fleet(Arm::Same);
+        let f = ctx.pacing.as_ref().unwrap();
+        let (client, mut server) = crate::tests::finish_test_connection().await;
+        let stub = start_stub(Arc::clone(&ctx), 3, client, false);
+        let generation = PathAttribute::Communities(vec![COMMUNITY_GEN_A]);
+        let rows = rs_fixture_attrs(0, generation);
+        let mut first = rows.to_vec();
+        first.push(PathAttribute::Med(1_000));
+        let mut probe = base_attrs(4);
+        probe.push(PathAttribute::Med(1));
+        let update =
+            |attrs: &[_], keys: &[_]| announce_msgs_packed(attrs, keys, 900, false).remove(0);
+        for message in [
+            withdraw_msg(&[]),
+            update(&first, &[base_prefix(0)]),
+            update(&first, &[base_prefix(0)]),
+            update(&probe, &[update_wait::prefix()]),
+            update(&rows, &[base_prefix(1), base_prefix(2)]),
+        ] {
+            let bytes = encode_message(&message).unwrap();
+            server.write_all(&bytes).await.unwrap();
+        }
+        // The last UPDATE proves that the reader is past the probe and the marker.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while f.peers[3].lock().unwrap().counts[1] != 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(f.announced_rows(), 4);
+        stub.reader.abort();
+        stub.writer.abort();
+    }
+
+    #[tokio::test]
+    async fn every_read_runs_and_records_its_probe_and_when_it_finished() {
+        let ctx = small_fleet(Arm::Same);
+        let probe = ctx.wait_probe.as_ref().unwrap();
+        // All 500 probes have been sent, so every read is late.
+        for i in 0..500 {
+            probe.sent(i * 20_000);
+        }
+        let finished = Mutex::new(Vec::new());
+        let reads = scheduled_reads(&ctx, 0, async || {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            let mut finished = finished.lock().unwrap();
+            finished.push(now_us(&ctx));
+            Ok(finished.len())
+        })
+        .await
+        .unwrap();
+        let finished = finished.into_inner().unwrap();
+        assert_eq!(reads.len(), 19);
+        for (i, ([sent, at], count)) in reads.into_iter().enumerate() {
+            assert_eq!(sent, (25 * (i as u64 + 1) - 1) * 20_000, "wrong probe");
+            assert_eq!(count, i + 1, "a read was skipped");
+            assert!(at >= finished[i], "stamped before the read finished");
+        }
+        let failed = scheduled_reads(&ctx, 0, async || Err::<(), _>("refused".into())).await;
+        assert_eq!(failed.err(), Some("refused".to_owned()));
     }
 
     #[test]

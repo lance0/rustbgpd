@@ -232,6 +232,16 @@ check_changed_row_leg() {
         echo 'changed-row legs need exactly the native rustbgpd cell and RELOADS=2, with no pacing windows, denial, flap, joiner, bulk or query load' >&2
         return 1
     fi
+    # The daemon would inherit these, and the recorded inputs don't include them.
+    local name
+    while read -r name; do
+        case $name in
+            RUSTBGPD_WORKER_THREADS | RUST_LOG | MALLOC_CONF | _RJEM_MALLOC_CONF | RUSTBGPD_BENCH_*)
+                echo "changed-row legs refuse $name, even if it's empty; unset it" >&2
+                return 1
+                ;;
+        esac
+    done < <(compgen -e)
     if [ -e "$ART" ] || [ -L "$ART" ]; then
         echo 'changed-row legs need a new ARTIFACTS_DIR; earlier legs are kept' >&2
         return 1

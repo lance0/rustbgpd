@@ -1,6 +1,7 @@
 import contextlib
 import copy
 from datetime import datetime, timedelta, timezone
+import inspect
 import io
 import json
 import os
@@ -21,6 +22,7 @@ EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 OFFSET = 1_000_000_000_000  # Unix time of each leg's monotonic zero, plus 100 s per leg.
 STARTS = (1_010_000, 12_010_000)  # SIGHUPs, between two probes.
 ENDS = (11_000_000, 22_000_000)  # Each window's 500th send.
+TABLE = 279_879_600  # One full table for every receiver.
 
 
 def event(stamp, message, **fields):
@@ -28,14 +30,26 @@ def event(stamp, message, **fields):
     return dict(timestamp=when.isoformat(), fields=dict(message=message, **fields))
 
 
+def window_fields(sends, start):
+    """What the harness records for the 500 probes sent from `start`."""
+    first = next(i for i, sent in enumerate(sends) if sent >= start)
+    marks = [sends[first + mark - 1] for mark in range(25, 500, 25)]
+    return dict(window_end_us=sends[first + 499], first_seq=first + 1, last_seq=first + 500,
+                metrics_reads=[[sent, sent + 100_000] for sent in marks])
+
+
 def reload_record(number, arm):
-    start, end = STARTS[number], ENDS[number]
+    start = STARTS[number]
     med = 1_000 + (number + 1) * (arm == "X")
+    # Each X reload also sends every receiver the changed first rows.
+    rows = TABLE + 488_601 * (arm == "X")
+    window = window_fields([i * 20_000 for i in range(1_200)], start)
     return dict(
-        phase=checker.RELOADS[number], start_us=start, window_end_us=end, probes=500,
-        first_seq=start // 20_000 + 2, last_seq=end // 20_000 + 1, scrapes=19,
+        phase=checker.RELOADS[number], start_us=start, window_end_us=window["window_end_us"], probes=500,
+        first_seq=window["first_seq"], last_seq=window["last_seq"], metrics_reads=window["metrics_reads"],
+        announced_before=TABLE + number * rows, announced_after=TABLE + (number + 1) * rows,
         applied_us=start + 900_000, wire_end_us=start + 800_000, receivers=700,
-        expected_rows=279_879_600, wire_rows=279_879_600, first_row_meds={str(med): 488_601},
+        expected_rows=TABLE, wire_rows=TABLE, first_row_meds={str(med): 488_601},
         refresh_requests=700, refresh_replies=700, reply_rows=400_400, reply_messages=2_320,
         reply_markers=700, reply_bytes=1_692_253, rib_eor_turns=700, sighup_applied=1,
         established=700, session_transitions=0,
@@ -107,7 +121,8 @@ def write_leg(root, index):
     records += [("sample", sample) for sample in samples]
     records += [("summary", dict(source=700, witness=701, sent=1_200, arrived=1_200, unarrived=0, invalid=0,
                                  coalesced=0, interval_ms=20, witness_other_updates=0)),
-                ("lifetime", dict(start_unix_us=offset - 500_000, end_unix_us=offset + 24_500_000))]
+                ("lifetime", dict(start_unix_us=offset - 500_000, end_unix_us=offset + 24_500_000,
+                                 announced_end=reload_record(1, arm)["announced_after"]))]
     write_log(cell, [(f"changed_row_{kind}", record) for kind, record in records])
     (cell / "daemon.log").write_text("".join(json.dumps(line) + "\n" for line in daemon))
 
@@ -158,6 +173,29 @@ class ChangedRowCampaign(unittest.TestCase):
     def set(self, leg, kind, index=0, **fields):
         def change(records):
             [r for label, r in records if label == f"changed_row_{kind}"][index].update(fields)
+        self.edit_log(leg, change)
+
+    def decode_extra(self, leg, first, rows=1):
+        """Decode extra rows just before this reading, so every later reading includes them."""
+        def change(records):
+            reloads = [r for label, r in records if label == "changed_row_reload"]
+            end = next(r for label, r in records if label == "changed_row_lifetime")
+            readings = [(record, key) for record in reloads for key in ("announced_before", "announced_after")]
+            readings.append((end, "announced_end"))
+            for record, key in readings[first:]:
+                record[key] += rows
+        self.edit_log(leg, change)
+
+    def delay_probes(self, leg, seq, by):
+        """Send this probe and all later ones late, then record what the harness would."""
+        def change(records):
+            samples = [r for label, r in records if label == "changed_row_sample"]
+            for sample in samples[seq - 1:]:
+                sample["sent_us"] += by
+                sample["arrived_us"] += by
+            for label, record in records:
+                if label == "changed_row_reload":
+                    record.update(window_fields([s["sent_us"] for s in samples], record["start_us"]))
         self.edit_log(leg, change)
 
     def edit_daemon(self, leg, change):
@@ -223,9 +261,19 @@ class ChangedRowCampaign(unittest.TestCase):
                 self.assertEqual((first["result"], second["result"]), (expected, "UNDECIDED"))
                 self.assertEqual(first["ranges"]["X"], [min(waits[1:3]) * 1_000, max(waits[1:3]) * 1_000])
                 self.assertEqual(second["ranges"], {"S": [2_000, 2_000], "X": [2_000, 2_000]})
+                self.assertIn("can include observer load", result["limits"])
+                self.assertIn("only mean the ranges don't overlap, even if the gap is only 1 microsecond",
+                              result["limits"])
                 for word in ("verdict", "PASS", "FAIL"):
                     self.assertNotIn(word, json.dumps(result))
                 self.reset()
+
+    def test_ranges_one_microsecond_apart_do_not_overlap(self):
+        for leg, wait in enumerate((20_000, 20_001, 20_002, 19_000), 1):
+            self.slow(leg, 0, wait)
+        result = self.main()[1]["comparisons"]["reload_b"]
+        self.assertEqual((result["ranges"], result["result"]),
+                         ({"S": [19_000, 20_000], "X": [20_001, 20_002]}, "X_ABOVE_S"))
 
     def test_waits_are_placed_after_sighup_and_commit(self):
         # Commit is 210 ms after SIGHUP. This probe leaves 410 ms after SIGHUP.
@@ -290,9 +338,6 @@ class ChangedRowCampaign(unittest.TestCase):
             for step in (-1, 1):
                 self.set(2, "reload", 1, **{key: checker.REPLY_LOAD[key] + step})
                 self.invalid(f"reload_a: wrong load: {key}")
-        for scrapes in (18, 20):
-            self.set(1, "reload", scrapes=scrapes)
-            self.invalid("wrong load: scrapes")
         for key, value in checker.INITIAL.items():
             self.set(3, "shape", **{key: value + 1})
             self.invalid(f"wrong initial load: {key}")
@@ -301,18 +346,96 @@ class ChangedRowCampaign(unittest.TestCase):
             self.invalid(f"wrong shape: {key}")
 
     def test_rule_load_needs_a_steady_probe_rate(self):
-        def skip(records):
-            # Two missed ticks inside the first window, with the same 500 probes.
-            for label, record in records:
-                if label == "changed_row_sample" and record["seq"] >= 100:
-                    record["sent_us"] += 40_000
-                    record["arrived_us"] += 40_000
-            first = next(r for label, r in records if label == "changed_row_reload")
-            first["window_end_us"] += 40_000
-            second = [r for label, r in records if label == "changed_row_reload"][1]
-            second.update(first_seq=second["first_seq"] - 2, last_seq=second["last_seq"] - 2)
-        self.edit_log(1, skip)
+        # Two missed ticks inside the first window, with the same 500 probes.
+        self.delay_probes(1, 100, 40_000)
         self.invalid("reload_b: probe source missed the 40 ms cadence guard")
+
+    def edge_gap(self, edge):
+        """A gap over 40 ms at one edge of the first window. Exactly 40 ms is allowed."""
+        good = reload_record(0, "S")
+        seq = good["first_seq"] if edge == "before" else good["last_seq"] + 1
+        self.delay_probes(1, seq, 20_001)
+        self.invalid("reload_b: probe source missed the 40 ms cadence guard")
+        self.delay_probes(1, seq, 20_000)
+        reload = checker.report(self.root)["legs"][0]["reloads"]["reload_b"]
+        self.assertEqual((reload["max_send_gap_us"], reload["probes"]), (40_000, 500))
+
+    def test_rule_probe_rate_before_the_first_graded_probe(self):
+        self.edge_gap("before")
+
+    def test_rule_probe_rate_after_probe_500(self):
+        self.edge_gap("after")
+
+    def test_a_probe_sent_in_the_same_microsecond_as_sighup_is_graded(self):
+        first = STARTS[0] + 10_000
+        self.set(1, "reload", start_us=first)
+        reload = checker.report(self.root)["legs"][0]["reloads"]["reload_b"]
+        self.assertEqual((reload["start_us"], reload["window_end_us"], reload["probes"]), (first, ENDS[0], 500))
+        # One microsecond later, it isn't. The recorded window is then wrong.
+        self.set(1, "reload", start_us=first + 1)
+        self.invalid("reload_b: wrong grading window")
+
+    def read_at(self, leg, index, finished=None, sent=None):
+        def change(records):
+            read = next(r for label, r in records if label == "changed_row_reload")["metrics_reads"][index]
+            read[:] = [read[0] if sent is None else sent, read[1] if finished is None else finished]
+        self.edit_log(leg, change)
+
+    def test_rule_metrics_reads_finish_on_time(self):
+        reads = reload_record(0, "X")["metrics_reads"]
+        # A middle read must finish before the next mark, and the last before probe 500.
+        for index, limit in ((9, reads[10][0]), (18, ENDS[0])):
+            for finished in (limit, limit + 1, ENDS[0] + 1):
+                self.read_at(2, index, finished=finished)
+                self.invalid(f"reload_b: metrics read for .* not before {limit}")
+            self.read_at(2, index, finished=limit - 1)
+            self.assertEqual(checker.report(self.root)["status"], "REPORT_ONLY")
+            self.reset()
+        # A read can't finish before its own probe is sent.
+        self.read_at(2, 9, finished=reads[9][0] - 1)
+        self.invalid("reload_b: metrics read for")
+
+    def test_rule_metrics_reads_follow_the_right_probes(self):
+        sent = reload_record(0, "X")["metrics_reads"][9][0]
+        for wrong in (sent - 20_000, sent + 1, sent + 20_000):
+            self.read_at(2, 9, sent=wrong)
+            self.invalid("reload_b: metrics read at the wrong probe")
+
+    def test_rule_metrics_reads_are_19_integer_pairs(self):
+        reads = reload_record(0, "X")["metrics_reads"]
+        for wrong in (reads[:-1], reads + [reads[-1]], [], {}, [read + [1] for read in reads],
+                      [[sent, float(at)] for sent, at in reads], [[sent, None] for sent, at in reads], [1] * 19):
+            self.set(2, "reload", metrics_reads=wrong)
+            self.invalid("reload_b: wrong metrics reads")
+
+    def test_rule_s_reloads_decode_exactly_one_table(self):
+        # An extra or missing row in either S window, though every other reading agrees.
+        for leg in (1, 4):
+            for first, phase in ((1, "reload_b"), (3, "reload_a")):
+                for rows in (1, -1):
+                    self.decode_extra(leg, first, rows)
+                    self.invalid(f"{phase}: S receivers decoded {TABLE + rows} announced rows, expected {TABLE}")
+
+    def test_rule_no_rows_decoded_between_the_windows(self):
+        for leg in (1, 2):
+            self.decode_extra(leg, 2)
+            self.invalid("receivers decoded fleet rows between the windows")
+
+    def test_rule_no_rows_decoded_after_the_last_window(self):
+        for leg in (1, 2):
+            self.decode_extra(leg, 4)
+            self.invalid("receivers decoded fleet rows after the last window")
+
+    def test_x_rows_are_reported_without_a_required_total(self):
+        self.decode_extra(2, 1)
+        result = checker.report(self.root)
+        rows = [[reload["announced_rows"] for reload in leg["reloads"].values()] for leg in result["legs"]]
+        changed = TABLE + 488_601
+        self.assertEqual(rows, [[TABLE] * 2, [changed + 1, changed], [changed] * 2, [TABLE] * 2])
+        # The running count still can't go down.
+        self.set(3, "reload", announced_after=TABLE - 1)
+        self.set(3, "reload", 1, announced_before=TABLE - 1)
+        self.invalid("reload_b: invalid announced_after")
 
     def test_rule_probe_count(self):
         for probes in (499, 501):
@@ -344,7 +467,9 @@ class ChangedRowCampaign(unittest.TestCase):
             self.invalid("reload_b: wrong grading window")
         # A second window that starts 50 ms early is consistent in every other way.
         early = ENDS[0] - 50_000
-        self.set(1, "reload", 1, start_us=early, first_seq=549, last_seq=1_048, window_end_us=20_940_000)
+        second = window_fields([i * 20_000 for i in range(1_200)], early)
+        self.assertEqual((second["first_seq"], second["window_end_us"]), (549, 20_940_000))
+        self.set(1, "reload", 1, start_us=early, **second)
         self.set(1, "retirement", 1, before=[early - 10, OFFSET + early - 10, early - 10])
         self.invalid("overlapping windows")
 
@@ -381,8 +506,7 @@ class ChangedRowCampaign(unittest.TestCase):
             self.invalid("daemon reload work outside both windows")
 
     def test_rule_inventories(self):
-        rows = 279_879_600
-        for fields in (dict(wire_rows=rows - 1), dict(expected_rows=rows - 1, wire_rows=rows - 1),
+        for fields in (dict(wire_rows=TABLE - 1), dict(expected_rows=TABLE - 1, wire_rows=TABLE - 1),
                        dict(receivers=699)):
             self.set(4, "reload", 1, **fields)
             self.invalid("reload_a: wrong inventory")
@@ -397,6 +521,11 @@ class ChangedRowCampaign(unittest.TestCase):
                 (3, 0, {"1001": 488_600}), (3, 0, {})):
             self.set(leg, "reload", number, first_row_meds=meds)
             self.invalid("wrong first-row MEDs")
+
+    def test_rule_med_count_is_an_integer(self):
+        for count in (488_601.0, "488601", True, None):
+            self.set(3, "reload", first_row_meds={"1001": count})
+            self.invalid("reload_b: invalid 1001")
 
     def test_rule_exact_replies_rows_and_markers(self):
         for key, value in checker.REPLIES.items():
@@ -469,14 +598,11 @@ class ChangedRowCampaign(unittest.TestCase):
                      "reloadstall.log", "daemon.log", *(f"scenario/{name}" for name in checker.CONFIG)):
             with self.subTest(name=name):
                 (self.cell(4) / name).unlink()
-                # The shared provenance checker reads its own file.
-                error = "CalledProcessError" if name == "provenance.json" else "FileNotFoundError"
-                self.invalid(f"changed-row-4-S: {error}")
+                self.invalid("changed-row-4-S: FileNotFoundError")
 
     def test_rule_missing_records(self):
         reasons = dict(changed_row_reload="missing, duplicate or unordered reload",
                        changed_row_retirement="missing, duplicate or unordered reload",
-                       changed_row_lifetime="missing or duplicate pacing_lifetime",
                        changed_row_sample="incomplete raw train")
         for label in sorted(checker.LABELS):
             for copies in (0, 2):
@@ -486,6 +612,63 @@ class ChangedRowCampaign(unittest.TestCase):
                 with self.subTest(label=label, copies=copies):
                     self.edit_log(1, change)
                     self.invalid(reasons.get(label, f"missing or duplicate {label}"))
+
+    def duplicate_key(self, name, key, start=""):
+        """Repeat one key with the same value, so only a duplicate check can refuse it."""
+        path = self.cell(2) / name
+        lines = path.read_text().splitlines(keepends=True)
+        index = next(i for i, line in enumerate(lines) if line.startswith(start) and f'"{key}": ' in line)
+        # These are all plain strings or integers, so each ends at the next comma or brace.
+        pair, = set(re.findall(rf'"{key}": [^,}}]+', lines[index]))
+        lines[index] = lines[index].replace(pair, f"{pair}, {pair}", 1)
+        path.write_text("".join(lines))
+        self.invalid("changed-row-2-X: ValueError: duplicate JSON key")
+
+    def test_rule_duplicate_keys_in_harness_records(self):
+        for kind, key in (("shape", "arm"), ("pair", "eor"), ("reload", "start_us"), ("retirement", "phase"),
+                          ("sample", "seq"), ("summary", "sent"), ("lifetime", "announced_end")):
+            with self.subTest(kind=kind):
+                self.duplicate_key("reloadstall.log", key, start=f"changed_row_{kind} ")
+
+    def test_rule_duplicate_keys_in_nested_counts(self):
+        path = self.cell(2) / "reloadstall.log"
+        text = path.read_text()
+        self.assertEqual(text.count('{"1001": 488601}'), 1)
+        path.write_text(text.replace('{"1001": 488601}', '{"1001": 1, "1001": 488601}'))
+        self.invalid("changed-row-2-X: ValueError: duplicate JSON key")
+
+    def test_rule_duplicate_keys_in_provenance(self):
+        self.duplicate_key("provenance.json", "commit")
+
+    def test_rule_duplicate_keys_in_the_compiler_watch(self):
+        self.duplicate_key("compiler-watch.json", "observed")
+
+    def test_rule_duplicate_keys_in_daemon_events(self):
+        for message in (pacing.REGISTER, pacing.DISPOSITION):
+            path = self.cell(2) / "daemon.log"
+            text = path.read_text()
+            pair = f'"message": "{message}"'
+            path.write_text(text.replace(pair, f"{pair}, {pair}", 1))
+            self.invalid("changed-row-2-X: ValueError: duplicate JSON key")
+        # The checker doesn't parse other lines, so they can't invalidate a leg.
+        with (self.cell(2) / "daemon.log").open("a") as handle:
+            handle.write('{"a": 1, "a": 2}\nnot JSON\n')
+        self.assertEqual(checker.report(self.root)["status"], "REPORT_ONLY")
+        # Keep the early check on the same lines as the shared parser.
+        line = 'if "policy " not in line and "settlement " not in line:'
+        for parser in (checker.check_shared_json, pacing.retirement_events):
+            self.assertIn(line, inspect.getsource(parser))
+
+    def test_rule_clean_source(self):
+        for dirty in (True, None, 0, "false"):
+            with self.subTest(dirty=dirty):
+                # All four legs agree, so the matching-hash rule can't refuse it.
+                for leg in range(1, 5):
+                    self.edit_json(leg, "provenance.json", lambda p, dirty=dirty: p["git"].update(dirty=dirty))
+                self.invalid("changed-row-1-S: ValueError: source tree wasn't recorded as clean")
+        for leg in range(1, 5):
+            self.edit_json(leg, "provenance.json", lambda p: p["git"].pop("dirty"))
+        self.invalid("changed-row-1-S: ValueError: source tree wasn't recorded as clean")
 
     def test_rule_missing_or_null_fields(self):
         for kind in ("shape", "pair", "reload", "retirement", "summary", "lifetime"):
@@ -573,17 +756,60 @@ class ChangedRowCampaign(unittest.TestCase):
         self.invalid("KeyError: 'RELOADSTALL_CHANGED_ROW'")
 
     def test_refuses_extra_missing_or_pooled_legs(self):
+        reason = "expected only the real folders .*changed-row-4-S.* in root"
         for name in ("changed-row-5-S", "on", "artifacts"):
             (self.root / name).mkdir()
-            self.invalid("expected exactly the four leg folders")
+            self.invalid(reason)
         shutil.rmtree(self.root / "changed-row-4-S")
-        self.invalid("expected exactly the four leg folders")
+        self.invalid(reason)
         (self.root / "changed-row-4-S").rename(self.root / "changed-row-4-X")
-        self.invalid("expected exactly the four leg folders")
-        # A copy of the first S leg isn't a second leg.
+        self.invalid(reason)
+
+    def test_a_copied_leg_is_not_a_second_leg(self):
         shutil.rmtree(self.root / "changed-row-4-S")
         shutil.copytree(self.root / "changed-row-1-S", self.root / "changed-row-4-S")
         self.invalid("legs ran out of S, X, X, S order")
+
+    def test_refuses_files_and_links_in_the_root(self):
+        reason = "expected only the real folders .*changed-row-4-S.* in root"
+        for name in ("notes.txt", "INVALID", ".hidden"):
+            (self.root / name).touch()
+            self.invalid(reason)
+        leg = self.root / "changed-row-3-X"
+        shutil.rmtree(leg)
+        leg.touch()
+        self.invalid(reason)
+        (self.root / "link").symlink_to(self.good)
+        self.invalid(reason)
+
+    def test_refuses_a_linked_leg(self):
+        leg = self.root / "changed-row-3-X"
+        shutil.rmtree(leg)
+        leg.symlink_to(self.good / "changed-row-3-X")
+        self.invalid("expected only the real folders .* in root")
+
+    def test_refuses_anything_beside_the_cell_folder(self):
+        reason = r"expected only the real folders \['rustbgpd'\] in changed-row-2-X"
+        leg = self.root / "changed-row-2-X"
+        for name in ("bird", "openbgpd"):
+            (leg / name).mkdir()
+            self.invalid(reason)
+        (leg / "notes.txt").touch()
+        self.invalid(reason)
+        (leg / "link").symlink_to(self.good)
+        self.invalid(reason)
+        shutil.rmtree(leg / "rustbgpd")
+        self.invalid(reason)
+
+    def test_refuses_a_linked_or_plain_file_cell(self):
+        reason = r"expected only the real folders \['rustbgpd'\] in changed-row-2-X"
+        cell = self.cell(2)
+        shutil.rmtree(cell)
+        cell.symlink_to(self.good / "changed-row-2-X" / "rustbgpd")
+        self.invalid(reason)
+        shutil.rmtree(cell)
+        cell.touch()
+        self.invalid(reason)
 
     def test_invalid_report_has_no_results(self):
         self.set(4, "reload", 1, established=699)
@@ -610,14 +836,15 @@ class ChangedRowCampaign(unittest.TestCase):
             self.assertEqual(re.findall(r'\\"(\w+)\\":', template.replace('\\"{med}\\":', "")),
                              list(json.loads(line.partition(" ")[2])))
         self.assertIn(f"WINDOW_PROBES: usize = {checker.PROBES};", source)
-        self.assertIn("SCRAPE_EVERY: usize = 25;", source)
-        self.assertEqual(checker.SCRAPES, len(range(25, checker.PROBES, 25)))
+        self.assertIn("READ_EVERY: usize = 25;", source)
+        self.assertEqual((checker.READ_MARKS, len(checker.READ_MARKS)), (range(25, checker.PROBES, 25), 19))
         self.assertIn("FIRST_MED: u32 = 1_000;", source)
         self.assertIn(f'\\"schema\\":\\"{checker.SCHEMA}\\",\\"mode\\":\\"{checker.MODE}\\"', source)
 
     def leg_check(self, *cells, **env):
         """Run only the runner's leg check. It always exits before taking the host lock."""
-        clean = {k: v for k, v in os.environ.items() if not k.startswith(("GEN_", "RELOADSTALL_"))}
+        refused = ("GEN_", "RELOADSTALL_", "RUSTBGPD_", "RUST_LOG", "MALLOC_CONF", "_RJEM_MALLOC_CONF")
+        clean = {k: v for k, v in os.environ.items() if not k.startswith(refused)}
         defaults = dict(RELOADSTALL_CHANGED_ROW="S", RELOADS="2", ARTIFACTS_DIR=str(self.root / "changed-row-1-S"))
         return subprocess.run([str(RUNNER), "--self-test-changed-row", *cells],
                               env=clean | defaults | env, capture_output=True, text=True)
@@ -652,6 +879,35 @@ class ChangedRowCampaign(unittest.TestCase):
         joiner = dict(RELOADSTALL_MEMBERSHIP_CHURN="1", GEN_DUALSTACK="1", RELOADSTALL_DUALSTACK="1",
                       RELOADSTALL_GTSM="1", CHANGED_PEERS="600", PROBE_PREFIXES="20.0.0.0/24")
         self.assertIn("with no pacing windows, denial, flap", self.leg_check("rustbgpd", **joiner).stderr)
+
+    def test_runner_refuses_daemon_environment_even_if_empty(self):
+        shutil.rmtree(self.root)
+        for name in ("RUSTBGPD_WORKER_THREADS", "RUST_LOG", "MALLOC_CONF", "_RJEM_MALLOC_CONF",
+                     "RUSTBGPD_BENCH_WRITER_POLLS", "RUSTBGPD_BENCH_UNSENT_THRESHOLD_BYTES",
+                     "RUSTBGPD_BENCH_CORE", "RUSTBGPD_BENCH_A_LATER_KNOB"):
+            for value in ("", "0", "1"):
+                with self.subTest(name=name, value=value):
+                    result = self.leg_check("rustbgpd", **{name: value})
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(f"refuse {name}, even if it's empty", result.stderr)
+        # The runner's own settings and near matches still work.
+        for name in ("RUSTBGPD_HOST_LOCK", "RUSTBGPD_HOST_QUIET_TIMEOUT_SECS", "RUSTBGPD_BENCHMARK",
+                     "RUST_LOG_STYLE", "MY_MALLOC_CONF"):
+            with self.subTest(name=name):
+                result = self.leg_check("rustbgpd", **{name: "1"})
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertFalse(self.root.exists())
+
+    def test_only_changed_row_legs_refuse_daemon_environment(self):
+        source = RUNNER.read_text()
+        start = source.index("check_changed_row_leg() {")
+        check = source[start:source.index("\n}\n", start)]
+        self.assertEqual(source.count("_RJEM_MALLOC_CONF"), check.count("_RJEM_MALLOC_CONF"))
+        self.assertEqual(check.count("_RJEM_MALLOC_CONF"), 1)
+        # Only the self-test and the changed-row guard call it. The next test covers the guard.
+        calls = [line.strip() for line in source.splitlines() if "check_changed_row_leg " in line]
+        self.assertEqual(calls, ['check_changed_row_leg "${@:2}"',
+                                 'check_changed_row_leg "${CELLS[@]}" || exit 2'])
 
     def test_runner_checks_each_leg_before_the_host_lock(self):
         source = RUNNER.read_text()

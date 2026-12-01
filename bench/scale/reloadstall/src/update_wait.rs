@@ -146,7 +146,7 @@ impl WaitProbe {
     }
 
     /// Record a sample before its UPDATE is written; returns its sequence (from 1).
-    fn sent(&self, at_us: u64) -> u32 {
+    pub(crate) fn sent(&self, at_us: u64) -> u32 {
         let mut state = self.state.lock().unwrap();
         let phase = state.phases.len() - 1;
         state.samples.push(Sample {

@@ -28,7 +28,8 @@ RELOADS = ("reload_b", "reload_a")
 PEERS, PREFIXES, FIRST_SOURCE_ROWS = 700, 400_400, 200_000
 PRODUCERS = PEERS - 1
 PROBES = 500
-SCRAPES = 19  # After window probes 25, 50 ... 475.
+READ_MARKS = range(25, PROBES, 25)  # One /metrics read after each: 25, 50 ... 475.
+TABLE_ROWS = PREFIXES * PRODUCERS  # One full table for every receiver.
 FIRST_MED = 1_000
 # Each producer sends its first row alone, then up to 900 rows per UPDATE.
 QUOTIENT, EXTRA = divmod(PREFIXES - FIRST_SOURCE_ROWS, PRODUCERS - 1)
@@ -59,13 +60,42 @@ def exact(record, expected, reason):
         require(integer(record, key) == value, f"{reason}: {key} is {record[key]}, expected {value}")
 
 
+def strict_json(text):
+    """Parse JSON, but refuse duplicate keys instead of keeping the last value."""
+    def unique(pairs):
+        result = dict(pairs)
+        require(len(result) == len(pairs), f"duplicate JSON key in {sorted(key for key, _ in pairs)}")
+        return result
+    return json.loads(text, object_pairs_hook=unique)
+
+
+def check_shared_json(cell):
+    """The shared helpers parse these records themselves, so check them first."""
+    strict_json((cell / "compiler-watch.json").read_text())
+    with (cell / "daemon.log").open() as handle:
+        for line in handle:
+            # The same lines that retirement_events parses.
+            if "policy " not in line and "settlement " not in line:
+                continue
+            strict_json(line)
+
+
+def only_folders(path, names):
+    """Require exactly these real folders, with no files, symlinks or other entries."""
+    entries = sorted(path.iterdir())
+    require([entry.name for entry in entries] == list(names)
+            and all(entry.is_dir() and not entry.is_symlink() for entry in entries),
+            f"expected only the real folders {list(names)} in {path.name}, "
+            f"found {[entry.name for entry in entries]}")
+
+
 def read_records(path):
     rows = {label: [] for label in LABELS}
     with path.open() as handle:
         for line in handle:
             name, _, raw = line.partition(" ")
             if name in rows:
-                rows[name].append(json.loads(raw))
+                rows[name].append(strict_json(raw))
             else:
                 require(not name.startswith(("pacing_", "update_wait", "changed_row")),
                         f"record from another mode: {name}")
@@ -79,15 +109,17 @@ def one(rows, name):
 
 def load_identity(leg, arm):
     """Everything that must be equal on all four legs, except the arm."""
+    require(not (leg / "INVALID").exists(), "leg marked INVALID")
+    only_folders(leg, ["rustbgpd"])
     cell = leg / "rustbgpd"
     require((cell / "status").read_text().strip() == "pass", "unsuccessful matrix cell")
-    require(not (leg / "INVALID").exists(), "leg marked INVALID")
     with (cell / "quiet.tsv").open() as handle:
         quiet = list(csv.DictReader(handle, delimiter="\t"))
     require(len(quiet) == 2 and all(row["quiet"] == "true" for row in quiet), "host not quiet")
     provenance = cell / "provenance.json"
+    identity = strict_json(provenance.read_text())
+    require(identity["git"].get("dirty") is False, "source tree wasn't recorded as clean")
     subprocess.run([sys.executable, str(pacing.MATRIX), str(provenance), "rustbgpd"], check=True)
-    identity = json.loads(provenance.read_text())
     inputs = identity["workload"]["inputs"]
     require(inputs.pop("RELOADSTALL_CHANGED_ROW") == arm, "wrong arm in provenance")
     require({k: v for k, v in inputs.items() if k not in FREE_INPUTS} == INPUTS, "wrong workload inputs")
@@ -119,6 +151,18 @@ def probe_window(record, samples, stamps):
     require(gap <= 40_000, "probe source missed the 40 ms cadence guard")
     pending = sum(sample["arrived_us"] >= start for sample in samples[:left])
     return window, gap, pending
+
+
+def check_reads(record, window):
+    """Each scheduled /metrics read must finish before the next mark, or the window's end."""
+    reads = record["metrics_reads"]
+    require(isinstance(reads, list) and len(reads) == len(READ_MARKS)
+            and all(isinstance(read, list) and len(read) == 2 and all(type(t) is int for t in read)
+                    for read in reads), "wrong metrics reads")
+    marks = [window[mark - 1]["sent_us"] for mark in READ_MARKS]
+    for (sent, finished), mark, limit in zip(reads, marks, [*marks[1:], window[-1]["sent_us"]], strict=True):
+        require(sent == mark, f"metrics read at the wrong probe: {sent}, expected {mark}")
+        require(sent <= finished < limit, f"metrics read for {mark} finished at {finished}, not before {limit}")
 
 
 def reload_times(record, receipt, groups, events):
@@ -160,12 +204,19 @@ def reload_result(arm, round_number, record, receipt, groups, samples, stamps, e
     window, gap, pending = probe_window(record, samples, stamps)
     commit, last_event, counted = reload_times(record, receipt, groups, events)
     start, end = record["start_us"], record["window_end_us"]
-    exact(record, dict(scrapes=SCRAPES) | REPLY_LOAD, "wrong load")
+    check_reads(record, window)
+    exact(record, REPLY_LOAD, "wrong load")
     exact(record, REPLIES, "wrong replies")
-    rows = PREFIXES * PRODUCERS
-    exact(record, dict(receivers=PEERS, expected_rows=rows, wire_rows=rows), "wrong inventory")
+    exact(record, dict(receivers=PEERS, expected_rows=TABLE_ROWS, wire_rows=TABLE_ROWS), "wrong inventory")
+    before = integer(record, "announced_before")
+    announced = integer(record, "announced_after", before) - before
+    # The daemon may combine X's changes with the new table, so X has no exact total.
+    require(arm == "X" or announced == TABLE_ROWS,
+            f"S receivers decoded {announced} announced rows, expected {TABLE_ROWS}")
     med = FIRST_MED + (round_number if arm == "X" else 0)
-    require(record["first_row_meds"] == {str(med): PRODUCERS * PRODUCERS}, "wrong first-row MEDs")
+    meds = record["first_row_meds"]
+    require(meds.keys() == {str(med)}, "wrong first-row MEDs")
+    exact(meds, {str(med): PRODUCERS * PRODUCERS}, "wrong first-row MEDs")
     require(record["fallbacks"].keys() == pacing.LABELS["fallbacks"]
             and record["transitions"].keys() == pacing.LABELS["transitions"], "wrong counter roster")
     fallbacks, transitions = (pacing.counter_delta(record, key) for key in ("fallbacks", "transitions"))
@@ -177,7 +228,7 @@ def reload_result(arm, round_number, record, receipt, groups, samples, stamps, e
                   wire_end_after_sighup_us=record["wire_end_us"] - start,
                   last_daemon_event_after_sighup_us=last_event - start,
                   applied_seen_after_sighup_us=record["applied_us"] - start,
-                  max_send_gap_us=gap, pending_at_sighup=pending, med=med,
+                  max_send_gap_us=gap, pending_at_sighup=pending, med=med, announced_rows=announced,
                   **summarize(window, start, commit))
     return result, counted
 
@@ -192,6 +243,7 @@ def load_leg(root, name, arm):
     exact(shape, dict(peers=PEERS, prefixes=PREFIXES, first_source_rows=FIRST_SOURCE_ROWS), "wrong shape")
     exact(shape, INITIAL, "wrong initial load")
     pair, summary, samples = one(rows, "pair"), one(rows, "summary"), rows["changed_row_sample"]
+    lifetime = one(rows, "lifetime")
     require(pair["train_enabled"] is True, "probe train disabled")
     exact(pair, dict(established=2, eor=2, source=PEERS, witness=PEERS + 1), "wrong source/witness pair")
     pacing.check_train(samples, summary, PEERS)
@@ -203,8 +255,13 @@ def load_leg(root, name, arm):
     groups = [dict(phase=r["phase"], before=r["groups_before"], after=r["groups_after"]) for r in records]
     pacing.reload_groups(groups, PEERS)
     require(integer(records[0], "window_end_us") < integer(records[1], "start_us"), "overlapping windows")
+    require(integer(records[1], "announced_before") == integer(records[0], "announced_after"),
+            "receivers decoded fleet rows between the windows")
+    require(integer(lifetime, "announced_end") == integer(records[1], "announced_after"),
+            "receivers decoded fleet rows after the last window")
+    check_shared_json(cell)
     windows = [dict(start_us=r["start_us"], end_us=integer(r, "window_end_us")) for r in records]
-    compiler = pacing.compiler_coverage(cell / "compiler-watch.json", rows["changed_row_lifetime"], windows,
+    compiler = pacing.compiler_coverage(cell / "compiler-watch.json", [lifetime], windows,
                                         True, integer(samples[-1], "arrived_us"))
     events = pacing.retirement_events(cell / "daemon.log")
     stamps = [sample["sent_us"] for sample in samples]
@@ -234,9 +291,7 @@ def compare(legs, phase):
 
 
 def report(root):
-    folders = sorted(path.name for path in root.iterdir() if path.is_dir())
-    require(folders == [name for name, _ in LEGS],
-            f"expected exactly the four leg folders, found {folders}")
+    only_folders(root, [name for name, _ in LEGS])
     identity, legs, finished = None, [], 0
     for name, arm in LEGS:
         try:
@@ -252,7 +307,10 @@ def report(root):
     return dict(
         status="REPORT_ONLY",
         limits="Stress case, not a typical client mix. It can't pass or fail the pacing finish line. "
-               "With two legs per arm, it can't show statistical significance.",
+               "With two legs per arm, it can't show statistical significance. "
+               "X makes receivers on the daemon's host decode more UPDATEs, so an S/X difference "
+               "can include observer load. X_ABOVE_S and X_BELOW_S only mean the ranges don't "
+               "overlap, even if the gap is only 1 microsecond.",
         daemon_sha256=identity["workload"]["sha256"],
         observer_sha256=identity["sources"]["reloadstall"]["sha256"],
         legs=legs, comparisons={phase: compare(legs, phase) for phase in RELOADS})
