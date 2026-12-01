@@ -542,7 +542,7 @@ async fn peer_up_with_capacity(
 ) -> mpsc::Receiver<OutboundRouteUpdate> {
     let (out_tx, mut out_rx) = mpsc::channel(capacity);
     let add_path_send_families = if spec.add_path_send_max > 0 {
-        ipv4_sendable()
+        add_path_limits(ipv4_sendable(), spec.add_path_send_max)
     } else {
         vec![]
     };
@@ -798,7 +798,7 @@ fn installed_export_chain_query_ignores_update_grouping() {
             add_path_send_families: if add_path_send_max == 0 {
                 vec![]
             } else {
-                ipv4_sendable()
+                add_path_limits(ipv4_sendable(), add_path_send_max)
             },
             add_path_send_max,
             negotiated_orf_recv: vec![],
@@ -11340,12 +11340,12 @@ pub(super) fn queue_replacement_readiness(
 #[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "the regression exercises both registration paths and negotiated limit replay with all non-readiness lanes fenced"
+    reason = "the regression exercises grouped, ungrouped and Add-Path registrations with all non-readiness lanes fenced"
 )]
 fn initial_export_services_interior_readiness_and_fences_other_lanes() {
     // A grouped join scopes its inventory to the group residue (empty
     // here), so the full inventory walk is an ungrouped-join stage.
-    for (ungrouped, limits_update, stage) in [
+    for (ungrouped, add_path, stage) in [
         (true, false, "initial_inventory"),
         (false, false, "initial_group_replay"),
         (true, false, "initial_ungrouped_staging"),
@@ -11369,25 +11369,14 @@ fn initial_export_services_interior_readiness_and_fences_other_lanes() {
             orr_vantage: None,
             per_client_best: false,
             interpret_rfc1997: true,
-            add_path_send_families: if limits_update {
-                ipv4_sendable()
+            add_path_send_families: if add_path {
+                add_path_limits(ipv4_sendable(), 2)
             } else {
                 vec![]
             },
-            add_path_send_max: u32::from(limits_update),
+            add_path_send_max: if add_path { 2 } else { 0 },
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
-        };
-        let action = if limits_update {
-            fleet.manager.handle_update(registration);
-            while outbound_rx.try_recv().map(delivered).is_ok() {}
-            RibUpdate::PeerAddPathLimits {
-                peer,
-                session_id: 7,
-                limits: vec![((Afi::Ipv4, Safi::Unicast), 2)],
-            }
-        } else {
-            registration
         };
         fleet.manager.replacement_readiness_receipts.clear();
         let (readiness_tx, readiness_rx) = mpsc::channel(8);
@@ -11457,7 +11446,7 @@ fn initial_export_services_interior_readiness_and_fences_other_lanes() {
                 }
             }
         }));
-        fleet.manager.handle_update(action);
+        fleet.manager.handle_update(registration);
         assert!(
             visits.load(Ordering::Relaxed) >= 2,
             "{stage}: interior not reached"
@@ -11466,7 +11455,7 @@ fn initial_export_services_interior_readiness_and_fences_other_lanes() {
         assert_eq!(fleet.manager.outbound_session_ids.get(&peer), Some(&7));
         assert_eq!(fleet.manager.grouped_member_of(peer).is_none(), ungrouped);
         // A registration installs under the ingest owner, then exports
-        // under its own; a limits replay only exports.
+        // under its own.
         let receipts = &fleet.manager.replacement_readiness_receipts;
         let export = super::super::ReadinessOwnerKind::Replacement;
         assert_eq!(
@@ -11474,11 +11463,7 @@ fn initial_export_services_interior_readiness_and_fences_other_lanes() {
                 .iter()
                 .map(|receipt| receipt.kind)
                 .collect::<Vec<_>>(),
-            if limits_update {
-                vec![export]
-            } else {
-                vec![super::super::ReadinessOwnerKind::Ingest, export]
-            },
+            [super::super::ReadinessOwnerKind::Ingest, export],
             "{stage}"
         );
         assert_eq!(receipts.last().unwrap().serviced, 1);

@@ -581,6 +581,14 @@ fn register_deferred_test_peer(
 }
 
 /// Sendable families for dual-stack test peers.
+/// `families`, each with the same Add-Path send `limit`.
+fn add_path_limits(
+    families: impl IntoIterator<Item = (Afi, Safi)>,
+    limit: u32,
+) -> Vec<((Afi, Safi), u32)> {
+    families.into_iter().map(|family| (family, limit)).collect()
+}
+
 fn dual_stack_sendable() -> Vec<(Afi, Safi)> {
     vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)]
 }
@@ -1780,7 +1788,7 @@ async fn llgr_gate_peer_up(
         is_ebgp,
         route_reflector_client: !is_ebgp,
         orr_vantage: None,
-        add_path_send_families: add_path.map(|(family, _)| vec![family]).unwrap_or_default(),
+        add_path_send_families: add_path.into_iter().collect(),
         add_path_send_max: add_path.map_or(0, |(_, max)| max),
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: llgr_families,

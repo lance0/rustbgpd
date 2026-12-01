@@ -242,7 +242,11 @@ fn vpn_srv6_invalid_sid_structure_uses_fallback_withdraws_and_recovers() {
             is_ebgp: !orr,
             route_reflector_client: orr,
             orr_vantage: orr.then(vantage_at_node_a),
-            add_path_send_families: if add_path > 0 { vpn_sendable() } else { vec![] },
+            add_path_send_families: if add_path > 0 {
+                add_path_limits(vpn_sendable(), add_path)
+            } else {
+                vec![]
+            },
             add_path_send_max: add_path,
             negotiated_orf_recv: Vec::new(),
             negotiated_llgr_families: Vec::new(),
@@ -1031,7 +1035,7 @@ async fn vpn_add_path_no_advertise_compacts_and_withdraws_ranks() {
         is_ebgp: true,
         route_reflector_client: false,
         orr_vantage: None,
-        add_path_send_families: vpn_sendable(),
+        add_path_send_families: add_path_limits(vpn_sendable(), 2),
         add_path_send_max: 2,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
@@ -1410,18 +1414,10 @@ async fn vpn_addpath_send_stages_top_n_and_single_best_unchanged() {
         is_ebgp: true,
         route_reflector_client: false,
         orr_vantage: None,
-        add_path_send_families: vec![(Afi::Ipv4, Safi::MplsVpn)],
+        add_path_send_families: add_path_limits([(Afi::Ipv4, Safi::MplsVpn)], 2),
         add_path_send_max: 3,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
-    })
-    .await
-    .unwrap();
-    drain_eor(&mut addpath_out).await;
-    tx.send(RibUpdate::PeerAddPathLimits {
-        peer: addpath_target,
-        session_id: 0,
-        limits: vec![((Afi::Ipv4, Safi::MplsVpn), 2)],
     })
     .await
     .unwrap();
@@ -2141,7 +2137,7 @@ fn vpn_add_path_initial_inventory_checkpoints_vacant_slots() {
                 is_ebgp: true,
                 route_reflector_client: false,
                 orr_vantage: None,
-                add_path_send_families: vec![(Afi::Ipv4, Safi::MplsVpn)],
+                add_path_send_families: add_path_limits([(Afi::Ipv4, Safi::MplsVpn)], 3),
                 add_path_send_max: 3,
                 negotiated_orf_recv: Vec::new(),
                 negotiated_llgr_families: Vec::new(),

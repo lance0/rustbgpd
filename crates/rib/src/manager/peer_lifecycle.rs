@@ -71,7 +71,7 @@ pub(super) struct PeerUpRegistration {
     pub(super) orr_vantage: Option<IpAddr>,
     pub(super) per_client_best: bool,
     pub(super) interpret_rfc1997: bool,
-    pub(super) add_path_send_families: Vec<(Afi, Safi)>,
+    pub(super) add_path_send_families: Vec<((Afi, Safi), u32)>,
     pub(super) add_path_send_max: u32,
     pub(super) negotiated_orf_recv: Vec<(Afi, Safi)>,
     pub(super) negotiated_llgr_families: Vec<(Afi, Safi)>,
@@ -2573,11 +2573,9 @@ impl RibManager {
             per_client_best,
             interpret_rfc1997,
             rs_control_asn,
-            add_path_send_families,
+            add_path_send_families: add_path_send_families.iter().map(|(f, _)| *f).collect(),
             add_path_send_max,
-            // Filled in by the `PeerAddPathLimits` handler; the session
-            // emits its per-family Paths-Limit map after this `PeerUp`.
-            add_path_send_limits: std::collections::HashMap::new(),
+            add_path_send_limits: add_path_send_families.into_iter().collect(),
             negotiated_orf_recv,
             suspended_orf: None,
             registration_orf_refresh: [false; 2],
@@ -2620,7 +2618,7 @@ impl RibManager {
         self.register_active_session(peer, ActiveSessionRegistration::PeerUp);
     }
 
-    /// Resolve Paths-Limit against only the newest live session.
+    /// The newest live session, when `session_id` names it.
     pub(super) fn newest_live_session_mut(
         &mut self,
         peer: PeerId,
@@ -3144,16 +3142,10 @@ impl RibManager {
         self.peer_add_path_send_families
             .insert(peer, add_path_send_families);
         self.peer_add_path_send_max.insert(peer, add_path_send_max);
-        // Replay the session's per-family Paths-Limit map (collision
-        // failback: the session sent it exactly once, and the stale-session
-        // fence drops any re-send). Absent and empty are equivalent — every
-        // consumer falls back per family to the scalar limit — so an empty
-        // record map (limits never received, or explicitly empty) keeps the
-        // plain-PeerUp behavior of no stored entry.
-        if !add_path_send_limits.is_empty() {
-            self.peer_add_path_send_limits
-                .insert(peer, add_path_send_limits);
-        }
+        // Before `recompute_update_group` and the initial table, so both use
+        // this session's exact limits.
+        self.peer_add_path_send_limits
+            .insert(peer, add_path_send_limits);
         // Per-registration knob (like `per_client_best`, installed in the
         // immediate half) — installed before `recompute_update_group`
         // below reads it (an enabled session is disqualified from

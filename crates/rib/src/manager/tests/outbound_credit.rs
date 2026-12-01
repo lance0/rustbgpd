@@ -270,6 +270,7 @@ fn up_session(
             .iter()
             .copied()
             .filter(|(_, safi)| *safi == Safi::Unicast)
+            .map(|family| (family, add_path))
             .collect()
     };
     manager.handle_update(RibUpdate::PeerUp {

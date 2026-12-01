@@ -2483,7 +2483,7 @@ fn deferred_unicast_received_replay(size: usize) -> Work {
             ..
         } = &mut up
         {
-            *add_path_send_families = vec![(Afi::Ipv4, Safi::Unicast)];
+            *add_path_send_families = add_path_limits([(Afi::Ipv4, Safi::Unicast)], 2);
             *add_path_send_max = 2;
         }
         manager.handle_update(up);
@@ -2768,7 +2768,8 @@ fn deferred_unicast_sibling_initial_replay(size: usize) -> Work {
             ..
         } = &mut up
         {
-            *add_path_send_families = vec![(Afi::Ipv4, Safi::Unicast)];
+            *add_path_send_families =
+                add_path_limits([(Afi::Ipv4, Safi::Unicast)], u32::try_from(count).unwrap());
             *add_path_send_max = u32::try_from(count).unwrap();
         }
         manager.handle_update(up);
@@ -3752,7 +3753,7 @@ fn late_private_up(peer: PeerId, outbound_tx: mpsc::Sender<OutboundRouteUpdate>)
     } = &mut up
     {
         *per_client_best = true;
-        *add_path_send_families = vec![(Afi::Ipv4, Safi::Unicast)];
+        *add_path_send_families = add_path_limits([(Afi::Ipv4, Safi::Unicast)], 2);
         *add_path_send_max = 2;
     }
     up
@@ -3929,7 +3930,7 @@ fn add_path_rtbh_demotion(size: usize) -> Work {
         ..
     } = &mut up
     {
-        *add_path_send_families = vec![(Afi::Ipv4, Safi::Unicast)];
+        *add_path_send_families = add_path_limits([(Afi::Ipv4, Safi::Unicast)], u32::MAX);
         *add_path_send_max = u32::MAX;
     }
     manager.handle_update(up);
@@ -4035,7 +4036,7 @@ fn held_bulk_promotion(size: usize) -> Work {
         ..
     } = &mut up
     {
-        *add_path_send_families = vec![(Afi::Ipv4, Safi::Unicast)];
+        *add_path_send_families = add_path_limits([(Afi::Ipv4, Safi::Unicast)], u32::MAX);
         *add_path_send_max = u32::MAX;
     }
     manager.handle_update(up);

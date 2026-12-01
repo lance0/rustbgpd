@@ -1361,45 +1361,23 @@ impl PeerSession {
                     self.read_buf
                         .set_max_message_len(rustbgpd_wire::EXTENDED_MAX_MESSAGE_LEN);
 
-                    // Compute the families for which we may send Add-Path.
-                    // The wire layer handles Add-Path per family; the RIB
-                    // receives the negotiated family set and applies the
-                    // configured send_max only to those families.
-                    let add_path_send_families: Vec<(Afi, Safi)> = neg
-                        .add_path_families
-                        .iter()
-                        .filter_map(|(family, mode)| {
-                            if matches!(mode, AddPathMode::Send | AddPathMode::Both) {
-                                Some(*family)
-                            } else {
-                                None
-                            }
-                        })
-                        .filter(|family| sendable_families.contains(family))
-                        .collect();
-                    let add_path_send_max =
-                        if self.config.peer.add_path_send && !add_path_send_families.is_empty() {
-                            // The PeerUp initial table is emitted before the
-                            // following family map reaches the RIB. Seed it
-                            // with the strictest effective family limit so it
-                            // can never transiently exceed a peer preference;
-                            // PeerAddPathLimits then installs exact family-local
-                            // values and resynchronizes only when that changes
-                            // an effective cap.
-                            neg.effective_add_path_send_limits
-                                .values()
-                                .copied()
-                                .min()
-                                .unwrap_or(0)
-                        } else {
-                            0
-                        };
-                    let add_path_send_limits = neg
+                    // The families for which we may send Add-Path, each with
+                    // its exact limit. They travel in `PeerUp`, so the first
+                    // table already uses them, and a family the session
+                    // withholds cannot lower another family's limit.
+                    let add_path_send_families: Vec<((Afi, Safi), u32)> = neg
                         .effective_add_path_send_limits
                         .iter()
-                        .filter(|(family, _)| sendable_families.contains(family))
+                        .filter(|(family, _)| {
+                            self.config.peer.add_path_send && sendable_families.contains(family)
+                        })
                         .map(|(family, limit)| (*family, *limit))
                         .collect();
+                    let add_path_send_max = add_path_send_families
+                        .iter()
+                        .map(|(_, limit)| *limit)
+                        .min()
+                        .unwrap_or(0);
 
                     let peer_restart_state = neg.peer_restart_state;
                     // `peer_gr_capable` is cleared for a capability that lists
@@ -1578,11 +1556,6 @@ impl PeerSession {
                     };
                     let _ =
                         self.send_to_rib_then(peer_up, super::inbound::OnRibAdmission::Registered);
-                    let _ = self.send_to_rib(RibUpdate::PeerAddPathLimits {
-                        peer: self.rib_peer(),
-                        session_id: self.session_identity.id,
-                        limits: add_path_send_limits,
-                    });
                 }
                 Action::StaleTimerIgnored { state, timer } => {
                     let timer_label = match timer {

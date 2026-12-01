@@ -258,7 +258,7 @@ enum Op {
         generation: u64,
         capacity: usize,
     },
-    AddPathLimit {
+    UnlockIpv6 {
         peer: Ipv4Addr,
         generation: u64,
         limit: u32,
@@ -976,14 +976,12 @@ async fn apply(oracle: &mut Oracle, op: &Op, force_ungrouped: bool) {
                 )
                 .await;
         }
-        Op::AddPathLimit {
+        Op::UnlockIpv6 {
             peer,
             generation,
             limit,
         } => {
-            oracle
-                .peer_add_path_limits(*peer, *generation, *limit)
-                .await;
+            oracle.peer_ipv6_sendable(*peer, *generation, *limit).await;
         }
         Op::OrfPermitExact {
             peer,
@@ -1571,9 +1569,9 @@ fn add_path_membership_schedule(seed: u64) -> Schedule {
                 prefix,
                 expected: 2,
             },
-            // The predecessor generation cannot narrow the active session's
-            // cap or trigger its replay.
-            Op::AddPathLimit {
+            // The predecessor generation's unlock cannot narrow the active
+            // session's cap or trigger its replay.
+            Op::UnlockIpv6 {
                 peer: RIGHT,
                 generation: 2,
                 limit: 1,
@@ -1583,10 +1581,12 @@ fn add_path_membership_schedule(seed: u64) -> Schedule {
                 prefix,
                 expected: 0,
             },
-            Op::AddPathLimit {
+            // A lower cap comes only with a new session, which starts at it.
+            Op::PeerUpAddPath {
                 peer: RIGHT,
-                generation: 3,
-                limit: 1,
+                generation: 4,
+                capacity: 64,
+                send_max: 1,
             },
             Op::AssertAnnouncedPaths {
                 peer: RIGHT,
@@ -1600,13 +1600,13 @@ fn add_path_membership_schedule(seed: u64) -> Schedule {
             },
             Op::PeerUp {
                 peer: RIGHT,
-                generation: 4,
+                generation: 5,
                 capacity: 64,
                 families: FamilySet::Unicast,
             },
             Op::PeerDown {
                 peer: RIGHT,
-                generation: 3,
+                generation: 4,
             },
             Op::AssertMembership {
                 peer: RIGHT,

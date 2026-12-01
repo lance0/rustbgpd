@@ -48,7 +48,7 @@ fn peer_up_with(
 ) -> mpsc::Receiver<OutboundRouteUpdate> {
     let (outbound_tx, outbound_rx) = mpsc::channel(capacity);
     let add_path_send_families = if add_path_send_max > 0 {
-        sendable_families.clone()
+        add_path_limits(sendable_families.clone(), add_path_send_max)
     } else {
         vec![]
     };
@@ -1901,7 +1901,7 @@ fn deferred_unicast_peer(
         per_client_best: per_client,
         interpret_rfc1997: true,
         add_path_send_families: if add_path {
-            deferred_unicast_families()
+            add_path_limits(deferred_unicast_families(), 4)
         } else {
             vec![]
         },
@@ -3281,18 +3281,23 @@ fn peer_group_changed_mid_walk_invalidates_the_resumed_walk() {
     assert_walk_invalidated(&mut manager, &first);
 }
 
-/// A larger effective Add-Path send limit for a listed peer changes which
-/// paths it is sent, so it invalidates the walk. Red proof: not advancing
-/// the export-settings generation on an effective `PeerAddPathLimits`
-/// change fails this test.
+/// A listed Add-Path peer's withheld family becoming sendable, with its own
+/// send limit, changes what that peer is sent, so it invalidates the walk.
+/// An Add-Path peer is in no update group, so no regroup moves the walk's
+/// version. Red proof: not advancing the export-settings generation in
+/// `handle_peer_family_sendable` fails this test.
 #[test]
-fn add_path_send_limit_changed_mid_walk_invalidates_the_resumed_walk() {
+fn add_path_family_unlocked_mid_walk_invalidates_the_resumed_walk() {
     let (mut manager, _receivers, first) = walk_started_with(1, |_| {});
-    manager.handle_update(RibUpdate::PeerAddPathLimits {
-        peer: PeerId::from_addr(v4(2)),
+    let peer = PeerId::from_addr(v4(2));
+    let family = (Afi::Ipv6, Safi::Unicast);
+    manager.handle_update(RibUpdate::PeerFamilySendable {
+        peer,
         session_id: 0,
-        limits: vec![((Afi::Ipv4, Safi::Unicast), 2)],
+        family,
+        add_path_send_limit: Some(2),
     });
+    assert_eq!(manager.peer_add_path_send_limits[&peer][&family], 2);
     assert_walk_invalidated(&mut manager, &first);
 }
 
