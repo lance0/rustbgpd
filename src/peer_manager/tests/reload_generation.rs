@@ -50,6 +50,9 @@ struct GenerationSessionCounters {
     /// 1-based state queries whose reply arrives only after the ordinary
     /// per-peer probe deadline.
     late_state_queries: Mutex<BTreeSet<u32>>,
+    /// Answer late the state query that follows this 1-based export-policy
+    /// install (0: none).
+    late_state_query_after_export: AtomicU32,
     export_owners: Mutex<Vec<PolicyOwners>>,
     stops: AtomicU32,
     starts: AtomicU32,
@@ -95,7 +98,11 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                     if let Some(owners) = policy.as_deref().and_then(PolicyOwners::observe) {
                         in_task.export_owners.lock().unwrap().push(owners);
                     }
-                    in_task.export_installs.fetch_add(1, Ordering::SeqCst);
+                    let installs = in_task.export_installs.fetch_add(1, Ordering::SeqCst) + 1;
+                    if installs == in_task.late_state_query_after_export.load(Ordering::SeqCst) {
+                        let next = in_task.state_queries.load(Ordering::SeqCst) + 1;
+                        in_task.late_state_queries.lock().unwrap().insert(next);
+                    }
                     *in_task.installed_export.lock().unwrap() = policy.as_deref().cloned();
                     if let Some(hook) = in_task.on_export_install.lock().unwrap().take() {
                         hook(policy.as_deref().cloned());
@@ -8392,4 +8399,5 @@ async fn commit_keeps_the_crash_replacement_held_until_bfd_up() {
     );
 }
 
+mod dataset_export_marker;
 mod native_batches;

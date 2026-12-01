@@ -5003,6 +5003,32 @@ impl PeerManager {
         }
     }
 
+    /// Settle `dependents`, then put back each export marker's earlier value:
+    /// the step settles only its own work. `Ambiguous` leaves markers armed.
+    pub(super) async fn refresh_dataset_generation_dependents(
+        &mut self,
+        dependents: &[DatasetDependent],
+        swaps: Option<Vec<rustbgpd_rib::DatasetSwap>>,
+        operator_reads: OperatorReadAdmission,
+    ) -> Result<(), DatasetRefreshFailure> {
+        let prior: Vec<bool> = dependents
+            .iter()
+            .map(|dependent| self.peers.get(&dependent.peer))
+            .map(|managed| managed.is_some_and(|managed| managed.pending_export_apply))
+            .collect();
+        let result = self
+            .settle_dataset_dependents(dependents, swaps, operator_reads)
+            .await;
+        if !matches!(result, Err(DatasetRefreshFailure::Ambiguous(_))) {
+            for (dependent, prior) in dependents.iter().zip(prior) {
+                if let Some(managed) = self.peers.get_mut(&dependent.peer) {
+                    managed.pending_export_apply = prior;
+                }
+            }
+        }
+        result
+    }
+
     /// Local command settlement only: import acknowledgements do not prove
     /// remote replay completion, and export acknowledgement is not wire receipt.
     /// Required pending markers remain armed on any uncertain outcome.
@@ -5010,7 +5036,7 @@ impl PeerManager {
         clippy::too_many_lines,
         reason = "dataset settlement keeps qualification, export replay, import refresh, and cleanup in one ordered operation"
     )]
-    pub(super) async fn refresh_dataset_generation_dependents(
+    async fn settle_dataset_dependents(
         &mut self,
         dependents: &[DatasetDependent],
         swaps: Option<Vec<rustbgpd_rib::DatasetSwap>>,
@@ -5018,7 +5044,7 @@ impl PeerManager {
     ) -> Result<(), DatasetRefreshFailure> {
         // Publication (or restoration) has already happened. Record the
         // refresh now owed before a state query itself can become ambiguous.
-        // The generation captured and rejected prior required debt first.
+        // The caller saved the export markers first.
         for dependent in dependents {
             let managed = self.peers.get_mut(&dependent.peer).ok_or_else(|| {
                 DatasetRefreshFailure::Ambiguous(format!(
@@ -5120,13 +5146,9 @@ impl PeerManager {
                 .peers
                 .get_mut(&dependent.peer)
                 .expect("generation retains managed peer");
-            // Preflight proved these required directions carried no old debt.
-            // Clear them only after both local legs and final state settled.
+            // Clear import only after both local legs and final state settled.
             if dependent.import {
                 managed.pending_refresh = false;
-            }
-            if dependent.export {
-                managed.pending_export_apply = false;
             }
         }
         if !dependents.is_empty() {
