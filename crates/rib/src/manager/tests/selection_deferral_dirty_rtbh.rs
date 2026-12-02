@@ -313,6 +313,7 @@ fn assert_rtbh_dirty_recovery_preserves_frozen_ordinary(grouped: bool, regroup: 
         let policy = private_policy(None);
         let (reply, mut response) = oneshot::channel();
         manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+            expected_registration: None,
             peer: observer,
             export_policy: Some(policy),
             reply,
@@ -895,6 +896,7 @@ fn clean_group_to_private_preserves_original_local_source_provenance() {
         assert!(!manager.dirty_peers.contains(&observer));
         let (reply, mut response) = oneshot::channel();
         manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+            expected_registration: None,
             peer: observer,
             export_policy: Some(private_policy(Some(blackhole))),
             reply,
@@ -1619,6 +1621,7 @@ fn private_vpn_only_handoff_refuses_unproved_unicast_admission() {
     assert!(manager.dirty_peers.contains(&observer));
     let (reply, mut result) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: observer,
         export_policy: Some(private_policy(None)),
         reply,
@@ -1756,6 +1759,7 @@ fn refused_private_handoff_withdraws_removed_old_unicast_and_vpn_at_release() {
     assert!(manager.dirty_peers.contains(&observer));
     let (reply, mut result) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: observer,
         export_policy: Some(private_policy(None)),
         reply,
@@ -2044,6 +2048,7 @@ async fn assert_removed_rtbh_after_proof_refusal(
         RefusedRtbhRemoval::PolicyDeny => {
             let (reply, mut result) = oneshot::channel();
             manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+                expected_registration: None,
                 peer: observer,
                 export_policy: Some(deny_prefixes_chain(&[first])),
                 reply,
@@ -3203,6 +3208,7 @@ fn refused_replacement_salvage_visits(prefixes: u8) -> usize {
     assert!(manager.dirty_peers.contains(&observer));
     let (reply, mut result) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: observer,
         export_policy: Some(private_policy(None)),
         reply,

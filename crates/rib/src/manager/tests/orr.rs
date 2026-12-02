@@ -1533,6 +1533,7 @@ async fn no_advertise_orr_winner_is_withdrawn_without_runner_up_fallback() {
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: client_b,
         export_policy: Some(super::unicast::no_advertise_addition_chain(false)),
         reply,

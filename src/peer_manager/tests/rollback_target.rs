@@ -64,18 +64,20 @@ impl PeerManager {
             key.clone(),
             Some(old.clone()),
             Some(old),
-            RefreshFailureHandling::BestEffortRearm,
+            RefreshFailureHandling::BestEffortRestorePrior {
+                pending_refresh: false,
+            },
             rustbgpd_transport::ImportPolicyInstall::Restore,
-            Some(&mut plan),
+            Some((0, &mut plan)),
             Some(&mut context.clean_state_window),
             None,
             context.operator_reads,
             None,
+            None,
         )
         .await
         .unwrap_or_else(|error| panic!("session did not acknowledge OLD: {error}"));
-        let mut plan = plan.unwrap();
-        plan.restore_prior_pending = Some((false, false));
+        let plan = plan.unwrap();
         let work = self
             .register_policy_rollback_rib(std::slice::from_ref(&plan), &mut context)
             .await
@@ -89,7 +91,21 @@ impl PeerManager {
             [PeerExportPolicyRestoreReceipt::NotFound { peer }]
         );
         let mut code = None;
-        self.finish_policy_rollback_rib_success(&plan, &mut Vec::new(), &mut code, &mut Vec::new());
+        let mut expected_refresh = false;
+        assert_eq!(
+            self.finish_policy_rollback_refresh(&plan, &mut expected_refresh, None, &mut context)
+                .await,
+            !exact
+        );
+        let mut expected_export = false;
+        self.finish_policy_rollback_rib_success(
+            &plan,
+            false,
+            &mut context.carried_exports,
+            &mut expected_export,
+            &mut code,
+            &mut Vec::new(),
+        );
         assert_eq!(
             code,
             (!exact).then_some(RuntimeConfigPolicyFailureCode::RollbackPeerGone)

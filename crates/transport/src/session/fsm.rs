@@ -1554,8 +1554,15 @@ impl PeerSession {
                             })
                             .unwrap_or_default(),
                     };
-                    let _ =
-                        self.send_to_rib_then(peer_up, super::inbound::OnRibAdmission::Registered);
+                    let registration = rustbgpd_rib::update::ExportRegistration::new(
+                        self.rib_peer(),
+                        self.session_identity.id,
+                        &self.outbound_tx,
+                    );
+                    let _ = self.send_to_rib_then(
+                        peer_up,
+                        super::inbound::OnRibAdmission::Registered(registration),
+                    );
                 }
                 Action::StaleTimerIgnored { state, timer } => {
                     let timer_label = match timer {

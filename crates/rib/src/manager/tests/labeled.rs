@@ -257,6 +257,7 @@ async fn labeled_no_advertise_suppresses_resolved_orr_winner_without_plain_churn
     for (peer, _, _) in &receivers {
         let (reply, response) = oneshot::channel();
         tx.send(RibUpdate::ReplacePeerExportPolicy {
+            expected_registration: None,
             peer: PeerId::from_addr(*peer),
             export_policy: Some(add_no_advertise_for_next_hop(next_hop_y)),
             reply,
@@ -287,6 +288,7 @@ async fn labeled_no_advertise_suppresses_resolved_orr_winner_without_plain_churn
     for (peer, _, _) in &receivers {
         let (reply, response) = oneshot::channel();
         tx.send(RibUpdate::ReplacePeerExportPolicy {
+            expected_registration: None,
             peer: PeerId::from_addr(*peer),
             export_policy: Some(super::unicast::no_advertise_removal_chain(false)),
             reply,
@@ -401,6 +403,7 @@ async fn labeled_add_path_no_advertise_compacts_and_withdraws_ranks() {
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: target,
         export_policy: Some(super::unicast::no_advertise_addition_chain(false)),
         reply,
@@ -419,6 +422,7 @@ async fn labeled_add_path_no_advertise_compacts_and_withdraws_ranks() {
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: target,
         export_policy: Some(super::unicast::no_advertise_removal_chain(false)),
         reply,
@@ -737,6 +741,7 @@ async fn labeled_dirty_resync_equality_skip_does_not_resend_unchanged_route() {
 
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: target,
         export_policy: None,
         reply: reply_tx,

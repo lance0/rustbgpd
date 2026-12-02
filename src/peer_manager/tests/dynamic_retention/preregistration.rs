@@ -165,7 +165,10 @@ async fn hold_restore(
             let receipts = actual.await.unwrap().unwrap();
             assert_eq!(
                 receipts,
-                [rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored { peer: assigned }]
+                [rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                    original_matched: false,
+                    peer: assigned
+                }]
             );
             reply.send(Ok(receipts)).unwrap();
             return;

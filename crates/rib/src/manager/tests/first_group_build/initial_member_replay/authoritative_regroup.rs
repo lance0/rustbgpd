@@ -16,6 +16,7 @@ fn destination() -> PolicyChain {
 
 fn replacement(peer: PeerId) -> Vec<PeerExportPolicyReplacement> {
     vec![PeerExportPolicyReplacement {
+        original_registration: None,
         peer,
         export_policy: Some(destination()),
     }]

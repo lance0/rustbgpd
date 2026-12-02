@@ -2280,6 +2280,7 @@ async fn grouped_classic_rejection_is_a_member_local_overlay_across_source_flip_
     let unrelated = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 99, 0, 0), 16));
     let (reply, result) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: classic,
         export_policy: Some(deny_prefixes_chain(&[unrelated])),
         reply,

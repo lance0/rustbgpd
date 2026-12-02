@@ -4388,6 +4388,7 @@ async fn action_only_replacement_frames(
         peers
             .into_iter()
             .map(|peer| PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: PeerId::from_addr(peer),
                 export_policy: Some(policy(!initially_self)),
             })

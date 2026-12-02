@@ -179,6 +179,7 @@ async fn regroup_mid_replay_retires_the_old_policy_pages_and_owes_one_marker() {
     let old = manager.grouped_member_of(peer).unwrap();
     let (reply, result) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer,
         export_policy: Some(community_chain(TAG)),
         reply,

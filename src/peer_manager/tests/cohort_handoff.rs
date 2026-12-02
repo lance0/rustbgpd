@@ -332,6 +332,7 @@ async fn clean_state_session_gone_compensates_with_closed_code() {
         reply
             .send(Ok(vec![
                 rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                    original_matched: false,
                     peer: PeerId::from_addr(peer),
                 },
             ]))
@@ -487,6 +488,7 @@ async fn clean_state_retry_exhaustion_compensates_with_closed_code() {
         reply
             .send(Ok(vec![
                 rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                    original_matched: false,
                     peer: PeerId::from_addr(peer),
                 },
             ]))
@@ -594,6 +596,7 @@ async fn clean_state_cohort_shares_retry_window_and_compensates_on_late_exhausti
                 .rev()
                 .map(
                     |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                        original_matched: false,
                         peer: replacement.peer,
                     },
                 )
@@ -1032,6 +1035,7 @@ async fn import_tolerant_cohort_rib_failure_restores_both_chains() {
                         .rev()
                         .map(
                             |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                original_matched: false,
                                 peer: replacement.peer,
                             },
                         )
@@ -1156,6 +1160,7 @@ async fn import_tolerant_cohort_export_failure_reasserts_failing_member_import()
                         .rev()
                         .map(
                             |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                original_matched: false,
                                 peer: replacement.peer,
                             },
                         )
@@ -1283,6 +1288,7 @@ async fn cohort_export_failure_resets_a_failing_member_that_lost_route_refresh()
                     .rev()
                     .map(
                         |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                            original_matched: false,
                             peer: replacement.peer,
                         },
                     )
@@ -1382,6 +1388,7 @@ async fn cohort_export_failure_repair_arms_pending_refresh_when_not_established(
                     .rev()
                     .map(
                         |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                            original_matched: false,
                             peer: replacement.peer,
                         },
                     )
@@ -1765,6 +1772,7 @@ async fn export_only_snapshot_handoff_failure_restores_every_peer_newest_first()
                 .copied()
                 .map(
                     |peer| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                        original_matched: false,
                         peer: PeerId::from_addr(peer),
                     },
                 )
@@ -1943,6 +1951,7 @@ async fn export_only_snapshot_handoff_timeout_restores_after_the_owned_forward_c
                 .copied()
                 .map(
                     |peer| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                        original_matched: false,
                         peer: PeerId::from_addr(peer),
                     },
                 )
@@ -2050,6 +2059,7 @@ async fn policy_rollback_registers_every_rib_restore_before_refresh_and_lifecycl
                 .rev()
                 .map(
                     |&peer| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                        original_matched: false,
                         peer: PeerId::from_addr(peer),
                     },
                 )
@@ -2240,6 +2250,7 @@ async fn policy_rollback_registered_rib_futures_survive_caller_cancellation() {
                 .copied()
                 .map(
                     |peer| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                        original_matched: false,
                         peer: PeerId::from_addr(peer)
                     }
                 )
@@ -2298,7 +2309,10 @@ async fn rollback_batch_can_complete_after_the_old_five_second_window() {
         tokio::time::advance(RIB_REPLY_TIMEOUT + Duration::from_secs(1)).await;
         reply
             .send(Ok(vec![
-                rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored { peer },
+                rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                    original_matched: false,
+                    peer,
+                },
             ]))
             .unwrap();
     };
@@ -2368,7 +2382,10 @@ async fn rollback_batch_timeout_keeps_late_repair_owned_and_pending_armed() {
     assert!(
         late_reply
             .send(Ok(vec![
-                rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored { peer },
+                rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                    original_matched: false,
+                    peer
+                },
             ]))
             .is_ok(),
         "detached late receiver must remain owned after local timeout"
@@ -2675,6 +2692,7 @@ async fn export_only_snapshot_restores_newest_first_after_session_failure() {
                         .rev()
                         .map(
                             |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                original_matched: false,
                                 peer: replacement.peer,
                             },
                         )
@@ -2794,7 +2812,12 @@ async fn export_only_snapshot_restores_newest_first_after_rib_batch_failure() {
                     let _ = reply.send(Ok(restore_order
                         .iter()
                         .copied()
-                        .map(|peer| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored { peer })
+                        .map(
+                            |peer| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                original_matched: false,
+                                peer,
+                            },
+                        )
                         .collect()));
                 }
                 _ => {}
@@ -3005,7 +3028,12 @@ async fn deferred_refresh_dispatch_keeps_target_order_and_stops_at_failing_membe
                     let _ = reply.send(Ok(peers
                         .into_iter()
                         .rev()
-                        .map(|peer| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored { peer })
+                        .map(
+                            |peer| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                original_matched: false,
+                                peer,
+                            },
+                        )
                         .collect()));
                 }
                 _ => {}
@@ -3303,6 +3331,7 @@ async fn expect_paced(
 
 fn paced_reply(pending: &[PeerId], applied: usize, millis: u64) -> rustbgpd_rib::PacedApplyOutcome {
     rustbgpd_rib::PacedApplyOutcome {
+        restored_sessions: Vec::new(),
         pending: pending.to_vec(),
         skipped: Vec::new(),
         applied,
@@ -3340,6 +3369,7 @@ async fn answer_restore(rib_rx: &mut mpsc::Receiver<RibUpdate>, peers: &[IpAddr]
             .rev()
             .map(
                 |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                    original_matched: false,
                     peer: replacement.peer,
                 },
             )
@@ -3370,6 +3400,7 @@ async fn paced_handoff_walks_the_deferred_list_until_none_remain() {
         );
         reply
             .send(Ok(rustbgpd_rib::PacedApplyOutcome {
+                restored_sessions: Vec::new(),
                 skipped: ids[2..].to_vec(),
                 ..paced_reply(&[], 0, 40)
             }))
@@ -3410,6 +3441,7 @@ async fn assert_paced_reply_refused(octet: u8, count: u8, steps: &[PacedStep<'_>
             let (_, reply) = expect_paced(&mut rib_rx, &pick(sent), &next).await;
             reply
                 .send(Ok(rustbgpd_rib::PacedApplyOutcome {
+                    restored_sessions: Vec::new(),
                     skipped: pick(skipped),
                     ..paced_reply(&pick(pending), applied, 1)
                 }))
@@ -3902,6 +3934,7 @@ fn spawn_restore_rib_stub(
                         .rev()
                         .map(
                             |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                original_matched: false,
                                 peer: replacement.peer,
                             },
                         )

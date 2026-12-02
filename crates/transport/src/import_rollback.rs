@@ -61,12 +61,20 @@ impl ImportRollbackTeardown {
 /// drops its capture there is no request to service, or ended identity to read.
 #[derive(Debug, Default)]
 pub(crate) struct RollbackEpoch {
-    open: Option<(PeerId, u64)>,
+    open: Option<rustbgpd_rib::update::ExportRegistration>,
     capture: Weak<Capture>,
 }
 
 impl RollbackEpoch {
-    pub(crate) fn replace(&mut self, open: Option<(PeerId, u64)>) {
+    pub(crate) fn registration(
+        &self,
+        peer: PeerId,
+        session_id: u64,
+    ) -> Option<&rustbgpd_rib::update::ExportRegistration> {
+        self.open.as_ref().filter(|r| r.names(peer, session_id))
+    }
+
+    pub(crate) fn replace(&mut self, open: Option<rustbgpd_rib::update::ExportRegistration>) {
         if let Some(old) = std::mem::take(&mut self.capture).upgrade() {
             old.revoked.store(true, Ordering::Release);
             old.read
@@ -82,7 +90,7 @@ impl RollbackEpoch {
         peer: PeerId,
         session_id: u64,
     ) -> Option<ImportRollbackTeardown> {
-        if self.open != Some((peer, session_id)) || self.capture.strong_count() != 0 {
+        if self.registration(peer, session_id).is_none() || self.capture.strong_count() != 0 {
             return None;
         }
         let (request, receiver) = oneshot::channel();
@@ -102,9 +110,7 @@ impl RollbackEpoch {
     }
 
     pub(crate) fn end(&mut self, peer: PeerId, session_id: u64) -> Option<OrderedRead> {
-        if self.open != Some((peer, session_id)) {
-            return None;
-        }
+        self.registration(peer, session_id)?;
         self.open = None;
         self.capture
             .upgrade()?

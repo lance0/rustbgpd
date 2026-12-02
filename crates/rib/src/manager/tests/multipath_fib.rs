@@ -414,6 +414,7 @@ async fn no_advertise_candidate_is_withdrawn_and_its_add_path_sibling_keeps_its_
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: target,
         export_policy: Some(super::unicast::no_advertise_addition_chain(false)),
         reply,

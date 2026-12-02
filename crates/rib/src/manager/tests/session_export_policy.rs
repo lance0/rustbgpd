@@ -205,6 +205,7 @@ async fn export_counters_are_created_at_every_install_path() {
     manager
         .apply_export_policy_replacements_synchronously(vec![
             crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: target,
                 export_policy: Some(chain(PolicyAction::Deny)),
             },
@@ -216,6 +217,7 @@ async fn export_counters_are_created_at_every_install_path() {
     manager
         .restore_export_policy_replacements_synchronously(vec![
             crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: target,
                 export_policy: Some(chain(PolicyAction::Permit)),
             },

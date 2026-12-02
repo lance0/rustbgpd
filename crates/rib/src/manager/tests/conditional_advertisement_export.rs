@@ -694,6 +694,7 @@ async fn per_client_best_explain_keeps_both_causes_when_nothing_wins() {
     // tagged candidate, and the chain denies the untagged one.
     let (reply, _result) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: ip(TARGET),
         export_policy: Some(tagged_predicate()),
         reply,

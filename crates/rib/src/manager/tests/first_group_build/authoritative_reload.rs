@@ -191,7 +191,10 @@ impl Reply {
                     actual,
                     (1..=*members)
                         .rev()
-                        .map(|n| PeerExportPolicyRestoreReceipt::Restored { peer: receiver(n) })
+                        .map(|n| PeerExportPolicyRestoreReceipt::Restored {
+                            peer: receiver(n),
+                            original_matched: false
+                        })
                         .collect::<Vec<_>>()
                 ),
                 Err(Empty) => return false,
@@ -206,6 +209,7 @@ fn command(target: &PolicyChain, restore: bool, members: u8) -> (RibUpdate, Repl
     // The live candidate bank is observable even while the staged policy is private.
     let replacements = (1..=members)
         .map(|n| PeerExportPolicyReplacement {
+            original_registration: None,
             peer: receiver(n),
             export_policy: Some(target.share()),
         })

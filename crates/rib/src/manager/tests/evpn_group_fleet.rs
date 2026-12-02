@@ -158,6 +158,7 @@ fn evpn_all_members_backpressured_regroup_preserves_old_and_releases_proof() {
             outputs
                 .iter()
                 .map(|&(peer, _)| PeerExportPolicyReplacement {
+                    original_registration: None,
                     peer,
                     export_policy: Some(policy.clone()),
                 })

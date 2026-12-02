@@ -201,6 +201,7 @@ pub(super) async fn replace(
 ) {
     let replacements = peers
         .map(|peer| PeerExportPolicyReplacement {
+            original_registration: None,
             peer,
             export_policy: Some(tagged(target)),
         })
@@ -240,7 +241,10 @@ pub(super) async fn replace(
             .unwrap();
         assert_eq!(
             result.await.unwrap().unwrap(),
-            [peers[1], peers[0]].map(|peer| PeerExportPolicyRestoreReceipt::Restored { peer })
+            [peers[1], peers[0]].map(|peer| PeerExportPolicyRestoreReceipt::Restored {
+                original_matched: false,
+                peer
+            })
         );
     }
 }

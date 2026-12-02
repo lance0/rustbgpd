@@ -272,6 +272,7 @@ fn observe_inventory(
     let (reply, mutation) = oneshot::channel();
     primary_tx
         .try_send(RibUpdate::ReplacePeerExportPolicy {
+            expected_registration: None,
             peer: target(0),
             export_policy: None,
             reply,
@@ -404,6 +405,7 @@ fn inventory_writer_uses_candidate_bounds(writer: Writer) {
                     manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
                         replacements: (0..2)
                             .map(|index| crate::update::PeerExportPolicyReplacement {
+                                original_registration: None,
                                 peer: target(index),
                                 export_policy: Some(policy.clone()),
                             })

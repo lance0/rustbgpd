@@ -1849,6 +1849,7 @@ impl Oracle {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(RibUpdate::ReplacePeerExportPolicy {
+                expected_registration: None,
                 peer: peer_v4(peer),
                 export_policy,
                 reply: reply_tx,
@@ -1869,6 +1870,7 @@ impl Oracle {
             peers
                 .iter()
                 .map(|peer| crate::update::PeerExportPolicyReplacement {
+                    original_registration: None,
                     peer: *peer,
                     export_policy: policies
                         .iter()

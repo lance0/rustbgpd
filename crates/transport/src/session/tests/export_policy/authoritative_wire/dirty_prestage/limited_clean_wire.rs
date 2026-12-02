@@ -314,6 +314,7 @@ async fn start_restore(tx: &mpsc::Sender<RibUpdate>, peers: [PeerId; 2]) {
     let replacements = |p: &[PeerId]| {
         p.iter()
             .map(|&peer| PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(tagged(OLD)),
             })
@@ -329,7 +330,10 @@ async fn start_restore(tx: &mpsc::Sender<RibUpdate>, peers: [PeerId; 2]) {
     assert_eq!(
         response.await.unwrap().unwrap(),
         [
-            PeerExportPolicyRestoreReceipt::Restored { peer: peers[1] },
+            PeerExportPolicyRestoreReceipt::Restored {
+                original_matched: false,
+                peer: peers[1]
+            },
             PeerExportPolicyRestoreReceipt::Deferred { peer: peers[0] }
         ]
     );
@@ -339,6 +343,7 @@ async fn finish_restore(tx: &mpsc::Sender<RibUpdate>, peer: PeerId) {
     let replacements = |p: &[PeerId]| {
         p.iter()
             .map(|&peer| PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(tagged(OLD)),
             })

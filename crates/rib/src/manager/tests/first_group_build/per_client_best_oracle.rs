@@ -547,6 +547,7 @@ fn a_writer_joining_a_building_per_client_best_group_applies_at_once() {
     // own turn and the incumbent's synchronous build supersedes the job.
     let (reply, mut response) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: receiver(2),
         export_policy: None,
         reply,

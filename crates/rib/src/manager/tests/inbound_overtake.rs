@@ -493,6 +493,7 @@ async fn a_message_off_the_allowlist_closes_the_lane() {
         (
             "outbound_policy",
             Box::new(|| RibUpdate::ReplacePeerExportPolicy {
+                expected_registration: None,
                 peer: peer_v4(source(1)),
                 export_policy: None,
                 reply: oneshot::channel().0,

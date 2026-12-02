@@ -1589,9 +1589,16 @@ impl RibRegistrationState {
         let mut epoch = self.rollback();
         let read = match &update {
             RibUpdate::PeerUp {
-                peer, session_id, ..
+                peer,
+                session_id,
+                outbound_tx,
+                ..
             } => {
-                epoch.replace(Some((*peer, *session_id)));
+                epoch.replace(Some(rustbgpd_rib::update::ExportRegistration::new(
+                    *peer,
+                    *session_id,
+                    outbound_tx,
+                )));
                 None
             }
             RibUpdate::PeerDown { peer, session_id }
@@ -1753,6 +1760,20 @@ impl PeerHandle {
             .registration
             .rollback()
             .capture(peer, session_id)
+    }
+
+    /// Freeze the currently published queue for this primary.
+    #[must_use]
+    pub fn capture_export_registration(
+        &self,
+        peer: rustbgpd_rib::PeerId,
+        session_id: u64,
+    ) -> Option<rustbgpd_rib::update::ExportRegistration> {
+        self.established
+            .registration
+            .rollback()
+            .registration(peer, session_id)
+            .cloned()
     }
 
     /// Attach a scripted session's lifecycle publisher to its fixture handle.

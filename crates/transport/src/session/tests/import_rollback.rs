@@ -184,6 +184,90 @@ async fn reconnect_then_down_revokes_even_an_already_admitted_read() {
     assert!(!proof.still_current());
 }
 
+/// Same task, peer, and session ID; only the actual connection's writer
+/// distinguishes this queued retry from a retry on the new registration.
+#[tokio::test]
+async fn queued_export_retry_cannot_change_a_reconnected_primary() {
+    let (mut session, mut sent) = make_test_session_with_metrics_and_identity(
+        BgpMetrics::new(),
+        SessionIdentity::primary(ID),
+    );
+    let (rib, inbox) = mpsc::channel(64);
+    let (_query, queries) = mpsc::channel(1);
+    let task = tokio::spawn(
+        rustbgpd_rib::RibManager::new(inbox, queries, None, None, BgpMetrics::new()).run(),
+    );
+    let (stream, _first) = connected_stream_pair().await;
+    session.test_install_stream(stream);
+    establish_test_session(&mut session, 65002).await;
+    let peer = session.rib_peer();
+    while let Ok(msg) = sent.try_recv() {
+        rib.send(msg).await.unwrap();
+    }
+    let original = session
+        .established
+        .rollback()
+        .registration(peer, ID)
+        .unwrap()
+        .clone();
+    let old = deny_export_to_peer_group("old");
+    let retry = || {
+        let (reply, answer) = oneshot::channel();
+        (
+            RibUpdate::ReplacePeerExportPolicy {
+                peer,
+                expected_registration: Some(original.clone()),
+                export_policy: Some(old.clone()),
+                reply,
+            },
+            answer,
+        )
+    };
+    let installed = || async {
+        let (reply, answer) = oneshot::channel();
+        rib.send(RibUpdate::QueryInstalledExportChain { peer, reply })
+            .await
+            .unwrap();
+        answer.await.unwrap().unwrap().chain
+    };
+    let (same_queue, answer) = retry();
+    rib.send(same_queue).await.unwrap();
+    answer.await.unwrap().unwrap();
+    assert_eq!(installed().await, Some(old.compiled_shared()));
+
+    let (admission, mut held) = mpsc::channel(1);
+    let (stale, answer) = retry();
+    admission.send(stale).await.unwrap();
+    session.drive_fsm(Event::TcpConnectionFails).await;
+    assert_eq!(session.fsm.state(), SessionState::Idle);
+    while let Ok(msg) = sent.try_recv() {
+        rib.send(msg).await.unwrap();
+    }
+    let (stream, _second) = connected_stream_pair().await;
+    session.test_install_stream(stream);
+    establish_test_session(&mut session, 65002).await;
+    while let Ok(msg) = sent.try_recv() {
+        rib.send(msg).await.unwrap();
+    }
+    let successor = session
+        .established
+        .rollback()
+        .registration(peer, ID)
+        .unwrap()
+        .clone();
+    assert!(successor.names(original.peer, original.session_id));
+    assert!(successor.matches_writer(&session.outbound_tx));
+    assert!(!original.matches_writer(&session.outbound_tx));
+    assert_eq!(installed().await, None);
+    rib.send(held.recv().await.unwrap()).await.unwrap();
+    assert!(matches!(
+        answer.await.unwrap(),
+        Err(rustbgpd_rib::RibCommandError::Internal(_))
+    ));
+    assert_eq!(installed().await, None);
+    task.abort();
+}
+
 #[tokio::test(start_paused = true)]
 async fn wrong_reply_owner_truncated_epoch_and_timeout_never_confirm() {
     for wrong_session in [false, true] {

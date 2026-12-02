@@ -171,6 +171,7 @@ async fn late_policy_writer_uses_old_authority_until_optional_eviction_finishes(
     let (reply, mut applied) = oneshot::channel();
     primary
         .try_send(RibUpdate::ReplacePeerExportPolicy {
+            expected_registration: None,
             peer: members[0],
             export_policy: Some(target.clone()),
             reply,
@@ -276,6 +277,7 @@ async fn family_unlock_holds_the_head_behind_a_session_end_during_optional_evict
         let (reply, _applied) = oneshot::channel();
         primary
             .try_send(RibUpdate::ReplacePeerExportPolicy {
+                expected_registration: None,
                 peer: members[0],
                 export_policy: Some(target),
                 reply,

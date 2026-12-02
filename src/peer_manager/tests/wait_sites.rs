@@ -1150,6 +1150,7 @@ fn answer_rib(
             ..
         } => {
             let _ = reply.send(Ok(rustbgpd_rib::PacedApplyOutcome {
+                restored_sessions: Vec::new(),
                 pending: Vec::new(),
                 skipped: Vec::new(),
                 applied: replacements.len(),
@@ -1170,6 +1171,7 @@ fn answer_rib(
                 .iter()
                 .rev()
                 .map(|replacement| PeerExportPolicyRestoreReceipt::Restored {
+                    original_matched: false,
                     peer: replacement.peer,
                 })
                 .collect()));
@@ -1740,7 +1742,7 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
         Drive::RetainedStaleCapacity => manager.query_peer_retained_stale(
             &key(peers[0]), None, OperatorReadAdmission::Served).await.map(drop).map_err(|e| e.to_string()),
         Drive::ExportReplacementCapacity => manager.replace_peer_export_policy_in_rib(
-            &key(peers[0]), Some(deny_policy_chain()), None, OperatorReadAdmission::Served).await.map_err(|e| e.to_string()),
+            &key(peers[0]), Some(deny_policy_chain()), None, None, OperatorReadAdmission::Served).await.map_err(|e| e.to_string()),
         Drive::DatasetExportCapacity { failed_restore } => manager.reevaluate_dataset_exports(
             peers.iter().copied().map(key).collect(), if failed_restore { OperatorReadAdmission::Fenced {
                 reason: "an earlier failed restoration retains its fence while awaiting capacity",
@@ -3441,6 +3443,7 @@ async fn expired_capacity_wait_finishes_its_admitted_read_without_late_dispatch(
                     .replace_peer_export_policy_in_rib(
                         &target,
                         Some(deny_policy_chain()),
+                        None,
                         Some(&mut walk),
                         reads,
                     )
@@ -3500,6 +3503,137 @@ async fn expired_capacity_wait_finishes_its_admitted_read_without_late_dispatch(
     }
 }
 
+async fn registered_retry_rib(
+    manager: &PeerManager,
+    addr: IpAddr,
+) -> (
+    mpsc::Sender<RibUpdate>,
+    mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (actual, inbox) = mpsc::channel(8);
+    let actor = tokio::spawn(
+        rustbgpd_rib::RibManager::new(
+            inbox,
+            mpsc::channel(1).1,
+            None,
+            None,
+            manager.metrics.clone(),
+        )
+        .run(),
+    );
+    let client = super::policy_apply::register_rib_session(&actual, manager, addr, None).await;
+    (actual, client, actor)
+}
+
+/// The single RIB command is already admitted when `GetPeerState` holds the
+/// manager. Only a guarded OLD retry observed before its deadline earns credit;
+/// even the rejected rows leave its real install intact.
+#[tokio::test(start_paused = true)]
+async fn original_export_credit_uses_its_deadline_after_admission() {
+    // Milliseconds after the operator read begins, 50 ms before expiry.
+    for (reply_at, resume_at, timely) in [
+        (Some(40), 40, true),
+        (Some(50), 50, false),
+        (Some(51), 51, false),
+        (Some(40), 51, false),
+        (None, 51, false),
+    ] {
+        let (mut manager, _) = rfc8212_status_manager();
+        let addr = "10.39.3.5".parse::<IpAddr>().unwrap();
+        let gate = Gate::new();
+        let (handle, _) = spawn_session(addr, true, gate.clone(), hold_first_state, false);
+        insert_test_managed_peer(&mut manager, addr, handle, false);
+        let (actual, _client, actor) = registered_retry_rib(&manager, addr).await;
+        let member = &manager.peers[&key(addr)];
+        let peer = manager.rib_peer_of(&key(addr));
+        let original = member
+            .handle()
+            .capture_export_registration(peer, member.session_id())
+            .unwrap();
+        let (send, mut received) = mpsc::channel(1);
+        manager.rib_tx = send;
+        let (operator, reads) = mpsc::channel(1);
+        manager = manager.with_operator_queries(reads);
+        let start = tokio::time::Instant::now();
+        let operation = tokio::spawn(async move {
+            let mut walk = super::super::policy::LazyRibBudget::default();
+            manager
+                .replace_peer_export_policy_in_rib(
+                    &key(addr),
+                    Some(deny_policy_chain()),
+                    Some(&original),
+                    Some(&mut walk),
+                    OperatorReadAdmission::Served,
+                )
+                .await
+        });
+        let mut command = received.recv().await.unwrap();
+        let RibUpdate::ReplacePeerExportPolicy { reply, .. } = &mut command else {
+            panic!("guarded replacement not admitted")
+        };
+        let (real, applied) = oneshot::channel();
+        let mut caller = Some(std::mem::replace(reply, real));
+        let read_at = start + RIB_BATCH_REPLY_TIMEOUT - Duration::from_millis(50);
+        tokio::time::sleep_until(read_at).await;
+        let (reply, row) = oneshot::channel();
+        operator
+            .send(
+                PeerManagerOperatorQuery::GetPeerState {
+                    peer: key(addr),
+                    reply,
+                }
+                .into(),
+            )
+            .await
+            .unwrap();
+        gate.held().await;
+        if let Some(ms) = reply_at {
+            tokio::time::advance(
+                (read_at + Duration::from_millis(ms))
+                    .saturating_duration_since(tokio::time::Instant::now()),
+            )
+            .await;
+        }
+        actual.send(command).await.unwrap();
+        applied.await.unwrap().unwrap();
+        if reply_at.is_some() {
+            caller.take().unwrap().send(Ok(())).unwrap();
+        }
+        tokio::time::advance(
+            (read_at + Duration::from_millis(resume_at))
+                .saturating_duration_since(tokio::time::Instant::now()),
+        )
+        .await;
+        assert!(
+            !operation.is_finished(),
+            "admitted GetPeerState must finish"
+        );
+        gate.release();
+        assert!(!row.await.unwrap().unwrap().stale);
+        let result = operation.await.unwrap();
+        assert_eq!(
+            result.is_ok(),
+            timely,
+            "{reply_at:?}/{resume_at}: {result:?}"
+        );
+        if let Err(error) = result {
+            assert!(error.to_string().contains("budget"), "{error}");
+        }
+        drop(caller);
+        let (reply, installed) = oneshot::channel();
+        actual
+            .send(RibUpdate::QueryInstalledExportChain { peer, reply })
+            .await
+            .unwrap();
+        assert_eq!(
+            installed.await.unwrap().unwrap().chain,
+            Some(deny_policy_chain().compiled_shared())
+        );
+        actor.abort();
+    }
+}
+
 /// The single-peer export replacement runs only inside an owned hot update,
 /// whose settlement owner bounds it, and a miss there fences. So with no
 /// walk budget it waits for capacity past `RIB_REPLY_TIMEOUT` rather than
@@ -3525,6 +3659,7 @@ async fn inline_capacity_wait_outlives_rib_reply_timeout_and_then_dispatches() {
             .replace_peer_export_policy_in_rib(
                 &key(peer),
                 Some(deny_policy_chain()),
+                None,
                 None,
                 OperatorReadAdmission::Served,
             )

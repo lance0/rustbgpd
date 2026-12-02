@@ -3427,6 +3427,7 @@ impl RibManager {
         self.policy_transition_stats = super::PolicyTransitionStats::default();
         let replacements = (0..n_peers)
             .map(|index| PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: Self::bench_peer_address(index),
                 export_policy: Some(export_policy.clone()),
             })

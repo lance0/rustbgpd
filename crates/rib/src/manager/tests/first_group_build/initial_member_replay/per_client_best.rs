@@ -469,6 +469,7 @@ fn per_client_best_regroup_mid_replay_owes_one_marker_for_the_new_group() {
         let (reply, mut result) = oneshot::channel();
         run.manager
             .handle_update(RibUpdate::ReplacePeerExportPolicy {
+                expected_registration: None,
                 peer: receiver(1),
                 export_policy: Some(community_chain(TAG)),
                 reply,

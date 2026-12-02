@@ -309,6 +309,7 @@ impl Lab {
             let replacements = pending
                 .iter()
                 .map(|&peer| PeerExportPolicyReplacement {
+                    original_registration: None,
                     peer,
                     export_policy: Some(policy.clone()),
                 })
@@ -347,6 +348,7 @@ impl Lab {
             .peers
             .iter()
             .map(|&peer| PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(policy.clone()),
             })
@@ -443,6 +445,7 @@ impl Lab {
                     let (reply, mut response) = oneshot::channel();
                     self.manager
                         .handle_update(RibUpdate::ReplacePeerExportPolicy {
+                            expected_registration: None,
                             peer: replacement.peer,
                             export_policy: replacement.export_policy,
                             reply,

@@ -1291,6 +1291,7 @@ fn group_ledger_follows_a_receiver_into_another_group() {
     delete(&mut manager, rtbh);
     let (reply, mut response) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: observer,
         export_policy: Some(super::update_groups::community_chain(0xFC00_0001)),
         reply,
@@ -3382,6 +3383,7 @@ fn grouped_helper_keeps_its_ordinary_row_across_a_batched_policy_move() {
     let (reply, mut response) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
         replacements: vec![crate::update::PeerExportPolicyReplacement {
+            original_registration: None,
             peer: observer,
             export_policy: Some(deny_external),
         }],

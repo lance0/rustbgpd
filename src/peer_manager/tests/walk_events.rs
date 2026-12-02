@@ -216,6 +216,7 @@ fn answer(update: RibUpdate) {
                 .iter()
                 .rev()
                 .map(|replacement| PeerExportPolicyRestoreReceipt::Restored {
+                    original_matched: false,
                     peer: replacement.peer,
                 })
                 .collect()));

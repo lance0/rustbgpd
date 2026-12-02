@@ -6649,9 +6649,17 @@ impl RibManager {
             } => self.handle_apply_outbound_prefix_limits(txn, activate, reply),
             RibUpdate::ReplacePeerExportPolicy {
                 peer,
+                expected_registration,
                 export_policy,
                 reply,
-            } => self.handle_replace_peer_export_policy(peer, export_policy, reply),
+            } => {
+                self.handle_replace_peer_export_policy(
+                    peer,
+                    expected_registration.as_ref(),
+                    export_policy,
+                    reply,
+                );
+            }
             RibUpdate::ReplacePeerExportPolicies {
                 preparation,
                 replacements,
@@ -6676,7 +6684,7 @@ impl RibManager {
                 reply,
             } => {
                 // Never skipped on a closed reply: see the command's contract.
-                let outcome = self.apply_paced_export_policies(replacements, cost);
+                let outcome = self.apply_paced_export_policies(replacements, cost, true);
                 self.publish_export_roster();
                 let _ = reply.send(outcome);
             }

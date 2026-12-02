@@ -3,7 +3,7 @@
 //! of OLD. A failed confirmation never changes the RIB's underlying result.
 use super::super::collision::{peer_update, read_bgp_message, send_bgp_message};
 use super::*;
-use crate::peer_manager::policy::PolicySnapshotFailureKind;
+use crate::peer_manager::policy::{PolicySnapshotFailure, PolicySnapshotFailureKind};
 use rustbgpd_api::peer_types::ResolvedPeerPolicy;
 use rustbgpd_rib::RibCommandError;
 use rustbgpd_transport::{ImportPolicyInstall, PeerCommandError};
@@ -118,10 +118,12 @@ fn relay(
     ending: Ending,
     mut rx: mpsc::Receiver<RibUpdate>,
     actual: mpsc::Sender<RibUpdate>,
+    export_ack: oneshot::Sender<rustbgpd_rib::update::ExportRegistration>,
 ) -> (tokio::task::JoinHandle<()>, oneshot::Receiver<()>) {
     let (observed, receipt) = oneshot::channel();
     let task = tokio::spawn(async move {
         let mut observed = Some(observed);
+        let mut export_ack = Some(export_ack);
         while let Some(update) = rx.recv().await {
             if let RibUpdate::ConfirmImportRollbackTeardown {
                 peer,
@@ -177,6 +179,27 @@ fn relay(
                     .expect("exactly one original-session read")
                     .send(())
                     .unwrap();
+            } else if let RibUpdate::ReplacePeerExportPolicy {
+                peer,
+                expected_registration: Some(id),
+                export_policy,
+                reply,
+            } = update
+            {
+                assert_eq!(export_policy, Some(deny_policy_chain()));
+                let (sent, answered) = oneshot::channel();
+                actual
+                    .send(RibUpdate::ReplacePeerExportPolicy {
+                        peer,
+                        expected_registration: Some(id.clone()),
+                        export_policy,
+                        reply: sent,
+                    })
+                    .await
+                    .unwrap();
+                answered.await.unwrap().unwrap();
+                export_ack.take().unwrap().send(id).unwrap();
+                reply.send(Ok(())).unwrap();
             } else {
                 actual.send(update).await.unwrap();
             }
@@ -210,7 +233,8 @@ async fn check(ending: Ending, owed: bool, owed_export: bool) {
     let (_, rib, rib_task) = manager_with_rib();
     let (tx, rx) = mpsc::channel(64);
     let mut mgr = manager_on(tx);
-    let (relay, receipt) = relay(ending, rx, rib.clone());
+    let (export_ack, mut export_receipt) = oneshot::channel();
+    let (relay, receipt) = relay(ending, rx, rib.clone(), export_ack);
     let mut source = ready_source(&mut mgr, owed).await;
     if owed_export {
         refuse_export_in_rib(&mut mgr).await;
@@ -219,6 +243,10 @@ async fn check(ending: Ending, owed: bool, owed_export: bool) {
     let commands = mgr.peers[&key(MEMBER)].handle().commands_sender();
     let old = mgr.peers[&key(MEMBER)].import_policy.clone();
     let source_export = mgr.peers[&key(MEMBER)].export_policy.clone();
+    let member = &mgr.peers[&key(MEMBER)];
+    let owner = member
+        .handle()
+        .capture_export_registration(mgr.rib_peer_of(&key(MEMBER)), member.session_id());
     let first = "192.0.2.1".parse().unwrap();
     let last = "192.0.2.3".parse().unwrap();
     let (before, old_ack) = gate_peer(first, ImportPolicyInstall::Restore);
@@ -240,6 +268,22 @@ async fn check(ending: Ending, owed: bool, owed_export: bool) {
         .into();
     let driver = async {
         let refuse = new_ack.await.unwrap();
+        if owed_export {
+            let owner = owner.as_ref().unwrap();
+            let committed = export_receipt.try_recv().unwrap();
+            assert!(committed.names(owner.peer, owner.session_id));
+            let (reply, installed) = oneshot::channel();
+            rib.send(RibUpdate::QueryInstalledExportChain {
+                peer: owner.peer,
+                reply,
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                installed.await.unwrap().unwrap().chain,
+                Some(deny_policy_chain().compiled_shared())
+            );
+        }
         send_bgp_message(&mut source, &peer_update([198, 51, 100, 0], None)).await;
         while loc_rib_count(&rib).await != 1 {
             tokio::task::yield_now().await;
@@ -268,7 +312,28 @@ async fn check(ending: Ending, owed: bool, owed_export: bool) {
         mgr.apply_resolved_policy_snapshot_classified(targets, true),
         driver
     );
-    let failure = result.unwrap_err();
+    assert_settlement(&mgr, ending, owed, old.as_ref(), &result.unwrap_err());
+    assert_eq!(
+        loc_rib_count(&rib).await,
+        0,
+        "the source's actual end removed the route admitted under NEW"
+    );
+    if ending != Ending::ExitedBeforeOld {
+        receipt
+            .await
+            .expect("confirmation actually crossed the source's FIFO");
+    }
+    relay.abort();
+    rib_task.abort();
+}
+
+fn assert_settlement(
+    mgr: &PeerManager,
+    ending: Ending,
+    owed: bool,
+    old: Option<&PolicyChain>,
+    failure: &PolicySnapshotFailure,
+) {
     let exact = matches!(
         ending,
         Ending::LiveBeforeOld | Ending::ExitedAfterOld | Ending::DelayedReceipt
@@ -285,24 +350,12 @@ async fn check(ending: Ending, owed: bool, owed_export: bool) {
     );
     let peer = &mgr.peers[&key(MEMBER)];
     if ending != Ending::ExitedBeforeOld {
-        assert_eq!(peer.import_policy, old);
+        assert_eq!(peer.import_policy.as_ref(), old);
     }
     assert_eq!(
         (peer.pending_refresh, peer.pending_export_apply),
-        (!exact || owed, owed_export)
+        (!exact || owed, false)
     );
-    assert_eq!(
-        loc_rib_count(&rib).await,
-        0,
-        "the source's actual end removed the route admitted under NEW"
-    );
-    if ending != Ending::ExitedBeforeOld {
-        receipt
-            .await
-            .expect("confirmation actually crossed the source's FIFO");
-    }
-    relay.abort();
-    rib_task.abort();
 }
 
 #[tokio::test]

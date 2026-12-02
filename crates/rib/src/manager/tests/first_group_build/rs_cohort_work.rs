@@ -1279,6 +1279,7 @@ fn a_waiter_regrouped_or_reloaded_registers_under_its_new_policy() {
             let (reply, mut response) = oneshot::channel();
             manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
                 replacements: vec![PeerExportPolicyReplacement {
+                    original_registration: None,
                     peer: receiver(n),
                     export_policy: Some(chain),
                 }],

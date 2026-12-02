@@ -294,6 +294,7 @@ async fn rtc_no_advertise_withdraws_exact_prior_and_recovers() {
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: target,
         export_policy: Some(rtc_no_advertise_policy(source_ip.addr(), true)),
         reply,
@@ -311,6 +312,7 @@ async fn rtc_no_advertise_withdraws_exact_prior_and_recovers() {
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: target,
         export_policy: Some(rtc_no_advertise_policy(source_ip.addr(), false)),
         reply,

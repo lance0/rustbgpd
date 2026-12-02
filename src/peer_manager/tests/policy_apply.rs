@@ -1,6 +1,8 @@
 use super::*;
 use rustbgpd_rib::PeerId;
 
+mod retry_owner;
+
 /// A policy-acking peer whose first `first_queries` state queries answer
 /// `first_state` and every later one `subsequent_state`. `None` drops the
 /// reply and produces a typed session-gone outcome.
@@ -183,7 +185,10 @@ async fn owned_policy_cohort_failure_reports_fully_compensated() {
         assert_eq!(replacements[0].peer, first);
         reply
             .send(Ok(vec![
-                rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored { peer: first },
+                rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                    original_matched: false,
+                    peer: first,
+                },
             ]))
             .unwrap();
     });
@@ -513,13 +518,22 @@ async fn assert_non_established_rollback_rib_outcome(
         );
         let reply_result = match rollback_outcome {
             NonEstablishedRollbackRibOutcome::Registered => Ok(vec![
-                rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored { peer: failing },
-                rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored { peer: flapping },
+                rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                    original_matched: false,
+                    peer: failing,
+                },
+                rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                    original_matched: false,
+                    peer: flapping,
+                },
             ]),
             NonEstablishedRollbackRibOutcome::NotFound
             | NonEstablishedRollbackRibOutcome::EstablishedNotFound
             | NonEstablishedRollbackRibOutcome::SessionGoneNotFound => Ok(vec![
-                rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored { peer: failing },
+                rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                    original_matched: false,
+                    peer: failing,
+                },
                 rustbgpd_rib::PeerExportPolicyRestoreReceipt::NotFound { peer: flapping },
             ]),
             NonEstablishedRollbackRibOutcome::Internal => Err(
@@ -1017,7 +1031,10 @@ async fn apply_resolved_policy_snapshot_restores_partially_mutated_failing_peer(
         assert_eq!(replacements[0].peer, address);
         reply
             .send(Ok(vec![
-                rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored { peer: address },
+                rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                    original_matched: false,
+                    peer: address,
+                },
             ]))
             .unwrap();
     };
@@ -1610,6 +1627,7 @@ async fn apply_resolved_policy_snapshot_rearms_refresh_on_compound_rollback_fail
                         .rev()
                         .map(
                             |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                original_matched: false,
                                 peer: replacement.peer,
                             },
                         )
@@ -2227,6 +2245,11 @@ fn refusing_rib_relay(
                 continue;
             }
             match update {
+                RibUpdate::ReplacePeerExportPolicy { reply, .. } => {
+                    let _ = reply.send(Err(rustbgpd_rib::RibCommandError::internal(
+                        "export replacement refused",
+                    )));
+                }
                 RibUpdate::ReplacePeerExportPoliciesAuthoritatively { reply, .. } => {
                     let _ = reply.send(Err(rustbgpd_rib::RibCommandError::internal(
                         "export batch refused",
@@ -2243,33 +2266,55 @@ fn refusing_rib_relay(
 }
 
 /// Register `peer`'s session with the RIB, as its `PeerUp` does.
-async fn register_rib_session(
+pub(super) async fn register_rib_session(
     rib_tx: &mpsc::Sender<RibUpdate>,
     mgr: &PeerManager,
     peer: IpAddr,
     export_policy: Option<PolicyChain>,
 ) -> mpsc::Receiver<rustbgpd_rib::update::OutboundRouteUpdate> {
+    register_rib_session_as(
+        rib_tx,
+        peer,
+        mgr.peers[&key(peer)].session_id(),
+        export_policy,
+        &mgr.peers[&key(peer)].handle().rib_registration_state(),
+        vec![(Afi::Ipv4, Safi::Unicast)],
+    )
+    .await
+}
+
+async fn register_rib_session_as(
+    rib_tx: &mpsc::Sender<RibUpdate>,
+    peer: IpAddr,
+    session_id: u64,
+    export_policy: Option<PolicyChain>,
+    publisher: &rustbgpd_transport::handle::RibRegistrationState,
+    sendable_families: Vec<(Afi, Safi)>,
+) -> mpsc::Receiver<rustbgpd_rib::update::OutboundRouteUpdate> {
     let (outbound_tx, outbound_rx) = mpsc::channel(64);
-    rib_tx
-        .send(RibUpdate::PeerUp {
-            supersedes: None,
-            peer: PeerId::from_addr(peer),
-            session_id: mgr.peers[&key(peer)].session_id(),
-            peer_asn: 65002,
-            peer_router_id: Ipv4Addr::new(192, 0, 2, 1),
-            outbound_tx,
-            export_policy,
-            sendable_families: vec![(Afi::Ipv4, Safi::Unicast)],
-            is_ebgp: true,
-            route_reflector_client: false,
-            orr_vantage: None,
-            per_client_best: false,
-            interpret_rfc1997: true,
-            add_path_send_families: Vec::new(),
-            add_path_send_max: 0,
-            negotiated_orf_recv: Vec::new(),
-            negotiated_llgr_families: Vec::new(),
-        })
+    publisher
+        .send_test_lifecycle(
+            rib_tx,
+            RibUpdate::PeerUp {
+                supersedes: None,
+                peer: PeerId::from_addr(peer),
+                session_id,
+                peer_asn: 65002,
+                peer_router_id: Ipv4Addr::new(192, 0, 2, 1),
+                outbound_tx,
+                export_policy,
+                sendable_families,
+                is_ebgp: true,
+                route_reflector_client: false,
+                orr_vantage: None,
+                per_client_best: false,
+                interpret_rfc1997: true,
+                add_path_send_families: Vec::new(),
+                add_path_send_max: 0,
+                negotiated_orf_recv: Vec::new(),
+                negotiated_llgr_families: Vec::new(),
+            },
+        )
         .await
         .unwrap();
     outbound_rx
@@ -3265,4 +3310,152 @@ async fn import_edit_refused_after_an_applied_target_still_compensates() {
 
     drop(mgr);
     rib.await.unwrap();
+}
+
+/// Both duties are left from one earlier update: the session accepted both
+/// chains, but the RIB refused its replacement before any import refresh.
+/// In the next snapshot the two directions independently stay OLD or change.
+#[tokio::test(start_paused = true)]
+async fn compensated_snapshot_settles_prior_work_under_the_restored_chains() {
+    use super::super::policy::PolicySnapshotFailureKind;
+    use rustbgpd_api::peer_types::ResolvedPeerPolicy;
+    use rustbgpd_policy::{Policy, PolicyAction};
+
+    for (change_import, change_export, can_refresh) in [
+        (false, false, true),
+        (true, false, true),
+        (false, true, true),
+        (false, false, false),
+    ] {
+        let (mut mgr, _unused) = rfc8212_status_manager();
+        let refuse_first = AtomicBool::new(true);
+        let (rib, relay) = refusing_rib_relay(move |msg| {
+            matches!(msg, RibUpdate::ReplacePeerExportPolicy { .. })
+                && refuse_first.swap(false, Ordering::SeqCst)
+        });
+        mgr.rib_tx = rib.clone();
+        let p = IpAddr::from([10, 0, 0, 2]);
+        let q = IpAddr::from([10, 0, 0, 3]);
+        let (installed, refreshes) = install_import_recording_peer_at(
+            &mut mgr,
+            &key(p),
+            can_refresh,
+            1,
+            Some(deny_policy_chain()),
+        );
+        let old_import = validation_policy_chain(ImportValidationDependency::Rpki);
+        let old_export = PolicyChain::new(vec![Policy {
+            entries: Vec::new(),
+            default_action: PolicyAction::Permit,
+        }]);
+        mgr.update_runtime_policies(p, Some(old_import.clone()), None)
+            .await
+            .expect("down session accepts the import for its next establishment");
+        rib.send(RibUpdate::SetPeerExportEncoder {
+            peer: PeerId::from_addr(p),
+            session_id: mgr.peers[&key(p)].session_id(),
+            encoder: Arc::new(crate::test_support::AnyExport),
+        })
+        .await
+        .unwrap();
+        let client = register_rib_session(&rib, &mgr, p, None).await;
+        let earlier = mgr
+            .update_runtime_policies(p, Some(old_import.clone()), Some(old_export.clone()))
+            .await
+            .unwrap_err();
+        assert!(earlier.contains("replacement refused"), "{earlier}");
+        assert!(mgr.peers[&key(p)].pending_refresh && mgr.peers[&key(p)].pending_export_apply);
+        assert_eq!(refreshes.load(Ordering::SeqCst), 0);
+
+        let (q_installs, _) =
+            install_import_recording_peer_at(&mut mgr, &key(q), false, 1, Some(old_import.clone()));
+        let candidate = |changed, old: &PolicyChain| {
+            Some(if changed {
+                deny_policy_chain()
+            } else {
+                old.clone()
+            })
+        };
+        let p_target = ResolvedPeerPolicy {
+            address: p,
+            interface: None,
+            import_policy: candidate(change_import, &old_import),
+            export_policy: candidate(change_export, &old_export),
+        };
+        let q_target = ResolvedPeerPolicy {
+            address: q,
+            interface: None,
+            import_policy: Some(deny_policy_chain()),
+            export_policy: None,
+        };
+        let failure = mgr
+            .apply_resolved_policy_snapshot_classified(vec![p_target, q_target], true)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            failure.kind,
+            PolicySnapshotFailureKind::FullyCompensated,
+            "{}",
+            failure.message()
+        );
+        assert!(q_installs.lock().unwrap().is_empty());
+        assert_eq!(mgr.peers[&key(q)].import_policy, Some(old_import.clone()));
+        let managed = &mgr.peers[&key(p)];
+        assert_eq!(managed.pending_refresh, !can_refresh);
+        assert!(!managed.pending_export_apply);
+        assert_eq!(managed.import_policy, Some(old_import.clone()));
+        assert_eq!(managed.export_policy, Some(old_export.clone()));
+        let old = Some(old_import);
+        let expected_installs = if change_import {
+            vec![old.clone(), Some(deny_policy_chain()), old]
+        } else {
+            vec![old]
+        };
+        assert_eq!(*installed.lock().unwrap(), expected_installs);
+        assert_eq!(
+            refreshes.load(Ordering::SeqCst),
+            usize::from(can_refresh) + usize::from(change_import)
+        );
+        assert_prior_export_serves_client(&mgr, p, q, &old_export, client).await;
+        relay.abort();
+    }
+}
+
+async fn assert_prior_export_serves_client(
+    mgr: &PeerManager,
+    target: IpAddr,
+    source: IpAddr,
+    expected: &PolicyChain,
+    mut client: mpsc::Receiver<rustbgpd_rib::update::OutboundRouteUpdate>,
+) {
+    let (reply, received) = oneshot::channel();
+    mgr.rib_tx
+        .send(RibUpdate::QueryInstalledExportChain {
+            peer: PeerId::from_addr(target),
+            reply,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        received.await.unwrap().unwrap().chain,
+        Some(expected.compiled_shared())
+    );
+
+    let _source = register_rib_session(&mgr.rib_tx, mgr, source, None).await;
+    let evaluate = window_route_evaluation(source, mgr.peers[&key(source)].session_id());
+    mgr.rib_tx.send(evaluate(true)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(update) = client.recv().await {
+            if update
+                .announce
+                .iter()
+                .any(|row| row.prefix == window_prefix())
+            {
+                return;
+            }
+        }
+        panic!("registered client's outbound channel closed");
+    })
+    .await
+    .expect("OLD export permits the new prefix");
 }

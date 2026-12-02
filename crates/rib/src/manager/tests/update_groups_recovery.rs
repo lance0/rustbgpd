@@ -750,6 +750,7 @@ fn a_batched_refusal_retains_source_keys_for_targeted_recovery() {
         let (reply, mut response) = oneshot::channel();
         manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
             replacements: vec![PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: member,
                 export_policy: Some(policy(1, 2)),
             }],
@@ -822,6 +823,7 @@ fn budget_refused_batched_narrowing_keeps_current_withdrawal_duties() {
     let (reply, mut response) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
         replacements: vec![PeerExportPolicyReplacement {
+            original_registration: None,
             peer: member,
             export_policy: Some(policy(1, 2)),
         }],

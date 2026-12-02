@@ -2433,6 +2433,7 @@ async fn apply_authoritative_policy_handoff(
     for &peer in peers {
         let (reply, response) = oneshot::channel();
         tx.send(RibUpdate::ReplacePeerExportPolicy {
+            expected_registration: None,
             peer,
             export_policy: export_policy.clone(),
             reply,
@@ -2549,6 +2550,7 @@ async fn run_clean_transition_equivalence(force_ungrouped: bool) -> Vec<Vec<Stri
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(next_policy.clone()),
             })
@@ -2668,6 +2670,7 @@ async fn replace_export_policy_after_peer_down_returns_typed_not_found() {
     .unwrap();
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer,
         export_policy: None,
         reply,
@@ -3092,6 +3095,7 @@ async fn content_identical_policy_replace_is_key_stable() {
     // same interned index ⇒ identical key ⇒ no regroup.
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer,
         export_policy: Some(deny_chain(prefix)),
         reply: reply_tx,
@@ -3120,6 +3124,7 @@ async fn content_identical_policy_replace_is_key_stable() {
     let other = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer,
         export_policy: Some(deny_chain(other)),
         reply: reply_tx,
@@ -3146,6 +3151,7 @@ async fn content_identical_policy_replace_is_key_stable() {
     // path with the recorded reason (also a regroup).
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer,
         export_policy: Some(peer_context_chain()),
         reply: reply_tx,
@@ -3345,6 +3351,7 @@ async fn clean_policy_transition_builds_and_probes_once_per_wire_cohort() {
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(next_policy.clone()),
             })
@@ -3514,6 +3521,7 @@ async fn divergent_group_handoff_count(members: u8) -> f64 {
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: PeerId::from_addr(peer),
                 export_policy: Some(next_policy.clone()),
             })
@@ -3679,6 +3687,7 @@ async fn clean_policy_transition_replies_for_cohort_and_leaves_unrelated_debt_vi
         replacements: cohort
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: PeerId::from_addr(peer),
                 export_policy: Some(next_policy.clone()),
             })
@@ -3849,6 +3858,7 @@ async fn clean_policy_transition_existing_destination_shares_every_members_count
         replacements: moving
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(next_policy.clone()),
             })
@@ -3998,6 +4008,7 @@ async fn clean_policy_transition_isolates_readiness_from_general_query_flood() {
     let replacements = peers
         .iter()
         .map(|&peer| crate::update::PeerExportPolicyReplacement {
+            original_registration: None,
             peer: PeerId::from_addr(peer),
             export_policy: Some(next_policy.clone()),
         })
@@ -4189,6 +4200,7 @@ async fn rejected_policy_transition_batches_leave_observability_idle() {
     manager.handle_replace_peer_export_policies(
         None,
         vec![crate::update::PeerExportPolicyReplacement {
+            original_registration: None,
             peer: PeerId::from_addr("192.0.2.250".parse().unwrap()),
             export_policy: None,
         }],
@@ -4348,6 +4360,7 @@ async fn abandoned_authoritative_replacement_batch_is_skipped() {
 
         manager.handle_replace_peer_export_policies_authoritatively(
             vec![crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(deny_all),
             }],
@@ -4387,6 +4400,7 @@ async fn duplicate_pending_policy_transition_returns_internal_error_without_gaug
     let (outbound_tx, _outbound_rx) = mpsc::channel(1);
     manager.outbound_peers.insert(peer, outbound_tx);
     let replacement = crate::update::PeerExportPolicyReplacement {
+        original_registration: None,
         peer,
         export_policy: None,
     };
@@ -4444,6 +4458,7 @@ async fn accepted_policy_transition_does_not_drain_prequeued_general_queries() {
     manager.handle_replace_peer_export_policies(
         None,
         vec![crate::update::PeerExportPolicyReplacement {
+            original_registration: None,
             peer,
             export_policy: None,
         }],
@@ -4588,6 +4603,7 @@ async fn clean_policy_transition_finishes_after_reply_and_channels_close() {
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: PeerId::from_addr(peer),
                 export_policy: Some(next_policy.clone()),
             })
@@ -4698,6 +4714,7 @@ async fn clean_policy_transition_fence_returns_exhausted_fleet_rows_without_new_
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: PeerId::from_addr(peer),
                 export_policy: Some(next_policy.clone()),
             })
@@ -4820,6 +4837,7 @@ async fn clean_policy_transition_falls_back_wholesale_on_member_ceiling_rejectio
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(next_policy.clone()),
             })
@@ -4946,6 +4964,7 @@ async fn clean_policy_transition_falls_back_wholesale_on_member_ceiling_rejectio
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(old_policy.clone()),
             })
@@ -5079,6 +5098,7 @@ async fn clean_policy_transition_falls_back_wholesale_for_add_path_member() {
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(next_policy.clone()),
             })
@@ -5234,6 +5254,7 @@ async fn clean_policy_transition_admits_rs_control_members_on_untagged_inventory
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(next_policy.clone()),
             })
@@ -5385,6 +5406,7 @@ async fn clean_policy_transition_tagged_source_keeps_rs_members_on_authoritative
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(next_policy.clone()),
             })
@@ -5508,6 +5530,7 @@ async fn clean_policy_transition_saturation_falls_back_and_heals_without_duplica
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(next_policy.clone()),
             })
@@ -5635,6 +5658,7 @@ async fn clean_policy_transition_generation_change_rejects_stale_plan() {
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(next_policy.clone()),
             })
@@ -5859,6 +5883,7 @@ async fn residue_gauge_clears_after_dirty_leaver_moves_to_per_peer_path() {
     // extra withdraw — still residue.
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer,
         export_policy: Some(peer_context_chain()),
         reply: reply_tx,
@@ -5976,6 +6001,7 @@ async fn content_identical_replace_keeps_export_term_hit_counters() {
     // SIGHUP / txn no-op shape). The installed instance must survive.
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer,
         export_policy: Some(deny_chain(denied)),
         reply: reply_tx,
@@ -6012,6 +6038,7 @@ async fn content_identical_replace_keeps_export_term_hit_counters() {
     // in the table), pinning "reset on material change".
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer,
         export_policy: Some(deny_chain(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24))),
         reply: reply_tx,
@@ -6537,6 +6564,7 @@ pub(super) fn start_clean_transition(
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(next_policy.clone()),
             })
@@ -6560,6 +6588,7 @@ async fn assert_fenced_destination_waits_for_registration(
         replacements: members
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: None,
             })
@@ -7187,6 +7216,7 @@ async fn post_commit_query_trace_is_consumed_by_idle_select_arm_query() {
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(next_policy.clone()),
             })
@@ -7653,6 +7683,7 @@ async fn fence_holds_queued_work_until_commit_flush_terminal() {
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(mid_policy.clone()),
             })
@@ -7681,6 +7712,7 @@ async fn fence_holds_queued_work_until_commit_flush_terminal() {
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(final_policy.clone()),
             })
@@ -9673,6 +9705,7 @@ async fn prepared_destination_commits_with_interleaved_churn() {
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: PeerId::from_addr(peer),
                 export_policy: Some(next_policy.clone()),
             })
@@ -9979,6 +10012,7 @@ async fn transition_immediately_after_prepare_commits_without_leaks() {
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: PeerId::from_addr(peer),
                 export_policy: Some(next_policy.clone()),
             })
@@ -10353,6 +10387,7 @@ async fn prestage_discarded_when_cohort_resolves_different_destination() {
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: PeerId::from_addr(peer),
                 export_policy: Some(committed_policy.clone()),
             })
@@ -16263,6 +16298,7 @@ fn batch_replacements(
     members
         .iter()
         .map(|&peer| crate::update::PeerExportPolicyReplacement {
+            original_registration: None,
             peer,
             export_policy: Some(export_policy.clone()),
         })
@@ -17719,6 +17755,7 @@ fn duplicate_peer_authoritative_batch_retires_prestaged_inventory() {
     let policy = community_chain(0xFDE8_2102);
     complete_prestage(&mut manager, peers[0], &policy);
     let duplicate = crate::update::PeerExportPolicyReplacement {
+        original_registration: None,
         peer: peers[1],
         export_policy: Some(policy.clone()),
     };
@@ -18031,10 +18068,12 @@ fn authoritative_rejected_and_duplicate_paths_emit_one_terminal_each() {
         .manager
         .apply_export_policy_replacements_synchronously(vec![
             crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(b.clone()),
             },
             crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(a.clone()),
             },
@@ -18067,14 +18106,17 @@ fn rollback_batch_reverses_order_reports_missing_and_rejects_duplicates() {
     let missing = peer_v4(Ipv4Addr::new(10, 99, 0, 1));
     let supplied = vec![
         PeerExportPolicyReplacement {
+            original_registration: None,
             peer: fleet.members[0],
             export_policy: Some(prior.clone()),
         },
         PeerExportPolicyReplacement {
+            original_registration: None,
             peer: fleet.members[1],
             export_policy: Some(prior.clone()),
         },
         PeerExportPolicyReplacement {
+            original_registration: None,
             peer: missing,
             export_policy: Some(prior.clone()),
         },
@@ -18088,9 +18130,11 @@ fn rollback_batch_reverses_order_reports_missing_and_rejects_duplicates() {
         vec![
             PeerExportPolicyRestoreReceipt::NotFound { peer: missing },
             PeerExportPolicyRestoreReceipt::Restored {
+                original_matched: false,
                 peer: fleet.members[1]
             },
             PeerExportPolicyRestoreReceipt::Restored {
+                original_matched: false,
                 peer: fleet.members[0]
             },
         ]
@@ -18108,10 +18152,12 @@ fn rollback_batch_reverses_order_reports_missing_and_rejects_duplicates() {
         .manager
         .restore_export_policy_replacements_synchronously(vec![
             PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: duplicate,
                 export_policy: Some(candidate.clone()),
             },
             PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: duplicate,
                 export_policy: None,
             },
@@ -18391,6 +18437,7 @@ fn batched_authoritative_apply_skips_unregistered_and_degrades_dead_channels() {
     let unregistered = peer_v4(Ipv4Addr::new(10, 40, 9, 9));
     let mut replacements = batch_replacements(&fleet.members, &next_policy);
     replacements.push(crate::update::PeerExportPolicyReplacement {
+        original_registration: None,
         peer: unregistered,
         export_policy: Some(next_policy.clone()),
     });
@@ -19228,6 +19275,7 @@ async fn send_peer_down(tx: &mpsc::Sender<RibUpdate>, peer: PeerId) {
 async fn replace_one(tx: &mpsc::Sender<RibUpdate>, peer: PeerId, chain: PolicyChain) {
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer,
         export_policy: Some(chain),
         reply,
@@ -19355,14 +19403,17 @@ async fn export_roster_follows_the_rib_through_every_owner_transition() {
     tx.send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
         replacements: vec![
             crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: a,
                 export_policy: Some(community_chain(0xFDE8_3603)),
             },
             crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: b,
                 export_policy: Some(community_chain(0xFDE8_3603)),
             },
             crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: c,
                 export_policy: Some(peer_context_chain_for(65097)),
             },
@@ -19375,6 +19426,7 @@ async fn export_roster_follows_the_rib_through_every_owner_transition() {
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ApplyPacedExportPolicies {
         replacements: vec![crate::update::PeerExportPolicyReplacement {
+            original_registration: None,
             peer: c,
             export_policy: Some(peer_context_chain_for(65097)),
         }],
@@ -19406,10 +19458,12 @@ async fn export_roster_follows_the_rib_through_every_owner_transition() {
     tx.send(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
         replacements: vec![
             crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: a,
                 export_policy: Some(community_chain(0xFDE8_3601)),
             },
             crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: c,
                 export_policy: Some(peer_context_chain()),
             },
@@ -20980,6 +21034,7 @@ impl OverlapPolicy {
             Self::Single => {
                 let (reply, response) = oneshot::channel();
                 tx.try_send(RibUpdate::ReplacePeerExportPolicy {
+                    expected_registration: None,
                     peer: members[0],
                     export_policy: None,
                     reply,
@@ -20995,6 +21050,7 @@ impl OverlapPolicy {
                     replacements: members[..2]
                         .iter()
                         .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                            original_registration: None,
                             peer,
                             export_policy: None,
                         })
@@ -21301,6 +21357,7 @@ async fn closing_a_parked_policy_reply_cancels_forward_but_still_restores() {
         let replacements = members
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: None,
             })

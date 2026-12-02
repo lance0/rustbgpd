@@ -1281,6 +1281,7 @@ impl Harness {
                 for arm in &mut self.arms {
                     let reply = arm.reply();
                     arm.send(RibUpdate::ReplacePeerExportPolicy {
+                        expected_registration: None,
                         peer: peer_id(peer),
                         export_policy: policy(variant),
                         reply,
