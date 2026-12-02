@@ -45,11 +45,13 @@ mod outbound_owing;
 mod outbound_prefix_limits;
 mod parked_primaries;
 mod peer_lifecycle;
+mod pending_session;
 mod queries;
 mod replacement_summaries;
 use crate::PeerId;
 use crate::fast_hash::ShardedMap;
 use peer_lifecycle::{PeerUpRegistration, SessionTeardownDisposition};
+use pending_session::PendingSessionMap;
 mod route_refresh;
 mod selection_deferral;
 mod service_opportunity;
@@ -865,31 +867,31 @@ pub struct RibManager {
     evpn_feed_receipt_count: usize,
     /// Session-stamped local role staged before `PeerUp`, so the initial
     /// Adj-RIB-Out build can enforce RFC 9234 OTC egress rules.
-    pending_peer_export_context: HashMap<(PeerId, u64), Option<BgpRole>>,
+    pending_peer_export_context: PendingSessionMap<Option<BgpRole>>,
     /// Session-stamped negotiated-but-withheld families staged before
     /// `PeerUp` (`RibUpdate::SetPeerWithheldFamilies`).
-    pending_peer_withheld_families: HashMap<(PeerId, u64), Vec<crate::update::WithheldFamily>>,
+    pending_peer_withheld_families: PendingSessionMap<Vec<crate::update::WithheldFamily>>,
     /// Session-stamped RFC 7947 §2.3.2 control-community context staged
     /// before `PeerUp` (the RS-side local ASN when the session interprets
     /// route-server control communities).
-    pending_peer_rs_control: HashMap<(PeerId, u64), Option<u32>>,
+    pending_peer_rs_control: PendingSessionMap<Option<u32>>,
     /// Session-stamped exact encoder staged immediately before `PeerUp`.
     /// Keeping the handle separate from the legacy registration payload
     /// avoids making every non-transport `PeerUp` producer construct a fake
     /// wire encoder while still fencing collision losers by session id.
-    pending_peer_export_encoders: HashMap<(PeerId, u64), Arc<dyn ExactExportEncoder>>,
+    pending_peer_export_encoders: PendingSessionMap<Arc<dyn ExactExportEncoder>>,
     /// Neighbor export-policy totals staged before `PeerUp`, keyed like the
     /// encoders above.
-    pending_peer_export_counters: HashMap<(PeerId, u64), crate::update::ExportPolicyCounters>,
+    pending_peer_export_counters: PendingSessionMap<crate::update::ExportPolicyCounters>,
     /// Session-stamped peer GR capability context staged immediately before
     /// `PeerUp`, used only by the process-start RFC 4724 selection gate.
-    pending_peer_gr_context: HashMap<(PeerId, u64), PeerSelectionDeferralContext>,
+    pending_peer_gr_context: PendingSessionMap<PeerSelectionDeferralContext>,
     /// Accepted provenance awaiting its matching session registration.
-    pending_peer_source_context: HashMap<(PeerId, u64), Arc<crate::update::PeerSourceContext>>,
+    pending_peer_source_context: PendingSessionMap<Arc<crate::update::PeerSourceContext>>,
     /// Committed owner authority; history allocation remains absent in production.
     dampening_history: dampening_history::DampeningHistoryState,
     /// Policy identity awaiting its matching registration, before initial export.
-    pending_peer_policy_context: HashMap<(PeerId, u64), Option<String>>,
+    pending_peer_policy_context: PendingSessionMap<Option<String>>,
     /// Exact encoder owned by the active outbound registration. Every
     /// precommit pass captures one immutable snapshot from this handle and
     /// attaches that same snapshot to the outbound envelope.
@@ -3331,15 +3333,15 @@ impl RibManager {
             retention_owner: HashMap::new(),
             superseded_session: HashMap::new(),
             evpn_feed_receipt_count: 0,
-            pending_peer_export_context: HashMap::new(),
-            pending_peer_withheld_families: HashMap::new(),
-            pending_peer_rs_control: HashMap::new(),
-            pending_peer_export_encoders: HashMap::new(),
-            pending_peer_export_counters: HashMap::new(),
-            pending_peer_gr_context: HashMap::new(),
-            pending_peer_source_context: HashMap::new(),
+            pending_peer_export_context: PendingSessionMap::default(),
+            pending_peer_withheld_families: PendingSessionMap::default(),
+            pending_peer_rs_control: PendingSessionMap::default(),
+            pending_peer_export_encoders: PendingSessionMap::default(),
+            pending_peer_export_counters: PendingSessionMap::default(),
+            pending_peer_gr_context: PendingSessionMap::default(),
+            pending_peer_source_context: PendingSessionMap::default(),
             dampening_history: dampening_history::DampeningHistoryState::default(),
-            pending_peer_policy_context: HashMap::new(),
+            pending_peer_policy_context: PendingSessionMap::default(),
             peer_export_encoders: HashMap::new(),
             peer_unexportable: HashMap::new(),
             #[cfg(test)]

@@ -269,6 +269,91 @@ fn deferred_registration_with_zero_rows_is_not_confirmed() {
     );
 }
 
+/// Per-peer staging work is independent of unrelated peers: thousands of
+/// other peers' staged sessions neither reject the queried peer nor get
+/// examined by its lookup.
+#[test]
+fn unrelated_staged_peers_do_not_enter_the_read() {
+    let mut manager = manager();
+    for n in 0..2048u32 {
+        let other = peer_v4(Ipv4Addr::from(0xCB00_0000 + n));
+        manager.handle_update(RibUpdate::SetPeerPolicyContext {
+            peer: other,
+            session_id: 1,
+            peer_group: Some("other".into()),
+        });
+    }
+    let target = peer_v4(peer_addr(8));
+    manager.handle_update(RibUpdate::SetPeerPolicyContext {
+        peer: target,
+        session_id: 99,
+        peer_group: Some("target".into()),
+    });
+    let _ = crate::manager::pending_session::take_peer_samples();
+    assert_eq!(
+        confirm(&mut manager, target, 1),
+        ImportRollbackTeardown::SessionPresent {
+            peer: target,
+            requested_session_id: 1,
+            session_id: 99,
+            families: empty_slot(),
+        },
+        "the answer itself fails if the staging probe is skipped"
+    );
+    assert_eq!(
+        crate::manager::pending_session::take_peer_samples(),
+        1,
+        "one representative sample for the target, regardless of other peers"
+    );
+
+    let missing = peer_v4(peer_addr(9));
+    let _ = crate::manager::pending_session::take_peer_samples();
+    assert_eq!(
+        confirm(&mut manager, missing, 1),
+        ImportRollbackTeardown::Confirmed {
+            peer: missing,
+            session_id: 1,
+        }
+    );
+    assert_eq!(
+        crate::manager::pending_session::take_peer_samples(),
+        0,
+        "unrelated staged peers must not be visited"
+    );
+}
+
+/// Arbitrarily many staged ids for the queried peer keep the sample count
+/// constant: presence is refused from one representative entry, never by a
+/// walk or a newest-id computation.
+#[test]
+fn same_peer_staged_ids_keep_the_sample_constant() {
+    let target = peer_v4(peer_addr(10));
+    let mut manager = manager();
+    for session_id in 1..=1024 {
+        manager.handle_update(RibUpdate::SetPeerPolicyContext {
+            peer: target,
+            session_id,
+            peer_group: Some("same-peer".into()),
+        });
+    }
+    let _ = crate::manager::pending_session::take_peer_samples();
+    assert_eq!(
+        confirm(&mut manager, target, 1),
+        ImportRollbackTeardown::SessionPresent {
+            peer: target,
+            requested_session_id: 1,
+            session_id: 1,
+            families: empty_slot(),
+        },
+        "a representative staged id must still refuse the clean read"
+    );
+    assert_eq!(
+        crate::manager::pending_session::take_peer_samples(),
+        1,
+        "1024 same-peer staged ids must still cost one representative sample"
+    );
+}
+
 /// Registration context staged before `PeerUp` owns the next state. Without
 /// this check a replacement that has not yet registered would read as absent.
 #[test]

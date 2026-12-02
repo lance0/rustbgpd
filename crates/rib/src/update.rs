@@ -2545,8 +2545,9 @@ pub enum ImportRollbackTeardown {
         peer: PeerId,
         /// The exact id the caller asked about.
         requested_session_id: u64,
-        /// The observed owner: the registered/deferred session, or else the
-        /// newest session id with staged registration context.
+        /// The observed owner: the registered/deferred session, or else one
+        /// representative session id with staged registration context. Any
+        /// staged id refuses a clean read; this is not necessarily the newest.
         session_id: u64,
         /// Live Adj-RIB-In lengths in GR retention's family-table order:
         /// unicast, `FlowSpec`, EVPN, BGP-LS, VPN, labeled-unicast, RTC.

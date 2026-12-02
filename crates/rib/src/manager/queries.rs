@@ -4379,7 +4379,7 @@ impl RibManager {
         // must not read as the old session being gone.
         let owner = self
             .current_session_id(peer)
-            .or_else(|| self.staged_peer_session_id(peer));
+            .or_else(|| self.staged_peer_session_sample(peer));
         let verdict = match owner {
             Some(owner) => ImportRollbackTeardown::SessionPresent {
                 peer,
@@ -4397,23 +4397,38 @@ impl RibManager {
         let _ = reply.send(verdict);
     }
 
-    /// The newest session id with registration context staged before its
-    /// `PeerUp`. Collision-window senders interleave, so the staged maps are
-    /// keyed by `(peer, session_id)`; bounded by peers awaiting registration,
-    /// never by routes.
-    fn staged_peer_session_id(&self, peer: PeerId) -> Option<u64> {
-        self.pending_peer_export_context
-            .keys()
-            .chain(self.pending_peer_withheld_families.keys())
-            .chain(self.pending_peer_rs_control.keys())
-            .chain(self.pending_peer_export_encoders.keys())
-            .chain(self.pending_peer_export_counters.keys())
-            .chain(self.pending_peer_gr_context.keys())
-            .chain(self.pending_peer_source_context.keys())
-            .chain(self.pending_peer_policy_context.keys())
-            .filter_map(|&(staged_peer, staged_id)| (staged_peer == peer).then_some(staged_id))
-            .max()
+    /// A representative session id with registration context staged before
+    /// its `PeerUp`. Any staged id refuses a clean read, so presence is
+    /// enough and no newest id is computed. Each staging map is grouped by
+    /// peer: the proof costs eight keyed outer probes, at most eight `O(1)`
+    /// sample reads (one per table that has staged context for this peer),
+    /// and the seven Adj-RIB-In length counters — constant in unrelated peers
+    /// and in the number of ids staged for this peer. It never visits another
+    /// peer's staging or any route.
+    fn staged_peer_session_sample(&self, peer: PeerId) -> Option<u64> {
+        [
+            self.pending_peer_export_context
+                .representative_peer_session(peer),
+            self.pending_peer_withheld_families
+                .representative_peer_session(peer),
+            self.pending_peer_rs_control
+                .representative_peer_session(peer),
+            self.pending_peer_export_encoders
+                .representative_peer_session(peer),
+            self.pending_peer_export_counters
+                .representative_peer_session(peer),
+            self.pending_peer_gr_context
+                .representative_peer_session(peer),
+            self.pending_peer_source_context
+                .representative_peer_session(peer),
+            self.pending_peer_policy_context
+                .representative_peer_session(peer),
+        ]
+        .into_iter()
+        .flatten()
+        .next()
     }
+
     /// ADR-0142: the peer's retained stale routes and its earliest GR or
     /// LLGR deadline. Keyed lookups only, never a route scan.
     pub(super) fn peer_retention(&self, peer: PeerId) -> crate::update::PeerRetention {

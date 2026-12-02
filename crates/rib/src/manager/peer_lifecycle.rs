@@ -1103,22 +1103,14 @@ impl RibManager {
             self.forget_helper_stale_exempt(peer);
         }
         self.eor_grace_peer_deleted(peer, keep_series);
-        self.pending_peer_export_context
-            .retain(|(context_peer, _), _| *context_peer != peer);
-        self.pending_peer_withheld_families
-            .retain(|(context_peer, _), _| *context_peer != peer);
-        self.pending_peer_rs_control
-            .retain(|(context_peer, _), _| *context_peer != peer);
-        self.pending_peer_export_encoders
-            .retain(|(context_peer, _), _| *context_peer != peer);
-        self.pending_peer_export_counters
-            .retain(|(context_peer, _), _| *context_peer != peer);
-        self.pending_peer_gr_context
-            .retain(|(context_peer, _), _| *context_peer != peer);
-        self.pending_peer_source_context
-            .retain(|(context_peer, _), _| *context_peer != peer);
-        self.pending_peer_policy_context
-            .retain(|(context_peer, _), _| *context_peer != peer);
+        self.pending_peer_export_context.remove_peer(peer);
+        self.pending_peer_withheld_families.remove_peer(peer);
+        self.pending_peer_rs_control.remove_peer(peer);
+        self.pending_peer_export_encoders.remove_peer(peer);
+        self.pending_peer_export_counters.remove_peer(peer);
+        self.pending_peer_gr_context.remove_peer(peer);
+        self.pending_peer_source_context.remove_peer(peer);
+        self.pending_peer_policy_context.remove_peer(peer);
         // Deletion also removes the peer from the startup selection-deferral
         // roster: no future session can satisfy its waiters, and leaving them
         // in a blocking state would freeze the family until timer expiry even
