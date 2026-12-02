@@ -1840,6 +1840,7 @@ mod gr_helper_stale_exempt;
 mod gr_llgr;
 pub(crate) mod grouped_move_work;
 mod hold_release_owed_drain;
+mod import_rollback_teardown;
 mod inbound_overtake;
 mod inbound_overtake_oracle;
 mod incremental_best;

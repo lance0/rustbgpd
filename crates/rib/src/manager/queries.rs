@@ -22,14 +22,14 @@ use crate::update::{
     BestPathCandidate, BestRoutesPage, DataplaneExactQueryError, DataplanePageError,
     DataplaneVersions, EvpnRoutePage, EvpnRouteQueryKey, ExactBestRoutes, ExactExportKey,
     ExactFibInstallCandidates, ExplainAdvertisedRoute, ExplainAdvertisedRouteError,
-    ExplainBestPath, ExportDestination, FibInstallCandidatesPage, LocalRouteExports, MrtPeerEntry,
-    MrtSnapshotChunk, MrtSnapshotCursor, MrtSnapshotData, MrtSnapshotPeer, MrtSnapshotPhase,
-    NeighborPolicyStats, NeighborRibSnapshot, NeighborRibSnapshotResponse, PeerRouteExport,
-    RibRowFilter, RouteExportCursor, RouteExportDisposition, RouteExportPage, RouteExportPageError,
-    RouteExportVersion, RoutePage, RoutePageError, RoutePageVersion, RouteQueryFilter,
-    RouteQueryKey, RouteQueryScope, UpdateGroupPeerComparison, VersionedPeerGroups,
-    WarmMrtSnapshotBudget, WarmMrtSnapshotView, ordered_route_query, prefix_route_query,
-    route_query_key,
+    ExplainBestPath, ExportDestination, FibInstallCandidatesPage, ImportRollbackTeardown,
+    LocalRouteExports, MrtPeerEntry, MrtSnapshotChunk, MrtSnapshotCursor, MrtSnapshotData,
+    MrtSnapshotPeer, MrtSnapshotPhase, NeighborPolicyStats, NeighborRibSnapshot,
+    NeighborRibSnapshotResponse, PeerRouteExport, RibRowFilter, RouteExportCursor,
+    RouteExportDisposition, RouteExportPage, RouteExportPageError, RouteExportVersion, RoutePage,
+    RoutePageError, RoutePageVersion, RouteQueryFilter, RouteQueryKey, RouteQueryScope,
+    UpdateGroupPeerComparison, VersionedPeerGroups, WarmMrtSnapshotBudget, WarmMrtSnapshotView,
+    ordered_route_query, prefix_route_query, route_query_key,
 };
 
 #[cfg(test)]
@@ -4354,6 +4354,65 @@ impl RibManager {
             usize::try_from(rib.retained_stale_count()).unwrap_or(usize::MAX)
         });
         let _ = reply.send(retained);
+    }
+
+    /// Ordered import-rollback teardown confirmation for one peer.
+    ///
+    /// Reads registration/staging identity plus the seven Adj-RIB-In length
+    /// counters; never scans routes and keeps no teardown history. The
+    /// caller's ordered transport proof is what turns
+    /// [`ImportRollbackTeardown::Confirmed`] into a teardown proof — the RIB
+    /// only attests the state at this primary-FIFO position.
+    pub(super) fn handle_confirm_import_rollback_teardown(
+        &mut self,
+        peer: PeerId,
+        session_id: u64,
+        reply: tokio::sync::oneshot::Sender<ImportRollbackTeardown>,
+    ) {
+        let families = self
+            .ribs
+            .get(&peer)
+            .map_or([0; 7], crate::adj_rib_in::AdjRibIn::family_table_lengths);
+        // The canonical owner is the outbound registration or the newest live
+        // record. A session that staged its pre-`PeerUp` context but has not
+        // registered yet still owns the peer's next state, and a reconnect
+        // must not read as the old session being gone.
+        let owner = self
+            .current_session_id(peer)
+            .or_else(|| self.staged_peer_session_id(peer));
+        let verdict = match owner {
+            Some(owner) => ImportRollbackTeardown::SessionPresent {
+                peer,
+                requested_session_id: session_id,
+                session_id: owner,
+                families,
+            },
+            None if families != [0; 7] => ImportRollbackTeardown::RowsRemain {
+                peer,
+                requested_session_id: session_id,
+                families,
+            },
+            None => ImportRollbackTeardown::Confirmed { peer, session_id },
+        };
+        let _ = reply.send(verdict);
+    }
+
+    /// The newest session id with registration context staged before its
+    /// `PeerUp`. Collision-window senders interleave, so the staged maps are
+    /// keyed by `(peer, session_id)`; bounded by peers awaiting registration,
+    /// never by routes.
+    fn staged_peer_session_id(&self, peer: PeerId) -> Option<u64> {
+        self.pending_peer_export_context
+            .keys()
+            .chain(self.pending_peer_withheld_families.keys())
+            .chain(self.pending_peer_rs_control.keys())
+            .chain(self.pending_peer_export_encoders.keys())
+            .chain(self.pending_peer_export_counters.keys())
+            .chain(self.pending_peer_gr_context.keys())
+            .chain(self.pending_peer_source_context.keys())
+            .chain(self.pending_peer_policy_context.keys())
+            .filter_map(|&(staged_peer, staged_id)| (staged_peer == peer).then_some(staged_id))
+            .max()
     }
     /// ADR-0142: the peer's retained stale routes and its earliest GR or
     /// LLGR deadline. Keyed lookups only, never a route scan.

@@ -4523,6 +4523,12 @@ impl RibManager {
             | RibUpdate::QueryVpnRoutesPage { .. }
             | RibUpdate::QueryLabeledRoutes { .. }
             | RibUpdate::QueryLabeledRoutesPage { .. } => false,
+            // Everything else reads primary state. In particular the
+            // import-rollback confirmation reads registration/staging plus
+            // all seven Adj-RIB-In length counters, so a selection release
+            // must keep it behind every earlier lifecycle/data message
+            // already queued in `release_primary_reads`; answering from the
+            // release's frozen projection would overtake that order.
             _ => true,
         }
     }
@@ -4641,6 +4647,17 @@ impl RibManager {
     /// through here so the post-commit query trace is consumed by the
     /// first general query dispatched, whichever path delivers it.
     fn serve_general_query(&mut self, query: RibUpdate) {
+        if matches!(
+            intake::operation(&query),
+            RibUpdate::ConfirmImportRollbackTeardown { .. }
+        ) {
+            // Ordered primary-FIFO read only: the general lane has no order
+            // against the peer's lifecycle/data stream, so an answer here
+            // cannot carry the proof the caller needs. Dropping the reply
+            // keeps the caller's safety stop.
+            debug!("dropping an import-rollback confirmation delivered on the general query lane");
+            return;
+        }
         if self.pending_clean_policy_transition.is_some() && !Self::service_read(&query) {
             self.parked_general = Some(Box::new(query));
             return;
@@ -6428,6 +6445,13 @@ impl RibManager {
             }
             RibUpdate::QueryPeerRetention { peer, reply } => {
                 let _ = reply.send(self.peer_retention(peer));
+            }
+            RibUpdate::ConfirmImportRollbackTeardown {
+                peer,
+                session_id,
+                reply,
+            } => {
+                self.handle_confirm_import_rollback_teardown(peer, session_id, reply);
             }
             RibUpdate::QueryPeerRetentions { peers, reply } => {
                 let _ = reply.send(

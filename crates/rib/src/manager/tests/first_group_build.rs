@@ -1774,6 +1774,27 @@ async fn primary_reads_and_other_session_ends_wait_for_a_retained_session_end() 
             peers: vec![incumbent],
             reply,
         }),
+        // The import-rollback confirmation is a primary-FIFO read: it must
+        // hold behind the retained end and then confirm the exact peer/id it
+        // was asked about, not answer from the pre-teardown state.
+        {
+            let (reply, mut response) = oneshot::channel();
+            let confirmed: Answered = Box::new(move |_| {
+                response.try_recv()
+                    == Ok(crate::update::ImportRollbackTeardown::Confirmed {
+                        peer: incumbent,
+                        session_id: 1,
+                    })
+            });
+            (
+                RibUpdate::ConfirmImportRollbackTeardown {
+                    peer: incumbent,
+                    session_id: 1,
+                    reply,
+                },
+                Some(confirmed),
+            )
+        },
         (
             RibUpdate::PeerDown { peer, session_id },
             Some(Box::new(move |manager| {
