@@ -803,6 +803,7 @@ log_format = "json"
     internal_tx
         .send(InternalCommand::ReplaceConfigSnapshot {
             config: Box::new(config),
+            deletions: Vec::new(),
             ack: Some(ack),
         })
         .await

@@ -1795,7 +1795,7 @@ fn policy_route_retirement_actor_fences_are_definitive_and_staged() {
     assert!(restore.contains("self.staged_policy_routes_prior = None"));
     assert!(!restore.contains("reap_retired_policy_routes"));
     let replace = arm(
-        "Some(InternalCommand::ReplaceConfigSnapshot { config, ack }) => {",
+        "Some(InternalCommand::ReplaceConfigSnapshot",
         "Some(InternalCommand::PlanAcceptedTransactionConfig",
     );
     assert!(replace.contains("self.staged_policy_routes_prior = None"));

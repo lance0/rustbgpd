@@ -42,7 +42,7 @@ use crate::config_persister::ConfigMutation;
 use crate::evpn_runtime_converger::{EvpnRuntimeReloadApply, EvpnRuntimeReloadTerminal};
 use crate::fib_runtime::{FibRuntimeCommand, OwnedFibReplaceOutcome};
 use crate::peer_manager::{InternalCommand, ReloadGenerationOutcome};
-use crate::policy_admin::{self, apply_config_event, catalog_config_error};
+use crate::policy_admin::{self, CatalogKind, apply_config_event, catalog_config_error};
 
 #[cfg(debug_assertions)]
 fn sighup_ack_fault(point: &str) -> bool {
@@ -467,6 +467,7 @@ pub(crate) struct SighupAuthority {
     pub(crate) desired: Arc<AcceptedConfigSnapshot>,
     pub(crate) dialout_targets: Vec<DialoutTarget>,
     pub(crate) completion: SighupCompletion,
+    pub(crate) deletions: Vec<policy_admin::CatalogDeletion>,
 }
 
 #[derive(Clone, Debug)]
@@ -528,6 +529,7 @@ struct SighupMutationProgress<'a> {
     operation: Option<&'a OwnedRuntimeConfigOperation>,
     accepted_effect: bool,
     completion: SighupCompletion,
+    deletions: Vec<policy_admin::CatalogDeletion>,
     trace: Option<SighupReloadTraceHandle>,
 }
 
@@ -537,6 +539,7 @@ impl<'a> SighupMutationProgress<'a> {
             operation,
             accepted_effect,
             completion: SighupCompletion::Complete,
+            deletions: Vec::new(),
             trace: None,
         };
         if accepted_effect && let Some(operation) = operation {
@@ -827,12 +830,14 @@ fn acknowledged_reload(
     desired: Arc<AcceptedConfigSnapshot>,
     dialout_targets: Vec<DialoutTarget>,
     completion: SighupCompletion,
+    deletions: Vec<policy_admin::CatalogDeletion>,
 ) -> SighupReloadOutcome {
     SighupReloadOutcome::Acknowledged(SighupAuthority {
         runtime,
         desired,
         dialout_targets,
         completion,
+        deletions,
     })
 }
 
@@ -1333,10 +1338,10 @@ async fn dispatch_peer_step<E>(
     dispatch_actor_step(peer_mgr_tx, build).await
 }
 
-async fn dispatch_actor_mutation_step<T>(
-    peer_mgr_tx: &mpsc::Sender<PeerManagerCommand>,
+async fn dispatch_actor_mutation_step<T, C>(
+    peer_mgr_tx: &mpsc::Sender<C>,
     progress: &SighupMutationProgress<'_>,
-    build: impl FnOnce(oneshot::Sender<T>) -> PeerManagerCommand,
+    build: impl FnOnce(oneshot::Sender<T>) -> C,
 ) -> ReloadDispatch<T, String> {
     let (reply_tx, reply_rx) = oneshot::channel();
     let permit = match peer_mgr_tx.reserve().await {
@@ -1387,34 +1392,88 @@ async fn catalog_step(
     progress: &mut SighupMutationProgress<'_>,
     mutation: OwnedCatalogMutation,
 ) -> Result<(), OwnedStepFailure> {
-    match dispatch_actor_mutation_step(peer_mgr_tx, progress, |reply| {
+    let dispatch = dispatch_actor_mutation_step(peer_mgr_tx, progress, |reply| {
         PeerManagerCommand::OwnedCatalogMutation { mutation, reply }
     })
-    .await
-    {
-        ReloadDispatch::NotAccepted(error) => Err(OwnedStepFailure::Partial(
-            ReloadStepError::NotAccepted(error),
-        )),
-        ReloadDispatch::Replied(OwnedCatalogMutationOutcome::Success) => {
-            progress.mark_accepted_effect();
-            Ok(())
+    .await;
+    catalog_outcome(progress, dispatch, |outcome| (outcome, ()))
+}
+
+async fn sequential_delete_step(
+    tx: Option<&mpsc::Sender<InternalCommand>>,
+    progress: &mut SighupMutationProgress<'_>,
+    working: &mut Config,
+    removed: &mut Arc<std::collections::BTreeSet<String>>,
+    kind: CatalogKind,
+    name: &str,
+) -> Result<(), OwnedStepFailure> {
+    kind.validate_delete(working, name)
+        .map_err(|error| OwnedStepFailure::Partial(ReloadStepError::Rejected(error.to_string())))?;
+    let dispatch = if let Some(tx) = tx {
+        dispatch_actor_mutation_step(tx, progress, |reply| {
+            InternalCommand::SequentialCatalogDelete {
+                input: if kind == CatalogKind::Group {
+                    crate::peer_manager::SequentialDeleteInput::Group(name.into())
+                } else {
+                    crate::peer_manager::SequentialDeleteInput::Policies {
+                        rows: honor_policy_rows(working),
+                        removed_groups: Arc::clone(removed),
+                    }
+                },
+                reply,
+            }
+        })
+        .await
+    } else {
+        ReloadDispatch::NotAccepted("peer manager internal channel unavailable".into())
+    };
+    let affected = catalog_outcome(progress, dispatch, |receipt| receipt)?;
+    kind.remove(working, name);
+    if kind == CatalogKind::Group {
+        Arc::make_mut(removed).insert(name.into());
+    }
+    progress.deletions.push(policy_admin::CatalogDeletion {
+        kind,
+        name: name.into(),
+        affected,
+    });
+    Ok(())
+}
+
+fn catalog_outcome<T, V>(
+    progress: &mut SighupMutationProgress<'_>,
+    dispatch: ReloadDispatch<T, String>,
+    unpack: impl FnOnce(T) -> (OwnedCatalogMutationOutcome, V),
+) -> Result<V, OwnedStepFailure> {
+    let (outcome, value) = match dispatch {
+        ReloadDispatch::Replied(reply) => unpack(reply),
+        ReloadDispatch::NotAccepted(error) => {
+            return Err(OwnedStepFailure::Partial(ReloadStepError::NotAccepted(
+                error,
+            )));
         }
-        ReloadDispatch::Replied(
-            OwnedCatalogMutationOutcome::RejectedNoEffect(error)
-            | OwnedCatalogMutationOutcome::FullyCompensated(error),
-        ) => Err(OwnedStepFailure::Partial(ReloadStepError::Rejected(
-            error.to_string(),
-        ))),
-        ReloadDispatch::Replied(OwnedCatalogMutationOutcome::CompensationAmbiguous(error)) => {
+        ReloadDispatch::AcknowledgementLost => {
+            return Err(OwnedStepFailure::Fenced {
+                error: ReloadStepError::AcknowledgementLost,
+                reason: RuntimeConfigFenceReason::AcknowledgementLost,
+            });
+        }
+    };
+    match outcome {
+        OwnedCatalogMutationOutcome::Success => {
+            progress.mark_accepted_effect();
+            Ok(value)
+        }
+        OwnedCatalogMutationOutcome::RejectedNoEffect(error)
+        | OwnedCatalogMutationOutcome::FullyCompensated(error) => Err(OwnedStepFailure::Partial(
+            ReloadStepError::Rejected(error.to_string()),
+        )),
+        OwnedCatalogMutationOutcome::CompensationAmbiguous(error) => {
             Err(OwnedStepFailure::Fenced {
                 error: ReloadStepError::Rejected(error.to_string()),
                 reason: RuntimeConfigFenceReason::KnownDivergence,
             })
         }
-        ReloadDispatch::AcknowledgementLost => Err(OwnedStepFailure::Fenced {
-            error: ReloadStepError::AcknowledgementLost,
-            reason: RuntimeConfigFenceReason::AcknowledgementLost,
-        }),
     }
 }
 
@@ -1990,7 +2049,7 @@ pub(crate) async fn finalize_sighup_authority(
     operation: &OwnedRuntimeConfigOperation,
     peer_mgr_tx: &mpsc::Sender<PeerManagerCommand>,
     publication: ConfiguredOwnerPublicationReceipt,
-    authority: SighupAuthority,
+    mut authority: SighupAuthority,
     peer_mgr_internal_tx: &mpsc::Sender<InternalCommand>,
     bridge_replace_tx: &mpsc::Sender<AcceptedBridgeReplacement>,
     dialout_manager: &Arc<tokio::sync::Mutex<rustbgpd_api::gnmi_dialout::DialoutManager>>,
@@ -2017,6 +2076,7 @@ pub(crate) async fn finalize_sighup_authority(
     if peer_mgr_internal_tx
         .send(InternalCommand::ReplaceConfigSnapshot {
             config: Box::new(authority.runtime.clone()),
+            deletions: std::mem::take(&mut authority.deletions),
             ack: Some(ack_tx),
         })
         .await
@@ -3390,6 +3450,7 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
             desired_snapshot,
             dialout_targets,
             progress.completion,
+            progress.deletions,
         );
     }
 
@@ -4502,130 +4563,36 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
     //    to happen after neighbor reconcile if any obsolete neighbors
     //    were members; same for policy / neighbor-set deletes vs
     //    peer-group deletes.
-    for name in &peer_group_diff.removed {
-        let event = ConfigEvent::DeletePeerGroup {
-            name: name.clone(),
-            ack: None,
-        };
-        match catalog_step(
-            peer_mgr_tx,
-            &mut progress,
-            OwnedCatalogMutation::DeletePeerGroup { name: name.clone() },
-        )
-        .await
-        {
-            Ok(()) => {
-                progress.record_applied("peer_group.delete", name.clone());
-                if let Err(error) = apply_config_event(&mut working_config, &event) {
-                    return acknowledge_partial(
-                        &progress,
-                        working_config,
-                        &desired_snapshot,
-                        ReloadStepFailure {
-                            bucket: "peer_group.delete",
-                            target: name.clone(),
-                            error: format!(
-                                "applied at peer manager but local snapshot rejected the event: {error}"
-                            ).into(),
-                        },
-                    );
-                }
-                info!(name = %name, "reload: peer_group removed");
-            }
-            Err(failure) => {
+    let mut removal_history = None;
+    for (kind, names) in [
+        (CatalogKind::Group, &peer_group_diff.removed),
+        (CatalogKind::Policy, &policy_diff.definitions_removed),
+        (CatalogKind::NeighborSet, &policy_diff.neighbor_sets_removed),
+    ] {
+        for name in names {
+            let removed = removal_history.get_or_insert_with(Arc::default);
+            let bucket = kind.bucket();
+            if let Err(failure) = sequential_delete_step(
+                peer_mgr_internal_tx,
+                &mut progress,
+                &mut working_config,
+                removed,
+                kind,
+                name,
+            )
+            .await
+            {
                 return owned_step_failure(
                     &progress,
                     working_config,
                     &desired_snapshot,
-                    "peer_group.delete",
+                    bucket,
                     name.clone(),
                     failure,
                 );
             }
-        }
-    }
-    for name in &policy_diff.definitions_removed {
-        let event = ConfigEvent::DeletePolicy {
-            name: name.clone(),
-            ack: None,
-        };
-        match catalog_step(
-            peer_mgr_tx,
-            &mut progress,
-            OwnedCatalogMutation::DeletePolicy { name: name.clone() },
-        )
-        .await
-        {
-            Ok(()) => {
-                progress.record_applied("policy.delete", name.clone());
-                if let Err(error) = apply_config_event(&mut working_config, &event) {
-                    return acknowledge_partial(
-                        &progress,
-                        working_config,
-                        &desired_snapshot,
-                        ReloadStepFailure {
-                            bucket: "policy.delete",
-                            target: name.clone(),
-                            error: format!(
-                                "applied at peer manager but local snapshot rejected the event: {error}"
-                            ).into(),
-                        },
-                    );
-                }
-                info!(name = %name, "reload: policy removed");
-            }
-            Err(failure) => {
-                return owned_step_failure(
-                    &progress,
-                    working_config,
-                    &desired_snapshot,
-                    "policy.delete",
-                    name.clone(),
-                    failure,
-                );
-            }
-        }
-    }
-    for name in &policy_diff.neighbor_sets_removed {
-        let event = ConfigEvent::DeleteNeighborSet {
-            name: name.clone(),
-            ack: None,
-        };
-        match catalog_step(
-            peer_mgr_tx,
-            &mut progress,
-            OwnedCatalogMutation::DeleteNeighborSet { name: name.clone() },
-        )
-        .await
-        {
-            Ok(()) => {
-                progress.record_applied("neighbor_set.delete", name.clone());
-                if let Err(error) = apply_config_event(&mut working_config, &event) {
-                    return acknowledge_partial(
-                        &progress,
-                        working_config,
-                        &desired_snapshot,
-                        ReloadStepFailure {
-                            bucket: "neighbor_set.delete",
-                            target: name.clone(),
-                            error: format!(
-                                "applied at peer manager but local snapshot rejected the event: {error}"
-                            ).into(),
-                        },
-                    );
-                }
-                info!(name = %name, "reload: neighbor_set removed");
-            }
-            Err(failure) => {
-                return owned_step_failure(
-                    &progress,
-                    working_config,
-                    &desired_snapshot,
-                    "neighbor_set.delete",
-                    name.clone(),
-                    failure,
-                );
-            }
+            progress.record_applied(bucket, name.clone());
+            info!(name = %name, bucket, "reload: catalog item removed");
         }
     }
 
@@ -4649,6 +4616,7 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
         desired_snapshot,
         dialout_targets,
         progress.completion,
+        progress.deletions,
     )
 }
 
@@ -5015,6 +4983,7 @@ async fn reload_generation_route(
                 desired_snapshot,
                 dialout_targets,
                 SighupCompletion::Complete,
+                Vec::new(),
             )
         }
         Ok(ReloadGenerationOutcome::RejectedNoEffect(error)) => {
@@ -5148,6 +5117,7 @@ fn acknowledge_partial(
         Arc::clone(desired_config),
         dialout_targets,
         SighupCompletion::KnownPartial { failures },
+        progress.deletions.clone(),
     )
 }
 
@@ -5445,6 +5415,7 @@ local_vtep_ip = "10.0.0.1"
         internal_tx
             .send(InternalCommand::ReplaceConfigSnapshot {
                 config: Box::new(config.clone()),
+                deletions: Vec::new(),
                 ack: Some(first_ack),
             })
             .await
@@ -5452,6 +5423,7 @@ local_vtep_ip = "10.0.0.1"
         let (second_ack, second_ack_rx) = oneshot::channel();
         let mut second = Box::pin(internal_tx.send(InternalCommand::ReplaceConfigSnapshot {
             config: Box::new(config.clone()),
+            deletions: Vec::new(),
             ack: Some(second_ack),
         }));
         assert!(

@@ -278,6 +278,48 @@ fn swp1_key(last: u16) -> PeerKey {
 }
 
 #[tokio::test]
+async fn sequential_group_delete_preserves_a_bound_port_and_refuses_its_group() {
+    use crate::policy_admin::CatalogKind;
+    use crate::reload::scoped_honor::delete_once;
+    let mut h = harness_with(
+        &["swp1"],
+        &[("swp1", 7, true)],
+        "peer_group='member'\n",
+        "[peer_groups.member]\n[peer_groups.spare]\n[peer_groups.clamped]\ntcp_mss=1360\n[[bfd_profiles]]\nname='fast'\n[peer_groups.protected]\nbfd={profile='fast',strict=true}",
+        None,
+    );
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    let key = swp1_key(2);
+    let session = h.mgr.peers[&key].session_id();
+    let mut working = h.mgr.current_config.clone();
+    for name in ["member", "clamped", "protected", "spare"] {
+        let result = Box::pin(delete_once(
+            &mut working,
+            CatalogKind::Group,
+            name,
+            async |input| Box::pin(h.mgr.sequential_catalog_delete(input)).await,
+        ))
+        .await;
+        if name == "spare" {
+            assert_eq!(result.unwrap().affected, 0);
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                error.contains(match name {
+                    "member" => "peer group member is still referenced by neighbor interface swp1",
+                    "clamped" => "tcp_mss changes require a daemon restart",
+                    "protected" => "changes affecting BFD membership",
+                    _ => unreachable!(),
+                }),
+                "{error}"
+            );
+        }
+        assert_eq!(h.mgr.unnumbered_bound_peer("swp1"), Some(key.clone()));
+        assert_eq!(h.mgr.peers[&key].session_id(), session);
+    }
+}
+
+#[tokio::test]
 async fn a_binding_becomes_a_scoped_peer_and_session_state_reaches_discovery() {
     let mut h = harness(&["swp1"], &[("swp1", 7, true)]);
     assert_eq!(

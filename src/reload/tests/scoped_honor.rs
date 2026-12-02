@@ -520,6 +520,286 @@ async fn partial_round(
     (authority, hot)
 }
 
+/// Drive the actual step-7 sender and receiving method without a network peer.
+pub(crate) async fn delete_once(
+    working: &mut Config,
+    kind: CatalogKind,
+    name: &str,
+    apply: impl AsyncFnOnce(
+        crate::peer_manager::SequentialDeleteInput,
+    ) -> (OwnedCatalogMutationOutcome, usize),
+) -> Result<policy_admin::CatalogDeletion, String> {
+    let (tx, mut rx) = mpsc::channel(1);
+    let reload = async move {
+        let mut progress = SighupMutationProgress::new(None, false);
+        sequential_delete_step(
+            Some(&tx),
+            &mut progress,
+            working,
+            &mut Arc::default(),
+            kind,
+            name,
+        )
+        .await
+        .map_err(|failure| match failure {
+            OwnedStepFailure::Partial(error) | OwnedStepFailure::Fenced { error, .. } => {
+                error.to_string()
+            }
+        })?;
+        Ok(progress.deletions.pop().unwrap())
+    };
+    let receive = async {
+        if let Some(InternalCommand::SequentialCatalogDelete { input, reply }) = rx.recv().await {
+            reply.send(apply(input).await).unwrap();
+        }
+    };
+    tokio::join!(reload, receive).0
+}
+
+fn retiring_catalog_fixture() -> Config {
+    let mut working = actor_fixture(2, 1);
+    let mut obsolete = working.policy.definitions["permit-a"].clone();
+    obsolete.statements[0].match_neighbor_set = Some("retiring".into());
+    working
+        .policy
+        .definitions
+        .insert("obsolete".into(), obsolete);
+    working.policy.neighbor_sets.insert(
+        "retiring".into(),
+        crate::config::NeighborSetConfig {
+            addresses: vec!["192.0.2.2".into()],
+            remote_asns: Vec::new(),
+            peer_groups: Vec::new(),
+        },
+    );
+    // Two addressed owners share an IP. Only eth7 has switched away from
+    // the obsolete policy; eth8's inline attachments are unchanged.
+    working.neighbors[1].address = "fe80::1".into();
+    working.neighbors[1].interface = Some("eth8".into());
+    let mut committed = working.clone();
+    committed.neighbors[0].export_policy_chain = vec!["obsolete".into()];
+    assert!(
+        CatalogKind::Policy
+            .validate_delete(&mut committed, "obsolete")
+            .is_err()
+    );
+    working
+        .peer_groups
+        .insert("G".into(), crate::config::PeerGroupConfig::default());
+    working.policy.neighbor_sets.insert(
+        "S".into(),
+        crate::config::NeighborSetConfig {
+            addresses: Vec::new(),
+            remote_asns: Vec::new(),
+            peer_groups: vec!["G".into()],
+        },
+    );
+    working.neighbors[1].import_policy[0].match_neighbor_set = Some("S".into());
+    working
+}
+
+#[tokio::test]
+async fn sequential_group_delete_names_the_referring_set_before_dispatch() {
+    let mut working = retiring_catalog_fixture();
+    let mut progress = SighupMutationProgress::new(None, false);
+    let Err(OwnedStepFailure::Partial(ReloadStepError::Rejected(owner))) = sequential_delete_step(
+        None,
+        &mut progress,
+        &mut working,
+        &mut Arc::default(),
+        CatalogKind::Group,
+        "G",
+    )
+    .await
+    else {
+        panic!("a structural validation or channel error is not an owner diagnostic");
+    };
+    assert_eq!(owner, "peer group G is still referenced by neighbor_set S");
+    assert!(working.peer_groups.contains_key("G"));
+}
+
+#[tokio::test]
+async fn sequential_catalog_steps_retire_a_policy_before_its_set_only_after_ack() {
+    let mut working = retiring_catalog_fixture();
+    let desired = AcceptedConfigSnapshot::from_config_for_test(working.clone());
+    let (tx, mut rx) = mpsc::channel(1);
+    let actor = tokio::spawn(async move {
+        for attempt in 0..3 {
+            let Some(InternalCommand::SequentialCatalogDelete {
+                input: crate::peer_manager::SequentialDeleteInput::Policies { rows, .. },
+                reply,
+            }) = rx.recv().await
+            else {
+                panic!("expected the private deletion request");
+            };
+            let addr = Some("fe80::1".parse().unwrap());
+            assert_eq!(
+                rows[&(addr, Some("eth7".into()))].export_names,
+                ["permit-b", "permit-a"]
+            );
+            assert_eq!(
+                rows[&(addr, Some("eth8".into()))].export[0].set_med,
+                Some(51)
+            );
+            let outcome = if attempt == 0 {
+                OwnedCatalogMutationOutcome::FullyCompensated(CatalogMutationError::internal(
+                    "restored prior policy",
+                ))
+            } else {
+                OwnedCatalogMutationOutcome::Success
+            };
+            reply.send((outcome, attempt)).unwrap();
+        }
+    });
+    let mut removed = Arc::default();
+    let mut progress = SighupMutationProgress::new(None, false);
+    let refusal = sequential_delete_step(
+        Some(&tx),
+        &mut progress,
+        &mut working,
+        &mut removed,
+        CatalogKind::Policy,
+        "obsolete",
+    )
+    .await;
+    assert!(matches!(refusal, Err(OwnedStepFailure::Partial(_))));
+    assert_eq!(
+        progress.deletions,
+        [],
+        "a fully compensated deletion must not be published"
+    );
+    assert!(working.policy.definitions.contains_key("obsolete"));
+    assert!(
+        CatalogKind::NeighborSet
+            .validate_delete(&mut working, "retiring")
+            .is_err()
+    );
+    for (kind, name) in [
+        (CatalogKind::Policy, "obsolete"),
+        (CatalogKind::NeighborSet, "retiring"),
+    ] {
+        assert!(
+            sequential_delete_step(
+                Some(&tx),
+                &mut progress,
+                &mut working,
+                &mut removed,
+                kind,
+                name
+            )
+            .await
+            .is_ok()
+        );
+    }
+    assert!(!working.policy.definitions.contains_key("obsolete"));
+    assert!(!working.policy.neighbor_sets.contains_key("retiring"));
+    let failure = sequential_delete_step(
+        Some(&tx),
+        &mut progress,
+        &mut working,
+        &mut removed,
+        CatalogKind::NeighborSet,
+        "S",
+    )
+    .await
+    .err()
+    .unwrap();
+    let outcome = owned_step_failure(
+        &progress,
+        working,
+        &desired,
+        "neighbor_set.delete",
+        "S".into(),
+        failure,
+    );
+    assert_partial_catalog_retirement(outcome);
+    actor.await.unwrap();
+}
+
+fn assert_partial_catalog_retirement(outcome: SighupReloadOutcome) {
+    let SighupReloadOutcome::Acknowledged(authority) = outcome else {
+        panic!("expected known partial");
+    };
+    let SighupCompletion::KnownPartial { failures } = authority.completion else {
+        panic!("expected owned diagnostic");
+    };
+    assert!(
+        matches!(&failures[0].error, ReloadStepError::Rejected(reason) if reason == "neighbor set S is still referenced by neighbor fe80::1%eth8 import_policy")
+    );
+    assert!(
+        authority.runtime.peer_groups.contains_key("G")
+            && authority.runtime.policy.neighbor_sets.contains_key("S")
+    );
+    assert_eq!(
+        authority
+            .deletions
+            .iter()
+            .map(|d| (d.name.as_str(), d.affected))
+            .collect::<Vec<_>>(),
+        [("obsolete", 1), ("retiring", 2)]
+    );
+}
+
+#[tokio::test]
+async fn lost_sequential_catalog_receipt_never_returns_a_snapshot_to_publish() {
+    let mut working = retiring_catalog_fixture();
+    let desired = AcceptedConfigSnapshot::from_config_for_test(working.clone());
+    let (tx, mut rx) = mpsc::channel(1);
+    let actor = tokio::spawn(async move {
+        let Some(InternalCommand::SequentialCatalogDelete { reply, .. }) = rx.recv().await else {
+            panic!("expected policy delete");
+        };
+        reply
+            .send((OwnedCatalogMutationOutcome::Success, 2))
+            .unwrap();
+        let Some(InternalCommand::SequentialCatalogDelete { reply, .. }) = rx.recv().await else {
+            panic!("expected set delete");
+        };
+        drop(reply);
+    });
+    let mut progress = SighupMutationProgress::new(None, false);
+    let mut removed = Arc::default();
+    assert!(
+        sequential_delete_step(
+            Some(&tx),
+            &mut progress,
+            &mut working,
+            &mut removed,
+            CatalogKind::Policy,
+            "obsolete"
+        )
+        .await
+        .is_ok()
+    );
+    let failure = sequential_delete_step(
+        Some(&tx),
+        &mut progress,
+        &mut working,
+        &mut removed,
+        CatalogKind::NeighborSet,
+        "retiring",
+    )
+    .await
+    .err()
+    .unwrap();
+    let outcome = owned_step_failure(
+        &progress,
+        working,
+        &desired,
+        "neighbor_set.delete",
+        "retiring".into(),
+        failure,
+    );
+    assert!(matches!(
+        outcome,
+        SighupReloadOutcome::RecoveryFenced {
+            reason: RuntimeConfigFenceReason::AcknowledgementLost,
+            ..
+        }
+    ));
+    actor.await.unwrap();
+}
+
 #[tokio::test]
 async fn cancellation_after_admission_leaves_rows_with_only_the_accepted_command() {
     let (config, _) = config_and_expected(8, 1);

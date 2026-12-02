@@ -2945,10 +2945,25 @@ async fn sighup_outer_failure_never_publishes_and_lost_publication_fences() {
     {
         let fixture = RsFixture::new();
         let accepted = Arc::new(AcceptedConfigSnapshot::load(&fixture.config_path, None).unwrap());
+        let mut working = accepted.config();
+        working
+            .peer_groups
+            .insert("retiring".into(), crate::config::PeerGroupConfig::default());
+        let mut manager = GenerationHarness::new(&working);
+        let mut events = manager.mgr.policy_events_tx.subscribe();
+        let deleted = Box::pin(crate::reload::scoped_honor::delete_once(
+            &mut working,
+            crate::policy_admin::CatalogKind::Group,
+            "retiring",
+            async |input| Box::pin(manager.mgr.sequential_catalog_delete(input)).await,
+        ))
+        .await
+        .unwrap();
         let authority = SighupAuthority {
-            runtime: accepted.config(),
+            runtime: working,
             desired: accepted,
             dialout_targets: Vec::new(),
+            deletions: vec![deleted],
             completion: SighupCompletion::Complete,
         };
         let (pm_tx, mut pm_rx) = mpsc::channel(1);
@@ -2975,11 +2990,42 @@ async fn sighup_outer_failure_never_publishes_and_lost_publication_fences() {
             ..SighupReloadTrace::default()
         }));
         let acknowledgements = tokio::spawn(async move {
-            let Some(InternalCommand::ReplaceConfigSnapshot { ack: Some(ack), .. }) =
-                internal_rx.recv().await
+            let Some(InternalCommand::ReplaceConfigSnapshot {
+                config,
+                deletions,
+                ack: Some(ack),
+            }) = internal_rx.recv().await
             else {
                 panic!("expected runtime snapshot adoption");
             };
+            assert!(
+                manager
+                    .mgr
+                    .current_config
+                    .peer_groups
+                    .contains_key("retiring")
+            );
+            assert!(matches!(
+                events.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
+            manager.mgr.adopt_sighup_catalog(*config, deletions);
+            let event = events.try_recv().unwrap();
+            assert_eq!(
+                (event.target.as_str(), event.affected_peer_count),
+                ("retiring", 0)
+            );
+            assert!(
+                !manager
+                    .mgr
+                    .current_config
+                    .peer_groups
+                    .contains_key("retiring")
+            );
+            assert!(matches!(
+                events.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
             ack.send(()).unwrap();
             let adopted = bridge_rx.recv().await.unwrap().into_adoption_reply();
             assert!(
@@ -3003,6 +3049,7 @@ async fn sighup_outer_failure_never_publishes_and_lost_publication_fences() {
                 );
                 drop(reply);
             }
+            manager.shutdown().await;
             pm_rx
         });
         let dialout = Arc::new(tokio::sync::Mutex::new(DialoutManager::new(

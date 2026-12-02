@@ -248,11 +248,15 @@ impl PeerManager {
     /// Install `candidate`'s set ahead of a mutation that commits it.
     pub(super) async fn install_conditional_advertisements_for(
         &mut self,
-        candidate: &Config,
+        candidate: Option<&Config>,
     ) -> Result<Option<ConditionalAdvertisementPrior>, ConditionalRequestError> {
-        let set = self.conditional_set(candidate).map_err(|error| {
-            ConditionalRequestError::NotDispatched(format!("conditional advertisements: {error}"))
-        })?;
+        let set = self
+            .conditional_set(candidate.unwrap_or(&self.current_config))
+            .map_err(|error| {
+                ConditionalRequestError::NotDispatched(format!(
+                    "conditional advertisements: {error}"
+                ))
+            })?;
         self.install_conditional_advertisements(set, &[], ConditionalReplyWait::Owned)
             .await
     }

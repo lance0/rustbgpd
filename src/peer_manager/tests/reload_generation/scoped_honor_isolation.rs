@@ -121,6 +121,114 @@ async fn check_catalog(harness: &mut GenerationHarness) {
 }
 
 #[tokio::test]
+async fn unused_catalog_deletion_preserves_hot_permit_identity() {
+    use crate::policy_admin::CatalogKind;
+    use crate::reload::scoped_honor::delete_once;
+    use rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome;
+
+    let mut working = baseline();
+    let mut harness = GenerationHarness::new(&working);
+    assert_installed(&harness, 10);
+    working.neighbors[0].export_policy_chain = vec!["working".into()];
+    let row = working
+        .resolve_neighbor_hot_fields(&working.neighbors[0])
+        .unwrap();
+    let config = PeerManager::peer_manager_config_from_resolved(row, false);
+    let (reply, rx) = oneshot::channel();
+    let _ = Box::pin(
+        harness
+            .mgr
+            .dispatch_command(PeerManagerCommand::HotUpdatePeer { config, reply }),
+    )
+    .await;
+    let result = rx.await.unwrap();
+    assert!(
+        matches!(result, OwnedHotUpdatePeerOutcome::Success),
+        "{result:?}"
+    );
+    assert_installed(&harness, 30);
+
+    // Step 7, unlike ordinary name-only CRUD, carries the acknowledged rows.
+    let mut events = harness.mgr.policy_events_tx.subscribe();
+    let deleted = Box::pin(delete_once(
+        &mut working,
+        CatalogKind::Policy,
+        "spare",
+        async |input| Box::pin(harness.mgr.sequential_catalog_delete(input)).await,
+    ))
+    .await
+    .unwrap();
+    assert_installed(&harness, 30);
+
+    let blocked = Box::pin(delete_once(
+        &mut working,
+        CatalogKind::Policy,
+        "working",
+        async |input| Box::pin(harness.mgr.sequential_catalog_delete(input)).await,
+    ))
+    .await
+    .unwrap_err();
+    assert!(
+        blocked.contains(
+            "policy working is still referenced by neighbor 10.0.0.2 export_policy_chain"
+        )
+    );
+    let obsolete = Box::pin(delete_once(
+        &mut working,
+        CatalogKind::Policy,
+        "committed",
+        async |input| Box::pin(harness.mgr.sequential_catalog_delete(input)).await,
+    ))
+    .await
+    .unwrap();
+    assert_installed(&harness, 30);
+    let published = neighbor_assignment(&mut harness.mgr, FIRST).await;
+    assert_eq!(published.export_policy_names, ["committed"]);
+    for policy in ["spare", "committed"] {
+        assert!(get_policy_exists(&mut harness.mgr, policy).await);
+    }
+    assert!(matches!(
+        delete_policy(&mut harness.mgr, "committed").await,
+        OwnedCatalogMutationOutcome::RejectedNoEffect(CatalogMutationError::StillReferenced { .. })
+    ));
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    harness
+        .mgr
+        .adopt_sighup_catalog(working, vec![deleted, obsolete]);
+    for name in ["spare", "committed"] {
+        let event = events.try_recv().unwrap();
+        assert_eq!(
+            (
+                event.target.as_str(),
+                event.operation,
+                event.affected_peer_count
+            ),
+            (name, "delete", 2)
+        );
+        assert!(!get_policy_exists(&mut harness.mgr, name).await);
+    }
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    assert!(get_policy_exists(&mut harness.mgr, "working").await);
+    harness.shutdown().await;
+}
+
+async fn get_policy_exists(mgr: &mut PeerManager, name: &str) -> bool {
+    let (reply, received) = oneshot::channel();
+    let _ = Box::pin(mgr.dispatch_command(PeerManagerCommand::GetPolicy {
+        name: name.into(),
+        reply,
+    }))
+    .await;
+    received.await.unwrap().is_some()
+}
+
+#[tokio::test]
 async fn no_honor_catalog_keeps_referenced_policy_and_deletes_only_spare() {
     let mut harness = GenerationHarness::new(&baseline());
     check_catalog(&mut harness).await;
