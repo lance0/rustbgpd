@@ -7,6 +7,24 @@ use tokio::time::Instant;
 const ACK: Duration = Duration::from_millis(400); // shorter than the 500 ms command bound
 const PEERS: u16 = 305; // a successful serial refresh walk longer than the 120 s RIB bound
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExportReply {
+    Timely,
+    Withheld,
+    AtDeadline,
+    LateThenTimely,
+}
+
+impl ExportReply {
+    fn first_delay(self) -> Duration {
+        match self {
+            Self::Timely | Self::Withheld => ACK / 2,
+            Self::AtDeadline => RIB_BATCH_REPLY_TIMEOUT,
+            Self::LateThenTimely => RIB_BATCH_REPLY_TIMEOUT + Duration::from_secs(1),
+        }
+    }
+}
+
 fn slow_refresh_peer(
     address: IpAddr,
     acks: Arc<AtomicUsize>,
@@ -85,13 +103,15 @@ async fn retirement_event(mgr: &mut PeerManager, peer: IpAddr) -> impl FnOnce() 
 async fn observe(
     mut updates: mpsc::Receiver<RibUpdate>,
     rib: mpsc::Sender<RibUpdate>,
-    stalled: bool,
+    mode: ExportReply,
     acks: Arc<AtomicUsize>,
     confirmed: oneshot::Sender<Duration>,
+    repaired: mpsc::UnboundedSender<(PeerId, Instant)>,
 ) {
     let mut confirmed = Some(confirmed);
     let mut unanswered = None;
     let mut restored = None;
+    let mut first = true;
     while let Some(update) = updates.recv().await {
         match update {
             RibUpdate::RestorePeerExportPoliciesAuthoritatively {
@@ -111,13 +131,16 @@ async fn observe(
                     result.as_ref().unwrap()[0],
                     PeerExportPolicyRestoreReceipt::NotFound { .. }
                 ));
-                // The detached export completes midway through the first
-                // session wait, not at a peer-manager polling boundary.
-                tokio::time::sleep(ACK / 2).await;
-                assert_eq!(acks.load(Ordering::Relaxed), 0);
-                if stalled {
+                if std::mem::take(&mut first) {
+                    tokio::time::sleep(mode.first_delay()).await;
+                    if mode == ExportReply::Timely {
+                        assert_eq!(acks.load(Ordering::Relaxed), 0);
+                    }
+                }
+                if mode == ExportReply::Withheld {
                     assert!(unanswered.replace(reply).is_none());
                 } else {
+                    let restored_peer = result.as_ref().unwrap()[0].peer();
                     if matches!(
                         result.as_ref().unwrap()[0],
                         PeerExportPolicyRestoreReceipt::Restored { .. }
@@ -125,6 +148,7 @@ async fn observe(
                         restored = Some(Instant::now());
                     }
                     reply.send(result).unwrap();
+                    repaired.send((restored_peer, Instant::now())).unwrap();
                 }
             }
             RibUpdate::RestorePacedExportPolicies {
@@ -151,7 +175,7 @@ async fn observe(
                 reply,
             } => {
                 assert!(
-                    !stalled,
+                    mode == ExportReply::Timely,
                     "a stalled export deadline cannot authorize another read"
                 );
                 assert_eq!(acks.load(Ordering::Relaxed), usize::from(PEERS));
@@ -180,34 +204,17 @@ async fn observe(
     }
 }
 
-async fn check(stalled: bool) {
-    let (_, rib, rib_task) = manager_with_rib();
-    let (tx, rx) = mpsc::channel(64);
-    let mut mgr = manager_on(tx.clone());
-    let acks = Arc::new(AtomicUsize::new(0));
-    let (confirm, mut read) = oneshot::channel();
-    let relay = tokio::spawn(observe(rx, rib, stalled, acks.clone(), confirm));
-    let source = ready_source(&mut mgr, false).await;
-    let commands = mgr.peers[&key(MEMBER)].handle().commands_sender();
-    let event_peer = "192.0.2.3".parse().unwrap();
-    let mut event = Some(retirement_event(&mut mgr, event_peer).await);
-    let refused = "192.0.2.4".parse().unwrap();
-    let mut addresses = vec![MEMBER];
-    for i in 0..PEERS {
-        let [hi, lo] = i.to_be_bytes();
-        let address = IpAddr::V4(Ipv4Addr::new(10, 47, hi, lo));
-        let event = (i == PEERS - 1).then(|| event.take().unwrap());
-        let handle = slow_refresh_peer(address, acks.clone(), event);
-        insert_test_managed_peer(&mut mgr, address, handle, false);
-        addresses.push(address);
-    }
-    let exporter = addresses[1];
-    let (out, _outbound) = mpsc::channel(8);
+async fn register_exporter(
+    mgr: &PeerManager,
+    tx: &mpsc::Sender<RibUpdate>,
+    peer: IpAddr,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
+    let (out, outbound) = mpsc::channel(8);
     send_all(
-        &tx,
+        tx,
         session(
-            mgr.rib_peer_of(&key(exporter)),
-            mgr.peers[&key(exporter)].session_id(),
+            mgr.rib_peer_of(&key(peer)),
+            mgr.peers[&key(peer)].session_id(),
             MEMBER_ASN,
             false,
             false,
@@ -216,6 +223,69 @@ async fn check(stalled: bool) {
         ),
     )
     .await;
+    outbound
+}
+
+fn slow_peers(
+    mgr: &mut PeerManager,
+    acks: &Arc<AtomicUsize>,
+    event: impl FnOnce() + Send + 'static,
+) -> Vec<IpAddr> {
+    let mut event = Some(event);
+    let mut addresses = vec![MEMBER];
+    for i in 0..PEERS {
+        let [hi, lo] = i.to_be_bytes();
+        let address = IpAddr::V4(Ipv4Addr::new(10, 47, hi, lo));
+        let event = (i == PEERS - 1).then(|| event.take().unwrap());
+        insert_test_managed_peer(
+            mgr,
+            address,
+            slow_refresh_peer(address, acks.clone(), event),
+            false,
+        );
+        addresses.push(address);
+    }
+    addresses
+}
+
+fn assert_followup_repair(repairs: &mut mpsc::UnboundedReceiver<(PeerId, Instant)>) {
+    let (first, late) = repairs.try_recv().unwrap();
+    let (second, timely) = repairs.try_recv().unwrap();
+    assert_ne!(first, second);
+    assert!(
+        timely.duration_since(late) < ACK,
+        "the subsequent receipt was prompt"
+    );
+}
+
+async fn check(mode: ExportReply) {
+    let (_, rib, rib_task) = manager_with_rib();
+    let (tx, rx) = mpsc::channel(64);
+    let mut mgr = manager_on(tx.clone());
+    let acks = Arc::new(AtomicUsize::new(0));
+    let (confirm, mut read) = oneshot::channel();
+    let (repaired, mut repairs) = mpsc::unbounded_channel();
+    let relay = tokio::spawn(observe(rx, rib, mode, acks.clone(), confirm, repaired));
+    let source = ready_source(&mut mgr, false).await;
+    let commands = mgr.peers[&key(MEMBER)].handle().commands_sender();
+    let event_peer = "192.0.2.3".parse().unwrap();
+    let event = retirement_event(&mut mgr, event_peer).await;
+    let refused = "192.0.2.4".parse().unwrap();
+    let mut addresses = slow_peers(&mut mgr, &acks, event);
+    let exporter = addresses[1];
+    let _outbound = register_exporter(&mgr, &tx, exporter).await;
+    let second = addresses[2];
+    let _second_outbound = if mode == ExportReply::LateThenTimely {
+        let outbound = register_exporter(&mgr, &tx, second).await;
+        // A distinct real prior forces a second restore command, which the
+        // worker must still send after its first receipt missed the bound.
+        mgr.update_runtime_policies(second, None, Some(distinct_deny_policy_chain(7)))
+            .await
+            .unwrap();
+        Some(outbound)
+    } else {
+        None
+    };
     let (handle, forward) = gate_peer(refused, ImportPolicyInstall::Change);
     insert_test_managed_peer(&mut mgr, refused, handle, false);
     addresses.push(refused);
@@ -226,7 +296,9 @@ async fn check(stalled: bool) {
             address,
             interface: None,
             import_policy: Some(candidate.clone()),
-            export_policy: (address == exporter).then(deny_policy_chain),
+            export_policy: (address == exporter
+                || mode == ExportReply::LateThenTimely && address == second)
+                .then(deny_policy_chain),
         })
         .collect();
     let driver = async {
@@ -248,16 +320,7 @@ async fn check(stalled: bool) {
     let failure = outcome.unwrap_err();
     assert_eq!(acks.load(Ordering::Relaxed), usize::from(PEERS));
     assert!(mgr.max_prefix_latches.contains_key(&key(event_peer)));
-    if stalled {
-        assert_eq!(
-            failure.code.as_str(),
-            "policy_rollback_batch_timeout",
-            "{}",
-            failure.message()
-        );
-        assert!(mgr.peers[&key(exporter)].pending_export_apply);
-        assert_eq!(read.try_recv(), Err(oneshot::error::TryRecvError::Empty));
-    } else {
+    if mode == ExportReply::Timely {
         assert_eq!(
             failure.kind,
             PolicySnapshotFailureKind::FullyCompensated,
@@ -266,18 +329,49 @@ async fn check(stalled: bool) {
         );
         assert!(read.await.unwrap() > RIB_BATCH_REPLY_TIMEOUT);
         assert!(!mgr.peers[&key(exporter)].pending_export_apply);
+    } else {
+        assert_eq!(
+            failure.code.as_str(),
+            "policy_rollback_batch_timeout",
+            "{}",
+            failure.message()
+        );
+        assert!(mgr.peers[&key(exporter)].pending_export_apply);
+        assert_eq!(read.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        if mode == ExportReply::LateThenTimely {
+            assert_followup_repair(&mut repairs);
+            assert!(mgr.peers[&key(second)].pending_export_apply);
+        } else if mode == ExportReply::AtDeadline {
+            assert_eq!(
+                repairs.try_recv().unwrap().0,
+                mgr.rib_peer_of(&key(exporter))
+            );
+        }
     }
-    assert_eq!(mgr.peers[&key(MEMBER)].pending_refresh, stalled);
+    assert_eq!(
+        mgr.peers[&key(MEMBER)].pending_refresh,
+        mode != ExportReply::Timely
+    );
     relay.abort();
     rib_task.abort();
 }
 
 #[tokio::test]
 async fn completed_export_during_refresh_does_not_bound_later_teardown_read() {
-    check(false).await;
+    check(ExportReply::Timely).await;
 }
 
 #[tokio::test]
 async fn outstanding_stalled_export_is_not_renewed_by_healthy_session_refreshes() {
-    check(true).await;
+    check(ExportReply::Withheld).await;
+}
+
+#[tokio::test]
+async fn export_completion_at_the_deadline_cannot_settle() {
+    check(ExportReply::AtDeadline).await;
+}
+
+#[tokio::test]
+async fn prompt_second_command_cannot_erase_a_late_first_export_receipt() {
+    check(ExportReply::LateThenTimely).await;
 }

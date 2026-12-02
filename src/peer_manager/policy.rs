@@ -699,10 +699,8 @@ impl PlannedExport {
 }
 
 struct RegisteredPolicyRollbackRib {
-    /// The rollback budget when the restore was registered. The wait never
-    /// expires before it.
-    deadline: tokio::time::Instant,
-    /// When the restore last completed a RIB command; `None` until the first.
+    /// The current wall-clock deadline. A late receipt changes it to `None`
+    /// permanently; the worker continues its repair but can no longer settle.
     progress: tokio::sync::watch::Receiver<Option<tokio::time::Instant>>,
     task: tokio::task::JoinHandle<
         Result<Vec<PeerExportPolicyRestoreReceipt>, RuntimeConfigPolicyFailureCode>,
@@ -710,10 +708,13 @@ struct RegisteredPolicyRollbackRib {
 }
 
 impl RegisteredPolicyRollbackRib {
-    fn stall_deadline(&self) -> tokio::time::Instant {
-        self.progress.borrow().map_or(self.deadline, |at| {
-            self.deadline.max(at + super::RIB_BATCH_REPLY_TIMEOUT)
-        })
+    fn proof_deadline(&self, own: tokio::time::Instant) -> tokio::time::Instant {
+        let finished = self.progress.has_changed().is_err();
+        match *self.progress.borrow() {
+            Some(_) if finished => own,
+            Some(limit) => own.min(limit),
+            None => own.min(tokio::time::Instant::now()),
+        }
     }
 }
 
@@ -937,10 +938,15 @@ async fn restore_export_policies_in_rib(
     let mut settled: Vec<Option<bool>> = vec![None; members];
     let mut enqueued = Some(enqueued);
     let (mut commands, mut last_logged) = (0_usize, started);
-    let mut completed = |settled: &[Option<bool>]| {
+    let mut completed = |settled: &[Option<bool>], now: tokio::time::Instant| {
         commands += 1;
-        let now = tokio::time::Instant::now();
-        progress.send_replace(Some(now));
+        // The manager may be waiting on sessions when a late reply arrives.
+        // Record the miss here, before a subsequent command can renew it.
+        progress.send_if_modified(|limit| {
+            let Some(previous) = *limit else { return false };
+            *limit = (now < previous).then(|| previous.max(now + super::RIB_BATCH_REPLY_TIMEOUT));
+            true
+        });
         if now.duration_since(last_logged) >= RESTORE_PROGRESS_LOG_INTERVAL {
             last_logged = now;
             info!(
@@ -985,6 +991,7 @@ async fn restore_export_policies_in_rib(
             .await
             .map_err(|_| Code::RollbackBatchReplyLost)?
             .map_err(|_| Code::RollbackBatchRejected)?;
+        let received_at = tokio::time::Instant::now();
         if let Some(((b, metrics), stamp)) = observation.as_ref().zip(stamp) {
             b.acknowledged(metrics, stamp, "restore");
         }
@@ -1002,7 +1009,7 @@ async fn restore_export_policies_in_rib(
                 PeerExportPolicyRestoreReceipt::Deferred { .. } => paced.push(index),
             }
         }
-        completed(&settled);
+        completed(&settled, received_at);
         while !paced.is_empty() {
             let take = window.min(paced.len());
             let sent: Vec<PeerExportPolicyReplacement> = paced[..take]
@@ -1023,6 +1030,7 @@ async fn restore_export_policies_in_rib(
                 .await
                 .map_err(|_| Code::RollbackBatchReplyLost)?
                 .map_err(|_| Code::RollbackBatchRejected)?;
+            let received_at = tokio::time::Instant::now();
             let remaining =
                 paced_remaining(&sent_peers, &outcome).ok_or(Code::RollbackBatchReplyLost)?;
             for (position, peer) in sent_peers.iter().enumerate() {
@@ -1038,7 +1046,7 @@ async fn restore_export_policies_in_rib(
                 .map(|position| paced[position])
                 .chain(rest)
                 .collect();
-            completed(&settled);
+            completed(&settled, received_at);
         }
     }
     info!(
@@ -4014,7 +4022,7 @@ impl PeerManager {
 
         let deadline = context.rollback.deadline();
         let (enqueued_tx, enqueued_rx) = oneshot::channel();
-        let (progress_tx, progress) = tokio::sync::watch::channel(None);
+        let (progress_tx, progress) = tokio::sync::watch::channel(Some(deadline));
         let task = tokio::spawn(restore_export_policies_in_rib(
             self.reload_policy_batches
                 .clone()
@@ -4038,11 +4046,7 @@ impl PeerManager {
         )
         .await
         {
-            Ok(Ok(())) => Ok(Some(RegisteredPolicyRollbackRib {
-                deadline,
-                progress,
-                task,
-            })),
+            Ok(Ok(())) => Ok(Some(RegisteredPolicyRollbackRib { progress, task })),
             Err(_) => {
                 // Dropping a JoinHandle detaches rather than cancels it. The
                 // task still owns both the queued send and its late receiver,
@@ -4075,11 +4079,9 @@ impl PeerManager {
             let deadline = context.rollback.deadline();
             // The manager does not charge its session or event service to the
             // read. An outstanding export still has its own wall-clock limit.
-            // Its worker is the sole progress sender; once closed, only the
-            // import bound applies. Freeze the earlier limit before dispatch.
-            let deadline = batch
-                .filter(|b| b.progress.has_changed().is_ok())
-                .map_or(deadline, |b| deadline.min(b.stall_deadline()));
+            // A closed progress sender releases that limit only if every
+            // receipt was timely. Freeze the bound before dispatch.
+            let deadline = batch.map_or(deadline, |b| b.proof_deadline(deadline));
             self.await_with_readiness(proof.confirm(deadline), context.operator_reads)
                 .await
                 && tokio::time::Instant::now() < deadline
@@ -4605,11 +4607,23 @@ impl PeerManager {
             let mut completed = registered.progress.clone();
             let wait = async move {
                 loop {
-                    let expires = registered.stall_deadline();
+                    use RuntimeConfigPolicyFailureCode::{
+                        RollbackBatchReplyLost, RollbackBatchTimeout,
+                    };
+                    let Some(expires) = *registered.progress.borrow() else {
+                        break Err(RollbackBatchTimeout);
+                    };
                     match tokio::time::timeout_at(expires, &mut registered.task).await {
-                        Ok(joined) => break Ok(joined),
-                        Err(_) if registered.stall_deadline() > expires => {}
-                        Err(elapsed) => break Err(elapsed),
+                        Ok(_) if registered.progress.borrow().is_none() => {
+                            break Err(RollbackBatchTimeout);
+                        }
+                        Ok(joined) => break joined.unwrap_or(Err(RollbackBatchReplyLost)),
+                        Err(_)
+                            if registered
+                                .progress
+                                .borrow()
+                                .is_some_and(|limit| limit > expires) => {}
+                        Err(_) => break Err(RollbackBatchTimeout),
                     }
                 }
             };
@@ -4634,34 +4648,12 @@ impl PeerManager {
                     None => self.serve_owned_walk_events().await,
                 }
             };
-            if matches!(outcome, Ok(Ok(Ok(_)))) {
+            if outcome.is_ok() {
                 // Later partitions of this rollback are measured from here.
                 context.rollback.progressed();
             }
             match outcome {
-                Err(_) => {
-                    for plan in plans
-                        .iter()
-                        .filter(|plan| plan.export_restore.replacement().is_some())
-                    {
-                        self.retain_policy_rollback_rib_intent(plan);
-                    }
-                    let code = RuntimeConfigPolicyFailureCode::RollbackBatchTimeout;
-                    failure_code.get_or_insert(code);
-                    errors.push(code.as_str().to_string());
-                }
-                Ok(Err(_)) => {
-                    for plan in plans
-                        .iter()
-                        .filter(|plan| plan.export_restore.replacement().is_some())
-                    {
-                        self.retain_policy_rollback_rib_intent(plan);
-                    }
-                    let code = RuntimeConfigPolicyFailureCode::RollbackBatchReplyLost;
-                    failure_code.get_or_insert(code);
-                    errors.push(code.as_str().to_string());
-                }
-                Ok(Ok(Err(code))) => {
+                Err(code) => {
                     for plan in plans
                         .iter()
                         .filter(|plan| plan.export_restore.replacement().is_some())
@@ -4671,7 +4663,7 @@ impl PeerManager {
                     failure_code.get_or_insert(code);
                     errors.push(code.as_str().to_string());
                 }
-                Ok(Ok(Ok(receipts))) => {
+                Ok(receipts) => {
                     let export_plans = plans
                         .iter()
                         .filter(|plan| plan.export_restore.replacement().is_some())
