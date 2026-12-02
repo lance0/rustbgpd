@@ -4262,8 +4262,11 @@ impl PeerManager {
     fn retire_settled_exports(&mut self, carried: &[(PeerKey, u64)]) {
         for (key, owner) in carried {
             if self.owned_walk_holds_task_exit(key)
+                && self
+                    .peers
+                    .get(key)
+                    .is_some_and(|peer| peer.session_id() == *owner)
                 && let Some(peer) = self.peers.get_mut(key)
-                && peer.session_id() == *owner
             {
                 peer.pending_export_apply = false;
             }

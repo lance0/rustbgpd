@@ -7,6 +7,7 @@ fn context() -> PolicySnapshotContext {
         clean_state_window: CleanStateQueryWindow::default(),
         down_imports: BTreeMap::new(),
         settled_imports: Vec::new(),
+        carried_exports: Vec::new(),
         operator_reads: OperatorReadAdmission::Served,
         install: rustbgpd_transport::ImportPolicyInstall::Change,
         reset_sessions: Vec::new(),
@@ -88,7 +89,7 @@ impl PeerManager {
             [PeerExportPolicyRestoreReceipt::NotFound { peer }]
         );
         let mut code = None;
-        self.finish_policy_rollback_rib_success(&plan, &mut code, &mut Vec::new());
+        self.finish_policy_rollback_rib_success(&plan, &mut Vec::new(), &mut code, &mut Vec::new());
         assert_eq!(
             code,
             (!exact).then_some(RuntimeConfigPolicyFailureCode::RollbackPeerGone)
