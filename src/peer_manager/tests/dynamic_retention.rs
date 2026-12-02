@@ -1130,6 +1130,7 @@ async fn other_as_collision_winner_releases_the_retained_identity() {
     rib_task.abort();
 }
 
+mod ended_import;
 mod preregistration;
 
 /// A collision verdict for a retained member's candidate waits for the

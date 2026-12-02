@@ -50,7 +50,7 @@ async fn continuously_down_import_rollback_preserves_routes_and_incoming_refresh
     use crate::peer_manager::policy::PolicySnapshotFailureKind;
 
     for owed in [false, true] {
-        let (mut mgr, _, rib_task) = manager_with_rib();
+        let (mut mgr, rib, rib_task) = manager_with_rib();
         let mut config = make_dynamic_manager_config();
         config.policy.definitions.insert(
             "permit".to_string(),
@@ -118,14 +118,23 @@ async fn continuously_down_import_rollback_preserves_routes_and_incoming_refresh
         );
         establish_from(&mut mgr, &mut source, MEMBER_ASN).await;
         send_bgp_message(&mut source, &peer_update([198, 51, 100, 0], None)).await;
+        let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
         assert_eq!(
-            client_med(
-                &mut client,
-                &mut BytesMut::new(),
-                Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24)
-            )
-            .await,
+            client_med(&mut client, &mut BytesMut::new(), prefix).await,
             Some(13)
+        );
+        let (reply, result) = oneshot::channel();
+        rib.send(RibUpdate::LookupBestPath {
+            prefix: rustbgpd_wire::Prefix::V4(prefix),
+            reply,
+        })
+        .await
+        .unwrap();
+        let route = result.await.unwrap().unwrap().best.unwrap();
+        assert_eq!(
+            route.med(),
+            if owed { 11 } else { 13 },
+            "source import before client export rewrites MED"
         );
         rib_task.abort();
     }
@@ -187,6 +196,11 @@ async fn preregistration_preserves_the_registered_siblings_export_restore() {
         .get_mut("ix-members")
         .unwrap()
         .export_policy_chain = vec!["old".to_string()];
+    config
+        .peer_groups
+        .get_mut("ix-members")
+        .unwrap()
+        .import_policy_chain = vec!["old".into()];
     mgr.replace_current_config(config);
     let addresses = [
         MEMBER,
@@ -221,7 +235,10 @@ async fn preregistration_preserves_the_registered_siblings_export_restore() {
     for &addr in &addresses[1..] {
         assert_eq!(mgr.rib_peer_of(&key(addr)), PeerId::UNASSIGNED);
     }
-    let next = targets(&mgr, &addresses, 11);
+    let mut next = targets(&mgr, &addresses, 11);
+    // This down primary first registers under OLD while its sibling's
+    // restore receipt is held. The NEW interval has already closed.
+    next[1].import_policy = Some(deny_policy_chain());
     // Only manager commands pass through this lane. Sessions send their
     // real PeerUp directly to the RIB, independently of the restore reply.
     let (relay_tx, commands) = mpsc::channel(16);

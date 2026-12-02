@@ -2017,15 +2017,10 @@ async fn dynamic_pair_member_task_exit_owes_no_deferred_refresh() {
     rib.await.unwrap();
 }
 
-/// E-4, rollback: a dynamic peer answers its restore step, which owes a
-/// Route Refresh because its forward unit fired one, and its task then
-/// ends. A rollback seam holds the exit, the ended session is sent no
-/// refresh, and the rollback is exact.
-///
-/// LOAD-BEARING: the refresh goes to the ended session and fails, which
-/// leaves the peer owing a refresh and the rollback ambiguous.
+/// A held TaskExited after OLD acknowledgement prevents another refresh of the
+/// dead actor, but the notification alone says nothing about the RIB.
 #[tokio::test(start_paused = true)]
-async fn dynamic_task_exit_after_its_restore_step_owes_no_refresh() {
+async fn dynamic_task_exit_after_its_restore_step_needs_a_teardown_receipt() {
     let Lab {
         mut mgr,
         mut rib_rx,
@@ -2075,7 +2070,7 @@ async fn dynamic_task_exit_after_its_restore_step_owes_no_refresh() {
         .expect_err("the third batch is refused");
     assert_eq!(
         failure.kind,
-        PolicySnapshotFailureKind::FullyCompensated,
+        PolicySnapshotFailureKind::CompensationAmbiguous,
         "{} ({})",
         failure.message(),
         failure.code.as_str()
@@ -2083,7 +2078,10 @@ async fn dynamic_task_exit_after_its_restore_step_owes_no_refresh() {
     let managed = &mgr.peers[&key(dynamic)];
     assert_eq!(managed.import_policy, None);
     assert_eq!(managed.export_policy, None);
-    assert!(!managed.pending_refresh, "the peer owes nothing");
+    assert!(
+        managed.pending_refresh,
+        "no ordered RIB receipt for the ended actor"
+    );
     retire_held_peer(&mut mgr, dynamic).await;
     drop(mgr);
     assert_eq!(
