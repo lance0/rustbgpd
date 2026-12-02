@@ -72,43 +72,73 @@ async fn release(
     gate.send(()).unwrap();
 }
 
-fn observe_cohort(
+/// Observe real restore receipts, not just the choice of the optimized
+/// forward path. An authoritative handoff still commits the cohort before
+/// the remainder and rolls it back in a separate, later partition.
+fn observe_partitions(
     mgr: &mut PeerManager,
     rib: mpsc::Sender<RibUpdate>,
-) -> (oneshot::Receiver<()>, tokio::task::JoinHandle<()>) {
+) -> (mpsc::Receiver<Vec<PeerId>>, tokio::task::JoinHandle<()>) {
     let (relay, mut stream) = mpsc::channel(32);
     mgr.rib_tx = relay;
-    let (committed, cohort_committed) = oneshot::channel();
+    let (completed, partitions) = mpsc::channel(2);
     let router = tokio::spawn(async move {
-        let mut committed = Some(committed);
         while let Some(update) = stream.recv().await {
-            if let RibUpdate::ReplacePeerExportPolicies {
-                preparation,
+            if let RibUpdate::RestorePeerExportPoliciesAuthoritatively {
                 replacements,
                 reply,
             } = update
             {
                 let (done, result) = oneshot::channel();
-                rib.send(RibUpdate::ReplacePeerExportPolicies {
-                    preparation,
+                rib.send(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
                     replacements,
                     reply: done,
                 })
                 .await
                 .unwrap();
                 let result = result.await.unwrap();
-                assert_eq!(
-                    result,
-                    Ok(rustbgpd_rib::ExportPolicyCohortOutcome::Committed)
-                );
-                committed.take().unwrap().send(()).unwrap();
+                completed
+                    .send(
+                        result
+                            .as_ref()
+                            .unwrap()
+                            .iter()
+                            .copied()
+                            .map(rustbgpd_rib::PeerExportPolicyRestoreReceipt::peer)
+                            .collect(),
+                    )
+                    .await
+                    .unwrap();
                 reply.send(result).unwrap();
             } else {
                 rib.send(update).await.unwrap();
             }
         }
     });
-    (cohort_committed, router)
+    (partitions, router)
+}
+
+async fn register(
+    mgr: &PeerManager,
+    addr: IpAddr,
+    session_id: u64,
+    rib: &mpsc::Sender<RibUpdate>,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
+    let (tx, rx) = mpsc::channel(8);
+    send_all(
+        rib,
+        session(
+            mgr.rib_peer_of(&key(addr)),
+            session_id,
+            MEMBER_ASN,
+            false,
+            false,
+            false,
+            tx,
+        ),
+    )
+    .await;
+    rx
 }
 
 async fn check_loss(loss: Loss, owed_export: bool) {
@@ -123,41 +153,31 @@ async fn check_loss(loss: Loss, owed_export: bool) {
         acking_policy_handle(other, SessionState::Established),
     );
     let (gated, remainder_restore) = gate_peer(remainder, ImportPolicyInstall::Restore);
-    install(&mut mgr, remainder, gated);
+    let remainder_id = install(&mut mgr, remainder, gated);
     let (end, ended, original) = idle_primary(&mut mgr, source, owed_export);
     let (gated, forward) = gate_peer(refusing, ImportPolicyInstall::Change);
     install(&mut mgr, refusing, gated);
     arm_prior_export(&mut mgr, source, owed_export).await;
-    let mut receivers = Vec::new();
-    for (address, session_id) in [(cohort, cohort_id), (other, other_id)] {
-        let (tx, rx) = mpsc::channel(8);
-        receivers.push(rx);
-        send_all(
-            &rib,
-            session(
-                mgr.rib_peer_of(&key(address)),
-                session_id,
-                MEMBER_ASN,
-                false,
-                false,
-                false,
-                tx,
-            ),
-        )
-        .await;
-    }
-    let (cohort_committed, router) = observe_cohort(&mut mgr, rib);
+    let _outbound = [
+        register(&mgr, cohort, cohort_id, &rib).await,
+        register(&mgr, other, other_id, &rib).await,
+        register(&mgr, remainder, remainder_id, &rib).await,
+    ];
+    let (mut partitions, router) = observe_partitions(&mut mgr, rib);
     let targets = addresses
         .map(|address| ResolvedPeerPolicy {
             address,
             interface: None,
             import_policy: (address != other).then(deny_policy_chain),
-            export_policy: [cohort, other].contains(&address).then(deny_policy_chain),
+            export_policy: if address == remainder {
+                Some(distinct_deny_policy_chain(2))
+            } else {
+                [cohort, other].contains(&address).then(deny_policy_chain)
+            },
         })
         .into();
     let driver = async {
         let refuse = forward.await.unwrap();
-        cohort_committed.await.unwrap();
         let mut exit = Some((end, ended));
         release(refuse, &mut exit, loss == Loss::BeforeOld).await;
         release(
@@ -203,6 +223,17 @@ async fn check_loss(loss: Loss, owed_export: bool) {
         (peer.pending_refresh, peer.pending_export_apply),
         (replaced, owed_export),
         "{loss:?}: an import-only loss must not arm export"
+    );
+    let first = partitions.try_recv().unwrap();
+    let mut second = partitions.try_recv().unwrap();
+    let mut cohort_ids = [mgr.rib_peer_of(&key(cohort)), mgr.rib_peer_of(&key(other))];
+    assert!(first.contains(&mgr.rib_peer_of(&key(remainder))));
+    assert!(first.iter().all(|id| !cohort_ids.contains(id)));
+    second.sort_unstable();
+    cohort_ids.sort_unstable();
+    assert_eq!(
+        second, cohort_ids,
+        "the cohort really settled after the remainder"
     );
     router.abort();
     rib_task.abort();
