@@ -6,15 +6,10 @@ Each shard runs on its own runner and builds the identical
 selectors. Shards never share a host: the CLI doctor tests discover live
 daemon processes, and several tests own process-global signal state.
 
-`args SHARD` prints the shard's Cargo target selectors. `check FILE` reads
-the `--message-format=json` output of
-`cargo test --locked --workspace --no-run` and fails unless every test
-executable that command built belongs to exactly one shard, so a new test
-target cannot silently drop out of CI. Doc tests run once, in DOC_SHARD.
-
-Balanced on hosted per-binary run times: the daemon's own unit tests and the
-root package's daemon-driving integration tests in shard 1; every library,
-the remaining crates' integration tests and rustdoc in shard 2.
+`args` partitions whole binary and integration targets. `libtest-args` partitions
+workspace library tests by name: shard 1 runs the slow RIB groups alongside the
+daemon tests; shard 2 runs the complement, including CLI doctor, then rustdoc.
+Both library invocations use the same workspace features as the build.
 """
 
 from __future__ import annotations
@@ -23,7 +18,7 @@ import json
 import sys
 from collections import defaultdict
 
-DOC_SHARD = "2"
+RIB_GROUPS = ("manager::tests::first_group_build::", "manager::tests::owed_vpn_cursor::")
 SHARDS = {
     "1": [
         "--bins",
@@ -80,7 +75,6 @@ SHARDS = {
         ),
     ],
     "2": [
-        "--lib",
         *(
             f"--test={name}"
             for name in (
@@ -189,9 +183,7 @@ def check(targets: set[tuple[str, str]], shards: dict[str, list[str]]) -> list[s
     owners: dict[tuple[str, str], list[str]] = defaultdict(list)
     for shard, selectors in shards.items():
         for selector in selectors:
-            if selector == "--lib":
-                selected = {t for t in targets if t[0] == "lib"}
-            elif selector == "--bins":
+            if selector == "--bins":
                 selected = {t for t in targets if t[0] == "bin"}
             elif selector.startswith("--test="):
                 selected = {t for t in targets if t == ("test", selector.removeprefix("--test="))}
@@ -203,20 +195,27 @@ def check(targets: set[tuple[str, str]], shards: dict[str, list[str]]) -> list[s
             for target in selected:
                 owners[target].append(shard)
     for target in sorted(targets):
+        if target[0] == "lib":
+            continue  # Each library runs with complementary libtest filters.
         found = owners.get(target, [])
         if len(found) != 1:
             where = "no shard" if not found else f"shards {', '.join(found)}"
             errors.append(f"{target[0]} target {target[1]} is in {where}")
     if not targets:
         errors.append("the build output lists no test executables")
-    if DOC_SHARD not in shards:
-        errors.append(f"doc-test shard {DOC_SHARD} is not a shard")
+    if set(shards) != {"1", "2"}:
+        errors.append("library tests require shards 1 and 2")
     return errors
 
 
 def main(argv: list[str]) -> int:
     if len(argv) == 2 and argv[0] == "args" and argv[1] in SHARDS:
         print(" ".join(SHARDS[argv[1]]))
+        return 0
+    if len(argv) == 2 and argv[0] == "libtest-args" and argv[1] in SHARDS:
+        # libtest ORs positive filters; repeated --skip excludes their union.
+        args = RIB_GROUPS if argv[1] == "1" else [a for group in RIB_GROUPS for a in ("--skip", group)]
+        print(" ".join(args))
         return 0
     if len(argv) == 2 and argv[0] == "check":
         with open(argv[1], encoding="utf-8") as output:
@@ -226,9 +225,9 @@ def main(argv: list[str]) -> int:
             for error in errors:
                 print(f"- {error}", file=sys.stderr)
             return 1
-        print("core test shards cover every workspace test target exactly once")
+        print("core test shards cover workspace binaries and integration targets exactly once")
         return 0
-    print(f"usage: {sys.argv[0]} args {{{','.join(SHARDS)}}} | check CARGO_JSON", file=sys.stderr)
+    print(f"usage: {sys.argv[0]} (args|libtest-args) {{1,2}} | check CARGO_JSON", file=sys.stderr)
     return 2
 
 

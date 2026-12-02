@@ -627,6 +627,8 @@ class ScaleSplitContractTests(unittest.TestCase):
             ("cargo test --locked --workspace --no-run --message-format=json-render-diagnostics", "true"),
             ('cargo test --locked --workspace "${selectors[@]}"', "true"),
             ('cargo test --locked --workspace "${selectors[@]}"', 'cargo test --locked --workspace "${selectors[@]}"\n          cargo test --locked --workspace "${selectors[@]}"'),
+            ('libtest-args "$SHARD"', 'libtest-args "2"'),
+            ('--workspace --lib -- "${filters[@]}"', '--workspace --lib'),
             ('python3 scripts/check_ci_test_shards.py check "$RUNNER_TEMP/workspace-tests.jsonl"', "true"),
             ("- name: Smoke benchmark targets without dedicated checks\n        run: bash bench/smoke-benches.sh --locked", "- name: Smoke benchmark targets without dedicated checks\n        run: true"),
             ("--bench selection_deferral_release -- --self-test", "--bench selection_deferral_release"),
