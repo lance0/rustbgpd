@@ -9,6 +9,7 @@ use rustbgpd_rib::RibCommandError;
 use rustbgpd_transport::{ImportPolicyInstall, PeerCommandError};
 
 mod replacement;
+mod rollback_probes;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ending {
@@ -326,12 +327,16 @@ async fn ordered_end_before_and_after_the_old_acknowledgement() {
     check(Ending::LiveBeforeOld, false, true).await;
 }
 
-async fn await_open(commands: &mut mpsc::Receiver<PeerCommand>, mut open: oneshot::Receiver<()>) {
+async fn await_open(
+    address: IpAddr,
+    commands: &mut mpsc::Receiver<PeerCommand>,
+    mut open: oneshot::Receiver<()>,
+) {
     loop {
         tokio::select! {
             Ok(()) = &mut open => return,
             Some(cmd) = commands.recv() => match cmd {
-                PeerCommand::QueryState { reply } => { let _ = reply.send(policy_test_peer_state(MEMBER, SessionState::Idle)); }
+                PeerCommand::QueryState { reply } => { let _ = reply.send(policy_test_peer_state(address, SessionState::Idle)); }
                 PeerCommand::UpdateExportPolicy { reply, .. } => {
                     let _ = reply.send(Err(PeerCommandError::CommandFailed("prior export refused".into())));
                 }
@@ -344,6 +349,8 @@ async fn await_open(commands: &mut mpsc::Receiver<PeerCommand>, mut open: onesho
 async fn supervised_source(
     mgr: &mut PeerManager,
     events: mpsc::Sender<RibUpdate>,
+    address: IpAddr,
+    session_id: u64,
     owed_export: bool,
 ) -> (
     oneshot::Sender<()>,
@@ -352,7 +359,6 @@ async fn supervised_source(
 ) {
     use rustbgpd_transport::handle::{RibRegistrationState, SessionTaskExitNotice};
     use rustbgpd_transport::{SessionIdentity, TransportError};
-    let session_id = 50;
     let (init, publisher) = oneshot::channel::<(PeerId, RibRegistrationState)>();
     let (end, ending) = oneshot::channel();
     let (ready, registered) = oneshot::channel();
@@ -363,12 +369,12 @@ async fn supervised_source(
     let exit = SessionTaskExitNotice::new(
         Some(mgr.session_notify_tx.clone()),
         SessionIdentity::primary(session_id),
-        MEMBER,
+        address,
     );
     let actor = tokio::spawn(async move {
         let (id, publisher) = publisher.await.unwrap();
         let (out, _outbound) = mpsc::channel(8);
-        await_open(&mut rx, opening).await;
+        await_open(address, &mut rx, opening).await;
         for msg in session(id, session_id, MEMBER_ASN, false, false, false, out) {
             publisher.send_test_lifecycle(&events, msg).await.unwrap();
         }
@@ -379,7 +385,7 @@ async fn supervised_source(
                 Ok(()) = &mut ending => break,
                 cmd = rx.recv() => match cmd.unwrap() {
                     PeerCommand::QueryState { reply } => {
-                        let mut state = policy_test_peer_state(MEMBER, SessionState::Established);
+                        let mut state = policy_test_peer_state(address, SessionState::Established);
                         state.negotiated_session = Some(test_negotiated_session(true));
                         let _ = reply.send(state);
                     }
@@ -418,17 +424,17 @@ async fn supervised_source(
     let publication = handle.rib_registration_state();
     insert_test_dynamic_managed_peer(
         mgr,
-        MEMBER,
+        address,
         session_id,
         handle,
         true,
-        MEMBER,
+        address,
         32,
         "ix-members",
     );
-    init.send((mgr.rib_peer_of(&key(MEMBER)), publication))
+    init.send((mgr.rib_peer_of(&key(address)), publication))
         .unwrap();
-    arm_prior_export(mgr, MEMBER, owed_export).await;
+    arm_prior_export(mgr, address, owed_export).await;
     open.send(()).unwrap();
     registered.await.unwrap();
     (end, notice_sent, release_task)
@@ -445,10 +451,52 @@ async fn arm_prior_export(mgr: &mut PeerManager, address: IpAddr, owed: bool) {
     assert_eq!(mgr.peers[&key(address)].pending_export_apply, owed);
 }
 
+/// The wait-site matrix pauses the actual producer's ordered read, then
+/// drops its reply. The read must be served while parked, and releasing it
+/// without confirmation must still stop rollback.
+pub(in crate::peer_manager::tests) async fn drive_wait_site(mgr: &mut PeerManager) {
+    let (end, notice, release_task) =
+        supervised_source(mgr, mgr.rib_tx.clone(), MEMBER, 50, false).await;
+    let refusing = "192.0.2.33".parse().unwrap();
+    let (handle, gate) = gate_peer(refusing, ImportPolicyInstall::Change);
+    insert_test_managed_peer(mgr, refusing, handle, false);
+    let targets = [MEMBER, refusing]
+        .map(|address| ResolvedPeerPolicy {
+            address,
+            interface: None,
+            import_policy: Some(deny_policy_chain()),
+            export_policy: None,
+        })
+        .into();
+    let driver = async {
+        let refuse = gate.await.unwrap();
+        end.send(()).unwrap();
+        notice.await.unwrap();
+        refuse.send(()).unwrap();
+    };
+    let (outcome, ()) = tokio::join!(
+        mgr.apply_resolved_policy_snapshot_with_prestage_reads(
+            targets,
+            true,
+            crate::peer_manager::OperatorReadAdmission::Served
+        ),
+        driver
+    );
+    release_task.send(()).unwrap();
+    let failure = outcome.unwrap_err();
+    assert_eq!(
+        failure.kind,
+        PolicySnapshotFailureKind::CompensationAmbiguous,
+        "{}",
+        failure.message()
+    );
+    assert!(mgr.peers[&key(MEMBER)].pending_refresh);
+}
+
 async fn supervised_restore(held_before_old: bool) {
     let (mut mgr, rib, task) = manager_with_rib();
     let (end, notice_sent, release_task) =
-        supervised_source(&mut mgr, rib.clone(), held_before_old).await;
+        supervised_source(&mut mgr, rib.clone(), MEMBER, 50, held_before_old).await;
     let old_export = mgr.peers[&key(MEMBER)].export_policy.clone();
     let sibling = "192.0.2.33".parse().unwrap();
     let (last, gate) = gate_peer(sibling, ImportPolicyInstall::Change);

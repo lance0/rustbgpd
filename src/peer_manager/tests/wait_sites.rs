@@ -110,6 +110,8 @@ enum Drive {
     /// As `ForwardWalk`, with the target carrying export retry intent: its
     /// RIB step is the per-peer command.
     ForwardRetryWalk,
+    /// Forward owner rolling back a changed import after the source has exited.
+    EndedImport,
     /// One target moving the RFC 8212 import verdict (preflight qualifies it).
     Rfc8212Transition {
         established: bool,
@@ -626,6 +628,22 @@ const WAIT_SITES: &[WaitSite] = &[
                   completes on the next poll: no constant bounds it and nothing can hold it",
         },
         completion: Completion::ExportRestored,
+    },
+    // The forward owner admits live reads through compensation. OLD was
+    // adopted before the read; it is the original producer's receipt, not
+    // a read of this manager, that can discharge the import obligation.
+    WaitSite {
+        site: "policy.rs::finish_ended_import",
+        awaits: "the exited source's ordered ConfirmImportRollbackTeardown reply",
+        drive: Drive::EndedImport,
+        rib: RibHold::Reply(|update| {
+            matches!(update, RibUpdate::ConfirmImportRollbackTeardown { .. })
+        }),
+        session: answer_all,
+        additional_entry: None,
+        window: HELD_FOREVER,
+        contract: Contract::Served,
+        completion: Completion::Finished,
     },
     // Deliberately served together with the rollback enqueue row above.
     WaitSite {
@@ -1561,6 +1579,7 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
             false,
         ),
         Drive::CatalogPolicyRefresh
+        | Drive::EndedImport
         | Drive::HonorGracefulShutdown
         | Drive::HonorBlackhole
         | Drive::CompensatingReplay
@@ -1599,6 +1618,10 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
             .await
             .map(drop)
             .map_err(|failure| failure.message),
+        Drive::EndedImport => {
+            super::dynamic_retention::ended_import::drive_wait_site(manager).await;
+            Ok(())
+        }
         Drive::ApiPolicyImpact => manager
             .apply_policy_impact_snapshot(targets, Vec::new())
             .await
@@ -2102,6 +2125,7 @@ async fn run(row: &WaitSite) {
         Drive::ForwardCohort { .. }
         | Drive::ForwardWalk { .. }
         | Drive::ForwardRetryWalk
+        | Drive::EndedImport
         | Drive::ApiPolicyImpact
         | Drive::CatalogPolicyRefresh
         | Drive::HonorGracefulShutdown
@@ -2193,24 +2217,33 @@ async fn run(row: &WaitSite) {
         })
         .await
         .unwrap();
-    let expected = if matches!(
-        row.drive,
-        Drive::DatasetGeneration { .. } | Drive::CompensatingReplay
-    ) {
-        3
-    } else {
-        2
+    let expected = match row.drive {
+        Drive::DatasetGeneration { .. } | Drive::CompensatingReplay => 3,
+        Drive::EndedImport => 4,
+        _ => 2,
     };
     // Import statistics read the published roster at every site, served or
     // fenced: they never wait for the parked owner (ADR-0136).
     let rows = tokio::time::timeout(HALF_QUERY, roster_import_rows(&import_roster))
         .await
         .unwrap_or_else(|_| panic!("{site}: import stats waited for the parked owner"));
-    // A session whose drive installed no import chain adds no row.
-    assert!(
-        matches!(rows, Ok(ref rows) if !rows.is_empty() && rows.len() <= expected),
-        "{site}: {rows:?}"
-    );
+    if matches!(row.drive, Drive::EndedImport) {
+        // The held producer really exited. Its roster read must fail promptly,
+        // not return fabricated counters or wait for the manager to replay its exit.
+        assert!(
+            matches!(
+                rows,
+                Err(rustbgpd_transport::handle::ImportPolicyStatsError::SessionGone)
+            ),
+            "{site}: {rows:?}"
+        );
+    } else {
+        // A session whose drive installed no import chain adds no row.
+        assert!(
+            matches!(&rows, Ok(rows) if !rows.is_empty() && rows.len() <= expected),
+            "{site}: {rows:?}"
+        );
+    }
     let read_deadline = tokio::time::Instant::now() + row.window;
     let mut infos = list_peers(&operator_tx).await;
     let mut known = has_peer_address(&operator_tx, first).await;

@@ -4072,6 +4072,7 @@ impl PeerManager {
             false
         };
         if confirmed {
+            context.rollback.progressed();
             context
                 .settled_imports
                 .push((key.clone(), SettledImport::Ended(import.clone())));
@@ -4090,6 +4091,7 @@ impl PeerManager {
         &mut self,
         plan: &PolicyRollbackPeerPlan,
         owes_import: bool,
+        batch_enqueued: bool,
         context: &mut PolicySnapshotContext,
     ) -> bool {
         let Some(refresh_failure) = plan.refresh_failure else {
@@ -4137,6 +4139,7 @@ impl PeerManager {
             }
             unrefreshed_pending
         } else {
+            let session_started = tokio::time::Instant::now();
             let mut refreshed = self
                 .send_policy_rollback_refresh(
                     &plan.peer_key,
@@ -4152,6 +4155,9 @@ impl PeerManager {
                         &mut context.reset_sessions,
                     )
                     .await;
+            }
+            if !batch_enqueued {
+                context.rollback.exclude_since(session_started);
             }
             match refreshed {
                 Ok(()) => plan
@@ -4346,15 +4352,19 @@ impl PeerManager {
                     .finish_policy_rollback_refresh(
                         plan,
                         owe_refresh.contains(&plan.peer_key),
+                        batch_enqueued,
                         context,
                     )
                     .await
             {
                 failed.push(plan.peer_key.clone());
             }
-            // The restore task is detached and timed on its own progress,
-            // so there is no budget to take this out of.
-            self.serve_owned_walk_events().await;
+            if batch_enqueued {
+                // Do not discount time while a detached RIB batch is outstanding.
+                self.serve_owned_walk_events().await;
+            } else {
+                self.serve_walk_events(&mut context.rollback).await;
+            }
         }
         failed
     }
@@ -4447,7 +4457,8 @@ impl PeerManager {
             let held_before_restore =
                 prior.changed_import.is_some() && self.owned_walk_holds_task_exit(&peer_key);
             let mut plan = None;
-            match self
+            let session_started = tokio::time::Instant::now();
+            let restored = self
                 .update_runtime_policies_for_peer_key(
                     peer_key.clone(),
                     prior.policy.import_policy,
@@ -4467,8 +4478,9 @@ impl PeerManager {
                     // Its refresh is deferred into the plan.
                     None,
                 )
-                .await
-            {
+                .await;
+            context.rollback.exclude_since(session_started);
+            match restored {
                 Err(error) => {
                     if prior.changed_import.is_some()
                         && let Some(managed) = self.peers.get_mut(&peer_key)
@@ -4508,7 +4520,6 @@ impl PeerManager {
                             // up/down cycle would increment this same block.
                             // GR/LLGR rows from before NEW therefore remain OLD.
                             if restoring_changed_import
-                                && prior.known_down
                                 && prior.session_id == plan.session_id
                                 && self.peers[&plan.peer_key].policy_known_down
                                 && let Some(sample) = context.down_imports.remove(&plan.peer_key)
