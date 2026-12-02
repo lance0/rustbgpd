@@ -335,7 +335,10 @@ async fn route_work(
             }
         }
         stage.set(1);
-        for offered in order.chunks(width) {
+        let mut applied_commands = 0;
+        let mut remaining = order.as_slice();
+        while !remaining.is_empty() {
+            let offered = &remaining[..width.min(remaining.len())];
             let (reply, response) = oneshot::channel();
             let replacements = replacements(offered, &target);
             let cost = (width > 1).then(crate::update::PacedMemberCost::default);
@@ -354,13 +357,16 @@ async fn route_work(
             };
             tx.send(cmd).await.unwrap();
             let receipt = response.await.unwrap().unwrap();
-            assert_eq!(receipt.applied, offered.len());
-            assert_eq!(receipt.pending, []);
+            assert!(receipt.applied > 0);
+            assert_eq!(receipt.pending, offered[receipt.applied..]);
+            remaining = &remaining[receipt.applied..];
             assert_eq!(receipt.skipped, []);
+            applied_commands += 1;
         }
         drop(tx);
+        applied_commands
     };
-    let (manager, ()) = tokio::join!(drive, commands);
+    let (manager, applied_commands) = tokio::join!(drive, commands);
     assert_eq!(before_walk.total, [0; 5]);
     assert_eq!(before_walk.limited_payloads, 0);
     assert_eq!(before_walk.build_count, 0);
@@ -380,8 +386,11 @@ async fn route_work(
         old_rows,
     ];
     assert_eq!(work.total, per_peer.map(|n| n * usize::from(movers)));
-    assert_eq!(work.peak, per_peer.map(|n| n * width));
-    assert_eq!(work.peak[0], usize::from(rows) * width);
+    assert_eq!(
+        work.peak, per_peer,
+        "one limited client resync per actor poll"
+    );
+    assert_eq!(applied_commands, usize::from(movers));
     assert_eq!(work.retirement_count, usize::from(!stayer));
     assert_eq!(work.retirement_rows, if stayer { 0 } else { old_rows });
     assert_eq!(work.peak_cleanup, work.retirement_rows);
@@ -418,7 +427,7 @@ async fn limited_moves_match_ordinary_one_client_work_in_both_directions() {
                         ))
                         .await;
                         eprintln!(
-                            "D={rows} K={movers} stayer={stayer} restore={restore} offered=applied={width} actual={actual:?} ordinary={matched:?}"
+                            "D={rows} K={movers} stayer={stayer} restore={restore} max_offer={width} applied=1 actual={actual:?} ordinary={matched:?}"
                         );
                         assert_eq!(actual.peak, matched.peak);
                         assert_eq!(actual.total, matched.total);
@@ -435,7 +444,7 @@ async fn limited_moves_match_ordinary_one_client_work_in_both_directions() {
 }
 
 #[tokio::test]
-async fn paced_move_work_counts_one_and_two_actual_applied_clients() {
+async fn paced_move_work_caps_two_offered_limited_clients_at_one_resync() {
     for restore in [false, true] {
         for width in [1, 2] {
             let actual = Box::pin(route_work(
@@ -452,6 +461,29 @@ async fn paced_move_work_counts_one_and_two_actual_applied_clients() {
             assert_eq!(actual.total, ordinary.total);
         }
     }
+}
+
+#[test]
+fn unchanged_limited_clients_before_and_after_a_move_do_not_consume_another_step() {
+    let mut fleet = Fleet::with_members(64, false, OLD, 4);
+    let peers = [1, 2, 3, 4].map(receiver);
+    install_limits(&mut fleet.manager, &peers, 1);
+    fleet.manager.paced_elapsed_for_test = Some(std::time::Duration::ZERO);
+    fleet.manager.paced_recompute_for_test = Some(std::time::Duration::ZERO);
+    let mut offered = replacements(&peers, &policy(NEW));
+    for i in [0, 2] {
+        offered[i].export_policy = Some(policy(OLD));
+    }
+    let (outcome, work) = measured(|| {
+        fleet
+            .manager
+            .apply_paced_export_policies(offered, Some(crate::update::PacedMemberCost::default()))
+            .unwrap()
+    });
+    assert_eq!(outcome.applied, 3);
+    assert_eq!(outcome.pending, peers[3..]);
+    assert_eq!(outcome.skipped, []);
+    assert_eq!(work.total("resync winner rows"), 64);
 }
 
 fn one_paced(manager: &mut RibManager, peer: PeerId, target: &PolicyChain, restore: bool) {

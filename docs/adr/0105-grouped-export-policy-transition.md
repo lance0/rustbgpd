@@ -982,3 +982,9 @@ over K commands can therefore take K × Q × W visits when those counts stay
 fixed, where W is the total number of waiters examined for one client.
 Measure startup holds and partially released holds with probes during
 capture. Include all of these visits in the whole-move comparison.
+
+A paced apply or restore moves at most one client with an active outbound
+prefix limit. Each limited move requires a full-table resync on large tables
+and can hold up the entire RIB actor. Unlimited movers still follow the
+usual time budget. When a second limited mover would enter the command,
+it and the remaining clients stay in caller order for the next command.

@@ -7803,6 +7803,7 @@ impl RibManager {
         // handed back (a changed residual in either authoritative batch, or
         // one past the paced budget) is restored to its installed chain.
         let mut deferred: HashSet<PeerId> = HashSet::new();
+        let mut moved_limited = false;
         let (mut applied, mut recompute_max, mut over_budget) =
             (0_usize, std::time::Duration::ZERO, false);
         let mut estimate = if let ResidualMode::Paced { cost, .. } = mode {
@@ -7838,8 +7839,12 @@ impl RibManager {
                     // An unchanged member costs nothing, so it never ends
                     // the applied prefix; one behind the prefix's end is
                     // still handed back, in caller order.
-                    over_budget = over_budget
-                        || !(unchanged || paced_admits_next(elapsed, applied, estimate));
+                    if !unchanged && !over_budget {
+                        let limited = self.outbound_prefix_limits.contains_key(&peer);
+                        over_budget = (limited && moved_limited)
+                            || !paced_admits_next(elapsed, applied, estimate);
+                        moved_limited |= limited && !over_budget;
+                    }
                     over_budget
                 }
             };

@@ -235,7 +235,14 @@ fn check_paced_fleet(polls: &[PollWork], offered: &[PeerId], applied: usize, n: 
     }
 }
 
-async fn paced_fleet_case(k: usize, n: usize, window: usize, input: usize, historical: usize) {
+async fn paced_fleet_case(
+    k: usize,
+    n: usize,
+    window: usize,
+    input: usize,
+    historical: usize,
+    limits: &[bool],
+) {
     let old = community_chain(0xfde8_0001);
     let next = community_chain(0xfde8_0002);
     let mut fleet = batched_pcb_fleet_n(Some(&old), u16::try_from(n).unwrap());
@@ -255,7 +262,13 @@ async fn paced_fleet_case(k: usize, n: usize, window: usize, input: usize, histo
     let (summary, rx) = mpsc::channel(4);
     fleet.manager =
         install_hold(fleet.manager, &fleet.members, 3, Hold::Armed).with_summary_queries(rx);
-    for &peer in &fleet.members[..k] {
+    let limited: HashSet<_> = fleet.members[..k]
+        .iter()
+        .copied()
+        .zip(limits.iter().cycle())
+        .filter_map(|(peer, &enabled)| enabled.then_some(peer))
+        .collect();
+    for &peer in &limited {
         fleet
             .manager
             .outbound_prefix_limits
@@ -306,7 +319,13 @@ async fn paced_fleet_case(k: usize, n: usize, window: usize, input: usize, histo
             tx.try_send(command).unwrap();
             let (outcome, polls) = drive(actor.as_mut(), response).await;
             let outcome = outcome.unwrap();
-            let expected = count.min(window);
+            let second_limited = offered
+                .iter()
+                .enumerate()
+                .filter(|(_, peer)| limited.contains(*peer))
+                .nth(1)
+                .map_or(count, |(index, _)| index);
+            let expected = window.min(second_limited);
             assert_eq!(outcome.applied, expected);
             assert_eq!(outcome.pending, offered[expected..]);
             assert_eq!(outcome.skipped, []);
@@ -331,9 +350,14 @@ async fn paced_fleet_case(k: usize, n: usize, window: usize, input: usize, histo
 async fn ordinary_paced_fleet_work_tracks_offered_and_applied_windows() {
     for (k, n, historical) in [(8, 8, 0), (8, 32, 0), (32, 32, 0), (8, 32, 5)] {
         for (window, input) in [(1, 1), (1, 3), (2, 3)] {
-            paced_fleet_case(k, n, window, input, historical).await;
+            paced_fleet_case(k, n, window, input, historical, &[true]).await;
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn mixed_paced_moves_keep_unlimited_clients_in_the_budgeted_prefix() {
+    paced_fleet_case(8, 8, 2, 3, 0, &[true, true, false, false]).await;
 }
 
 #[tokio::test(start_paused = true)]

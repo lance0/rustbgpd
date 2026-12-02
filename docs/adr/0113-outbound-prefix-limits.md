@@ -410,3 +410,8 @@ decision](0105-grouped-export-policy-transition.md) for the cost model.
 Summary capture during a startup hold can revisit the same family waiters
 for each affected client in each command. This adds to the time unrelated
 updates can spend queued during both apply and restore.
+
+On large tables, moving one limited client is a full-table step that can
+delay updates for all groups on the daemon. Each paced command moves at
+most one limited client. The ordinary time budget still applies to other
+clients in that command.
