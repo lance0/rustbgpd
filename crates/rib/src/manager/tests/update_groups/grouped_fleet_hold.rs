@@ -424,3 +424,69 @@ async fn actual_partial_release_preserves_summary_capture_bypass_both_directions
         eprintln!("K=8 N=32 W=3 partial restore={restore} polls={polls:?}");
     }
 }
+
+#[tokio::test]
+async fn paced_restore_publishes_installed_counters_before_reply() {
+    // Sample the stats reader inside the oneshot wake, before send returns.
+    struct ReadOnReply {
+        reader: crate::export_roster::ExportRosterReader,
+        peer: PeerId,
+        observed: std::sync::OnceLock<u64>,
+    }
+    impl std::task::Wake for ReadOnReply {
+        fn wake(self: Arc<Self>) {
+            let id = self.reader.load().for_peer(self.peer).unwrap().id();
+            self.observed.set(id).unwrap();
+        }
+    }
+
+    let old = community_chain(0xfde8_0001);
+    let new = community_chain(0xfde8_0002);
+    let mut fleet = batched_pcb_fleet_n(Some(&old), 4);
+    let peer = fleet.members[0];
+    let probe = Arc::new(ReadOnReply {
+        reader: fleet.manager.export_roster(),
+        peer,
+        observed: std::sync::OnceLock::new(),
+    });
+    for closed in [false, true] {
+        let (reply, mut response) = oneshot::channel();
+        fleet
+            .manager
+            .handle_update(RibUpdate::ApplyPacedExportPolicies {
+                replacements: batch_replacements(&[peer], &new),
+                cost: None,
+                reply,
+            });
+        assert_eq!(response.try_recv().unwrap().unwrap().applied, 1);
+        let forward = probe.reader.load().for_peer(peer).unwrap().id();
+
+        let (reply, mut response) = oneshot::channel();
+        if closed {
+            response.close();
+        } else {
+            let waker = Waker::from(Arc::clone(&probe));
+            assert!(
+                std::pin::Pin::new(&mut response)
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+        }
+        fleet
+            .manager
+            .handle_update(RibUpdate::RestorePacedExportPolicies {
+                replacements: batch_replacements(&[peer], &old),
+                cost: None,
+                reply,
+            });
+        let installed = fleet.manager.export_policy_for(peer).unwrap();
+        assert_eq!(installed, &old);
+        let restored = installed.hit_counters().id();
+        assert_ne!(forward, restored);
+        if !closed {
+            assert_eq!(response.try_recv().unwrap().unwrap().applied, 1);
+            assert_eq!(probe.observed.get(), Some(&restored));
+        }
+        assert_eq!(probe.reader.load().for_peer(peer).unwrap().id(), restored);
+    }
+}

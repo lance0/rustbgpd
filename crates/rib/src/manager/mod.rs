@@ -6614,7 +6614,9 @@ impl RibManager {
                 reply,
             } => {
                 // Never skipped on a closed reply: see the command's contract.
-                let _ = reply.send(self.apply_paced_export_policies(replacements, cost));
+                let outcome = self.apply_paced_export_policies(replacements, cost);
+                self.publish_export_roster();
+                let _ = reply.send(outcome);
             }
             RibUpdate::PrepareExportPolicyDestination {
                 preparation,
