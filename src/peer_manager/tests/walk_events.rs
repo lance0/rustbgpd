@@ -2017,7 +2017,7 @@ async fn dynamic_pair_member_task_exit_owes_no_deferred_refresh() {
     rib.await.unwrap();
 }
 
-/// A held TaskExited after OLD acknowledgement prevents another refresh of the
+/// A held `TaskExited` after OLD acknowledgement prevents another refresh of the
 /// dead actor, but the notification alone says nothing about the RIB.
 #[tokio::test(start_paused = true)]
 async fn dynamic_task_exit_after_its_restore_step_needs_a_teardown_receipt() {

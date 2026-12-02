@@ -311,7 +311,7 @@ impl ChangedImport {
     fn still_owns(&self, manager: &PeerManager, key: &PeerKey) -> bool {
         self.connection
             .as_ref()
-            .is_some_and(|proof| proof.still_current())
+            .is_some_and(rustbgpd_transport::ImportRollbackTeardown::still_current)
             && manager.peers.get(key).is_some_and(|peer| {
                 peer.session_id() == self.session
                     && peer.pending_inbound.is_none()
@@ -321,6 +321,25 @@ impl ChangedImport {
                         .counters
                         .same_block(&peer.transport_config.neighbor_counters)
             })
+    }
+}
+
+/// Later registration under OLD does not reopen a continuously-down
+/// interval. An ended connection, in contrast, must stay unrevoked.
+enum SettledImport {
+    Down(u64),
+    Ended(ChangedImport),
+}
+
+impl SettledImport {
+    fn still_owns(&self, manager: &PeerManager, key: &PeerKey) -> bool {
+        match self {
+            Self::Down(session) => manager
+                .peers
+                .get(key)
+                .is_some_and(|peer| peer.session_id() == *session),
+            Self::Ended(import) => import.still_owns(manager, key),
+        }
     }
 }
 
@@ -615,7 +634,7 @@ struct PolicySnapshotContext {
     clean_state_window: CleanStateQueryWindow,
     down_imports: BTreeMap<PeerKey, DownImportSample>,
     /// Recheck receipt ownership at settlement, including across rollback partitions.
-    confirmed_ends: Vec<(PeerKey, ChangedImport)>,
+    settled_imports: Vec<(PeerKey, SettledImport)>,
     /// Whether this transaction admits the bounded operator-read lane at
     /// read-only probes, RIB waits, and acknowledged policy-step boundaries.
     /// Decided at entry, so rollback inherits its forward apply's admission. Reads
@@ -1776,7 +1795,7 @@ impl PeerManager {
             rollback: LazyRibBudget::default(),
             clean_state_window: CleanStateQueryWindow::default(),
             down_imports: BTreeMap::new(),
-            confirmed_ends: Vec::new(),
+            settled_imports: Vec::new(),
             operator_reads,
             install,
             reset_sessions: Vec::new(),
@@ -1789,7 +1808,7 @@ impl PeerManager {
                 &mut context,
             )
             .await;
-        for (key, import) in &context.confirmed_ends {
+        for (key, import) in &context.settled_imports {
             if !import.still_owns(self, key) {
                 if let Some(managed) = self.peers.get_mut(key) {
                     managed.pending_refresh = true;
@@ -1799,7 +1818,7 @@ impl PeerManager {
                     outcome = Err(PolicySnapshotFailure::ambiguous_code(
                         RuntimeConfigPolicyFailureCode::RollbackPeerGone,
                         format!(
-                            "{key}: original import teardown no longer owns the neighbor at settlement"
+                            "{key}: original import producer no longer owns the neighbor at settlement"
                         ),
                     ));
                 }
@@ -4039,7 +4058,9 @@ impl PeerManager {
             false
         };
         if confirmed {
-            context.confirmed_ends.push((key.clone(), import.clone()));
+            context
+                .settled_imports
+                .push((key.clone(), SettledImport::Ended(import.clone())));
         }
         if let Some(managed) = self.peers.get_mut(key) {
             managed.pending_refresh = !confirmed || import.prior_refresh;
@@ -4257,8 +4278,10 @@ impl PeerManager {
 
     fn retain_policy_rollback_rib_intent(&mut self, plan: &PolicyRollbackPeerPlan) {
         if let Some(managed) = self.peers.get_mut(&plan.peer_key) {
-            managed.pending_export_apply = true;
-            if plan.refresh_failure.is_some() {
+            managed.pending_export_apply |=
+                !matches!(plan.export_restore, PlannedExport::Unchanged)
+                    || plan.restore_prior_pending.is_some_and(|(_, export)| export);
+            if plan.refresh_failure.is_some() || plan.changed_import.is_some() {
                 managed.pending_refresh = true;
             }
         }
@@ -4431,6 +4454,9 @@ impl PeerManager {
                             || matches!(plan.export_restore, PlannedExport::BeforeRegistration))
                             && plan.session_id != prior.session_id
                         {
+                            plan.changed_import = prior.changed_import;
+                            plan.restore_prior_pending =
+                                Some((prior.pending_refresh, prior.pending_export_apply));
                             self.retain_policy_rollback_rib_intent(&plan);
                             failure_code
                                 .get_or_insert(RuntimeConfigPolicyFailureCode::RollbackPeerGone);
@@ -4455,6 +4481,10 @@ impl PeerManager {
                                 && sample.still_matches(&self.peers[&plan.peer_key], &plan.peer_key)
                             {
                                 plan.down_import = Some(prior.pending_refresh);
+                                context.settled_imports.push((
+                                    plan.peer_key.clone(),
+                                    SettledImport::Down(plan.session_id),
+                                ));
                             }
                             plan.changed_import = prior.changed_import;
                             plans.push(plan);
@@ -4466,7 +4496,6 @@ impl PeerManager {
                         if !held_before_restore
                             || !self.owned_walk_holds_task_exit(&peer_key)
                             || !self.finish_ended_import(&peer_key, &import, context).await
-                            || !self.peers[&peer_key].handle().is_finished()
                         {
                             if let Some(peer) = self.peers.get_mut(&peer_key) {
                                 peer.pending_refresh = true;

@@ -6,7 +6,7 @@ fn context() -> PolicySnapshotContext {
         rollback: LazyRibBudget::default(),
         clean_state_window: CleanStateQueryWindow::default(),
         down_imports: BTreeMap::new(),
-        confirmed_ends: Vec::new(),
+        settled_imports: Vec::new(),
         operator_reads: OperatorReadAdmission::Served,
         install: rustbgpd_transport::ImportPolicyInstall::Change,
         reset_sessions: Vec::new(),

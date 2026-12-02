@@ -7,6 +7,8 @@ use crate::peer_manager::policy::PolicySnapshotFailureKind;
 use rustbgpd_api::peer_types::ResolvedPeerPolicy;
 use rustbgpd_transport::{ImportPolicyInstall, PeerCommandError};
 
+mod replacement;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ending {
     LiveBeforeOld,
@@ -14,6 +16,7 @@ enum Ending {
     ExitedAfterOld,
     Replacement,
     MissingReceipt,
+    DelayedReceipt,
     LateReceipt,
 }
 
@@ -48,7 +51,8 @@ fn gate_peer(
                     }
                     let _ = reply.send(result);
                 }
-                PeerCommand::SendRouteRefresh { reply, .. } => {
+                PeerCommand::SendRouteRefresh { reply, .. }
+                | PeerCommand::UpdateExportPolicy { reply, .. } => {
                     let _ = reply.send(Ok(()));
                 }
                 PeerCommand::Shutdown => break,
@@ -61,6 +65,17 @@ fn gate_peer(
 }
 
 async fn ready_source(mgr: &mut PeerManager, owed: bool) -> TcpStream {
+    let mut config = make_dynamic_manager_config();
+    config.policy.definitions.insert(
+        "old".into(),
+        toml::from_str("[[statements]]\naction='deny'\nmatch_as_path_length_ge=0").unwrap(),
+    );
+    config
+        .peer_groups
+        .get_mut("ix-members")
+        .unwrap()
+        .import_policy_chain = vec!["old".into()];
+    mgr.replace_current_config(config);
     let mut source = accept(mgr).await;
     if owed {
         let target = ResolvedPeerPolicy {
@@ -140,12 +155,15 @@ fn relay(
                             rustbgpd_rib::ImportRollbackTeardown::Confirmed { peer, session_id }
                         );
                     }
-                    if ending == Ending::LateReceipt {
+                    if matches!(ending, Ending::LateReceipt | Ending::DelayedReceipt) {
+                        let budget = crate::peer_manager::RIB_BATCH_REPLY_TIMEOUT;
+                        let delay = if ending == Ending::LateReceipt {
+                            budget + Duration::from_secs(1)
+                        } else {
+                            budget / 2
+                        };
                         tokio::time::pause();
-                        tokio::time::advance(
-                            crate::peer_manager::RIB_BATCH_REPLY_TIMEOUT + Duration::from_secs(1),
-                        )
-                        .await;
+                        tokio::time::advance(delay).await;
                         tokio::time::resume();
                     }
                     let _ = reply.send(observed);
@@ -169,17 +187,6 @@ async fn check(ending: Ending, owed: bool) {
     let (tx, rx) = mpsc::channel(64);
     let mut mgr = manager_on(tx);
     let (relay, receipt) = relay(ending, rx, rib.clone());
-    let mut config = make_dynamic_manager_config();
-    config.policy.definitions.insert(
-        "old".into(),
-        toml::from_str("[[statements]]\naction='deny'\nmatch_as_path_length_ge=0").unwrap(),
-    );
-    config
-        .peer_groups
-        .get_mut("ix-members")
-        .unwrap()
-        .import_policy_chain = vec!["old".into()];
-    mgr.replace_current_config(config);
     let mut source = ready_source(&mut mgr, owed).await;
     assert_eq!(mgr.peers[&key(MEMBER)].pending_refresh, owed);
     let commands = mgr.peers[&key(MEMBER)].handle().commands_sender();
@@ -230,7 +237,10 @@ async fn check(ending: Ending, owed: bool) {
         driver
     );
     let failure = result.unwrap_err();
-    let exact = matches!(ending, Ending::LiveBeforeOld | Ending::ExitedAfterOld);
+    let exact = matches!(
+        ending,
+        Ending::LiveBeforeOld | Ending::ExitedAfterOld | Ending::DelayedReceipt
+    );
     assert_eq!(
         failure.kind,
         if exact {
@@ -273,6 +283,7 @@ async fn ordered_end_before_and_after_the_old_acknowledgement() {
         (Ending::Replacement, false),
         (Ending::MissingReceipt, false),
         (Ending::MissingReceipt, true),
+        (Ending::DelayedReceipt, false),
         (Ending::LateReceipt, false),
     ] {
         tokio::time::timeout(
@@ -284,26 +295,28 @@ async fn ordered_end_before_and_after_the_old_acknowledgement() {
     }
 }
 
-/// Unlike ordinary `Shutdown`, an unexpected task exit delivers a supervisor
-/// notice. The walk holds it before attempting OLD; its producer owns a real
-/// PeerUp, a row under NEW, and the terminal message preceding the RIB read.
-#[tokio::test]
-async fn held_exit_before_old_adopts_only_after_ordered_teardown() {
+async fn supervised_source(
+    mgr: &mut PeerManager,
+    events: mpsc::Sender<RibUpdate>,
+) -> (
+    oneshot::Sender<()>,
+    oneshot::Receiver<()>,
+    oneshot::Sender<()>,
+) {
     use rustbgpd_transport::handle::{RibRegistrationState, SessionTaskExitNotice};
     use rustbgpd_transport::{SessionIdentity, TransportError};
-    let (mut mgr, rib, task) = manager_with_rib();
     let session_id = 50;
     let (init, publisher) = oneshot::channel::<(PeerId, RibRegistrationState)>();
     let (end, ending) = oneshot::channel();
     let (ready, registered) = oneshot::channel();
+    let (release_task, task_released) = oneshot::channel();
+    let (reported, notice_sent) = oneshot::channel();
     let (tx, mut rx) = mpsc::channel(8);
     let exit = SessionTaskExitNotice::new(
         Some(mgr.session_notify_tx.clone()),
         SessionIdentity::primary(session_id),
         MEMBER,
     );
-    let commands = tx.clone();
-    let events = rib.clone();
     let actor = tokio::spawn(async move {
         let (id, publisher) = publisher.await.unwrap();
         let (out, _outbound) = mpsc::channel(8);
@@ -322,7 +335,11 @@ async fn held_exit_before_old_adopts_only_after_ordered_teardown() {
                         let _ = reply.send(state);
                     }
                     PeerCommand::UpdateImportPolicy { install, reply, .. } => {
-                        assert_eq!(install, ImportPolicyInstall::Change);
+                        if install == ImportPolicyInstall::Restore {
+                            // The actor took OLD but never acknowledged it.
+                            drop(reply);
+                            break;
+                        }
                         events.send(announce(id, session_id, [7])).await.unwrap();
                         let _ = reply.send(Ok(()));
                     }
@@ -341,12 +358,17 @@ async fn held_exit_before_old_adopts_only_after_ordered_teardown() {
             )
             .await
             .unwrap();
-        exit.finish(Err(TransportError::WriterClosed))
+        drop(rx);
+        drop(publisher);
+        let result = exit.finish(Err(TransportError::WriterClosed));
+        reported.send(()).unwrap();
+        task_released.await.unwrap();
+        result
     });
     let handle = PeerHandle::from_parts(tx, actor);
     let publication = handle.rib_registration_state();
     insert_test_dynamic_managed_peer(
-        &mut mgr,
+        mgr,
         MEMBER,
         session_id,
         handle,
@@ -358,6 +380,12 @@ async fn held_exit_before_old_adopts_only_after_ordered_teardown() {
     init.send((mgr.rib_peer_of(&key(MEMBER)), publication))
         .unwrap();
     registered.await.unwrap();
+    (end, notice_sent, release_task)
+}
+
+async fn supervised_restore(held_before_old: bool) {
+    let (mut mgr, rib, task) = manager_with_rib();
+    let (end, notice_sent, release_task) = supervised_source(&mut mgr, rib.clone()).await;
     let sibling = "192.0.2.33".parse().unwrap();
     let (last, gate) = gate_peer(sibling, ImportPolicyInstall::Change);
     insert_test_managed_peer(&mut mgr, sibling, last, false);
@@ -373,10 +401,15 @@ async fn held_exit_before_old_adopts_only_after_ordered_teardown() {
     let driver = async {
         let refuse = gate.await.unwrap();
         assert_eq!(loc_rib_count(&rib).await, 1);
-        end.send(()).unwrap();
-        commands.closed().await;
+        if held_before_old {
+            end.send(()).unwrap();
+            notice_sent.await.unwrap();
+            refuse.send(()).unwrap();
+        } else {
+            refuse.send(()).unwrap();
+            notice_sent.await.unwrap();
+        }
         assert_eq!(loc_rib_count(&rib).await, 0);
-        refuse.send(()).unwrap();
     };
     let (failure, ()) = tokio::join!(
         mgr.apply_resolved_policy_snapshot_classified(targets, true),
@@ -385,13 +418,30 @@ async fn held_exit_before_old_adopts_only_after_ordered_teardown() {
     let failure = failure.unwrap_err();
     assert_eq!(
         failure.kind,
-        PolicySnapshotFailureKind::FullyCompensated,
+        if held_before_old {
+            PolicySnapshotFailureKind::FullyCompensated
+        } else {
+            PolicySnapshotFailureKind::CompensationAmbiguous
+        },
         "{}",
         failure.message()
     );
     let restored = &mgr.peers[&key(MEMBER)];
-    assert!(restored.handle().is_finished());
-    assert!(restored.import_policy.is_none());
-    assert!(!restored.pending_refresh && !restored.pending_export_apply);
+    assert!(!restored.handle().is_finished());
+    assert_eq!(restored.import_policy.is_none(), held_before_old);
+    assert_eq!(
+        (restored.pending_refresh, restored.pending_export_apply),
+        (!held_before_old, false)
+    );
+    release_task.send(()).unwrap();
     task.abort();
+}
+
+/// A legitimate held notice may precede the task's return. Once an OLD
+/// command has been attempted, neither that notice nor an empty RIB can
+/// substitute for the missing acknowledgement.
+#[tokio::test]
+async fn held_exit_before_old_but_not_a_lost_old_reply_adopts_after_ordered_teardown() {
+    supervised_restore(true).await;
+    supervised_restore(false).await;
 }
