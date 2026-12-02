@@ -40,6 +40,10 @@ use super::{
     PEER_QUERY_TIMEOUT, PeerManager, RIB_REPLY_TIMEOUT, lifecycle::PeerReshapeSnapshotOutcome,
 };
 
+#[cfg(test)]
+#[path = "tests/rollback_target.rs"]
+mod rollback_target;
+
 /// The native SIGHUP operation owns all these commands, including a detached rollback.
 #[derive(Clone)]
 pub(super) struct ReloadPolicyBatches {
@@ -237,6 +241,18 @@ enum RefreshFailureHandling {
     BestEffortRestorePrior { pending_refresh: bool },
 }
 
+// A session resolves the one-way slot before publishing its registration.
+// Observe the owner first so an OPEN racing that observation can still
+// supply its concrete target at the freeze.
+fn freeze_rollback_target(
+    owner: impl FnOnce() -> Option<u64>,
+    slot: &rustbgpd_transport::RibPeerSlot,
+    address: IpAddr,
+) -> (Option<u64>, PeerId) {
+    let owner = owner();
+    (owner, slot.current(address))
+}
+
 /// A peer's pre-apply policy state, captured during a live-impact apply so a
 /// later failure can roll the peer back to exactly where it was.
 #[expect(
@@ -245,6 +261,7 @@ enum RefreshFailureHandling {
 )]
 struct CapturedResolvedPolicy {
     policy: ResolvedPeerPolicy,
+    session_id: u64,
     pending_refresh: bool,
     pending_export_apply: bool,
     /// Whether this peer's `AdjRibIn` may already sit on the candidate import
@@ -548,10 +565,29 @@ struct PolicySnapshotContext {
 /// RIB steps of one export pair run as one batch.
 struct PolicyRollbackPeerPlan {
     peer_key: PeerKey,
-    export_restore: Option<(Option<PolicyChain>, bool)>,
+    session_id: u64,
+    export_restore: PlannedExport,
     refresh_failure: Option<RefreshFailureHandling>,
     is_established: bool,
     restore_prior_pending: Option<(bool, bool)>,
+}
+
+enum PlannedExport {
+    /// The forward batch takes its target from the resolved snapshot.
+    Forward,
+    Unchanged,
+    /// The acknowledged dynamic session still had no RIB identity.
+    BeforeRegistration,
+    Rib(PeerExportPolicyReplacement, bool),
+}
+
+impl PlannedExport {
+    fn replacement(&self) -> Option<&PeerExportPolicyReplacement> {
+        match self {
+            Self::Rib(replacement, _) => Some(replacement),
+            Self::Forward | Self::Unchanged | Self::BeforeRegistration => None,
+        }
+    }
 }
 
 struct RegisteredPolicyRollbackRib {
@@ -2276,6 +2312,7 @@ impl PeerManager {
                             import_policy: managed.import_policy.clone(),
                             export_policy: managed.export_policy.clone(),
                         },
+                        session_id: managed.session_id(),
                         pending_refresh: managed.pending_refresh,
                         pending_export_apply: managed.pending_export_apply,
                         adj_rib_in_may_have_moved: false,
@@ -2355,12 +2392,9 @@ impl PeerManager {
                         .collect();
                     let replacements: Vec<PeerExportPolicyReplacement> = planned
                         .iter()
-                        .map(|(_, _, plan)| PeerExportPolicyReplacement {
+                        .map(|(_, target, plan)| PeerExportPolicyReplacement {
                             peer: self.rib_peer_of(&plan.peer_key),
-                            export_policy: plan
-                                .export_restore
-                                .as_ref()
-                                .and_then(|(export_policy, _)| export_policy.clone()),
+                            export_policy: target.export_policy.clone(),
                         })
                         .collect();
                     let batch = self
@@ -2648,6 +2682,7 @@ impl PeerManager {
                         import_policy: managed.import_policy.clone(),
                         export_policy: managed.export_policy.clone(),
                     },
+                    session_id: managed.session_id(),
                     pending_refresh: false,
                     pending_export_apply: false,
                     adj_rib_in_may_have_moved: false,
@@ -3773,27 +3808,25 @@ impl PeerManager {
         // reverse application order. The RIB command owns the reversal, so
         // supply the original forward order and require unique RIB identities
         // before launching any detached work.
-        let replacements = plans
-            .iter()
-            .rev()
-            .filter_map(|plan| {
-                plan.export_restore
-                    .as_ref()
-                    .map(|(export_policy, _)| PeerExportPolicyReplacement {
-                        peer: self.rib_peer_of(&plan.peer_key),
-                        export_policy: export_policy.clone(),
-                    })
-            })
-            .collect::<Vec<_>>();
+        let mut logical = BTreeSet::new();
+        let mut concrete = BTreeSet::new();
+        let mut replacements = Vec::new();
+        for plan in plans.iter().rev() {
+            if matches!(plan.export_restore, PlannedExport::Unchanged) {
+                continue;
+            }
+            if !logical.insert(&plan.peer_key) {
+                return Err(RuntimeConfigPolicyFailureCode::RollbackBatchDuplicate);
+            }
+            if let Some(replacement) = plan.export_restore.replacement() {
+                if !concrete.insert(replacement.peer) {
+                    return Err(RuntimeConfigPolicyFailureCode::RollbackBatchDuplicate);
+                }
+                replacements.push(replacement.clone());
+            }
+        }
         if replacements.is_empty() {
             return Ok(None);
-        }
-        let mut seen = BTreeSet::new();
-        if replacements
-            .iter()
-            .any(|replacement| !seen.insert(replacement.peer))
-        {
-            return Err(RuntimeConfigPolicyFailureCode::RollbackBatchDuplicate);
         }
 
         let deadline = context.rollback.deadline();
@@ -3863,6 +3896,11 @@ impl PeerManager {
         let Some(refresh_failure) = plan.refresh_failure else {
             return false;
         };
+        if !self.rollback_session_owns(plan) {
+            // Do not refresh or clear a successor's flags on an earlier
+            // primary's acknowledgement. Settlement reports the ownership loss.
+            return true;
+        }
         if self.owned_walk_holds_task_exit(&plan.peer_key) {
             // The restore step already advanced bookkeeping to the prior
             // chains; the peer adopts them and owes no refresh.
@@ -3962,10 +4000,63 @@ impl PeerManager {
         retried.unwrap_or(Err(failure))
     }
 
-    fn finish_policy_rollback_rib_success(&mut self, plan: &PolicyRollbackPeerPlan) {
-        let Some(managed) = self.peers.get_mut(&plan.peer_key) else {
-            return;
+    /// Called only after installing a primary constructed with both managed
+    /// chains or a collision winner that explicitly acknowledged both.
+    pub(super) fn transfer_restored_primary(&mut self, key: &PeerKey, old: u64, new: u64) {
+        if let Some(proof) = self
+            .owned_walk
+            .as_mut()
+            .and_then(|walk| walk.restored_primaries.get_mut(key))
+            && proof.owner == old
+            && let Some(peer) = self.peers.get(key)
+            && peer.session_id() == new
+            && peer.import_policy == proof.import
+            && peer.export_policy == proof.export
+        {
+            proof.owner = new;
+        }
+    }
+
+    fn rollback_session_owns(&self, plan: &PolicyRollbackPeerPlan) -> bool {
+        let Some(peer) = self.peers.get(&plan.peer_key) else {
+            return false;
         };
+        let current = peer.session_id();
+        current == plan.session_id
+            || (self
+                .owned_walk
+                .as_ref()
+                .and_then(|walk| walk.restored_primaries.get(&plan.peer_key))
+                .is_some_and(|proof| {
+                    proof.acknowledged == plan.session_id && proof.owner == current
+                })
+                && plan.export_restore.replacement().is_none_or(|target| {
+                    peer.transport_config
+                        .rib_peer
+                        .current(plan.peer_key.address)
+                        == target.peer
+                }))
+    }
+
+    fn finish_policy_rollback_rib_success(
+        &mut self,
+        plan: &PolicyRollbackPeerPlan,
+        failure_code: &mut Option<RuntimeConfigPolicyFailureCode>,
+        errors: &mut Vec<String>,
+    ) {
+        if !self.rollback_session_owns(plan) {
+            self.retain_policy_rollback_rib_intent(plan);
+            failure_code.get_or_insert(RuntimeConfigPolicyFailureCode::RollbackPeerGone);
+            errors.push(format!(
+                "{}: restored session no longer owns the neighbor",
+                plan.peer_key
+            ));
+            return;
+        }
+        let managed = self
+            .peers
+            .get_mut(&plan.peer_key)
+            .expect("the restored session owns the neighbor");
         if let Some((pending_refresh, pending_export_apply)) = plan.restore_prior_pending {
             managed.pending_refresh = pending_refresh;
             managed.pending_export_apply = pending_export_apply;
@@ -4002,7 +4093,7 @@ impl PeerManager {
     ) -> Vec<PeerKey> {
         let mut failed = Vec::new();
         for plan in plans {
-            let refreshable = plan.export_restore.is_none() || batch_enqueued;
+            let refreshable = plan.export_restore.replacement().is_none() || batch_enqueued;
             if refreshable
                 && self
                     .finish_policy_rollback_refresh(
@@ -4013,9 +4104,6 @@ impl PeerManager {
                     .await
             {
                 failed.push(plan.peer_key.clone());
-            }
-            if plan.export_restore.is_none() {
-                self.finish_policy_rollback_rib_success(plan);
             }
             // The restore task is detached and timed on its own progress,
             // so there is no budget to take this out of.
@@ -4084,12 +4172,10 @@ impl PeerManager {
             let address = prior.policy.address;
             let peer_key = PeerKey::new(address, prior.policy.interface.clone());
             let Some(managed) = self.peers.get(&peer_key) else {
-                if require_exact_pending {
-                    failure_code.get_or_insert(RuntimeConfigPolicyFailureCode::RollbackPeerGone);
-                    errors.push(format!(
-                        "{peer_key}: peer disappeared before policy rollback could acknowledge restoration"
-                    ));
-                }
+                failure_code.get_or_insert(RuntimeConfigPolicyFailureCode::RollbackPeerGone);
+                errors.push(format!(
+                    "{peer_key}: peer disappeared before policy rollback could acknowledge restoration"
+                ));
                 continue;
             };
             // Bookkeeping advances only when the session acknowledges a
@@ -4140,23 +4226,42 @@ impl PeerManager {
                 }
                 Ok(()) => {
                     if let Some(mut plan) = plan {
-                        if !prior.adj_rib_in_may_have_moved {
-                            plan.restore_prior_pending =
-                                Some((prior.pending_refresh, prior.pending_export_apply));
+                        // An empty slot proves only that this primary has
+                        // never registered. It cannot discharge outbound
+                        // work the forward walk left on an earlier primary.
+                        if matches!(plan.export_restore, PlannedExport::BeforeRegistration)
+                            && plan.session_id != prior.session_id
+                        {
+                            self.retain_policy_rollback_rib_intent(&plan);
+                            failure_code
+                                .get_or_insert(RuntimeConfigPolicyFailureCode::RollbackPeerGone);
+                            errors.push(format!(
+                                "{address}: pre-registration proof belongs to a different session"
+                            ));
+                        } else {
+                            if !prior.adj_rib_in_may_have_moved {
+                                plan.restore_prior_pending =
+                                    Some((prior.pending_refresh, prior.pending_export_apply));
+                            }
+                            plans.push(plan);
                         }
-                        plans.push(plan);
                     }
                 }
             }
             self.serve_walk_events(&mut context.rollback).await;
         }
 
+        let mut duplicate = false;
         let registered = match self.register_policy_rollback_rib(&plans, context).await {
             Ok(registered) => registered,
             Err(code) => {
+                duplicate = code == RuntimeConfigPolicyFailureCode::RollbackBatchDuplicate;
                 failure_code.get_or_insert(code);
                 errors.push(code.as_str().to_string());
-                for plan in plans.iter().filter(|plan| plan.export_restore.is_some()) {
+                for plan in plans
+                    .iter()
+                    .filter(|plan| plan.export_restore.replacement().is_some())
+                {
                     self.retain_policy_rollback_rib_intent(plan);
                 }
                 None
@@ -4223,7 +4328,10 @@ impl PeerManager {
             }
             match outcome {
                 Err(_) => {
-                    for plan in plans.iter().filter(|plan| plan.export_restore.is_some()) {
+                    for plan in plans
+                        .iter()
+                        .filter(|plan| plan.export_restore.replacement().is_some())
+                    {
                         self.retain_policy_rollback_rib_intent(plan);
                     }
                     let code = RuntimeConfigPolicyFailureCode::RollbackBatchTimeout;
@@ -4231,7 +4339,10 @@ impl PeerManager {
                     errors.push(code.as_str().to_string());
                 }
                 Ok(Err(_)) => {
-                    for plan in plans.iter().filter(|plan| plan.export_restore.is_some()) {
+                    for plan in plans
+                        .iter()
+                        .filter(|plan| plan.export_restore.replacement().is_some())
+                    {
                         self.retain_policy_rollback_rib_intent(plan);
                     }
                     let code = RuntimeConfigPolicyFailureCode::RollbackBatchReplyLost;
@@ -4239,7 +4350,10 @@ impl PeerManager {
                     errors.push(code.as_str().to_string());
                 }
                 Ok(Ok(Err(code))) => {
-                    for plan in plans.iter().filter(|plan| plan.export_restore.is_some()) {
+                    for plan in plans
+                        .iter()
+                        .filter(|plan| plan.export_restore.replacement().is_some())
+                    {
                         self.retain_policy_rollback_rib_intent(plan);
                     }
                     failure_code.get_or_insert(code);
@@ -4248,11 +4362,13 @@ impl PeerManager {
                 Ok(Ok(Ok(receipts))) => {
                     let export_plans = plans
                         .iter()
-                        .filter(|plan| plan.export_restore.is_some())
+                        .filter(|plan| plan.export_restore.replacement().is_some())
                         .collect::<Vec<_>>();
                     if receipts.len() == export_plans.len() {
                         for (plan, receipt) in export_plans.into_iter().zip(receipts) {
-                            if receipt.peer() != self.rib_peer_of(&plan.peer_key) {
+                            if plan.export_restore.replacement().map(|r| r.peer)
+                                != Some(receipt.peer())
+                            {
                                 let code = RuntimeConfigPolicyFailureCode::RollbackBatchReplyLost;
                                 failure_code.get_or_insert(code);
                                 errors.push(code.as_str().to_string());
@@ -4261,19 +4377,27 @@ impl PeerManager {
                             }
                             match receipt {
                                 PeerExportPolicyRestoreReceipt::Restored { .. } => {
-                                    self.finish_policy_rollback_rib_success(plan);
+                                    self.finish_policy_rollback_rib_success(
+                                        plan,
+                                        &mut failure_code,
+                                        &mut errors,
+                                    );
                                 }
                                 PeerExportPolicyRestoreReceipt::NotFound { .. }
-                                    if plan
-                                        .export_restore
-                                        .as_ref()
-                                        .is_some_and(|(_, state_observed)| *state_observed) =>
+                                    if matches!(
+                                        plan.export_restore,
+                                        PlannedExport::Rib(_, true)
+                                    ) =>
                                 {
                                     info!(
                                         peer = %plan.peer_key.address,
                                         "policy rollback acknowledged absent RIB registration; the restored session policy is authoritative when the peer registers"
                                     );
-                                    self.finish_policy_rollback_rib_success(plan);
+                                    self.finish_policy_rollback_rib_success(
+                                        plan,
+                                        &mut failure_code,
+                                        &mut errors,
+                                    );
                                 }
                                 // The restore task settles every deferred
                                 // member; one left over is an unproven restore.
@@ -4296,6 +4420,17 @@ impl PeerManager {
                         }
                     }
                 }
+            }
+        }
+
+        for plan in plans
+            .iter()
+            .filter(|plan| plan.export_restore.replacement().is_none())
+        {
+            if duplicate && matches!(plan.export_restore, PlannedExport::BeforeRegistration) {
+                self.retain_policy_rollback_rib_intent(plan);
+            } else {
+                self.finish_policy_rollback_rib_success(plan, &mut failure_code, &mut errors);
             }
         }
 
@@ -5468,6 +5603,7 @@ impl PeerManager {
         if !import_apply_failed {
             self.drain_operator_queries(operator_reads).await;
         }
+        let session_id = self.peers[&peer_key].session_id();
         let (handle, managed) = self
             .peers
             .get_mut_with_handle(&peer_key)
@@ -5481,10 +5617,13 @@ impl PeerManager {
         // chain before restoring the RIB whenever this incomplete-forward path
         // inherited export intent.
         let reassert_prior_export = had_pending_export_apply
-            && matches!(
+            && (matches!(
                 refresh_failure,
                 RefreshFailureHandling::BestEffortRestorePrior { .. }
-            );
+            ) || (rollback_plan.is_some()
+                && install == rustbgpd_transport::ImportPolicyInstall::Restore
+                && managed.is_dynamic
+                && managed.transport_config.rib_peer.current(address) == PeerId::UNASSIGNED));
         let export_apply_result = if export_changed || reassert_prior_export {
             handle
                 .update_export_policy_timeout(export_policy.clone(), PEER_POLICY_UPDATE_TIMEOUT)
@@ -5684,8 +5823,9 @@ impl PeerManager {
                 && !rfc8212_fatal_transition
             {
                 *rollback_plan = Some(PolicyRollbackPeerPlan {
+                    session_id,
+                    export_restore: PlannedExport::Forward,
                     peer_key,
-                    export_restore: Some((export_policy, true)),
                     refresh_failure: needs_refresh.then_some(refresh_failure),
                     is_established,
                     restore_prior_pending: None,
@@ -5701,10 +5841,64 @@ impl PeerManager {
                     managed.pending_export_apply = true;
                 }
             }
+            let managed = &self.peers[&peer_key];
+            let export_restore = if needs_export_apply {
+                let (registration_owner, peer) = freeze_rollback_target(
+                    || {
+                        if managed.is_dynamic {
+                            managed.handle().rib_registration_owner(session_id)
+                        } else {
+                            None
+                        }
+                    },
+                    &managed.transport_config.rib_peer,
+                    address,
+                );
+                if peer != PeerId::UNASSIGNED {
+                    PlannedExport::Rib(
+                        PeerExportPolicyReplacement {
+                            peer,
+                            export_policy,
+                        },
+                        is_established || is_known_non_established,
+                    )
+                } else if managed.is_dynamic
+                    && managed.session_id() == session_id
+                    && is_known_non_established
+                    && registration_owner.is_none_or(|owner| {
+                        // A retained reconnect represents its retired predecessor
+                        // until OPEN. That is not a registration by this primary.
+                        owner != session_id
+                            && self.retained_dynamic.get(&peer_key).is_some_and(|r| {
+                                r.check_at.is_none() && r.last_session == Some(owner)
+                            })
+                    })
+                    && (export_changed || reassert_prior_export)
+                {
+                    // The one-way slot was still empty after the state reply.
+                    // Its first registration will take this session's OLD chain.
+                    PlannedExport::BeforeRegistration
+                } else {
+                    return Err(format!("{peer_key}: unassigned export restore has no acknowledged pre-registration session").into());
+                }
+            } else {
+                PlannedExport::Unchanged
+            };
+            if let Some(walk) = self.owned_walk.as_mut() {
+                walk.restored_primaries.insert(
+                    peer_key.clone(),
+                    super::RestoredPrimary {
+                        acknowledged: session_id,
+                        owner: session_id,
+                        import: managed.import_policy.clone(),
+                        export: managed.export_policy.clone(),
+                    },
+                );
+            }
             *rollback_plan = Some(PolicyRollbackPeerPlan {
                 peer_key,
-                export_restore: needs_export_apply
-                    .then_some((export_policy, is_established || is_known_non_established)),
+                session_id,
+                export_restore,
                 refresh_failure: needs_refresh.then_some(refresh_failure),
                 is_established,
                 restore_prior_pending: None,

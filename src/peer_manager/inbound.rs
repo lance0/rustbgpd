@@ -1292,7 +1292,9 @@ impl PeerManager {
                     .retire_primary_for_promotion(peer_key, collision_dump)
                     .await =>
             {
-                return self.promote_pending_inbound_handle(peer_key);
+                let promoted = self.promote_pending_inbound_handle(peer_key)?;
+                self.transfer_restored_primary(peer_key, promoted.1, promoted.2);
+                return Some(promoted);
             }
             // RFC 4271 §6.8: the primary established while this collision
             // was resolved, so it wins and the claimed candidate is closed.

@@ -65,7 +65,7 @@ async fn replay_outbound_result(
     response.await.expect("replay scheduling reply")
 }
 
-fn make_config(addr: IpAddr, asn: u32) -> PeerManagerNeighborConfig {
+pub(super) fn make_config(addr: IpAddr, asn: u32) -> PeerManagerNeighborConfig {
     PeerManagerNeighborConfig {
         admin_down: None,
         restore_admin_enabled: None,
@@ -176,7 +176,7 @@ async fn acknowledge_initial_dampening_owners(rib_rx: &mut mpsc::Receiver<RibUpd
     reply.send(Ok(())).unwrap();
 }
 
-fn test_peer_manager() -> PeerManager {
+pub(super) fn test_peer_manager() -> PeerManager {
     let (_tx, rx) = mpsc::channel(16);
     let (rib_tx, _rib_rx) = mpsc::channel(64);
     PeerManager::new(

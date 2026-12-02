@@ -330,6 +330,13 @@ const READINESS_QUERY_BUDGET_PER_POLICY_STEP: usize = 1;
 /// notification the walk holds.
 const OWNED_WALK_EVENT_BUDGET: usize = 8;
 
+struct RestoredPrimary {
+    acknowledged: u64,
+    owner: u64,
+    import: Option<PolicyChain>,
+    export: Option<PolicyChain>,
+}
+
 /// A resolved policy snapshot's walk owns the actor: what it has served at
 /// its seams, and the notifications it holds until it ends.
 pub(super) struct OwnedWalkEvents {
@@ -340,6 +347,9 @@ pub(super) struct OwnedWalkEvents {
     /// inexact, so they go back on the notification channel when the walk
     /// ends.
     held: Vec<SessionNotification>,
+    /// Scoped to this walk: only a successor installed with both restored
+    /// chains can take over the acknowledging primary's session proof.
+    restored_primaries: BTreeMap<PeerKey, RestoredPrimary>,
     /// When the walk last finished serving events, or began.
     served_at: tokio::time::Instant,
     /// Longest interval between two such instants.
@@ -1681,6 +1691,7 @@ impl PeerManager {
         }
         self.owned_walk = Some(OwnedWalkEvents {
             held: Vec::new(),
+            restored_primaries: BTreeMap::new(),
             served_at: tokio::time::Instant::now(),
             gap_max: Duration::ZERO,
             events_served: 0,
