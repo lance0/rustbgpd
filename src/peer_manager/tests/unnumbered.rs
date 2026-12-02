@@ -278,6 +278,57 @@ fn swp1_key(last: u16) -> PeerKey {
 }
 
 #[tokio::test]
+async fn sequential_group_delete_preserves_a_bound_port_and_refuses_its_group() {
+    use crate::policy_admin::CatalogKind;
+    use crate::reload::scoped_honor_rows_for_test;
+    use rustbgpd_api::peer_types::{CatalogMutationError, OwnedCatalogMutationOutcome};
+    let mut h = harness_with(
+        &["swp1"],
+        &[("swp1", 7, true)],
+        "peer_group='member'\n",
+        "[peer_groups.member]\n[peer_groups.spare]\n[peer_groups.clamped]\ntcp_mss=1360\n[[bfd_profiles]]\nname='fast'\n[peer_groups.protected]\nbfd={profile='fast',strict=true}",
+        None,
+    );
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    let key = swp1_key(2);
+    let session = h.mgr.peers[&key].session_id();
+    for name in ["member", "clamped", "protected", "spare"] {
+        let rows = scoped_honor_rows_for_test(&h.mgr.current_config);
+        let outcome = Box::pin(h.mgr.sequential_catalog_delete(
+            CatalogKind::Group,
+            name.into(),
+            rows,
+            &crate::policy_admin::RemovedCatalog::default(),
+        ))
+        .await;
+        if name == "member" {
+            assert!(
+                matches!(outcome, OwnedCatalogMutationOutcome::RejectedNoEffect(
+                CatalogMutationError::StillReferenced {references, ..}
+            ) if references == ["neighbor interface swp1"])
+            );
+        } else if matches!(name, "clamped" | "protected") {
+            assert!(
+                matches!(
+                    outcome,
+                    OwnedCatalogMutationOutcome::RejectedNoEffect(
+                        CatalogMutationError::RestartRequired(_)
+                    )
+                ),
+                "{outcome:?}"
+            );
+        } else {
+            assert!(
+                matches!(outcome, OwnedCatalogMutationOutcome::Success),
+                "{outcome:?}"
+            );
+        }
+        assert_eq!(h.mgr.unnumbered_bound_peer("swp1"), Some(key.clone()));
+        assert_eq!(h.mgr.peers[&key].session_id(), session);
+    }
+}
+
+#[tokio::test]
 async fn a_binding_becomes_a_scoped_peer_and_session_state_reaches_discovery() {
     let mut h = harness(&["swp1"], &[("swp1", 7, true)]);
     assert_eq!(

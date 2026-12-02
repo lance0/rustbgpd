@@ -136,11 +136,8 @@ impl InstalledPolicyRoutesReachability {
     }
 }
 
-fn reject_peer_group_tcp_mss_change(
-    current: &crate::config::Config,
-    next: &crate::config::Config,
-) -> Result<(), CatalogMutationError> {
-    if crate::config::diff_config(current, next).tcp_mss_changed {
+fn reject_peer_group_tcp_mss_change(changed: bool) -> Result<(), CatalogMutationError> {
+    if changed {
         return Err(CatalogMutationError::RestartRequired(
             "peer-group tcp_mss changes require a daemon restart".to_string(),
         ));
@@ -148,11 +145,8 @@ fn reject_peer_group_tcp_mss_change(
     Ok(())
 }
 
-fn reject_peer_group_bfd_change(
-    current: &crate::config::Config,
-    next: &crate::config::Config,
-) -> Result<(), CatalogMutationError> {
-    if crate::config::bfd_member_attachments_changed(current, next) {
+fn reject_peer_group_bfd_change(changed: bool) -> Result<(), CatalogMutationError> {
+    if changed {
         return Err(CatalogMutationError::RestartRequired(
             "peer-group changes affecting BFD membership require the config file and SIGHUP; \
              runtime group mutations cannot settle BFD coupling"
@@ -5924,6 +5918,59 @@ impl PeerManager {
         Ok(())
     }
 
+    pub(super) async fn sequential_catalog_delete(
+        &mut self,
+        kind: crate::policy_admin::CatalogKind,
+        name: String,
+        mut rows: HonorPolicyRows,
+        removed: &crate::policy_admin::RemovedCatalog,
+    ) -> OwnedCatalogMutationOutcome {
+        if let Err(error) =
+            kind.check_applied_references(&self.current_config, &name, &rows, removed)
+        {
+            return OwnedCatalogMutationOutcome::RejectedNoEffect(error);
+        }
+        if kind == crate::policy_admin::CatalogKind::Group {
+            // An attachment on the group itself counts even without members.
+            if let Some(group) = self.current_config.peer_groups.get(&name)
+                && let Err(error) = reject_peer_group_tcp_mss_change(group.tcp_mss.is_some())
+                    .and_then(|()| reject_peer_group_bfd_change(group.bfd.is_some()))
+            {
+                return OwnedCatalogMutationOutcome::RejectedNoEffect(error);
+            }
+            // A port delta needs a configured interface-only stanza, an active
+            // binding and changed effective chains. Neither a member stanza nor
+            // a neighbor set may reference this group after the guard. No
+            // bound target can change, even if an old runtime port still exists.
+            self.publish_policy_config_event(&kind.delete_event(name), 0);
+            return OwnedCatalogMutationOutcome::Success;
+        }
+        // The working structure passed validation after this deletion and all
+        // earlier deletions. No configured chain can reach their definitions;
+        // only a live dynamic session may still name a now-orphaned group.
+        let targets = match self.resolve_catalog_targets(
+            &self.current_config,
+            self.peers.keys().cloned(),
+            Some((&mut rows, removed)),
+        ) {
+            Ok(targets) => targets,
+            Err(failure) => return failure.into_owned_outcome(),
+        };
+        let prior = self.installed_policy_routes_reachability();
+        match self
+            .apply_policy_snapshot_with_conditional_install(None, targets)
+            .await
+        {
+            Ok(priors) => {
+                self.metrics.record_policy_generation_loaded();
+                self.reap_retired_policy_routes(&prior);
+                self.publish_policy_config_event(&kind.delete_event(name), priors.len());
+                OwnedCatalogMutationOutcome::Success
+            }
+            Err(failure) => failure.into_owned_outcome(),
+        }
+    }
+
     pub(super) async fn apply_policy_change_owned(
         &mut self,
         event: ConfigEvent,
@@ -6034,7 +6081,7 @@ impl PeerManager {
     /// captured install.
     async fn apply_policy_snapshot_with_conditional_install(
         &mut self,
-        next_config: &Config,
+        next_config: Option<&Config>,
         targets: Vec<ResolvedPeerPolicy>,
     ) -> Result<Vec<ResolvedPeerPolicy>, PolicySnapshotFailure> {
         // Nothing precedes the install, so one that never reached the RIB is
@@ -6105,6 +6152,49 @@ impl PeerManager {
                     .collect()
             },
         );
+        let targets = self.resolve_catalog_targets(&next_config, peers, None)?;
+        let applied = self
+            .apply_policy_snapshot_with_conditional_install(Some(&next_config), targets)
+            .await?;
+        // ADR-0110 freshness: adopting `next_config` is the accept moment
+        // for this policy generation. Sync the per-dataset series against
+        // the new binding set: a dataset introduced by this apply gets a
+        // loaded timestamp; one removed from config gets its series reaped
+        // (content bumps are stamped on the RefreshDatasetDependents path).
+        // A rejected apply returns above without stamping anything.
+        for handle in next_config.policy.dataset_bindings.handles() {
+            if self
+                .current_config
+                .policy
+                .dataset_bindings
+                .get(handle.name())
+                .is_none()
+            {
+                self.metrics.record_policy_dataset_loaded(handle.name());
+            }
+        }
+        for handle in self.current_config.policy.dataset_bindings.handles() {
+            if next_config
+                .policy
+                .dataset_bindings
+                .get(handle.name())
+                .is_none()
+            {
+                self.metrics.reap_policy_dataset_series(handle.name());
+            }
+        }
+        self.metrics.record_policy_generation_loaded();
+        self.replace_current_config(next_config);
+        self.reconcile_stale_dynamic_max_prefix_restarts();
+        Ok(applied.len())
+    }
+
+    fn resolve_catalog_targets(
+        &self,
+        next_config: &Config,
+        peers: impl IntoIterator<Item = PeerKey>,
+        mut applied: Option<(&mut HonorPolicyRows, &crate::policy_admin::RemovedCatalog)>,
+    ) -> Result<Vec<ResolvedPeerPolicy>, PolicySnapshotFailure> {
         // Resolve every affected peer's chains BEFORE mutating anything, then
         // commit the whole set through the rollback-capable resolved-policy
         // snapshot path (the ADR-0076 live-impact executor's capturing mechanism).
@@ -6127,12 +6217,29 @@ impl PeerManager {
             // never reach live dynamic sessions until they flap, and a
             // route server runs split-brain policy between sessions
             // accepted before and after the edit.
-            let neighbor = match next_config.neighbor_record(&peer_key) {
-                Some(neighbor) => neighbor.into_owned(),
-                None if is_dynamic => {
-                    Self::policy_resolution_neighbor(&next_config, address, managed)
+            let neighbor = if let Some((rows, removed)) = &mut applied {
+                if is_dynamic
+                    && managed
+                        .peer_group
+                        .as_ref()
+                        .is_some_and(|group| removed.groups.contains(group))
+                {
+                    continue;
                 }
-                None => continue,
+                let Some(neighbor) =
+                    self.honor_neighbor(next_config, &peer_key, managed, Some(rows))
+                else {
+                    continue;
+                };
+                std::borrow::Cow::Owned(neighbor)
+            } else {
+                match next_config.neighbor_record(&peer_key) {
+                    Some(neighbor) => neighbor,
+                    None if is_dynamic => {
+                        std::borrow::Cow::Owned(Self::synthetic_policy_neighbor(address, managed))
+                    }
+                    None => continue,
+                }
             };
             // ADR-0112: feed this peer's pinned RFC 8212 classification back in
             // so a re-resolution cannot drop enforcement on a wildcard-accepted
@@ -6182,41 +6289,7 @@ impl PeerManager {
             elapsed_ms = u64::try_from(resolve_started.elapsed().as_millis()).unwrap_or(u64::MAX),
             "resolved live peer policy chains"
         );
-        let applied = self
-            .apply_policy_snapshot_with_conditional_install(&next_config, targets)
-            .await?;
-
-        // ADR-0110 freshness: adopting `next_config` is the accept moment
-        // for this policy generation. Sync the per-dataset series against
-        // the new binding set: a dataset introduced by this apply gets a
-        // loaded timestamp; one removed from config gets its series reaped
-        // (content bumps are stamped on the RefreshDatasetDependents path).
-        // A rejected apply returns above without stamping anything.
-        for handle in next_config.policy.dataset_bindings.handles() {
-            if self
-                .current_config
-                .policy
-                .dataset_bindings
-                .get(handle.name())
-                .is_none()
-            {
-                self.metrics.record_policy_dataset_loaded(handle.name());
-            }
-        }
-        for handle in self.current_config.policy.dataset_bindings.handles() {
-            if next_config
-                .policy
-                .dataset_bindings
-                .get(handle.name())
-                .is_none()
-            {
-                self.metrics.reap_policy_dataset_series(handle.name());
-            }
-        }
-        self.metrics.record_policy_generation_loaded();
-        self.replace_current_config(next_config);
-        self.reconcile_stale_dynamic_max_prefix_restarts();
-        Ok(applied.len())
+        Ok(targets)
     }
 
     pub(super) fn policy_resolution_neighbor(
@@ -6230,100 +6303,105 @@ impl PeerManager {
                 managed.transport_config.peer_interface.clone(),
             ))
             .map_or_else(
-                || crate::config::Neighbor {
-                    admin_down: None,
-                    admin_down_reason: None,
-                    tcp_mss: None,
-                    min_hold_time: None,
-                    address: address.to_string(),
-                    interface: managed.transport_config.peer_interface.clone(),
-                    remote_asn: if managed.transport_config.peer.remote_asn_external {
-                        crate::config::RemoteAsn::External
-                    } else {
-                        managed.remote_asn.into()
-                    },
-                    description: None,
-                    peer_group: managed.peer_group.clone(),
-                    hold_time: None,
-                    send_hold_time: None,
-                    slow_peer_threshold_pct: None,
-                    slow_peer_duration: None,
-                    slow_peer_isolation: None,
-                    fast_external_failover: None,
-                    max_prefixes: None,
-                    max_prefixes_ipv4_unicast: None,
-                    max_prefixes_ipv6_unicast: None,
-                    max_prefixes_received_ipv4_unicast: None,
-                    max_prefixes_received_ipv6_unicast: None,
-                    max_prefixes_l3vpn_ipv4_unicast: None,
-                    max_prefixes_l3vpn_ipv6_unicast: None,
-                    max_prefixes_ipv4_labeled_unicast: None,
-                    max_prefixes_ipv6_labeled_unicast: None,
-                    max_prefixes_l2vpn_evpn: None,
-                    max_prefixes_ipv4_flowspec: None,
-                    max_prefixes_ipv6_flowspec: None,
-                    max_prefixes_rtc: None,
-                    max_prefix_action: None,
-                    max_prefix_warning_percent: None,
-                    max_prefixes_out_ipv4_unicast: None,
-                    max_prefixes_out_ipv6_unicast: None,
-                    max_prefix_restart_seconds: None,
-                    md5_password: None,
-                    tcp_ao: None,
-                    bfd: None,
-                    ttl_security: None,
-                    ttl_security_hops: None,
-                    families: Vec::new(),
-                    required_families: Vec::new(),
-                    graceful_restart: None,
-                    gr_restart_time: None,
-                    gr_peer_restart_time_max: None,
-                    gr_stale_routes_time: None,
-                    gr_eor_grace_time: None,
-                    llgr_stale_time: None,
-                    local_ipv6_nexthop: None,
-                    route_reflector_client: None,
-                    orr_vantage: None,
-                    route_server_client: None,
-                    send_non_transitive_extended_communities: None,
-                    per_client_best: None,
-                    next_hop_ownership: None,
-                    interpret_rfc1997: None,
-                    rs_control_communities: None,
-                    role: None,
-                    strict_role: None,
-                    prefix_orf_receive: None,
-                    disable_ipv4_unicast: None,
-                    link_local_next_hop: None,
-                    remove_private_as: None,
-                    discard_path_attributes: None,
-                    add_path: None,
-                    log_level: None,
-                    import_policy: Vec::new(),
-                    export_policy: Vec::new(),
-                    import_policy_chain: Vec::new(),
-                    export_policy_chain: Vec::new(),
-                    conditional_advertisements: Vec::new(),
-                    route_flap_dampening: None,
-                },
+                || Self::synthetic_policy_neighbor(address, managed),
                 std::borrow::Cow::into_owned,
             )
     }
 
+    fn synthetic_policy_neighbor(
+        address: IpAddr,
+        managed: &ManagedPeerState,
+    ) -> crate::config::Neighbor {
+        crate::config::Neighbor {
+            admin_down: None,
+            admin_down_reason: None,
+            tcp_mss: None,
+            min_hold_time: None,
+            address: address.to_string(),
+            interface: managed.transport_config.peer_interface.clone(),
+            remote_asn: if managed.transport_config.peer.remote_asn_external {
+                crate::config::RemoteAsn::External
+            } else {
+                managed.remote_asn.into()
+            },
+            description: None,
+            peer_group: managed.peer_group.clone(),
+            hold_time: None,
+            send_hold_time: None,
+            slow_peer_threshold_pct: None,
+            slow_peer_duration: None,
+            slow_peer_isolation: None,
+            fast_external_failover: None,
+            max_prefixes: None,
+            max_prefixes_ipv4_unicast: None,
+            max_prefixes_ipv6_unicast: None,
+            max_prefixes_received_ipv4_unicast: None,
+            max_prefixes_received_ipv6_unicast: None,
+            max_prefixes_l3vpn_ipv4_unicast: None,
+            max_prefixes_l3vpn_ipv6_unicast: None,
+            max_prefixes_ipv4_labeled_unicast: None,
+            max_prefixes_ipv6_labeled_unicast: None,
+            max_prefixes_l2vpn_evpn: None,
+            max_prefixes_ipv4_flowspec: None,
+            max_prefixes_ipv6_flowspec: None,
+            max_prefixes_rtc: None,
+            max_prefix_action: None,
+            max_prefix_warning_percent: None,
+            max_prefixes_out_ipv4_unicast: None,
+            max_prefixes_out_ipv6_unicast: None,
+            max_prefix_restart_seconds: None,
+            md5_password: None,
+            tcp_ao: None,
+            bfd: None,
+            ttl_security: None,
+            ttl_security_hops: None,
+            families: Vec::new(),
+            required_families: Vec::new(),
+            graceful_restart: None,
+            gr_restart_time: None,
+            gr_peer_restart_time_max: None,
+            gr_stale_routes_time: None,
+            gr_eor_grace_time: None,
+            llgr_stale_time: None,
+            local_ipv6_nexthop: None,
+            route_reflector_client: None,
+            orr_vantage: None,
+            route_server_client: None,
+            send_non_transitive_extended_communities: None,
+            per_client_best: None,
+            next_hop_ownership: None,
+            interpret_rfc1997: None,
+            rs_control_communities: None,
+            role: None,
+            strict_role: None,
+            prefix_orf_receive: None,
+            disable_ipv4_unicast: None,
+            link_local_next_hop: None,
+            remove_private_as: None,
+            discard_path_attributes: None,
+            add_path: None,
+            log_level: None,
+            import_policy: Vec::new(),
+            export_policy: Vec::new(),
+            import_policy_chain: Vec::new(),
+            export_policy_chain: Vec::new(),
+            conditional_advertisements: Vec::new(),
+            route_flap_dampening: None,
+        }
+    }
+
     pub(super) fn honor_neighbor(
         &self,
-        config: &mut Config,
+        config: &Config,
         peer: &PeerKey,
         managed: &ManagedPeerState,
         rows: Option<&mut HonorPolicyRows>,
     ) -> Option<crate::config::Neighbor> {
-        // Only this unpublished clone is borrowed. Resolve the live identity without
-        // reading a prior static owner, then restore the catalog before policy evaluation.
-        let saved = rows.as_ref().map(|_| std::mem::take(&mut config.neighbors));
-        let mut neighbor = Self::policy_resolution_neighbor(config, peer.address, managed);
-        if let Some(neighbors) = saved {
-            config.neighbors = neighbors;
-        }
+        let mut neighbor = if rows.is_some() {
+            Self::synthetic_policy_neighbor(peer.address, managed)
+        } else {
+            Self::policy_resolution_neighbor(config, peer.address, managed)
+        };
         if let Some(rows) = rows
             && !managed.is_dynamic
         {
@@ -6443,7 +6521,7 @@ impl PeerManager {
                 continue;
             };
             let Some(neighbor) =
-                self.honor_neighbor(&mut next_config, &peer_key, managed, rows.as_mut())
+                self.honor_neighbor(&next_config, &peer_key, managed, rows.as_mut())
             else {
                 failures.push((peer_key, "no applied policy record for static peer".into()));
                 continue;
@@ -6579,7 +6657,7 @@ impl PeerManager {
                 continue;
             };
             let Some(neighbor) =
-                self.honor_neighbor(&mut next_config, &peer_key, managed, rows.as_mut())
+                self.honor_neighbor(&next_config, &peer_key, managed, rows.as_mut())
             else {
                 failures.push((peer_key, "no applied policy record for static peer".into()));
                 continue;
@@ -6808,10 +6886,14 @@ impl PeerManager {
         if next_config == self.current_config {
             return OwnedCatalogMutationOutcome::Success;
         }
-        if let Err(error) = reject_peer_group_tcp_mss_change(&self.current_config, &next_config) {
+        if let Err(error) = reject_peer_group_tcp_mss_change(
+            crate::config::diff_config(&self.current_config, &next_config).tcp_mss_changed,
+        ) {
             return OwnedCatalogMutationOutcome::RejectedNoEffect(error);
         }
-        if let Err(error) = reject_peer_group_bfd_change(&self.current_config, &next_config) {
+        if let Err(error) = reject_peer_group_bfd_change(
+            crate::config::bfd_member_attachments_changed(&self.current_config, &next_config),
+        ) {
             return OwnedCatalogMutationOutcome::RejectedNoEffect(error);
         }
         if let Err(error) = self.validate_live_shared_addresses(&next_config) {

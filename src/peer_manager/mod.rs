@@ -666,6 +666,15 @@ struct LoadedCandidate {
 }
 
 pub(crate) enum InternalCommand {
+    /// Evaluate this delete against acknowledged peer records and earlier
+    /// successful deletions. Only the outer SIGHUP finalizer publishes them.
+    SequentialCatalogDelete {
+        kind: crate::policy_admin::CatalogKind,
+        name: String,
+        rows: rustbgpd_api::peer_types::HonorPolicyRows,
+        removed: Arc<crate::policy_admin::RemovedCatalog>,
+        reply: oneshot::Sender<OwnedCatalogMutationOutcome>,
+    },
     /// ADR-0142 preflight of a SIGHUP candidate, before the reload route's
     /// first effect outside the peer manager. Acceptance holds the
     /// candidate's static link-local addresses closed to learned endpoints
@@ -3662,6 +3671,11 @@ impl PeerManager {
                     match internal {
                         Some(InternalCommand::PreflightReloadGeneration { candidate, route, reply }) => {
                             let _ = reply.send(self.preflight_reload_generation(&candidate, route));
+                        }
+                        Some(InternalCommand::SequentialCatalogDelete { kind, name, rows, removed, reply }) => {
+                            let result = boxed(|| self.sequential_catalog_delete(kind, name, rows, &removed)).await;
+                            drop(removed);
+                            let _ = reply.send(result);
                         }
                         Some(InternalCommand::OpenDynamicBfdSockets { candidate, reply }) => {
                             let _ = reply.send(boxed(|| self.open_dynamic_bfd_sockets(&candidate)).await);

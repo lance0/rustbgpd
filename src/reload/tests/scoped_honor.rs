@@ -521,6 +521,113 @@ async fn partial_round(
 }
 
 #[tokio::test]
+async fn sequential_catalog_steps_retire_a_policy_before_its_set_only_after_ack() {
+    let mut working = actor_fixture(2, 1);
+    let mut obsolete = working.policy.definitions["permit-a"].clone();
+    obsolete.statements[0].match_neighbor_set = Some("retiring".into());
+    working
+        .policy
+        .definitions
+        .insert("obsolete".into(), obsolete);
+    working.policy.neighbor_sets.insert(
+        "retiring".into(),
+        crate::config::NeighborSetConfig {
+            addresses: vec!["192.0.2.2".into()],
+            remote_asns: Vec::new(),
+            peer_groups: Vec::new(),
+        },
+    );
+    // Two addressed owners share an IP. Only eth7 has switched away from
+    // the obsolete policy; eth8's inline attachments are unchanged.
+    working.neighbors[1].address = "fe80::1".into();
+    working.neighbors[1].interface = Some("eth8".into());
+    let mut committed = working.clone();
+    committed.neighbors[0].export_policy_chain = vec!["obsolete".into()];
+    assert!(
+        CatalogKind::Policy
+            .validate_delete(&mut committed, "obsolete")
+            .is_err()
+    );
+    let (tx, mut rx) = mpsc::channel(1);
+    let actor = tokio::spawn(async move {
+        for attempt in 0..3 {
+            let Some(InternalCommand::SequentialCatalogDelete {
+                kind,
+                name,
+                rows,
+                removed,
+                reply,
+            }) = rx.recv().await
+            else {
+                panic!("expected the private deletion request");
+            };
+            kind.check_applied_references(&committed, &name, &rows, &removed)
+                .unwrap();
+            if attempt == 0 {
+                let Err(CatalogMutationError::StillReferenced { mut references, .. }) =
+                    CatalogKind::Group
+                        .check_applied_references(&committed, "group", &rows, &removed)
+                else {
+                    panic!("both scoped group members must survive");
+                };
+                references.sort();
+                assert_eq!(
+                    references,
+                    ["neighbor fe80::1%eth7", "neighbor fe80::1%eth8"]
+                );
+            }
+            drop(removed);
+            let outcome = if attempt == 0 {
+                OwnedCatalogMutationOutcome::FullyCompensated(CatalogMutationError::internal(
+                    "restored prior policy",
+                ))
+            } else {
+                OwnedCatalogMutationOutcome::Success
+            };
+            reply.send(outcome).unwrap();
+        }
+    });
+    let mut removed = Arc::default();
+    let mut progress = SighupMutationProgress::new(None, false);
+    let refusal = sequential_delete_step(
+        Some(&tx),
+        &mut progress,
+        &mut working,
+        &mut removed,
+        CatalogKind::Policy,
+        "obsolete",
+    )
+    .await;
+    assert!(matches!(refusal, Err(OwnedStepFailure::Partial(_))));
+    assert!(working.policy.definitions.contains_key("obsolete"));
+    assert!(
+        CatalogKind::NeighborSet
+            .validate_delete(&mut working, "retiring")
+            .is_err()
+    );
+    for (kind, name) in [
+        (CatalogKind::Policy, "obsolete"),
+        (CatalogKind::NeighborSet, "retiring"),
+    ] {
+        assert!(
+            sequential_delete_step(
+                Some(&tx),
+                &mut progress,
+                &mut working,
+                &mut removed,
+                kind,
+                name
+            )
+            .await
+            .is_ok()
+        );
+    }
+    assert!(!working.policy.definitions.contains_key("obsolete"));
+    assert!(!working.policy.neighbor_sets.contains_key("retiring"));
+    actor.await.unwrap();
+}
+
+#[tokio::test]
 async fn cancellation_after_admission_leaves_rows_with_only_the_accepted_command() {
     let (config, _) = config_and_expected(8, 1);
     let (tx, mut rx) = mpsc::channel(1);

@@ -1846,6 +1846,9 @@ async fn fake_typed_transaction_manager_actor(
             rx.close();
         }
         match command {
+            InternalCommand::SequentialCatalogDelete { .. } => {
+                panic!("unexpected sequential reload deletion")
+            }
             InternalCommand::PlanTransactionConfig {
                 candidate, reply, ..
             } => {
@@ -4293,6 +4296,9 @@ families = ["ipv4_unicast"]
     tokio::spawn(async move {
         while let Some(command) = internal_rx.recv().await {
             match command {
+                InternalCommand::SequentialCatalogDelete { .. } => {
+                    panic!("unexpected sequential reload deletion")
+                }
                 InternalCommand::PlanTransactionConfig {
                     candidate,
                     expected_runtime_snapshot_token,

@@ -313,11 +313,11 @@ async fn scoped_honor_selects_fresh_and_rebuilt_static_rows_and_preserves_asn_mo
     ] {
         applied.neighbors[0].remote_asn = mode;
         let mut rows = scoped_honor_rows_for_test(&applied);
-        let mut snapshot = harness.mgr.current_config.clone();
+        let snapshot = harness.mgr.current_config.clone();
         let neighbor = harness
             .mgr
             .honor_neighbor(
-                &mut snapshot,
+                &snapshot,
                 &target,
                 &harness.mgr.peers[&target],
                 Some(&mut rows),
@@ -396,7 +396,7 @@ async fn scoped_honor_dynamic_classification_and_same_as_admission_stay_distinct
     let neighbor = harness
         .mgr
         .honor_neighbor(
-            &mut config,
+            &config,
             &target,
             &harness.mgr.peers[&target],
             Some(&mut scoped_honor_rows_for_test(&harness.mgr.current_config)),

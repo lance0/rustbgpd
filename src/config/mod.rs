@@ -3551,7 +3551,7 @@ fn neighbor_key(neighbor: &Neighbor) -> (&str, Option<&str>) {
 }
 
 /// `address`, or `address%interface` for an interface-scoped neighbor.
-fn scoped_neighbor_label(address: &str, interface: Option<&str>) -> String {
+pub(crate) fn scoped_neighbor_label(address: &str, interface: Option<&str>) -> String {
     match interface {
         Some(interface) => format!("{address}%{interface}"),
         None => address.to_string(),

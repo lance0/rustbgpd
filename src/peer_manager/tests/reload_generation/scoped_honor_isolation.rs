@@ -121,6 +121,95 @@ async fn check_catalog(harness: &mut GenerationHarness) {
 }
 
 #[tokio::test]
+async fn unused_catalog_deletion_preserves_hot_permit_identity() {
+    use crate::policy_admin::CatalogKind;
+    use crate::reload::scoped_honor_rows_for_test;
+    use rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome;
+
+    let mut working = baseline();
+    let mut harness = GenerationHarness::new(&working);
+    assert_installed(&harness, 10);
+    working.neighbors[0].export_policy_chain = vec!["working".into()];
+    let row = working
+        .resolve_neighbor_hot_fields(&working.neighbors[0])
+        .unwrap();
+    let config = PeerManager::peer_manager_config_from_resolved(row, false);
+    let (reply, rx) = oneshot::channel();
+    let _ = Box::pin(
+        harness
+            .mgr
+            .dispatch_command(PeerManagerCommand::HotUpdatePeer { config, reply }),
+    )
+    .await;
+    let result = rx.await.unwrap();
+    assert!(
+        matches!(result, OwnedHotUpdatePeerOutcome::Success),
+        "{result:?}"
+    );
+    assert_installed(&harness, 30);
+
+    // Step 7, unlike ordinary name-only CRUD, carries the acknowledged rows.
+    let deleted = Box::pin(harness.mgr.sequential_catalog_delete(
+        CatalogKind::Policy,
+        "spare".into(),
+        scoped_honor_rows_for_test(&working),
+        &crate::policy_admin::RemovedCatalog::default(),
+    ))
+    .await;
+    assert!(
+        matches!(deleted, OwnedCatalogMutationOutcome::Success),
+        "{deleted:?}"
+    );
+    assert_installed(&harness, 30);
+
+    let mut removed = crate::policy_admin::RemovedCatalog::default();
+    removed.record(CatalogKind::Policy, "spare");
+    CatalogKind::Policy.remove(&mut working, "spare");
+    let blocked = Box::pin(harness.mgr.sequential_catalog_delete(
+        CatalogKind::Policy,
+        "working".into(),
+        scoped_honor_rows_for_test(&working),
+        &removed,
+    ))
+    .await;
+    assert!(
+        matches!(blocked, OwnedCatalogMutationOutcome::RejectedNoEffect(
+        CatalogMutationError::StillReferenced { references, .. }
+    ) if references == ["neighbor 10.0.0.2 export_policy_chain"])
+    );
+    CatalogKind::Policy
+        .validate_delete(&mut working, "committed")
+        .unwrap();
+    let obsolete = Box::pin(harness.mgr.sequential_catalog_delete(
+        CatalogKind::Policy,
+        "committed".into(),
+        scoped_honor_rows_for_test(&working),
+        &removed,
+    ))
+    .await;
+    assert!(
+        matches!(obsolete, OwnedCatalogMutationOutcome::Success),
+        "{obsolete:?}"
+    );
+    assert_installed(&harness, 30);
+    let published = neighbor_assignment(&mut harness.mgr, FIRST).await;
+    assert_eq!(published.export_policy_names, ["committed"]);
+    assert!(
+        harness
+            .mgr
+            .current_config
+            .policy
+            .definitions
+            .contains_key("committed")
+    );
+    assert!(matches!(
+        delete_policy(&mut harness.mgr, "committed").await,
+        OwnedCatalogMutationOutcome::RejectedNoEffect(CatalogMutationError::StillReferenced { .. })
+    ));
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn no_honor_catalog_keeps_referenced_policy_and_deletes_only_spare() {
     let mut harness = GenerationHarness::new(&baseline());
     check_catalog(&mut harness).await;
