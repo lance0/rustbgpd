@@ -499,6 +499,76 @@ async fn selection_release_fails_closed_behind_held_primary_work() {
     );
 }
 
+/// A full legacy read buffer must not park the non-queueing confirmation at
+/// the FIFO head and starve the lifecycle event behind it. The actor's real
+/// bounded primary scheduling keeps the confirmation receivable, answers it
+/// `Unconfirmed` because earlier reads are parked, then admits the `PeerDown`.
+#[tokio::test(start_paused = true)]
+async fn full_release_read_buffer_admits_confirmation_and_later_lifecycle() {
+    let (tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let peer = peer_v4(peer_addr(11));
+    register_test_peer(&mut manager, peer, 1);
+    manager.release_readiness_count = Some(0);
+    manager.set_owed_release_open((Afi::Ipv4, Safi::Unicast), true);
+    let capacity = manager.rx.max_capacity();
+    let mut held = Vec::new();
+    for _ in 0..capacity {
+        let (reply, response) = oneshot::channel();
+        held.push(response);
+        tx.try_send(RibUpdate::QueryBmpLocRibStats { reply })
+            .unwrap();
+    }
+    for _ in 0..capacity * 2 {
+        if manager.release_primary_reads.len() == capacity {
+            break;
+        }
+        manager.drain_ready_updates().await;
+    }
+    assert_eq!(manager.release_primary_reads.len(), capacity);
+    assert!(!manager.release_primary_has_room());
+
+    let (reply, mut response) = oneshot::channel();
+    tx.try_send(RibUpdate::ConfirmImportRollbackTeardown {
+        peer,
+        session_id: 1,
+        reply,
+    })
+    .unwrap();
+    assert!(
+        manager.can_receive_release_primary(),
+        "a non-queueing read must stay receivable while the legacy buffer is full"
+    );
+    tx.try_send(RibUpdate::PeerDown {
+        peer,
+        session_id: 1,
+    })
+    .unwrap();
+    let mut verdict = None;
+    for _ in 0..8 {
+        manager.drain_ready_updates().await;
+        if let Ok(value) = response.try_recv() {
+            verdict = Some(value);
+        }
+        if verdict.is_some() && manager.current_session_id(peer).is_none() {
+            break;
+        }
+    }
+    assert_eq!(
+        verdict,
+        Some(ImportRollbackTeardown::Unconfirmed {
+            peer,
+            requested_session_id: 1,
+            families: empty_slot(),
+        })
+    );
+    assert!(
+        manager.current_session_id(peer).is_none(),
+        "the lifecycle event behind the confirmation must still be admitted"
+    );
+    drop(held);
+}
+
 /// The general lane has no order against the peer's lifecycle/data stream, so
 /// a confirmation delivered there is dropped rather than answered; the
 /// caller's closed reply keeps its safety stop.

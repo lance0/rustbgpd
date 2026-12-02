@@ -5357,8 +5357,20 @@ impl RibManager {
                 > 0
     }
 
-    /// Probe one FIFO head at saturation. Mutations and compatible reads can
-    /// still proceed while only the legacy read buffer is full.
+    /// Whether a fenced read answers at admission and never occupies a
+    /// `release_primary_reads` slot. It still keeps earlier ordering: with
+    /// earlier reads parked it replies `Unconfirmed`. Exempting only this
+    /// operation from the release buffer capacity gate keeps it from parking
+    /// at the FIFO head and blocking later lifecycle work.
+    fn answers_at_admission(update: &RibUpdate) -> bool {
+        // Direct form only: that is the envelope `handle_update` intercepts
+        // and answers without queueing. A metered wrapper is not exempt.
+        matches!(update, RibUpdate::ConfirmImportRollbackTeardown { .. })
+    }
+
+    /// Probe one FIFO head at saturation. Mutations, compatible reads, and the
+    /// non-queueing confirmation can still proceed while only the legacy read
+    /// buffer is full.
     fn can_receive_release_primary(&mut self) -> bool {
         if self.first_group_commit_remaining == Some(0) || self.first_group_replay_due() {
             return false;
@@ -5368,10 +5380,9 @@ impl RibManager {
         }
         self.parked.peek(&mut self.rx);
         self.first_group_allows_lookahead()
-            && self
-                .parked
-                .head()
-                .is_none_or(|update| !self.release_fences_read(update))
+            && self.parked.head().is_none_or(|update| {
+                !self.release_fences_read(update) || Self::answers_at_admission(update)
+            })
     }
 
     fn admit_primary(&mut self, primary: impl Into<intake::Primary>) -> Option<RibUpdate> {
@@ -5383,7 +5394,9 @@ impl RibManager {
         self.retire_abandoned_destination_prestage();
         if self.first_group_commit_remaining == Some(0)
             || self.first_group_replay_due()
-            || (!self.release_primary_has_room() && self.release_fences_read(&primary.update))
+            || (!self.release_primary_has_room()
+                && self.release_fences_read(&primary.update)
+                && !Self::answers_at_admission(&primary.update))
         {
             self.parked.put_classified(primary);
             return None;
