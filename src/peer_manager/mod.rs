@@ -665,15 +665,20 @@ struct LoadedCandidate {
     pending: PendingCandidate,
 }
 
+pub(crate) enum SequentialDeleteInput {
+    Group(String),
+    Policies {
+        rows: rustbgpd_api::peer_types::HonorPolicyRows,
+        removed_groups: Arc<BTreeSet<String>>,
+    },
+}
+
 pub(crate) enum InternalCommand {
     /// Evaluate this delete against acknowledged peer records and earlier
     /// successful deletions. Only the outer SIGHUP finalizer publishes them.
     SequentialCatalogDelete {
-        kind: crate::policy_admin::CatalogKind,
-        name: String,
-        rows: rustbgpd_api::peer_types::HonorPolicyRows,
-        removed: Arc<crate::policy_admin::RemovedCatalog>,
-        reply: oneshot::Sender<OwnedCatalogMutationOutcome>,
+        input: SequentialDeleteInput,
+        reply: oneshot::Sender<(OwnedCatalogMutationOutcome, usize)>,
     },
     /// ADR-0142 preflight of a SIGHUP candidate, before the reload route's
     /// first effect outside the peer manager. Acceptance holds the
@@ -700,6 +705,7 @@ pub(crate) enum InternalCommand {
     },
     ReplaceConfigSnapshot {
         config: Box<Config>,
+        deletions: Vec<crate::policy_admin::CatalogDeletion>,
         /// Optional acknowledgement, sent after `current_config` is assigned.
         /// The SIGHUP reload path awaits this before releasing the FIB
         /// coordinator lock so a following gRPC FIB-table CRUD can't have its
@@ -1367,6 +1373,20 @@ impl PeerManager {
             warn!(%error, "BFD membership not updated for the configuration change");
         }
         previous
+    }
+
+    fn adopt_sighup_catalog(
+        &mut self,
+        config: Config,
+        deletions: Vec<crate::policy_admin::CatalogDeletion>,
+    ) {
+        self.replace_current_config(config);
+        for deletion in deletions {
+            self.publish_policy_config_event(
+                &deletion.kind.delete_event(deletion.name),
+                deletion.affected,
+            );
+        }
     }
 
     /// [`Self::replace_current_config`], also returning whether the BFD
@@ -3672,9 +3692,8 @@ impl PeerManager {
                         Some(InternalCommand::PreflightReloadGeneration { candidate, route, reply }) => {
                             let _ = reply.send(self.preflight_reload_generation(&candidate, route));
                         }
-                        Some(InternalCommand::SequentialCatalogDelete { kind, name, rows, removed, reply }) => {
-                            let result = boxed(|| self.sequential_catalog_delete(kind, name, rows, &removed)).await;
-                            drop(removed);
+                        Some(InternalCommand::SequentialCatalogDelete { input, reply }) => {
+                            let result = boxed(|| self.sequential_catalog_delete(input)).await;
                             let _ = reply.send(result);
                         }
                         Some(InternalCommand::OpenDynamicBfdSockets { candidate, reply }) => {
@@ -3697,8 +3716,8 @@ impl PeerManager {
                             }
                             let _ = reply.send(outcome);
                         }
-                        Some(InternalCommand::ReplaceConfigSnapshot { config, ack }) => {
-                            self.replace_current_config(*config);
+                        Some(InternalCommand::ReplaceConfigSnapshot { config, deletions, ack }) => {
+                            self.adopt_sighup_catalog(*config, deletions);
                             self.local_forwarding_state.publish_fib(&self.current_config.fib_tables);
                             self.config_snapshot_staged = false;
                             self.staged_policy_routes_prior = None;

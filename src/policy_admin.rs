@@ -337,14 +337,6 @@ fn neighbor_mut<'a>(
 /// Return all global/per-neighbor chain references to the named policy.
 #[must_use]
 pub fn policy_references(config: &Config, name: &str) -> Vec<String> {
-    policy_references_in(config, name, config.neighbors.all())
-}
-
-fn policy_references_in<'a>(
-    config: &Config,
-    name: &str,
-    neighbors: impl Iterator<Item = &'a Neighbor>,
-) -> Vec<String> {
     let mut refs = Vec::new();
     if config.policy.import_chain.iter().any(|entry| entry == name) {
         refs.push("global import_chain".to_string());
@@ -352,7 +344,7 @@ fn policy_references_in<'a>(
     if config.policy.export_chain.iter().any(|entry| entry == name) {
         refs.push("global export_chain".to_string());
     }
-    for neighbor in neighbors {
+    for neighbor in config.neighbors.all() {
         if neighbor
             .import_policy_chain
             .iter()
@@ -388,26 +380,9 @@ fn policy_references_in<'a>(
 /// Return all policy statements that reference the named neighbor set.
 #[must_use]
 pub fn neighbor_set_references(config: &Config, name: &str) -> Vec<String> {
-    neighbor_set_references_in(
-        config,
-        name,
-        config.neighbors.all(),
-        &RemovedCatalog::default(),
-    )
-}
-
-fn neighbor_set_references_in<'a>(
-    config: &Config,
-    name: &str,
-    neighbors: impl Iterator<Item = &'a Neighbor>,
-    removed: &RemovedCatalog,
-) -> Vec<String> {
     let mut refs = Vec::new();
 
     for (policy_name, definition) in &config.policy.definitions {
-        if removed.policies.contains(policy_name) {
-            continue;
-        }
         if definition
             .statements
             .iter()
@@ -417,7 +392,7 @@ fn neighbor_set_references_in<'a>(
         }
     }
 
-    for neighbor in neighbors {
+    for neighbor in config.neighbors.all() {
         if neighbor
             .import_policy
             .iter()
@@ -435,9 +410,6 @@ fn neighbor_set_references_in<'a>(
     }
 
     for (group_name, group) in &config.peer_groups {
-        if removed.groups.contains(group_name) {
-            continue;
-        }
         if group
             .import_policy
             .iter()
@@ -460,16 +432,8 @@ fn neighbor_set_references_in<'a>(
 /// Return all references to the named peer group.
 #[must_use]
 pub fn peer_group_references(config: &Config, name: &str) -> Vec<String> {
-    peer_group_references_in(config, name, config.neighbors.all())
-}
-
-fn peer_group_references_in<'a>(
-    config: &Config,
-    name: &str,
-    neighbors: impl Iterator<Item = &'a Neighbor>,
-) -> Vec<String> {
     let mut refs = Vec::new();
-    for neighbor in neighbors {
+    for neighbor in config.neighbors.all() {
         if neighbor.peer_group.as_deref() == Some(name) {
             refs.push(format!("neighbor {}", neighbor.label()));
         }
@@ -665,105 +629,37 @@ fn raw_neighbor(raw: &PresenceAwareNeighborCreate) -> Result<Neighbor, ConfigErr
 }
 
 /// A deletion in the reverse-dependency phase of a sequential reload.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CatalogKind {
     Group,
     Policy,
     NeighborSet,
 }
 
-/// Only these two kinds can own a later step's references. Keep the
-/// acknowledged names private until the final configuration is published.
-#[derive(Default, Clone)]
-pub(crate) struct RemovedCatalog {
-    pub(crate) groups: std::collections::BTreeSet<String>,
-    policies: std::collections::BTreeSet<String>,
-}
-
-impl RemovedCatalog {
-    pub(crate) fn record(&mut self, kind: CatalogKind, name: &str) {
-        match kind {
-            CatalogKind::Group => {
-                self.groups.insert(name.to_owned());
-            }
-            CatalogKind::Policy => {
-                self.policies.insert(name.to_owned());
-            }
-            CatalogKind::NeighborSet => {}
-        }
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CatalogDeletion {
+    pub(crate) kind: CatalogKind,
+    pub(crate) name: String,
+    pub(crate) affected: usize,
 }
 
 impl CatalogKind {
-    pub(crate) fn check_applied_references(
+    pub(crate) fn check_references(
         self,
         config: &Config,
         name: &str,
-        rows: &rustbgpd_api::peer_types::HonorPolicyRows,
-        removed: &RemovedCatalog,
     ) -> Result<(), CatalogMutationError> {
-        let (kind, mut references) = match self {
-            Self::Group => (
-                "peer group",
-                peer_group_references_in(config, name, std::iter::empty()),
-            ),
-            Self::Policy => (
-                "policy",
-                policy_references_in(config, name, std::iter::empty()),
-            ),
-            Self::NeighborSet => (
-                "neighbor set",
-                neighbor_set_references_in(config, name, std::iter::empty(), removed),
-            ),
+        let (kind, references) = match self {
+            Self::Group => ("peer group", peer_group_references(config, name)),
+            Self::Policy => ("policy", policy_references(config, name)),
+            Self::NeighborSet => ("neighbor set", neighbor_set_references(config, name)),
         };
-        for ((address, interface), row) in rows {
-            let mut owner = |field: &str| {
-                let label = match address {
-                    Some(ip) => {
-                        crate::config::scoped_neighbor_label(&ip.to_string(), interface.as_deref())
-                    }
-                    None => format!(
-                        "interface {}",
-                        interface.as_deref().expect("interface-only owner")
-                    ),
-                };
-                references.push(format!("neighbor {label}{field}"));
-            };
-            match self {
-                Self::Group if row.peer_group.as_deref() == Some(name) => owner(""),
-                Self::Group => (),
-                Self::Policy => {
-                    if row.import_names.iter().any(|n| n == name) {
-                        owner(" import_policy_chain");
-                    }
-                    if row.export_names.iter().any(|n| n == name) {
-                        owner(" export_policy_chain");
-                    }
-                }
-                Self::NeighborSet => {
-                    if row
-                        .import
-                        .iter()
-                        .any(|s| s.match_neighbor_set.as_deref() == Some(name))
-                    {
-                        owner(" import_policy");
-                    }
-                    if row
-                        .export
-                        .iter()
-                        .any(|s| s.match_neighbor_set.as_deref() == Some(name))
-                    {
-                        owner(" export_policy");
-                    }
-                }
-            }
-        }
         if references.is_empty() {
             Ok(())
         } else {
             Err(CatalogMutationError::StillReferenced {
                 kind,
-                name: name.to_owned(),
+                name: name.into(),
                 references,
             })
         }
@@ -776,7 +672,8 @@ impl CatalogKind {
         self,
         config: &mut Config,
         name: &str,
-    ) -> Result<(), ConfigError> {
+    ) -> Result<(), CatalogMutationError> {
+        self.check_references(config, name)?;
         macro_rules! validate_without {
             ($table:expr) => {{
                 let entry = $table.remove_entry(name);
@@ -792,6 +689,7 @@ impl CatalogKind {
             Self::Policy => validate_without!(config.policy.definitions),
             Self::NeighborSet => validate_without!(config.policy.neighbor_sets),
         }
+        .map_err(catalog_config_error)
     }
 
     pub(crate) fn bucket(self) -> &'static str {

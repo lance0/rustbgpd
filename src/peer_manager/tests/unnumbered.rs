@@ -280,8 +280,7 @@ fn swp1_key(last: u16) -> PeerKey {
 #[tokio::test]
 async fn sequential_group_delete_preserves_a_bound_port_and_refuses_its_group() {
     use crate::policy_admin::CatalogKind;
-    use crate::reload::scoped_honor_rows_for_test;
-    use rustbgpd_api::peer_types::{CatalogMutationError, OwnedCatalogMutationOutcome};
+    use crate::reload::scoped_honor::delete_once;
     let mut h = harness_with(
         &["swp1"],
         &[("swp1", 7, true)],
@@ -292,35 +291,27 @@ async fn sequential_group_delete_preserves_a_bound_port_and_refuses_its_group() 
     h.bind("swp1", Some(endpoint(2, 7))).await;
     let key = swp1_key(2);
     let session = h.mgr.peers[&key].session_id();
+    let mut working = h.mgr.current_config.clone();
     for name in ["member", "clamped", "protected", "spare"] {
-        let rows = scoped_honor_rows_for_test(&h.mgr.current_config);
-        let outcome = Box::pin(h.mgr.sequential_catalog_delete(
+        let result = Box::pin(delete_once(
+            &mut working,
             CatalogKind::Group,
-            name.into(),
-            rows,
-            &crate::policy_admin::RemovedCatalog::default(),
+            name,
+            async |input| Box::pin(h.mgr.sequential_catalog_delete(input)).await,
         ))
         .await;
-        if name == "member" {
-            assert!(
-                matches!(outcome, OwnedCatalogMutationOutcome::RejectedNoEffect(
-                CatalogMutationError::StillReferenced {references, ..}
-            ) if references == ["neighbor interface swp1"])
-            );
-        } else if matches!(name, "clamped" | "protected") {
-            assert!(
-                matches!(
-                    outcome,
-                    OwnedCatalogMutationOutcome::RejectedNoEffect(
-                        CatalogMutationError::RestartRequired(_)
-                    )
-                ),
-                "{outcome:?}"
-            );
+        if name == "spare" {
+            assert_eq!(result.unwrap().affected, 0);
         } else {
+            let error = result.unwrap_err();
             assert!(
-                matches!(outcome, OwnedCatalogMutationOutcome::Success),
-                "{outcome:?}"
+                error.contains(match name {
+                    "member" => "peer group member is still referenced by neighbor interface swp1",
+                    "clamped" => "tcp_mss changes require a daemon restart",
+                    "protected" => "changes affecting BFD membership",
+                    _ => unreachable!(),
+                }),
+                "{error}"
             );
         }
         assert_eq!(h.mgr.unnumbered_bound_peer("swp1"), Some(key.clone()));

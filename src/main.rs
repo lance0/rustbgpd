@@ -9988,6 +9988,7 @@ mod tests {
             runtime: config.clone(),
             desired: AcceptedConfigSnapshot::from_config_for_test(config),
             dialout_targets: Vec::new(),
+            deletions: Vec::new(),
             completion: reload::SighupCompletion::Complete,
         };
         let mut trace = SighupReloadTrace {
@@ -10058,6 +10059,7 @@ mod tests {
             runtime: config.clone(),
             desired: AcceptedConfigSnapshot::from_config_for_test(config),
             dialout_targets: Vec::new(),
+            deletions: Vec::new(),
             completion: reload::SighupCompletion::Complete,
         };
 
@@ -10866,6 +10868,7 @@ mod tests {
         )
         .unwrap();
         let complete = SighupAuthority {
+            deletions: Vec::new(),
             runtime: config.clone(),
             desired: AcceptedConfigSnapshot::from_config_for_test(config),
             dialout_targets: Vec::new(),

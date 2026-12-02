@@ -206,6 +206,7 @@ async fn ordinary_commands_preserve_the_last_completed_policy_seam() {
             internal_tx
                 .send(InternalCommand::ReplaceConfigSnapshot {
                     config,
+                    deletions: Vec::new(),
                     ack: Some(reply),
                 })
                 .await
