@@ -825,6 +825,10 @@ async fn an_answer_about_an_earlier_retention_is_ignored() {
 /// capability that lists no family (a helper only, FRR's default), then
 /// deliver the session's notifications as the run loop would.
 async fn establish_from(mgr: &mut PeerManager, client: &mut TcpStream, asn: u32) {
+    establish_at(mgr, MEMBER, client, asn).await;
+}
+
+async fn exchange_open(client: &mut TcpStream, asn: u32) {
     use super::collision::{read_bgp_message, send_bgp_message};
     let mut buf = BytesMut::new();
     assert!(matches!(
@@ -837,8 +841,12 @@ async fn establish_from(mgr: &mut PeerManager, client: &mut TcpStream, asn: u32)
         Message::Keepalive
     ));
     send_bgp_message(client, &Message::Keepalive).await;
+}
+
+async fn establish_at(mgr: &mut PeerManager, addr: IpAddr, client: &mut TcpStream, asn: u32) {
+    exchange_open(client, asn).await;
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !mgr.peers[&key(MEMBER)].handle().is_established() {
+        while !mgr.peers[&key(addr)].handle().is_established() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -853,6 +861,10 @@ async fn establish_from(mgr: &mut PeerManager, client: &mut TcpStream, asn: u32)
 /// went idle, as the run loop would.
 async fn drop_until_idle(mgr: &mut PeerManager, client: TcpStream) {
     drop(client);
+    wait_until_member_leaves(mgr).await;
+}
+
+async fn wait_until_member_leaves(mgr: &mut PeerManager) {
     while mgr.peers.contains_key(&key(MEMBER)) {
         let notification =
             tokio::time::timeout(Duration::from_secs(5), mgr.session_notify_rx.recv())
@@ -1118,11 +1130,12 @@ async fn other_as_collision_winner_releases_the_retained_identity() {
     rib_task.abort();
 }
 
+mod preregistration;
+
 /// A collision verdict for a retained member's candidate waits for the
 /// policy walk that owns the actor. The candidate's OPEN, from another AS,
 /// reaches the peer manager while a refused walk waits for its rollback's
-/// restore, after the restore command named the member's current RIB
-/// identity. Only once the walk has rolled back is the candidate promoted
+/// restore. Only once the walk has rolled back is the candidate promoted
 /// onto its own identity.
 ///
 /// The only notice queued before the walk is the candidate's
@@ -1131,9 +1144,8 @@ async fn other_as_collision_winner_releases_the_retained_identity() {
 /// in its restore wait, so the seam after the first restore command is the
 /// one that serves it.
 ///
-/// LOAD-BEARING: promoting at that seam moves the member onto the
-/// candidate's identity, the restore's receipt no longer matches the peer,
-/// and the rollback is ambiguous (`RollbackBatchReplyLost`).
+/// Promoting at that seam would credit the primary's OLD acknowledgement
+/// to a different session.
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
@@ -1143,9 +1155,10 @@ async fn retained_candidate_promotion_waits_for_the_walk_that_owns_the_actor() {
     use super::collision::{read_bgp_message, send_bgp_message};
     use crate::peer_manager::policy::PolicySnapshotFailureKind;
     use rustbgpd_api::peer_types::ResolvedPeerPolicy;
-    use rustbgpd_rib::{PeerExportPolicyRestoreReceipt, RibCommandError};
+    use rustbgpd_rib::RibCommandError;
 
     let other = IpAddr::V4(Ipv4Addr::new(10, 42, 0, 1));
+    let last = IpAddr::V4(Ipv4Addr::new(10, 42, 0, 2));
     let (rib_tx, rib_rx) = mpsc::channel(64);
     let (_query_tx, query_rx) = mpsc::channel(4);
     let rib_task =
@@ -1155,6 +1168,7 @@ async fn retained_candidate_promotion_waits_for_the_walk_that_owns_the_actor() {
     let mut mgr = manager_on(tap_tx).with_readiness_queries(readiness_rx);
     // Everything but the walk's own commands reaches the real RIB.
     let (walk_tx, mut walk_rx) = mpsc::unbounded_channel();
+    let restore_tx = rib_tx.clone();
     let tap = tokio::spawn(async move {
         while let Some(update) = tap_rx.recv().await {
             match update {
@@ -1201,23 +1215,33 @@ async fn retained_candidate_promotion_waits_for_the_walk_that_owns_the_actor() {
     );
     let before = mgr.rib_peer_of(&key(MEMBER));
 
-    // A second target with a prior chain of its own, so the restore is two
-    // commands and the first one's completion is a seam.
-    insert_test_managed_peer(
-        &mut mgr,
-        other,
-        fake_peer_handle(other, SessionState::Established, None, Arc::default()),
-        false,
-    );
-    mgr.peers.get_mut(&key(other)).unwrap().export_policy = Some(distinct_deny_policy_chain(8));
+    // The pre-OPEN member has no restore command. Use two concrete peers
+    // with different prior chains to retain the between-command seam.
+    for (addr, depth) in [(other, 8), (last, 9)] {
+        let mut resolved = mgr
+            .current_config
+            .resolve_neighbor(&config_neighbor(addr, 65010))
+            .unwrap();
+        resolved.export_policy = Some(distinct_deny_policy_chain(depth));
+        let id = mgr.allocate_session_id();
+        mgr.install_established_policy_test_peer(resolved, id);
+    }
     let notices = mgr.session_notify_tx.clone();
     let rib = tokio::spawn(async move {
         let mut open = Some(open);
+        let mut restored = Vec::new();
         while let Some(update) = walk_rx.recv().await {
             match update {
-                // The only forward batch: the established peer's.
-                RibUpdate::ReplacePeerExportPoliciesAuthoritatively { reply, .. } => {
-                    let _ = reply.send(Err(RibCommandError::internal("refused")));
+                RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                    replacements,
+                    reply,
+                } if replacements
+                    .iter()
+                    .any(|r| r.peer == PeerId::from_addr(last)) =>
+                {
+                    reply
+                        .send(Err(RibCommandError::internal("refused")))
+                        .unwrap();
                 }
                 RibUpdate::RestorePeerExportPoliciesAuthoritatively {
                     replacements,
@@ -1236,20 +1260,33 @@ async fn retained_candidate_promotion_waits_for_the_walk_that_owns_the_actor() {
                     if let Some(open) = open.take() {
                         notices.send(open).unwrap();
                     }
-                    let _ = reply.send(Ok(replacements
-                        .iter()
-                        .rev()
-                        .map(|replacement| PeerExportPolicyRestoreReceipt::Restored {
-                            peer: replacement.peer,
+                    let [replacement] = replacements.as_slice() else {
+                        panic!("the two prior chains need distinct commands");
+                    };
+                    let peer = replacement.peer;
+                    let (relay, answered) = oneshot::channel();
+                    restore_tx
+                        .send(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+                            replacements,
+                            reply: relay,
                         })
-                        .collect()));
+                        .await
+                        .unwrap();
+                    let actual = answered.await.unwrap();
+                    assert_eq!(actual.as_ref().unwrap()[0].peer(), peer);
+                    reply.send(actual).unwrap();
+                    restored.push(peer);
+                    if restored.len() == 2 {
+                        return restored;
+                    }
                 }
-                _ => {}
+                other => restore_tx.send(other).await.unwrap(),
             }
         }
+        restored
     });
 
-    let targets = [MEMBER, other]
+    let targets = [MEMBER, other, last]
         .into_iter()
         .enumerate()
         .map(|(index, address)| ResolvedPeerPolicy {
@@ -1259,6 +1296,9 @@ async fn retained_candidate_promotion_waits_for_the_walk_that_owns_the_actor() {
             export_policy: Some(distinct_deny_policy_chain(index)),
         })
         .collect();
+    // Keep the owning walk's actual held queue available for inspection,
+    // before its normal end puts that notification back on the channel.
+    assert!(mgr.begin_owned_walk());
     let failure = mgr
         .apply_resolved_policy_snapshot_classified(targets, true)
         .await
@@ -1275,6 +1315,10 @@ async fn retained_candidate_promotion_waits_for_the_walk_that_owns_the_actor() {
         "the verdict waits for the walk"
     );
     assert_eq!(mgr.rib_peer_of(&key(MEMBER)), before);
+    assert!(mgr.owned_walk.as_ref().unwrap().held.iter().any(|notice|
+        matches!(notice, SessionNotification::OpenReceived { session_id, .. } if *session_id == candidate_session)
+    ), "the walk consumed and held this candidate's OPEN");
+    mgr.end_owned_walk();
 
     // The walk put the OPEN back: the candidate wins on its own identity.
     while mgr.peers[&key(MEMBER)].pending_inbound.is_some() {
@@ -1287,7 +1331,10 @@ async fn retained_candidate_promotion_waits_for_the_walk_that_owns_the_actor() {
     }
     assert_ne!(mgr.rib_peer_of(&key(MEMBER)), before, "promoted");
     drop(mgr);
-    rib.abort();
+    assert_eq!(
+        rib.await.unwrap(),
+        [PeerId::from_addr(last), PeerId::from_addr(other)]
+    );
     tap.abort();
     rib_task.abort();
 }
