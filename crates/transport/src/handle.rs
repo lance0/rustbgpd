@@ -1581,7 +1581,8 @@ impl RibRegistrationState {
         rib: &mpsc::Sender<RibUpdate>,
         update: RibUpdate,
     ) -> Result<(), mpsc::error::SendError<()>> {
-        if matches!(&update, RibUpdate::PeerUp { .. }) {
+        let registering = matches!(&update, RibUpdate::PeerUp { .. });
+        if registering {
             self.rollback().replace(None);
         }
         let permit = rib.reserve().await?;
@@ -1600,12 +1601,19 @@ impl RibRegistrationState {
             _ => None,
         };
         permit.send(update);
+        if registering {
+            self.publish_registered();
+        }
         drop(epoch);
         if let Some(read) = read {
             let mut reserve = tokio_util::sync::PollSender::new(rib.clone());
             tokio::spawn(async move { read.finish(&mut reserve).await });
         }
         Ok(())
+    }
+
+    fn publish_registered(&self) {
+        self.0.registered.store(true, Ordering::Release);
     }
 
     fn supersedes(&self) -> Option<u64> {
@@ -1687,11 +1695,7 @@ impl EstablishedPublisher {
     }
 
     pub(crate) fn publish_registered(&self) {
-        self.0
-            .registration
-            .0
-            .registered
-            .store(true, Ordering::Release);
+        self.0.registration.publish_registered();
     }
 
     #[cfg(test)]
