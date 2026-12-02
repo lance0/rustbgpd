@@ -4525,12 +4525,11 @@ impl RibManager {
             | RibUpdate::QueryVpnRoutesPage { .. }
             | RibUpdate::QueryLabeledRoutes { .. }
             | RibUpdate::QueryLabeledRoutesPage { .. } => false,
-            // Everything else reads primary state. In particular the
-            // import-rollback confirmation reads registration/staging plus
-            // all seven Adj-RIB-In length counters, so a selection release
-            // must keep it behind every earlier lifecycle/data message
-            // already queued in `release_primary_reads`; answering from the
-            // release's frozen projection would overtake that order.
+            // Everything else reads primary state. The import-rollback
+            // confirmation is handled at admission by `handle_update`: it is
+            // captured there when nothing earlier is held, and fails closed
+            // otherwise, so it never waits in `release_primary_reads` where a
+            // later mutation could change its answer.
             _ => true,
         }
     }
@@ -5709,6 +5708,29 @@ impl RibManager {
     /// summaries answered from a synchronous replacement's frozen projection.
     fn handle_update(&mut self, update: RibUpdate) {
         if self.release_fences_read(&update) {
+            if let RibUpdate::ConfirmImportRollbackTeardown {
+                peer,
+                session_id,
+                reply,
+            } = update
+            {
+                // A position-sensitive read must not wait in
+                // `release_primary_reads`: later primary work may pass the
+                // release before deferred reads are served, and it could
+                // remove the very registration or staging this answer
+                // refuses on. Capture the bounded observation here — the
+                // message is the FIFO head, so only work already parked
+                // ahead of it is missing — and send the captured verdict.
+                // If anything earlier is parked, the position cannot be
+                // attested: fail closed and never re-read later state.
+                let verdict = if self.release_primary_reads.is_empty() {
+                    self.import_rollback_teardown(peer, session_id)
+                } else {
+                    self.import_rollback_teardown_unconfirmed(peer, session_id)
+                };
+                let _ = reply.send(verdict);
+                return;
+            }
             self.release_primary_reads.push_back(update);
             return;
         }
@@ -6453,7 +6475,8 @@ impl RibManager {
                 session_id,
                 reply,
             } => {
-                self.handle_confirm_import_rollback_teardown(peer, session_id, reply);
+                let verdict = self.import_rollback_teardown(peer, session_id);
+                let _ = reply.send(verdict);
             }
             RibUpdate::QueryPeerRetentions { peers, reply } => {
                 let _ = reply.send(

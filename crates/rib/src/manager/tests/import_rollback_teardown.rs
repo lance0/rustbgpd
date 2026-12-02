@@ -269,9 +269,9 @@ fn deferred_registration_with_zero_rows_is_not_confirmed() {
     );
 }
 
-/// Per-peer staging work is independent of unrelated peers: thousands of
-/// other peers' staged sessions neither reject the queried peer nor get
-/// examined by its lookup.
+/// Per-peer staging work is independent of unrelated peers: the proof reads
+/// at most one outer key per staging table and never another peer's staged
+/// sessions.
 #[test]
 fn unrelated_staged_peers_do_not_enter_the_read() {
     let mut manager = manager();
@@ -289,25 +289,24 @@ fn unrelated_staged_peers_do_not_enter_the_read() {
         session_id: 99,
         peer_group: Some("target".into()),
     });
-    let _ = crate::manager::pending_session::take_peer_samples();
+    let _ = crate::manager::pending_session::take_contains_probes();
     assert_eq!(
         confirm(&mut manager, target, 1),
-        ImportRollbackTeardown::SessionPresent {
+        ImportRollbackTeardown::StagingPresent {
             peer: target,
             requested_session_id: 1,
-            session_id: 99,
             families: empty_slot(),
         },
         "the answer itself fails if the staging probe is skipped"
     );
-    assert_eq!(
-        crate::manager::pending_session::take_peer_samples(),
-        1,
-        "one representative sample for the target, regardless of other peers"
+    let probes = crate::manager::pending_session::take_contains_probes();
+    assert!(
+        (1..=8).contains(&probes),
+        "the proof is one outer probe per staging table, got {probes}"
     );
 
     let missing = peer_v4(peer_addr(9));
-    let _ = crate::manager::pending_session::take_peer_samples();
+    let _ = crate::manager::pending_session::take_contains_probes();
     assert_eq!(
         confirm(&mut manager, missing, 1),
         ImportRollbackTeardown::Confirmed {
@@ -316,17 +315,17 @@ fn unrelated_staged_peers_do_not_enter_the_read() {
         }
     );
     assert_eq!(
-        crate::manager::pending_session::take_peer_samples(),
-        0,
-        "unrelated staged peers must not be visited"
+        crate::manager::pending_session::take_contains_probes(),
+        8,
+        "every staging table is probed once, independent of other peers"
     );
 }
 
-/// Arbitrarily many staged ids for the queried peer keep the sample count
-/// constant: presence is refused from one representative entry, never by a
-/// walk or a newest-id computation.
+/// Arbitrarily many staged ids for the queried peer keep the proof constant:
+/// presence is refused from one outer key, never by a walk or a representative
+/// id. The keyed overflow keeps the writes linear as well.
 #[test]
-fn same_peer_staged_ids_keep_the_sample_constant() {
+fn same_peer_staged_ids_keep_the_proof_constant() {
     let target = peer_v4(peer_addr(10));
     let mut manager = manager();
     for session_id in 1..=1024 {
@@ -336,21 +335,20 @@ fn same_peer_staged_ids_keep_the_sample_constant() {
             peer_group: Some("same-peer".into()),
         });
     }
-    let _ = crate::manager::pending_session::take_peer_samples();
+    let _ = crate::manager::pending_session::take_contains_probes();
     assert_eq!(
         confirm(&mut manager, target, 1),
-        ImportRollbackTeardown::SessionPresent {
+        ImportRollbackTeardown::StagingPresent {
             peer: target,
             requested_session_id: 1,
-            session_id: 1,
             families: empty_slot(),
         },
-        "a representative staged id must still refuse the clean read"
+        "any staged id must still refuse the clean read"
     );
-    assert_eq!(
-        crate::manager::pending_session::take_peer_samples(),
-        1,
-        "1024 same-peer staged ids must still cost one representative sample"
+    let probes = crate::manager::pending_session::take_contains_probes();
+    assert!(
+        (1..=8).contains(&probes),
+        "1024 same-peer staged ids must still cost at most one outer probe per table, got {probes}"
     );
 }
 
@@ -368,10 +366,9 @@ fn staged_replacement_session_context_is_not_confirmed() {
     });
     assert_eq!(
         confirm(&mut manager, peer, 1),
-        ImportRollbackTeardown::SessionPresent {
+        ImportRollbackTeardown::StagingPresent {
             peer,
             requested_session_id: 1,
-            session_id: 7,
             families: empty_slot(),
         }
     );
@@ -400,16 +397,21 @@ fn live_registration_with_a_leftover_row_stays_session_present() {
     );
 }
 
-/// A paced selection release fences the read behind the messages already in
-/// `release_primary_reads`; it is not answered from the release's frozen
-/// projection and only replies once the release completes.
+/// A staged replacement present at the read's FIFO position stays a refusal
+/// even though a later `PeerDown` removes it while the release is ending. The
+/// bounded verdict is captured at admission and never re-read.
 #[tokio::test(start_paused = true)]
-async fn paced_selection_release_fences_the_confirmation() {
+async fn selection_release_captures_the_verdict_at_the_primary_position() {
     let (tx, rx) = mpsc::channel(4);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let peer = peer_v4(peer_addr(6));
+    manager.handle_update(RibUpdate::SetPeerPolicyContext {
+        peer,
+        session_id: 99,
+        peer_group: Some("replacement".into()),
+    });
     manager.release_readiness_count = Some(0);
     manager.set_owed_release_open((Afi::Ipv4, Safi::Unicast), true);
-    let peer = peer_v4(peer_addr(6));
     let (reply, mut response) = oneshot::channel();
     tx.try_send(RibUpdate::ConfirmImportRollbackTeardown {
         peer,
@@ -417,20 +419,82 @@ async fn paced_selection_release_fences_the_confirmation() {
         reply,
     })
     .unwrap();
-    assert!(manager.drain_ready_updates().await);
-    assert_eq!(manager.release_primary_reads.len(), 1);
+    let mut captured = None;
+    for _ in 0..4 {
+        manager.drain_ready_updates().await;
+        if let Ok(verdict) = response.try_recv() {
+            captured = Some(verdict);
+            break;
+        }
+    }
     assert!(
-        response.try_recv().is_err(),
-        "a fenced confirmation must not answer before the release completes"
+        manager.release_primary_reads.is_empty(),
+        "the position-sensitive read must be captured, not parked"
+    );
+    assert_eq!(
+        captured,
+        Some(ImportRollbackTeardown::StagingPresent {
+            peer,
+            requested_session_id: 1,
+            families: empty_slot(),
+        })
+    );
+
+    // Mutations are not fenced by the release: this later `PeerDown` passes
+    // while the read would still be deferred, and removes the staged context.
+    tx.try_send(RibUpdate::PeerDown {
+        peer,
+        session_id: 99,
+    })
+    .unwrap();
+    assert!(manager.drain_ready_updates().await);
+    assert!(
+        manager.pending_peer_policy_context.is_empty(),
+        "the later PeerDown must actually remove the staged context"
     );
     manager.release_readiness_count = None;
     manager.set_owed_release_open((Afi::Ipv4, Safi::Unicast), false);
-    assert!(manager.serve_released_read());
+    while manager.serve_released_read() {}
+    assert!(
+        response.try_recv().is_err(),
+        "the captured verdict must not be replaced or re-sent"
+    );
+}
+
+/// When earlier primary work is already parked for the release, the read is
+/// not at an attestable position and fails closed instead of guessing.
+#[tokio::test(start_paused = true)]
+async fn selection_release_fails_closed_behind_held_primary_work() {
+    let (tx, rx) = mpsc::channel(4);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    manager.release_readiness_count = Some(0);
+    manager.set_owed_release_open((Afi::Ipv4, Safi::Unicast), true);
+    // A read the release actually fences, parked ahead of the confirmation.
+    let (held_reply, _held_response) = oneshot::channel();
+    tx.try_send(RibUpdate::QueryBmpLocRibStats { reply: held_reply })
+        .unwrap();
+    let peer = peer_v4(peer_addr(8));
+    let (reply, mut response) = oneshot::channel();
+    tx.try_send(RibUpdate::ConfirmImportRollbackTeardown {
+        peer,
+        session_id: 1,
+        reply,
+    })
+    .unwrap();
+    // Admission may first read the pair ahead into the parked window; drain
+    // until the actor has admitted both in order.
+    for _ in 0..4 {
+        if !manager.drain_ready_updates().await {
+            break;
+        }
+    }
+    assert_eq!(manager.release_primary_reads.len(), 1);
     assert_eq!(
         response.try_recv().unwrap(),
-        ImportRollbackTeardown::Confirmed {
+        ImportRollbackTeardown::Unconfirmed {
             peer,
-            session_id: 1,
+            requested_session_id: 1,
+            families: empty_slot(),
         }
     );
 }

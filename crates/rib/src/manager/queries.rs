@@ -4362,71 +4362,79 @@ impl RibManager {
     /// counters; never scans routes and keeps no teardown history. The
     /// caller's ordered transport proof is what turns
     /// [`ImportRollbackTeardown::Confirmed`] into a teardown proof — the RIB
-    /// only attests the state at this primary-FIFO position.
-    pub(super) fn handle_confirm_import_rollback_teardown(
-        &mut self,
+    /// only attests the state at this primary-FIFO position. The observer is
+    /// pure so `handle_update` can capture it at admission and deliver the
+    /// captured verdict later without re-reading mutated state.
+    pub(super) fn import_rollback_teardown(
+        &self,
         peer: PeerId,
         session_id: u64,
-        reply: tokio::sync::oneshot::Sender<ImportRollbackTeardown>,
-    ) {
-        let families = self
-            .ribs
-            .get(&peer)
-            .map_or([0; 7], crate::adj_rib_in::AdjRibIn::family_table_lengths);
+    ) -> ImportRollbackTeardown {
+        let families = self.peer_family_lengths(peer);
         // The canonical owner is the outbound registration or the newest live
         // record. A session that staged its pre-`PeerUp` context but has not
         // registered yet still owns the peer's next state, and a reconnect
         // must not read as the old session being gone.
-        let owner = self
-            .current_session_id(peer)
-            .or_else(|| self.staged_peer_session_sample(peer));
-        let verdict = match owner {
-            Some(owner) => ImportRollbackTeardown::SessionPresent {
+        if let Some(owner) = self.current_session_id(peer) {
+            return ImportRollbackTeardown::SessionPresent {
                 peer,
                 requested_session_id: session_id,
                 session_id: owner,
                 families,
-            },
-            None if families != [0; 7] => ImportRollbackTeardown::RowsRemain {
+            };
+        }
+        if self.staged_peer_session_present(peer) {
+            return ImportRollbackTeardown::StagingPresent {
                 peer,
                 requested_session_id: session_id,
                 families,
-            },
-            None => ImportRollbackTeardown::Confirmed { peer, session_id },
-        };
-        let _ = reply.send(verdict);
+            };
+        }
+        if families != [0; 7] {
+            return ImportRollbackTeardown::RowsRemain {
+                peer,
+                requested_session_id: session_id,
+                families,
+            };
+        }
+        ImportRollbackTeardown::Confirmed { peer, session_id }
     }
 
-    /// A representative session id with registration context staged before
-    /// its `PeerUp`. Any staged id refuses a clean read, so presence is
-    /// enough and no newest id is computed. Each staging map is grouped by
-    /// peer: the proof costs eight keyed outer probes, at most eight `O(1)`
-    /// sample reads (one per table that has staged context for this peer),
-    /// and the seven Adj-RIB-In length counters — constant in unrelated peers
-    /// and in the number of ids staged for this peer. It never visits another
-    /// peer's staging or any route.
-    fn staged_peer_session_sample(&self, peer: PeerId) -> Option<u64> {
-        [
-            self.pending_peer_export_context
-                .representative_peer_session(peer),
-            self.pending_peer_withheld_families
-                .representative_peer_session(peer),
-            self.pending_peer_rs_control
-                .representative_peer_session(peer),
-            self.pending_peer_export_encoders
-                .representative_peer_session(peer),
-            self.pending_peer_export_counters
-                .representative_peer_session(peer),
-            self.pending_peer_gr_context
-                .representative_peer_session(peer),
-            self.pending_peer_source_context
-                .representative_peer_session(peer),
-            self.pending_peer_policy_context
-                .representative_peer_session(peer),
-        ]
-        .into_iter()
-        .flatten()
-        .next()
+    /// Fail closed when earlier primary work is still held for paced work:
+    /// the message's FIFO position cannot be attested, so its state is not
+    /// read and the caller keeps its safety stop.
+    pub(super) fn import_rollback_teardown_unconfirmed(
+        &self,
+        peer: PeerId,
+        session_id: u64,
+    ) -> ImportRollbackTeardown {
+        ImportRollbackTeardown::Unconfirmed {
+            peer,
+            requested_session_id: session_id,
+            families: self.peer_family_lengths(peer),
+        }
+    }
+
+    /// The peer's live Adj-RIB-In lengths in GR retention's family order.
+    pub(super) fn peer_family_lengths(&self, peer: PeerId) -> [usize; 7] {
+        self.ribs
+            .get(&peer)
+            .map_or([0; 7], crate::adj_rib_in::AdjRibIn::family_table_lengths)
+    }
+
+    /// Whether any session has registration context staged before its
+    /// `PeerUp`. Each staging map is grouped by peer, so this is eight keyed
+    /// outer probes with an early exit: constant in unrelated peers and in
+    /// the number of ids staged for this peer, and never a representative id.
+    fn staged_peer_session_present(&self, peer: PeerId) -> bool {
+        self.pending_peer_export_context.contains_peer(peer)
+            || self.pending_peer_withheld_families.contains_peer(peer)
+            || self.pending_peer_rs_control.contains_peer(peer)
+            || self.pending_peer_export_encoders.contains_peer(peer)
+            || self.pending_peer_export_counters.contains_peer(peer)
+            || self.pending_peer_gr_context.contains_peer(peer)
+            || self.pending_peer_source_context.contains_peer(peer)
+            || self.pending_peer_policy_context.contains_peer(peer)
     }
 
     /// ADR-0142: the peer's retained stale routes and its earliest GR or

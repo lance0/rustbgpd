@@ -2537,18 +2537,30 @@ pub enum ImportRollbackTeardown {
         /// The original session id the state was read for.
         session_id: u64,
     },
-    /// A live, deferred or staged session owns the peer: the original
-    /// session still present, or a replacement — possibly with zero rows.
-    /// Never treat it as the original being gone.
+    /// A live or deferred session owns the peer: the original session still
+    /// present, or a replacement — possibly with zero rows. Never treat it as
+    /// the original being gone. `session_id` is the observed owner's actual
+    /// id.
     SessionPresent {
         /// The peer whose state was read.
         peer: PeerId,
         /// The exact id the caller asked about.
         requested_session_id: u64,
-        /// The observed owner: the registered/deferred session, or else one
-        /// representative session id with staged registration context. Any
-        /// staged id refuses a clean read; this is not necessarily the newest.
+        /// The registered or deferred owner's session id.
         session_id: u64,
+        /// Live Adj-RIB-In lengths in GR retention's family-table order:
+        /// unicast, `FlowSpec`, EVPN, BGP-LS, VPN, labeled-unicast, RTC.
+        families: [usize; 7],
+    },
+    /// One or more session ids have registration context staged before their
+    /// `PeerUp` (any id refuses; no representative id is selected). No live
+    /// or deferred registration owns the peer. Never treat it as the original
+    /// being gone.
+    StagingPresent {
+        /// The peer whose state was read.
+        peer: PeerId,
+        /// The exact id the caller asked about.
+        requested_session_id: u64,
         /// Live Adj-RIB-In lengths in GR retention's family-table order:
         /// unicast, `FlowSpec`, EVPN, BGP-LS, VPN, labeled-unicast, RTC.
         families: [usize; 7],
@@ -2556,6 +2568,18 @@ pub enum ImportRollbackTeardown {
     /// No session owns the peer, but rows remain in its Adj-RIB-In families
     /// (for example GR or LLGR retention, or an otherwise non-stale row).
     RowsRemain {
+        /// The peer whose state was read.
+        peer: PeerId,
+        /// The exact id the caller asked about.
+        requested_session_id: u64,
+        /// Live Adj-RIB-In lengths in GR retention's family-table order:
+        /// unicast, `FlowSpec`, EVPN, BGP-LS, VPN, labeled-unicast, RTC.
+        families: [usize; 7],
+    },
+    /// The read was admitted while earlier primary work was still held for
+    /// paced work, so the RIB cannot attest this message's FIFO position.
+    /// Never a confirmation; the caller keeps its safety stop.
+    Unconfirmed {
         /// The peer whose state was read.
         peer: PeerId,
         /// The exact id the caller asked about.
@@ -3724,7 +3748,12 @@ pub enum RibUpdate {
     /// [`ImportRollbackTeardown::SessionPresent`] even with zero rows, so a
     /// reconnect never reads as the old session being gone. During paced work
     /// the message is a read that must not overtake an earlier lifecycle or
-    /// data message; the ready/`/readyz` fast lane cannot answer it.
+    /// data message; the ready/`/readyz` fast lane cannot answer it. If a
+    /// selection release has already parked earlier primary work, the read
+    /// fails closed with [`ImportRollbackTeardown::Unconfirmed`]; otherwise
+    /// its bounded observation is captured at admission and never re-read
+    /// after later mutations, so a later state change cannot turn a refusal
+    /// into a confirmation.
     ConfirmImportRollbackTeardown {
         /// The peer whose Adj-RIB-In is checked.
         peer: PeerId,
