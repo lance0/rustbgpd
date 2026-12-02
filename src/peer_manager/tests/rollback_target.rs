@@ -171,7 +171,7 @@ async fn disabled_notification_replacement_requires_both_restored_chains() {
     for (change_import, change_export) in [(false, false), (true, false), (false, true)] {
         let mut mgr = test_peer_manager();
         let (rib, rx) = mpsc::channel(32);
-        let manager = tokio::spawn(
+        let rib_task = tokio::spawn(
             rustbgpd_rib::RibManager::new(rx, mpsc::channel(1).1, None, None, mgr.metrics.clone())
                 .run(),
         );
@@ -201,6 +201,6 @@ async fn disabled_notification_replacement_requires_both_restored_chains() {
             !change_import && !change_export,
         )
         .await;
-        manager.abort();
+        rib_task.abort();
     }
 }

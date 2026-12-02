@@ -153,9 +153,9 @@ async fn preregistration_preserves_the_registered_siblings_export_restore() {
             Some(11)
         );
     });
-    tokio::time::timeout(Duration::from_secs(10), async {
+    Box::pin(tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(compensate, registration);
-    })
+    }))
     .await
     .expect("registration and restore both finish");
     mgr.rib_tx = rib.clone();
