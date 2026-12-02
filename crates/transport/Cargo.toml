@@ -33,6 +33,8 @@ zeroize.workspace = true
 tikv-jemalloc-ctl = { workspace = true, optional = true }
 
 [features]
+# Connect a scripted session's actual RIB lifecycle sends to its test handle.
+test-support = []
 # Exposes the real outbound export encoder plus inbound attribute helpers to
 # the `fanout` and `inbound_attrs` microbenches. Off by default — nothing is
 # reachable outside the crate in a normal build.

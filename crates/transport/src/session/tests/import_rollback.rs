@@ -1,0 +1,272 @@
+use super::*;
+use crate::ImportRollbackTeardown;
+use crate::import_rollback::OrderedRead;
+use rustbgpd_rib::ImportRollbackTeardown as Observation;
+use tokio::time::Instant as Deadline;
+
+const ID: u64 = 71;
+
+async fn register(session: &mut PeerSession) {
+    session
+        .execute_actions(vec![Action::SessionEstablished(Box::new(
+            negotiated_session(65002, false),
+        ))])
+        .await;
+}
+
+async fn captured() -> (
+    PeerSession,
+    mpsc::Receiver<RibUpdate>,
+    ImportRollbackTeardown,
+) {
+    let (mut session, mut rx) = make_test_session_with_metrics_and_identity(
+        BgpMetrics::new(),
+        SessionIdentity::primary(ID),
+    );
+    register(&mut session).await;
+    let peer = session.rib_peer();
+    assert!(matches!(recv_peer_up_after_export_context(&mut rx).await,
+        RibUpdate::PeerUp { peer: p, session_id: ID, .. } if p == peer));
+    let mut epoch = session.established.rollback();
+    assert!(epoch.capture(peer, ID + 1).is_none());
+    assert!(epoch.capture(PeerId::UNASSIGNED, ID).is_none());
+    let capture = epoch.capture(peer, ID).unwrap();
+    assert!(
+        epoch.capture(peer, ID).is_none(),
+        "only one outstanding transaction"
+    );
+    drop(epoch);
+    (session, rx, capture)
+}
+
+fn deadline() -> Deadline {
+    Deadline::now() + Duration::from_secs(1)
+}
+
+fn fill(session: &PeerSession) {
+    while session
+        .rib_tx
+        .try_send(placeholder_routes_received())
+        .is_ok()
+    {}
+}
+
+fn peer_down(peer: PeerId) -> RibUpdate {
+    RibUpdate::PeerDown {
+        peer,
+        session_id: ID,
+    }
+}
+
+fn answer(update: RibUpdate, expected: PeerId, result: Observation) {
+    let RibUpdate::ConfirmImportRollbackTeardown {
+        peer,
+        session_id,
+        reply,
+    } = update
+    else {
+        panic!("expected ordered rollback read");
+    };
+    assert_eq!((peer, session_id), (expected, ID));
+    reply.send(result).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_read_cannot_pass_a_held_session_end() {
+    let (mut session, mut rx, proof) = captured().await;
+    let peer = session.rib_peer();
+    fill(&session);
+    session.send_to_rib(peer_down(peer)).unwrap();
+    // The transport hasn't run its admission arm yet, but a direct sender
+    // would now find room. Poll the read arm first to pin that interleaving.
+    while rx.try_recv().is_ok() {}
+    let confirm = proof.confirm(deadline());
+    let deliver = async {
+        let read = OrderedRead::requested(&mut session.rollback_read).await;
+        session.enqueue_rollback_read(read);
+        deliver_held_rib_messages(&mut session).await;
+        assert!(
+            matches!(rx.try_recv(), Ok(RibUpdate::PeerDown { peer: p, session_id: ID }) if p == peer),
+            "rollback read overtook the original connection's held PeerDown"
+        );
+        answer(
+            rx.try_recv().unwrap(),
+            peer,
+            Observation::Confirmed {
+                peer,
+                session_id: ID,
+            },
+        );
+    };
+    let (confirmed, ()) = tokio::join!(confirm, deliver);
+    assert!(confirmed);
+    assert!(!proof.confirm(deadline()).await, "a read cannot be retried");
+}
+
+#[tokio::test(start_paused = true)]
+async fn exited_read_follows_the_detached_route_and_terminal_message() {
+    let (mut session, mut rx, proof) = captured().await;
+    let peer = session.rib_peer();
+    fill(&session);
+    let mut held = placeholder_routes_received();
+    if let RibUpdate::RoutesReceived {
+        peer: p,
+        session_id,
+        ..
+    } = &mut held
+    {
+        *p = peer;
+        *session_id = ID;
+    }
+    session.send_to_rib(held).unwrap();
+    // Drop runs the production handoff on task exit. The manager only has
+    // its original capture; no command receiver or live session is required.
+    let (started, running) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        started.send(()).unwrap();
+        session.run().await
+    });
+    running.await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    let deliver = async {
+        let held = loop {
+            let update = rx.recv().await.unwrap();
+            if !matches!(update, RibUpdate::RoutesReceived { session_id: 0, .. }) {
+                break update;
+            }
+        };
+        assert!(
+            matches!(held, RibUpdate::RoutesReceived { peer: p, session_id: ID, .. } if p == peer)
+        );
+        let end = rx.recv().await.unwrap();
+        assert!(
+            matches!(end, RibUpdate::LateSessionEnd(end) if matches!(*end,
+            RibUpdate::PeerDown { peer: p, session_id: ID } if p == peer))
+        );
+        answer(
+            rx.recv().await.unwrap(),
+            peer,
+            Observation::Confirmed {
+                peer,
+                session_id: ID,
+            },
+        );
+    };
+    let (confirmed, ()) = tokio::join!(proof.confirm(deadline()), deliver);
+    assert!(confirmed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_then_down_revokes_even_an_already_admitted_read() {
+    let (mut session, mut rx, proof) = captured().await;
+    let peer = session.rib_peer();
+    session.send_to_rib(peer_down(peer)).unwrap();
+    let deliver = async {
+        let read = OrderedRead::requested(&mut session.rollback_read).await;
+        session.enqueue_rollback_read(read);
+        assert!(matches!(rx.try_recv(), Ok(RibUpdate::PeerDown { .. })));
+        let read = rx.try_recv().unwrap();
+        session.drive_fsm(Event::TcpConnectionConfirmed).await;
+        register(&mut session).await;
+        session.send_to_rib(peer_down(peer)).unwrap();
+        answer(
+            read,
+            peer,
+            Observation::Confirmed {
+                peer,
+                session_id: ID,
+            },
+        );
+    };
+    let (confirmed, ()) = tokio::join!(proof.confirm(deadline()), deliver);
+    assert!(!confirmed);
+    assert!(!proof.still_current());
+}
+
+#[tokio::test(start_paused = true)]
+async fn wrong_reply_owner_truncated_epoch_and_timeout_never_confirm() {
+    for wrong_session in [false, true] {
+        let (mut session, mut rx, proof) = captured().await;
+        let peer = session.rib_peer();
+        session.send_to_rib(peer_down(peer)).unwrap();
+        let deliver = async {
+            let read = OrderedRead::requested(&mut session.rollback_read).await;
+            session.enqueue_rollback_read(read);
+            assert!(matches!(rx.try_recv(), Ok(RibUpdate::PeerDown { .. })));
+            answer(
+                rx.try_recv().unwrap(),
+                peer,
+                Observation::Confirmed {
+                    peer: if wrong_session {
+                        peer
+                    } else {
+                        PeerId::UNASSIGNED
+                    },
+                    session_id: if wrong_session { ID + 1 } else { ID },
+                },
+            );
+        };
+        let (confirmed, ()) = tokio::join!(proof.confirm(deadline()), deliver);
+        assert!(!confirmed);
+    }
+
+    let (mut session, _rx, proof) = captured().await;
+    let peer = session.rib_peer();
+    fill(&session);
+    session.send_to_rib(peer_down(peer)).unwrap();
+    register(&mut session).await;
+    drop(session); // The unseen replacement PeerUp and its tail are truncated.
+    assert!(!proof.confirm(deadline()).await);
+
+    let (mut session, _rx, proof) = captured().await;
+    assert!(
+        !proof.confirm(deadline()).await,
+        "a still-open epoch cannot confirm"
+    );
+    session.send_to_rib(peer_down(session.rib_peer())).unwrap();
+    assert!(
+        OrderedRead::requested(&mut session.rollback_read)
+            .await
+            .is_none(),
+        "a timed-out request must not add work to the FIFO"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn abandoned_or_expired_read_releases_the_detached_sender() {
+    for request in [false, true] {
+        let (session, mut rx, proof) = captured().await;
+        let peer = session.rib_peer();
+        drop(proof);
+        let proof = session.established.rollback().capture(peer, ID).unwrap();
+        while session.rib_tx.capacity() > 1 {
+            session
+                .rib_tx
+                .try_send(placeholder_routes_received())
+                .unwrap();
+        }
+        drop(session); // Its own end takes the last slot, leaving no room for the read.
+        if request {
+            assert!(!proof.confirm(deadline()).await);
+        }
+        drop(proof);
+        tokio::time::timeout_at(deadline(), async {
+            let mut ended = false;
+            while let Some(update) = rx.recv().await {
+                match update {
+                    RibUpdate::RoutesReceived { .. } if !ended => {}
+                    RibUpdate::LateSessionEnd(end)
+                        if matches!(*end, RibUpdate::PeerDown { .. }) =>
+                    {
+                        ended = true;
+                    }
+                    _ => panic!("abandoned transaction submitted a rollback read"),
+                }
+            }
+            assert!(ended);
+        })
+        .await
+        .expect("detached sender outlived its transaction");
+    }
+}

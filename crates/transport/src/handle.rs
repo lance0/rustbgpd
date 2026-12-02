@@ -1552,6 +1552,7 @@ struct RibRegistrationPublication {
     registered: AtomicBool,
     /// Zero means no predecessor. Updated before starting or promoting a successor.
     supersedes: AtomicU64,
+    rollback: Mutex<crate::import_rollback::RollbackEpoch>,
 }
 
 impl RibRegistrationState {
@@ -1559,7 +1560,52 @@ impl RibRegistrationState {
         Self(Arc::new(RibRegistrationPublication {
             registered: AtomicBool::new(false),
             supersedes: AtomicU64::new(supersedes.unwrap_or(0)),
+            rollback: Mutex::default(),
         }))
+    }
+
+    fn rollback(&self) -> std::sync::MutexGuard<'_, crate::import_rollback::RollbackEpoch> {
+        self.0
+            .rollback
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Fixture for a scripted session that awaits each RIB send and has no
+    /// local backlog. Its read follows the real terminal send; it does not
+    /// simulate a parked session or a task exit with held RIB messages.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub async fn send_test_lifecycle(
+        &self,
+        rib: &mpsc::Sender<RibUpdate>,
+        update: RibUpdate,
+    ) -> Result<(), mpsc::error::SendError<()>> {
+        if matches!(&update, RibUpdate::PeerUp { .. }) {
+            self.rollback().replace(None);
+        }
+        let permit = rib.reserve().await?;
+        let mut epoch = self.rollback();
+        let read = match &update {
+            RibUpdate::PeerUp {
+                peer, session_id, ..
+            } => {
+                epoch.replace(Some((*peer, *session_id)));
+                None
+            }
+            RibUpdate::PeerDown { peer, session_id }
+            | RibUpdate::PeerGracefulRestart {
+                peer, session_id, ..
+            } => epoch.end(*peer, *session_id),
+            _ => None,
+        };
+        permit.send(update);
+        drop(epoch);
+        if let Some(read) = read {
+            let mut reserve = tokio_util::sync::PollSender::new(rib.clone());
+            tokio::spawn(async move { read.finish(&mut reserve).await });
+        }
+        Ok(())
     }
 
     fn supersedes(&self) -> Option<u64> {
@@ -1622,6 +1668,12 @@ impl EstablishedPublisher {
         })
     }
 
+    pub(crate) fn rollback(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::import_rollback::RollbackEpoch> {
+        self.0.registration.rollback()
+    }
+
     pub(crate) fn supersedes(&self) -> Option<u64> {
         self.0.registration.supersedes()
     }
@@ -1682,6 +1734,32 @@ pub struct PeerHandle {
 const COMMAND_BUFFER: usize = 8;
 
 impl PeerHandle {
+    /// Arm a single read for this actor's currently registered connection.
+    /// Capture before exposing the session to the candidate import policy.
+    /// The caller must still check it owns the original primary after the
+    /// RIB reply; transport can detect a new connection within this actor,
+    /// not the manager's replacement of the actor itself.
+    #[must_use]
+    pub fn capture_import_rollback_teardown(
+        &self,
+        peer: rustbgpd_rib::PeerId,
+        session_id: u64,
+    ) -> Option<crate::ImportRollbackTeardown> {
+        self.established
+            .registration
+            .rollback()
+            .capture(peer, session_id)
+    }
+
+    /// Attach a scripted session's lifecycle publisher to its fixture handle.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_test_rib_registration(mut self, registration: RibRegistrationState) -> Self {
+        self.established.registration = registration;
+        self
+    }
+
     async fn query_outcome<T>(
         commands: mpsc::Sender<PeerCommand>,
         deadline: Duration,

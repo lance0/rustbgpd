@@ -1319,6 +1319,15 @@ impl PeerSession {
         self.send_to_rib_then(update, OnRibAdmission::Nothing)
     }
 
+    // One ordinary FIFO admission, not a priority read. While it waits for
+    // room the session stays parked, just as for its other held messages.
+    pub(super) fn enqueue_rollback_read(&mut self, request: Option<RibUpdate>) {
+        self.rollback_read = None;
+        if let Some(request) = request {
+            let _ = self.send_to_rib(request);
+        }
+    }
+
     /// [`Self::send_to_rib`], applying `then` to transport-local state once
     /// the RIB has admitted `update`, so that state never leads the RIB.
     pub(super) fn send_to_rib_then(
@@ -1330,11 +1339,18 @@ impl PeerSession {
         // the open epoch is tracked where no emitter can miss it. A purge of
         // routes retained from an earlier connection names that session.
         match &update {
-            RibUpdate::PeerUp { peer, .. } => self.rib_epoch = Some(*peer),
-            RibUpdate::PeerDown { session_id, .. }
-            | RibUpdate::PeerGracefulRestart { session_id, .. }
-                if *session_id == self.session_identity.id =>
-            {
+            RibUpdate::PeerUp { peer, .. } => {
+                self.established.rollback().replace(None);
+                self.rollback_read = None;
+                self.rib_epoch = Some(*peer);
+            }
+            RibUpdate::PeerDown { peer, session_id }
+            | RibUpdate::PeerGracefulRestart {
+                peer, session_id, ..
+            } if *session_id == self.session_identity.id => {
+                if self.rib_epoch == Some(*peer) {
+                    self.rollback_read = self.established.rollback().end(*peer, *session_id);
+                }
                 self.rib_epoch = None;
                 // The ended epoch's routes keep their permits on the old
                 // budget; they never pace the next connection.
@@ -1528,7 +1544,14 @@ impl PeerSession {
             OnRibAdmission::ExportPolicy { reply, .. } => {
                 let _ = reply.send(Ok(()));
             }
-            OnRibAdmission::Registered => self.established.publish_registered(),
+            OnRibAdmission::Registered => {
+                self.established.publish_registered();
+                if let Some(peer) = self.rib_epoch {
+                    self.established
+                        .rollback()
+                        .replace(Some((peer, self.session_identity.id)));
+                }
+            }
             OnRibAdmission::BeginRefreshAccounting(afi, safi) => {
                 self.begin_refresh_accounting(afi, safi);
             }
@@ -1577,7 +1600,9 @@ impl PeerSession {
     /// sent as `LateSessionEnd`: the RIB discards one that arrives after a
     /// replacement registered, or that would start or end retention the
     /// session no longer owns.
-    /// The task ends when the last message is admitted or the RIB is gone.
+    /// An import rollback armed for this exact connection can request one
+    /// further read from this FIFO owner after the entire tail. Dropping the
+    /// transaction cancels that wait; otherwise delivery ends as before.
     ///
     /// A `PeerUp` still held was never admitted, so the RIB never saw that
     /// epoch and has nothing of it to close. It is dropped with the
@@ -1594,6 +1619,8 @@ impl PeerSession {
                 unseen -= 1;
             }
             self.rib_backlog.truncate(unseen);
+            self.established.rollback().replace(None);
+            self.rollback_read = None;
             self.rib_epoch = None;
             if self.rib_backlog.is_empty() {
                 self.rib_reserve = None;
@@ -1601,12 +1628,17 @@ impl PeerSession {
             }
         }
         if let Some(peer) = self.rib_epoch.take() {
+            self.rollback_read = self
+                .established
+                .rollback()
+                .end(peer, self.session_identity.id);
             let _ = self.send_to_rib(late_session_end(RibUpdate::PeerDown {
                 peer,
                 session_id: self.session_identity.id,
             }));
         }
-        if self.rib_backlog.is_empty() {
+        let rollback_read = self.rollback_read.take();
+        if self.rib_backlog.is_empty() && rollback_read.is_none() {
             return;
         }
         let backlog = std::mem::take(&mut self.rib_backlog);
@@ -1636,6 +1668,9 @@ impl PeerSession {
                 if !reserved || reserve.send_item(update).is_err() {
                     return;
                 }
+            }
+            if let Some(read) = rollback_read {
+                read.finish(&mut reserve).await;
             }
         });
     }

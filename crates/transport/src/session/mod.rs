@@ -349,6 +349,9 @@ pub(crate) struct PeerSession {
     /// emitted and whose `PeerDown` or `PeerGracefulRestart` it has not. A
     /// session dropped inside one closes it (see the `Drop` impl).
     rib_epoch: Option<PeerId>,
+    /// Transaction request released by the captured connection's end. Only
+    /// this FIFO owner (or its detached successor) may submit the read.
+    rollback_read: Option<crate::import_rollback::OrderedRead>,
     /// This session's bound on routes sent to the RIB and not yet finished
     /// there; every route-bearing message carries a permit from it. Replaced
     /// when the Established epoch ends, so routes of an earlier connection
@@ -2571,6 +2574,7 @@ impl PeerSession {
             fleet_ingest: rustbgpd_rib::ingest_budget::FleetIngest::disabled(),
             fleet_acquire: None,
             rib_epoch: None,
+            rollback_read: None,
             parked_hold_renewals: 0,
             gate_hold_admissions: 0,
             peer_label,
@@ -3346,6 +3350,7 @@ impl PeerSession {
                 outbound_admission_timer,
                 admission_progress,
                 rib_reserve,
+                rollback_read,
                 fleet_acquire,
                 ingest_budget,
                 ..
@@ -3387,6 +3392,11 @@ impl PeerSession {
                 // resume the peer input parked behind them.
                 reserved = inbound::poll_rib_reserve(rib_reserve), if rib_reserve.is_some() => {
                     self.advance_rib_backlog(reserved).await;
+                }
+
+                request = crate::import_rollback::OrderedRead::requested(rollback_read),
+                    if rollback_read.is_some() => {
+                    self.enqueue_rollback_read(request);
                 }
 
                 // The fleet-wide ingest bound has room for the held head.
@@ -3487,6 +3497,10 @@ impl PeerSession {
                     self.connect_task = None;
                     match result {
                         Ok(Ok((stream, tcp_ao_info))) => {
+                            // The actor owns a different TCP connection from
+                            // here, even if it never completes OPEN negotiation.
+                            self.established.rollback().replace(None);
+                            self.rollback_read = None;
                             self.reset_connect_failure_episode();
                             info!(peer = %self.peer_label, "TCP connected");
                             // Split the stream and spawn the writer task.
