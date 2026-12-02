@@ -287,6 +287,7 @@ struct ChangedImport {
     counters: rustbgpd_transport::NeighborCounters,
     connection: Option<rustbgpd_transport::ImportRollbackTeardown>,
     prior_refresh: bool,
+    prior_export: bool,
 }
 
 impl ChangedImport {
@@ -305,6 +306,7 @@ impl ChangedImport {
             })
             .flatten(),
             prior_refresh: peer.pending_refresh,
+            prior_export: peer.pending_export_apply,
         }
     }
 
@@ -1812,9 +1814,10 @@ impl PeerManager {
             if !import.still_owns(self, key) {
                 if let Some(managed) = self.peers.get_mut(key) {
                     managed.pending_refresh = true;
-                    if let SettledImport::Down { owed_export, .. } = import {
-                        managed.pending_export_apply |= owed_export;
-                    }
+                    managed.pending_export_apply |= match import {
+                        SettledImport::Down { owed_export, .. } => *owed_export,
+                        SettledImport::Ended(import) => import.prior_export,
+                    };
                 }
                 if !matches!(&outcome, Err(failure) if failure.kind == PolicySnapshotFailureKind::CompensationAmbiguous)
                 {
@@ -4263,6 +4266,10 @@ impl PeerManager {
             ));
             return;
         }
+        // An import refresh (or its teardown proof) cannot retire unrelated
+        // incoming export intent. Only a held, retiring owner extinguishes it.
+        let carried_export = plan.changed_import.as_ref().is_some_and(|i| i.prior_export)
+            && !self.owned_walk_holds_task_exit(&plan.peer_key);
         let managed = self
             .peers
             .get_mut(&plan.peer_key)
@@ -4271,7 +4278,7 @@ impl PeerManager {
             managed.pending_refresh = pending_refresh;
             managed.pending_export_apply = pending_export_apply;
         } else {
-            managed.pending_export_apply = false;
+            managed.pending_export_apply = carried_export;
         }
     }
 
@@ -4279,7 +4286,8 @@ impl PeerManager {
         if let Some(managed) = self.peers.get_mut(&plan.peer_key) {
             managed.pending_export_apply |=
                 !matches!(plan.export_restore, PlannedExport::Unchanged)
-                    || plan.restore_prior_pending.is_some_and(|(_, export)| export);
+                    || plan.restore_prior_pending.is_some_and(|(_, export)| export)
+                    || plan.changed_import.as_ref().is_some_and(|i| i.prior_export);
             if plan.refresh_failure.is_some() || plan.changed_import.is_some() {
                 managed.pending_refresh = true;
             }

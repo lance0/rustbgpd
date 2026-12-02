@@ -182,15 +182,40 @@ fn relay(
     (task, receipt)
 }
 
-async fn check(ending: Ending, owed: bool) {
+async fn refuse_export_in_rib(mgr: &mut PeerManager) {
+    let (tx, mut rx) = mpsc::channel(1);
+    let original = std::mem::replace(&mut mgr.rib_tx, tx);
+    let old_import = mgr.peers[&key(MEMBER)].import_policy.clone();
+    let refusal = async {
+        let Some(RibUpdate::ReplacePeerExportPolicy { reply, .. }) = rx.recv().await else {
+            panic!("expected the ordinary export apply")
+        };
+        reply
+            .send(Err(RibCommandError::internal("prior export refused")))
+            .unwrap();
+    };
+    let (attempt, ()) = tokio::join!(
+        mgr.update_runtime_policies(MEMBER, old_import, Some(deny_policy_chain())),
+        refusal
+    );
+    assert!(attempt.unwrap_err().contains("prior export refused"));
+    mgr.rib_tx = original;
+    assert!(mgr.peers[&key(MEMBER)].pending_export_apply);
+}
+
+async fn check(ending: Ending, owed: bool, owed_export: bool) {
     let (_, rib, rib_task) = manager_with_rib();
     let (tx, rx) = mpsc::channel(64);
     let mut mgr = manager_on(tx);
     let (relay, receipt) = relay(ending, rx, rib.clone());
     let mut source = ready_source(&mut mgr, owed).await;
+    if owed_export {
+        refuse_export_in_rib(&mut mgr).await;
+    }
     assert_eq!(mgr.peers[&key(MEMBER)].pending_refresh, owed);
     let commands = mgr.peers[&key(MEMBER)].handle().commands_sender();
     let old = mgr.peers[&key(MEMBER)].import_policy.clone();
+    let source_export = mgr.peers[&key(MEMBER)].export_policy.clone();
     let first = "192.0.2.1".parse().unwrap();
     let last = "192.0.2.3".parse().unwrap();
     let (before, old_ack) = gate_peer(first, ImportPolicyInstall::Restore);
@@ -203,7 +228,11 @@ async fn check(ending: Ending, owed: bool) {
             address,
             interface: None,
             import_policy: Some(candidate.clone()),
-            export_policy: None,
+            export_policy: if address == MEMBER {
+                source_export.clone()
+            } else {
+                None
+            },
         })
         .into();
     let driver = async {
@@ -257,7 +286,7 @@ async fn check(ending: Ending, owed: bool) {
     }
     assert_eq!(
         (peer.pending_refresh, peer.pending_export_apply),
-        (!exact || owed, false)
+        (!exact || owed, owed_export)
     );
     assert_eq!(
         loc_rib_count(&rib).await,
@@ -288,11 +317,12 @@ async fn ordered_end_before_and_after_the_old_acknowledgement() {
     ] {
         tokio::time::timeout(
             crate::peer_manager::RIB_BATCH_REPLY_TIMEOUT + Duration::from_secs(10),
-            check(ending, owed),
+            check(ending, owed, false),
         )
         .await
         .unwrap();
     }
+    check(Ending::LiveBeforeOld, false, true).await;
 }
 
 async fn await_open(commands: &mut mpsc::Receiver<PeerCommand>, mut open: oneshot::Receiver<()>) {
