@@ -8,6 +8,7 @@ use rustbgpd_api::peer_types::ResolvedPeerPolicy;
 use rustbgpd_rib::RibCommandError;
 use rustbgpd_transport::{ImportPolicyInstall, PeerCommandError};
 
+mod overlapping_restore;
 mod replacement;
 mod rollback_probes;
 

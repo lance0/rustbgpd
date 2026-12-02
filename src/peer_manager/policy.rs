@@ -709,6 +709,14 @@ struct RegisteredPolicyRollbackRib {
     >,
 }
 
+impl RegisteredPolicyRollbackRib {
+    fn stall_deadline(&self) -> tokio::time::Instant {
+        self.progress.borrow().map_or(self.deadline, |at| {
+            self.deadline.max(at + super::RIB_BATCH_REPLY_TIMEOUT)
+        })
+    }
+}
+
 struct PolicyRollbackFailure {
     code: RuntimeConfigPolicyFailureCode,
     detail: String,
@@ -4058,12 +4066,20 @@ impl PeerManager {
         &mut self,
         key: &PeerKey,
         import: &ChangedImport,
+        batch: Option<&RegisteredPolicyRollbackRib>,
         context: &mut PolicySnapshotContext,
     ) -> bool {
         let confirmed = if let Some(proof) = import.connection.as_ref()
             && import.still_owns(self, key)
         {
             let deadline = context.rollback.deadline();
+            // The manager does not charge its session or event service to the
+            // read. An outstanding export still has its own wall-clock limit.
+            // Its worker is the sole progress sender; once closed, only the
+            // import bound applies. Freeze the earlier limit before dispatch.
+            let deadline = batch
+                .filter(|b| b.progress.has_changed().is_ok())
+                .map_or(deadline, |b| deadline.min(b.stall_deadline()));
             self.await_with_readiness(proof.confirm(deadline), context.operator_reads)
                 .await
                 && tokio::time::Instant::now() < deadline
@@ -4091,7 +4107,7 @@ impl PeerManager {
         &mut self,
         plan: &PolicyRollbackPeerPlan,
         owes_import: bool,
-        batch_enqueued: bool,
+        batch: Option<&RegisteredPolicyRollbackRib>,
         context: &mut PolicySnapshotContext,
     ) -> bool {
         let Some(refresh_failure) = plan.refresh_failure else {
@@ -4114,7 +4130,7 @@ impl PeerManager {
             self.adopt_policies_of_held_task_exit(&plan.peer_key, import.as_ref(), export.as_ref());
             if let Some(import) = &plan.changed_import {
                 return !self
-                    .finish_ended_import(&plan.peer_key, import, context)
+                    .finish_ended_import(&plan.peer_key, import, batch, context)
                     .await;
             }
             return false;
@@ -4134,7 +4150,7 @@ impl PeerManager {
         let pending_after = if !plan.is_established && known_down {
             if let Some(import) = &plan.changed_import {
                 return !self
-                    .finish_ended_import(&plan.peer_key, import, context)
+                    .finish_ended_import(&plan.peer_key, import, batch, context)
                     .await;
             }
             unrefreshed_pending
@@ -4156,9 +4172,7 @@ impl PeerManager {
                     )
                     .await;
             }
-            if !batch_enqueued {
-                context.rollback.exclude_since(session_started);
-            }
+            context.rollback.exclude_since(session_started);
             match refreshed {
                 Ok(()) => plan
                     .restore_prior_pending
@@ -4174,7 +4188,7 @@ impl PeerManager {
                         && let Some(import) = &plan.changed_import
                     {
                         return !self
-                            .finish_ended_import(&plan.peer_key, import, context)
+                            .finish_ended_import(&plan.peer_key, import, batch, context)
                             .await;
                     }
                     failed = failure.session == super::lifecycle::SoftResetSession::Live;
@@ -4327,7 +4341,7 @@ impl PeerManager {
         }
     }
 
-    /// `batch_enqueued`: the restore task's first RIB command is queued.
+    /// A registered batch has at least its first RIB command queued.
     /// The rest of the restore is not: a member's Route Refresh can run
     /// before its own restore command, and until that command the member
     /// receives the refresh's results under the candidate export chain.
@@ -4341,30 +4355,25 @@ impl PeerManager {
         &mut self,
         plans: &[PolicyRollbackPeerPlan],
         owe_refresh: &[PeerKey],
-        batch_enqueued: bool,
+        batch: Option<&RegisteredPolicyRollbackRib>,
         context: &mut PolicySnapshotContext,
     ) -> Vec<PeerKey> {
         let mut failed = Vec::new();
         for plan in plans {
-            let refreshable = plan.export_restore.replacement().is_none() || batch_enqueued;
+            let refreshable = plan.export_restore.replacement().is_none() || batch.is_some();
             if refreshable
                 && self
                     .finish_policy_rollback_refresh(
                         plan,
                         owe_refresh.contains(&plan.peer_key),
-                        batch_enqueued,
+                        batch,
                         context,
                     )
                     .await
             {
                 failed.push(plan.peer_key.clone());
             }
-            if batch_enqueued {
-                // Do not discount time while a detached RIB batch is outstanding.
-                self.serve_owned_walk_events().await;
-            } else {
-                self.serve_walk_events(&mut context.rollback).await;
-            }
+            self.serve_walk_events(&mut context.rollback).await;
         }
         failed
     }
@@ -4547,7 +4556,9 @@ impl PeerManager {
                         // chains. A lost OLD acknowledgement took Err above.
                         if !held_before_restore
                             || !self.owned_walk_holds_task_exit(&peer_key)
-                            || !self.finish_ended_import(&peer_key, &import, context).await
+                            || !self
+                                .finish_ended_import(&peer_key, &import, None, context)
+                                .await
                         {
                             if let Some(peer) = self.peers.get_mut(&peer_key) {
                                 peer.pending_refresh = true;
@@ -4579,10 +4590,10 @@ impl PeerManager {
             }
         };
         let failed_refreshes = self
-            .finish_policy_rollback_refreshes(&plans, &owe_refresh, registered.is_some(), context)
+            .finish_policy_rollback_refreshes(&plans, &owe_refresh, registered.as_ref(), context)
             .await;
 
-        if let Some(registered) = registered {
+        if let Some(mut registered) = registered {
             // A stall detector, not a total deadline: the wait expires
             // `RIB_BATCH_REPLY_TIMEOUT` after the restore last completed a
             // RIB command, and never before the registered rollback budget.
@@ -4591,23 +4602,13 @@ impl PeerManager {
             // drop every session for a rollback that was succeeding.
             // Dropping the handle on expiry detaches the task, which still
             // owns every remaining send and reply.
-            let RegisteredPolicyRollbackRib {
-                deadline,
-                progress,
-                mut task,
-            } = registered;
-            let mut completed = progress.clone();
-            let stall_deadline = move || {
-                progress.borrow().map_or(deadline, |completed| {
-                    deadline.max(completed + super::RIB_BATCH_REPLY_TIMEOUT)
-                })
-            };
+            let mut completed = registered.progress.clone();
             let wait = async move {
                 loop {
-                    let expires = stall_deadline();
-                    match tokio::time::timeout_at(expires, &mut task).await {
+                    let expires = registered.stall_deadline();
+                    match tokio::time::timeout_at(expires, &mut registered.task).await {
                         Ok(joined) => break Ok(joined),
-                        Err(_) if stall_deadline() > expires => {}
+                        Err(_) if registered.stall_deadline() > expires => {}
                         Err(elapsed) => break Err(elapsed),
                     }
                 }
