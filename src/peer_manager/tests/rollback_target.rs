@@ -5,6 +5,9 @@ fn context() -> PolicySnapshotContext {
         forward: LazyRibBudget::default(),
         rollback: LazyRibBudget::default(),
         clean_state_window: CleanStateQueryWindow::default(),
+        down_imports: BTreeMap::new(),
+        settled_imports: Vec::new(),
+        carried_exports: Vec::new(),
         operator_reads: OperatorReadAdmission::Served,
         install: rustbgpd_transport::ImportPolicyInstall::Change,
         reset_sessions: Vec::new(),
@@ -21,6 +24,19 @@ impl PeerManager {
     ) {
         let mut context = context();
         assert!(self.begin_owned_walk());
+        self.preflight_import_transitions(
+            &targets,
+            &mut context.forward,
+            context.operator_reads,
+            Some(&mut context.down_imports),
+        )
+        .await
+        .unwrap_or_else(|error| {
+            panic!(
+                "the forward import changes did not qualify: {}",
+                error.message
+            )
+        });
         let captured = self
             .apply_resolved_policy_snapshot_authoritatively(targets, &mut context, true, &mut 0)
             .await
@@ -73,7 +89,7 @@ impl PeerManager {
             [PeerExportPolicyRestoreReceipt::NotFound { peer }]
         );
         let mut code = None;
-        self.finish_policy_rollback_rib_success(&plan, &mut code, &mut Vec::new());
+        self.finish_policy_rollback_rib_success(&plan, &mut Vec::new(), &mut code, &mut Vec::new());
         assert_eq!(
             code,
             (!exact).then_some(RuntimeConfigPolicyFailureCode::RollbackPeerGone)

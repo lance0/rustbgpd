@@ -45,11 +45,13 @@ mod outbound_owing;
 mod outbound_prefix_limits;
 mod parked_primaries;
 mod peer_lifecycle;
+mod pending_session;
 mod queries;
 mod replacement_summaries;
 use crate::PeerId;
 use crate::fast_hash::ShardedMap;
 use peer_lifecycle::{PeerUpRegistration, SessionTeardownDisposition};
+use pending_session::PendingSessionMap;
 mod route_refresh;
 mod selection_deferral;
 mod service_opportunity;
@@ -865,31 +867,31 @@ pub struct RibManager {
     evpn_feed_receipt_count: usize,
     /// Session-stamped local role staged before `PeerUp`, so the initial
     /// Adj-RIB-Out build can enforce RFC 9234 OTC egress rules.
-    pending_peer_export_context: HashMap<(PeerId, u64), Option<BgpRole>>,
+    pending_peer_export_context: PendingSessionMap<Option<BgpRole>>,
     /// Session-stamped negotiated-but-withheld families staged before
     /// `PeerUp` (`RibUpdate::SetPeerWithheldFamilies`).
-    pending_peer_withheld_families: HashMap<(PeerId, u64), Vec<crate::update::WithheldFamily>>,
+    pending_peer_withheld_families: PendingSessionMap<Vec<crate::update::WithheldFamily>>,
     /// Session-stamped RFC 7947 §2.3.2 control-community context staged
     /// before `PeerUp` (the RS-side local ASN when the session interprets
     /// route-server control communities).
-    pending_peer_rs_control: HashMap<(PeerId, u64), Option<u32>>,
+    pending_peer_rs_control: PendingSessionMap<Option<u32>>,
     /// Session-stamped exact encoder staged immediately before `PeerUp`.
     /// Keeping the handle separate from the legacy registration payload
     /// avoids making every non-transport `PeerUp` producer construct a fake
     /// wire encoder while still fencing collision losers by session id.
-    pending_peer_export_encoders: HashMap<(PeerId, u64), Arc<dyn ExactExportEncoder>>,
+    pending_peer_export_encoders: PendingSessionMap<Arc<dyn ExactExportEncoder>>,
     /// Neighbor export-policy totals staged before `PeerUp`, keyed like the
     /// encoders above.
-    pending_peer_export_counters: HashMap<(PeerId, u64), crate::update::ExportPolicyCounters>,
+    pending_peer_export_counters: PendingSessionMap<crate::update::ExportPolicyCounters>,
     /// Session-stamped peer GR capability context staged immediately before
     /// `PeerUp`, used only by the process-start RFC 4724 selection gate.
-    pending_peer_gr_context: HashMap<(PeerId, u64), PeerSelectionDeferralContext>,
+    pending_peer_gr_context: PendingSessionMap<PeerSelectionDeferralContext>,
     /// Accepted provenance awaiting its matching session registration.
-    pending_peer_source_context: HashMap<(PeerId, u64), Arc<crate::update::PeerSourceContext>>,
+    pending_peer_source_context: PendingSessionMap<Arc<crate::update::PeerSourceContext>>,
     /// Committed owner authority; history allocation remains absent in production.
     dampening_history: dampening_history::DampeningHistoryState,
     /// Policy identity awaiting its matching registration, before initial export.
-    pending_peer_policy_context: HashMap<(PeerId, u64), Option<String>>,
+    pending_peer_policy_context: PendingSessionMap<Option<String>>,
     /// Exact encoder owned by the active outbound registration. Every
     /// precommit pass captures one immutable snapshot from this handle and
     /// attaches that same snapshot to the outbound envelope.
@@ -3331,15 +3333,15 @@ impl RibManager {
             retention_owner: HashMap::new(),
             superseded_session: HashMap::new(),
             evpn_feed_receipt_count: 0,
-            pending_peer_export_context: HashMap::new(),
-            pending_peer_withheld_families: HashMap::new(),
-            pending_peer_rs_control: HashMap::new(),
-            pending_peer_export_encoders: HashMap::new(),
-            pending_peer_export_counters: HashMap::new(),
-            pending_peer_gr_context: HashMap::new(),
-            pending_peer_source_context: HashMap::new(),
+            pending_peer_export_context: PendingSessionMap::default(),
+            pending_peer_withheld_families: PendingSessionMap::default(),
+            pending_peer_rs_control: PendingSessionMap::default(),
+            pending_peer_export_encoders: PendingSessionMap::default(),
+            pending_peer_export_counters: PendingSessionMap::default(),
+            pending_peer_gr_context: PendingSessionMap::default(),
+            pending_peer_source_context: PendingSessionMap::default(),
             dampening_history: dampening_history::DampeningHistoryState::default(),
-            pending_peer_policy_context: HashMap::new(),
+            pending_peer_policy_context: PendingSessionMap::default(),
             peer_export_encoders: HashMap::new(),
             peer_unexportable: HashMap::new(),
             #[cfg(test)]
@@ -4523,6 +4525,11 @@ impl RibManager {
             | RibUpdate::QueryVpnRoutesPage { .. }
             | RibUpdate::QueryLabeledRoutes { .. }
             | RibUpdate::QueryLabeledRoutesPage { .. } => false,
+            // Everything else reads primary state. The import-rollback
+            // confirmation is handled at admission by `handle_update`: it is
+            // captured there when nothing earlier is held, and fails closed
+            // otherwise, so it never waits in `release_primary_reads` where a
+            // later mutation could change its answer.
             _ => true,
         }
     }
@@ -4641,6 +4648,17 @@ impl RibManager {
     /// through here so the post-commit query trace is consumed by the
     /// first general query dispatched, whichever path delivers it.
     fn serve_general_query(&mut self, query: RibUpdate) {
+        if matches!(
+            intake::operation(&query),
+            RibUpdate::ConfirmImportRollbackTeardown { .. }
+        ) {
+            // Ordered primary-FIFO read only: the general lane has no order
+            // against the peer's lifecycle/data stream, so an answer here
+            // cannot carry the proof the caller needs. Dropping the reply
+            // keeps the caller's safety stop.
+            debug!("dropping an import-rollback confirmation delivered on the general query lane");
+            return;
+        }
         if self.pending_clean_policy_transition.is_some() && !Self::service_read(&query) {
             self.parked_general = Some(Box::new(query));
             return;
@@ -5339,8 +5357,20 @@ impl RibManager {
                 > 0
     }
 
-    /// Probe one FIFO head at saturation. Mutations and compatible reads can
-    /// still proceed while only the legacy read buffer is full.
+    /// Whether a fenced read answers at admission and never occupies a
+    /// `release_primary_reads` slot. It still keeps earlier ordering: with
+    /// earlier reads parked it replies `Unconfirmed`. Exempting only this
+    /// operation from the release buffer capacity gate keeps it from parking
+    /// at the FIFO head and blocking later lifecycle work.
+    fn answers_at_admission(update: &RibUpdate) -> bool {
+        // Direct form only: that is the envelope `handle_update` intercepts
+        // and answers without queueing. A metered wrapper is not exempt.
+        matches!(update, RibUpdate::ConfirmImportRollbackTeardown { .. })
+    }
+
+    /// Probe one FIFO head at saturation. Mutations, compatible reads, and the
+    /// non-queueing confirmation can still proceed while only the legacy read
+    /// buffer is full.
     fn can_receive_release_primary(&mut self) -> bool {
         if self.first_group_commit_remaining == Some(0) || self.first_group_replay_due() {
             return false;
@@ -5350,10 +5380,9 @@ impl RibManager {
         }
         self.parked.peek(&mut self.rx);
         self.first_group_allows_lookahead()
-            && self
-                .parked
-                .head()
-                .is_none_or(|update| !self.release_fences_read(update))
+            && self.parked.head().is_none_or(|update| {
+                !self.release_fences_read(update) || Self::answers_at_admission(update)
+            })
     }
 
     fn admit_primary(&mut self, primary: impl Into<intake::Primary>) -> Option<RibUpdate> {
@@ -5365,7 +5394,9 @@ impl RibManager {
         self.retire_abandoned_destination_prestage();
         if self.first_group_commit_remaining == Some(0)
             || self.first_group_replay_due()
-            || (!self.release_primary_has_room() && self.release_fences_read(&primary.update))
+            || (!self.release_primary_has_room()
+                && self.release_fences_read(&primary.update)
+                && !Self::answers_at_admission(&primary.update))
         {
             self.parked.put_classified(primary);
             return None;
@@ -5690,6 +5721,29 @@ impl RibManager {
     /// summaries answered from a synchronous replacement's frozen projection.
     fn handle_update(&mut self, update: RibUpdate) {
         if self.release_fences_read(&update) {
+            if let RibUpdate::ConfirmImportRollbackTeardown {
+                peer,
+                session_id,
+                reply,
+            } = update
+            {
+                // A position-sensitive read must not wait in
+                // `release_primary_reads`: later primary work may pass the
+                // release before deferred reads are served, and it could
+                // remove the very registration or staging this answer
+                // refuses on. Capture the bounded observation here — the
+                // message is the FIFO head, so only work already parked
+                // ahead of it is missing — and send the captured verdict.
+                // If anything earlier is parked, the position cannot be
+                // attested: fail closed and never re-read later state.
+                let verdict = if self.release_primary_reads.is_empty() {
+                    self.import_rollback_teardown(peer, session_id)
+                } else {
+                    self.import_rollback_teardown_unconfirmed(peer, session_id)
+                };
+                let _ = reply.send(verdict);
+                return;
+            }
             self.release_primary_reads.push_back(update);
             return;
         }
@@ -6428,6 +6482,14 @@ impl RibManager {
             }
             RibUpdate::QueryPeerRetention { peer, reply } => {
                 let _ = reply.send(self.peer_retention(peer));
+            }
+            RibUpdate::ConfirmImportRollbackTeardown {
+                peer,
+                session_id,
+                reply,
+            } => {
+                let verdict = self.import_rollback_teardown(peer, session_id);
+                let _ = reply.send(verdict);
             }
             RibUpdate::QueryPeerRetentions { peers, reply } => {
                 let _ = reply.send(

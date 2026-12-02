@@ -2517,6 +2517,79 @@ pub struct PeerRetention {
     pub next_deadline: Option<tokio::time::Instant>,
 }
 
+/// Reply to [`RibUpdate::ConfirmImportRollbackTeardown`].
+///
+/// Read at one primary-FIFO position. The RIB attests only the state it holds
+/// there: no registration and no rows does not by itself prove that a teardown
+/// happened. The caller pairs [`Self::Confirmed`] with the ordered transport
+/// proof that the query was enqueued behind the original session's terminal
+/// messages, including any detached tail. Fixed-size: no route is copied and
+/// no table is walked beyond the seven length counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportRollbackTeardown {
+    /// At this FIFO position no live, deferred or staged session of any id
+    /// owns the peer, and every Adj-RIB-In family is empty. `peer` and
+    /// `session_id` echo the request exactly so the caller can bind the
+    /// positive result to its own capture.
+    Confirmed {
+        /// The peer whose state was read.
+        peer: PeerId,
+        /// The original session id the state was read for.
+        session_id: u64,
+    },
+    /// A live or deferred session owns the peer: the original session still
+    /// present, or a replacement — possibly with zero rows. Never treat it as
+    /// the original being gone. `session_id` is the observed owner's actual
+    /// id.
+    SessionPresent {
+        /// The peer whose state was read.
+        peer: PeerId,
+        /// The exact id the caller asked about.
+        requested_session_id: u64,
+        /// The registered or deferred owner's session id.
+        session_id: u64,
+        /// Live Adj-RIB-In lengths in GR retention's family-table order:
+        /// unicast, `FlowSpec`, EVPN, BGP-LS, VPN, labeled-unicast, RTC.
+        families: [usize; 7],
+    },
+    /// One or more session ids have registration context staged before their
+    /// `PeerUp` (any id refuses; no representative id is selected). No live
+    /// or deferred registration owns the peer. Never treat it as the original
+    /// being gone.
+    StagingPresent {
+        /// The peer whose state was read.
+        peer: PeerId,
+        /// The exact id the caller asked about.
+        requested_session_id: u64,
+        /// Live Adj-RIB-In lengths in GR retention's family-table order:
+        /// unicast, `FlowSpec`, EVPN, BGP-LS, VPN, labeled-unicast, RTC.
+        families: [usize; 7],
+    },
+    /// No session owns the peer, but rows remain in its Adj-RIB-In families
+    /// (for example GR or LLGR retention, or an otherwise non-stale row).
+    RowsRemain {
+        /// The peer whose state was read.
+        peer: PeerId,
+        /// The exact id the caller asked about.
+        requested_session_id: u64,
+        /// Live Adj-RIB-In lengths in GR retention's family-table order:
+        /// unicast, `FlowSpec`, EVPN, BGP-LS, VPN, labeled-unicast, RTC.
+        families: [usize; 7],
+    },
+    /// The read was admitted while earlier primary work was still held for
+    /// paced work, so the RIB cannot attest this message's FIFO position.
+    /// Never a confirmation; the caller keeps its safety stop.
+    Unconfirmed {
+        /// The peer whose state was read.
+        peer: PeerId,
+        /// The exact id the caller asked about.
+        requested_session_id: u64,
+        /// Live Adj-RIB-In lengths in GR retention's family-table order:
+        /// unicast, `FlowSpec`, EVPN, BGP-LS, VPN, labeled-unicast, RTC.
+        families: [usize; 7],
+    },
+}
+
 /// Helper-side retention phase of one family's stale routes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrRetentionPhase {
@@ -3661,6 +3734,33 @@ pub enum RibUpdate {
         peer: PeerId,
         /// Response channel.
         reply: oneshot::Sender<PeerRetention>,
+    },
+    /// Ordered read-only confirmation that an original session's import is
+    /// gone from one peer, across every Adj-RIB-In family.
+    ///
+    /// The peer manager sends this only on the primary lane, after the
+    /// original session's terminal messages (including the hand-off's
+    /// detached tail) were forwarded, so this message's FIFO position is the
+    /// caller's ordered proof. The RIB answers from registration/staging
+    /// state plus `AdjRibIn::family_table_lengths`; it never scans routes and
+    /// keeps no teardown record. A replacement
+    /// registered or staged before this message is
+    /// [`ImportRollbackTeardown::SessionPresent`] even with zero rows, so a
+    /// reconnect never reads as the old session being gone. During paced work
+    /// the message is a read that must not overtake an earlier lifecycle or
+    /// data message; the ready/`/readyz` fast lane cannot answer it. If a
+    /// selection release has already parked earlier primary work, the read
+    /// fails closed with [`ImportRollbackTeardown::Unconfirmed`]; otherwise
+    /// its bounded observation is captured at admission and never re-read
+    /// after later mutations, so a later state change cannot turn a refusal
+    /// into a confirmation.
+    ConfirmImportRollbackTeardown {
+        /// The peer whose Adj-RIB-In is checked.
+        peer: PeerId,
+        /// The original session's id, echoed by every reply.
+        session_id: u64,
+        /// Response channel.
+        reply: oneshot::Sender<ImportRollbackTeardown>,
     },
     /// Query: [`Self::QueryPeerRetention`] for several peers in one turn,
     /// answered in the order asked. The peer manager keeps an idle dynamic
@@ -4854,6 +4954,7 @@ impl RibUpdate {
             | Self::QueryPeerRetainedStale { .. }
             | Self::QueryPeerRetention { .. }
             | Self::QueryPeerRetentions { .. }
+            | Self::ConfirmImportRollbackTeardown { .. }
             | Self::QueryNeighborPolicyStats { .. }
             | Self::QueryPeerUpdateGroup { .. }
             | Self::QueryPeerOutboundState { .. }

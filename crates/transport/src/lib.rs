@@ -14,6 +14,7 @@ pub mod error;
 mod fast_hash;
 pub mod framing;
 pub mod handle;
+mod import_rollback;
 pub mod link;
 pub mod listener;
 pub(crate) mod session;
@@ -72,6 +73,7 @@ pub use handle::{
     SessionNotificationSender, SessionQueryOutcome, SessionRole, SessionTaskExitNotice,
     StateQueryOutcome, ValidationDelta, WarmCheckpointSessionState, session_notification_channel,
 };
+pub use import_rollback::ImportRollbackTeardown;
 pub use link::{InterfaceAddress, LinkDown, LinkDownCause, LinkSnapshot, LinkState, LinkStateFeed};
 pub use listener::{
     AcceptedConnection, BgpListener, LearnedTtlSecuritySelector, ListenerSocketOptions,

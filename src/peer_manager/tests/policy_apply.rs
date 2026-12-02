@@ -2564,27 +2564,17 @@ async fn rollback_probe_timeout_does_not_skip_the_refresh_obligation() {
     rollback.finish();
 }
 
-/// B's rollback Route Refresh is refused because the session is no longer
-/// Established. Its routes leave with its `PeerDown`, and its next session
-/// starts from the restored chain, so the rollback is exact and B carries no
-/// refresh debt.
+/// A refresh refusal is not a teardown receipt. The real RIB behind the
+/// scripted session still holds the route accepted under NEW.
 #[tokio::test(start_paused = true)]
-async fn rollback_refresh_refused_by_an_ending_session_is_exact() {
-    use super::super::policy::PolicySnapshotFailureKind;
-
+async fn rollback_refresh_refused_without_confirmed_teardown_keeps_the_obligation() {
     let script = Arc::new(WindowSessionScript {
         refresh_not_established: true,
         ..WindowSessionScript::default()
     });
     let rollback = WindowRollback::run(false, &script).await;
     rollback.assert_failed_at("export batch refused");
-    assert_eq!(
-        rollback.kind(),
-        PolicySnapshotFailureKind::FullyCompensated,
-        "an ending session leaves nothing to refresh: {}",
-        rollback.failure.message()
-    );
-    assert!(!rollback.mgr.peers[&key(rollback.b)].pending_refresh);
+    rollback.assert_obligation_kept().await;
     rollback.finish();
 }
 

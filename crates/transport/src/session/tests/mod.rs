@@ -1936,7 +1936,11 @@ fn placeholder_routes_received() -> RibUpdate {
 /// waits for channel capacity, and the parked peer input then resumes.
 async fn deliver_held_rib_messages(session: &mut PeerSession) {
     while session.rib_reserve.is_some() {
-        let reserved = super::inbound::poll_rib_reserve(&mut session.rib_reserve).await;
+        let reserved = super::inbound::poll_rib_reserve(
+            &mut session.rib_reserve,
+            session.rib_backlog.front_mut(),
+        )
+        .await;
         session.advance_rib_backlog(reserved).await;
     }
 }
@@ -2333,6 +2337,7 @@ mod fleet_ingest;
 mod forwarding_state;
 mod held_route_overtake;
 mod import_policy;
+mod import_rollback;
 mod inbound_update;
 mod ingest_budget;
 mod initial_eor_limits;
