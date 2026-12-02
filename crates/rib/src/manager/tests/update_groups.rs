@@ -15708,8 +15708,7 @@ fn replacement_readiness_services_production_interiors_before_ack_and_queued_mut
         let (reply, response) = oneshot::channel();
         let response = Arc::new(Mutex::new(response));
         // The forward batch hands residual members to the paced walk, so the
-        // per-member interiors run in a paced command, here one that admits
-        // every member.
+        // per-member interiors run in the paced commands that apply them.
         let residual = matches!(
             stage,
             "fallback_baseline" | "family_commit" | "outbound_limits"
@@ -15798,28 +15797,53 @@ fn replacement_readiness_services_production_interiors_before_ack_and_queued_mut
                     reply,
                 });
         }
-        assert!(
-            visits.load(Ordering::Relaxed) >= 2,
-            "{stage}: interior hook was not exercised"
-        );
-        assert_eq!(
-            terminals.load(Ordering::Relaxed),
-            1,
-            "{stage}: nested scope finalized early"
-        );
-        if residual {
+        let mut commands = 0;
+        loop {
+            commands += 1;
+            assert!(
+                visits.load(Ordering::Relaxed) >= 2,
+                "{stage}: interior hook was not exercised"
+            );
+            assert_eq!(
+                terminals.load(Ordering::Relaxed),
+                commands,
+                "{stage}: nested scope finalized early"
+            );
+            assert!(fleet.manager.replacement_readiness.is_none());
+            assert!(fleet.manager.pending_regroup_baseline.is_empty());
+            assert!(fleet.manager.dirty_peers.is_empty());
+            assert_eq!(fleet.manager.replacement_readiness_receipts.len(), commands);
+            assert_eq!(
+                fleet.manager.replacement_readiness_receipts[commands - 1].serviced,
+                1
+            );
+            assert_eq!(fleet.manager.loc_rib.len(), 4);
+            if !residual {
+                assert_eq!(response.lock().unwrap().try_recv().unwrap(), Ok(vec![]));
+                break;
+            }
             let outcome = paced_response.lock().unwrap().try_recv().unwrap().unwrap();
-            assert_eq!(outcome.pending, Vec::<PeerId>::new(), "{stage}");
-            assert_eq!(outcome.skipped, Vec::<PeerId>::new(), "{stage}");
-        } else {
-            assert_eq!(response.lock().unwrap().try_recv().unwrap(), Ok(vec![]));
+            assert!(outcome.skipped.is_empty(), "{stage}");
+            if stage == "outbound_limits" {
+                assert_eq!(outcome.applied, 1);
+                assert_eq!(outcome.pending, fleet.members[commands..]);
+            } else {
+                assert!(outcome.pending.is_empty(), "{stage}");
+            }
+            if outcome.pending.is_empty() {
+                break;
+            }
+            let (reply, next_response) = oneshot::channel();
+            *paced_response.lock().unwrap() = next_response;
+            visits.store(0, Ordering::Relaxed);
+            fleet
+                .manager
+                .handle_update(RibUpdate::ApplyPacedExportPolicies {
+                    replacements: batch_replacements(&outcome.pending, &next),
+                    cost: outcome.cost,
+                    reply,
+                });
         }
-        assert!(fleet.manager.replacement_readiness.is_none());
-        assert!(fleet.manager.pending_regroup_baseline.is_empty());
-        assert!(fleet.manager.dirty_peers.is_empty());
-        assert_eq!(fleet.manager.replacement_readiness_receipts.len(), 1);
-        assert_eq!(fleet.manager.replacement_readiness_receipts[0].serviced, 1);
-        assert_eq!(fleet.manager.loc_rib.len(), 4);
         if stage == "outbound_limits" {
             for peer in &fleet.members {
                 let rib_out = &fleet.manager.adj_ribs_out[peer];
