@@ -5,6 +5,7 @@ use super::super::collision::{peer_update, read_bgp_message, send_bgp_message};
 use super::*;
 use crate::peer_manager::policy::PolicySnapshotFailureKind;
 use rustbgpd_api::peer_types::ResolvedPeerPolicy;
+use rustbgpd_rib::RibCommandError;
 use rustbgpd_transport::{ImportPolicyInstall, PeerCommandError};
 
 mod replacement;

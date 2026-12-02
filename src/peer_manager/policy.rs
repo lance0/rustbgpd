@@ -4268,18 +4268,19 @@ impl PeerManager {
         }
         // An import refresh (or its teardown proof) cannot retire unrelated
         // incoming export intent. Only a held, retiring owner extinguishes it.
-        let carried_export = plan.changed_import.as_ref().is_some_and(|i| i.prior_export)
-            && !self.owned_walk_holds_task_exit(&plan.peer_key);
+        let retiring = self.owned_walk_holds_task_exit(&plan.peer_key);
         let managed = self
             .peers
             .get_mut(&plan.peer_key)
             .expect("the restored session owns the neighbor");
-        if let Some((pending_refresh, pending_export_apply)) = plan.restore_prior_pending {
-            managed.pending_refresh = pending_refresh;
-            managed.pending_export_apply = pending_export_apply;
-        } else {
-            managed.pending_export_apply = carried_export;
-        }
+        let carried_export =
+            if let Some((pending_refresh, prior_export)) = plan.restore_prior_pending {
+                managed.pending_refresh = pending_refresh;
+                prior_export
+            } else {
+                plan.changed_import.as_ref().is_some_and(|i| i.prior_export)
+            };
+        managed.pending_export_apply = carried_export && !retiring;
     }
 
     fn retain_policy_rollback_rib_intent(&mut self, plan: &PolicyRollbackPeerPlan) {

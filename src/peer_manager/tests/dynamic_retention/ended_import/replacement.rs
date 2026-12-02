@@ -22,6 +22,7 @@ fn idle_primary(
     mgr: &mut PeerManager,
     addr: IpAddr,
     mut refuse_export: bool,
+    dynamic: bool,
 ) -> (oneshot::Sender<()>, oneshot::Receiver<()>, u64) {
     let (go, end) = oneshot::channel();
     let (reported, notice) = oneshot::channel();
@@ -49,7 +50,14 @@ fn idle_primary(
         reported.send(()).unwrap();
         result
     });
-    let id = install(mgr, addr, PeerHandle::from_parts(tx, task));
+    let handle = PeerHandle::from_parts(tx, task);
+    let id = if dynamic {
+        let id = mgr.allocate_session_id();
+        insert_test_dynamic_managed_peer(mgr, addr, id, handle, true, addr, 32, "ix-members");
+        id
+    } else {
+        install(mgr, addr, handle)
+    };
     init.send(SessionTaskExitNotice::new(
         Some(mgr.session_notify_tx.clone()),
         SessionIdentity::primary(id),
@@ -154,7 +162,7 @@ async fn check_loss(loss: Loss, owed_export: bool) {
     );
     let (gated, remainder_restore) = gate_peer(remainder, ImportPolicyInstall::Restore);
     let remainder_id = install(&mut mgr, remainder, gated);
-    let (end, ended, original) = idle_primary(&mut mgr, source, owed_export);
+    let (end, ended, original) = idle_primary(&mut mgr, source, owed_export, false);
     let (gated, forward) = gate_peer(refusing, ImportPolicyInstall::Change);
     install(&mut mgr, refusing, gated);
     arm_prior_export(&mut mgr, source, owed_export).await;
@@ -254,4 +262,52 @@ async fn import_only_replacement_before_restore_during_restore_or_during_second_
             .await
             .unwrap_or_else(|_| panic!("{loss:?}: rollback did not finish"));
     }
+}
+
+#[tokio::test]
+async fn held_dynamic_exit_after_old_does_not_transfer_retired_export_retry() {
+    let (mut mgr, _rib, rib_task) = manager_with_rib();
+    let (end, ended, original) = idle_primary(&mut mgr, MEMBER, true, true);
+    arm_prior_export(&mut mgr, MEMBER, true).await;
+    let sibling = "127.0.0.1".parse().unwrap();
+    let refusing = "192.0.2.3".parse().unwrap();
+    let (peer, after_old) = gate_peer(sibling, ImportPolicyInstall::Restore);
+    install(&mut mgr, sibling, peer);
+    let (peer, forward) = gate_peer(refusing, ImportPolicyInstall::Change);
+    install(&mut mgr, refusing, peer);
+    let targets = [sibling, MEMBER, refusing]
+        .map(|address| ResolvedPeerPolicy {
+            address,
+            interface: None,
+            import_policy: Some(deny_policy_chain()),
+            export_policy: None,
+        })
+        .into();
+    let driver = async {
+        forward.await.unwrap().send(()).unwrap();
+        let release = after_old.await.unwrap();
+        end.send(()).unwrap();
+        ended.await.unwrap();
+        release.send(()).unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        mgr.apply_resolved_policy_snapshot_classified(targets, true),
+        driver
+    );
+    let failure = result.unwrap_err();
+    assert_eq!(
+        failure.kind,
+        PolicySnapshotFailureKind::FullyCompensated,
+        "{}",
+        failure.message()
+    );
+    wait_until_member_leaves(&mut mgr).await;
+    let _next = accept(&mut mgr).await;
+    let next = &mgr.peers[&key(MEMBER)];
+    assert_ne!(next.session_id(), original);
+    assert!(
+        !next.pending_export_apply,
+        "new admission inherited retired export intent"
+    );
+    rib_task.abort();
 }
