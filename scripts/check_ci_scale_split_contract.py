@@ -86,6 +86,8 @@ CORE_TESTS_COMMANDS = (
     "cargo test --locked --workspace --no-run --message-format=json-render-diagnostics",
     'python3 scripts/check_ci_test_shards.py check "$RUNNER_TEMP/workspace-tests.jsonl"',
     'cargo test --locked --workspace "${selectors[@]}"',
+    'filters=$(python3 scripts/check_ci_test_shards.py libtest-args "$SHARD")',
+    'cargo test --locked --workspace --lib -- "${filters[@]}"',
     "cargo test --locked --workspace --doc",
     "cargo doc --locked --workspace --lib --bin rustbgpd --bin rbgp --no-deps --document-private-items",
 )
