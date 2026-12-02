@@ -295,9 +295,25 @@ async fn ordered_end_before_and_after_the_old_acknowledgement() {
     }
 }
 
+async fn await_open(commands: &mut mpsc::Receiver<PeerCommand>, mut open: oneshot::Receiver<()>) {
+    loop {
+        tokio::select! {
+            Ok(()) = &mut open => return,
+            Some(cmd) = commands.recv() => match cmd {
+                PeerCommand::QueryState { reply } => { let _ = reply.send(policy_test_peer_state(MEMBER, SessionState::Idle)); }
+                PeerCommand::UpdateExportPolicy { reply, .. } => {
+                    let _ = reply.send(Err(PeerCommandError::CommandFailed("prior export refused".into())));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 async fn supervised_source(
     mgr: &mut PeerManager,
     events: mpsc::Sender<RibUpdate>,
+    owed_export: bool,
 ) -> (
     oneshot::Sender<()>,
     oneshot::Receiver<()>,
@@ -309,6 +325,7 @@ async fn supervised_source(
     let (init, publisher) = oneshot::channel::<(PeerId, RibRegistrationState)>();
     let (end, ending) = oneshot::channel();
     let (ready, registered) = oneshot::channel();
+    let (open, opening) = oneshot::channel();
     let (release_task, task_released) = oneshot::channel();
     let (reported, notice_sent) = oneshot::channel();
     let (tx, mut rx) = mpsc::channel(8);
@@ -320,6 +337,7 @@ async fn supervised_source(
     let actor = tokio::spawn(async move {
         let (id, publisher) = publisher.await.unwrap();
         let (out, _outbound) = mpsc::channel(8);
+        await_open(&mut rx, opening).await;
         for msg in session(id, session_id, MEMBER_ASN, false, false, false, out) {
             publisher.send_test_lifecycle(&events, msg).await.unwrap();
         }
@@ -343,7 +361,7 @@ async fn supervised_source(
                         events.send(announce(id, session_id, [7])).await.unwrap();
                         let _ = reply.send(Ok(()));
                     }
-                    PeerCommand::SendRouteRefresh { reply, .. } => { let _ = reply.send(Ok(())); }
+                    PeerCommand::SendRouteRefresh { reply, .. } | PeerCommand::UpdateExportPolicy { reply, .. } => { let _ = reply.send(Ok(())); }
                     _ => {}
                 }
             }
@@ -379,13 +397,28 @@ async fn supervised_source(
     );
     init.send((mgr.rib_peer_of(&key(MEMBER)), publication))
         .unwrap();
+    arm_prior_export(mgr, MEMBER, owed_export).await;
+    open.send(()).unwrap();
     registered.await.unwrap();
     (end, notice_sent, release_task)
 }
 
+async fn arm_prior_export(mgr: &mut PeerManager, address: IpAddr, owed: bool) {
+    if owed {
+        let error = mgr
+            .update_runtime_policies(address, None, Some(deny_policy_chain()))
+            .await
+            .unwrap_err();
+        assert!(error.contains("prior export refused"), "{error}");
+    }
+    assert_eq!(mgr.peers[&key(address)].pending_export_apply, owed);
+}
+
 async fn supervised_restore(held_before_old: bool) {
     let (mut mgr, rib, task) = manager_with_rib();
-    let (end, notice_sent, release_task) = supervised_source(&mut mgr, rib.clone()).await;
+    let (end, notice_sent, release_task) =
+        supervised_source(&mut mgr, rib.clone(), held_before_old).await;
+    let old_export = mgr.peers[&key(MEMBER)].export_policy.clone();
     let sibling = "192.0.2.33".parse().unwrap();
     let (last, gate) = gate_peer(sibling, ImportPolicyInstall::Change);
     insert_test_managed_peer(&mut mgr, sibling, last, false);
@@ -395,7 +428,7 @@ async fn supervised_restore(held_before_old: bool) {
             address,
             interface: None,
             import_policy: Some(candidate.clone()),
-            export_policy: None,
+            export_policy: (held_before_old && address == MEMBER).then(deny_policy_chain),
         })
         .into();
     let driver = async {
@@ -429,11 +462,18 @@ async fn supervised_restore(held_before_old: bool) {
     let restored = &mgr.peers[&key(MEMBER)];
     assert!(!restored.handle().is_finished());
     assert_eq!(restored.import_policy.is_none(), held_before_old);
+    assert_eq!(restored.export_policy, old_export);
     assert_eq!(
         (restored.pending_refresh, restored.pending_export_apply),
         (!held_before_old, false)
     );
     release_task.send(()).unwrap();
+    if held_before_old {
+        // The captured export bit belonged to the retired dynamic primary.
+        // Both OLD chains were adopted; it does not survive as a successor's debt.
+        wait_until_member_leaves(&mut mgr).await;
+        assert!(!mgr.peers.contains_key(&key(MEMBER)));
+    }
     task.abort();
 }
 

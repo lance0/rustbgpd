@@ -327,14 +327,14 @@ impl ChangedImport {
 /// Later registration under OLD does not reopen a continuously-down
 /// interval. An ended connection, in contrast, must stay unrevoked.
 enum SettledImport {
-    Down(u64),
+    Down { session: u64, owed_export: bool },
     Ended(ChangedImport),
 }
 
 impl SettledImport {
     fn still_owns(&self, manager: &PeerManager, key: &PeerKey) -> bool {
         match self {
-            Self::Down(session) => manager
+            Self::Down { session, .. } => manager
                 .peers
                 .get(key)
                 .is_some_and(|peer| peer.session_id() == *session),
@@ -665,7 +665,7 @@ struct PolicyRollbackPeerPlan {
     is_established: bool,
     restore_prior_pending: Option<(bool, bool)>,
     /// Only populated after the original primary acknowledges OLD and answers down.
-    down_import: Option<bool>,
+    continuously_down: bool,
     changed_import: Option<ChangedImport>,
 }
 
@@ -1812,6 +1812,9 @@ impl PeerManager {
             if !import.still_owns(self, key) {
                 if let Some(managed) = self.peers.get_mut(key) {
                     managed.pending_refresh = true;
+                    if let SettledImport::Down { owed_export, .. } = import {
+                        managed.pending_export_apply |= owed_export;
+                    }
                 }
                 if !matches!(&outcome, Err(failure) if failure.kind == PolicySnapshotFailureKind::CompensationAmbiguous)
                 {
@@ -4086,7 +4089,7 @@ impl PeerManager {
             // primary's acknowledgement. Settlement reports the ownership loss.
             return true;
         }
-        if plan.down_import.is_some() {
+        if plan.continuously_down {
             // The post-OLD sample closed this interval. A later first
             // registration on this primary starts under OLD.
             return false;
@@ -4260,7 +4263,6 @@ impl PeerManager {
             ));
             return;
         }
-        let down_refresh = plan.down_import;
         let managed = self
             .peers
             .get_mut(&plan.peer_key)
@@ -4270,9 +4272,6 @@ impl PeerManager {
             managed.pending_export_apply = pending_export_apply;
         } else {
             managed.pending_export_apply = false;
-        }
-        if let Some(prior_refresh) = down_refresh {
-            managed.pending_refresh = prior_refresh;
         }
     }
 
@@ -4480,10 +4479,17 @@ impl PeerManager {
                                 && let Some(sample) = context.down_imports.remove(&plan.peer_key)
                                 && sample.still_matches(&self.peers[&plan.peer_key], &plan.peer_key)
                             {
-                                plan.down_import = Some(prior.pending_refresh);
+                                plan.continuously_down = true;
+                                // These are restored only by an independent
+                                // successful export settlement for this owner.
+                                plan.restore_prior_pending =
+                                    Some((prior.pending_refresh, prior.pending_export_apply));
                                 context.settled_imports.push((
                                     plan.peer_key.clone(),
-                                    SettledImport::Down(plan.session_id),
+                                    SettledImport::Down {
+                                        session: plan.session_id,
+                                        owed_export: prior.pending_export_apply,
+                                    },
                                 ));
                             }
                             plan.changed_import = prior.changed_import;
@@ -6089,7 +6095,7 @@ impl PeerManager {
                     refresh_failure: needs_refresh.then_some(refresh_failure),
                     is_established,
                     restore_prior_pending: None,
-                    down_import: None,
+                    continuously_down: false,
                     changed_import: None,
                 });
                 return Ok(());
@@ -6164,7 +6170,7 @@ impl PeerManager {
                 refresh_failure: needs_refresh.then_some(refresh_failure),
                 is_established,
                 restore_prior_pending: None,
-                down_import: None,
+                continuously_down: false,
                 changed_import: None,
             });
             return Ok(());

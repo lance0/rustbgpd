@@ -3,6 +3,7 @@ use rustbgpd_transport::{SessionIdentity, TransportError, handle::SessionTaskExi
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Loss {
+    NoReplacement,
     BeforeOld,
     DuringRemainder,
     DuringCohort,
@@ -20,6 +21,7 @@ fn install(mgr: &mut PeerManager, addr: IpAddr, handle: PeerHandle) -> u64 {
 fn idle_primary(
     mgr: &mut PeerManager,
     addr: IpAddr,
+    mut refuse_export: bool,
 ) -> (oneshot::Sender<()>, oneshot::Receiver<()>, u64) {
     let (go, end) = oneshot::channel();
     let (reported, notice) = oneshot::channel();
@@ -33,9 +35,13 @@ fn idle_primary(
                 Ok(()) = &mut end => break,
                 Some(cmd) = rx.recv() => match cmd {
                     PeerCommand::QueryState { reply } => { let _ = reply.send(policy_test_peer_state(addr, SessionState::Idle)); }
+                    PeerCommand::UpdateExportPolicy { reply, .. } if std::mem::take(&mut refuse_export) => {
+                        let _ = reply.send(Err(PeerCommandError::CommandFailed("prior export refused".into())));
+                    }
                     PeerCommand::UpdateImportPolicy { reply, .. } | PeerCommand::UpdateExportPolicy { reply, .. } => { let _ = reply.send(Ok(())); }
                     _ => {}
-                }
+                },
+                else => return Ok(()),
             }
         }
         drop(rx);
@@ -118,23 +124,10 @@ async fn check_loss(loss: Loss, owed_export: bool) {
     );
     let (gated, remainder_restore) = gate_peer(remainder, ImportPolicyInstall::Restore);
     install(&mut mgr, remainder, gated);
-    let (end, ended, original) = idle_primary(&mut mgr, source);
+    let (end, ended, original) = idle_primary(&mut mgr, source, owed_export);
     let (gated, forward) = gate_peer(refusing, ImportPolicyInstall::Change);
     install(&mut mgr, refusing, gated);
-    if owed_export {
-        mgr.apply_resolved_policy_snapshot_classified(
-            vec![ResolvedPeerPolicy {
-                address: source,
-                interface: None,
-                import_policy: None,
-                export_policy: Some(deny_policy_chain()),
-            }],
-            true,
-        )
-        .await
-        .unwrap();
-    }
-    assert_eq!(mgr.peers[&key(source)].pending_export_apply, owed_export);
+    arm_prior_export(&mut mgr, source, owed_export).await;
     let mut receivers = Vec::new();
     for (address, session_id) in [(cohort, cohort_id), (other, other_id)] {
         let (tx, rx) = mpsc::channel(8);
@@ -159,9 +152,7 @@ async fn check_loss(loss: Loss, owed_export: bool) {
             address,
             interface: None,
             import_policy: (address != other).then(deny_policy_chain),
-            export_policy: ([cohort, other].contains(&address)
-                || (address == source && owed_export))
-                .then(deny_policy_chain),
+            export_policy: [cohort, other].contains(&address).then(deny_policy_chain),
         })
         .into();
     let driver = async {
@@ -187,27 +178,30 @@ async fn check_loss(loss: Loss, owed_export: bool) {
         driver
     );
     let failure = failure.unwrap_err();
+    let replaced = loss != Loss::NoReplacement;
     assert_eq!(
         failure.kind,
-        PolicySnapshotFailureKind::CompensationAmbiguous,
+        if replaced {
+            PolicySnapshotFailureKind::CompensationAmbiguous
+        } else {
+            PolicySnapshotFailureKind::FullyCompensated
+        },
         "{loss:?}: {}",
         failure.message()
     );
-    assert_eq!(
-        failure.code.as_str(),
-        "policy_rollback_peer_gone",
-        "{loss:?}: {}",
-        failure.message()
-    );
+    if replaced {
+        assert_eq!(
+            failure.code.as_str(),
+            "policy_rollback_peer_gone",
+            "{loss:?}: {}",
+            failure.message()
+        );
+    }
     let peer = &mgr.peers[&key(source)];
-    assert_ne!(
-        peer.session_id(),
-        original,
-        "{loss:?}: the static primary was replaced"
-    );
+    assert_eq!(peer.session_id() != original, replaced);
     assert_eq!(
         (peer.pending_refresh, peer.pending_export_apply),
-        (true, owed_export),
+        (replaced, owed_export),
         "{loss:?}: an import-only loss must not arm export"
     );
     router.abort();
@@ -222,6 +216,8 @@ async fn import_only_replacement_before_restore_during_restore_or_during_second_
         (Loss::DuringCohort, false),
         (Loss::BeforeOld, true),
         (Loss::DuringRemainder, true),
+        (Loss::DuringCohort, true),
+        (Loss::NoReplacement, true),
     ] {
         tokio::time::timeout(Duration::from_secs(10), check_loss(loss, owed_export))
             .await
