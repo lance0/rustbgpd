@@ -644,6 +644,8 @@ struct PolicySnapshotContext {
     down_imports: BTreeMap<PeerKey, DownImportSample>,
     /// Recheck receipt ownership at settlement, including across rollback partitions.
     settled_imports: Vec<(PeerKey, SettledImport)>,
+    /// Dynamic owners carrying an independently settled export retry until walk release.
+    carried_exports: Vec<(PeerKey, u64)>,
     /// Whether this transaction admits the bounded operator-read lane at
     /// read-only probes, RIB waits, and acknowledged policy-step boundaries.
     /// Decided at entry, so rollback inherits its forward apply's admission. Reads
@@ -1805,6 +1807,7 @@ impl PeerManager {
             clean_state_window: CleanStateQueryWindow::default(),
             down_imports: BTreeMap::new(),
             settled_imports: Vec::new(),
+            carried_exports: Vec::new(),
             operator_reads,
             install,
             reset_sessions: Vec::new(),
@@ -1817,6 +1820,7 @@ impl PeerManager {
                 &mut context,
             )
             .await;
+        self.retire_settled_exports(&context.carried_exports);
         for (key, import) in &context.settled_imports {
             if !import.still_owns(self, key) {
                 if let Some(managed) = self.peers.get_mut(key) {
@@ -4255,9 +4259,21 @@ impl PeerManager {
                 }))
     }
 
+    fn retire_settled_exports(&mut self, carried: &[(PeerKey, u64)]) {
+        for (key, owner) in carried {
+            if self.owned_walk_holds_task_exit(key)
+                && let Some(peer) = self.peers.get_mut(key)
+                && peer.session_id() == *owner
+            {
+                peer.pending_export_apply = false;
+            }
+        }
+    }
+
     fn finish_policy_rollback_rib_success(
         &mut self,
         plan: &PolicyRollbackPeerPlan,
+        carried: &mut Vec<(PeerKey, u64)>,
         failure_code: &mut Option<RuntimeConfigPolicyFailureCode>,
         errors: &mut Vec<String>,
     ) {
@@ -4285,6 +4301,9 @@ impl PeerManager {
                 plan.changed_import.as_ref().is_some_and(|i| i.prior_export)
             };
         managed.pending_export_apply = carried_export && !retiring;
+        if managed.pending_export_apply && managed.is_dynamic && plan.changed_import.is_some() {
+            carried.push((plan.peer_key.clone(), plan.session_id));
+        }
     }
 
     fn retain_policy_rollback_rib_intent(&mut self, plan: &PolicyRollbackPeerPlan) {
@@ -4657,6 +4676,7 @@ impl PeerManager {
                                 PeerExportPolicyRestoreReceipt::Restored { .. } => {
                                     self.finish_policy_rollback_rib_success(
                                         plan,
+                                        &mut context.carried_exports,
                                         &mut failure_code,
                                         &mut errors,
                                     );
@@ -4673,6 +4693,7 @@ impl PeerManager {
                                     );
                                     self.finish_policy_rollback_rib_success(
                                         plan,
+                                        &mut context.carried_exports,
                                         &mut failure_code,
                                         &mut errors,
                                     );
@@ -4708,7 +4729,12 @@ impl PeerManager {
             if duplicate && matches!(plan.export_restore, PlannedExport::BeforeRegistration) {
                 self.retain_policy_rollback_rib_intent(plan);
             } else {
-                self.finish_policy_rollback_rib_success(plan, &mut failure_code, &mut errors);
+                self.finish_policy_rollback_rib_success(
+                    plan,
+                    &mut context.carried_exports,
+                    &mut failure_code,
+                    &mut errors,
+                );
             }
         }
 

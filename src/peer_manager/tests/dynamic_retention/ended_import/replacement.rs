@@ -7,6 +7,7 @@ enum Loss {
     BeforeOld,
     DuringRemainder,
     DuringCohort,
+    DynamicDuringCohort,
 }
 
 /// Keep IDs reserved for the scripted actors, like the production registrar:
@@ -151,7 +152,8 @@ async fn register(
 
 async fn check_loss(loss: Loss, owed_export: bool) {
     let (mut mgr, rib, rib_task) = manager_with_rib();
-    let addresses = [1, 2, 3, 4, 5].map(|last| IpAddr::V4(Ipv4Addr::new(127, 0, 1, last)));
+    let dynamic = loss == Loss::DynamicDuringCohort;
+    let addresses = [1, 2, 3, 9, 10].map(|last| IpAddr::V4(Ipv4Addr::new(127, 0, 0, last)));
     let [cohort, other, remainder, source, refusing] = addresses;
     let (gated, cohort_restore) = gate_peer(cohort, ImportPolicyInstall::Restore);
     let cohort_id = install(&mut mgr, cohort, gated);
@@ -162,7 +164,7 @@ async fn check_loss(loss: Loss, owed_export: bool) {
     );
     let (gated, remainder_restore) = gate_peer(remainder, ImportPolicyInstall::Restore);
     let remainder_id = install(&mut mgr, remainder, gated);
-    let (end, ended, original) = idle_primary(&mut mgr, source, owed_export, false);
+    let (end, ended, original) = idle_primary(&mut mgr, source, owed_export, dynamic);
     let (gated, forward) = gate_peer(refusing, ImportPolicyInstall::Change);
     install(&mut mgr, refusing, gated);
     arm_prior_export(&mut mgr, source, owed_export).await;
@@ -197,7 +199,7 @@ async fn check_loss(loss: Loss, owed_export: bool) {
         release(
             cohort_restore.await.unwrap(),
             &mut exit,
-            loss == Loss::DuringCohort,
+            matches!(loss, Loss::DuringCohort | Loss::DynamicDuringCohort),
         )
         .await;
     };
@@ -206,7 +208,7 @@ async fn check_loss(loss: Loss, owed_export: bool) {
         driver
     );
     let failure = failure.unwrap_err();
-    let replaced = loss != Loss::NoReplacement;
+    let replaced = !matches!(loss, Loss::NoReplacement | Loss::DynamicDuringCohort);
     assert_eq!(
         failure.kind,
         if replaced {
@@ -229,9 +231,24 @@ async fn check_loss(loss: Loss, owed_export: bool) {
     assert_eq!(peer.session_id() != original, replaced);
     assert_eq!(
         (peer.pending_refresh, peer.pending_export_apply),
-        (replaced, owed_export),
+        (replaced, owed_export && !dynamic),
         "{loss:?}: an import-only loss must not arm export"
     );
+    if dynamic {
+        assert_clean_readmission(&mut mgr, original).await;
+    }
+    assert_partitions(&mgr, &mut partitions, cohort, other, remainder);
+    router.abort();
+    rib_task.abort();
+}
+
+fn assert_partitions(
+    mgr: &PeerManager,
+    partitions: &mut mpsc::Receiver<Vec<PeerId>>,
+    cohort: IpAddr,
+    other: IpAddr,
+    remainder: IpAddr,
+) {
     let first = partitions.try_recv().unwrap();
     let mut second = partitions.try_recv().unwrap();
     let mut cohort_ids = [mgr.rib_peer_of(&key(cohort)), mgr.rib_peer_of(&key(other))];
@@ -243,8 +260,6 @@ async fn check_loss(loss: Loss, owed_export: bool) {
         second, cohort_ids,
         "the cohort really settled after the remainder"
     );
-    router.abort();
-    rib_task.abort();
 }
 
 #[tokio::test]
@@ -257,6 +272,7 @@ async fn import_only_replacement_before_restore_during_restore_or_during_second_
         (Loss::DuringRemainder, true),
         (Loss::DuringCohort, true),
         (Loss::NoReplacement, true),
+        (Loss::DynamicDuringCohort, true),
     ] {
         tokio::time::timeout(Duration::from_secs(10), check_loss(loss, owed_export))
             .await
@@ -301,13 +317,17 @@ async fn held_dynamic_exit_after_old_does_not_transfer_retired_export_retry() {
         "{}",
         failure.message()
     );
-    wait_until_member_leaves(&mut mgr).await;
-    let _next = accept(&mut mgr).await;
+    assert_clean_readmission(&mut mgr, original).await;
+    rib_task.abort();
+}
+
+async fn assert_clean_readmission(mgr: &mut PeerManager, original: u64) {
+    wait_until_member_leaves(mgr).await;
+    let _next = accept(mgr).await;
     let next = &mgr.peers[&key(MEMBER)];
     assert_ne!(next.session_id(), original);
     assert!(
         !next.pending_export_apply,
         "new admission inherited retired export intent"
     );
-    rib_task.abort();
 }
