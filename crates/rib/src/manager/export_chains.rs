@@ -28,6 +28,11 @@ pub(super) struct ExportChains {
 }
 
 impl ExportChains {
+    #[cfg(test)]
+    pub(super) fn fleet_projection_shape(&self) -> (usize, usize) {
+        (self.peers.len(), self.peers.capacity())
+    }
+
     /// Install the global fallback and publish the first roster.
     pub(super) fn new(global: Option<PolicyChain>) -> Self {
         let mut chains = Self {
@@ -126,9 +131,13 @@ impl ExportChains {
     /// Publish the projection if any mutation happened since the last
     /// publication. Returns whether it published.
     pub(super) fn publish_if_changed(&mut self) -> bool {
+        #[cfg(test)]
+        super::grouped_move_work::count("roster publication attempts", 1);
         if self.version == self.published {
             return false;
         }
+        #[cfg(test)]
+        super::grouped_move_work::count("roster material versions", 1);
         let (peers, global) = self.projection();
         self.publisher.publish(peers, global);
         self.published = self.version;
@@ -143,11 +152,19 @@ impl ExportChains {
         Vec<ExportRosterPeer>,
         Option<Arc<rustbgpd_policy::PolicyHitCounters>>,
     ) {
-        let counters = |chain: &PolicyChain| Arc::clone(chain.hit_counters());
+        let counters = |chain: &PolicyChain| {
+            #[cfg(test)]
+            super::grouped_move_work::count("roster handle clones", 1);
+            Arc::clone(chain.hit_counters())
+        };
         (
             self.peers
                 .iter()
-                .map(|(peer, chain)| (*peer, chain.as_ref().map(counters)))
+                .map(|(peer, chain)| {
+                    #[cfg(test)]
+                    super::grouped_move_work::count("roster input rows", 1);
+                    (*peer, chain.as_ref().map(counters))
+                })
                 .collect(),
             self.global.as_ref().map(counters),
         )
@@ -167,6 +184,7 @@ impl ExportChains {
             return;
         }
         let published = self.publisher.published();
+        let _oracle = super::grouped_move_work::enter("test-only roster oracle");
         let (mut peers, global) = self.projection();
         peers.sort_unstable_by_key(|(peer, _)| *peer);
         let ids = |peers: &[ExportRosterPeer]| -> Vec<(PeerId, Option<u64>)> {

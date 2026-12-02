@@ -1376,6 +1376,8 @@ impl RibManager {
         page_source_retirement: bool,
         source_batch: Option<u64>,
     ) {
+        #[cfg(test)]
+        crate::manager::slice_timing::record_work("shared_transition_member_commits", 1);
         // Every mover can leave the source control index for the retiring table.
         if self.leave_group_keeping_table(source, peer, page_source_retirement) {
             let paged = page_source_retirement

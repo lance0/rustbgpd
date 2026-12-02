@@ -238,6 +238,8 @@ impl<T> RouteSlab<T> {
                 .pop()
                 .expect("slot count matches segment lengths");
             let progress = if slot.is_some() {
+                #[cfg(test)]
+                crate::manager::grouped_move_work::count("occupied slab pops", 1);
                 RetirementProgress::Progress
             } else {
                 RetirementProgress::Boundary

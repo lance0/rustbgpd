@@ -2340,6 +2340,7 @@ fn accepting_a_shared_policy_transition_invalidates_advertised_continuations() {
     let before = manager.route_page_advertised_version;
     let (reply, _response) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: vec![crate::update::PeerExportPolicyReplacement {
             peer: peer_v4(Ipv4Addr::new(10, 0, 0, 1)),
             export_policy: None,

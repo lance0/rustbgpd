@@ -59,6 +59,8 @@ MIN_ROOT_COMMANDS = {
     (WORKFLOWS[6], None): Counter(test=1),
 }
 SCALE_COMMANDS = (
+    "cargo test --locked -p rustbgpd-rib --lib --config 'profile.test.package.rustbgpd-rib.opt-level=1' "
+    '"$test_name" -- --ignored --exact --nocapture',
     "cargo test --locked -p enhanced-route-refresh-receipt -p reloadstall -p rrharness -p rrtransport",
     "cargo clippy --locked -p rrtransport --all-targets -- -D warnings",
     "cargo run --locked -p rrtransport -- smoke",

@@ -9,6 +9,7 @@ fn prepare(
     let (reply, response) = oneshot::channel();
     (
         RibUpdate::PrepareExportPolicyDestination {
+            preparation: None,
             peer,
             export_policy: Some(policy.clone()),
             reply,

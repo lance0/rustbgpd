@@ -392,3 +392,26 @@ carried here: the session staged its peer-group policy context after
 Adj-RIB-Out was built. That defect predates this ADR and independently
 affected group-scoped export policy on every initial dump, so it belongs to
 its own change with its own regression coverage.
+
+### 2026-12-01 amendment — cost of a grouped export-policy change
+
+An authoritative policy change or rollback checks each limited mover's
+advertised routes through ordinary limit enforcement. A limited client can
+therefore need a full resync even below its configured maximum. Eligible
+unlimited movers retain the shared batch path.
+
+When every mover for a destination has a limit, the first mover may have to
+build its cold destination in one RIB turn. The last member leaving the old
+group may free its table in one turn. Other groups can wait during either
+operation. Repeated membership recounts and export-roster publication add
+fleet-wide work to the per-client route work. See the [grouped transition
+decision](0105-grouped-export-policy-transition.md) for the cost model.
+
+Summary capture during a startup hold can revisit the same family waiters
+for each affected client in each command. This adds to the time unrelated
+updates can spend queued during both apply and restore.
+
+On large tables, moving one limited client is a full-table step that can
+delay updates for all groups on the daemon. Each paced command moves at
+most one limited client. The ordinary time budget still applies to other
+clients in that command.

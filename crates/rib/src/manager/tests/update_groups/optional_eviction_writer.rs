@@ -77,6 +77,7 @@ impl Received {
 fn completed_preparation(manager: &mut RibManager, peer: PeerId, target: &PolicyChain) -> usize {
     let (reply, mut response) = oneshot::channel();
     manager.handle_update(RibUpdate::PrepareExportPolicyDestination {
+        preparation: None,
         peer,
         export_policy: Some(target.clone()),
         reply,

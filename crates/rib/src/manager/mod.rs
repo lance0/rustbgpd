@@ -59,6 +59,8 @@ mod update_groups;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::grouped_move_work;
 
 #[cfg(test)]
 use crate::ERR_REFRESH_TIMEOUT;
@@ -1309,6 +1311,8 @@ pub struct RibManager {
     /// committing cohort that resolves a different destination discards
     /// the unadopted group instead of leaking it.
     prepared_destination: Option<usize>,
+    /// Identifies a completed preparation still available to an all-deferred clean batch.
+    prepared_clean_batch: Option<std::num::NonZeroU64>,
     /// The clean-transition inventory walked unfenced after the prestage
     /// that staged `prepared_destination`; consumed (re-checked against
     /// the churned keys only) by the fenced `BuildInventory`.
@@ -1472,6 +1476,9 @@ pub struct RibManager {
     /// on host load.
     #[cfg(test)]
     paced_elapsed_for_test: Option<std::time::Duration>,
+    /// Deterministic cost of each completed recompute when measuring work per paced command.
+    #[cfg(test)]
+    paced_recompute_for_test: Option<std::time::Duration>,
     /// Closed-cohort wire-oracle preparation only. Never configured by the daemon.
     #[cfg(feature = "bench-internals")]
     bench_evpn_group_ownership: bool,
@@ -3441,6 +3448,8 @@ impl RibManager {
             paced_member_costs: None,
             #[cfg(test)]
             paced_elapsed_for_test: None,
+            #[cfg(test)]
+            paced_recompute_for_test: None,
             #[cfg(feature = "bench-internals")]
             bench_evpn_group_ownership: false,
             #[cfg(feature = "bench-internals")]
@@ -3528,6 +3537,7 @@ impl RibManager {
             post_commit_query_trace: None,
             pending_destination_prestage: None,
             prepared_destination: None,
+            prepared_clean_batch: None,
             prestaged_inventory: None,
             pending_exact_export_withdrawals: HashSet::new(),
             pending_distribute_changed: HashSet::new(),
@@ -6581,9 +6591,10 @@ impl RibManager {
                 reply,
             } => self.handle_replace_peer_export_policy(peer, export_policy, reply),
             RibUpdate::ReplacePeerExportPolicies {
+                preparation,
                 replacements,
                 reply,
-            } => self.handle_replace_peer_export_policies(replacements, reply),
+            } => self.handle_replace_peer_export_policies(preparation, replacements, reply),
             RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
                 replacements,
                 reply,
@@ -6606,12 +6617,22 @@ impl RibManager {
                 let _ = reply.send(self.apply_paced_export_policies(replacements, cost));
             }
             RibUpdate::PrepareExportPolicyDestination {
+                preparation,
                 peer,
                 export_policy,
                 reply,
-            } => self.prepare_export_policy_destination(peer, export_policy.as_ref(), reply),
-            RibUpdate::DiscardPreparedExportPolicyDestination { .. } => {
-                self.discard_prepared_export_destination();
+            } => self.prepare_export_policy_destination(
+                preparation,
+                peer,
+                export_policy.as_ref(),
+                reply,
+            ),
+            RibUpdate::DiscardPreparedExportPolicyDestination { prepared_batch, .. } => {
+                if let Some(batch) = prepared_batch {
+                    self.settle_prepared_clean_batch(batch);
+                } else {
+                    self.discard_prepared_export_destination();
+                }
             }
             RibUpdate::ReplayPeerOutbound {
                 peer,
@@ -8714,21 +8735,32 @@ impl RibManager {
                         manager.record_policy_transition_poll(kind, started.elapsed());
                         let member_count = done.member_count();
                         Self::warn_if_policy_transition_slow(&mut done, member_count);
-                        manager.finish_policy_transition_observability(
-                            RibPolicyTransitionOutcome::Committed,
-                            done.member_count(),
-                            done.elapsed(),
-                        );
+                        let deferred = std::mem::take(&mut done.deferred);
+                        let shared = member_count - deferred.len();
+                        let transition = if shared == 0 {
+                            RibPolicyTransitionOutcome::FallbackHandoff
+                        } else {
+                            RibPolicyTransitionOutcome::Committed
+                        };
+                        manager.finish_policy_transition_observability(transition, member_count, done.elapsed());
                         let batch = done.source_batch;
+                        let outcome = if deferred.is_empty() {
+                            crate::update::ExportPolicyCohortOutcome::Committed
+                        } else {
+                            let prepared_batch = done.preparation.filter(|id| shared == 0
+                                && manager.prepared_clean_batch == Some(*id)
+                                && manager.completed_memberless_optional().is_some());
+                            crate::update::ExportPolicyCohortOutcome::CommittedExcept { peers: deferred, prepared_batch }
+                        };
                         done.retire_inputs(manager);
                         let reply = done.take_reply();
                         drop(done);
                         manager.replacement_checkpoint(true);
                         if let Some(batch_id) = batch {
-                            Self::record_policy_source_batch(batch_id, 1, "committed");
+                            Self::record_policy_source_batch(batch_id, usize::from(shared != 0), if shared == 0 { "deferred" } else { "committed" });
                         }
                         if let Some(reply) = reply {
-                            terminal_reply = Some((reply, Ok(crate::update::ExportPolicyCohortOutcome::Committed)));
+                            terminal_reply = Some((reply, Ok(outcome)));
                         }
                         manager.post_commit_query_trace = Some(PostCommitQueryTrace {
                             since: std::time::Instant::now(),
@@ -8777,7 +8809,13 @@ impl RibManager {
                 } });
                 if let Some((reply, result)) = terminal_reply {
                     self.publish_export_roster();
-                    let _ = reply.send(result);
+                    if let Err(Ok(crate::update::ExportPolicyCohortOutcome::CommittedExcept {
+                        prepared_batch: Some(batch),
+                        ..
+                    })) = reply.send(result)
+                    {
+                        self.settle_prepared_clean_batch(batch);
+                    }
                 }
                 self.drain_readiness_queries(policy_transition_elapsed);
                 self.drain_general_queries_between_transition_polls();

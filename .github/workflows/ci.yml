@@ -560,6 +560,15 @@ jobs:
       - name: Install receipt-tool dependencies
         run: |
           .github/scripts/apt-install.sh --command rg ripgrep
+      - name: Check full limited-client route-work matrix
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_name='manager::tests::first_group_build::authoritative_reload::grouped_limit_work::limited_moves_match_ordinary_one_client_work_in_both_directions'
+          # Keep test-profile assertions and optimize just the RIB for the large fixtures.
+          cargo test --locked -p rustbgpd-rib --lib --config 'profile.test.package.rustbgpd-rib.opt-level=1' \
+            "$test_name" -- --ignored --exact --nocapture | tee "$RUNNER_TEMP/limited-route-work.log"
+          grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/limited-route-work.log"
       - name: Check scale harnesses and receipt classifiers
         run: |
           set -euo pipefail

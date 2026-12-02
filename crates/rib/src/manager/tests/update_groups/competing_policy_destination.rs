@@ -27,6 +27,7 @@ impl Command {
             Self::Clean => {
                 let (reply, response) = oneshot::channel();
                 manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+                    preparation: None,
                     replacements,
                     reply,
                 });
@@ -69,6 +70,7 @@ impl Command {
 fn acknowledge_founders_destination(manager: &mut RibManager, peer: PeerId) {
     let (reply, mut response) = oneshot::channel();
     manager.handle_update(RibUpdate::PrepareExportPolicyDestination {
+        preparation: None,
         peer,
         export_policy: None,
         reply,
@@ -661,6 +663,7 @@ async fn queued_distinct_policy_allows_old_policy_update_during_paced_prepare_re
     let _founder = join_overlap_founder(&mut manager, 1);
     let (reply, mut prepared) = oneshot::channel();
     manager.handle_update(RibUpdate::PrepareExportPolicyDestination {
+        preparation: None,
         peer: members[0],
         export_policy: None,
         reply,

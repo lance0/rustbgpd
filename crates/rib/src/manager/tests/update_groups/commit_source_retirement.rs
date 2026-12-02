@@ -285,6 +285,7 @@ fn retiring_source_is_unreachable_by_reads_refresh_and_departures() {
     assert!(
         manager
             .admit_primary(RibUpdate::PrepareExportPolicyDestination {
+                preparation: None,
                 peer: peers[0],
                 export_policy: Some(old.clone()),
                 reply,
@@ -397,6 +398,7 @@ fn cohort(
 ) {
     let (reply, response) = oneshot::channel();
     let update = RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
@@ -509,6 +511,7 @@ async fn policy_command_behind_the_commit_runs_after_the_source_retires() {
             Next::Prepare => {
                 let (reply, response) = oneshot::channel();
                 tx.send(RibUpdate::PrepareExportPolicyDestination {
+                    preparation: None,
                     peer: peers[0],
                     export_policy: Some(old.clone()),
                     reply,
@@ -591,6 +594,7 @@ async fn session_end_behind_the_commit_does_not_seal_the_queue_for_the_retiremen
     .unwrap();
     let (reply, prepared) = oneshot::channel();
     tx.send(RibUpdate::PrepareExportPolicyDestination {
+        preparation: None,
         peer: peers[0],
         export_policy: Some(old.clone()),
         reply,
@@ -626,6 +630,7 @@ async fn policy_commands_behind_the_commit_keep_admission_order() {
     tx.send(update).await.unwrap();
     let (reply, prepared) = oneshot::channel();
     tx.send(RibUpdate::PrepareExportPolicyDestination {
+        preparation: None,
         peer: peers[0],
         export_policy: Some(old.clone()),
         reply,
@@ -633,6 +638,7 @@ async fn policy_commands_behind_the_commit_keep_admission_order() {
     .await
     .unwrap();
     tx.send(RibUpdate::DiscardPreparedExportPolicyDestination {
+        prepared_batch: None,
         peer: peers[0],
         export_policy: Some(old.clone()),
     })
@@ -679,6 +685,7 @@ async fn intents_retained_behind_a_slot_retirement_follow_a_new_retiring_source(
     tx.send(update).await.unwrap();
     let (reply, prepared) = oneshot::channel();
     tx.send(RibUpdate::PrepareExportPolicyDestination {
+        preparation: None,
         peer: peers[0],
         export_policy: Some(old.clone()),
         reply,

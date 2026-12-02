@@ -328,6 +328,10 @@ impl RibManager {
         // A nested scope has already moved the receiver into the shared context.
         // Embedders without the new lane retain their original queue behavior.
         if self.summary_rx.is_none() || self.unicast_release_partial() {
+            #[cfg(test)]
+            if self.summary_rx.is_some() && self.unicast_release_partial() {
+                super::grouped_move_work::count("partial release capture bypass", 1);
+            }
             return self.with_export_policy_readiness(work);
         }
         self.with_export_policy_readiness(|manager| {
@@ -412,15 +416,21 @@ impl RibManager {
     }
 
     fn capture_affected_summaries(&self, peers: &HashSet<PeerId>) -> SummaryProjection {
+        #[cfg(test)]
+        let _phase = super::grouped_move_work::enter("summary capture");
         let mut neighbors = HashMap::with_capacity(peers.len());
         let mut memberships = HashMap::with_capacity(peers.len());
         let mut group_keys = HashMap::new();
         for &peer in peers {
+            #[cfg(test)]
+            super::grouped_move_work::count("summary neighbor rows", 1);
             neighbors.insert(peer, self.neighbor_rib_snapshot(peer));
             #[cfg(test)]
             self.replacement_checkpoint_at("summary_neighbor_row", false);
             #[cfg(not(test))]
             self.replacement_checkpoint(false);
+            #[cfg(test)]
+            super::grouped_move_work::count("summary membership reads", 1);
             let Some(membership) = self.update_groups.membership(peer) else {
                 continue;
             };
@@ -429,7 +439,11 @@ impl RibManager {
             if let GroupMembership::Grouped(id) = membership
                 && let Some(key) = self.update_groups.group_key(*id)
             {
-                group_keys.entry(*id).or_insert_with(|| key.clone());
+                group_keys.entry(*id).or_insert_with(|| {
+                    #[cfg(test)]
+                    super::grouped_move_work::count("summary key clones", 1);
+                    key.clone()
+                });
             }
             self.replacement_checkpoint(false);
         }
@@ -443,7 +457,21 @@ impl RibManager {
 
 impl SummaryProjection {
     fn retire(mut self, checkpoint: &mut impl FnMut()) {
+        #[cfg(test)]
+        let _phase = super::grouped_move_work::enter("summary retire");
         for (_, mut row) in self.neighbors.drain() {
+            #[cfg(test)]
+            super::grouped_move_work::count("summary rows freed", 1);
+            #[cfg(test)]
+            super::grouped_move_work::count(
+                "summary family rows freed",
+                row.outbound.selection_deferral.len(),
+            );
+            #[cfg(test)]
+            super::grouped_move_work::count(
+                "summary limit rows freed",
+                row.outbound.outbound_prefix_limits.len(),
+            );
             super::retire_vec(&mut row.outbound.selection_deferral, checkpoint);
             super::retire_vec(&mut row.outbound.outbound_prefix_limits, checkpoint);
             drop(row);

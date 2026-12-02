@@ -1600,6 +1600,7 @@ async fn nested_prepare_owns_both_credits_until_the_founder_checks_its_source() 
         let (reply, mut prepared) = oneshot::channel();
         primary
             .try_send(wrap(wrap(RibUpdate::PrepareExportPolicyDestination {
+                preparation: None,
                 peer: receiver(1),
                 export_policy: None,
                 reply,

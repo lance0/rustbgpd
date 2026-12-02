@@ -1284,6 +1284,7 @@ pub(in crate::manager) fn reprobe_prestaged_transition_rows(
 /// destination group (`RibUpdate::PrepareExportPolicyDestination`). Ordinary
 /// distribution keeps the memberless table current between discovery pages.
 pub(super) struct DestinationPrestage {
+    preparation: Option<std::num::NonZeroU64>,
     pub(super) destination: usize,
     /// The current group of the preparing peer: the transition's source.
     source: usize,
@@ -1337,9 +1338,12 @@ impl AuthoritativeSourceBatch {
 /// ordinary mutation traffic remains queued until the terminal
 /// `CommitMembers` batch completes.
 pub(super) struct PendingCleanPolicyTransition {
+    pub(super) preparation: Option<std::num::NonZeroU64>,
     pub(super) source_batch: Option<u64>,
     replacements: Vec<PeerExportPolicyReplacement>,
     original_member_count: usize,
+    pub(super) deferred: Vec<PeerId>,
+    unlimited_exemplar: Option<usize>,
     reply: Option<
         tokio::sync::oneshot::Sender<Result<crate::update::ExportPolicyCohortOutcome, String>>,
     >,
@@ -1509,8 +1513,11 @@ impl PendingCleanPolicyTransition {
         >,
     ) -> Self {
         Self {
+            preparation: None,
             source_batch: None,
             original_member_count: replacements.len(),
+            deferred: Vec::new(),
+            unlimited_exemplar: None,
             replacements,
             reply,
             started_at: tokio::time::Instant::now(),
@@ -1534,6 +1541,9 @@ impl PendingCleanPolicyTransition {
 
     pub(super) fn retire_inputs(&mut self, manager: &RibManager) {
         super::retire_vec(&mut self.replacements, &mut || {
+            manager.replacement_checkpoint(false);
+        });
+        super::retire_vec(&mut self.deferred, &mut || {
             manager.replacement_checkpoint(false);
         });
         manager.replacement_checkpoint(true);
@@ -2727,6 +2737,14 @@ impl RibManager {
         self.clean_policy_member_refusal(peer).is_none()
     }
 
+    pub(super) fn set_aside_limited_mover(&self, peer: PeerId, clean: bool) -> bool {
+        self.outbound_prefix_limits.contains_key(&peer)
+            && (!clean
+                || self.outbound_channel_gone(peer)
+                || !self.clean_policy_transition_peer_ready(peer)
+                || !self.clean_admission_complete(peer))
+    }
+
     fn clean_policy_member_refusal(&self, peer: PeerId) -> Option<PacedFallbackCause> {
         use PacedFallbackCause as Cause;
         let sendable = self.peer_sendable_families.get(&peer);
@@ -2843,10 +2861,16 @@ impl RibManager {
                     checkpoint();
                     let end = (cursor + super::POLICY_TRANSITION_MEMBER_SLICE)
                         .min(pending.replacements.len());
-                    for replacement in &pending.replacements[cursor..end] {
+                    for index in cursor..end {
                         checkpoint();
-                        let refusal = if seen.insert(replacement.peer) {
-                            manager.clean_policy_member_refusal(replacement.peer)
+                        let replacement = &pending.replacements[index];
+                        let peer = replacement.peer;
+                        let refusal = if seen.insert(peer) {
+                            if manager.set_aside_limited_mover(peer, true) {
+                                pending.deferred.push(peer);
+                                continue;
+                            }
+                            manager.clean_policy_member_refusal(peer)
                         } else {
                             Some(PacedFallbackCause::IneligibleShape)
                         };
@@ -2866,6 +2890,13 @@ impl RibManager {
                             return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::GroupChanged);
                         }
                         transition = Some(pair);
+                        let kept_index = index - pending.deferred.len();
+                        if pending.unlimited_exemplar.is_none() && !manager.outbound_prefix_limits.contains_key(&peer) {
+                            pending.unlimited_exemplar = Some(kept_index);
+                        }
+                        if kept_index != index {
+                            pending.replacements.swap(kept_index, index);
+                        }
                     }
                     cursor = end;
                     if cursor == pending.replacements.len()
@@ -2881,6 +2912,14 @@ impl RibManager {
                         transition,
                     });
                 } else {
+                    for _ in 0..pending.deferred.len() {
+                        pending.replacements.pop();
+                        checkpoint();
+                    }
+                    if pending.replacements.is_empty() {
+                        super::retire_hash_set(&mut seen, &mut || checkpoint());
+                        return CleanPolicyTransitionAdvance::Committed(pending);
+                    }
                     let Some((source, destination)) = transition else {
                         pending.phase = Some(CleanPolicyTransitionPhase::Classify { cursor, seen, transition });
                         return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::IneligibleShape);
@@ -2928,10 +2967,11 @@ impl RibManager {
                         });
                         return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::SlotBusy);
                     }
+                    let exemplar = &pending.replacements[pending.unlimited_exemplar.unwrap_or(0)];
                     match manager.begin_policy_transition_group(
                         destination,
-                        pending.replacements[0].peer,
-                        pending.replacements[0].export_policy.as_ref(),
+                        exemplar.peer,
+                        exemplar.export_policy.as_ref(),
                     ) {
                         super::update_groups::PolicyTransitionGroupStart::Maintained => {
                             if manager
@@ -3356,6 +3396,9 @@ impl RibManager {
                     if let Some(cause) = manager.clean_policy_member_refusal(member.peer) {
                         return Some(cause);
                     }
+                    if !manager.clean_admission_complete(member.peer) {
+                        return Some(PacedFallbackCause::IneligibleShape);
+                    }
                     if manager.clean_policy_transition_destination(member.peer, member.export_policy.as_ref()) != Some((source, destination)) {
                         return Some(PacedFallbackCause::GroupChanged);
                     }
@@ -3467,7 +3510,7 @@ impl RibManager {
                 let materialized_routes = inventory.announce.len();
                 manager.finish_clean_policy_transition_commit();
                 if let Some(id) = pending.source_batch {
-                    manager.record_policy_source_disposition(id, source, destination, pending.member_count());
+                    manager.record_policy_source_disposition(id, source, destination, pending.replacements.len());
                 }
                 // The clean readiness check admits no member with dirty, forced
                 // or owed work, and the actor fence admits only reads until this
@@ -3643,6 +3686,10 @@ impl RibManager {
         let label = peer.label();
         match failure {
             OutboundCommitFailure::WriterUnavailable => {
+                #[cfg(test)]
+                if self.outbound_channel_full(peer) {
+                    crate::manager::grouped_move_work::count("full writer refusals", 1);
+                }
                 self.metrics.record_outbound_route_drop(&label);
             }
             OutboundCommitFailure::Refused(reason) => {
@@ -6785,11 +6832,11 @@ impl RibManager {
         let _ = reply.send(result);
     }
 
-    /// Apply a batch of replacements. The optimization is all-or-nothing:
-    /// any ambiguous member returns the complete batch to the existing
-    /// per-peer path before the first membership mutation or emission.
+    /// Return limited members that need individual admission in caller order.
+    /// A precommit failure hands off the original request before any emission.
     pub(super) fn handle_replace_peer_export_policies(
         &mut self,
+        preparation: Option<std::num::NonZeroU64>,
         replacements: Vec<PeerExportPolicyReplacement>,
         reply: tokio::sync::oneshot::Sender<
             Result<crate::update::ExportPolicyCohortOutcome, String>,
@@ -6856,6 +6903,7 @@ impl RibManager {
             manager.metrics.set_rib_policy_transition_in_progress(true);
             let mut pending = PendingCleanPolicyTransition::new(replacements, Some(reply));
             pending.source_batch = Some(batch_id);
+            pending.preparation = preparation;
             manager.pending_clean_policy_transition = Some(pending);
             None
         });
@@ -6870,7 +6918,11 @@ impl RibManager {
                         walk.peer,
                     );
                 }
-                self.discard_prepared_export_destination();
+                if let Some(id) = preparation {
+                    self.settle_prepared_clean_batch(id);
+                } else {
+                    self.discard_prepared_export_destination();
+                }
             }
             self.publish_export_roster();
             Self::record_policy_source_batch(
@@ -7266,6 +7318,8 @@ impl RibManager {
         super::replacement_summaries::ReplacementSummaryScope,
         ReplacementPlan,
     ) {
+        #[cfg(test)]
+        super::grouped_move_work::input_shape(self);
         let mut receipt = AuthoritativeTransitionReceipt {
             input_peers: replacements.len(),
             outcome: "failed",
@@ -7289,6 +7343,8 @@ impl RibManager {
         let mut destinations = Vec::with_capacity(replacements.len());
         let started = std::time::Instant::now();
         for replacement in replacements.clone() {
+            #[cfg(test)]
+            super::grouped_move_work::offered(replacement.peer);
             self.replacement_checkpoint(false);
             let membership = (classify && self.outbound_peers.contains_key(&replacement.peer))
                 .then(|| {
@@ -7631,6 +7687,12 @@ impl RibManager {
                 .enumerate()
             {
                 self.replacement_checkpoint(false);
+                if !matches!(mode, ResidualMode::Paced { .. })
+                    && self.outbound_prefix_limits.contains_key(&replacement.peer)
+                {
+                    residual.push(replacement.peer);
+                    continue;
+                }
                 match (previous[index], destinations[index].group_id()) {
                     (Some(source), Some(destination)) if source != destination => {
                         match by_source
@@ -7668,6 +7730,8 @@ impl RibManager {
                         {
                             self.replacement_checkpoint(false);
                             if previous[index] == Some(source)
+                                && (matches!(mode, ResidualMode::Paced { .. })
+                                    || !self.outbound_prefix_limits.contains_key(&replacement.peer))
                                 && destinations[index]
                                     .group_id()
                                     .is_some_and(|destination| Some(destination) != previous[index])
@@ -7739,6 +7803,7 @@ impl RibManager {
         // handed back (a changed residual in either authoritative batch, or
         // one past the paced budget) is restored to its installed chain.
         let mut deferred: HashSet<PeerId> = HashSet::new();
+        let mut moved_limited = false;
         let (mut applied, mut recompute_max, mut over_budget) =
             (0_usize, std::time::Duration::ZERO, false);
         let mut estimate = if let ResidualMode::Paced { cost, .. } = mode {
@@ -7774,8 +7839,12 @@ impl RibManager {
                     // An unchanged member costs nothing, so it never ends
                     // the applied prefix; one behind the prefix's end is
                     // still handed back, in caller order.
-                    over_budget = over_budget
-                        || !(unchanged || paced_admits_next(elapsed, applied, estimate));
+                    if !unchanged && !over_budget {
+                        let limited = self.outbound_prefix_limits.contains_key(&peer);
+                        over_budget = (limited && moved_limited)
+                            || !paced_admits_next(elapsed, applied, estimate);
+                        moved_limited |= limited && !over_budget;
+                    }
                     over_budget
                 }
             };
@@ -7809,6 +7878,8 @@ impl RibManager {
             applied += 1;
             retry_peers.push(peer);
             let took = member_started.elapsed();
+            #[cfg(test)]
+            let took = self.paced_recompute_for_test.unwrap_or(took);
             recompute_max = recompute_max.max(took);
             // A later member in this turn is judged on the slowest recompute
             // seen so far, this command's included.
@@ -8729,6 +8800,7 @@ impl RibManager {
         reply: tokio::sync::oneshot::Sender<Result<(), String>>,
     ) {
         self.handle_update(crate::update::RibUpdate::PrepareExportPolicyDestination {
+            preparation: None,
             peer,
             export_policy: export_policy.map(PolicyChain::share),
             reply,
@@ -8740,6 +8812,7 @@ impl RibManager {
     /// the complete destination and optional inventory are ready.
     pub(super) fn prepare_export_policy_destination(
         &mut self,
+        preparation: Option<std::num::NonZeroU64>,
         peer: PeerId,
         export_policy: Option<&PolicyChain>,
         reply: tokio::sync::oneshot::Sender<Result<(), String>>,
@@ -8812,6 +8885,7 @@ impl RibManager {
                 // The private builder already reconciled this complete destination.
                 // Match an occupied destination's fast path, retaining the memberless
                 // table for the cohort or an explicit discard.
+                manager.prepared_clean_batch = preparation;
                 manager.prepared_destination = Some(destination);
                 manager.reclaim_unused_update_group_policies();
                 if reply.send(Ok(())).is_err() {
@@ -8834,6 +8908,7 @@ impl RibManager {
                 .expect("created optional destination")
                 .prepare_optional_retirement();
             manager.pending_destination_prestage = Some(DestinationPrestage {
+                preparation,
                 destination,
                 source,
                 staged: false,
@@ -9017,6 +9092,7 @@ impl RibManager {
                     // Record the exact staged gid: every later discard (and the
                     // committing cohort's adopt-or-discard decision) keys off
                     // this, never a re-derivation from current attributes.
+                    manager.prepared_clean_batch = prestage.preparation;
                     manager.prepared_destination = Some(prestage.destination);
                     manager.replacement_checkpoint(true);
                     return prestage.reply.take();
@@ -11173,6 +11249,15 @@ impl RibManager {
                         match self.begin_outbound_operation(peer, 1 + flush) {
                             Ok(operation) => resync_operation = Some(operation),
                             Err(failure) => {
+                                #[cfg(test)]
+                                if failure == OutboundCommitFailure::WriterUnavailable
+                                    && self.outbound_channel_full(peer)
+                                {
+                                    crate::manager::grouped_move_work::count(
+                                        "full writer preflight refusals",
+                                        1,
+                                    );
+                                }
                                 if let Some(drain) = drain.as_deref_mut() {
                                     drain.outcome = Some(Err(failure));
                                     break 'member;
@@ -11340,6 +11425,11 @@ impl RibManager {
                                 .iter()
                                 .inspect(|_| {
                                     checkpoint();
+                                    #[cfg(test)]
+                                    crate::manager::tests::grouped_move_work::count(
+                                        "resync winner rows",
+                                        1,
+                                    );
                                     #[cfg(test)]
                                     if let Some(observer) = row_observer {
                                         observer("resync_loc_rib_key");
