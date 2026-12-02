@@ -235,6 +235,29 @@ fn check_paced_fleet(polls: &[PollWork], offered: &[PeerId], applied: usize, n: 
     }
 }
 
+fn install_fleet_limits(
+    manager: &mut RibManager,
+    movers: &[PeerId],
+    limits: &[bool],
+) -> HashSet<PeerId> {
+    let limited: HashSet<_> = movers
+        .iter()
+        .copied()
+        .zip(limits.iter().cycle())
+        .filter_map(|(peer, &enabled)| enabled.then_some(peer))
+        .collect();
+    for &peer in &limited {
+        manager
+            .outbound_prefix_limits
+            .entry(peer)
+            .or_default()
+            .family_mut(Afi::Ipv4)
+            .unwrap()
+            .limit = std::num::NonZeroU32::new(4096);
+    }
+    limited
+}
+
 async fn paced_fleet_case(
     k: usize,
     n: usize,
@@ -262,22 +285,7 @@ async fn paced_fleet_case(
     let (summary, rx) = mpsc::channel(4);
     fleet.manager =
         install_hold(fleet.manager, &fleet.members, 3, Hold::Armed).with_summary_queries(rx);
-    let limited: HashSet<_> = fleet.members[..k]
-        .iter()
-        .copied()
-        .zip(limits.iter().cycle())
-        .filter_map(|(peer, &enabled)| enabled.then_some(peer))
-        .collect();
-    for &peer in &limited {
-        fleet
-            .manager
-            .outbound_prefix_limits
-            .entry(peer)
-            .or_default()
-            .family_mut(Afi::Ipv4)
-            .unwrap()
-            .limit = std::num::NonZeroU32::new(4096);
-    }
+    let limited = install_fleet_limits(&mut fleet.manager, &fleet.members[..k], limits);
     fleet.manager.publish_export_roster();
     let (tx, rx) = mpsc::channel(4);
     let (_queries, query_rx) = mpsc::channel(4);
