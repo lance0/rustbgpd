@@ -663,7 +663,11 @@ async fn sequential_catalog_steps_retire_a_policy_before_its_set_only_after_ack(
     )
     .await;
     assert!(matches!(refusal, Err(OwnedStepFailure::Partial(_))));
-    assert!(progress.deletions.is_empty());
+    assert_eq!(
+        progress.deletions,
+        [],
+        "a fully compensated deletion must not be published"
+    );
     assert!(working.policy.definitions.contains_key("obsolete"));
     assert!(
         CatalogKind::NeighborSet
@@ -700,14 +704,20 @@ async fn sequential_catalog_steps_retire_a_policy_before_its_set_only_after_ack(
     .await
     .err()
     .unwrap();
-    let SighupReloadOutcome::Acknowledged(authority) = owned_step_failure(
+    let outcome = owned_step_failure(
         &progress,
         working,
         &desired,
         "neighbor_set.delete",
         "S".into(),
         failure,
-    ) else {
+    );
+    assert_partial_catalog_retirement(outcome);
+    actor.await.unwrap();
+}
+
+fn assert_partial_catalog_retirement(outcome: SighupReloadOutcome) {
+    let SighupReloadOutcome::Acknowledged(authority) = outcome else {
         panic!("expected known partial");
     };
     let SighupCompletion::KnownPartial { failures } = authority.completion else {
@@ -728,7 +738,6 @@ async fn sequential_catalog_steps_retire_a_policy_before_its_set_only_after_ack(
             .collect::<Vec<_>>(),
         [("obsolete", 1), ("retiring", 2)]
     );
-    actor.await.unwrap();
 }
 
 #[tokio::test]
