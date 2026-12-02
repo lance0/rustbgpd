@@ -334,6 +334,13 @@ enum SettledImport {
 }
 
 impl SettledImport {
+    fn owed_export(&self) -> bool {
+        match self {
+            Self::Down { owed_export, .. } => *owed_export,
+            Self::Ended(import) => import.prior_export,
+        }
+    }
+
     fn still_owns(&self, manager: &PeerManager, key: &PeerKey) -> bool {
         match self {
             Self::Down { session, .. } => manager
@@ -1814,10 +1821,7 @@ impl PeerManager {
             if !import.still_owns(self, key) {
                 if let Some(managed) = self.peers.get_mut(key) {
                     managed.pending_refresh = true;
-                    managed.pending_export_apply |= match import {
-                        SettledImport::Down { owed_export, .. } => *owed_export,
-                        SettledImport::Ended(import) => import.prior_export,
-                    };
+                    managed.pending_export_apply |= import.owed_export();
                 }
                 if !matches!(&outcome, Err(failure) if failure.kind == PolicySnapshotFailureKind::CompensationAmbiguous)
                 {
