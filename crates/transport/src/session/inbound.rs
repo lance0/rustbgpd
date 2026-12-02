@@ -1573,12 +1573,17 @@ impl PeerSession {
             let reserve = self
                 .rib_reserve
                 .get_or_insert_with(|| tokio_util::sync::PollSender::new(self.rib_tx.clone()));
-            let reserved = std::future::poll_fn(|cx| reserve.poll_reserve(cx))
-                .await
-                .is_ok();
+            let Some((head, _)) = self.rib_backlog.front_mut() else {
+                break;
+            };
+            let reserved = reserve_for_head(reserve, head).await.is_ok();
             let Some((update, then)) = self.rib_backlog.pop_front() else {
                 break;
             };
+            if abandoned_rollback_read(&update) {
+                reserve.abort_send();
+                continue;
+            }
             if reserved && reserve.send_item(update).is_ok() {
                 self.on_rib_admission(then);
             } else {
@@ -1662,9 +1667,11 @@ impl PeerSession {
                         rustbgpd_rib::ingest_budget::FleetIngest::attach(&mut update, held);
                     }
                 }
-                let reserved = std::future::poll_fn(|cx| reserve.poll_reserve(cx))
-                    .await
-                    .is_ok();
+                let reserved = reserve_for_head(&mut reserve, &mut update).await.is_ok();
+                if abandoned_rollback_read(&update) {
+                    reserve.abort_send();
+                    continue;
+                }
                 if !reserved || reserve.send_item(update).is_err() {
                     return;
                 }
@@ -1697,6 +1704,11 @@ impl PeerSession {
     pub(super) async fn advance_rib_backlog(&mut self, reserved: Result<(), ()>) {
         let mut reserved = reserved.is_ok();
         while let Some((mut update, then)) = self.rib_backlog.pop_front() {
+            if abandoned_rollback_read(&update) {
+                self.rib_reserve = None;
+                reserved = false;
+                continue;
+            }
             if !self.take_fleet_rows(&mut update) {
                 // Wait for fleet rows first; an unused channel reservation
                 // would hold room other sessions can use meanwhile.
@@ -4650,16 +4662,37 @@ pub(super) async fn poll_fleet_acquire(
     }
 }
 
+fn abandoned_rollback_read(update: &RibUpdate) -> bool {
+    matches!(update, RibUpdate::ConfirmImportRollbackTeardown { reply, .. } if reply.is_closed())
+}
+
+/// The read is the only FIFO item whose owner can abandon it. Wake the
+/// drain on that cancellation even when the RIB never frees another slot.
+/// A route or lifecycle message always waits for its original reservation.
+async fn reserve_for_head(
+    reserve: &mut tokio_util::sync::PollSender<RibUpdate>,
+    head: &mut RibUpdate,
+) -> Result<(), ()> {
+    std::future::poll_fn(|cx| {
+        if let RibUpdate::ConfirmImportRollbackTeardown { reply, .. } = head
+            && reply.poll_closed(cx).is_ready()
+        {
+            return std::task::Poll::Ready(Err(()));
+        }
+        reserve.poll_reserve(cx).map_err(|_| ())
+    })
+    .await
+}
+
 /// Poll the backlog's reservation. Cancel-safe: the reservation keeps its
 /// place in the channel's queue of waiting senders when this future drops.
 pub(super) async fn poll_rib_reserve(
     reserve: &mut Option<tokio_util::sync::PollSender<RibUpdate>>,
+    head: Option<&mut (RibUpdate, OnRibAdmission)>,
 ) -> Result<(), ()> {
-    match reserve {
-        Some(reserve) => std::future::poll_fn(|cx| reserve.poll_reserve(cx))
-            .await
-            .map_err(|_| ()),
-        None => std::future::pending().await,
+    match (reserve, head) {
+        (Some(reserve), Some((head, _))) => reserve_for_head(reserve, head).await,
+        _ => std::future::pending().await,
     }
 }
 

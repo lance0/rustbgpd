@@ -3350,6 +3350,7 @@ impl PeerSession {
                 outbound_admission_timer,
                 admission_progress,
                 rib_reserve,
+                rib_backlog,
                 rollback_read,
                 fleet_acquire,
                 ingest_budget,
@@ -3390,7 +3391,7 @@ impl PeerSession {
 
                 // Deliver held RIB-bound messages as the channel frees, then
                 // resume the peer input parked behind them.
-                reserved = inbound::poll_rib_reserve(rib_reserve), if rib_reserve.is_some() => {
+                reserved = inbound::poll_rib_reserve(rib_reserve, rib_backlog.front_mut()), if rib_reserve.is_some() => {
                     self.advance_rib_backlog(reserved).await;
                 }
 

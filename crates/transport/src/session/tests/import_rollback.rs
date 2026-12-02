@@ -270,3 +270,99 @@ async fn abandoned_or_expired_read_releases_the_detached_sender() {
         .expect("detached sender outlived its transaction");
     }
 }
+
+/// Queue a terminal message and its requested read behind a full channel,
+/// then admit only the terminal message. No more capacity will be returned.
+async fn parked_read() -> (
+    PeerSession,
+    mpsc::Receiver<RibUpdate>,
+    tokio::task::JoinHandle<bool>,
+) {
+    let (mut session, mut rx, proof) = captured().await;
+    fill(&session);
+    session.send_to_rib(peer_down(session.rib_peer())).unwrap();
+    let confirm = tokio::spawn(async move { proof.confirm(deadline()).await });
+    let read = OrderedRead::requested(&mut session.rollback_read).await;
+    session.enqueue_rollback_read(read);
+    rx.try_recv().unwrap();
+    session.advance_rib_backlog(Err(())).await;
+    assert!(matches!(
+        session.rib_backlog.front(),
+        Some((RibUpdate::ConfirmImportRollbackTeardown { .. }, _))
+    ));
+    assert_eq!(rx.capacity(), 0);
+    (session, rx, confirm)
+}
+
+fn assert_end_without_read(rx: &mut mpsc::Receiver<RibUpdate>, expected: PeerId) {
+    let mut ended = false;
+    while let Ok(update) = rx.try_recv() {
+        match update {
+            RibUpdate::RoutesReceived { session_id: 0, .. } if !ended => {}
+            RibUpdate::PeerDown {
+                peer,
+                session_id: ID,
+            } if peer == expected && !ended => {
+                ended = true;
+            }
+            _ => panic!("the abandoned read must not be admitted"),
+        }
+    }
+    assert!(ended, "earlier terminal message must be preserved");
+}
+
+#[tokio::test(start_paused = true)]
+async fn parked_read_deadline_reopens_live_reconnect_without_a_rib_slot() {
+    let (mut session, mut rx, confirm) = parked_read().await;
+    let (_commands, command_rx) = mpsc::channel(1);
+    session.commands = command_rx;
+    // Observe ManualStart (Idle -> Connect), without opening a socket.
+    session.connect_task = Some(tokio::spawn(std::future::pending()));
+    session.reconnect_timer = Some(Box::pin(tokio::time::sleep(Duration::ZERO)));
+    session.reconnect_timer.as_mut().unwrap().as_mut().await;
+    super::rib_park::poll_parked_commands(&mut session).await;
+    assert_eq!(
+        session.fsm.state(),
+        SessionState::Idle,
+        "live request stays ordered"
+    );
+    assert!(!confirm.await.unwrap());
+    super::rib_park::poll_parked_commands(&mut session).await;
+    assert_eq!(
+        session.fsm.state(),
+        SessionState::Connect,
+        "expired read still gates reconnect"
+    );
+    session.connect_task.take().unwrap().abort();
+    assert_end_without_read(&mut rx, session.rib_peer());
+}
+
+#[tokio::test(start_paused = true)]
+async fn parked_read_deadline_releases_the_already_queued_detached_tail() {
+    let (session, mut rx, confirm) = parked_read().await;
+    let peer = session.rib_peer();
+    drop(session); // The handoff takes the read as an ordinary queued RibUpdate.
+    assert!(!confirm.await.unwrap());
+    // Don't give the detached sender space: it must drop its sender on the
+    // cancellation wake, not on a later admission.
+    // With paused time the clock can advance only after all runnable tasks
+    // have parked, so the detached owner has serviced the cancellation.
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(
+        rx.is_closed(),
+        "abandoned queued read kept the detached sender alive"
+    );
+    assert_end_without_read(&mut rx, peer);
+}
+
+#[tokio::test(start_paused = true)]
+async fn parked_read_deadline_does_not_block_an_orderly_shutdown_flush() {
+    let (mut session, mut rx, confirm) = parked_read().await;
+    let (confirmed, flush) = tokio::join!(
+        confirm,
+        tokio::time::timeout(Duration::from_secs(2), session.flush_rib_backlog())
+    );
+    assert!(!confirmed.unwrap());
+    flush.expect("flush must not wait for capacity after the read expires");
+    assert_end_without_read(&mut rx, session.rib_peer());
+}
