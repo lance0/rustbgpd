@@ -246,6 +246,38 @@ fn freeze_rollback_target(
     (owner, slot.current(address))
 }
 
+/// A positive session reply before NEW. The flap count comes from the reply,
+/// not a later manager-side load that could miss a whole Established period.
+pub(super) struct DownImportSample {
+    session: u64,
+    registration: Option<u64>,
+    rib_peer: PeerId,
+    counters: rustbgpd_transport::NeighborCounters,
+    flaps: u64,
+}
+
+impl DownImportSample {
+    fn capture(peer: &super::ManagedPeer, key: &PeerKey, flaps: u64) -> Self {
+        Self {
+            session: peer.session_id(),
+            registration: peer.handle().rib_registration_owner(peer.session_id()),
+            rib_peer: peer.transport_config.rib_peer.current(key.address),
+            counters: peer.transport_config.neighbor_counters.clone(),
+            flaps,
+        }
+    }
+
+    fn still_matches(&self, peer: &super::ManagedPeer, key: &PeerKey) -> bool {
+        peer.session_id() == self.session
+            && peer.handle().rib_registration_owner(self.session) == self.registration
+            && peer.transport_config.rib_peer.current(key.address) == self.rib_peer
+            && self
+                .counters
+                .same_block(&peer.transport_config.neighbor_counters)
+            && self.counters.flaps() == self.flaps
+    }
+}
+
 /// A peer's pre-apply policy state, captured during a live-impact apply so a
 /// later failure can roll the peer back to exactly where it was.
 #[expect(
@@ -534,6 +566,7 @@ struct PolicySnapshotContext {
     /// the compensation's budget.
     rollback: LazyRibBudget,
     clean_state_window: CleanStateQueryWindow,
+    down_imports: BTreeMap<PeerKey, DownImportSample>,
     /// Whether this transaction admits the bounded operator-read lane at
     /// read-only probes, RIB waits, and acknowledged policy-step boundaries.
     /// Decided at entry, so rollback inherits its forward apply's admission. Reads
@@ -563,6 +596,8 @@ struct PolicyRollbackPeerPlan {
     refresh_failure: Option<RefreshFailureHandling>,
     is_established: bool,
     restore_prior_pending: Option<(bool, bool)>,
+    /// Only populated after the original primary acknowledges OLD and answers down.
+    down_import: Option<Box<(DownImportSample, bool)>>,
 }
 
 enum PlannedExport {
@@ -1163,6 +1198,7 @@ impl PeerManager {
         peer_key: &PeerKey,
         rib_budget: Option<&mut LazyRibBudget>,
         operator_reads: OperatorReadAdmission,
+        down_imports: Option<&mut BTreeMap<PeerKey, DownImportSample>>,
     ) -> Result<bool, PolicyApplyFailure> {
         let Some(managed) = self.peers.get(peer_key) else {
             return Ok(false);
@@ -1242,6 +1278,9 @@ impl PeerManager {
                 ),
                 refresh_delivery_began: false,
             });
+        }
+        if let Some(samples) = down_imports {
+            self.capture_down_import(peer_key, state.flap_count, samples);
         }
         Ok(false)
     }
@@ -1334,6 +1373,7 @@ impl PeerManager {
         &mut self,
         peers: &[PeerKey],
         operator_reads: OperatorReadAdmission,
+        mut down_imports: Option<&mut BTreeMap<PeerKey, DownImportSample>>,
     ) -> Vec<PolicyApplyFailure> {
         let mut targets = Vec::with_capacity(peers.len());
         let mut probes = Vec::with_capacity(peers.len());
@@ -1365,17 +1405,35 @@ impl PeerManager {
                 let StateQueryOutcome::State(state) = state else {
                     return None;
                 };
-                (state.fsm_state == SessionState::Established
-                    && state
-                        .negotiated_session
-                        .is_some_and(|negotiated| !negotiated.peer_route_refresh))
-                .then(|| PolicyApplyFailure {
-                    code: RuntimeConfigPolicyFailureCode::PreflightRejected,
-                    message: import_refresh_refusal(peer_key),
-                    refresh_delivery_began: false,
-                })
+                if state.fsm_state != SessionState::Established {
+                    if let Some(samples) = down_imports.as_deref_mut() {
+                        self.capture_down_import(peer_key, state.flap_count, samples);
+                    }
+                    return None;
+                }
+                state
+                    .negotiated_session
+                    .is_some_and(|negotiated| !negotiated.peer_route_refresh)
+                    .then(|| PolicyApplyFailure {
+                        code: RuntimeConfigPolicyFailureCode::PreflightRejected,
+                        message: import_refresh_refusal(peer_key),
+                        refresh_delivery_began: false,
+                    })
             })
             .collect()
+    }
+
+    fn capture_down_import(
+        &self,
+        key: &PeerKey,
+        flaps: u64,
+        samples: &mut BTreeMap<PeerKey, DownImportSample>,
+    ) {
+        // Qualification serves reads, never a walk event that replaces the
+        // probed primary. An unconfirmed incoming chain is not known OLD.
+        if let Some(peer) = self.peers.get(key).filter(|p| !p.import_install_unknown) {
+            samples.insert(key.clone(), DownImportSample::capture(peer, key, flaps));
+        }
     }
 
     /// Whether `candidate_import` changes the import chain this peer's session
@@ -1405,6 +1463,7 @@ impl PeerManager {
         targets: &[ResolvedPeerPolicy],
         rib_budget: &mut LazyRibBudget,
         operator_reads: OperatorReadAdmission,
+        mut down_imports: Option<&mut BTreeMap<PeerKey, DownImportSample>>,
     ) -> Result<(), PolicyApplyFailure> {
         let mut presence = Vec::new();
         let mut changing = Vec::new();
@@ -1425,13 +1484,21 @@ impl PeerManager {
         let mut rejections = Vec::new();
         for peer_key in &presence {
             if let Err(error) = self
-                .qualify_rfc8212_import_transition(peer_key, Some(&mut *rib_budget), operator_reads)
+                .qualify_rfc8212_import_transition(
+                    peer_key,
+                    Some(&mut *rib_budget),
+                    operator_reads,
+                    down_imports.as_deref_mut(),
+                )
                 .await
             {
                 rejections.push(error);
             }
         }
-        rejections.extend(self.qualify_import_changes(&changing, operator_reads).await);
+        rejections.extend(
+            self.qualify_import_changes(&changing, operator_reads, down_imports)
+                .await,
+        );
         if rejections.is_empty() {
             info!(
                 peers = transitioning,
@@ -1658,6 +1725,7 @@ impl PeerManager {
             forward: LazyRibBudget::default(),
             rollback: LazyRibBudget::default(),
             clean_state_window: CleanStateQueryWindow::default(),
+            down_imports: BTreeMap::new(),
             operator_reads,
             install,
             reset_sessions: Vec::new(),
@@ -1758,6 +1826,7 @@ impl PeerManager {
                     &targets,
                     &mut context.forward,
                     context.operator_reads,
+                    require_clean_convergence.then_some(&mut context.down_imports),
                 )
                 .await;
             phases.preflight_us = elapsed_us(preflight_started);
@@ -1776,6 +1845,9 @@ impl PeerManager {
             .iter()
             .any(|target| !seen.insert(PeerKey::new(target.address, target.interface.clone())));
         if has_duplicate {
+            // More than one candidate for a peer: a preflight observation
+            // does not identify the incoming chain of each individual step.
+            context.down_imports.clear();
             phases.cohort_selection_us = elapsed_us(cohort_selection_started);
             let authoritative_started = Instant::now();
             let captured = self
@@ -4046,6 +4118,11 @@ impl PeerManager {
             ));
             return;
         }
+        let down_refresh = plan.down_import.as_deref().and_then(|(sample, prior)| {
+            sample
+                .still_matches(&self.peers[&plan.peer_key], &plan.peer_key)
+                .then_some(*prior)
+        });
         let managed = self
             .peers
             .get_mut(&plan.peer_key)
@@ -4055,6 +4132,9 @@ impl PeerManager {
             managed.pending_export_apply = pending_export_apply;
         } else {
             managed.pending_export_apply = false;
+        }
+        if let Some(prior_refresh) = down_refresh {
+            managed.pending_refresh = prior_refresh;
         }
     }
 
@@ -4189,6 +4269,7 @@ impl PeerManager {
                     pending_refresh: prior.pending_refresh,
                 }
             };
+            let restoring_changed_import = managed.import_policy != prior.policy.import_policy;
             let mut plan = None;
             match self
                 .update_runtime_policies_for_peer_key(
@@ -4235,6 +4316,20 @@ impl PeerManager {
                             if !prior.adj_rib_in_may_have_moved {
                                 plan.restore_prior_pending =
                                     Some((prior.pending_refresh, prior.pending_export_apply));
+                            }
+                            // UPDATEs enter import processing only in Established.
+                            // Both states bracket NEW and the post-OLD counter
+                            // load covers both replies: even an intervening
+                            // up/down cycle would increment this same block.
+                            // GR/LLGR rows from before NEW therefore remain OLD.
+                            if restoring_changed_import
+                                && prior.known_down
+                                && prior.session_id == plan.session_id
+                                && self.peers[&plan.peer_key].policy_known_down
+                                && let Some(sample) = context.down_imports.remove(&plan.peer_key)
+                                && sample.still_matches(&self.peers[&plan.peer_key], &plan.peer_key)
+                            {
+                                plan.down_import = Some(Box::new((sample, prior.pending_refresh)));
                             }
                             plans.push(plan);
                         }
@@ -5471,6 +5566,7 @@ impl PeerManager {
                 &peer_key,
                 rib_budget.as_deref_mut(),
                 operator_reads,
+                None,
             )
             .await?
         } else {
@@ -5822,6 +5918,7 @@ impl PeerManager {
                     refresh_failure: needs_refresh.then_some(refresh_failure),
                     is_established,
                     restore_prior_pending: None,
+                    down_import: None,
                 });
                 return Ok(());
             }
@@ -5895,6 +5992,7 @@ impl PeerManager {
                 refresh_failure: needs_refresh.then_some(refresh_failure),
                 is_established,
                 restore_prior_pending: None,
+                down_import: None,
             });
             return Ok(());
         }

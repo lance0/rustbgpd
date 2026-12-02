@@ -42,6 +42,95 @@ async fn client_med(client: &mut TcpStream, buf: &mut BytesMut, prefix: Ipv4Pref
     .expect("the client receives the new route")
 }
 
+/// NEW denies the route. Once the down source opens, a distinct TCP client
+/// must receive its UPDATE under OLD, not merely see the old manager flags.
+#[tokio::test]
+async fn continuously_down_import_rollback_preserves_routes_and_incoming_refresh() {
+    use super::super::collision::{peer_update, send_bgp_message};
+    use crate::peer_manager::policy::PolicySnapshotFailureKind;
+
+    for owed in [false, true] {
+        let (mut mgr, _, rib_task) = manager_with_rib();
+        let mut config = make_dynamic_manager_config();
+        config.policy.definitions.insert(
+            "permit".to_string(),
+            toml::from_str(
+                "[[statements]]\naction='permit'\nmatch_as_path_length_ge=0\nset_med=13",
+            )
+            .unwrap(),
+        );
+        let group = config.peer_groups.get_mut("ix-members").unwrap();
+        group.import_policy_chain = vec!["permit".to_string()];
+        group.export_policy_chain = vec!["permit".to_string()];
+        mgr.replace_current_config(config);
+        let mut source = accept(&mut mgr).await;
+        let receiver = "127.0.0.10".parse().unwrap();
+        let mut client = accept_at(&mut mgr, receiver).await;
+        establish_at(&mut mgr, receiver, &mut client, 65003).await;
+        let source_export = mgr.peers[&key(MEMBER)].export_policy.clone();
+        let source_target = |import_policy| ResolvedPeerPolicy {
+            address: MEMBER,
+            interface: None,
+            import_policy,
+            export_policy: source_export.clone(),
+        };
+        if owed {
+            // An earlier successful import change while down owes a refresh.
+            let permit = targets(&mgr, &[MEMBER], 11).pop().unwrap().export_policy;
+            mgr.apply_resolved_policy_snapshot_classified(vec![source_target(permit)], true)
+                .await
+                .unwrap();
+        }
+        let before = &mgr.peers[&key(MEMBER)];
+        let old = before.import_policy.clone();
+        assert_eq!(
+            (before.pending_refresh, before.pending_export_apply),
+            (owed, false)
+        );
+        let refusing = "192.0.2.3".parse().unwrap();
+        let _ = install_import_recording_peer_at(&mut mgr, &key(refusing), false, 1, old.clone());
+        let candidate = Some(deny_policy_chain());
+        let failure = mgr
+            .apply_resolved_policy_snapshot_classified(
+                vec![
+                    source_target(candidate.clone()),
+                    ResolvedPeerPolicy {
+                        address: refusing,
+                        interface: None,
+                        import_policy: candidate,
+                        export_policy: None,
+                    },
+                ],
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            failure.kind,
+            PolicySnapshotFailureKind::FullyCompensated,
+            "{failure:?}"
+        );
+        let restored = &mgr.peers[&key(MEMBER)];
+        assert_eq!(restored.import_policy, old);
+        assert_eq!(
+            (restored.pending_refresh, restored.pending_export_apply),
+            (owed, false)
+        );
+        establish_from(&mut mgr, &mut source, MEMBER_ASN).await;
+        send_bgp_message(&mut source, &peer_update([198, 51, 100, 0], None)).await;
+        assert_eq!(
+            client_med(
+                &mut client,
+                &mut BytesMut::new(),
+                Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24)
+            )
+            .await,
+            Some(13)
+        );
+        rib_task.abort();
+    }
+}
+
 async fn hold_restore(
     mut commands: mpsc::Receiver<RibUpdate>,
     rib: &mpsc::Sender<RibUpdate>,

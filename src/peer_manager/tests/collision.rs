@@ -3443,7 +3443,7 @@ async fn establish_inbound_superseding(
 }
 
 /// eBGP UPDATE from AS 65002 announcing `prefix`, plus `extra` attributes.
-fn peer_update(prefix: [u8; 4], extra: Option<rustbgpd_wire::PathAttribute>) -> Message {
+pub(super) fn peer_update(prefix: [u8; 4], extra: Option<rustbgpd_wire::PathAttribute>) -> Message {
     use rustbgpd_wire::{
         AsPath, AsPathSegment, Ipv4NlriEntry, Ipv4Prefix, Ipv4UnicastMode, Origin, PathAttribute,
         UpdateMessage,
