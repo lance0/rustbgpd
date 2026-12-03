@@ -3078,20 +3078,28 @@ impl PeerManager {
                     self.discard_prepared_export_destination(targets[0], None)
                         .await;
                 }
-                // A failed session command is not proof that the session kept
-                // its prior chain (the reply may fail after a partial local
-                // apply). Reassert the failing peer's prior chain first, then
-                // unwind the already-acknowledged peers newest-first.
+                // A missing export acknowledgement can mean NEW reached
+                // registration. For an export-only forward change the shared
+                // restore must then cover both the session and its RIB.
                 //
                 // A restore's prior chains are the candidate it is removing,
                 // so a failed restore reasserts neither: the failing member's
                 // export install stays unknown and the outcome is ambiguous.
                 let restoring = context.install == rustbgpd_transport::ImportPolicyInstall::Restore;
+                let include_in_restore = !restoring
+                    && !import_changed
+                    && matches!(
+                        error,
+                        rustbgpd_transport::PeerCommandError::TimedOut { .. }
+                            | rustbgpd_transport::PeerCommandError::ReplyDropped
+                    );
                 let failing_restore = if restoring {
                     Err(format!(
                         "{} export restore failed and is not unwound",
                         target.address
                     ))
+                } else if include_in_restore {
+                    Ok(())
                 } else {
                     let restore_commands = self
                         .peers
@@ -3111,7 +3119,7 @@ impl PeerManager {
                         format!("{} session restore failed: {restore_error}", target.address)
                     })
                 };
-                if failing_restore.is_err()
+                if (include_in_restore || failing_restore.is_err())
                     && let Some(managed) = self.peers.get_mut(peer_key)
                 {
                     managed.export_install_unknown = true;
@@ -3231,6 +3239,9 @@ impl PeerManager {
                 } else {
                     Ok(())
                 };
+                if include_in_restore {
+                    captured.push(prior);
+                }
                 let prior_restore = self
                     .restore_resolved_policies(captured, context, require_clean_convergence)
                     .await;
