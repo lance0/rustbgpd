@@ -258,6 +258,21 @@ async fn scoped_honor_missing_static_record_is_named_and_a_supplied_row_settles_
 async fn scoped_honor_reports_an_eligible_peer_with_an_unsettled_export() {
     let config = marker_fixture();
     let mut harness = GenerationHarness::new(&config);
+    // No outbound object exists. A real NotFound cannot consume the retry
+    // this peer carried into the re-drive, even though its install is known.
+    harness.rib.abort();
+    let (tx, rx) = mpsc::channel(32);
+    harness.rib = tokio::spawn(
+        rustbgpd_rib::RibManager::new(
+            rx,
+            mpsc::channel(1).1,
+            None,
+            None,
+            harness.mgr.metrics.clone(),
+        )
+        .run(),
+    );
+    harness.mgr.rib_tx = tx;
     let target = key(PEER.parse().unwrap());
     harness
         .mgr

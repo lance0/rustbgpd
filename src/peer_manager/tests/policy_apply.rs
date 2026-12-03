@@ -11,12 +11,14 @@ fn sequenced_policy_state_handle(
     first_queries: u32,
     first_state: Option<SessionState>,
     subsequent_state: Option<SessionState>,
+    old_refresh: Option<mpsc::UnboundedSender<(Afi, Safi)>>,
 ) -> PeerHandle {
     use rustbgpd_transport::PeerCommand;
     let (session_tx, mut session_rx) = mpsc::channel::<PeerCommand>(8);
     let state_queries = Arc::new(AtomicU32::new(0));
     let state_queries_in_task = Arc::clone(&state_queries);
     let task = tokio::spawn(async move {
+        let mut restoring = false;
         while let Some(cmd) = session_rx.recv().await {
             match cmd {
                 PeerCommand::QueryState { reply } => {
@@ -64,9 +66,19 @@ fn sequenced_policy_state_handle(
                         notification_idle_failures: 0,
                     });
                 }
-                PeerCommand::UpdateImportPolicy { reply, .. }
-                | PeerCommand::UpdateExportPolicy { reply, .. }
-                | PeerCommand::SendRouteRefresh { reply, .. } => {
+                PeerCommand::UpdateImportPolicy { install, reply, .. } => {
+                    restoring = install == rustbgpd_transport::ImportPolicyInstall::Restore;
+                    let _ = reply.send(Ok(()));
+                }
+                PeerCommand::SendRouteRefresh { afi, safi, reply } => {
+                    if reply.send(Ok(())).is_ok()
+                        && restoring
+                        && let Some(acks) = &old_refresh
+                    {
+                        acks.send((afi, safi)).unwrap();
+                    }
+                }
+                PeerCommand::UpdateExportPolicy { reply, .. } => {
                     let _ = reply.send(Ok(()));
                 }
                 PeerCommand::Shutdown | PeerCommand::Stop { .. } | PeerCommand::CollisionDump => {
@@ -405,6 +417,7 @@ enum NonEstablishedRollbackRibOutcome {
     /// finds no registration. That absence is not divergence.
     EstablishedNotFound,
     SessionGoneNotFound,
+    DynamicSessionGoneNotFound,
     Internal,
 }
 
@@ -431,6 +444,7 @@ async fn assert_non_established_rollback_rib_outcome(
     );
     let flapping = PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
     let failing = PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)));
+    let (old_refresh, mut old_refresh_acks) = mpsc::unbounded_channel();
     insert_test_managed_peer(
         &mut mgr,
         flapping.addr(),
@@ -441,15 +455,22 @@ async fn assert_non_established_rollback_rib_outcome(
             2,
             Some(SessionState::Established),
             match rollback_outcome {
-                NonEstablishedRollbackRibOutcome::SessionGoneNotFound => None,
+                NonEstablishedRollbackRibOutcome::SessionGoneNotFound
+                | NonEstablishedRollbackRibOutcome::DynamicSessionGoneNotFound => None,
                 NonEstablishedRollbackRibOutcome::EstablishedNotFound => {
                     Some(SessionState::Established)
                 }
                 _ => Some(SessionState::Idle),
             },
+            Some(old_refresh),
         ),
         false,
     );
+    let dynamic = matches!(
+        rollback_outcome,
+        NonEstablishedRollbackRibOutcome::DynamicSessionGoneNotFound
+    );
+    mgr.peers.get_mut(&key(flapping.addr())).unwrap().is_dynamic = dynamic;
     insert_test_managed_peer(
         &mut mgr,
         failing.addr(),
@@ -529,7 +550,8 @@ async fn assert_non_established_rollback_rib_outcome(
             ]),
             NonEstablishedRollbackRibOutcome::NotFound
             | NonEstablishedRollbackRibOutcome::EstablishedNotFound
-            | NonEstablishedRollbackRibOutcome::SessionGoneNotFound => Ok(vec![
+            | NonEstablishedRollbackRibOutcome::SessionGoneNotFound
+            | NonEstablishedRollbackRibOutcome::DynamicSessionGoneNotFound => Ok(vec![
                 rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
                     original_matched: false,
                     peer: failing,
@@ -579,19 +601,28 @@ async fn assert_non_established_rollback_rib_outcome(
         format!("{:?}", Some(prior_export)),
         "rollback must restore the flapping peer's session export policy"
     );
-    if !matches!(
+    let refresh_acknowledged = matches!(
         rollback_outcome,
         NonEstablishedRollbackRibOutcome::EstablishedNotFound
-    ) {
-        assert!(
-            managed.pending_refresh,
-            "the non-Established rollback must defer its import refresh"
-        );
+            | NonEstablishedRollbackRibOutcome::SessionGoneNotFound
+            | NonEstablishedRollbackRibOutcome::DynamicSessionGoneNotFound
+    );
+    let observed: Vec<_> = std::iter::from_fn(|| old_refresh_acks.try_recv().ok()).collect();
+    if refresh_acknowledged {
+        assert_eq!(observed, [(Afi::Ipv4, Safi::Unicast)]);
+    } else {
+        assert!(observed.is_empty(), "known-down session cannot refresh");
     }
+    assert_eq!(
+        managed.pending_refresh,
+        !refresh_acknowledged || dynamic,
+        "a successful OLD refresh settles import unless a failed RIB restore rearms the peer"
+    );
     match rollback_outcome {
         NonEstablishedRollbackRibOutcome::Registered
         | NonEstablishedRollbackRibOutcome::NotFound
-        | NonEstablishedRollbackRibOutcome::EstablishedNotFound => {
+        | NonEstablishedRollbackRibOutcome::EstablishedNotFound
+        | NonEstablishedRollbackRibOutcome::SessionGoneNotFound => {
             assert!(
                 error.contains("already-applied peers restored")
                     && !error.contains("restoring already-applied peers also failed"),
@@ -602,8 +633,8 @@ async fn assert_non_established_rollback_rib_outcome(
                 "a restored registered object or typed absence leaves no stale RIB export work"
             );
         }
-        NonEstablishedRollbackRibOutcome::SessionGoneNotFound
-        | NonEstablishedRollbackRibOutcome::Internal => {
+        NonEstablishedRollbackRibOutcome::Internal
+        | NonEstablishedRollbackRibOutcome::DynamicSessionGoneNotFound => {
             assert!(
                 error.contains("restoring already-applied peers also failed")
                     && (error.contains("policy_rollback_batch_rejected")
@@ -617,8 +648,9 @@ async fn assert_non_established_rollback_rib_outcome(
         }
     }
 
-    mgr.delete_peer(key(flapping.addr()), false).await.unwrap();
-    mgr.delete_peer(key(failing.addr()), false).await.unwrap();
+    for (_, peer) in mgr.peers.drain() {
+        peer.into_parts().0.shutdown().await.unwrap().unwrap();
+    }
 }
 
 #[tokio::test]
@@ -717,6 +749,78 @@ async fn forward_apply_accepts_typed_rib_absence_for_established_peer() {
     );
 }
 
+/// A later refusal unwinds the NEW chain. Its typed absence did not complete
+/// the OLD export work the peer owed before the snapshot.
+#[tokio::test]
+async fn forward_absence_does_not_retire_old_retry_on_rollback() {
+    use super::super::policy::PolicySnapshotFailureKind;
+    use rustbgpd_api::peer_types::ResolvedPeerPolicy;
+
+    let (mut mgr, _) = rfc8212_status_manager();
+    let first = AtomicBool::new(true);
+    let (rib, relay) = refusing_rib_relay(move |message| {
+        matches!(message, RibUpdate::ReplacePeerExportPolicy { .. })
+            && first.swap(false, Ordering::SeqCst)
+    });
+    mgr.rib_tx = rib;
+    let p = IpAddr::from([192, 0, 2, 47]);
+    let q = IpAddr::from([192, 0, 2, 48]);
+    insert_test_managed_peer(
+        &mut mgr,
+        p,
+        acking_policy_handle(p, SessionState::Established),
+        false,
+    );
+    insert_test_managed_peer(
+        &mut mgr,
+        q,
+        export_fails_once_policy_handle(q, SessionState::Established),
+        false,
+    );
+    let old = deny_policy_chain();
+    let refused = mgr
+        .update_runtime_policies(p, None, Some(old.clone()))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("replacement refused"), "{refused}");
+    assert!(mgr.peers[&key(p)].pending_export_apply);
+    let targets = [p, q]
+        .into_iter()
+        .enumerate()
+        .map(|(i, address)| ResolvedPeerPolicy {
+            address,
+            interface: None,
+            import_policy: None,
+            export_policy: Some(distinct_deny_policy_chain(i + 1)),
+        })
+        .collect();
+    let failure = mgr
+        .apply_resolved_policy_snapshot_classified(targets, true)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        failure.kind,
+        PolicySnapshotFailureKind::FullyCompensated,
+        "{}",
+        failure.message()
+    );
+    assert!(
+        failure.message().contains("export apply failed once"),
+        "{}",
+        failure.message()
+    );
+    let restored = &mgr.peers[&key(p)];
+    assert_eq!(restored.export_policy.as_ref(), Some(&old));
+    assert_eq!(
+        (restored.pending_refresh, restored.pending_export_apply),
+        (false, true)
+    );
+    for (_, peer) in mgr.peers.drain() {
+        peer.into_parts().0.shutdown().await.unwrap().unwrap();
+    }
+    relay.abort();
+}
+
 /// A snapshot walk sends an eligible Established peer to the RIB as a batch
 /// of one. When the real RIB holds no outbound registration for it (a
 /// deferred `PeerUp`, or a session that dropped after the probe), the batch
@@ -782,9 +886,17 @@ async fn forward_batch_of_one_commits_for_a_peer_the_rib_has_not_registered() {
 }
 
 #[tokio::test]
-async fn session_gone_rollback_treats_typed_rib_absence_as_fatal() {
+async fn session_gone_rollback_accepts_absence_for_the_acknowledged_static_peer() {
     assert_non_established_rollback_rib_outcome(
         NonEstablishedRollbackRibOutcome::SessionGoneNotFound,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn session_gone_rollback_keeps_unproved_dynamic_absence_fatal() {
+    assert_non_established_rollback_rib_outcome(
+        NonEstablishedRollbackRibOutcome::DynamicSessionGoneNotFound,
     )
     .await;
 }
@@ -795,7 +907,7 @@ async fn non_established_rollback_internal_rib_failure_is_composed_and_rearmed()
 }
 
 #[tokio::test]
-async fn ordinary_export_apply_unknown_state_rearms_until_established_retry() {
+async fn ordinary_export_apply_unknown_state_requires_the_concrete_rib_outcome() {
     let (_cmd_tx, cmd_rx) = mpsc::channel(16);
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(8);
     let mut mgr = PeerManager::new(
@@ -812,50 +924,114 @@ async fn ordinary_export_apply_unknown_state_rearms_until_established_retry() {
     insert_test_managed_peer(
         &mut mgr,
         peer.addr(),
-        sequenced_policy_state_handle(peer.addr(), 1, None, Some(SessionState::Established)),
+        sequenced_policy_state_handle(peer.addr(), 0, None, None, None),
         false,
     );
-    let next = deny_policy_chain();
-
-    mgr.update_runtime_policies(peer.addr(), None, Some(next.clone()))
-        .await
-        .expect("an unknown state keeps ordinary forward compatibility");
-    assert!(
-        mgr.peers
-            .get(&key(peer.addr()))
-            .unwrap()
-            .pending_export_apply,
-        "an unknown state must retain fresh export intent because the peer may actually be Established"
-    );
-    assert!(
-        matches!(rib_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
-        "the unknown-state call must not blindly address an unconfirmed RIB registration"
-    );
-
-    let retry = mgr.update_runtime_policies(peer.addr(), None, Some(next));
-    let drive_rib = async {
-        let RibUpdate::ReplacePeerExportPolicy {
-            peer: actual,
-            reply,
-            ..
-        } = rib_rx.recv().await.unwrap()
-        else {
-            panic!("expected the Established retry to reach the RIB");
+    let old = deny_policy_chain();
+    let new = distinct_deny_policy_chain(1);
+    let absent = || Some(Err(rustbgpd_rib::RibCommandError::not_found("absent")));
+    // Losing the first RIB reply creates genuine outstanding OLD work.
+    // Missing state + absence of NEW must not erase it; actual Ok can.
+    for (chain, response, successful, pending) in [
+        (&old, None, false, true),
+        (&new, absent(), true, true),
+        (&new, Some(Ok(())), true, false),
+        (&old, absent(), true, false),
+    ] {
+        let chain = Some(chain.clone());
+        let apply = mgr.update_runtime_policies(peer.addr(), None, chain.clone());
+        let drive_rib = async {
+            let RibUpdate::ReplacePeerExportPolicy {
+                peer: actual,
+                export_policy,
+                reply,
+                ..
+            } = rib_rx.recv().await.unwrap()
+            else {
+                panic!("the non-authoritative FSM probe must not suppress the RIB operation");
+            };
+            assert_eq!((actual, export_policy), (peer, chain));
+            if let Some(response) = response {
+                reply.send(response).unwrap();
+            }
         };
-        assert_eq!(actual, peer);
-        reply.send(Ok(())).unwrap();
-    };
-    let (result, ()) = tokio::join!(retry, drive_rib);
-    result.expect("the Established retry must consume the retained RIB intent");
-    assert!(
-        !mgr.peers
-            .get(&key(peer.addr()))
-            .unwrap()
-            .pending_export_apply,
-        "a successful authoritative retry must clear export intent"
-    );
+        let (result, ()) = tokio::join!(apply, drive_rib);
+        assert_eq!(result.is_ok(), successful, "{result:?}");
+        let managed = &mgr.peers[&key(peer.addr())];
+        assert_eq!(
+            (managed.pending_refresh, managed.pending_export_apply),
+            (false, pending)
+        );
+    }
 
     mgr.delete_peer(key(peer.addr()), false).await.unwrap();
+}
+
+#[tokio::test]
+async fn missed_export_probe_never_addresses_an_unassigned_or_reassigned_neighbor() {
+    use rustbgpd_transport::RibPeerSlot;
+
+    for unassigned in [true, false] {
+        let (_, commands) = mpsc::channel(8);
+        let (rib, mut inbox) = mpsc::channel(8);
+        let mut mgr = PeerManager::new(
+            commands,
+            65001,
+            Ipv4Addr::LOCALHOST,
+            None,
+            None,
+            BgpMetrics::new(),
+            rib,
+            None,
+        );
+        let addr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 85));
+        insert_test_managed_peer(
+            &mut mgr,
+            addr,
+            sequenced_policy_state_handle(addr, 0, None, None, None),
+            false,
+        );
+        let original = PeerId::allocate(addr.into());
+        let successor = PeerId::allocate(addr.into());
+        assert_ne!(original, successor);
+        let managed = mgr.peers.get_mut(&key(addr)).unwrap();
+        managed.transport_config.rib_peer = if unassigned {
+            managed.is_dynamic = true;
+            RibPeerSlot::allocate_after_open()
+        } else {
+            RibPeerSlot::assigned(original)
+        };
+        if !unassigned {
+            mgr.rib_peers
+                .insert(key(addr), RibPeerSlot::assigned(successor));
+        }
+        let apply = mgr.update_runtime_policies(addr, None, Some(deny_policy_chain()));
+        let result = tokio::select! {
+            result = apply => result,
+            Some(_) = inbox.recv() => panic!("sent an export command for the wrong recipient"),
+        };
+        assert!(result.unwrap_err().contains("matching concrete RIB target"));
+        let managed = &mgr.peers[&key(addr)];
+        assert_eq!(
+            (managed.pending_refresh, managed.pending_export_apply),
+            (false, true)
+        );
+        assert!(matches!(
+            inbox.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(original.release());
+        assert!(successor.release());
+        mgr.peers
+            .remove(&key(addr))
+            .unwrap()
+            .into_parts()
+            .0
+            .shutdown()
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }
 
 #[tokio::test]

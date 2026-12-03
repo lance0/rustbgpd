@@ -7679,14 +7679,13 @@ async fn honor_redrive_delivers_an_owed_route_refresh() {
     harness.shutdown().await;
 }
 
-/// A re-drive selects a peer whose chains match but whose RIB export apply
-/// is still pending. When its state query goes unanswered the apply stays
-/// deferred, so the fan-out must name the peer instead of reporting success
-/// and letting the reload clear its retry.
+/// The honor re-drive can finish an owed export on the registered RIB peer
+/// without a state reply. It must issue the replacement, not just drop the flag.
 #[tokio::test]
-async fn honor_redrive_names_a_peer_still_owing_its_export_apply() {
+async fn honor_redrive_settles_owed_export_on_real_rib_ok_after_a_missed_probe() {
     let prior = export_knob_group_config(2);
-    let mut harness = GenerationHarness::new(&prior);
+    let (mut harness, _clients) = registered_generation(&prior).await;
+    let (commands, recorder) = record_generation_policy_commands(&mut harness);
     let owed: IpAddr = "10.0.1.1".parse().unwrap();
     harness
         .mgr
@@ -7699,23 +7698,18 @@ async fn honor_redrive_names_a_peer_still_owing_its_export_apply() {
         .store(1, Ordering::SeqCst);
 
     let enabled = harness.mgr.current_config.global.honor_blackhole;
-    let partial = harness
+    harness
         .mgr
         .set_honor_blackhole(enabled, None)
         .await
-        .expect_err("a deferred export apply keeps the peer behind");
-    assert_eq!(
-        partial
-            .failed
-            .iter()
-            .map(|(peer, reason)| (peer.clone(), reason.as_str()))
-            .collect::<Vec<_>>(),
-        vec![(key(owed), "export apply owed")],
-    );
+        .expect("the RIB actually replaced the registered peer's export policy");
+    assert_eq!(*commands.lock().unwrap(), vec![("replace", vec![owed])]);
     let managed = &harness.mgr.peers[&key(owed)];
-    assert!(managed.pending_export_apply);
+    assert!(!managed.pending_export_apply);
+    assert!(!managed.pending_refresh);
     assert!(!managed.policy_known_down);
     harness.shutdown().await;
+    recorder.abort();
 }
 
 /// A generation keeps a member's installed RPOL chains when only unused

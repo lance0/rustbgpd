@@ -1271,11 +1271,10 @@ async fn real_rib_slow_dependent() {
     }
 }
 
-/// The unwind's policy restore misses its state probe, so it leaves real
-/// export work owed. The dataset step that follows must not hide that. A
-/// later reload without a dataset change retries the work.
+/// The unwind misses its state probe after the session accepts OLD. The
+/// RIB replacement still restores the clients before the next reload.
 #[tokio::test(start_paused = true)]
-async fn real_rib_missed_probe_keeps_marker() {
+async fn real_rib_missed_probe_restores_export_before_the_next_dataset_change() {
     let target = PAIR[0];
     let mut rig = RealRib::start_with(vec![
         member(target, MOVED, false, true),
@@ -1290,19 +1289,10 @@ async fn real_rib_missed_probe_keeps_marker() {
         .late_state_query_after_export
         .store(2, Ordering::SeqCst);
     let outcome = rig.reload(20, Failure::Rises).await;
-    let peer = rig.harness.mgr.rib_peer_of(&key(addr(target)));
-    let old = rig.prior.resolved_neighbors().unwrap()[0]
-        .export_policy
-        .as_ref()
-        .map(PolicyChain::compiled_shared);
-    let restored = rib_installed_export_chain(&rig.rib_tx, peer).await == old;
-    println!(
-        "RESULT: missed probe: {outcome:?} RIB restored={restored} marker={}",
-        rig.marker(target)
-    );
     assert!(
-        outcome_error(&outcome).contains(Failure::Rises.error()),
-        "FIXTURE: {outcome:?}"
+        matches!(&outcome, ReloadGenerationOutcome::FullyCompensated(error)
+            if error.contains(Failure::Rises.error())),
+        "expected the rising dependent to abort and the unwind to finish: {outcome:?}"
     );
     assert_eq!(rig.harness.export_installs(target), 2, "FIXTURE");
     let late = session.late_state_queries.lock().unwrap().clone();
@@ -1311,52 +1301,113 @@ async fn real_rib_missed_probe_keeps_marker() {
         session.state_queries.load(Ordering::SeqCst) > *late.first().unwrap(),
         "FIXTURE: the dataset step queried the peer after its late probe"
     );
+    let wrong = rig
+        .differences_from_old("after missed restore probe", |_| false)
+        .await;
+    assert_no_differences("after missed restore probe", &wrong);
     assert!(
-        restored || rig.marker(target),
-        "RESULT: the dataset step must not clear the only marker of export work still owed"
+        rig.clients[&addr(target)]
+            .sent
+            .contains(&(ALLOWED, Some(20))),
+        "the target actually advertised NEW before returning to OLD"
     );
-    assert!(!rig.marker(SLOW), "RESULT: {SLOW} owes no export work");
+    let pin = rig.live.pin();
+    assert_eq!((pin.generation, pin.data.records()), (3, 1));
 
-    // A dataset-only reload can't proceed while that work is owed.
-    let generation = rig.live.pin().generation;
+    // Keep the chains and publish the other dataset contents. Both clients
+    // must now receive the previously excluded prefix under their OLD MED.
+    let replacements = rig.policy_commands();
     let outcome = rig.reload(10, Failure::None).await;
-    println!("RESULT: missed probe, then a dataset reload: {outcome:?}");
-    assert!(
-        restored
-            || matches!(&outcome, ReloadGenerationOutcome::RejectedNoEffect(error)
-                if error.contains("has unsettled policy refresh work")),
-        "RESULT: a dataset reload must not publish past owed export work: {outcome:?}"
-    );
-    assert_eq!(rig.live.pin().generation, generation, "RESULT: published");
-
-    // A reload without a dataset change retries the work.
-    let prior = rig.prior.clone();
-    let outcome = rig.harness.apply(&prior).await;
-    println!("RESULT: missed probe, then a policy retry: {outcome:?}");
     assert!(
         matches!(&outcome, ReloadGenerationOutcome::Applied(receipt)
-            if receipt.policy_updated == 1),
-        "RESULT: only the owed peer is retried: {outcome:?}"
+        if receipt.policy_updated == 0),
+        "{outcome:?}"
     );
-    let wrong = rig.differences_from_old("policy retry", |_| false).await;
-    assert_no_differences("policy retry", &wrong);
-    let outcome = rig.reload(10, Failure::None).await;
-    println!("RESULT: missed probe, then a dataset reload after the retry: {outcome:?}");
+    let pin = rig.live.pin();
+    assert_eq!((pin.generation, pin.data.records()), (4, 2));
+    rig.read_clients().await;
+    for (address, med) in [(target, 10), (SLOW, 5)] {
+        assert_eq!(
+            rig.clients[&addr(address)].routes,
+            BTreeMap::from([(ALLOWED, Some(med)), (CANDIDATE_ONLY, Some(med))])
+        );
+    }
+
+    let unchanged = rig.harness.mgr.current_config.clone();
+    let outcome = rig.harness.apply(&unchanged).await;
     assert!(
-        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
-        "RESULT: the dataset reload must apply after the retry: {outcome:?}"
+        matches!(&outcome, ReloadGenerationOutcome::Applied(receipt)
+        if receipt.policy_updated == 0),
+        "{outcome:?}"
     );
-    assert_eq!(rig.live.pin().generation, generation + 1);
+    assert_eq!(rig.live.pin().generation, 4);
+    assert_eq!(rig.harness.export_installs(target), 2);
+    assert_eq!(
+        rig.policy_commands(),
+        replacements,
+        "no chain replacement was owed"
+    );
     rig.shutdown().await;
 }
 
-fn outcome_error(outcome: &ReloadGenerationOutcome) -> &str {
-    match outcome {
-        ReloadGenerationOutcome::RejectedNoEffect(error)
-        | ReloadGenerationOutcome::FullyCompensated(error)
-        | ReloadGenerationOutcome::CompensationAmbiguous(error) => error,
-        ReloadGenerationOutcome::Applied(receipt) => panic!("FIXTURE: {receipt:?}"),
-    }
+/// A failed replacement, unlike a missed state probe followed by a real
+/// receipt, leaves export work owed. Reject a dataset publication until a
+/// policy retry reaches the registered peer.
+#[tokio::test(start_paused = true)]
+async fn real_rib_undelivered_export_replacement_blocks_dataset_publication() {
+    let target = PAIR[0];
+    let mut rig = RealRib::start_with(vec![member(target, MOVED, false, true)]).await;
+    let (candidate, _) = rig.candidate(20);
+    let new = candidate.resolved_neighbors().unwrap()[0]
+        .export_policy
+        .clone();
+    // Lose the manager's command lane, not its session or its RIB writer.
+    // The session accepts NEW; the replacement cannot be enqueued.
+    let (closed, inbox) = mpsc::channel(1);
+    drop(inbox);
+    let live = std::mem::replace(&mut rig.harness.mgr.rib_tx, closed);
+    let error = rig
+        .harness
+        .mgr
+        .update_runtime_policies(addr(target), None, new.clone())
+        .await
+        .expect_err("no RIB command can enter the closed lane");
+    rig.harness.mgr.rib_tx = live;
+    assert!(error.contains("RIB manager unavailable"), "{error}");
+    assert!(rig.marker(target));
+    let outcome = rig.reload(10, Failure::None).await;
+    assert!(
+        matches!(&outcome, ReloadGenerationOutcome::RejectedNoEffect(error)
+        if error.contains("has unsettled policy refresh work")),
+        "{outcome:?}"
+    );
+    let pin = rig.live.pin();
+    assert_eq!((pin.generation, pin.data.records()), (1, 1));
+    rig.read_clients().await;
+    assert_eq!(
+        rig.clients[&addr(target)].routes,
+        BTreeMap::from([(ALLOWED, Some(10))])
+    );
+    assert!(rig.marker(target));
+
+    rig.harness
+        .mgr
+        .update_runtime_policies(addr(target), None, new)
+        .await
+        .unwrap();
+    assert!(!rig.marker(target));
+    rig.read_clients().await;
+    assert_eq!(
+        rig.clients[&addr(target)].routes,
+        BTreeMap::from([(ALLOWED, Some(20))])
+    );
+    let outcome = rig.reload(20, Failure::None).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(rig.live.pin().generation, 2);
+    rig.shutdown().await;
 }
 
 /// Run a generation's steps by hand up to a rejected dataset step, then its
