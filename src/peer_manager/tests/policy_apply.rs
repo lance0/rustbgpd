@@ -649,8 +649,9 @@ async fn assert_non_established_rollback_rib_outcome(
         }
     }
 
-    mgr.delete_peer(key(flapping.addr()), false).await.unwrap();
-    mgr.delete_peer(key(failing.addr()), false).await.unwrap();
+    for (_, peer) in mgr.peers.drain() {
+        peer.into_parts().0.shutdown().await.unwrap().unwrap();
+    }
 }
 
 #[tokio::test]
