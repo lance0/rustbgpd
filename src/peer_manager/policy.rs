@@ -680,7 +680,58 @@ enum PlannedExport {
     Unchanged,
     /// The acknowledged dynamic session still had no RIB identity.
     BeforeRegistration,
-    Rib(PeerExportPolicyReplacement, bool),
+    Rib(PeerExportPolicyReplacement, ExportAbsence),
+}
+
+enum ExportAbsence {
+    ObservedState,
+    SameStaticPrimary,
+    Unproved,
+}
+
+// A dynamic reaccept adopts its range/group. A collision candidate, or a
+// predecessor still represented by this primary, is not the ACKing owner.
+fn sole_static_export_owner(peer: &super::ManagedPeer, session: u64) -> bool {
+    !peer.is_dynamic
+        && peer.session_id() == session
+        && peer.pending_inbound.is_none()
+        && peer
+            .handle()
+            .rib_registration_owner(session)
+            .is_none_or(|owner| owner == session)
+}
+
+impl PolicyRollbackPeerPlan {
+    fn accepts_export_absence(&self, manager: &PeerManager) -> bool {
+        match &self.export_restore {
+            PlannedExport::Rib(_, ExportAbsence::ObservedState) => true,
+            PlannedExport::Rib(target, ExportAbsence::SameStaticPrimary) => {
+                manager.peers.get(&self.peer_key).is_some_and(|peer| {
+                    sole_static_export_owner(peer, self.session_id)
+                        && !peer.export_install_unknown
+                        && peer.export_policy == target.export_policy
+                        && peer
+                            .transport_config
+                            .rib_peer
+                            .current(self.peer_key.address)
+                            == target.peer
+                })
+            }
+            _ => false,
+        }
+    }
+}
+
+impl ExportAbsence {
+    fn after_install(positive_state: bool, same_static_target: bool) -> Self {
+        if positive_state {
+            Self::ObservedState
+        } else if same_static_target {
+            Self::SameStaticPrimary
+        } else {
+            Self::Unproved
+        }
+    }
 }
 
 impl PlannedExport {
@@ -3843,14 +3894,13 @@ impl PeerManager {
     /// Both halves run under `await_with_readiness` either way.
     pub(super) async fn replace_peer_export_policy_in_rib(
         &mut self,
-        peer: &PeerKey,
+        rib_peer: PeerId,
         export_policy: Option<PolicyChain>,
         retry_owner: Option<&rustbgpd_rib::update::ExportRegistration>,
         rib_budget: Option<&mut LazyRibBudget>,
         operator_reads: OperatorReadAdmission,
     ) -> Result<(), RibCommandError> {
         let deadline = rib_budget.map(LazyRibBudget::deadline);
-        let rib_peer = self.rib_peer_of(peer);
         if retry_owner.is_some_and(|owner| owner.peer != rib_peer) {
             return Err(RibCommandError::internal(
                 "export retry target no longer owns the captured RIB identity",
@@ -3887,10 +3937,10 @@ impl PeerManager {
             let result = reply_rx
                 .await
                 .map_err(|_| RibCommandError::internal("RIB manager dropped reply"))?;
-            // An admitted operator read can hold this waiter past its deadline.
-            // A now-ready Ok has no completion timestamp; it proves the install,
-            // but no longer discharges this snapshot's independent OLD retry.
-            if retry_owner.is_some() && result.is_ok() && expired() {
+            // Serving an operator read can delay polling an admitted command.
+            // Neither an Ok nor absence observed late proves timely settlement;
+            // the RIB still completes the admitted work in order.
+            if matches!(result, Ok(()) | Err(RibCommandError::NotFound(_))) && expired() {
                 return Err(timed_out());
             }
             result
@@ -4350,7 +4400,11 @@ impl PeerManager {
         failure_code: &mut Option<RuntimeConfigPolicyFailureCode>,
         errors: &mut Vec<String>,
     ) {
-        if !self.rollback_session_owns(plan) {
+        if !self.rollback_session_owns(plan)
+            || plan.export_restore.replacement().is_some_and(|target| {
+                !target.peer.is_live() || self.rib_peer_of(&plan.peer_key) != target.peer
+            })
+        {
             self.retain_policy_rollback_rib_intent(plan);
             failure_code.get_or_insert(RuntimeConfigPolicyFailureCode::RollbackPeerGone);
             errors.push(format!(
@@ -4706,10 +4760,7 @@ impl PeerManager {
                             match receipt {
                                 PeerExportPolicyRestoreReceipt::Restored { .. } => {}
                                 PeerExportPolicyRestoreReceipt::NotFound { .. }
-                                    if matches!(
-                                        plan.export_restore,
-                                        PlannedExport::Rib(_, true)
-                                    ) =>
+                                    if plan.accepts_export_absence(self) =>
                                 {
                                     info!(
                                         peer = %plan.peer_key.address,
@@ -5961,6 +6012,9 @@ impl PeerManager {
             .peers
             .get_mut_with_handle(&peer_key)
             .expect("the owned policy update retains its managed peer");
+        // Freeze the session's target before sending the install. Looking it
+        // up by address afterwards cannot identify which neighbor accepted C.
+        let installed_peer = managed.transport_config.rib_peer.current(address);
 
         let export_apply_result = if export_changed {
             if let Some(w) = work.as_deref_mut() {
@@ -6151,6 +6205,11 @@ impl PeerManager {
             });
         }
 
+        let static_registration_inherits = needs_export_apply
+            && !is_established
+            && !is_known_non_established
+            && sole_static_export_owner(&self.peers[&peer_key], session_id);
+
         if !is_rollback {
             // A forward walk defers only the RIB step of an Established peer,
             // and with it the Route Refresh that must follow that step. An
@@ -6206,7 +6265,10 @@ impl PeerManager {
                                 .and_then(|w| w.export_owner.clone()),
                             export_policy,
                         },
-                        is_established || is_known_non_established,
+                        ExportAbsence::after_install(
+                            is_established || is_known_non_established,
+                            static_registration_inherits && peer == installed_peer,
+                        ),
                     )
                 } else if managed.is_dynamic
                     && managed.session_id() == session_id
@@ -6262,7 +6324,7 @@ impl PeerManager {
             .and_then(|w| w.export_owner.as_ref())
             .filter(|_| prior_retry);
         if needs_export_apply
-            && (is_established || is_rollback)
+            && (!is_known_non_established || is_rollback)
             && (!prior_retry || retry_owner.is_some())
         {
             // The RIB step sits between session-side hot-apply (already
@@ -6289,26 +6351,37 @@ impl PeerManager {
             // back. Try the authoritative restore even when the session query
             // positively reports a non-Established state.
             //
-            // Nor does Established prove registration: the RIB defers a large
-            // table's `PeerUp` registration behind queued work, and a session
-            // can drop after the probe. A typed NotFound proves no outbound
-            // object holds any chain, and the session enqueued its accepted
-            // chain on the RIB channel before acknowledging the hot-apply, so
-            // the registration that follows installs it. Accept that absence
-            // for any positively observed session state, forward or rollback.
-            // A SessionGone or timed-out probe remains ambiguous and
-            // fail-closed: it cannot show which session took the edit.
-            // Only a replacement on the original registration can settle
-            // an outstanding retry under the unchanged OLD chain.
-            let rib_outcome = self
-                .replace_peer_export_policy_in_rib(
-                    &peer_key,
+            // After a missed probe, ask the RIB, not the FSM. Its single
+            // reply belongs to the concrete ID sent on this command. Without
+            // an ID shared by the install and the command, don't write at all.
+            let target = self.rib_peer_of(&peer_key);
+            // OPEN can assign this very session's one-way slot after the
+            // install. Keep that existing positive-state path; an inconclusive
+            // probe does not qualify an initially unassigned recipient.
+            let session_target = if installed_peer == PeerId::UNASSIGNED
+                && (is_established || is_known_non_established)
+            {
+                self.peers[&peer_key]
+                    .transport_config
+                    .rib_peer
+                    .current(address)
+            } else {
+                installed_peer
+            };
+            let rib_outcome = if !target.is_live() || target != session_target {
+                Err(RibCommandError::internal(
+                    "export policy install has no matching concrete RIB target",
+                ))
+            } else {
+                self.replace_peer_export_policy_in_rib(
+                    target,
                     export_policy,
                     retry_owner,
                     rib_budget,
                     operator_reads,
                 )
-                .await;
+                .await
+            };
             match rib_outcome {
                 Ok(()) => {
                     if let Some(w) = work.as_deref_mut()
@@ -6318,9 +6391,12 @@ impl PeerManager {
                     }
                 }
                 Err(error @ RibCommandError::NotFound(_))
-                    if is_established || is_known_non_established =>
+                    if target.is_live()
+                        && (is_established
+                            || is_known_non_established
+                            || static_registration_inherits) =>
                 {
-                    if prior_retry {
+                    if had_pending_export_apply || prior_retry {
                         self.peers.get_mut(&peer_key).unwrap().pending_export_apply = true;
                     }
                     info!(

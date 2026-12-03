@@ -1742,7 +1742,7 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
         Drive::RetainedStaleCapacity => manager.query_peer_retained_stale(
             &key(peers[0]), None, OperatorReadAdmission::Served).await.map(drop).map_err(|e| e.to_string()),
         Drive::ExportReplacementCapacity => manager.replace_peer_export_policy_in_rib(
-            &key(peers[0]), Some(deny_policy_chain()), None, None, OperatorReadAdmission::Served).await.map_err(|e| e.to_string()),
+            manager.rib_peer_of(&key(peers[0])), Some(deny_policy_chain()), None, None, OperatorReadAdmission::Served).await.map_err(|e| e.to_string()),
         Drive::DatasetExportCapacity { failed_restore } => manager.reevaluate_dataset_exports(
             peers.iter().copied().map(key).collect(), if failed_restore { OperatorReadAdmission::Fenced {
                 reason: "an earlier failed restoration retains its fence while awaiting capacity",
@@ -3441,7 +3441,7 @@ async fn expired_capacity_wait_finishes_its_admitted_read_without_late_dispatch(
                     .map_err(|error| error.to_string()),
                 CapacityStep::ExportReplacement => manager
                     .replace_peer_export_policy_in_rib(
-                        &target,
+                        manager.rib_peer_of(&target),
                         Some(deny_policy_chain()),
                         None,
                         Some(&mut walk),
@@ -3531,6 +3531,23 @@ async fn registered_retry_rib(
 /// even the rejected rows leave its real install intact.
 #[tokio::test(start_paused = true)]
 async fn original_export_credit_uses_its_deadline_after_admission() {
+    assert_export_receipt_deadline(DeadlineExport::Original).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn fresh_export_install_and_typed_absence_require_timely_receipts() {
+    assert_export_receipt_deadline(DeadlineExport::Registered).await;
+    assert_export_receipt_deadline(DeadlineExport::Absent).await;
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DeadlineExport {
+    Original,
+    Registered,
+    Absent,
+}
+
+async fn assert_export_receipt_deadline(kind: DeadlineExport) {
     // Milliseconds after the operator read begins, 50 ms before expiry.
     for (reply_at, resume_at, timely) in [
         (Some(40), 40, true),
@@ -3551,6 +3568,21 @@ async fn original_export_credit_uses_its_deadline_after_admission() {
             .handle()
             .capture_export_registration(peer, member.session_id())
             .unwrap();
+        let absent = matches!(kind, DeadlineExport::Absent);
+        if absent {
+            member
+                .handle()
+                .rib_registration_state()
+                .send_test_lifecycle(
+                    &actual,
+                    RibUpdate::PeerDown {
+                        peer,
+                        session_id: member.session_id(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
         let (send, mut received) = mpsc::channel(1);
         manager.rib_tx = send;
         let (operator, reads) = mpsc::channel(1);
@@ -3560,9 +3592,9 @@ async fn original_export_credit_uses_its_deadline_after_admission() {
             let mut walk = super::super::policy::LazyRibBudget::default();
             manager
                 .replace_peer_export_policy_in_rib(
-                    &key(addr),
+                    peer,
                     Some(deny_policy_chain()),
-                    Some(&original),
+                    matches!(kind, DeadlineExport::Original).then_some(&original),
                     Some(&mut walk),
                     OperatorReadAdmission::Served,
                 )
@@ -3570,7 +3602,7 @@ async fn original_export_credit_uses_its_deadline_after_admission() {
         });
         let mut command = received.recv().await.unwrap();
         let RibUpdate::ReplacePeerExportPolicy { reply, .. } = &mut command else {
-            panic!("guarded replacement not admitted")
+            panic!("replacement not admitted")
         };
         let (real, applied) = oneshot::channel();
         let mut caller = Some(std::mem::replace(reply, real));
@@ -3596,9 +3628,13 @@ async fn original_export_credit_uses_its_deadline_after_admission() {
             .await;
         }
         actual.send(command).await.unwrap();
-        applied.await.unwrap().unwrap();
+        let receipt = applied.await.unwrap();
+        assert_eq!(
+            matches!(receipt, Err(rustbgpd_rib::RibCommandError::NotFound(_))),
+            absent
+        );
         if reply_at.is_some() {
-            caller.take().unwrap().send(Ok(())).unwrap();
+            caller.take().unwrap().send(receipt).unwrap();
         }
         tokio::time::advance(
             (read_at + Duration::from_millis(resume_at))
@@ -3612,13 +3648,20 @@ async fn original_export_credit_uses_its_deadline_after_admission() {
         gate.release();
         assert!(!row.await.unwrap().unwrap().stale);
         let result = operation.await.unwrap();
-        assert_eq!(
-            result.is_ok(),
-            timely,
-            "{reply_at:?}/{resume_at}: {result:?}"
-        );
-        if let Err(error) = result {
-            assert!(error.to_string().contains("budget"), "{error}");
+        if timely && absent {
+            assert!(matches!(
+                result,
+                Err(rustbgpd_rib::RibCommandError::NotFound(_))
+            ));
+        } else {
+            assert_eq!(
+                result.is_ok(),
+                timely,
+                "{kind:?} {reply_at:?}/{resume_at}: {result:?}"
+            );
+            if let Err(error) = result {
+                assert!(error.to_string().contains("budget"), "{error}");
+            }
         }
         drop(caller);
         let (reply, installed) = oneshot::channel();
@@ -3627,8 +3670,11 @@ async fn original_export_credit_uses_its_deadline_after_admission() {
             .await
             .unwrap();
         assert_eq!(
-            installed.await.unwrap().unwrap().chain,
-            Some(deny_policy_chain().compiled_shared())
+            installed
+                .await
+                .unwrap()
+                .and_then(|installed| installed.chain),
+            (!absent).then(|| deny_policy_chain().compiled_shared())
         );
         actor.abort();
     }
@@ -3657,7 +3703,7 @@ async fn inline_capacity_wait_outlives_rib_reply_timeout_and_then_dispatches() {
     let transaction = tokio::spawn(async move {
         let result = manager
             .replace_peer_export_policy_in_rib(
-                &key(peer),
+                manager.rib_peer_of(&key(peer)),
                 Some(deny_policy_chain()),
                 None,
                 None,
