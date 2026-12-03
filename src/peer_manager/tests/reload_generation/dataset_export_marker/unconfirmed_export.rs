@@ -423,3 +423,75 @@ async fn a_late_rib_restore_receipt_cannot_turn_the_failure_clean() {
     rig.shutdown().await;
     relay.await.unwrap();
 }
+
+/// Start the transaction with one registered writer already on NEW. This
+/// tests the repair postcondition, not how registration could get there.
+#[tokio::test(start_paused = true)]
+async fn dropped_reply_restores_an_already_changed_writer() {
+    let target = addr(PAIR[1]);
+    let mut rig = RealRib::with_sessions(
+        PAIR[..2]
+            .iter()
+            .map(|&p| member(p, MOVED, false, true))
+            .collect(),
+        |p| {
+            session(
+                p,
+                if p == target {
+                    Answer::Drop
+                } else {
+                    Answer::Ack
+                },
+                Attempts::default(),
+            )
+        },
+    )
+    .await;
+    let change = targets(&rig);
+    let new = &change[1].export_policy;
+    let peer_key = key(target);
+    let peer = rig.harness.mgr.rib_peer_of(&peer_key);
+    let old = rig.harness.mgr.peers[&peer_key].export_policy.clone();
+    assert_ne!(&old, new);
+    let (reply, done) = oneshot::channel();
+    rig.rib_tx
+        .send(RibUpdate::ReplacePeerExportPolicy {
+            peer,
+            expected_registration: None,
+            export_policy: new.clone(),
+            reply,
+        })
+        .await
+        .unwrap();
+    done.await.unwrap().unwrap();
+    rig.read_clients().await;
+    assert_eq!(
+        rib_installed_export_chain(&rig.rib_tx, peer).await,
+        new.as_ref().map(PolicyChain::compiled_shared)
+    );
+    assert_eq!(
+        rig.clients[&target].routes,
+        BTreeMap::from([(ALLOWED, Some(20))])
+    );
+    assert_eq!(rig.harness.mgr.peers[&peer_key].export_policy, old);
+
+    let failure = rig
+        .harness
+        .mgr
+        .apply_resolved_policy_snapshot_classified(change, true)
+        .await
+        .unwrap_err();
+    assert_eq!(failure.kind, FullyCompensated, "{failure:?}");
+    assert!(failure.message.contains("dropped reply"), "{failure:?}");
+    let managed = &rig.harness.mgr.peers[&peer_key];
+    assert!(!managed.pending_refresh && !managed.pending_export_apply);
+    assert!(!managed.export_install_unknown);
+    let wrong = rig
+        .differences_from_old("already changed writer", |_| false)
+        .await;
+    // Check both the readvertised and a newly learned prefix on the same
+    // receiver; neither may still use the writer's pre-repair MED 20.
+    assert_fresh_exports(&mut rig).await;
+    assert_no_differences("already changed writer", &wrong);
+    rig.shutdown().await;
+}
