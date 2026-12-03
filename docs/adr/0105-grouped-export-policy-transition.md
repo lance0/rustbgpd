@@ -757,6 +757,14 @@ leaves retry intent where the existing per-peer path can preserve it. A later
 persistence failure replays the successful transaction's returned prior token
 through the same transaction owner.
 
+During forward cohort setup, a timeout or dropped reply does not say which
+export chain the session installed. If that member's import chain did not
+change, rollback starts with that member, even if the timeout was spent
+waiting for mailbox space. The ordinary restore reinstalls its prior session
+chain and accounts for the RIB registration. A definite session refusal or
+closed mailbox does not add the member to the RIB restore. Failure during
+rollback never puts the candidate back.
+
 Rollback session and bookkeeping restoration remains newest first and may do
 O(peers) bounded session work. PeerManager supplies the captured RIB priors in
 original forward order as one rollback-only exact batch. The RIB rejects

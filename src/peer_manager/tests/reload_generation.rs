@@ -290,6 +290,14 @@ impl GenerationHarness {
     /// As [`Self::new`], started inside a planned restart's window as the
     /// daemon starts: the startup neighbors are the restart's roster.
     fn new_at(config: &Config, restart_until: Option<std::time::Instant>) -> Self {
+        Self::with_sessions(config, restart_until, generation_session)
+    }
+
+    fn with_sessions(
+        config: &Config,
+        restart_until: Option<std::time::Instant>,
+        session: impl Fn(IpAddr) -> (PeerHandle, Arc<GenerationSessionCounters>),
+    ) -> Self {
         let (_tx, rx) = mpsc::channel(16);
         let (rib_tx, rib) = spawn_generation_rib(false);
         let mgr = PeerManager::new_with_config(
@@ -313,16 +321,23 @@ impl GenerationHarness {
         };
         for resolved in config.resolved_neighbors().unwrap() {
             let addr = resolved.transport_config.remote_addr.ip();
-            harness.install(&key(addr), resolved);
+            harness.install_session(&key(addr), resolved, session(addr));
         }
         harness
     }
 
     /// One fake Established session for `resolved`, keyed `peer_key`.
     fn install(&mut self, peer_key: &PeerKey, resolved: crate::config::ResolvedNeighbor) {
-        let addr = peer_key.address;
-        let (handle, session_counters) = generation_session(addr);
-        self.counters.insert(addr, session_counters);
+        self.install_session(peer_key, resolved, generation_session(peer_key.address));
+    }
+
+    fn install_session(
+        &mut self,
+        peer_key: &PeerKey,
+        resolved: crate::config::ResolvedNeighbor,
+        (handle, counters): (PeerHandle, Arc<GenerationSessionCounters>),
+    ) {
+        self.counters.insert(peer_key.address, counters);
         let session_id = self.mgr.next_session_id.max(1);
         let tcp_ao_protected = resolved.transport_config.tcp_ao.is_some();
         self.mgr.peers.insert(

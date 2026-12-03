@@ -4,6 +4,8 @@
 //! the return it covers.
 use super::*;
 
+mod unconfirmed_export;
+
 use std::fmt::Write as _;
 
 use crate::peer_manager::policy::DatasetRefreshFailure;
@@ -847,12 +849,19 @@ impl RealRib {
     }
 
     async fn start_with(members: Vec<Member>) -> Self {
+        Self::with_sessions(members, generation_session).await
+    }
+
+    async fn with_sessions(
+        members: Vec<Member>,
+        session: impl Fn(IpAddr) -> (PeerHandle, Arc<GenerationSessionCounters>),
+    ) -> Self {
         let fixture = RsFixture::new();
         std::fs::write(fixture.dir.path().join("members.list"), "64500\n").unwrap();
         Self::write(&fixture, &members, 10);
         let prior = fixture.load();
         let live = Arc::clone(prior.policy.dataset_bindings.get("members").unwrap());
-        let mut harness = Box::new(GenerationHarness::new(&prior));
+        let mut harness = Box::new(GenerationHarness::with_sessions(&prior, None, session));
         let (rib_tx, rib_rx) = mpsc::channel::<RibUpdate>(256);
         let rib = tokio::spawn(
             rustbgpd_rib::RibManager::new(
