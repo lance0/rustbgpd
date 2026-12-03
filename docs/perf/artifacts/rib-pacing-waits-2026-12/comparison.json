@@ -11,6 +11,7 @@
   },
   "scope": "Historical local campaigns; not release-candidate qualification",
   "source_columns": [
+    "scored-windows.csv",
     "window-maxima.csv",
     "join-probes.csv",
     "policy-moves.csv",
