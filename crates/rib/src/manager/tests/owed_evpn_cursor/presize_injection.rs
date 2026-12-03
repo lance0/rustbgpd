@@ -359,7 +359,8 @@ async fn actor_restage_under_a_cursor() -> (usize, [usize; 2]) {
 /// what it holds, against 1.9 times without the presize.
 #[tokio::test(start_paused = true)]
 async fn an_rtc_restage_under_an_evpn_cursor_through_the_actor_loop_fits() {
-    let ((rows, head), (_, control)) = with_control_async(actor_restage_under_a_cursor).await;
+    let ((rows, head), (_, control)) =
+        Box::pin(with_control_async(actor_restage_under_a_cursor)).await;
     assert_at_or_below_control(&head, &control, "actor RTC restage");
     assert_fitted(head[0], rows, "actor RTC restage");
 }

@@ -1,18 +1,15 @@
 ### Fixed
 
 - On batched unicast policy changes and rollbacks during planned restart,
-  a route-server client with a complete list of admitted routes keeps its
-  ordinary advertisements until selection resumes. Other families and
-  permitted hold-exempt routes can update immediately. On release, the
-  client gets obsolete path withdrawals and current route attributes before
-  any owed End-of-RIB. A successful reload does not mean all clients have
-  converged. The configured restart window is usually 120 seconds; a slow
-  writer can finish later. Do not rely on a reload to withdraw a frozen
-  route immediately. This change covers grouped unicast clients; clients
-  receiving multiple paths use a separate export path.
-  If two live sessions overlap, a returning session withdraws its own
-  obsolete routes before its marker. Its saved list stays within the same
-  peer and daemon memory limits; the other session cannot use it.
+  a route-server client with a complete list of admitted routes keeps the
+  held family's ordinary advertisements until selection resumes. Permitted
+  hold-exempt routes can still update immediately. On release, the client
+  receives obsolete path withdrawals and current route attributes for the held
+  family before any owed End-of-RIB. A successful reload does not mean all
+  clients have converged. The configured restart window is usually 120
+  seconds; a slow writer can finish later. Do not rely on a reload to
+  withdraw a frozen route immediately. This change covers grouped unicast
+  clients; clients receiving multiple paths use a separate export path.
 - A rollback without a saved list keeps its existing behavior. If memory
   runs out at capture, on an admitted write, or during release, only that
   client returns to its existing recovery path. Check
