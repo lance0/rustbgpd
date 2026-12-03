@@ -1070,6 +1070,50 @@ pub struct PeerExportPolicyReplacement {
     pub peer: PeerId,
     /// New effective export policy (`None` = permit-all/global fallback resolved already).
     pub export_policy: Option<PolicyChain>,
+    /// Only a rollback snapshot with outstanding OLD export work supplies this
+    /// witness. It qualifies the receipt, not whether to repair the active peer.
+    pub original_registration: Option<ExportRegistration>,
+}
+
+/// One outbound registration. A reconnect in the same task reuses its session
+/// ID but replaces the queue. A weak sender does not keep that queue open.
+#[derive(Clone, Debug)]
+pub struct ExportRegistration {
+    /// Peer that registered this writer.
+    pub peer: PeerId,
+    /// The registering manager task's generation.
+    pub session_id: u64,
+    writer: tokio::sync::mpsc::WeakSender<OutboundRouteUpdate>,
+}
+
+impl ExportRegistration {
+    /// Capture the writer supplied in this registration's `PeerUp`.
+    #[must_use]
+    pub fn new(
+        peer: PeerId,
+        session_id: u64,
+        writer: &tokio::sync::mpsc::Sender<OutboundRouteUpdate>,
+    ) -> Self {
+        Self {
+            peer,
+            session_id,
+            writer: writer.downgrade(),
+        }
+    }
+
+    /// Check the stable identifiers, which alone do not distinguish reconnects.
+    #[must_use]
+    pub fn names(&self, peer: PeerId, session_id: u64) -> bool {
+        (self.peer, self.session_id) == (peer, session_id)
+    }
+
+    /// Compare a live writer without retaining it beyond this synchronous check.
+    #[must_use]
+    pub fn matches_writer(&self, writer: &tokio::sync::mpsc::Sender<OutboundRouteUpdate>) -> bool {
+        self.writer
+            .upgrade()
+            .is_some_and(|original| original.same_channel(writer))
+    }
 }
 
 /// The largest per-member cost a paced export-policy walk has measured so
@@ -1095,6 +1139,9 @@ pub struct PacedApplyOutcome {
     /// Members this command applied: every sent member that is neither
     /// pending nor skipped, all before the first pending one.
     pub applied: usize,
+    /// Applied peers whose supplied original registration matched at commit,
+    /// in caller order. Ordinary forward commands collect no evidence.
+    pub restored_sessions: Vec<PeerId>,
     /// The walk's cost estimate, updated with this command's measurements;
     /// `None` until a pass has measured an applied member.
     pub cost: Option<PacedMemberCost>,
@@ -1105,7 +1152,13 @@ pub struct PacedApplyOutcome {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PeerExportPolicyRestoreReceipt {
     /// The peer was registered and its prior export policy was restored.
-    Restored { peer: PeerId },
+    Restored {
+        peer: PeerId,
+        /// True only if this member supplied a witness and the writer that
+        /// completed the restore was the same registration. A successor can
+        /// legitimately be restored without discharging prior OLD work.
+        original_matched: bool,
+    },
     /// The peer was no longer registered when the rollback batch executed.
     NotFound { peer: PeerId },
     /// The peer is registered and still holds the chain being rolled back:
@@ -1116,9 +1169,11 @@ pub enum PeerExportPolicyRestoreReceipt {
 
 impl PeerExportPolicyRestoreReceipt {
     #[must_use]
-    pub const fn peer(self) -> PeerId {
+    pub const fn peer(&self) -> PeerId {
         match self {
-            Self::Restored { peer } | Self::NotFound { peer } | Self::Deferred { peer } => peer,
+            Self::Restored { peer, .. } | Self::NotFound { peer } | Self::Deferred { peer } => {
+                *peer
+            }
         }
     }
 }
@@ -3926,6 +3981,8 @@ pub enum RibUpdate {
     ReplacePeerExportPolicy {
         /// The target peer.
         peer: PeerId,
+        /// When retrying an obligation on one registration, do not mutate a successor.
+        expected_registration: Option<ExportRegistration>,
         /// New effective export policy (`None` = permit-all/global fallback resolved already).
         export_policy: Option<PolicyChain>,
         /// Response channel for success/failure.

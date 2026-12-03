@@ -86,6 +86,7 @@ impl Fleet {
         self.members
             .iter()
             .map(|&peer| PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(self.next.clone()),
             })
@@ -115,6 +116,7 @@ impl Fleet {
                 replacements: peers
                     .iter()
                     .map(|&peer| PeerExportPolicyReplacement {
+                        original_registration: None,
                         peer,
                         export_policy: Some(self.next.clone()),
                     })
@@ -164,6 +166,7 @@ impl Fleet {
         let (reply, mut response) = oneshot::channel();
         self.manager
             .handle_update(RibUpdate::ReplacePeerExportPolicy {
+                expected_registration: None,
                 peer,
                 export_policy: Some(self.next.clone()),
                 reply,
@@ -661,6 +664,7 @@ fn paced_command_applies_the_admitted_prefix_through_one_pass() {
         fleet
             .manager
             .handle_update(RibUpdate::ReplacePeerExportPolicy {
+                expected_registration: None,
                 peer,
                 export_policy: Some(initial.clone()),
                 reply,
@@ -778,6 +782,7 @@ fn paced_walk_split_mid_list_commits_every_member_once_and_in_order() {
             replacements: order
                 .iter()
                 .map(|&peer| PeerExportPolicyReplacement {
+                    original_registration: None,
                     peer,
                     export_policy: Some(fleet.next.clone()),
                 })
@@ -873,6 +878,7 @@ fn paced_command_rejects_duplicates_before_mutation() {
             replacements: [deferred[0], deferred[0]]
                 .iter()
                 .map(|&peer| PeerExportPolicyReplacement {
+                    original_registration: None,
                     peer,
                     export_policy: Some(fleet.next.clone()),
                 })
@@ -903,6 +909,7 @@ fn paced_command_with_a_dropped_reply_is_skipped() {
         .manager
         .handle_update(RibUpdate::ApplyPacedExportPolicies {
             replacements: vec![PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: deferred[0],
                 export_policy: Some(fleet.next.clone()),
             }],
@@ -997,6 +1004,7 @@ fn empty_family_policy_work(moved: usize, restore: bool) -> (usize, usize, usize
     let replacements = members
         .iter()
         .map(|&peer| PeerExportPolicyReplacement {
+            original_registration: None,
             peer,
             export_policy: Some(fleet.next.clone()),
         })
@@ -1036,6 +1044,7 @@ fn empty_family_policy_work(moved: usize, restore: bool) -> (usize, usize, usize
         let replacements = pending
             .iter()
             .map(|&peer| PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(fleet.next.clone()),
             })
@@ -1122,10 +1131,12 @@ fn empty_family_unchanged_and_missing_members_avoid_resync() {
     let missing = peer_v4(Ipv4Addr::new(192, 0, 2, 250));
     let replacements = vec![
         PeerExportPolicyReplacement {
+            original_registration: None,
             peer,
             export_policy: Some(old),
         },
         PeerExportPolicyReplacement {
+            original_registration: None,
             peer: missing,
             export_policy: Some(fleet.next.clone()),
         },
@@ -1150,7 +1161,10 @@ fn empty_family_unchanged_and_missing_members_avoid_resync() {
         response.try_recv().unwrap().unwrap(),
         vec![
             PeerExportPolicyRestoreReceipt::NotFound { peer: missing },
-            PeerExportPolicyRestoreReceipt::Restored { peer },
+            PeerExportPolicyRestoreReceipt::Restored {
+                original_matched: false,
+                peer
+            },
         ]
     );
     assert_eq!(visits.load(Ordering::Relaxed), 0);
@@ -1189,6 +1203,7 @@ fn empty_family_member_unlocks_between_batch_and_paced_apply() {
         .manager
         .handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
             replacements: vec![PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(fleet.next.clone()),
             }],
@@ -1236,6 +1251,7 @@ fn empty_family_deferred_restore_handles_departure_and_replacement() {
         let prior = fleet.manager.export_chains[&peer].clone();
         fleet.step(peer).unwrap();
         let replacements = vec![PeerExportPolicyReplacement {
+            original_registration: None,
             peer,
             export_policy: prior.clone(),
         }];

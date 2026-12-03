@@ -146,6 +146,7 @@ fn queue(seed: u64, wires: &mut [Log], stable: &mut [bool]) -> Vec<RibUpdate> {
                         safi: Safi::Unicast,
                     }),
                     1 => queue.push(RibUpdate::ReplacePeerExportPolicy {
+                        expected_registration: None,
                         peer,
                         export_policy: None,
                         reply: oneshot::channel().0,

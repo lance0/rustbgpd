@@ -104,6 +104,7 @@ async fn accepted_export_policy_survives_rib_collision_promotion() {
     session
         .rib_tx
         .send(RibUpdate::ReplacePeerExportPolicy {
+            expected_registration: None,
             peer: PeerId::from_addr(session.peer_ip),
             export_policy: Some(next.clone()),
             reply,

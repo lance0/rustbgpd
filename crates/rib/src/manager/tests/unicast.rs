@@ -932,6 +932,7 @@ async fn no_advertise_precedes_policy_for_grouped_and_private_single_best() {
     for (peer, _) in &receivers {
         let (reply, response) = oneshot::channel();
         tx.send(RibUpdate::ReplacePeerExportPolicy {
+            expected_registration: None,
             peer: PeerId::from_addr(*peer),
             export_policy: Some(no_advertise_addition_chain(*peer == private)),
             reply,

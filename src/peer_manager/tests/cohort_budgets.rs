@@ -683,6 +683,7 @@ async fn timed_forward_walk(
                         .rev()
                         .map(
                             |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                original_matched: false,
                                 peer: replacement.peer,
                             },
                         )
@@ -936,6 +937,7 @@ async fn forward_walk_rib_budget_bounds_full_channel_admission() {
                     .rev()
                     .map(
                         |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                            original_matched: false,
                             peer: replacement.peer,
                         },
                     )
@@ -1305,6 +1307,7 @@ fn rib_rejecting_cohort_and_holding_rollback_reply(
                             .rev()
                             .map(|replacement| {
                                 rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                    original_matched: false,
                                     peer: replacement.peer,
                                 }
                             })
@@ -1532,6 +1535,7 @@ async fn rfc8212_preflight_does_not_anchor_the_remainder_walk_budget() {
                         .rev()
                         .map(
                             |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                original_matched: false,
                                 peer: replacement.peer,
                             },
                         )

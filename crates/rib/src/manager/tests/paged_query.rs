@@ -2342,6 +2342,7 @@ fn accepting_a_shared_policy_transition_invalidates_advertised_continuations() {
     manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
         preparation: None,
         replacements: vec![crate::update::PeerExportPolicyReplacement {
+            original_registration: None,
             peer: peer_v4(Ipv4Addr::new(10, 0, 0, 1)),
             export_policy: None,
         }],

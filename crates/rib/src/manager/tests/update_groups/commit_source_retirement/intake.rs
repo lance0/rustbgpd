@@ -78,6 +78,7 @@ async fn check_retirement_polls(following: FollowingPolicy, members: usize, rows
     let (request, mut prepared) = prepare(peers[0], &old);
     let (reply, mut applied) = oneshot::channel();
     let replacements = vec![crate::update::PeerExportPolicyReplacement {
+        original_registration: None,
         peer: peers[0],
         export_policy: Some(old.clone()),
     }];
@@ -237,6 +238,7 @@ async fn an_observed_ninth_command_runs_before_later_work_from_the_other_lane() 
             let (reply, applied) = oneshot::channel();
             (
                 RibUpdate::ReplacePeerExportPolicy {
+                    expected_registration: None,
                     peer: peers[0],
                     export_policy: Some(one_prefix_chain(tag)),
                     reply,

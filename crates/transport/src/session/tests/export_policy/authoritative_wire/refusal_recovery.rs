@@ -100,6 +100,7 @@ async fn change_policy(primary: &mpsc::Sender<RibUpdate>, peers: [PeerId; 2], re
     };
     let replacements = peers
         .map(|peer| PeerExportPolicyReplacement {
+            original_registration: None,
             peer,
             export_policy: Some(next.clone()),
         })
@@ -115,7 +116,10 @@ async fn change_policy(primary: &mpsc::Sender<RibUpdate>, peers: [PeerId; 2], re
             .unwrap();
         assert_eq!(
             response.await.unwrap().unwrap(),
-            [peers[1], peers[0]].map(|peer| PeerExportPolicyRestoreReceipt::Restored { peer })
+            [peers[1], peers[0]].map(|peer| PeerExportPolicyRestoreReceipt::Restored {
+                original_matched: false,
+                peer
+            })
         );
     } else {
         let (reply, response) = oneshot::channel();

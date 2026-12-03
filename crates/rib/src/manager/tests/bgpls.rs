@@ -366,6 +366,7 @@ async fn bgpls_no_advertise_withdraws_exact_prior_and_recovers_for_both_safis() 
 
         let (reply, response) = oneshot::channel();
         tx.send(RibUpdate::ReplacePeerExportPolicy {
+            expected_registration: None,
             peer: target,
             export_policy: Some(bgpls_no_advertise_policy(source_ip.addr(), true)),
             reply,
@@ -383,6 +384,7 @@ async fn bgpls_no_advertise_withdraws_exact_prior_and_recovers_for_both_safis() 
 
         let (reply, response) = oneshot::channel();
         tx.send(RibUpdate::ReplacePeerExportPolicy {
+            expected_registration: None,
             peer: target,
             export_policy: Some(bgpls_no_advertise_policy(source_ip.addr(), false)),
             reply,

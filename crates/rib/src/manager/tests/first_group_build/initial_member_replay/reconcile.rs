@@ -410,6 +410,7 @@ async fn a_replay_fallback_does_not_wait_for_an_armed_resync_interval() {
     let start = tokio::time::Instant::now();
     let (reply, result) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer,
         export_policy: Some(community_chain(TAG)),
         reply,

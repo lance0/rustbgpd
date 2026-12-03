@@ -1369,6 +1369,7 @@ impl Harness {
         let (reply, mut response) = oneshot::channel();
         self.manager
             .handle_update(RibUpdate::ReplacePeerExportPolicy {
+                expected_registration: None,
                 peer: peer_v4(OBSERVER),
                 export_policy,
                 reply,
@@ -1424,6 +1425,7 @@ impl Harness {
                 let (reply, mut response) = oneshot::channel();
                 self.manager
                     .handle_update(RibUpdate::ReplacePeerExportPolicy {
+                        expected_registration: None,
                         peer: observer,
                         export_policy: self.export_policy(),
                         reply,

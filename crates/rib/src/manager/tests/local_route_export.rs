@@ -782,6 +782,7 @@ fn export_policy_replaced_mid_walk_invalidates_the_resumed_walk() {
     let (mut manager, _receivers, first) = walk_started();
     let (reply, mut rx) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: PeerId::from_addr(v4(2)),
         export_policy: Some(deny_prefixes_chain(&[v4_prefix()])),
         reply,
@@ -2876,6 +2877,7 @@ fn tagged_aggregate_keeps_deferral_exemption_after_export_policy_removes_blackho
         let policy = PolicyChain::from_named(policy.policies);
         let (reply, mut response) = oneshot::channel();
         manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+            expected_registration: None,
             peer: target,
             export_policy: Some(policy),
             reply,
@@ -4316,6 +4318,7 @@ fn regrouped_member_reads_back_its_baseline_row_during_the_hold() {
     let before = manager.grouped_member_of(observer).unwrap();
     let (reply, mut response) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: observer,
         export_policy: deferred_unicast_policy(false, true),
         reply,

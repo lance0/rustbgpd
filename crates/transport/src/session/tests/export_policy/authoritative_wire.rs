@@ -184,6 +184,7 @@ async fn reload_and_restore(filler: u32) -> (Vec<[Delta; 2]>, Vec<usize>) {
         assert_eq!(group(&primary, peers[1]).await.unwrap(), source);
         let replacements = peers
             .map(|peer| PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(policy(target)),
             })
@@ -208,7 +209,10 @@ async fn reload_and_restore(filler: u32) -> (Vec<[Delta; 2]>, Vec<usize>) {
         } else {
             assert_eq!(
                 restored.await.unwrap().unwrap(),
-                [peers[1], peers[0]].map(|peer| PeerExportPolicyRestoreReceipt::Restored { peer })
+                [peers[1], peers[0]].map(|peer| PeerExportPolicyRestoreReceipt::Restored {
+                    original_matched: false,
+                    peer
+                })
             );
         }
         pages.push(rustbgpd_rib::authoritative_reload_build_pages() - before);

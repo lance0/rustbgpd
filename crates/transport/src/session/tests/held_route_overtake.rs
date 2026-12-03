@@ -622,6 +622,7 @@ async fn apply_after_ack(
         return;
     }
     let replacement = || PeerExportPolicyReplacement {
+        original_registration: None,
         peer,
         export_policy: Some(policy.clone()),
     };

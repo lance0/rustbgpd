@@ -1013,6 +1013,7 @@ enum ResidualMode {
     Paced {
         cost: Option<PacedMemberCost>,
         started: std::time::Instant,
+        restoring: bool,
     },
 }
 
@@ -1032,6 +1033,7 @@ struct ResidualOutcome {
     skipped: Vec<PeerId>,
     /// Residual members applied in this call.
     applied: usize,
+    restored_sessions: Vec<PeerId>,
     /// Slowest single-member recompute.
     recompute_max: std::time::Duration,
     /// Slowest applied member's own time in the pass; `None` when the pass
@@ -6821,13 +6823,51 @@ impl RibManager {
         Ok(())
     }
 
+    fn matches_export_registration(
+        &self,
+        peer: PeerId,
+        expected: &crate::update::ExportRegistration,
+    ) -> bool {
+        self.outbound_session_ids
+            .get(&peer)
+            .is_some_and(|&id| expected.names(peer, id))
+            && self
+                .outbound_peers
+                .get(&peer)
+                .is_some_and(|writer| !writer.is_closed() && expected.matches_writer(writer))
+    }
+
     pub(super) fn handle_replace_peer_export_policy(
         &mut self,
         peer: PeerId,
+        expected_registration: Option<&crate::update::ExportRegistration>,
         export_policy: Option<PolicyChain>,
         reply: tokio::sync::oneshot::Sender<Result<(), RibCommandError>>,
     ) {
-        let result = self.replace_peer_export_policy_synchronously(peer, export_policy);
+        if let Some(expected) = expected_registration
+            && !self.matches_export_registration(peer, expected)
+        {
+            let error = match self.outbound_session_ids.get(&peer) {
+                Some(owner) => RibCommandError::internal(format!(
+                    "export retry for {peer} session {} has no matching live writer (registered session {owner})",
+                    expected.session_id
+                )),
+                None => RibCommandError::not_found(format!("no outbound registration for {peer}")),
+            };
+            let _ = reply.send(Err(error));
+            return;
+        }
+        let mut result = self.replace_peer_export_policy_synchronously(peer, export_policy);
+        // A transport receiver can close during synchronous resync even though
+        // no other RIB command can replace its registration in this turn.
+        if result.is_ok()
+            && let Some(expected) = expected_registration
+            && !self.matches_export_registration(peer, expected)
+        {
+            result = Err(RibCommandError::internal(format!(
+                "export retry for {peer} lost its original writer during resync"
+            )));
+        }
         self.publish_export_roster();
         let _ = reply.send(result);
     }
@@ -7042,16 +7082,16 @@ impl RibManager {
         &mut self,
         replacements: Vec<PeerExportPolicyReplacement>,
     ) -> Result<Vec<PeerExportPolicyRestoreReceipt>, RibCommandError> {
-        let chains: HashMap<PeerId, Option<PolicyChain>> = replacements
+        let chains: HashMap<_, _> = replacements
             .iter()
-            .map(|replacement| (replacement.peer, replacement.export_policy.clone()))
+            .map(|replacement| (replacement.peer, replacement.clone()))
             .collect();
         let mut receipts =
             self.restore_export_policy_replacements_deferring_residual(replacements)?;
         let mut pending: Vec<PeerId> = receipts
             .iter()
             .filter(|receipt| matches!(receipt, PeerExportPolicyRestoreReceipt::Deferred { .. }))
-            .map(|receipt| receipt.peer())
+            .map(PeerExportPolicyRestoreReceipt::peer)
             .collect();
         let mut cost = None;
         while !pending.is_empty() {
@@ -7060,21 +7100,20 @@ impl RibManager {
                 self.advance_optional_destination_retirement();
             }
             let outcome = self.apply_paced_export_policies(
-                pending
-                    .iter()
-                    .map(|peer| PeerExportPolicyReplacement {
-                        peer: *peer,
-                        export_policy: chains[peer].clone(),
-                    })
-                    .collect(),
+                pending.iter().map(|peer| chains[peer].clone()).collect(),
                 cost,
+                true,
             )?;
+            let mut owners = outcome.restored_sessions.into_iter().peekable();
             for receipt in &mut receipts {
                 let peer = receipt.peer();
                 if outcome.skipped.contains(&peer) {
                     *receipt = PeerExportPolicyRestoreReceipt::NotFound { peer };
                 } else if pending.contains(&peer) && !outcome.pending.contains(&peer) {
-                    *receipt = PeerExportPolicyRestoreReceipt::Restored { peer };
+                    *receipt = PeerExportPolicyRestoreReceipt::Restored {
+                        peer,
+                        original_matched: owners.next_if_eq(&peer).is_some(),
+                    };
                 }
             }
             cost = outcome.cost;
@@ -7145,6 +7184,7 @@ impl RibManager {
                         if manager.outbound_peers.contains_key(&replacement.peer) {
                             PeerExportPolicyRestoreReceipt::Restored {
                                 peer: replacement.peer,
+                                original_matched: false,
                             }
                         } else {
                             PeerExportPolicyRestoreReceipt::NotFound {
@@ -7153,12 +7193,13 @@ impl RibManager {
                         }
                     })
                     .collect::<Vec<_>>();
-                let mut deferred: HashSet<PeerId> = manager
-                    .apply_planned_export_policy_replacements(
-                        execution,
-                        ResidualMode::DeferChanged,
-                        plan,
-                    )?
+                let outcome = manager.apply_planned_export_policy_replacements(
+                    execution,
+                    ResidualMode::DeferChanged,
+                    plan,
+                )?;
+                let mut owners = outcome.restored_sessions.into_iter().peekable();
+                let mut deferred: HashSet<PeerId> = outcome
                     .deferred
                     .into_iter()
                     .inspect(|_| manager.replacement_checkpoint(false))
@@ -7168,6 +7209,12 @@ impl RibManager {
                     let peer = receipt.peer();
                     if deferred.contains(&peer) {
                         *receipt = PeerExportPolicyRestoreReceipt::Deferred { peer };
+                    } else if let PeerExportPolicyRestoreReceipt::Restored {
+                        original_matched,
+                        ..
+                    } = receipt
+                    {
+                        *original_matched = owners.next_if_eq(&peer).is_some();
                     }
                 }
                 super::retire_hash_set(&mut deferred, &mut || {
@@ -7244,11 +7291,16 @@ impl RibManager {
         &mut self,
         replacements: Vec<PeerExportPolicyReplacement>,
         cost: Option<PacedMemberCost>,
+        restoring: bool,
     ) -> Result<PacedApplyOutcome, RibCommandError> {
         let started = std::time::Instant::now();
         let outcome = self.apply_export_policy_replacements(
             replacements,
-            ResidualMode::Paced { cost, started },
+            ResidualMode::Paced {
+                cost,
+                started,
+                restoring,
+            },
         )?;
         // The estimate only grows: a light member (a full writer, a mostly
         // split-horizon table) never lowers it.
@@ -7267,6 +7319,7 @@ impl RibManager {
             pending: outcome.deferred,
             skipped: outcome.skipped,
             applied: outcome.applied,
+            restored_sessions: outcome.restored_sessions,
             cost,
         })
     }
@@ -7286,7 +7339,7 @@ impl RibManager {
             );
             return;
         }
-        let result = self.apply_paced_export_policies(replacements, cost);
+        let result = self.apply_paced_export_policies(replacements, cost, false);
         self.publish_export_roster();
         let _ = reply.send(result);
     }
@@ -7968,13 +8021,31 @@ impl RibManager {
             "authoritative export-policy batch applied"
         );
         // Caller order, so the paced walk applies them as the batch would.
+        let mut remaining = Vec::with_capacity(deferred.len());
+        let mut restored_sessions = Vec::new();
+        for replacement in &present {
+            self.replacement_checkpoint(false);
+            let peer = replacement.peer;
+            if deferred.contains(&peer) {
+                remaining.push(peer);
+            } else if matches!(
+                mode,
+                ResidualMode::DeferChanged
+                    | ResidualMode::Paced {
+                        restoring: true,
+                        ..
+                    }
+            ) && replacement
+                .original_registration
+                .as_ref()
+                .is_some_and(|owner| self.matches_export_registration(peer, owner))
+            {
+                restored_sessions.push(peer);
+            }
+        }
         Ok(ResidualOutcome {
-            deferred: present
-                .iter()
-                .inspect(|_| self.replacement_checkpoint(false))
-                .map(|replacement| replacement.peer)
-                .filter(|peer| deferred.contains(peer))
-                .collect(),
+            restored_sessions,
+            deferred: remaining,
             skipped,
             applied,
             recompute_max,

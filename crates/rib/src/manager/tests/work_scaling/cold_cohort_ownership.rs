@@ -35,6 +35,7 @@ fn replacements(peers: &[PeerId], policy: &PolicyChain) -> Vec<crate::PeerExport
     peers
         .iter()
         .map(|&peer| crate::PeerExportPolicyReplacement {
+            original_registration: None,
             peer,
             export_policy: Some(policy.clone()),
         })
@@ -365,7 +366,10 @@ fn refused_cold_restore_reports_each_prior_member_in_reverse_order() {
     assert_eq!(
         response.try_recv().unwrap().unwrap(),
         [
-            Restored { peer: member(2) },
+            Restored {
+                original_matched: false,
+                peer: member(2)
+            },
             Deferred { peer: member(1) },
             NotFound { peer: absent },
             Deferred { peer: member(0) },

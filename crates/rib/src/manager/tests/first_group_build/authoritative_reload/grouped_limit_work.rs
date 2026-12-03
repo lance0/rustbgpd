@@ -18,6 +18,7 @@ fn replacements(peers: &[PeerId], target: &PolicyChain) -> Vec<PeerExportPolicyR
     peers
         .iter()
         .map(|&peer| PeerExportPolicyReplacement {
+            original_registration: None,
             peer,
             export_policy: Some(target.share()),
         })
@@ -37,7 +38,10 @@ fn take_deferred(reply: &mut Reply, offered: &[PeerId], deferred: &[PeerId]) {
                     if deferred.contains(&peer) {
                         PeerExportPolicyRestoreReceipt::Deferred { peer }
                     } else {
-                        PeerExportPolicyRestoreReceipt::Restored { peer }
+                        PeerExportPolicyRestoreReceipt::Restored {
+                            original_matched: false,
+                            peer,
+                        }
                     }
                 })
                 .collect::<Vec<_>>();
@@ -477,7 +481,11 @@ fn unchanged_limited_clients_before_and_after_a_move_do_not_consume_another_step
     let (outcome, work) = measured(|| {
         fleet
             .manager
-            .apply_paced_export_policies(offered, Some(crate::update::PacedMemberCost::default()))
+            .apply_paced_export_policies(
+                offered,
+                Some(crate::update::PacedMemberCost::default()),
+                false,
+            )
             .unwrap()
     });
     assert_eq!(outcome.applied, 3);

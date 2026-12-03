@@ -402,6 +402,7 @@ fn cohort(
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(policy.clone()),
             })
@@ -530,6 +531,7 @@ async fn policy_command_behind_the_commit_runs_after_the_source_retires() {
                     replacements: peers
                         .iter()
                         .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                            original_registration: None,
                             peer,
                             export_policy: Some(old.clone()),
                         })

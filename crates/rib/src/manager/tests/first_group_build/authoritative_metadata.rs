@@ -44,6 +44,7 @@ fn replace(
     let (reply, response) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
         replacements: vec![PeerExportPolicyReplacement {
+            original_registration: None,
             peer: receiver(1),
             export_policy,
         }],
@@ -101,6 +102,7 @@ async fn generated_route_server_tag_policies_build_private_forward_and_restore_d
         primary
             .try_send(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
                 replacements: vec![PeerExportPolicyReplacement {
+                    original_registration: None,
                     peer,
                     export_policy: Some(a.clone()),
                 }],
@@ -113,7 +115,10 @@ async fn generated_route_server_tag_policies_build_private_forward_and_restore_d
         assert!(authoritative_reload_build_pages() > before);
         assert_eq!(
             restore.await.unwrap().unwrap(),
-            [crate::PeerExportPolicyRestoreReceipt::Restored { peer }]
+            [crate::PeerExportPolicyRestoreReceipt::Restored {
+                original_matched: false,
+                peer
+            }]
         );
         crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
         assert_eq!(manager.export_policy_for(peer), Some(&a));

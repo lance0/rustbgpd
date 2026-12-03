@@ -1544,12 +1544,12 @@ impl PeerSession {
             OnRibAdmission::ExportPolicy { reply, .. } => {
                 let _ = reply.send(Ok(()));
             }
-            OnRibAdmission::Registered => {
+            OnRibAdmission::Registered(registration) => {
                 self.established.publish_registered();
-                if let Some(peer) = self.rib_epoch {
-                    self.established
-                        .rollback()
-                        .replace(Some((peer, self.session_identity.id)));
+                if self.rib_epoch == Some(registration.peer)
+                    && registration.matches_writer(&self.outbound_tx)
+                {
+                    self.established.rollback().replace(Some(registration));
                 }
             }
             OnRibAdmission::BeginRefreshAccounting(afi, safi) => {
@@ -4604,7 +4604,7 @@ pub(super) enum OnRibAdmission {
         reply: tokio::sync::oneshot::Sender<Result<(), crate::PeerCommandError>>,
     },
     /// The session's `PeerUp`: the RIB now knows this session.
-    Registered,
+    Registered(rustbgpd_rib::update::ExportRegistration),
     /// A peer `BoRR`: open the local refresh window when the RIB opens its own.
     BeginRefreshAccounting(rustbgpd_wire::Afi, rustbgpd_wire::Safi),
     /// A peer `EoRR` or a local refresh timeout: close and sweep the window.

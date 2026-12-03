@@ -112,7 +112,6 @@ fn observe_partitions(
                             .as_ref()
                             .unwrap()
                             .iter()
-                            .copied()
                             .map(rustbgpd_rib::PeerExportPolicyRestoreReceipt::peer)
                             .collect(),
                     )

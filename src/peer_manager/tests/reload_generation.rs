@@ -250,6 +250,7 @@ fn spawn_generation_rib(
                         .rev()
                         .map(
                             |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                original_matched: false,
                                 peer: replacement.peer,
                             },
                         )
@@ -1023,11 +1024,50 @@ async fn rollback_restores_mid_walk_registration(shape: &[(&str, &str)]) {
     rib.abort();
 }
 
+/// The exact-generation controls retry OLD work against the original RIB
+/// registration: use real registered writers rather than a peer-keyed mock ACK.
+async fn registered_generation(
+    prior: &Config,
+) -> (
+    GenerationHarness,
+    Vec<mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate>>,
+) {
+    let mut harness = GenerationHarness::new(prior);
+    harness.rib.abort();
+    let (tx, rx) = mpsc::channel(256);
+    harness.rib = tokio::spawn(
+        rustbgpd_rib::RibManager::new(
+            rx,
+            mpsc::channel(1).1,
+            None,
+            None,
+            harness.mgr.metrics.clone(),
+        )
+        .run(),
+    );
+    harness.mgr.rib_tx = tx;
+    let mut writers = Vec::new();
+    for (key, peer) in &harness.mgr.peers {
+        let (up, client) = generation_peer_up(
+            harness.mgr.rib_peer_of(key),
+            peer.session_id(),
+            peer.export_policy.clone(),
+        );
+        peer.handle()
+            .rib_registration_state()
+            .send_test_lifecycle(&harness.mgr.rib_tx, up)
+            .await
+            .unwrap();
+        writers.push(client);
+    }
+    (harness, writers)
+}
+
 #[tokio::test]
 async fn generated_filter_noop_keeps_pending_import_and_export_retry_work() {
     let fixture = generated_filter_fixture();
     let prior = fixture.load();
-    let mut harness = GenerationHarness::new(&prior);
+    let (mut harness, _clients) = registered_generation(&prior).await;
     let (rib_commands, relay) = record_generation_policy_commands(&mut harness);
     let stable: IpAddr = "127.1.0.4".parse().unwrap();
     let managed = harness.mgr.peers.get_mut(&key(stable)).unwrap();
@@ -1084,7 +1124,7 @@ async fn exact_equal_generation_retries_each_pending_direction() {
     {
         let fixture = generated_filter_fixture();
         let prior = fixture.load();
-        let mut harness = GenerationHarness::new(&prior);
+        let (mut harness, _clients) = registered_generation(&prior).await;
         let (rib_commands, relay) = record_generation_policy_commands(&mut harness);
         let stable: IpAddr = "127.1.0.4".parse().unwrap();
         let managed = harness.mgr.peers.get_mut(&key(stable)).unwrap();
@@ -6332,6 +6372,7 @@ async fn failed_policy_snapshot_restores_the_conditional_install() {
                         .rev()
                         .map(
                             |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                original_matched: false,
                                 peer: replacement.peer,
                             },
                         )

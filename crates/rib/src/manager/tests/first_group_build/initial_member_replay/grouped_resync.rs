@@ -672,6 +672,7 @@ fn a_regroup_mid_reconcile_takes_one_counted_resync() {
     lagged
         .manager
         .handle_update(RibUpdate::ReplacePeerExportPolicy {
+            expected_registration: None,
             peer: lagged.peer,
             export_policy: Some(community_chain(TAG)),
             reply,

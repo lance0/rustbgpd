@@ -133,6 +133,7 @@ fn rib_with_cohort_outcome(
                         .iter()
                         .map(
                             |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                original_matched: false,
                                 peer: replacement.peer,
                             },
                         )

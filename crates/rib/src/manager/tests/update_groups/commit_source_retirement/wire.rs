@@ -106,6 +106,7 @@ async fn routes_pass_an_optional_prepare_and_follow_an_effective_policy_on_eithe
         let after = source_route(41, 181, false);
         let deny = deny_chain(fixture_prefix(41));
         let replacements = vec![PeerExportPolicyReplacement {
+            original_registration: None,
             peer: peers[0],
             export_policy: Some(deny.clone()),
         }];

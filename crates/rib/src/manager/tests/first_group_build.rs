@@ -138,6 +138,7 @@ async fn pending_session_writer_orders_its_eor_but_later_config_allows_other_ing
         let (reply, response) = oneshot::channel();
         (
             RibUpdate::ReplacePeerExportPolicy {
+                expected_registration: None,
                 peer,
                 export_policy: None,
                 reply,
@@ -1163,6 +1164,7 @@ fn clear_policy(
 ) -> oneshot::Receiver<Result<(), crate::RibCommandError>> {
     let (reply, mut response) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer,
         export_policy: None,
         reply,
@@ -1324,6 +1326,7 @@ async fn two_session_ends_behind_one_writer_replay_in_admission_order() {
     manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
         replacements: [first, second]
             .map(|peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: None,
             })
@@ -1456,6 +1459,7 @@ async fn full_window_holds_the_ninth_session_end_at_the_head() {
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: None,
             })
@@ -2419,6 +2423,7 @@ async fn the_seal_budget_does_not_outlive_its_attempt_or_its_writer() {
     let (reply, policy_reply) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
         replacements: vec![crate::update::PeerExportPolicyReplacement {
+            original_registration: None,
             peer: receiver(1),
             export_policy: None,
         }],
@@ -2491,6 +2496,7 @@ fn other_destination(peer: PeerId, chain: u32) -> (RibUpdate, PolicyReply) {
     let (reply, response) = oneshot::channel();
     let update = RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
         replacements: vec![crate::update::PeerExportPolicyReplacement {
+            original_registration: None,
             peer,
             export_policy: Some(super::update_groups::community_chain(chain)),
         }],
@@ -2820,6 +2826,7 @@ async fn actor_runs_a_waiting_destination_during_a_feed_that_outruns_the_founder
     let (reply, mut response) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
         replacements: vec![crate::update::PeerExportPolicyReplacement {
+            original_registration: None,
             peer: receiver(1),
             export_policy: Some(super::update_groups::community_chain(0xfde8_2415)),
         }],

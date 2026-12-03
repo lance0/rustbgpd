@@ -608,6 +608,7 @@ async fn replace_peer_export_policy_resyncs_outbound_state_and_emits_policy_filt
 
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: target,
         export_policy: deny_chain.clone(),
         reply: reply_tx,
@@ -648,6 +649,7 @@ async fn replace_peer_export_policy_resyncs_outbound_state_and_emits_policy_filt
 
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: target,
         export_policy: deny_chain,
         reply: reply_tx,

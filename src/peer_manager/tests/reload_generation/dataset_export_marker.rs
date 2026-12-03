@@ -895,7 +895,12 @@ impl RealRib {
                     .unwrap();
                 let (peer_up, outbound) =
                     generation_peer_up(peer, session_id, managed.export_policy.clone());
-                rib_tx.send(peer_up).await.unwrap();
+                managed
+                    .handle()
+                    .rib_registration_state()
+                    .send_test_lifecycle(&rib_tx, peer_up)
+                    .await
+                    .unwrap();
                 clients.insert(
                     address,
                     Client {
