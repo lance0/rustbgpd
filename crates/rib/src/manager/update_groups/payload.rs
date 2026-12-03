@@ -1048,6 +1048,7 @@ impl GroupStageOutput {
 /// equality-suppressed announce/withdraw payload every member shares
 /// (split horizon via `announce_source_exclusion`), the member-scoped
 /// lane/source-flip corrections, and the pre-aggregated counter rows.
+#[derive(Default)]
 pub(in crate::manager) struct BatchedTransitionInventory {
     /// Destination entries whose wire form differs from the source
     /// entry at the same key — `Arc`-shared across every member

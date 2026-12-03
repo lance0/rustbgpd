@@ -837,7 +837,7 @@ impl RibManager {
         peer: PeerId,
         record: &super::super::LiveSessionRecord,
     ) -> Option<super::GroupKey> {
-        if !self.paced_session_shape(record) {
+        if record.suspended_policy_duties.is_some() || !self.paced_session_shape(record) {
             return None;
         }
         self.pending_registration_key(peer, record)

@@ -3432,6 +3432,7 @@ impl RibManager {
                     records.iter().any(|record| {
                         record.session_id == *session_id
                             && (record.selection_initial_pending
+                                || record.held_policy_page.iter().any(Option::is_some)
                                 || record
                                     .selection_partial_pending
                                     .into_iter()
@@ -3869,6 +3870,9 @@ impl RibManager {
             let family = (afi, Safi::Unicast);
             (self.owed_release_open(family)
                 || self.release_marker_pending(peer, family)
+                || self
+                    .held_policy_page(peer, usize::from(afi == Afi::Ipv6))
+                    .is_some()
                 || self.late_release_join_pending(peer, family))
                 && self
                     .peer_sendable_families

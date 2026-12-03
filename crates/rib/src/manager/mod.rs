@@ -272,6 +272,10 @@ struct AuthoritativeTransitionReceipt {
     shared_cohorts: usize,
     shared_members: usize,
     fallback_members: usize,
+    restore: bool,
+    held_policy_members: [usize; 2],
+    held_without_admitted_list: usize,
+    held_list_growth_refused: usize,
     destination_ensures: usize,
     destination_builds: usize,
     destination_adoptions: usize,
@@ -2384,6 +2388,11 @@ pub(super) struct LiveSessionRecord {
     selection_initial_pending: bool,
     /// An omitted grouped row was admitted before this family's terminal.
     release_missing_admitted: [bool; 2],
+    /// Per-family progress over the existing proof and current group after a held move.
+    held_policy_page: [Option<distribution::HeldPolicyPage>; 2],
+    /// Per-family refresh and marker duties of this exact displaced writer.
+    /// All route evidence remains inside the existing charged ledger.
+    suspended_policy_duties: Option<u8>,
     /// A process-start hold retains this receiver's admitted projection.
     selection_partial_pending: [bool; 4],
     /// Every currently exportable change is admitted; only held work remains.

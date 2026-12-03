@@ -76,7 +76,7 @@ pub(super) fn connect_session(
     outbound_rx
 }
 
-fn inject_host(manager: &mut RibManager, host: Ipv4Prefix) {
+pub(super) fn inject_host(manager: &mut RibManager, host: Ipv4Prefix) {
     let mut route = make_route(host, SOURCE);
     set_peer(&mut route, crate::PeerId::LOCAL);
     route.origin_type = crate::route::RouteOrigin::Local;
