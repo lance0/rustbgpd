@@ -3671,20 +3671,11 @@ async fn assert_export_receipt_deadline(kind: DeadlineExport) {
         gate.release();
         assert!(!row.await.unwrap().unwrap().stale);
         let result = operation.await.unwrap();
-        if timely && absent {
-            assert!(matches!(
-                result,
-                Err(rustbgpd_rib::RibCommandError::NotFound(_))
-            ));
-        } else {
-            assert_eq!(
-                result.is_ok(),
-                timely,
-                "{kind:?} {reply_at:?}/{resume_at}: {result:?}"
-            );
-            if let Err(error) = result {
-                assert!(error.to_string().contains("budget"), "{error}");
-            }
+        match (timely, absent, result) {
+            (true, true, Err(rustbgpd_rib::RibCommandError::NotFound(_)))
+            | (true, false, Ok(())) => {}
+            (false, _, Err(error)) => assert!(error.to_string().contains("budget"), "{error}"),
+            (_, _, result) => panic!("{kind:?} {reply_at:?}/{resume_at}: {result:?}"),
         }
         drop(caller);
         assert_deadline_install(&actual, peer, absent).await;
