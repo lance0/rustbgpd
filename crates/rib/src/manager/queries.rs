@@ -1276,7 +1276,13 @@ impl RibManager {
         // same state unicast export explain reads: its regroup baseline, or
         // a refusal when no admitted record exists.
         if let RouteQueryScope::Advertised { peer } = scope {
-            if self.grouped_unicast_admission_unknown(peer) {
+            if self.grouped_unicast_admission_unknown(peer, || {
+                filter.and_then(|f| {
+                    prefix_route_query(f)
+                        .map(|p| prefix_family(&p).0)
+                        .or_else(|| ordered_route_query(f).and_then(|(afi, _)| afi))
+                })
+            }) {
                 let _ = reply.send(Err(RoutePageError::ResyncInProgress));
                 return;
             }
@@ -2084,7 +2090,7 @@ impl RibManager {
         }
         if (rd.is_none()
             && !labeled
-            && self.grouped_unicast_admission_unknown(peer)
+            && self.grouped_unicast_admission_unknown(peer, || Some(prefix_family(&prefix).0))
             && !self.selection_rtbh_admission_known(peer, &prefix)
             && !self
                 .frozen_group_local_row(peer, &prefix)
@@ -3047,7 +3053,8 @@ impl RibManager {
             return !resyncing;
         }
         !self.outbound_channel_gone(peer)
-            && (!self.grouped_unicast_admission_unknown(peer)
+            && (!self
+                .grouped_unicast_admission_unknown(peer, || Some(prefix_family(&route.prefix).0))
                 || self
                     .frozen_group_local_row(peer, &route.prefix)
                     .is_some_and(|row| row.source.path_id == route.path_id))
@@ -3060,9 +3067,23 @@ impl RibManager {
     /// Its group view is then desired state, and no per-key record says
     /// which entries changed after the missed send, so unicast export explain
     /// and the advertised listing both refuse until the resync completes.
-    fn grouped_unicast_admission_unknown(&self, peer: PeerId) -> bool {
+    fn grouped_unicast_admission_unknown(
+        &self,
+        peer: PeerId,
+        family: impl FnOnce() -> Option<Afi>,
+    ) -> bool {
         self.private_unicast_admission_incomplete(peer)
             || self.initial_member_replay_changes_pending(peer)
+            || (self.held_policy_queue_active() && {
+                let afi = family();
+                [Afi::Ipv4, Afi::Ipv6]
+                    .into_iter()
+                    .enumerate()
+                    .any(|(i, f)| {
+                        afi.is_none_or(|wanted| f == wanted)
+                            && self.held_policy_page(peer, i).is_some()
+                    })
+            })
             || (self.grouped_member_of(peer).is_some()
                 && (self.dirty_peers.contains(&peer)
                     || self.outbound_channel_gone(peer)

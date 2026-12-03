@@ -422,7 +422,7 @@ impl Run {
 
 /// The reload permits P2.
 async fn add(path: Path, limit: Option<u32>) -> Run {
-    let mut run = added("ADD", path, limit).await;
+    let mut run = Box::pin(added("ADD", path, limit)).await;
     run.phase = Phase::Then;
     run.withdraw("withdraw");
     run.check("withdraw", &Expected::both(&[1]));
@@ -652,7 +652,7 @@ enum Fix {
 /// asserted.
 async fn repair(path: Path, limit: Option<u32>, fix: Fix, present: bool) {
     let when = if present { "present" } else { "gone" };
-    let mut run = added(&format!("REPAIR {fix:?} {when}"), path, limit).await;
+    let mut run = Box::pin(added(&format!("REPAIR {fix:?} {when}"), path, limit)).await;
     if !present {
         run.withdraw("withdraw first");
         run.lab.report("withdraw first");

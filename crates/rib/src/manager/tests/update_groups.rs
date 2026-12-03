@@ -15,6 +15,7 @@ use rustbgpd_policy::{
 use super::*;
 
 mod grouped_fleet_hold;
+mod held_policy;
 mod reserved_refusals;
 #[path = "update_groups_harness.rs"]
 mod update_groups_harness;
@@ -10897,12 +10898,16 @@ fn replacement_cleanup_skips_scalar_walks_and_interleaves_owned_drops() {
 /// Four routes across both unicast families keep readiness counts distinct
 /// from either family's count without depending on scheduler timing.
 fn replacement_readiness_fleet(export_policy: &PolicyChain) -> BatchedPcbFleet {
+    replacement_readiness_fleet_n(export_policy, 4)
+}
+
+fn replacement_readiness_fleet_n(export_policy: &PolicyChain, members: u8) -> BatchedPcbFleet {
     let (_tx, rx) = mpsc::channel(1);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
     manager.flush_poll_budget = Duration::ZERO;
     let probes = Arc::new(AtomicUsize::new(0));
     let reuses = Arc::new(AtomicUsize::new(0));
-    let members: Vec<PeerId> = (1..=4)
+    let members: Vec<PeerId> = (1..=members)
         .map(|index| peer_v4(Ipv4Addr::new(10, 54, 0, index)))
         .collect();
     let mut receivers = Vec::new();
@@ -18325,6 +18330,182 @@ fn batched_authoritative_pcb_cohort_commits_in_one_shared_transition() {
             "member {peer} replays totals − own + lane"
         );
     }
+}
+
+#[test]
+fn held_policy_move_replays_a_newly_permitted_alternate_on_release() {
+    assert_held_alternate(false);
+}
+
+#[test]
+fn held_policy_restore_replays_a_newly_permitted_alternate_on_release() {
+    assert_held_alternate(true);
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one receiver follows a single policy move from its actual OLD advertisements to released attributes"
+)]
+fn assert_held_alternate(restore: bool) {
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let key = Prefix::V4(prefix);
+    let old = deny_prefixes_chain(&[key]);
+    let mut statement = deny_statement(prefix);
+    statement.action = PolicyAction::Permit;
+    statement.modifications.communities_add.push(0xFDE8_0002);
+    let new = PolicyChain::new(vec![Policy {
+        entries: vec![statement],
+        default_action: PolicyAction::Permit,
+    }]);
+    let mut fleet = batched_pcb_fleet(Some(if restore { &new } else { &old }));
+    let incumbent = fleet.members[3];
+    let manager = &mut fleet.manager;
+    if !restore {
+        assert_eq!(
+            manager
+                .apply_export_policy_replacements_deferring_residual(batch_replacements(
+                    &[incumbent],
+                    &new
+                ))
+                .unwrap(),
+            [] as [PeerId; 0]
+        );
+    }
+    let destination = manager.grouped_member_of(incumbent).unwrap();
+    let winner = manager.group_ribs[&destination]
+        .table
+        .get(&key, 0)
+        .unwrap()
+        .peer;
+    let alternate = fleet.members[..2]
+        .iter()
+        .copied()
+        .find(|&peer| peer != winner)
+        .unwrap();
+    let index = fleet
+        .members
+        .iter()
+        .position(|&peer| peer == winner)
+        .unwrap();
+    if restore {
+        assert_eq!(
+            manager
+                .apply_export_policy_replacements_deferring_residual(batch_replacements(
+                    &[winner],
+                    &old
+                ))
+                .unwrap(),
+            [] as [PeerId; 0]
+        );
+        let mut withdrawn = false;
+        while let Ok(update) = fleet.receivers[index].try_recv().map(delivered) {
+            withdrawn |= update.unicast_withdrawals().any(|&id| id == (key, 0));
+        }
+        assert!(withdrawn, "the no-hold forward move removed the alternate");
+    }
+    let waiter = Ipv4Addr::new(192, 0, 2, 83);
+    let family = (Afi::Ipv4, Safi::Unicast);
+    fleet.manager = fleet
+        .manager
+        .with_selection_deferral(crate::SelectionDeferralConfig {
+            timeout: Duration::from_secs(60),
+            waiters: vec![crate::SelectionDeferralWaiterConfig {
+                peer: peer_v4(waiter).into(),
+                families: vec![family],
+            }],
+        });
+    let manager = &mut fleet.manager;
+    let _waiter_rx =
+        super::selection_deferral_dirty_rtbh::connect(manager, waiter, 64, true, false);
+    assert!(manager.selection_deferred(family));
+    if restore {
+        manager.owe_eor(winner, family);
+    }
+    assert!(
+        !manager
+            .initial_group_admitted(winner)
+            .unwrap()
+            .contains(&ExactExportKey::Unicast(key, 0))
+    );
+    let replacements = batch_replacements(&[winner], &new);
+    if restore {
+        assert_eq!(
+            manager
+                .restore_export_policy_replacements_deferring_residual(replacements)
+                .unwrap(),
+            [crate::update::PeerExportPolicyRestoreReceipt::Restored {
+                peer: winner,
+                original_matched: false,
+            }]
+        );
+    } else {
+        assert_eq!(
+            manager
+                .apply_export_policy_replacements_deferring_residual(replacements)
+                .unwrap(),
+            [] as [PeerId; 0]
+        );
+    }
+    assert_eq!(
+        manager
+            .authoritative_transition_receipts
+            .last()
+            .unwrap()
+            .shared_members,
+        1
+    );
+    let received = |rx: &mut mpsc::Receiver<OutboundRouteUpdate>| {
+        let (mut routes, mut markers) = (0, 0);
+        while let Ok(update) = rx.try_recv().map(delivered) {
+            assert!(
+                update
+                    .unicast_withdrawals()
+                    .all(|(prefix, _)| *prefix != key),
+                "the receiver never held a route to withdraw here"
+            );
+            for row in update.announce.iter().filter(|row| {
+                row.prefix == key && Some(row.peer) != update.announce_source_exclusion
+            }) {
+                assert_eq!(markers, 0, "the family's End-of-RIB overtook its route");
+                assert_eq!((row.peer, row.path_id), (alternate, 0));
+                assert!(row.communities().contains(&0xFDE8_0002));
+                routes += 1;
+            }
+            markers += update
+                .end_of_rib
+                .iter()
+                .filter(|&&marker| marker == family)
+                .count();
+        }
+        (routes, markers)
+    };
+    assert_eq!(
+        received(&mut fleet.receivers[index]),
+        (0, 0),
+        "the alternate or its marker reached the receiver before release"
+    );
+    if restore {
+        manager.expire_selection_deferral();
+    } else {
+        manager.handle_update(RibUpdate::EndOfRib {
+            peer: peer_v4(waiter),
+            session_id: 83,
+            afi: family.0,
+            safi: family.1,
+        });
+    }
+    while manager.unicast_release_runnable() {
+        manager.advance_unicast_release();
+    }
+    for _ in 0..4 {
+        if manager.next_late_release_join().is_none() {
+            break;
+        }
+        manager.recover_late_release_join();
+    }
+    let (routes, markers) = received(&mut fleet.receivers[index]);
+    assert!(routes > 0, "release must send the permitted alternate");
+    assert_eq!(markers, usize::from(restore));
 }
 
 /// The batched wire delta is O(actual policy diff), not O(table): a

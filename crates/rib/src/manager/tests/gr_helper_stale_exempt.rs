@@ -3549,3 +3549,4 @@ fn oversized_carried_set_retires_chunk_by_chunk() {
 }
 
 mod carry_cap;
+mod held_policy_move;

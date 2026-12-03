@@ -1713,6 +1713,11 @@ impl RibManager {
             || self.eor.release_pending(peer, family)
             || self.release_marker_pending(peer, family)
             || self.late_release_join_pending(peer, family)
+            || (family.1 == Safi::Unicast
+                && matches!(family.0, Afi::Ipv4 | Afi::Ipv6)
+                && self
+                    .held_policy_page(peer, usize::from(family.0 == Afi::Ipv6))
+                    .is_some())
     }
 
     /// A live initial replay takes the mark back and counts its own
@@ -1745,6 +1750,12 @@ impl RibManager {
     /// dirty/forced peers retain their own table-before-marker obligations.
     pub(super) fn finish_unicast_release_peer(&mut self, peer: PeerId, family: (Afi, Safi)) {
         self.refresh_eor_retry(peer);
+        if self
+            .held_policy_page(peer, usize::from(family.0 == Afi::Ipv6))
+            .is_some()
+        {
+            return;
+        }
         let owed_marker = self.eor.owes(peer, family);
         if self.force_outbound_peers.contains(&peer)
             && !self.dirty_peers.contains(&peer)

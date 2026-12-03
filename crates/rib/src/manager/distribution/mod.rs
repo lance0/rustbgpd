@@ -3,6 +3,9 @@
 //! commits the resulting payloads to sessions. Per-family walks live in the
 //! submodules.
 
+mod held_policy;
+pub(super) use held_policy::HeldPolicyPage;
+
 use crate::PeerId;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -31,10 +34,8 @@ use super::helpers::{
 };
 use super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use super::update_groups::GroupMembership;
-#[cfg(test)]
-use super::update_groups::admitted_recovery::AdmittedKeyView;
 use super::update_groups::admitted_recovery::{
-    AdmittedRecovery, OnReservationRefusal, SnapshotHandle,
+    AdmittedKeyView, AdmittedRecovery, OnReservationRefusal, SnapshotHandle,
 };
 use super::{
     AuthoritativeTransitionReceipt, PendingRouteChunk, PendingRoutesReceived,
@@ -412,6 +413,10 @@ impl OutboundCommitFailure {
 /// [`OutboundCommitBatch::with_unicast`], which enforces their parallel-slice
 /// invariant before a commit batch can be represented.
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent precommit checks accompany the already assembled family payloads"
+)]
 pub(in crate::manager) struct OutboundCommitBatch<'a> {
     /// Private OTC diagnostics, including a skipped PCB path that shares its alternate's slot.
     pub(in crate::manager) otc_blocked: Vec<crate::route::Route>,
@@ -429,6 +434,8 @@ pub(in crate::manager) struct OutboundCommitBatch<'a> {
     pub(in crate::manager) force_unicast_replay: bool,
     /// A refused replay page hands its exact prior to dirty recovery before enqueue.
     pub(in crate::manager) on_proof_refusal: OnReservationRefusal,
+    /// Exact precommit and overlays may consult only this release page's identities.
+    pub(in crate::manager) held_policy_release_page: bool,
     /// Unicast candidates came from a clean, member-scoped source-departure stage.
     pub(in crate::manager) staged_departure_group: Option<usize>,
     pub(in crate::manager) announce_source_exclusion: Option<PeerId>,
@@ -2754,7 +2761,8 @@ impl RibManager {
             families
                 .iter()
                 .all(|family| !self.selection_deferred(*family))
-        });
+        }) && (!self.held_policy_queue_active()
+            || (0..2).all(|index| self.held_policy_page(peer, index).is_none()));
         let current_session = self.outbound_session_ids.get(&peer).copied();
         // Members of a per-client-best group are excluded from the ADR-0105
         // narrow fast path outright: its clean predicate (zero
@@ -4061,6 +4069,7 @@ impl RibManager {
         // refused inside it leaves the table as the only record, and counts
         // left stale would refuse a later removed-RTBH withdrawal.
         let private_admission_complete = self.private_common_admission_complete(peer);
+        let held_policy_suppressed = self.filter_held_policy_release(peer, &mut batch);
         self.filter_deferred_unicast_recovery(peer, &mut batch);
         let gated = batch
             .end_of_rib
@@ -4231,6 +4240,7 @@ impl RibManager {
         });
         if (has_pcb_otc
             || suppressed
+            || held_policy_suppressed
             || (batch.evpn_complete_feed.is_some() && !has_candidate_route_payload))
             && batch.unicast.announce.is_empty()
             && batch.unicast_withdrawals().is_empty()
@@ -4360,6 +4370,7 @@ impl RibManager {
         let mut refused_withdrawal_prefixes = Vec::new();
         let mut refused_withdrawals = false;
         if self.selection_resync_held(peer)
+            && !batch.held_policy_release_page
             && (self.grouped_member_of(peer).is_some()
                 || self.private_common_admission_incomplete(peer))
             && (!batch.unicast.announce.is_empty()
@@ -4637,6 +4648,7 @@ impl RibManager {
             defer_grouped_refresh_prior,
             force_unicast_replay: _,
             on_proof_refusal,
+            held_policy_release_page,
             staged_departure_group,
             announce_source_exclusion,
             mut shared_group_encode,
@@ -5215,7 +5227,9 @@ impl RibManager {
                     if let Some(observer) = &retirement_observer {
                         observer("admitted_prior_retain_after");
                     }
-                    if on_proof_refusal == OnReservationRefusal::StopBeforeSend {
+                    if held_policy_release_page
+                        || on_proof_refusal == OnReservationRefusal::StopBeforeSend
+                    {
                         // Replay can owe a withdrawal only for a key in this page.
                         let explicit_withdrawals = withdraw
                             .iter()
@@ -5622,7 +5636,10 @@ impl RibManager {
                     || self.group_recovery_fallback(peer).is_some());
         }
         let common_candidate_keys = common_probe_input.as_ref().map(|(keys, ..)| keys);
-        if !held_proof_reserved && let Some(proof) = self.pending_group_admitted.get(&peer) {
+        if !held_policy_release_page
+            && !held_proof_reserved
+            && let Some(proof) = self.pending_group_admitted.get(&peer)
+        {
             use super::update_groups::admitted_recovery::Key;
             let admitted = common_unicast_candidates
                 .iter()
@@ -6017,6 +6034,35 @@ impl RibManager {
                 )
             }
         };
+        // Plan the scalar receipt above while OLD still exists. A genuine
+        // allocation refusal below retires it but does not undo this send.
+        // This page already owns its writer permit. Size and prefix-limit
+        // refusals are not accepted identities and must not spend proof credit.
+        if held_policy_release_page && !announce.is_empty() {
+            use super::update_groups::admitted_recovery::Key;
+            let keys = announce
+                .iter()
+                .filter(|r| Some(r.peer) != announce_source_exclusion)
+                .map(|r| Key::Unicast(r.prefix, r.path_id));
+            if self
+                .pending_group_admitted
+                .get(&peer)
+                .is_some_and(AdmittedKeyView::is_empty)
+            {
+                self.prepare_empty_group_recovery_admission(peer, keys.clone().map(Some));
+            }
+            if let Err(error) = self.with_summary_recovery_ledger(None, |ledger, _, ready, live| {
+                ledger.reserve_admitted_with_checkpoint(
+                    peer,
+                    keys,
+                    on_proof_refusal,
+                    &mut |force| super::checkpoint_with_summary_reader(ready, None, force, live),
+                )
+            }) {
+                self.record_group_recovery_refusal(peer, error, false);
+            }
+            self.refresh_group_recovery_gauges();
+        }
         let grouped_unicast_lens = initial_admitted_counts
             .map(|counts| [counts[0], counts[1]])
             .or(grouped_unicast_lens);
@@ -7137,8 +7183,9 @@ impl RibManager {
         mut replacements: Vec<PeerExportPolicyReplacement>,
     ) -> Result<Vec<PeerExportPolicyRestoreReceipt>, RibCommandError> {
         self.with_replacement_summary_preflight(|manager| {
-            let (affected, plan) =
+            let (affected, mut plan) =
                 manager.plan_replacement_summary(replacements.iter().rev(), true);
+            plan.receipt.restore = true;
             manager.with_scoped_replacement_summary_reads("restore", affected, |manager| {
                 manager.replacement_checkpoint(false);
 
@@ -8017,6 +8064,11 @@ impl RibManager {
             n_fallback_members,
             n_deferred_members = deferred.len(),
             n_applied_members,
+            restoring = receipt.restore,
+            held_ipv4_members = receipt.held_policy_members[0],
+            held_ipv6_members = receipt.held_policy_members[1],
+            held_without_admitted_list = receipt.held_without_admitted_list,
+            held_list_growth_refused = receipt.held_list_growth_refused,
             n_skipped_unregistered,
             "authoritative export-policy batch applied"
         );
@@ -8361,6 +8413,13 @@ impl RibManager {
             .then(|| Arc::new(crate::update::SharedGroupEncode::default()));
         let mut probe_cache = SharedUnicastProbeCache::default();
         let mut prepared = HashMap::new();
+        let mut held_inventory = [None, None, None];
+        let mut held_sources = [None, None, None];
+        let mut held_encode = [None, None, None];
+        // The 3 non-empty IPv4/IPv6 hold masks may coexist when a second
+        // policy move lands between one member's release pages.
+        let mut held_peers = HashMap::new();
+        let mut proof_refusals = HashSet::new();
         // Probe and reserve while the SOURCE projection is still authoritative.
         // Refusal leaves the wire untouched, so only failed members need keys.
         let source_batch = self
@@ -8369,18 +8428,79 @@ impl RibManager {
             .map(|batch| batch.id);
         for &peer in members {
             self.replacement_checkpoint(false);
+            // The source and destination have the same sendable families.
+            // Build the shared immediate payload once, not once per client.
+            let mask = self.held_policy_mask(peer);
+            let held = mask != 0 && self.initial_group_admitted(peer).is_some();
+            if mask != 0 {
+                for (i, n) in receipt.held_policy_members.iter_mut().enumerate() {
+                    *n += usize::from(mask & (1 << i) != 0);
+                }
+                // An absent list is not evidence of an out-of-memory event.
+                receipt.held_without_admitted_list += usize::from(!held);
+            }
+            if held {
+                self.enroll_held_policy_move(peer, mask);
+            }
             if lagging.contains(&peer) {
                 continue;
             }
+            let (view, encode) = if held {
+                let view = held_inventory[mask - 1].get_or_insert_with(|| {
+                    self.held_policy_shared_payload(destination, mask, &inventory)
+                });
+                self.held_policy_member_payload(peer, destination, &inventory, view, mask);
+                held_peers.insert(peer, mask - 1);
+                (
+                    &*view,
+                    Some(&*held_encode[mask - 1].get_or_insert_with(|| {
+                        Arc::new(crate::update::SharedGroupEncode::default())
+                    })),
+                )
+            } else {
+                (&inventory, shared_encode.as_ref())
+            };
             receipt.emits_attempted += 1;
-            match self.prepare_batched_member_envelopes(
+            let mut result = self.prepare_batched_member_envelopes(
                 peer,
                 source,
                 destination,
-                &inventory,
-                shared_encode.as_ref(),
+                view,
+                &inventory.withdraw,
+                held,
+                encode,
                 &mut probe_cache,
-            ) {
+            );
+            if held
+                && let Ok(envelopes) = &result
+                && let Err(failure) = self
+                    .reserve_held_policy_handoffs(peer, envelopes.iter().map(|(_, update)| update))
+            {
+                // Restore main's writer decision only for this receiver. Its
+                // intervening proof survives until the original payload has
+                // actual permits; a failed probe or a full writer is not OOM.
+                drop(result);
+                result = self.prepare_batched_member_envelopes(
+                    peer,
+                    source,
+                    destination,
+                    &inventory,
+                    &inventory.withdraw,
+                    false,
+                    shared_encode.as_ref(),
+                    &mut probe_cache,
+                );
+                if let Ok(envelopes) = &result {
+                    self.record_held_policy_handoffs(
+                        peer,
+                        envelopes.iter().map(|(_, u)| u),
+                        Some(failure),
+                    );
+                    proof_refusals.insert(peer);
+                    receipt.held_list_growth_refused += 1;
+                }
+            }
+            match result {
                 Ok(envelopes) => {
                     prepared.insert(peer, envelopes);
                 }
@@ -8453,7 +8573,17 @@ impl RibManager {
                 self.pending_extra_withdraws.insert(peer, extras);
             }
             if !self.peer_unexportable.is_empty() && prepared.contains_key(&peer) {
-                self.clear_reserved_batch_refusals(peer, &inventory, &mut shared_sources);
+                if let Some(&slot) = held_peers.get(&peer)
+                    && !proof_refusals.contains(&peer)
+                {
+                    self.clear_reserved_batch_refusals(
+                        peer,
+                        held_inventory[slot].as_ref().expect("held projection"),
+                        &mut held_sources[slot],
+                    );
+                } else {
+                    self.clear_reserved_batch_refusals(peer, &inventory, &mut shared_sources);
+                }
             }
             self.commit_clean_policy_transition_member(
                 peer,
@@ -8542,6 +8672,12 @@ impl RibManager {
             let Some(envelopes) = prepared.remove(&peer) else {
                 continue;
             };
+            if held_peers.contains_key(&peer) {
+                if !proof_refusals.remove(&peer) {
+                    self.record_held_policy_handoffs(peer, envelopes.iter().map(|(_, u)| u), None);
+                }
+                self.install_held_policy_sources(peer, envelopes.iter().map(|(_, u)| u));
+            }
             for (permit, update) in envelopes {
                 permit.send(update);
             }
@@ -8599,6 +8735,12 @@ impl RibManager {
         );
         probe_cache.retire_with(&mut || self.replacement_checkpoint_at("retirement", false));
         inventory.retire_with(&mut |force| self.replacement_checkpoint_at("retirement", force));
+        for mut held in held_inventory.into_iter().flatten() {
+            held.retire_with(&mut |force| self.replacement_checkpoint_at("retirement", force));
+        }
+        for _ in held_peers.drain() {
+            self.replacement_checkpoint(false);
+        }
         super::retire_vec(&mut source_tombstones, &mut || {
             self.replacement_checkpoint(false);
         });
@@ -8620,6 +8762,7 @@ impl RibManager {
     /// memberships. A preparation failure leaves the wire untouched.
     #[expect(
         clippy::too_many_lines,
+        clippy::too_many_arguments,
         reason = "probe and reserve stay together so no envelope can be admitted on preparation failure"
     )]
     fn prepare_batched_member_envelopes(
@@ -8628,6 +8771,8 @@ impl RibManager {
         source: usize,
         destination: usize,
         inventory: &super::update_groups::BatchedTransitionInventory,
+        shared_withdraw: &[(Prefix, u32)],
+        held: bool,
         shared_encode: Option<&Arc<crate::update::SharedGroupEncode>>,
         probe_cache: &mut SharedUnicastProbeCache,
     ) -> Result<
@@ -8660,13 +8805,19 @@ impl RibManager {
         // it was suppressed toward.
         let rs_control = self.rs_control_context(peer);
         let source_group = self.group_ribs.get(&source);
-        let mut supplement_withdraw: Vec<(Prefix, u32)> = inventory
-            .withdraw
+        let mut supplement_withdraw: Vec<(Prefix, u32)> = shared_withdraw
             .iter()
             .inspect(|_| self.replacement_checkpoint(false))
             .filter(|(prefix, path_id)| {
-                source_group
-                    .is_none_or(|group| group.member_retains(peer, prefix, *path_id, rs_control))
+                if held {
+                    self.initial_group_admitted(peer).is_some_and(|proof| {
+                        proof.contains(&ExactExportKey::Unicast(*prefix, *path_id))
+                    }) && !self.frozen_unicast_withdraw(peer, prefix, *path_id)
+                } else {
+                    source_group.is_none_or(|group| {
+                        group.member_retains(peer, prefix, *path_id, rs_control)
+                    })
+                }
             })
             .copied()
             .chain(
@@ -8682,6 +8833,10 @@ impl RibManager {
                     }),
             )
             .collect();
+        if held {
+            supplement_withdraw.sort_unstable();
+            supplement_withdraw.dedup();
+        }
         self.replacement_capacity(
             "supplement_withdraw",
             supplement_withdraw.len(),

@@ -1125,7 +1125,8 @@ impl RibManager {
                             // A shared old→new delta cannot represent an
                             // unpublished group table or a partial initial dump.
                             && !self.owed_release_open(family)
-                            && !self.late_release_join_pending(peer, family)
+                            && (!self.late_release_join_pending(peer, family)
+                                || self.held_policy_page(peer,usize::from(family.0==rustbgpd_wire::Afi::Ipv6)).is_some())
                     })
             });
         only_unicast
