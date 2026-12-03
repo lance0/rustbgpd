@@ -4,6 +4,8 @@
 
 These measurements use different clocks. A wait observed on the wire includes work outside the RIB; a probe timed only to RIB application does not. None measures a release-wide latency bound.
 
+The [source excerpts](artifacts/rib-pacing-waits-2026-12/README.md) retain the per-leg maxima, individual join clocks, move endpoints and EVPN event timestamps. They identify the recorded environment and which claims come from the run analysis rather than the clocks.
+
 ## Bulk input and policy reloads
 
 The [reload-stall harness](../../bench/scale/reloadstall/README.md) ran five probe-enabled control legs on `7d24a5ac3`, with 700 route-server clients and 400,400 base IPv4 prefixes in total. One session outside the fleet sent the unrelated UPDATE; another witnessed it or a newer UPDATE. Each cell is the longest send-to-witness wait in that window, in milliseconds. The bulk window includes the extra announcements, intervening time and withdrawals.
