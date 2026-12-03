@@ -609,8 +609,7 @@ async fn assert_non_established_rollback_rib_outcome(
     );
     let observed: Vec<_> = std::iter::from_fn(|| old_refresh_acks.try_recv().ok()).collect();
     if refresh_acknowledged {
-        assert!(!observed.is_empty());
-        assert_eq!(observed, managed.transport_config.peer.families);
+        assert_eq!(observed, [(Afi::Ipv4, Safi::Unicast)]);
     } else {
         assert!(observed.is_empty(), "known-down session cannot refresh");
     }
@@ -750,6 +749,78 @@ async fn forward_apply_accepts_typed_rib_absence_for_established_peer() {
     );
 }
 
+/// A later refusal unwinds the NEW chain. Its typed absence did not complete
+/// the OLD export work the peer owed before the snapshot.
+#[tokio::test]
+async fn forward_absence_does_not_retire_old_retry_on_rollback() {
+    use super::super::policy::PolicySnapshotFailureKind;
+    use rustbgpd_api::peer_types::ResolvedPeerPolicy;
+
+    let (mut mgr, _) = rfc8212_status_manager();
+    let first = AtomicBool::new(true);
+    let (rib, relay) = refusing_rib_relay(move |message| {
+        matches!(message, RibUpdate::ReplacePeerExportPolicy { .. })
+            && first.swap(false, Ordering::SeqCst)
+    });
+    mgr.rib_tx = rib;
+    let p = IpAddr::from([192, 0, 2, 47]);
+    let q = IpAddr::from([192, 0, 2, 48]);
+    insert_test_managed_peer(
+        &mut mgr,
+        p,
+        acking_policy_handle(p, SessionState::Established),
+        false,
+    );
+    insert_test_managed_peer(
+        &mut mgr,
+        q,
+        export_fails_once_policy_handle(q, SessionState::Established),
+        false,
+    );
+    let old = deny_policy_chain();
+    let refused = mgr
+        .update_runtime_policies(p, None, Some(old.clone()))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("replacement refused"), "{refused}");
+    assert!(mgr.peers[&key(p)].pending_export_apply);
+    let targets = [p, q]
+        .into_iter()
+        .enumerate()
+        .map(|(i, address)| ResolvedPeerPolicy {
+            address,
+            interface: None,
+            import_policy: None,
+            export_policy: Some(distinct_deny_policy_chain(i + 1)),
+        })
+        .collect();
+    let failure = mgr
+        .apply_resolved_policy_snapshot_classified(targets, true)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        failure.kind,
+        PolicySnapshotFailureKind::FullyCompensated,
+        "{}",
+        failure.message()
+    );
+    assert!(
+        failure.message().contains("export apply failed once"),
+        "{}",
+        failure.message()
+    );
+    let restored = &mgr.peers[&key(p)];
+    assert_eq!(restored.export_policy.as_ref(), Some(&old));
+    assert_eq!(
+        (restored.pending_refresh, restored.pending_export_apply),
+        (false, true)
+    );
+    for (_, peer) in mgr.peers.drain() {
+        peer.into_parts().0.shutdown().await.unwrap().unwrap();
+    }
+    relay.abort();
+}
+
 /// A snapshot walk sends an eligible Established peer to the RIB as a batch
 /// of one. When the real RIB holds no outbound registration for it (a
 /// deferred `PeerUp`, or a session that dropped after the probe), the batch
@@ -856,23 +927,18 @@ async fn ordinary_export_apply_unknown_state_requires_the_concrete_rib_outcome()
         sequenced_policy_state_handle(peer.addr(), 0, None, None, None),
         false,
     );
-    let next = deny_policy_chain();
-
-    for (response, settled) in [
-        (None, false),
-        (Some(Ok(())), true),
-        (
-            Some(Err(rustbgpd_rib::RibCommandError::not_found("absent"))),
-            true,
-        ),
+    let old = deny_policy_chain();
+    let new = distinct_deny_policy_chain(1);
+    let absent = || Some(Err(rustbgpd_rib::RibCommandError::not_found("absent")));
+    // Losing the first RIB reply creates genuine outstanding OLD work.
+    // Missing state + absence of NEW must not erase it; actual Ok can.
+    for (chain, response, successful, pending) in [
+        (&old, None, false, true),
+        (&new, absent(), true, true),
+        (&new, Some(Ok(())), true, false),
+        (&old, absent(), true, false),
     ] {
-        // The first lost reply leaves a real retry. The second call retries
-        // that same chain. The third changes it, so absence settles fresh work.
-        let chain = if response.as_ref().is_some_and(Result::is_err) {
-            Some(distinct_deny_policy_chain(1))
-        } else {
-            Some(next.clone())
-        };
+        let chain = Some(chain.clone());
         let apply = mgr.update_runtime_policies(peer.addr(), None, chain.clone());
         let drive_rib = async {
             let RibUpdate::ReplacePeerExportPolicy {
@@ -890,11 +956,11 @@ async fn ordinary_export_apply_unknown_state_requires_the_concrete_rib_outcome()
             }
         };
         let (result, ()) = tokio::join!(apply, drive_rib);
-        assert_eq!(result.is_ok(), settled, "{result:?}");
+        assert_eq!(result.is_ok(), successful, "{result:?}");
         let managed = &mgr.peers[&key(peer.addr())];
         assert_eq!(
             (managed.pending_refresh, managed.pending_export_apply),
-            (false, !settled)
+            (false, pending)
         );
     }
 

@@ -193,10 +193,12 @@ for that exact peer after a missed probe, a fresh change can finish for
 the same static session with no competing owner: its next registration
 uses the policy it acknowledged. The same inference does not hold for a
 dynamic peer, which can reconnect under a different range or group.
-Absence does not finish an older retry, and a different neighbor at the
-same address does not prove absence. These rules do not waive a required
-preflight or import Route Refresh. A RIB
-acknowledgment does not confirm receipt of a BGP UPDATE by the client.
+Absence does not finish an older retry. If the session answers its state
+query and accepts a different policy, that policy supersedes the old
+retry on success. Rolling back the change restores any unfinished old
+work. A different neighbor at the same address does not prove absence.
+These rules do not waive a required preflight or import Route Refresh.
+A RIB acknowledgment does not confirm receipt of a BGP UPDATE by the client.
 
 When a batched export-policy change or rollback moves a client with an
 outbound prefix limit, each paced RIB command moves at most one such client.

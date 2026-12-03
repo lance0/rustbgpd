@@ -3547,6 +3547,48 @@ enum DeadlineExport {
     Absent,
 }
 
+async fn remove_registered_writer(
+    manager: &PeerManager,
+    addr: IpAddr,
+    actual: &mpsc::Sender<RibUpdate>,
+) {
+    let member = &manager.peers[&key(addr)];
+    member
+        .handle()
+        .rib_registration_state()
+        .send_test_lifecycle(
+            actual,
+            RibUpdate::PeerDown {
+                peer: manager.rib_peer_of(&key(addr)),
+                session_id: member.session_id(),
+            },
+        )
+        .await
+        .unwrap();
+}
+
+async fn assert_deadline_install(actual: &mpsc::Sender<RibUpdate>, peer: PeerId, absent: bool) {
+    let (reply, installed) = oneshot::channel();
+    actual
+        .send(RibUpdate::QueryInstalledExportChain { peer, reply })
+        .await
+        .unwrap();
+    assert_eq!(
+        installed
+            .await
+            .unwrap()
+            .and_then(|installed| installed.chain),
+        (!absent).then(|| deny_policy_chain().compiled_shared())
+    );
+}
+
+async fn advance_to_millis(start: tokio::time::Instant, ms: u64) {
+    tokio::time::advance(
+        (start + Duration::from_millis(ms)).saturating_duration_since(tokio::time::Instant::now()),
+    )
+    .await;
+}
+
 async fn assert_export_receipt_deadline(kind: DeadlineExport) {
     // Milliseconds after the operator read begins, 50 ms before expiry.
     for (reply_at, resume_at, timely) in [
@@ -3570,18 +3612,7 @@ async fn assert_export_receipt_deadline(kind: DeadlineExport) {
             .unwrap();
         let absent = matches!(kind, DeadlineExport::Absent);
         if absent {
-            member
-                .handle()
-                .rib_registration_state()
-                .send_test_lifecycle(
-                    &actual,
-                    RibUpdate::PeerDown {
-                        peer,
-                        session_id: member.session_id(),
-                    },
-                )
-                .await
-                .unwrap();
+            remove_registered_writer(&manager, addr, &actual).await;
         }
         let (send, mut received) = mpsc::channel(1);
         manager.rib_tx = send;
@@ -3621,11 +3652,7 @@ async fn assert_export_receipt_deadline(kind: DeadlineExport) {
             .unwrap();
         gate.held().await;
         if let Some(ms) = reply_at {
-            tokio::time::advance(
-                (read_at + Duration::from_millis(ms))
-                    .saturating_duration_since(tokio::time::Instant::now()),
-            )
-            .await;
+            advance_to_millis(read_at, ms).await;
         }
         actual.send(command).await.unwrap();
         let receipt = applied.await.unwrap();
@@ -3636,11 +3663,7 @@ async fn assert_export_receipt_deadline(kind: DeadlineExport) {
         if reply_at.is_some() {
             caller.take().unwrap().send(receipt).unwrap();
         }
-        tokio::time::advance(
-            (read_at + Duration::from_millis(resume_at))
-                .saturating_duration_since(tokio::time::Instant::now()),
-        )
-        .await;
+        advance_to_millis(read_at, resume_at).await;
         assert!(
             !operation.is_finished(),
             "admitted GetPeerState must finish"
@@ -3664,18 +3687,7 @@ async fn assert_export_receipt_deadline(kind: DeadlineExport) {
             }
         }
         drop(caller);
-        let (reply, installed) = oneshot::channel();
-        actual
-            .send(RibUpdate::QueryInstalledExportChain { peer, reply })
-            .await
-            .unwrap();
-        assert_eq!(
-            installed
-                .await
-                .unwrap()
-                .and_then(|installed| installed.chain),
-            (!absent).then(|| deny_policy_chain().compiled_shared())
-        );
+        assert_deadline_install(&actual, peer, absent).await;
         actor.abort();
     }
 }

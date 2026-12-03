@@ -5906,8 +5906,10 @@ impl PeerManager {
         let import_changed = managed.import_install_unknown
             || managed.import_policy != import_policy
             || (is_rollback && work.as_ref().is_some_and(|w| !w.import.unchanged));
+        let different_export =
+            !managed.export_install_unknown && managed.export_policy != export_policy;
         let export_changed = managed.export_install_unknown
-            || managed.export_policy != export_policy
+            || different_export
             || (is_rollback && work.as_ref().is_some_and(|w| !w.export.unchanged));
 
         // Drain any pending refresh / pending export-apply from a
@@ -6396,7 +6398,13 @@ impl PeerManager {
                             || is_known_non_established
                             || static_registration_inherits) =>
                 {
-                    if had_pending_export_apply || prior_retry {
+                    // A positive state confirms the acknowledged NEW chain
+                    // superseded a known OLD one on forward success. Absence
+                    // never credits the saved OLD work if we later unwind.
+                    let superseded = !is_rollback
+                        && different_export
+                        && (is_established || is_known_non_established);
+                    if prior_retry || (had_pending_export_apply && !superseded) {
                         self.peers.get_mut(&peer_key).unwrap().pending_export_apply = true;
                     }
                     info!(
