@@ -418,6 +418,29 @@ class ChangedRowCampaign(unittest.TestCase):
                     self.set(leg, "reload", number, applied_us=at)
                     self.invalid(f"{checker.RELOADS[number]}: applied_us isn't when a metrics read finished")
 
+    def test_rule_applied_time_is_not_before_the_reload_settled(self):
+        # The first read finishes before this fixture's reload settles.
+        for leg, number in ((1, 0), (4, 1)):
+            early = reload_record(number, "S")["metrics_reads"][0][1]
+            self.set(leg, "reload", number, applied_us=early)
+            self.invalid(f"{checker.RELOADS[number]}: applied_us is before the reload could have settled")
+        # The limit is the settlement's earliest monotonic time: its daemon
+        # stamp less the largest clock offset the leg's samples allow.
+        early = reload_record(0, "X")["metrics_reads"][0][1]
+        largest_offset = OFFSET + 100_000_000 + 1
+        for settle, status in ((early + largest_offset, "REPORT_ONLY"), (early + largest_offset + 1, None)):
+            def move(lines):
+                index, = (i for i, line in enumerate(lines) if line["fields"]["message"] == pacing.SETTLE
+                          and line["fields"]["operation_id"] == 11)
+                lines[index] = event(settle, pacing.SETTLE, kind="sighup", operation_id=11)
+            self.edit_daemon(2, move)
+            self.set(2, "reload", 0, applied_us=early)
+            if status:
+                self.assertEqual(checker.report(self.root)["status"], status)
+                self.reset()
+            else:
+                self.invalid("reload_b: applied_us is before the reload could have settled")
+
     def test_rule_metrics_reads_are_19_integer_pairs(self):
         reads = reload_record(0, "X")["metrics_reads"]
         for wrong in (reads[:-1], reads + [reads[-1]], [], {}, [read + [1] for read in reads],

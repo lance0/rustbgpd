@@ -814,9 +814,11 @@ reloadstall <n_peers> <total_prefixes> <daemon_port> <daemon_pid> \
   the next of those probes is sent, and the last must finish before the
   500th is sent. The harness never skips or moves a read, so a late one
   makes the leg INVALID. One of the reads must show that the reload finished,
-  and `applied_us` must equal a recorded read finish time. This can't prove
-  that it was the first read to show completion, because the records don't
-  include each read's counters.
+  and `applied_us` must equal a recorded read finish time. It also can't be
+  earlier than the daemon's settlement of that reload could have been, because
+  the reload counter moves only after settlement. This can't prove that it was
+  the first read to show completion, because the records don't include each
+  read's counters.
   If work finishes after the 500th probe is sent, or no read shows that it
   finished in time, the leg is INVALID. A gap over 40 ms between probes is
   also INVALID, including just before the first one and after the 500th.

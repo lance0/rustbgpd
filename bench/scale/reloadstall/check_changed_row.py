@@ -170,7 +170,8 @@ def check_reads(record, window):
 
 
 def reload_times(record, receipt, groups, events):
-    """When the one clean batch committed and when the last daemon event happened."""
+    """When the one clean batch committed, when the last daemon event happened, and the
+    earliest time the reload could have settled."""
     start, end = integer(record, "start_us"), integer(record, "window_end_us")
     applied, wire = integer(record, "applied_us"), integer(record, "wire_end_us")
     require(start <= applied <= end and start <= wire <= end, "work finished outside the window")
@@ -187,7 +188,11 @@ def reload_times(record, receipt, groups, events):
     mine = [(kind, stamp - offset) for kind, stamp, _ in events if start + offset <= stamp <= observed + high]
     require(all(at <= end for _, at in mine), "daemon work finished outside the window")
     commit, = (at for kind, at in mine if kind == pacing.BATCH)
-    return commit, max(at for _, at in mine), len(mine)
+    # The SIGHUP outcome counter moves only after the reload settles, so no read
+    # can show completion before the earliest monotonic time of that settlement.
+    settled, = (stamp - high for kind, stamp, fields in events
+                if kind == pacing.SETTLE and fields.get("operation_id") == proof["operation_id"])
+    return commit, max(at for _, at in mine), len(mine), settled
 
 
 def summarize(window, start, commit):
@@ -206,9 +211,10 @@ def summarize(window, start, commit):
 
 def reload_result(arm, round_number, record, receipt, groups, samples, stamps, events):
     window, gap, pending = probe_window(record, samples, stamps)
-    commit, last_event, counted = reload_times(record, receipt, groups, events)
+    commit, last_event, counted, settled = reload_times(record, receipt, groups, events)
     start, end = record["start_us"], record["window_end_us"]
     check_reads(record, window)
+    require(record["applied_us"] >= settled, "applied_us is before the reload could have settled")
     exact(record, REPLY_LOAD, "wrong load")
     exact(record, REPLIES, "wrong replies")
     exact(record, dict(receivers=PEERS, expected_rows=TABLE_ROWS, wire_rows=TABLE_ROWS), "wrong inventory")
