@@ -1454,9 +1454,8 @@ enum CleanPolicyTransitionPhase {
         prepared: Vec<PreparedCleanPolicyTransitionPeer>,
         full_probe_count: usize,
     },
-    /// Commit the validated members in bounded batches of at most
-    /// [`super::COMMIT_MEMBERS_PER_POLL`] per poll, draining `prepared` so
-    /// parked state shrinks monotonically; `cursor` counts committed members.
+    /// Commit whole members in order until the local poll budget is spent.
+    /// The parked iterator owns the unsent permits; `cursor` counts committed members.
     ///
     /// INVARIANT: `Validate` is the last phase that may return `Fallback`.
     /// Once the first batch has emitted, later polls only `Continue` or
@@ -1468,7 +1467,7 @@ enum CleanPolicyTransitionPhase {
         source: usize,
         destination: usize,
         inventory: Box<super::update_groups::CleanPolicyTransitionInventory>,
-        prepared: Vec<PreparedCleanPolicyTransitionPeer>,
+        prepared: std::vec::IntoIter<PreparedCleanPolicyTransitionPeer>,
         full_probe_count: usize,
         cursor: usize,
         /// One encode-once cell for the whole fanout: every member envelope
@@ -1526,13 +1525,19 @@ impl CleanPolicyTransitionPhase {
                 inventory,
                 prepared,
                 ..
+            } => {
+                super::retire_vec(prepared, &mut || checkpoint(false));
+                inventory.retire_with(checkpoint);
             }
-            | Self::CommitMembers {
+            Self::CommitMembers {
                 inventory,
                 prepared,
                 ..
             } => {
-                super::retire_vec(prepared, &mut || checkpoint(false));
+                for member in prepared.by_ref() {
+                    drop(member);
+                    checkpoint(false);
+                }
                 inventory.retire_with(checkpoint);
             }
         }
@@ -1562,12 +1567,12 @@ impl CleanPolicyTransitionPhase {
                 inventory,
                 prepared,
                 ..
-            }
-            | Self::CommitMembers {
+            } => (inventory, &mut prepared[..], None),
+            Self::CommitMembers {
                 inventory,
                 prepared,
                 ..
-            } => (inventory, &mut prepared[..], None),
+            } => (inventory, prepared.as_mut_slice(), None),
             Self::BuildRuleVariants { builder, .. } => {
                 builder.retire_with(checkpoint);
                 return;
@@ -3819,7 +3824,7 @@ impl RibManager {
                     source,
                     destination,
                     inventory,
-                    prepared,
+                    prepared: prepared.into_iter(),
                     full_probe_count,
                     cursor: 0,
                     shared_encode: Arc::new(crate::update::SharedGroupEncode::default()),
@@ -3840,25 +3845,21 @@ impl RibManager {
                 // batches, so no mutation can invalidate the prepared state.
                 // Never fall back from here — an envelope may already be on
                 // a member's wire (see the phase-level invariant comment).
-                // Flush stride-sized batches until the poll's wall-clock
-                // budget elapses. A member commit is ~0.1 ms but ~10 ms of
-                // interleaved actor work separates polls, so parking on a
-                // fixed member count makes emission start scale with fleet
-                // size; the budget bounds the readiness-seam latency
-                // instead.
+                // The service deadline is for general reads and protocol timers.
+                // Neither may run mid-commit. Leave it due for the first eligible
+                // turn; readiness still has its checkpoints and poll seams.
                 let poll_start = std::time::Instant::now();
                 let mut flushed = 0_usize;
-                let page_source = prepared.len() == manager.group_ribs[&source].members.len();
-                loop {
-                    checkpoint();
-                    // Whole members, each charged the keys its rs-control
-                    // install visits, until one route slice of that work or
-                    // COMMIT_MEMBERS_PER_POLL members, so one stride stays
-                    // bounded when every member installs a large control
-                    // index. A member with no install work costs nothing.
+                // The last member may have retired the source in the previous poll.
+                let page_source = prepared.len() != 0
+                    && prepared.len() == manager.group_ribs[&source].members.len();
+                let budget = manager.flush_poll_budget;
+                let limit = if budget.is_zero() {
+                    // Forced single-stride mode: charge visits against the route
+                    // slice before the first install can change the group's index.
                     let mut batch = 0;
                     let mut charged = 0_usize;
-                    for member in prepared.iter().take(super::COMMIT_MEMBERS_PER_POLL) {
+                    for member in prepared.as_slice().iter().take(super::COMMIT_MEMBERS_PER_POLL) {
                         checkpoint();
                         batch += 1;
                         charged += manager.rs_control_context(member.peer).map_or(0, |rs_control| {
@@ -3868,72 +3869,87 @@ impl RibManager {
                             break;
                         }
                     }
-                    for member in prepared.drain(..batch) {
-                        checkpoint();
-                        manager.commit_clean_policy_transition_member(
-                            member.peer,
-                            source,
-                            destination,
-                            page_source,
-                            pending.source_batch,
-                        );
-                        manager.commit_clean_policy_transition_verdicts(member.peer, &inventory, destination);
-                        if let Some(permit) = member.permit {
+                    batch
+                } else {
+                    prepared.len()
+                };
+                let park = loop {
+                    checkpoint();
+                    if flushed != 0 && !budget.is_zero() {
+                        let elapsed = poll_start.elapsed();
+                        #[cfg(test)]
+                        let elapsed = manager.commit_member_cost_for_test.map_or(elapsed, |cost| {
+                            cost.saturating_mul(u32::try_from(flushed).unwrap())
+                        });
+                        if elapsed >= budget {
+                            // Do not append terminal settlement to a spent poll.
+                            break true;
+                        }
+                    }
+                    if flushed == limit {
+                        break prepared.len() != 0;
+                    }
+                    let member = prepared.next().expect("limit is bounded by prepared members");
+                    manager.commit_clean_policy_transition_member(
+                        member.peer,
+                        source,
+                        destination,
+                        page_source,
+                        pending.source_batch,
+                    );
+                    manager.commit_clean_policy_transition_verdicts(member.peer, &inventory, destination);
+                    if let Some(permit) = member.permit {
+                        permit.send(OutboundRouteUpdate {
+                            exact_export_snapshot: member.snapshot.clone(),
+                            announce_source_exclusion: Some(member.peer),
+                            announce: Arc::clone(&inventory.announce),
+                            next_hop_override: Arc::clone(&inventory.next_hop_override),
+                            announce_rules: Arc::clone(&inventory.rules),
+                            // An rs-control member takes every ruled row
+                            // from its variant or private envelope.
+                            announce_rule_exclusion: member
+                                .rules
+                                .is_some()
+                                .then(|| Arc::clone(&inventory.variants.every_rule)),
+                            shared_group_encode: Some(Arc::clone(&shared_encode)),
+                            ..OutboundRouteUpdate::default()
+                        });
+                    }
+                    if let Some(rules) = member.rules {
+                        let variant = &inventory.variants.variants[rules.member.variant];
+                        if let Some(permit) = rules.variant_permit {
                             permit.send(OutboundRouteUpdate {
                                 exact_export_snapshot: member.snapshot.clone(),
                                 announce_source_exclusion: Some(member.peer),
-                                announce: Arc::clone(&inventory.announce),
-                                next_hop_override: Arc::clone(&inventory.next_hop_override),
-                                announce_rules: Arc::clone(&inventory.rules),
-                                // An rs-control member takes every ruled row
-                                // from its variant or private envelope.
-                                announce_rule_exclusion: member
-                                    .rules
-                                    .is_some()
-                                    .then(|| Arc::clone(&inventory.variants.every_rule)),
-                                shared_group_encode: Some(Arc::clone(&shared_encode)),
+                                announce: Arc::clone(&variant.announce),
+                                next_hop_override: Arc::clone(&variant.next_hop_override),
+                                announce_rules: Arc::clone(&variant.rules),
+                                announce_rule_exclusion: Some(rules.member.exclusion),
+                                shared_group_encode: Some(Arc::clone(&variant.shared_encode)),
                                 ..OutboundRouteUpdate::default()
                             });
                         }
-                        if let Some(rules) = member.rules {
-                            let variant = &inventory.variants.variants[rules.member.variant];
-                            if let Some(permit) = rules.variant_permit {
-                                permit.send(OutboundRouteUpdate {
-                                    exact_export_snapshot: member.snapshot.clone(),
-                                    announce_source_exclusion: Some(member.peer),
-                                    announce: Arc::clone(&variant.announce),
-                                    next_hop_override: Arc::clone(&variant.next_hop_override),
-                                    announce_rules: Arc::clone(&variant.rules),
-                                    announce_rule_exclusion: Some(rules.member.exclusion),
-                                    shared_group_encode: Some(Arc::clone(&variant.shared_encode)),
-                                    ..OutboundRouteUpdate::default()
-                                });
-                            }
-                            if let Some(permit) = rules.private_permit {
-                                permit.send(OutboundRouteUpdate {
-                                    exact_export_snapshot: member.snapshot,
-                                    announce_source_exclusion: Some(member.peer),
-                                    announce: rules.private_announce,
-                                    next_hop_override: rules.private_next_hop_override,
-                                    ..OutboundRouteUpdate::default()
-                                });
-                            }
+                        if let Some(permit) = rules.private_permit {
+                            permit.send(OutboundRouteUpdate {
+                                exact_export_snapshot: member.snapshot,
+                                announce_source_exclusion: Some(member.peer),
+                                announce: rules.private_announce,
+                                next_hop_override: rules.private_next_hop_override,
+                                ..OutboundRouteUpdate::default()
+                            });
                         }
-                        let advertised = manager
-                            .grouped_advertised_unicast_lens(member.peer)
-                            .unwrap_or_default();
-                        crate::manager::helpers::set_adj_rib_out_prefixes(
-                            &manager.peer_series(member.peer),
-                            crate::manager::helpers::UNICAST_FAMILIES,
-                            advertised,
-                        );
                     }
-                    flushed += batch;
-                    if prepared.is_empty() || manager.poll_budget_spent(poll_start) {
-                        break;
-                    }
-                }
-                if !prepared.is_empty() {
+                    let advertised = manager
+                        .grouped_advertised_unicast_lens(member.peer)
+                        .unwrap_or_default();
+                    crate::manager::helpers::set_adj_rib_out_prefixes(
+                        &manager.peer_series(member.peer),
+                        crate::manager::helpers::UNICAST_FAMILIES,
+                        advertised,
+                    );
+                    flushed += 1;
+                };
+                if park {
                     pending.phase = Some(CleanPolicyTransitionPhase::CommitMembers {
                         source,
                         destination,
@@ -3991,7 +4007,7 @@ impl RibManager {
                         .saturating_add(materialized_routes);
                 }
                 inventory.retire_with(&mut |force| manager.replacement_checkpoint_at("retirement", force));
-                super::retire_vec(&mut prepared, &mut || checkpoint());
+                drop(prepared);
                 manager.replacement_checkpoint(true);
                 drop(shared_encode);
                 manager.replacement_checkpoint(true);

@@ -1486,6 +1486,9 @@ pub struct RibManager {
     /// Deterministic cost of each completed recompute when measuring work per paced command.
     #[cfg(test)]
     paced_recompute_for_test: Option<std::time::Duration>,
+    /// Tests charge this duration per committed member instead of reading wall time.
+    #[cfg(test)]
+    commit_member_cost_for_test: Option<std::time::Duration>,
     /// Closed-cohort wire-oracle preparation only. Never configured by the daemon.
     #[cfg(feature = "bench-internals")]
     bench_evpn_group_ownership: bool,
@@ -2493,10 +2496,8 @@ pub(in crate::manager) fn policy_transition_slice_end(
 }
 /// Maximum members classified by one strict shared-policy actor poll.
 pub(in crate::manager) const POLICY_TRANSITION_MEMBER_SLICE: usize = 8;
-/// Stride of validated members committed between wall-clock checks inside
-/// one commit-kind actor poll (matches `QUERY_BUDGET_PER_CHUNK`). The poll
-/// keeps flushing strides until [`FLUSH_POLL_BUDGET`] elapses, then
-/// parks so the readiness lane gets its seam.
+/// Maximum members in a forced single-stride commit poll (zero flush budget).
+/// A positive budget checks elapsed time between individual members instead.
 pub(in crate::manager) const COMMIT_MEMBERS_PER_POLL: usize = 8;
 /// Wall-clock budget for one paced actor poll — a commit-kind member flush
 /// or a dirty-resync tick. Bounds the readiness-seam latency (well under
@@ -3467,6 +3468,8 @@ impl RibManager {
             paced_elapsed_for_test: None,
             #[cfg(test)]
             paced_recompute_for_test: None,
+            #[cfg(test)]
+            commit_member_cost_for_test: None,
             #[cfg(feature = "bench-internals")]
             bench_evpn_group_ownership: false,
             #[cfg(feature = "bench-internals")]

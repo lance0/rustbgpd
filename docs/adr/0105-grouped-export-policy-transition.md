@@ -701,6 +701,15 @@ holds whole members up to one route slice of work, but the total remains
 O(rs-control members × announce-to-none keys). The authoritative batch still
 refuses a tagged cohort.
 
+**Amended:** 2026-12-04 — during `CommitMembers`, the 25 ms poll budget is
+checked before starting another member or terminal settlement. A member
+already started finishes. If the last member exhausts the budget, the RIB
+settles and replies on the next poll, under the same commit fence. The
+timer-and-read service deadline stays due until that service can run;
+expiring it does not make ordinary reads or timers safe during commit.
+Readiness keeps its separate checkpoints. This changes polling, not the
+install work per member or the work required for terminal settlement.
+
 ## Context
 
 A live policy reload can move hundreds of route-reflector or route-server
