@@ -428,22 +428,12 @@ fn rs_control_reload_counts_match_the_authoritative_apply() {
     }
 }
 
-/// The longest clean-transition turn after staging. Staging retires its
-/// export memo, one entry per distinct attribute set, in one turn; that
-/// cost is the same with or without rule classes and is not bounded here.
-fn longest_after_staging(reload: &Reload) -> usize {
-    reload
-        .longest_by_phase
-        .iter()
-        .filter(|(phase, _)| !matches!(**phase, "classify" | "stage"))
-        .map(|(_, &work)| work)
-        .max()
-        .unwrap()
-}
-
 /// The verdict pass over every rule class is paged like the inventory walk:
-/// with 32,768 distinct control sets, no turn after staging is more than
-/// 1.2x the untagged clean path's longest turn.
+/// with 32,768 distinct control sets, each phase after staging keeps its
+/// longest turn within 1.2x the untagged clean path's, and the variant phase
+/// within 1.2x the untagged inventory turn it follows. Staging retires its
+/// export memo, one entry per distinct attribute set, in one turn; that cost
+/// is the same with or without rule classes and is not bounded here.
 #[test]
 fn rs_control_reload_pages_the_rule_verdicts() {
     const ROWS: usize = 32_768;
@@ -462,15 +452,26 @@ fn rs_control_reload_pages_the_rule_verdicts() {
     for reload in [&untagged, &distinct] {
         assert_eq!(reload.clean, Some(ExportPolicyCohortOutcome::Committed));
     }
+    for (phase, &work) in &distinct.longest_by_phase {
+        if matches!(*phase, "classify" | "stage") {
+            continue;
+        }
+        let bar = untagged
+            .longest_by_phase
+            .get(if *phase == "variants" {
+                "inventory"
+            } else {
+                phase
+            })
+            .copied()
+            .unwrap();
+        assert!(
+            work * 10 <= bar * 12,
+            "distinct sets: longest {phase} turn {work} against {bar} untagged"
+        );
+    }
     assert!(
-        longest_after_staging(&distinct) * 10 <= longest_after_staging(&untagged) * 12,
-        "distinct sets: longest turn {} against {} untagged: {:?}",
-        longest_after_staging(&distinct),
-        longest_after_staging(&untagged),
-        distinct.longest_by_phase
-    );
-    assert!(
-        distinct.total["rs_rule_verdicts"] >= ROWS,
+        distinct.total.get("rs_rule_verdicts").copied().unwrap_or(0) >= ROWS,
         "every rule's verdict taken"
     );
 }

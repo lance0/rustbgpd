@@ -71,7 +71,7 @@ pub(in crate::manager) use policy_transition::{
 };
 mod rule_classes;
 pub(in crate::manager) use rule_classes::{
-    MemberRules, RuleClasses, RuleVariants, RuleVariantsBuilder,
+    MemberRules, PrivateRowsBuild, RuleClasses, RuleVariants, RuleVariantsBuilder,
 };
 mod staging;
 mod views;

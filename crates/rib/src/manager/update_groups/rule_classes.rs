@@ -153,6 +153,33 @@ pub(in crate::manager) struct RuleVariants {
     pub(in crate::manager) every_rule: Arc<RuleExclusion>,
 }
 
+/// Rewritten attribute sets by (source set pointer, prepend count), each the
+/// row it was first written to. Content-equal sources are one interned
+/// `Arc`, so their rewrites stay one `Arc` too, and the shared encoder,
+/// which groups by attribute pointer, packs them into one UPDATE. Plain
+/// integers, so dropping the memo does not walk its entries.
+type RewriteMemo = FastMap<(usize, u8), u32>;
+
+/// `route` rewritten for `rs_asn` with `prepend`, sharing the attribute set
+/// of an earlier row in `rows` rewritten from the same source set.
+fn rewrite(
+    route: &Route,
+    rs_asn: u32,
+    prepend: u8,
+    rows: &[Route],
+    memo: &mut RewriteMemo,
+) -> Route {
+    let mut rewritten = route.clone();
+    let key = (Arc::as_ptr(&route.attributes) as usize, prepend);
+    if let Some(&row) = memo.get(&key) {
+        rewritten.attributes = Arc::clone(&rows[row as usize].attributes);
+    } else {
+        apply_rs_control_egress(&mut rewritten, rs_asn, prepend);
+        memo.insert(key, u32::try_from(rows.len()).expect("table rows fit u32"));
+    }
+    rewritten
+}
+
 /// One RS ASN's variant under construction.
 struct VariantBuild {
     variant: RuleVariant,
@@ -162,6 +189,17 @@ struct VariantBuild {
     rows: Vec<Route>,
     next_hops: Vec<Option<NextHopAction>>,
     rules: Vec<u32>,
+    memo: RewriteMemo,
+}
+
+/// A member's private rows under construction and where the rewrite
+/// resumes: the private rule and the row within it.
+#[derive(Default)]
+pub(in crate::manager) struct PrivateRowsBuild {
+    cursor: (usize, usize),
+    pub(in crate::manager) announce: Vec<Route>,
+    pub(in crate::manager) next_hop_override: Vec<Option<NextHopAction>>,
+    memo: RewriteMemo,
 }
 
 /// The variants under construction: first every rule's verdicts, then the
@@ -201,6 +239,7 @@ impl RuleVariantsBuilder {
                     rows: Vec::new(),
                     next_hops: Vec::new(),
                     rules: Vec::new(),
+                    memo: RewriteMemo::default(),
                 }
             })
             .collect();
@@ -280,11 +319,12 @@ impl RuleVariantsBuilder {
                 if !build.shared.contains(&rule) {
                     continue;
                 }
-                let mut route = announce[position].clone();
-                apply_rs_control_egress(
-                    &mut route,
+                let route = rewrite(
+                    &announce[position],
                     build.variant.rs_asn,
                     build.variant.generic[rule as usize].1,
+                    &build.rows,
+                    &mut build.memo,
                 );
                 build.rows.push(route);
                 build.next_hops.push(next_hop_override[position].clone());
@@ -393,41 +433,42 @@ impl RuleVariants {
             .sum()
     }
 
-    /// Rewrite up to `budget` more of the member's private rows: each
-    /// private rule's raw rows, rewritten for its RS ASN with the member's
-    /// own prepend count. `cursor` is the private rule and the row within it
-    /// where the rewrite resumes. Returns whether every row is done.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the raw rows, the resumable cursor and the output columns are separate borrows of the paced probe state"
-    )]
+    /// Rewrite up to `budget` more of the member's private rows into
+    /// `build`: each private rule's raw rows, rewritten for its RS ASN with
+    /// the member's own prepend count. Returns whether every row is done.
     pub(in crate::manager) fn extend_private_rows(
         &self,
         member: &MemberRules,
         announce: &[Route],
         next_hop_override: &[Option<NextHopAction>],
-        cursor: &mut (usize, usize),
-        rows: &mut Vec<Route>,
-        next_hops: &mut Vec<Option<NextHopAction>>,
+        build: &mut PrivateRowsBuild,
         mut budget: usize,
         checkpoint: &mut impl FnMut(),
     ) -> bool {
         let rs_asn = self.variants[member.variant].rs_asn;
-        while let Some(&(rule, prepend)) = member.private.get(cursor.0) {
+        while let Some(&(rule, prepend)) = member.private.get(build.cursor.0) {
             let positions = self.rule_rows.get(&rule).map_or(&[][..], Vec::as_slice);
-            while let Some(&position) = positions.get(cursor.1) {
+            while let Some(&position) = positions.get(build.cursor.1) {
                 if budget == 0 {
                     return false;
                 }
                 checkpoint();
                 budget -= 1;
-                let mut route = announce[position as usize].clone();
-                apply_rs_control_egress(&mut route, rs_asn, prepend);
-                rows.push(route);
-                next_hops.push(next_hop_override[position as usize].clone());
-                cursor.1 += 1;
+                let position = position as usize;
+                let route = rewrite(
+                    &announce[position],
+                    rs_asn,
+                    prepend,
+                    &build.announce,
+                    &mut build.memo,
+                );
+                build.announce.push(route);
+                build
+                    .next_hop_override
+                    .push(next_hop_override[position].clone());
+                build.cursor.1 += 1;
             }
-            *cursor = (cursor.0 + 1, 0);
+            build.cursor = (build.cursor.0 + 1, 0);
         }
         true
     }
@@ -463,6 +504,73 @@ mod tests {
             local_data1,
             local_data2,
         }
+    }
+
+    /// Rows rewritten from one interned source attribute set share one
+    /// rewritten `Arc`, in the variant and in a private envelope, so the
+    /// shared encoder packs them into one UPDATE.
+    #[test]
+    fn rewrites_of_one_source_set_share_one_arc() {
+        use rustbgpd_wire::{AsPath, AsPathSegment, PathAttribute};
+        let mut classes = RuleClasses::default();
+        // Prepend once to everyone and three times to 65101.
+        let control = [large(101, 0), large(103, 65_101)];
+        let rule = classes.rule_for(true, (&[], &control), &[RS]);
+        let attributes = crate::attr_set::AttrSet::new(vec![
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![65_009])],
+            }),
+            PathAttribute::LargeCommunities(control.to_vec()),
+        ]);
+        let announce: Vec<Route> = (0..3_u8)
+            .map(|index| {
+                let mut route = crate::test_support::make_route(
+                    rustbgpd_wire::Ipv4Prefix::new(std::net::Ipv4Addr::new(10, 0, index, 0), 24),
+                    std::net::Ipv4Addr::new(192, 0, 2, 1),
+                );
+                route.attributes = Arc::clone(&attributes);
+                route
+            })
+            .collect();
+        let next_hops = vec![None; announce.len()];
+        let rules = vec![rule; announce.len()];
+        let mut builder = RuleVariantsBuilder::new(classes.len(), &[RS]);
+        assert!(builder.take_verdicts(&classes, classes.len(), &mut || {}));
+        assert!(builder.extend(&announce, &next_hops, &rules, announce.len(), &mut || {}));
+        let variants = builder.finish();
+        let shared = &variants.variants[0].announce;
+        assert_eq!(shared.len(), 3);
+        assert!(
+            !Arc::ptr_eq(&shared[0].attributes, &attributes),
+            "rewritten"
+        );
+        assert!(
+            shared
+                .iter()
+                .all(|route| Arc::ptr_eq(&route.attributes, &shared[0].attributes))
+        );
+        let member = variants.member(&classes, RS, 65_101, &mut || {}).unwrap();
+        assert_eq!(member.private, [(rule, 3)]);
+        let mut build = PrivateRowsBuild::default();
+        assert!(variants.extend_private_rows(
+            &member,
+            &announce,
+            &next_hops,
+            &mut build,
+            usize::MAX,
+            &mut || {}
+        ));
+        assert_eq!(build.announce.len(), 3);
+        assert!(!Arc::ptr_eq(
+            &build.announce[0].attributes,
+            &shared[0].attributes
+        ));
+        assert!(
+            build
+                .announce
+                .iter()
+                .all(|route| Arc::ptr_eq(&route.attributes, &build.announce[0].attributes))
+        );
     }
 
     /// Members no rule names take the variant's generic exclusion by

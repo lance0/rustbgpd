@@ -1154,15 +1154,8 @@ struct PreparedRuleEnvelopes {
     private_next_hop_override: Arc<Vec<Option<rustbgpd_policy::NextHopAction>>>,
     /// The private rows still being rewritten, one route slice per probe
     /// stride; `None` once `private_announce` holds them all.
-    private_build: Option<Box<PrivateRowsBuild>>,
+    private_build: Option<Box<super::update_groups::PrivateRowsBuild>>,
     private_permit: Option<tokio::sync::mpsc::OwnedPermit<OutboundRouteUpdate>>,
-}
-
-/// A member's private rows under construction and where the rewrite resumes.
-struct PrivateRowsBuild {
-    cursor: (usize, usize),
-    announce: Vec<crate::route::Route>,
-    next_hop_override: Vec<Option<rustbgpd_policy::NextHopAction>>,
 }
 
 /// The payload a member's clean probe walks: the raw rows, then for an
@@ -3438,9 +3431,7 @@ impl RibManager {
                                 &rules.member,
                                 &inventory.announce,
                                 &inventory.next_hop_override,
-                                &mut build.cursor,
-                                &mut build.announce,
-                                &mut build.next_hop_override,
+                                build,
                                 super::POLICY_TRANSITION_ROUTE_SLICE,
                                 &mut || manager.replacement_checkpoint_at("rs_private_rows", false),
                             ) {
@@ -3610,11 +3601,10 @@ impl RibManager {
                                         private_announce: Arc::default(),
                                         private_next_hop_override: Arc::default(),
                                         private_build: (private_len > 0).then(|| {
-                                            Box::new(PrivateRowsBuild {
-                                                cursor: (0, 0),
-                                                announce: Vec::with_capacity(private_len),
-                                                next_hop_override: Vec::with_capacity(private_len),
-                                            })
+                                            let mut build = Box::<super::update_groups::PrivateRowsBuild>::default();
+                                            build.announce.reserve_exact(private_len);
+                                            build.next_hop_override.reserve_exact(private_len);
+                                            build
                                         }),
                                         private_permit,
                                     }))
