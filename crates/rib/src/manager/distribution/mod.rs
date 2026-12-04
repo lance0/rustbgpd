@@ -3761,20 +3761,19 @@ impl RibManager {
                 let page_source = prepared.len() == manager.group_ribs[&source].members.len();
                 loop {
                     checkpoint();
-                    // Whole members, each charged one unit plus the keys its
-                    // rs-control install visits, until a route slice of work
-                    // or COMMIT_MEMBERS_PER_POLL members, so one stride stays
-                    // bounded when every member installs a large control index.
+                    // Whole members, each charged the keys its rs-control
+                    // install visits, until one route slice of that work or
+                    // COMMIT_MEMBERS_PER_POLL members, so one stride stays
+                    // bounded when every member installs a large control
+                    // index. A member with no install work costs nothing.
                     let mut batch = 0;
                     let mut charged = 0_usize;
                     for member in prepared.iter().take(super::COMMIT_MEMBERS_PER_POLL) {
                         checkpoint();
                         batch += 1;
-                        charged += 1 + manager
-                            .rs_control_context(member.peer)
-                            .map_or(0, |rs_control| {
-                                manager.group_ribs[&destination].rs_member_visits(member.peer, rs_control)
-                            });
+                        charged += manager.rs_control_context(member.peer).map_or(0, |rs_control| {
+                            manager.group_ribs[&destination].rs_member_visits(member.peer, rs_control)
+                        });
                         if charged >= super::POLICY_TRANSITION_ROUTE_SLICE {
                             break;
                         }
