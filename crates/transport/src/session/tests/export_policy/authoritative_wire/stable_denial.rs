@@ -201,7 +201,10 @@ async fn stable_denial_wire(clean: bool) -> Vec<Vec<Vec<u8>>> {
                 .unwrap();
             assert_eq!(
                 result.await.unwrap().unwrap(),
-                [peers[1], peers[0]].map(|peer| PeerExportPolicyRestoreReceipt::Restored { peer })
+                [peers[1], peers[0]].map(|peer| PeerExportPolicyRestoreReceipt::Restored {
+                    original_matched: false,
+                    peer
+                })
             );
         }
         phases.push(capture_phase(&mut members, Some(tag)).await);
