@@ -87,6 +87,10 @@ impl PageReadiness {
     /// Record a parked owner that no later page will resume.
     pub(in crate::manager) fn finish(mut self, manager: &mut RibManager) {
         if self.0.is_some() {
+            debug_assert!(
+                manager.replacement_readiness.is_none(),
+                "an enclosing readiness owner would drop this parked owner"
+            );
             self.run(manager, |_| true);
         }
     }

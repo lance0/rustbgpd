@@ -779,6 +779,13 @@ async fn an_inline_private_page_owner_survives_the_merge_into_a_live_job() {
     manager.handle_update(down_member(0, 1));
     assert!(manager.source_departure.is_some());
     assert!(answer.try_recv().unwrap().is_ok(), "inline page served it");
+    assert!(
+        !manager
+            .replacement_readiness_receipts
+            .iter()
+            .any(|receipt| receipt.kind == ReadinessOwnerKind::Ingest && receipt.serviced == 1),
+        "the inline page finished, so its owner never parked"
+    );
     while manager.source_departure.is_some() {
         manager.advance_source_departure();
     }
