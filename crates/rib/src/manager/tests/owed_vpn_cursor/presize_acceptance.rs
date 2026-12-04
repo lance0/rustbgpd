@@ -899,13 +899,11 @@ async fn a_byte_cap_cursor_ahead_of_acceptance_in_blocks_makes_no_estimate() {
         drop(sources);
         assert!(manager.owing(peer).is_none(), "settled");
         assert_eq!(receivers[0].wire.table.len(), (ROWS / 10 + FRESH) as usize);
-        let (routes, keys) = manager.adj_ribs_out[&peer].bench_vpn_capacities();
-        let presizes = manager.adj_rib_out_commit_stats.walk_presizes;
-        ([routes, keys], presizes)
+        manager.adj_rib_out_commit_stats.walk_presizes
     };
-    let ((head, presizes), (control, _)) = Box::pin(with_control_async(shape)).await;
-    assert_at_or_below_control(&head, &control, "byte-cap cursor, blocks ahead");
-    assert_eq!(presizes, 0, "no estimate");
+    // With no estimate a presize-off control runs the same code, so its
+    // capacities could differ only through key order (hash-seeded in places).
+    assert_eq!(Box::pin(shape()).await, 0, "no estimate");
 }
 
 // Holes correlated with rejection: the keys a receiver denies are logged
@@ -1038,13 +1036,9 @@ fn a_stale_queued_start_never_seals_a_byte_cap_cursor() {
         send(&mut manager, SOURCE, pass(15_000..35_000), vec![]);
         drain(&mut manager, &mut receivers);
         assert_eq!(receivers[0].wire.table.len(), 3_500);
-        let (routes, keys) = manager.adj_ribs_out[&peer].bench_vpn_capacities();
-        (
-            [routes, keys],
-            manager.adj_rib_out_commit_stats.walk_presizes,
-        )
+        manager.adj_rib_out_commit_stats.walk_presizes
     };
-    let ((head, presizes), (control, _)) = with_control(shape);
-    assert_eq!(presizes, 0, "a byte-cap cursor makes no estimate");
-    assert_at_or_below_control(&head, &control, "stale start, byte-cap cursor");
+    // With no estimate a presize-off control runs the same code, so its
+    // capacities could differ only through key order (hash-seeded in places).
+    assert_eq!(shape(), 0, "a byte-cap cursor makes no estimate");
 }

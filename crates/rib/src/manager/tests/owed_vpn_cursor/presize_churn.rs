@@ -40,6 +40,15 @@ fn table(manager: &RibManager, peer: PeerId) -> (usize, usize, [usize; 2]) {
 fn assert_fits(head: (usize, usize, [usize; 2]), control: [usize; 2], case: &str) {
     let spread = control.map(|capacity| capacity + capacity / 4);
     assert_at_or_below_control(&head.2, &spread, case);
+    assert_table_fitted(head, case);
+}
+
+/// Both indexes within 2.3 times what the table holds. A walk that made
+/// no estimate runs the same code as the control, so it is checked by
+/// this alone: the order of its starting log follows each run's
+/// `HashSet` seed, and under that churn one run's unsplit table can
+/// regrow a whole capacity class (448 to 896) while the other's does not.
+fn assert_table_fitted(head: (usize, usize, [usize; 2]), case: &str) {
     assert_fitted(head.2[0], head.0, &format!("{case}: route index"));
     assert_fitted(head.2[1], head.1, &format!("{case}: key index"));
 }
@@ -451,15 +460,10 @@ fn assert_dataset_swap_fits(
 ) {
     for &window in windows {
         let case = format!("{case}, {window} steps before the re-evaluation");
-        let ((head, presizes), ((_, _, control), _)) = with_control(|| {
-            dataset_swapped_after_first_steps(credit, total, first, window, rates[0], rates[1])
-        });
-        assert_eq!(
-            presizes, 0,
-            "{case}: no estimate (capacities {:?}, control {control:?})",
-            head.2
-        );
-        assert_fits(head, control, &case);
+        let (head, presizes) =
+            dataset_swapped_after_first_steps(credit, total, first, window, rates[0], rates[1]);
+        assert_eq!(presizes, 0, "{case}: no estimate (capacities {:?})", head.2);
+        assert_table_fitted(head, &case);
     }
 }
 
@@ -643,12 +647,11 @@ fn re_held_resync() -> ((usize, usize, [usize; 2]), usize, usize) {
 
 /// A walk kept across a resync inside a selection hold drops its sample,
 /// and makes no estimate after the release. Defense in depth: no step runs
-/// while the family is deferred and the release relogs the inventory, so
-/// the table matches the control even without the reset.
+/// while the family is deferred and the release relogs the inventory.
 #[test]
 fn a_walk_kept_across_a_re_held_resync_drops_its_sample() {
-    let ((head, presizes, read), ((_, _, control), _, _)) = with_control(re_held_resync);
+    let (head, presizes, read) = re_held_resync();
     assert_eq!(read, 0, "the resync dropped the sample");
     assert_eq!(presizes, 0, "no estimate");
-    assert_fits(head, control, "re-held resync");
+    assert_table_fitted(head, "re-held resync");
 }
