@@ -1040,3 +1040,5 @@ async fn a_message_that_does_not_split_is_not_marked() {
         _ => panic!("a metered message"),
     }
 }
+
+mod quiet_source;
