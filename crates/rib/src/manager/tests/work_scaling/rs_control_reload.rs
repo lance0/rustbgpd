@@ -489,6 +489,8 @@ fn rs_control_reload_pages_the_rule_verdicts() {
 /// A commit stride charges each member the keys its rs-control install
 /// visits: with about 12% of the rows announce-to-none, the longest commit
 /// turn stays within 1.2x the untagged one and flat from 8 to 32 members.
+/// The visit charge applies only to the zero-budget test stride; this pins
+/// that mode, not the production 25 ms bound.
 #[test]
 fn rs_control_reload_commit_strides_charge_member_installs() {
     const ROWS: usize = 4_096;

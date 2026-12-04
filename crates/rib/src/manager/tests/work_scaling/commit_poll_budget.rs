@@ -91,55 +91,88 @@ fn spent_budget_parks_between_light_member_strides() {
     assert_eq!(polls, [SMALL, LARGE], "one charged member per poll");
 }
 
-/// With no RS install visits, eight members fit a work-count stride. The
-/// production budget must still cut it short after the fifth 6 ms member.
-#[test]
-fn positive_budget_ends_inside_a_light_member_stride() {
+/// Drive a clean transition to its commit phase, then assert the members
+/// delivered by each commit poll. `cost` replaces wall time per member; with
+/// `None` the poll reads the real clock.
+fn assert_commit_deliveries(
+    size: usize,
+    budget: Duration,
+    cost: Option<Duration>,
+    expected: &[usize],
+) {
     use super::super::update_groups::direct_clean_transition_manager;
 
-    // At K=10 the last member crosses the budget too: settlement gets its
-    // own fenced poll, without another wire delivery or an early reply.
-    for (size, expected) in [
-        (SMALL, &[5, 3][..]),
-        (LARGE, &[5, 5, 5, 5, 5, 5, 2][..]),
-        (10, &[5, 5, 0][..]),
-    ] {
-        let (mut manager, peers, mut receivers) = direct_clean_transition_manager(size, 1, None);
-        let mut response = start_clean_transition(&mut manager, &peers, &community_chain(42));
-        while manager
-            .pending_clean_policy_transition
-            .as_ref()
-            .unwrap()
-            .commit_cursor()
-            .is_none()
-        {
-            assert_eq!(step_parked_transition(&mut manager).1, "continue");
-        }
-        manager.flush_poll_budget = crate::manager::FLUSH_POLL_BUDGET;
-        manager.commit_member_cost_for_test = Some(Duration::from_millis(6));
-        manager.service_deadline = Some(tokio::time::Instant::now());
-        for (index, &count) in expected.iter().enumerate() {
-            let last = index + 1 == expected.len();
-            assert_eq!(
-                step_parked_transition(&mut manager),
-                ("commit", if last { "committed" } else { "continue" })
-            );
-            let delivered = receivers
-                .iter_mut()
-                .filter_map(|rx| rx.try_recv().ok())
-                .count();
-            assert_eq!(delivered, count, "K={size}, commit poll {index}");
-            if !last {
-                assert!(!manager.offer_paced_service(), "commit is still fenced");
-                assert_eq!(
-                    response.try_recv(),
-                    Err(oneshot::error::TryRecvError::Empty)
-                );
-            }
-        }
+    let (mut manager, peers, mut receivers) = direct_clean_transition_manager(size, 1, None);
+    let mut response = start_clean_transition(&mut manager, &peers, &community_chain(42));
+    while manager
+        .pending_clean_policy_transition
+        .as_ref()
+        .unwrap()
+        .commit_cursor()
+        .is_none()
+    {
+        assert_eq!(step_parked_transition(&mut manager).1, "continue");
+    }
+    manager.flush_poll_budget = budget;
+    manager.commit_member_cost_for_test = cost;
+    manager.service_deadline = Some(tokio::time::Instant::now());
+    for (index, &count) in expected.iter().enumerate() {
+        let last = index + 1 == expected.len();
         assert_eq!(
-            response.try_recv().unwrap(),
-            Ok(ExportPolicyCohortOutcome::Committed)
+            step_parked_transition(&mut manager),
+            ("commit", if last { "committed" } else { "continue" }),
+            "K={size}, commit poll {index}"
         );
+        let delivered = receivers
+            .iter_mut()
+            .filter_map(|rx| rx.try_recv().ok())
+            .count();
+        assert_eq!(delivered, count, "K={size}, commit poll {index}");
+        if !last {
+            assert!(!manager.offer_paced_service(), "commit is still fenced");
+            assert_eq!(
+                response.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            );
+        }
+    }
+    assert_eq!(
+        response.try_recv().unwrap(),
+        Ok(ExportPolicyCohortOutcome::Committed)
+    );
+}
+
+/// With no RS install visits, eight members fit a work-count stride. The
+/// production budget must still cut it short after the fifth 6 ms member.
+/// At 5 ms the fifth member lands exactly on the budget, which spends it.
+#[test]
+fn positive_budget_ends_inside_a_light_member_stride() {
+    // At K=10 the last member reaches the budget too: settlement gets its
+    // own fenced poll, without another wire delivery or an early reply.
+    for (cost, size, expected) in [
+        (6, SMALL, &[5, 3][..]),
+        (6, LARGE, &[5, 5, 5, 5, 5, 5, 2][..]),
+        (6, 10, &[5, 5, 0][..]),
+        (5, SMALL, &[5, 3][..]),
+        (5, 10, &[5, 5, 0][..]),
+    ] {
+        assert_commit_deliveries(
+            size,
+            crate::manager::FLUSH_POLL_BUDGET,
+            Some(Duration::from_millis(cost)),
+            expected,
+        );
+    }
+}
+
+/// Without the modeled cost the poll reads the clock. Any member outlasts a
+/// 1 ns budget, so each poll commits exactly one member and terminal
+/// settlement takes its own poll: K + 1 commit polls.
+#[test]
+fn wall_clock_budget_parks_after_each_member() {
+    for size in [SMALL, LARGE] {
+        let mut expected = vec![1; size];
+        expected.push(0);
+        assert_commit_deliveries(size, Duration::from_nanos(1), None, &expected);
     }
 }

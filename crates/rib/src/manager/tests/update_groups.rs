@@ -6725,7 +6725,8 @@ async fn cold_registration_and_policy_use_one_destination_in_both_orders() {
 /// LAN-447: the dedicated readiness lane must be answerable BETWEEN commit
 /// batches. With a monolithic finalize poll (no Validate/CommitMembers
 /// split) no mid-flush seam exists and this test fails: the first
-/// commit-kind poll would terminate the transition.
+/// commit-kind poll would terminate the transition. The cursor of 8 pins
+/// the zero-budget test stride, not the production 25 ms bound.
 #[tokio::test]
 async fn readiness_answered_between_commit_flush_batches() {
     const MEMBER_COUNT: usize = 3 * super::super::COMMIT_MEMBERS_PER_POLL + 2;
@@ -6796,7 +6797,8 @@ async fn readiness_answered_between_commit_flush_batches() {
 }
 
 /// The commit phase drains members in bounded batches: ceil(M/8)-1 Continue
-/// polls, each flushing at most `COMMIT_MEMBERS_PER_POLL` members.
+/// polls, each flushing at most `COMMIT_MEMBERS_PER_POLL` members. This pins
+/// the zero-budget test stride, not the production 25 ms bound.
 #[tokio::test]
 async fn commit_flush_batches_are_bounded_and_drain_monotonically() {
     const MEMBER_COUNT: usize = 3 * super::super::COMMIT_MEMBERS_PER_POLL + 2;

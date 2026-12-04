@@ -709,6 +709,19 @@ timer-and-read service deadline stays due until that service can run;
 expiring it does not make ordinary reads or timers safe during commit.
 Readiness keeps its separate checkpoints. This changes polling, not the
 install work per member or the work required for terminal settlement.
+This amendment supersedes three earlier passages:
+
+- The 2026-11-29 amendment's batches of eight, "checking the budget only
+  between batches", and "the terminal poll also runs the commit tail". The
+  budget is now checked between individual members, and settlement may run
+  alone in the poll after the last member.
+- The earlier 2026-12-04 control-community amendment's visit-charged
+  stride ("a stride holds whole members up to one route slice of work").
+  That charge now applies only to the zero-budget test setting; a positive
+  budget bounds a poll by elapsed time.
+- The 2026-11-29 statement that the last member's leave removes the source
+  logically "inside the terminal commit". That leave can now happen one poll
+  before settlement, still under the commit fence and before the reply.
 
 ## Context
 
