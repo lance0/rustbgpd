@@ -176,6 +176,27 @@ async fn source_departure_initial_eor_follows_every_withdrawal_and_releases_in_p
     }
 }
 
+/// Drain `output`: every departed row is withdrawn before any marker. Returns
+/// the number of End-of-RIB markers for the family.
+fn markers_after_withdrawals(
+    output: &mut mpsc::Receiver<OutboundRouteUpdate>,
+    rows: &BTreeSet<Prefix>,
+) -> usize {
+    let mut pending = rows.clone();
+    let mut seen = 0;
+    while let Ok(update) = output.try_recv().map(delivered) {
+        for &(prefix, id) in update.unicast_withdrawals() {
+            assert!(seen == 0 && id == 0 && pending.remove(&prefix));
+        }
+        if update.end_of_rib.contains(&FAMILY) {
+            assert!(pending.is_empty(), "marker overtook departure withdrawals");
+            seen += 1;
+        }
+    }
+    assert!(pending.is_empty());
+    seen
+}
+
 /// More waiters than one finish releases, held across two back-to-back
 /// private-only jobs. Each job's end releases one page; the release timer
 /// releases the rest. Every waiter gets exactly one End-of-RIB, after its
@@ -273,25 +294,15 @@ async fn departure_waiters_across_back_to_back_private_only_jobs_get_one_marker_
     // The release timer, on the controlled clock, releases the rest.
     let mut actor = Box::pin(manager.run_actor());
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    let mut seen = vec![0_usize; usize::from(TARGETS)];
     for _ in 0..usize::from(TARGETS) {
         assert!(actor.as_mut().poll(&mut context).is_pending());
         tokio::time::advance(crate::manager::DIRTY_RESYNC_BACKLOG_INTERVAL).await;
     }
     assert!(actor.as_mut().poll(&mut context).is_pending());
-    for (output, seen) in outs.iter_mut().zip(&mut seen) {
-        let mut pending = rows.clone();
-        while let Ok(update) = output.try_recv().map(delivered) {
-            for &(prefix, id) in update.unicast_withdrawals() {
-                assert!(*seen == 0 && id == 0 && pending.remove(&prefix));
-            }
-            if update.end_of_rib.contains(&FAMILY) {
-                assert!(pending.is_empty(), "marker overtook departure withdrawals");
-                *seen += 1;
-            }
-        }
-        assert!(pending.is_empty());
-    }
+    let seen: Vec<_> = outs
+        .iter_mut()
+        .map(|output| markers_after_withdrawals(output, &rows))
+        .collect();
     assert_eq!(seen, vec![1; usize::from(TARGETS)]);
     drop(tx);
     let manager = actor.await;
