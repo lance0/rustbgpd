@@ -17794,6 +17794,17 @@ fn rs_control_update_between_prestage_and_fence_rides_with_exact_wire() {
 /// written directly into the old generation.
 #[test]
 fn rs_control_changed_between_generations_degrades_with_its_own_cause() {
+    assert_rs_control_changed_degrades(true);
+}
+
+/// The same stale source set with no prestaged inventory: the fenced
+/// inventory walk (`extend_clean_policy_transition_inventory`) reports it.
+#[test]
+fn rs_control_changed_in_the_fenced_walk_degrades_with_its_own_cause() {
+    assert_rs_control_changed_degrades(false);
+}
+
+fn assert_rs_control_changed_degrades(prestage: bool) {
     use crate::manager::distribution::CleanPolicyTransitionAdvance;
     use crate::update::{ExportPolicyCohortOutcome, PeerExportPolicyReplacement};
     use rustbgpd_telemetry::reason_labels::PacedFallbackCause;
@@ -17802,16 +17813,22 @@ fn rs_control_changed_between_generations_degrades_with_its_own_cause() {
     let (mut manager, peers, mut receivers) =
         direct_clean_transition_fixture(&old_policy, 2, 4, None, Some(RS_ASN));
     let policy = community_chain(0xFDE8_2102);
-    let (source, _) = complete_prestage(&mut manager, peers[0], &policy);
+    let source = if prestage {
+        complete_prestage(&mut manager, peers[0], &policy).0
+    } else {
+        manager.grouped_member_of(peers[0]).unwrap()
+    };
     // "Do not announce to 65000", every member's ASN, recorded only in the
-    // old generation; the logged key sends the re-check to it.
+    // old generation; a logged key sends the prestaged re-check to it.
     let key = (Prefix::V4(fixture_prefix(0)), 0);
     let group = manager.group_ribs.get_mut(&source).unwrap();
     group.set_source_attrs_for_test(
         key,
         AttrSet::new(vec![PathAttribute::Communities(vec![65_000])]),
     );
-    group.inventory_log.as_mut().unwrap().insert(key, None);
+    if prestage {
+        group.inventory_log.as_mut().unwrap().insert(key, None);
+    }
 
     let (reply, mut response) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
@@ -17827,7 +17844,9 @@ fn rs_control_changed_between_generations_degrades_with_its_own_cause() {
         reply,
     });
     let mut cause = None;
+    let mut walked = false;
     while let Some(pending) = manager.pending_clean_policy_transition.take() {
+        walked |= pending.phase_name() == "inventory";
         match manager.advance_clean_policy_transition(pending) {
             CleanPolicyTransitionAdvance::Continue(next) => {
                 manager.pending_clean_policy_transition = Some(next);
@@ -17847,6 +17866,15 @@ fn rs_control_changed_between_generations_degrades_with_its_own_cause() {
         }
     }
     assert_eq!(cause, Some(PacedFallbackCause::RsControlChanged));
+    assert!(walked, "the inventory phase ran");
+    // Only the unprestaged run finds no prestaged inventory and walks the
+    // fenced inventory.
+    let missing: &[(&str, &str, f64)] = if prestage {
+        &[]
+    } else {
+        &[("policy_inventory", "inventory_missing", 1.0)]
+    };
+    crate::manager::tests::assert_paced_fallbacks(&manager.metrics, missing);
     assert_eq!(
         response.try_recv().unwrap().unwrap(),
         ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply

@@ -19,6 +19,9 @@ const CONTROL_OFF: usize = 3;
 const DENIED: u8 = 7;
 /// Announced by member 0 itself.
 const FROM_MEMBER: u8 = 6;
+/// Announced by member 0 and prepended three times toward it, so member 0's
+/// private envelope carries its own route: split horizon must still hold.
+const PRIVATE_FROM_MEMBER: u8 = 8;
 
 fn large(local_data1: u32, local_data2: u32) -> LargeCommunity {
     LargeCommunity {
@@ -45,6 +48,8 @@ fn control(index: u8) -> (Vec<u32>, Vec<LargeCommunity>) {
         FROM_MEMBER => (vec![ASNS[1]], vec![]),
         // Do not announce to member 2; every chain denies it anyway.
         DENIED => (vec![ASNS[2]], vec![]),
+        // Prepend once to everyone, three times to member 0, its source.
+        PRIVATE_FROM_MEMBER => (vec![], vec![large(101, 0), large(103, ASNS[0])]),
         _ => (vec![], vec![]),
     }
 }
@@ -144,7 +149,9 @@ async fn announce(primary: &mpsc::Sender<RibUpdate>) {
         (
             ADDRESSES[0],
             1,
-            vec![route(ADDRESSES[0], FROM_MEMBER, ASNS[0])],
+            [FROM_MEMBER, PRIVATE_FROM_MEMBER]
+                .map(|index| route(ADDRESSES[0], index, ASNS[0]))
+                .into(),
         ),
     ];
     for (peer, session_id, announced) in batches {
@@ -168,14 +175,14 @@ async fn announce(primary: &mpsc::Sender<RibUpdate>) {
         .send(RibUpdate::QueryLocRibCount { reply })
         .await
         .unwrap();
-    assert_eq!(count.await.unwrap(), usize::from(DENIED) + 1);
+    assert_eq!(count.await.unwrap(), usize::from(PRIVATE_FROM_MEMBER) + 1);
 }
 
 /// The prefixes member `index` must hold, and its `AS_PATH` prepend count for
 /// each, from RFC 7947 alone.
 fn owed(index: usize) -> BTreeMap<Ipv4Prefix, usize> {
     let mut owed = BTreeMap::new();
-    for prefix in 0..DENIED {
+    for prefix in (0..=PRIVATE_FROM_MEMBER).filter(|&prefix| prefix != DENIED) {
         let suppressed = index != CONTROL_OFF
             && match prefix {
                 1 => index == 0,
@@ -183,13 +190,14 @@ fn owed(index: usize) -> BTreeMap<Ipv4Prefix, usize> {
                 3 => index != 2,
                 _ => false,
             };
-        if suppressed || (prefix == FROM_MEMBER && index == 0) {
+        let from_member = matches!(prefix, FROM_MEMBER | PRIVATE_FROM_MEMBER);
+        if suppressed || (from_member && index == 0) {
             continue;
         }
         let prepend = match (prefix, index) {
             (_, CONTROL_OFF) => 0,
             (4, 1) => 2,
-            (4, _) => 1,
+            (4 | PRIVATE_FROM_MEMBER, _) => 1,
             _ => 0,
         };
         owed.insert(v4_prefix(prefix), prepend);
@@ -226,7 +234,9 @@ async fn capture(members: &mut [Member], tag: u32) -> Vec<Delta> {
                     _ => {}
                 }
             }
-            let index_of = (0..=DENIED).find(|&i| v4_prefix(i) == *prefix).unwrap();
+            let index_of = (0..=PRIVATE_FROM_MEMBER)
+                .find(|&i| v4_prefix(i) == *prefix)
+                .unwrap();
             let (raw_communities, raw_large) = control(index_of);
             if index == CONTROL_OFF {
                 let mut want = raw_communities;
@@ -237,7 +247,7 @@ async fn capture(members: &mut [Member], tag: u32) -> Vec<Delta> {
                 assert_eq!(communities, [tag], "member {index} {prefix:?}: scrubbed");
                 assert!(large_communities.is_empty(), "member {index} {prefix:?}");
             }
-            let origin = if index_of == FROM_MEMBER {
+            let origin = if matches!(index_of, FROM_MEMBER | PRIVATE_FROM_MEMBER) {
                 ASNS[0]
             } else {
                 65_009
