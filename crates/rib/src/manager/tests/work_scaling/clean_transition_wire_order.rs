@@ -262,7 +262,33 @@ struct Run {
     /// The owed log's prefixes and closure before the last poll.
     owed: (usize, bool),
     metrics: BgpMetrics,
+    /// With [`Extra::memberless`], whether its table holds each of the
+    /// sender's three keys at the end.
+    memberless: Vec<bool>,
+    /// Whether the old group's table was still in `group_ribs` at the end.
+    source_kept: bool,
 }
+
+/// Optional variations of [`run`].
+#[derive(Default)]
+struct Extra {
+    /// Applied at the enqueue, once the inventory is sealed, to a pending
+    /// mover.
+    guard: Option<Guard>,
+    /// The cohort is every member of the old group, so at commit the old
+    /// group's table leaves `group_ribs`.
+    whole_group: bool,
+    /// Before the transition, publish a memberless copy of the outside
+    /// group's table under [`MEMBERLESS`], as a founder that waits for a
+    /// replay slot leaves its published table.
+    memberless: bool,
+}
+
+/// A state change that keeps seam intake closed, applied to a pending mover.
+type Guard = fn(&mut RibManager, PeerId);
+
+/// The memberless table's group id, far above any the fixture allocates.
+const MEMBERLESS: usize = 1 << 20;
 
 /// A barrier: a primary message seam admission never takes, for an
 /// unregistered peer so that applying it after the transition changes no
@@ -343,10 +369,6 @@ fn wide(count: usize) -> RibUpdate {
 /// With `fallback` the transition then exceeds its pre-commit ownership
 /// budget and hands the cohort to the peer manager's authoritative apply
 /// and paced walk.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one fixture drives setup, the transition's polls and seams, primary intake and the fallback walk in run-loop order"
-)]
 async fn run(
     size: usize,
     seam: Seam,
@@ -354,6 +376,32 @@ async fn run(
     arrival: Arrival,
     admit: bool,
     queue: Vec<RibUpdate>,
+) -> Run {
+    Box::pin(run_with(
+        size,
+        seam,
+        fallback,
+        arrival,
+        admit,
+        queue,
+        Extra::default(),
+    ))
+    .await
+}
+
+/// [`run`] with [`Extra`] variations.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fixture drives setup, the transition's polls and seams, primary intake and the fallback walk in run-loop order"
+)]
+async fn run_with(
+    size: usize,
+    seam: Seam,
+    fallback: bool,
+    arrival: Arrival,
+    admit: bool,
+    queue: Vec<RibUpdate>,
+    extra: Extra,
 ) -> Run {
     let (tx, mut manager) = manager();
     manager.paced_elapsed_for_test = Some(Duration::ZERO);
@@ -416,8 +464,17 @@ async fn run(
         "size {size}: one old group and one outside group: {groups:?}"
     );
 
+    if extra.memberless {
+        manager.ensure_group_table(MEMBERLESS, member(outside(size)));
+    }
+    let source = groups[0].expect("checked above");
     manager.flush_poll_budget = Duration::ZERO;
-    let cohort: Vec<PeerId> = (0..=control_off(size)).map(member).collect();
+    let last = if extra.whole_group {
+        non_mover(size)
+    } else {
+        control_off(size)
+    };
+    let cohort: Vec<PeerId> = (0..=last).map(member).collect();
     let replacements = |peers: &[PeerId]| {
         peers
             .iter()
@@ -472,6 +529,9 @@ async fn run(
                 .filter(|&index| !wires[index].sequence.is_empty())
                 .collect();
             polls_since_enqueue = Some(0);
+            if let Some(guard) = extra.guard {
+                guard(&mut manager, member(2));
+            }
         }
         // The seam after the previous poll: a no-op before the inventory
         // is sealed.
@@ -571,7 +631,23 @@ async fn run(
         manager.dirty_peers.is_empty(),
         "size {size}: members left dirty"
     );
+    let memberless = manager
+        .group_ribs
+        .get(&MEMBERLESS)
+        .map(|group| {
+            (0..3)
+                .map(|index| {
+                    group
+                        .table
+                        .get(&Prefix::V4(prefix(SENT, index)), 0)
+                        .is_some()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     Run {
+        source_kept: manager.group_ribs.contains_key(&source),
+        memberless,
         outcome,
         fallback: fallback_cause,
         phases,
@@ -1153,4 +1229,183 @@ async fn an_update_past_the_owed_log_closes_seam_intake_once() {
             }
         }
     }
+}
+
+/// A table with no member outside the pair stays current through a seam: a
+/// founder's published table that waits for a replay slot, or any kept
+/// memberless table, ends with the sender's keys exactly as without seams,
+/// so the founder's later replay walks the change.
+#[tokio::test(start_paused = true)]
+async fn a_memberless_table_takes_the_seam_change() {
+    for size in [SMALL, LARGE] {
+        for seam in [Seam::Variants, Seam::Probe, Seam::Commit] {
+            let extra = || Extra {
+                memberless: true,
+                ..Extra::default()
+            };
+            let control = Box::pin(run_with(
+                size,
+                seam,
+                false,
+                Arrival::Together,
+                false,
+                held_updates(),
+                extra(),
+            ))
+            .await;
+            let run = Box::pin(run_with(
+                size,
+                seam,
+                false,
+                Arrival::Together,
+                true,
+                held_updates(),
+                extra(),
+            ))
+            .await;
+            assert_eq!(
+                control.memberless,
+                [false, false, true],
+                "size {size} {seam:?}"
+            );
+            assert_eq!(run.polls_to_outside, Some(0), "size {size} {seam:?}");
+            assert_eq!(
+                run.memberless, control.memberless,
+                "size {size} {seam:?}: the memberless table"
+            );
+            assert_only_outside_earlier(size, &format!("{seam:?}"), &control, &run);
+        }
+    }
+}
+
+/// When the cohort is the whole old group, its table leaves `group_ribs`
+/// at commit; the owed pass still reaches every mover after its commit
+/// envelopes, from membership, and each receiver ends with the control's
+/// Adj-RIB-Out.
+#[tokio::test(start_paused = true)]
+async fn owed_keys_reach_the_movers_when_the_old_table_leaves() {
+    for size in [SMALL, LARGE] {
+        for seam in [Seam::Variants, Seam::Commit] {
+            let extra = || Extra {
+                whole_group: true,
+                ..Extra::default()
+            };
+            let control = Box::pin(run_with(
+                size,
+                seam,
+                false,
+                Arrival::Together,
+                false,
+                held_updates(),
+                extra(),
+            ))
+            .await;
+            let run = Box::pin(run_with(
+                size,
+                seam,
+                false,
+                Arrival::Together,
+                true,
+                held_updates(),
+                extra(),
+            ))
+            .await;
+            assert_eq!(run.outcome, ExportPolicyCohortOutcome::Committed);
+            assert!(
+                !run.source_kept,
+                "size {size} {seam:?}: the old table stayed"
+            );
+            assert_eq!(run.polls_to_outside, Some(0), "size {size} {seam:?}");
+            assert_eq!(run.owed, (3, false), "size {size} {seam:?}");
+            for (index, wire) in run.wires.iter().enumerate() {
+                assert_eq!(
+                    wire.held, control.wires[index].held,
+                    "size {size} {seam:?} receiver {index}: final Adj-RIB-Out"
+                );
+            }
+            assert_only_outside_earlier(size, &format!("{seam:?}"), &control, &run);
+        }
+    }
+}
+
+/// Seam intake stays closed while a guard holds, whatever the head: a
+/// pending mover with dirty or exact-export-refusal state, a
+/// defined conditional advertisement, `FlowSpec` validation, or a selection
+/// deferral that may hold. Nothing is owed, nothing reaches the outside
+/// receiver before the reply, and the UPDATEs stay queued.
+#[tokio::test(start_paused = true)]
+async fn a_guard_keeps_seam_intake_closed() {
+    let guards: [(&str, Guard); 5] = [
+        ("dirty", |manager, peer| {
+            manager.dirty_peers.insert(peer);
+        }),
+        ("unexportable", |manager, peer| {
+            manager.peer_unexportable.entry(peer).or_default();
+        }),
+        ("conditional", |manager, _| {
+            let mut donor = manager_with_conditional_advertisement();
+            manager.conditional_advertisements =
+                std::mem::take(&mut donor.conditional_advertisements);
+            assert!(manager.conditional_advertisements.any_defined());
+        }),
+        ("flowspec", |manager, _| {
+            let mut donor = super::manager().1.with_flowspec_validation(65_000);
+            manager.flowspec_validation = std::mem::take(&mut donor.flowspec_validation);
+            assert!(manager.flowspec_validation_enabled());
+        }),
+        ("deferral", |manager, _| {
+            manager.selection_deferral = deferred_unicast_manager().1.selection_deferral.take();
+            assert!(
+                manager
+                    .selection_deferral
+                    .as_ref()
+                    .is_some_and(crate::manager::selection_deferral::SelectionDeferral::may_hold)
+            );
+        }),
+    ];
+    for (name, guard) in guards {
+        let run = Box::pin(run_with(
+            SMALL,
+            Seam::Variants,
+            false,
+            Arrival::Together,
+            true,
+            held_updates(),
+            Extra {
+                guard: Some(guard),
+                ..Extra::default()
+            },
+        ))
+        .await;
+        assert_eq!(run.owed, (0, false), "{name}: owed");
+        assert_eq!(run.backlog, 2, "{name}: queued at the reply");
+        assert_eq!(
+            run.polls_to_outside, None,
+            "{name}: outside before the reply"
+        );
+    }
+}
+
+/// A manager with one conditional advertisement defined and attached to a
+/// neighbor the fixture never registers.
+fn manager_with_conditional_advertisement() -> RibManager {
+    let name: Arc<str> = Arc::from("guard");
+    let definition = crate::ConditionalAdvertisement {
+        name: name.clone(),
+        advertise_policy: super::super::update_groups::community_chain(OTHER),
+        advertise_if: crate::ConditionalAdvertiseIf::Present,
+        condition_prefixes: vec![rustbgpd_policy::sets::PrefixSetEntry::exact(Prefix::V4(
+            Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24),
+        ))],
+        condition_policy: None,
+        settle_time: Duration::from_secs(5),
+        retiring: false,
+    };
+    let peer: std::net::IpAddr = Ipv4Addr::new(203, 0, 113, 77).into();
+    super::manager()
+        .1
+        .with_conditional_advertisements(crate::ConditionalAdvertisementSet {
+            definitions: vec![definition],
+            attachments: [(peer.into(), vec![name])].into_iter().collect(),
+        })
 }

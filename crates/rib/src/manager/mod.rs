@@ -5574,6 +5574,20 @@ impl RibManager {
         !self.outbound_prefix_limits.is_empty() || self.outbound_limit_control.configured()
     }
 
+    /// Whether a unicast change can alter more than its own keys' export:
+    /// a conditional advertisement is defined, RFC 9117 `FlowSpec`
+    /// validation is enabled, or a restart's selection deferral may still
+    /// hold a family. The overtake lane and a clean transition's seam
+    /// ([`Self::admit_clean_transition_seam`]) both stay closed then.
+    fn unicast_changes_couple_other_work(&self) -> bool {
+        self.conditional_advertisements.any_defined()
+            || self.flowspec_validation_enabled()
+            || self
+                .selection_deferral
+                .as_ref()
+                .is_some_and(selection_deferral::SelectionDeferral::may_hold)
+    }
+
     /// The overtake lane: at an intake seam, remove the first parked small
     /// unicast UPDATE that may pass everything queued ahead of it
     /// ([`parked_primaries`] has the rules).
@@ -5600,6 +5614,8 @@ impl RibManager {
     ///   exact-prefix disjointness does not see;
     /// - a restart's selection deferral may still hold a family: a queued
     ///   `PeerUp` can arm the hold for every prefix of that family.
+    ///
+    /// All but the prefix limit are [`Self::unicast_changes_couple_other_work`].
     fn take_overtake(&mut self, seam: RibInboundOvertakeSeam) -> Overtake {
         #[cfg(test)]
         if self.parked.strict_fifo {
@@ -5621,13 +5637,8 @@ impl RibManager {
             || self.orr_rebuild_owed_updates > 0
             || self.test_ingest_stall.is_some()
             || !self.pending_route_batches.is_empty()
-            || self.conditional_advertisements.any_defined()
+            || self.unicast_changes_couple_other_work()
             || self.outbound_limit_configured()
-            || self.flowspec_validation_enabled()
-            || self
-                .selection_deferral
-                .as_ref()
-                .is_some_and(selection_deferral::SelectionDeferral::may_hold)
         {
             return Overtake::Keep;
         }

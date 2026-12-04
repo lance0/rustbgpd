@@ -709,12 +709,17 @@ distribution window would take it (a unicast-only route batch) and finishes
 it with whatever already-queued UPDATEs that window coalesces, so UPDATEs
 queued together still share one pass. Loc-RIB, reads and every receiver
 outside the transition's source and destination groups get the change at
-that seam. The pair's group tables, member state and wire stay at the
-sealed inventory: the pass skips their members, and the admitted keys go
-into a log the transition owes the pair. The pair's members get one ingest
+that seam. So does every group table outside the pair, including one with
+no members, such as a founder's published table that waits for a replay
+slot. The pair's group tables, member state and wire stay at the sealed
+inventory: the pass skips their members and tables, and the admitted keys
+go into a log the transition owes the pair. The pair's members get one ingest
 pass over those keys after the last member's commit envelopes and before
-the reply. On fallback, the old group, and a maintained destination's own
-members, get it during cleanup, before the reply. So every member of the
+the reply. On fallback, the old group, a maintained destination's own
+members and a kept destination with no members get it during cleanup,
+before the reply. The terminal commit poll and the fallback cleanup
+therefore carry up to 1,024 owed keys to every member of the pair, work
+that used to run in the first turn after the reply. So every member of the
 two groups sees the order it saw before: its commit envelopes, then the
 UPDATEs. Members that are not targeted reach the commit with no new
 dirty, forced or owed state, and the inventory, probes, permits and denial
@@ -730,8 +735,12 @@ of the transition and counts once as
 the transition continues, and nothing is repaired per member. Intake also
 stays closed while a conditional advertisement is defined, `FlowSpec`
 validation is enabled, a selection deferral may hold, or a member of either
-group already has dirty, forced or exact-export-refusal state. The
-helper-stale flush after a seam pass covers only its receivers.
+group already has dirty or exact-export-refusal state. The first three are
+the overtake lane's own closures; its outbound-prefix-limit closure is not
+needed because a seam takes only the FIFO head. The helper-stale flush
+after a seam pass covers only its receivers. One debug line per sealed
+transition reports the seams that admitted, the owed keys at delivery, and
+the last refusal: barrier, guard or overflow.
 
 This supersedes, for sealed seams, Section 1's "route mutations and batches
 ... remain queued until commit" and Section 3's "the actor fence admits only

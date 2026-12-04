@@ -1429,8 +1429,18 @@ struct OwedPairKeys {
     changed: HashSet<Prefix>,
     /// Prefixes any of whose candidates changed, a superset of `changed`.
     affected: HashSet<Prefix>,
-    /// Set by an overflow; no later seam of this transition admits.
-    closed: bool,
+    /// Seams that admitted a message, for the transition's debug line.
+    admitted: usize,
+    /// Why the last seam that found a queued head refused it: `barrier`,
+    /// `guard` or `overflow`. An overflow closes intake: no later seam of
+    /// this transition admits.
+    stop: Option<&'static str>,
+}
+
+impl OwedPairKeys {
+    fn closed(&self) -> bool {
+        self.stop == Some("overflow")
+    }
 }
 
 /// The deliberately narrow six-phase transition contract approved for the
@@ -1823,7 +1833,7 @@ impl PendingCleanPolicyTransition {
     /// Prefixes the pair still owes, and whether intake has closed.
     #[cfg(test)]
     pub(in crate::manager) fn owed_pair_keys(&self) -> (usize, bool) {
-        (self.owed.affected.len(), self.owed.closed)
+        (self.owed.affected.len(), self.owed.closed())
     }
 
     pub(super) fn elapsed(&self) -> std::time::Duration {
@@ -11346,7 +11356,9 @@ impl RibManager {
     /// advertisement is defined (it can mark receivers dirty), `FlowSpec`
     /// validation is enabled or a selection deferral may hold (unicast keys
     /// then gate other rules or families), or a pair member already has
-    /// dirty, forced or exact-export-refusal state that a pass could settle.
+    /// dirty or exact-export-refusal state that a pass could settle. A
+    /// grouped member is never forced without also being dirty past the
+    /// turn that forced it: the force's setter runs its pass at once.
     pub(super) fn admit_clean_transition_seam(&mut self) -> bool {
         let Some(pending) = self.pending_clean_policy_transition.as_ref() else {
             return false;
@@ -11354,44 +11366,50 @@ impl RibManager {
         let Some((source, destination)) = pending.sealed_pair() else {
             return false;
         };
+        if pending.owed.closed() {
+            return false;
+        }
         let in_pair = |peer: &PeerId| {
             self.grouped_member_of(*peer)
                 .is_some_and(|gid| gid == source || gid == destination)
         };
-        if pending.owed.closed
-            || self.conditional_advertisements.any_defined()
-            || self.flowspec_validation_enabled()
-            || self
-                .selection_deferral
-                .as_ref()
-                .is_some_and(super::selection_deferral::SelectionDeferral::may_hold)
+        // The overtake lane's coupling test without its outbound-limit term:
+        // a seam takes the FIFO head and nothing behind it, so capped slots
+        // still fill in arrival order.
+        let guarded = self.unicast_changes_couple_other_work()
             || self
                 .dirty_peers
                 .iter()
-                .chain(&self.force_outbound_peers)
                 .chain(self.peer_unexportable.keys())
-                .any(in_pair)
-        {
-            return false;
-        }
+                .any(in_pair);
         self.parked.peek(&mut self.rx);
-        let Some(rows) = self.parked.classified_head().and_then(|(head, shape)| {
-            DistributionWindow::admits(head, Some(shape))
-                .then(|| head.unmetered().route_rows().unwrap_or(0))
-        }) else {
+        let Some((head, shape)) = self.parked.classified_head() else {
             return false;
         };
-        if !self.clean_seam_room(rows) {
-            if let Some(pending) = self.pending_clean_policy_transition.as_mut() {
-                pending.owed.closed = true;
+        let rows = DistributionWindow::admits(head, Some(shape))
+            .then(|| head.unmetered().route_rows().unwrap_or(0));
+        let stop = match rows {
+            _ if guarded => Some("guard"),
+            None => Some("barrier"),
+            Some(rows) if !self.clean_seam_room(rows) => Some("overflow"),
+            Some(_) => None,
+        };
+        let pending = self
+            .pending_clean_policy_transition
+            .as_mut()
+            .expect("checked above");
+        pending.owed.stop = stop;
+        if stop.is_some() {
+            if stop == Some("overflow") {
+                self.note_paced_fallback(
+                    PacedJob::CleanTransition,
+                    PacedFallbackCause::ScanRepairLimit,
+                    None,
+                );
             }
-            self.note_paced_fallback(
-                PacedJob::CleanTransition,
-                PacedFallbackCause::ScanRepairLimit,
-                None,
-            );
             return false;
         }
+        pending.owed.admitted += 1;
         let Some(update) = self.try_recv_primary() else {
             return false;
         };
@@ -11432,6 +11450,12 @@ impl RibManager {
     /// Give the pair's members one ingest pass over the keys admitted at
     /// seams: at the terminal commit poll, or in the fallback's cleanup.
     fn deliver_owed_pair_keys(&mut self, owed: &mut OwedPairKeys, pair: (usize, usize)) {
+        debug!(
+            admitted = owed.admitted,
+            owed = owed.affected.len(),
+            stop = owed.stop.unwrap_or("none"),
+            "clean transition seam intake"
+        );
         if owed.affected.is_empty() {
             return;
         }
@@ -11654,8 +11678,11 @@ impl RibManager {
         // incremental fanout keeps its synchronous fast path.
         let built = if self.dirty_peers.is_empty()
             && self.force_outbound_peers.is_empty()
-            && !self.shared_rejection_work(best_changed, all_affected, targets)
-        {
+            && !self.shared_rejection_work(
+                best_changed,
+                all_affected,
+                targets.map(|targets| (targets, pass_kind == DistributionPass::Ingest)),
+            ) {
             pass(self, false)
         } else {
             super::with_executor_handoff(|| pass(self, true))
@@ -11672,14 +11699,12 @@ impl RibManager {
         &self,
         best_changed: &HashSet<Prefix>,
         all_affected: &HashSet<Prefix>,
-        targets: Option<&HashSet<PeerId>>,
+        targets: Option<(&HashSet<PeerId>, bool)>,
     ) -> bool {
         (!best_changed.is_empty() || !all_affected.is_empty())
-            && self.group_ribs.values().any(|group| {
+            && self.group_ribs.iter().any(|(gid, group)| {
                 group.per_client_best
-                    && targets.is_none_or(|targets| {
-                        group.members.iter().any(|member| targets.contains(member))
-                    })
+                    && self.pass_stages_group(*gid, group, targets)
                     && (group.export_chain.is_some()
                         || group.has_policy_filtered_in(best_changed)
                         || group.has_policy_filtered_in(all_affected))
@@ -11909,7 +11934,14 @@ impl RibManager {
         let mut staged_here = if draining || RELEASING {
             HashMap::new()
         } else {
-            self.stage_update_groups(best_changed, all_affected, &mut export_memo, targets)
+            // An ingest pass targeted at or around a clean transition's
+            // pair also keeps memberless tables current.
+            self.stage_update_groups(
+                best_changed,
+                all_affected,
+                &mut export_memo,
+                targets.map(|targets| (targets, pass_kind == DistributionPass::Ingest)),
+            )
         };
         let group_stage = release.as_ref().map_or(&staged_here, |page| page.stage);
         let mut shared_unicast_probe_cache = SharedUnicastProbeCache::default();
