@@ -207,6 +207,7 @@ pub(in crate::manager) struct OptionalGroupRetirement {
     denials: BucketCursor,
     otc: BucketCursor,
     rs_index: BucketCursor,
+    rs_counts: BucketCursor,
     pending_tag: Option<((Prefix, u32), super::RsTargets)>,
 }
 
@@ -228,6 +229,7 @@ impl OptionalGroupRetirement {
             denials: BucketCursor::default(),
             otc: BucketCursor::default(),
             rs_index: BucketCursor::default(),
+            rs_counts: BucketCursor::default(),
             pending_tag: None,
         }
     }
@@ -304,6 +306,9 @@ impl OptionalGroupRetirement {
             return false;
         }
         self.retire_control_index(budget)
+            && self
+                .rs_counts
+                .drain(&mut self.group.rs_counts.0, budget, drop)
     }
 
     fn retire_control_index(&mut self, budget: &mut usize) -> bool {
@@ -332,11 +337,16 @@ impl OptionalGroupRetirement {
             let Some((key, targets)) = entry else {
                 return index.is_empty();
             };
+            #[cfg(test)]
+            crate::manager::slice_timing::record_work("retired_rs_index_key", 1);
+            if targets.seed.is_some() {
+                // No residual postings. The scalar totals have their own
+                // bucket cursor, including when these table slots are gone.
+                continue;
+            }
             if targets.all {
                 self.group.rs_all.remove(&key);
             }
-            #[cfg(test)]
-            crate::manager::slice_timing::record_work("retired_rs_index_key", 1);
             self.pending_tag = Some((key, targets));
         }
     }
@@ -379,6 +389,7 @@ mod tests {
                 Some(super::super::RsTargets {
                     asns: (64_512..64_524).collect(),
                     all: true,
+                    ..Default::default()
                 }),
             );
         }

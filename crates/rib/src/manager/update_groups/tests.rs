@@ -11,6 +11,8 @@ use rustbgpd_wire::{
 use super::*;
 use crate::manager::distribution::OutboundCommitBatch;
 
+mod suppressed_counts;
+
 #[test]
 fn canceled_update_group_snapshot_does_not_invoke_builder() {
     let (reply, receiver) = tokio::sync::oneshot::channel::<UpdateGroupSnapshot>();

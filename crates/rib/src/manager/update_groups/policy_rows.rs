@@ -81,6 +81,14 @@ impl<K, V> Default for PolicyRows<K, V> {
 }
 
 impl<K: Hash + Ord, V> PolicyRows<K, V> {
+    pub(super) fn empty(ordered: bool) -> Self {
+        if ordered {
+            Self::Ordered(BTreeMap::new())
+        } else {
+            Self::default()
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn sharded(&self) -> &ShardedMap<K, V> {
         let Self::Sharded(map) = self else {

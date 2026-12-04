@@ -118,8 +118,19 @@ fn prestaged_control_index_matches_fresh_build_under_each_writer() {
                 "{what}: only logged keys are re-indexed in the fence: {fenced:?}"
             );
             assert!(!manager.group_ribs.contains_key(&source), "{what}");
-            let group = &manager.group_ribs[&destination];
+            let group = manager.group_ribs.get_mut(&destination).unwrap();
             assert_eq!(group.rs_index_rows(), group.fresh_rs_index_rows(), "{what}");
+            // Neither cohort member is the named ASN. A late member that
+            // actually is named must see the SOURCE-only writes as well as
+            // table changes, even though policy stripped the staged tag.
+            let late = crate::test_support::peer_v4(Ipv4Addr::new(192, 0, 2, 99));
+            group.add_rs_member(late, (RS_ASN, 65_001), &mut || {});
+            let visible = match writer {
+                Writer::TagOnly | Writer::TagWithChange => 5,
+                Writer::UntagOnly | Writer::UntagWithChange => 7,
+                Writer::None | Writer::AnnounceTagged | Writer::WithdrawTagged => 6,
+            };
+            assert_eq!(group.advertised_count_for(late), visible, "{what}");
         }
     }
 }

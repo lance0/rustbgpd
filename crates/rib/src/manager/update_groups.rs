@@ -69,6 +69,7 @@ pub(in crate::manager) mod recovery_provenance;
 pub(in crate::manager) use policy_transition::{
     OptionalInventoryRetirement, PrestagedInventoryOutcome, PrestagedTransitionInventory,
 };
+mod rs_counts;
 mod rule_classes;
 pub(in crate::manager) use rule_classes::{
     MemberPlan, MemberRules, PrivateRowsBuild, RuleClasses, RuleVariants, RuleVariantsBuilder,
@@ -636,6 +637,8 @@ pub(in crate::manager) struct ExtraWithdraws {
 pub(in crate::manager) struct RsTargets {
     asns: smallvec::SmallVec<[u32; 2]>,
     all: bool,
+    /// Absent for a row that still needs the exact member-slot resolver.
+    seed: Option<Box<rs_counts::Seed>>,
 }
 
 impl RsTargets {
@@ -782,11 +785,11 @@ pub(in crate::manager) struct GroupRibOut {
     /// walk also builds it for a memberless destination (see
     /// [`Self::rs_index_current`]).
     rs_tagged: PolicyRows<(Prefix, u32), RsTargets>,
-    /// [`Self::rs_tagged`] keys by the ASN their targets name, so seeding a
-    /// joining member resolves only the keys that can name it.
+    /// Only the residual rows that need an exact slot lookup at member install.
     rs_named: PolicyRows<u32, PolicyRows<(Prefix, u32), ()>>,
-    /// [`Self::rs_tagged`] keys carrying the announce-to-none large form.
+    /// Residual keys carrying the announce-to-none large form.
     rs_all: PolicyRows<(Prefix, u32), ()>,
+    rs_counts: rs_counts::Counts,
     /// Per rs-control member, the per-family `[v4, v6]` difference between
     /// its wire slots and `adv(m)` over `rs_tagged`: the correction the O(1)
     /// count synthesis adds for that member.
@@ -1035,8 +1038,11 @@ impl GroupRibOut {
             rs_fallback: PolicyRows::default(),
             rs_members: AddrMap::default(),
             rs_tagged: PolicyRows::default(),
-            rs_named: PolicyRows::default(),
-            rs_all: PolicyRows::default(),
+            // Sparse residuals must iterate live entries, not the historical
+            // capacity left by rows that subsequently became summarizable.
+            rs_named: PolicyRows::empty(!per_client_best),
+            rs_all: PolicyRows::empty(!per_client_best),
+            rs_counts: rs_counts::Counts::default(),
             rs_count_adjust: AddrMap::default(),
             lane_counts: AddrMap::default(),
             export_chain,
@@ -1392,19 +1398,49 @@ impl GroupRibOut {
     /// lookup indexes.
     fn set_rs_targets(&mut self, key: (Prefix, u32), targets: Option<RsTargets>) {
         if let Some(old) = self.rs_tagged.remove(&key) {
-            for asn in old.asns {
-                self.remove_rs_named_target(key, asn);
-            }
-            if old.all {
-                self.rs_all.remove(&key);
+            if let Some(seed) = old.seed {
+                assert!(
+                    self.rs_counts.apply(&seed, Self::count_slot(&key.0), -1),
+                    "an indexed generation has an exact inverse"
+                );
+            } else {
+                for asn in old.asns {
+                    self.remove_rs_named_target(key, asn);
+                }
+                if old.all {
+                    self.rs_all.remove(&key);
+                }
             }
         }
-        if let Some(targets) = targets {
-            for &asn in &targets.asns {
-                self.rs_named.insert_index_key(asn, key);
-            }
-            if targets.all {
-                self.rs_all.insert(key, ());
+        if let Some(mut targets) = targets {
+            let seed = (!self.per_client_best)
+                .then(|| self.table.get(&key.0, key.1))
+                .flatten()
+                .map(|winner| {
+                    let attrs = if super::distribution::otc_egress_blocked(winner, self.local_role)
+                    {
+                        None
+                    } else if self.source_control_passthrough {
+                        Some(Arc::clone(&winner.attributes))
+                    } else {
+                        self.source_attrs.get(&key).cloned()
+                    };
+                    rs_counts::Seed {
+                        source: winner.peer,
+                        attrs,
+                    }
+                });
+            if let Some(seed) = seed
+                && self.rs_counts.apply(&seed, Self::count_slot(&key.0), 1)
+            {
+                targets.seed = Some(Box::new(seed));
+            } else {
+                for &asn in &targets.asns {
+                    self.rs_named.insert_index_key(asn, key);
+                }
+                if targets.all {
+                    self.rs_all.insert(key, ());
+                }
             }
             self.rs_tagged.insert(key, targets);
         }
@@ -1430,6 +1466,7 @@ impl GroupRibOut {
                 keys.release(checkpoint);
             });
         self.rs_all.release(checkpoint);
+        crate::adj_rib_out::release_sharded_map(&mut self.rs_counts.0, checkpoint);
     }
 
     /// `member`'s wire slot at `key` minus its `adv(m)` slot, both after
@@ -1584,10 +1621,10 @@ impl GroupRibOut {
         true
     }
 
-    /// Register an rs-control member and seed its count correction. The
-    /// first one indexes the table (O(table), riding the join's replay);
-    /// every one then resolves only the keys whose control communities can
-    /// name it ([`Self::rs_named`], [`Self::rs_all`]).
+    /// Register an rs-control member and seed its count correction from the
+    /// shared suppression totals and its own-source exception. Only residual
+    /// rows need a slot lookup. Without a sealed prestage, the first member
+    /// also indexes the table once, riding its replay.
     pub(in crate::manager) fn add_rs_member(
         &mut self,
         member: PeerId,
@@ -1624,9 +1661,9 @@ impl GroupRibOut {
             }
         }
         self.rs_members.insert(member, rs_control);
-        // The keys that can name this member, each once: announce-to-none
-        // keys, then keys naming its ASN, then keys naming the route
-        // server's ASN (`0:RS`).
+        // PCB slots and wide, overlapping suppression forms still need the
+        // resolver. Only those rows have postings; ordinary rows need six
+        // aggregate lookups, independent of the number of suppressed keys.
         let (rs_asn, member_asn) = rs_control;
         let empty = PolicyRows::default();
         let by_member = self.rs_named.get(&member_asn).unwrap_or(&empty);
@@ -1635,29 +1672,25 @@ impl GroupRibOut {
         } else {
             self.rs_named.get(&rs_asn).unwrap_or(&empty)
         };
-        // One checkpoint per visited key, the duplicates included.
-        let mut keys: Vec<(Prefix, u32)> =
-            Vec::with_capacity(self.rs_all.len() + by_member.len() + by_rs.len());
+        let mut adjust = self.rs_counts.adjustment(member, rs_control);
+        let mut visit = |key: &(Prefix, u32)| {
+            adjust[Self::count_slot(&key.0)] += self.rs_slot_adjust(member, rs_control, *key);
+        };
         for key in self.rs_all.keys() {
             checkpoint();
-            keys.push(*key);
+            visit(key);
         }
         for key in by_member.keys() {
             checkpoint();
             if !self.rs_all.contains_key(key) {
-                keys.push(*key);
+                visit(key);
             }
         }
         for key in by_rs.keys() {
             checkpoint();
             if !self.rs_all.contains_key(key) && !by_member.contains_key(key) {
-                keys.push(*key);
+                visit(key);
             }
-        }
-        let mut adjust = [0_i64; 2];
-        for key in keys {
-            checkpoint();
-            adjust[Self::count_slot(&key.0)] += self.rs_slot_adjust(member, rs_control, key);
         }
         if adjust == [0; 2] {
             self.rs_count_adjust.remove(&member);
@@ -1666,9 +1699,8 @@ impl GroupRibOut {
         }
     }
 
-    /// The keys [`Self::add_rs_member`] would visit for `member`, duplicates
-    /// included, plus the table when it is the first member to index it.
-    /// O(1): a paced caller charges a member's install against its page.
+    /// O(1) stride charge: live residual postings (including duplicates)
+    /// when indexed; a conservative charge for an unsealed first install.
     pub(in crate::manager) fn rs_member_visits(
         &self,
         member: PeerId,
@@ -1677,19 +1709,27 @@ impl GroupRibOut {
         if self.rs_members.get(&member) == Some(&rs_control) {
             return 0;
         }
+        if self.rs_members.is_empty() && !self.rs_index_current {
+            // The rebuild can produce up to three postings per table row.
+            // A stale prestage is retired first: even an empty current table
+            // can have a large obsolete index. Charge at least a full stride
+            // rather than walk that index just to estimate its destruction.
+            let rebuild = self.table.len().saturating_mul(4);
+            return if self.rs_tagged.is_empty() {
+                rebuild
+            } else {
+                rebuild.max(super::POLICY_TRANSITION_ROUTE_SLICE)
+            };
+        }
         let (rs_asn, member_asn) = rs_control;
         let named = |asn| self.rs_named.get(&asn).map_or(0, PolicyRows::len);
-        let by_rs = if rs_asn == member_asn {
-            0
-        } else {
-            named(rs_asn)
-        };
-        let index = if self.rs_members.is_empty() && !self.rs_index_current {
-            self.table.len()
-        } else {
-            0
-        };
-        self.rs_all.len() + named(member_asn) + by_rs + index
+        self.rs_all.len()
+            + named(member_asn)
+            + if rs_asn == member_asn {
+                0
+            } else {
+                named(rs_asn)
+            }
     }
 
     /// Drop a leaving member's rs-control state. When all members are moving,
@@ -1781,15 +1821,22 @@ impl GroupRibOut {
             .flat_map(|(asn, keys)| keys.keys().map(|key| (*asn, *key)).collect::<Vec<_>>())
             .collect();
         named.sort_unstable();
-        let mut expected: Vec<_> = rows
+        let mut expected: Vec<_> = self
+            .rs_tagged
             .iter()
-            .flat_map(|(key, asns, _)| asns.iter().map(|asn| (*asn, *key)))
+            .filter(|(_, targets)| targets.seed.is_none())
+            .flat_map(|(key, targets)| targets.asns.iter().map(|asn| (*asn, *key)))
             .collect();
         expected.sort_unstable();
         assert_eq!(named, expected, "rs_named disagrees with rs_tagged");
         let mut all: Vec<_> = self.rs_all.keys().copied().collect();
         all.sort_unstable();
-        let expected: Vec<_> = rows.iter().filter(|row| row.2).map(|row| row.0).collect();
+        let mut expected: Vec<_> = self
+            .rs_tagged
+            .iter()
+            .filter_map(|(key, targets)| (targets.all && targets.seed.is_none()).then_some(*key))
+            .collect();
+        expected.sort_unstable();
         assert_eq!(all, expected, "rs_all disagrees with rs_tagged");
         rows
     }
