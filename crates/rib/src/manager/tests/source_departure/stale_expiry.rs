@@ -1,4 +1,5 @@
 use super::*;
+use crate::adj_rib_in::AdjRibIn;
 
 /// Drive the timer arm, not a synthetic `PeerDown`. Record physical visits and
 /// selection submissions across the *whole* expiry, including the firing poll.
@@ -302,4 +303,472 @@ async fn registered_replacement_delivers_alternate_to_old_writer_before_new_eor(
         assert_eq!(offered, [(Prefix::V4(prefix(0)), peer_v4(OTHER))]);
     }
     assert_paced_fallbacks(&m.metrics, &[("source_departure", "ineligible_shape", 1.0)]);
+}
+
+/// More physical slots than one departure page holds.
+const PAGED_ROWS: u32 = 2048;
+
+/// A GR source returning before its End-of-RIB, short of an installed writer.
+#[derive(Clone, Copy, Debug)]
+enum Returning {
+    /// `PeerUp` installed the live record; queued work defers the writer.
+    DeferredPeerUp,
+    /// Establishment staged session context ahead of its `PeerUp`.
+    StagedContext,
+}
+
+fn gr_source_with_observer(
+    manager: &mut RibManager,
+    rows: u32,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
+    register_test_peer(manager, peer_v4(SOURCE), 0);
+    let mut observer = join(manager, 0, Shape::Grouped);
+    seed(manager, Shape::Grouped, rows);
+    assert_initial(&mut observer, Shape::Grouped, rows);
+    manager.handle_update(super::super::timer_cutoffs::restart(SOURCE, 0, 2, 60));
+    while observer.try_recv().is_ok() {}
+    observer
+}
+
+/// Withdrawn prefixes; any announcement must be `allowed`.
+fn withdrawn_rows(
+    observer: &mut mpsc::Receiver<OutboundRouteUpdate>,
+    allowed: Option<Prefix>,
+) -> BTreeSet<Prefix> {
+    let mut withdrawn = BTreeSet::new();
+    while let Ok(update) = observer.try_recv().map(delivered) {
+        for route in update.announce.iter() {
+            assert_eq!(Some(route.prefix), allowed, "unexpected announcement");
+            assert_eq!(route.peer, peer_v4(SOURCE));
+        }
+        for &(prefix, _) in update.unicast_withdrawals() {
+            assert!(withdrawn.insert(prefix), "duplicate withdrawal of {prefix}");
+        }
+    }
+    withdrawn
+}
+
+/// GR expiry before the returning session's End-of-RIB, at a size that
+/// would otherwise page. A deferred registration has no outbound writer
+/// yet and a staged session has no live record, so neither shows up as an
+/// installed predecessor; the whole-source departure must still not start.
+#[tokio::test]
+async fn gr_expiry_before_eor_keeps_a_returning_session_above_the_page_size() {
+    for returning in [Returning::DeferredPeerUp, Returning::StagedContext] {
+        let (tx, rx) = mpsc::channel(8);
+        let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let p = peer_v4(SOURCE);
+        let mut observer = gr_source_with_observer(&mut m, PAGED_ROWS);
+        match returning {
+            Returning::DeferredPeerUp => register_deferred_test_peer(&mut m, &tx, p, 1),
+            Returning::StagedContext => {
+                m.handle_update(RibUpdate::SetPeerPolicyContext {
+                    peer: p,
+                    session_id: 1,
+                    peer_group: Some("edge".to_string()),
+                });
+                assert!(m.live_sessions.get(&p).is_none_or(Vec::is_empty));
+                assert!(m.staged_peer_session_present(p));
+            }
+        }
+        // Every other detached-input gate passes.
+        assert!(m.can_detach_reset_input(p), "{returning:?}");
+
+        m.sweep_gr_stale(p);
+
+        assert!(
+            m.source_departure.is_none(),
+            "{returning:?}: a returning session must not start a departure"
+        );
+        assert_eq!(
+            withdrawn_rows(&mut observer, None),
+            expected_rows(PAGED_ROWS),
+            "{returning:?}"
+        );
+        match returning {
+            Returning::DeferredPeerUp => {
+                assert_eq!(m.ribs.get(&p).map(AdjRibIn::len), Some(0));
+                assert!(m.peer_asn.contains_key(&p));
+                assert_eq!(m.current_session_id(p), Some(1));
+                assert!(m.pending_initial_registrations.contains(&p));
+                m.advance_pending_initial_registration();
+                assert!(m.outbound_peers.contains_key(&p));
+            }
+            Returning::StagedContext => {
+                assert!(m.staged_peer_session_present(p));
+                m.handle_update(registering_peer_up(p, 1));
+                assert_eq!(m.current_session_id(p), Some(1));
+                assert_eq!(m.peer_group.get(&p).map(String::as_str), Some("edge"));
+            }
+        }
+    }
+}
+
+/// The same expiry after the deferred session re-advertised one row: that
+/// row stays on the wire and exactly the other stale rows are withdrawn.
+#[tokio::test]
+async fn gr_expiry_keeps_a_row_refreshed_by_a_deferred_session_above_the_page_size() {
+    let (tx, rx) = mpsc::channel(8);
+    let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let p = peer_v4(SOURCE);
+    let mut observer = gr_source_with_observer(&mut m, PAGED_ROWS);
+    register_deferred_test_peer(&mut m, &tx, p, 1);
+    m.handle_update(super::super::lifecycle::test_session_routes_received(
+        p,
+        1,
+        vec![make_route(prefix(0), SOURCE)],
+    ));
+    drain_route_chunks(&mut m);
+
+    m.sweep_gr_stale(p);
+
+    assert!(m.source_departure.is_none());
+    let refreshed = Prefix::V4(prefix(0));
+    let mut stale = expected_rows(PAGED_ROWS);
+    stale.remove(&refreshed);
+    assert_eq!(withdrawn_rows(&mut observer, Some(refreshed)), stale);
+    let best = m.loc_rib.get(&refreshed).expect("refreshed row kept");
+    assert_eq!(best.peer, p);
+    assert!(!best.is_stale);
+    assert_eq!(m.ribs.get(&p).map(AdjRibIn::len), Some(1));
+    m.advance_pending_initial_registration();
+    assert!(m.outbound_peers.contains_key(&p));
+}
+
+/// A second restart during LLGR retention starts a GR wait for the same
+/// source. The original LLGR deadline still purges every LLGR-stale row,
+/// and that GR wait (with its own deadline) survives.
+#[tokio::test]
+async fn llgr_expiry_during_a_second_restart_sweeps_rows_and_keeps_the_gr_wait() {
+    let (_tx, rx) = mpsc::channel(8);
+    let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let p = peer_v4(SOURCE);
+    register_test_peer(&mut m, p, 0);
+    seed(&mut m, Shape::Grouped, PAGED_ROWS);
+    let family = ipv4_sendable();
+    m.handle_update(gr_with_llgr(p, 2, family.clone(), family.clone(), 20));
+    m.sweep_gr_stale(p);
+    assert!(m.llgr_peers.contains_key(&p), "promoted to LLGR");
+    m.handle_update(registering_peer_up(p, 1));
+    let mut second = gr_with_llgr(p, 100, family.clone(), family, 20);
+    let RibUpdate::PeerGracefulRestart { session_id, .. } = &mut second else {
+        unreachable!()
+    };
+    *session_id = 1;
+    m.handle_update(second);
+    assert!(m.gr_peers.contains_key(&p));
+    assert_eq!(
+        m.ribs[&p].retained_family_len((Afi::Ipv4, Safi::Unicast), true),
+        PAGED_ROWS as usize
+    );
+    assert!(m.can_detach_reset_input(p));
+
+    m.sweep_expired_llgr_stale(tokio::time::Instant::now() + Duration::from_secs(3600));
+
+    assert!(m.source_departure.is_none());
+    assert_eq!(m.ribs.get(&p).map(AdjRibIn::len), Some(0));
+    assert!(m.loc_rib.get(&Prefix::V4(prefix(0))).is_none());
+    assert_eq!(m.llgr_stale_deadlines.for_peer(p), []);
+    assert!(m.gr_peers.contains_key(&p));
+    assert!(m.gr_stale_deadlines.contains_key(&p));
+}
+
+/// A paged endpoint rebind withdraws under the old endpoint: every
+/// withdrawal event names it, and the handle moves only after the last page.
+#[tokio::test]
+async fn paged_rebind_names_the_old_endpoint_until_the_last_withdrawal() {
+    let (_tx, rx) = mpsc::channel(8);
+    let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let old = crate::PeerEndpoint::new(IpAddr::V4(SOURCE), None);
+    let new_ip: IpAddr = "192.0.2.9".parse().unwrap();
+    let new = crate::PeerEndpoint::new(new_ip, None);
+    let p = PeerId::allocate(old.clone());
+    let mut observer = join(&mut m, 0, Shape::Grouped);
+    m.handle_update(registering_peer_up(p, 1));
+    let routes = (0..PAGED_ROWS)
+        .map(|row| {
+            let mut route = make_route(prefix(row), SOURCE);
+            route.peer = p;
+            route
+        })
+        .collect();
+    m.handle_update(super::super::lifecycle::test_session_routes_received(
+        p, 1, routes,
+    ));
+    drain_route_chunks(&mut m);
+    let mut restart = super::super::timer_cutoffs::restart(SOURCE, 1, 120, 360);
+    let RibUpdate::PeerGracefulRestart { peer, .. } = &mut restart else {
+        unreachable!()
+    };
+    *peer = p;
+    m.handle_update(restart);
+    while observer.try_recv().is_ok() {}
+
+    m.handle_update(RibUpdate::RebindPeer {
+        peer: p,
+        endpoint: new.clone(),
+    });
+    assert!(m.source_departure.is_some(), "the rebind must page");
+    let mut withdrawn = BTreeSet::new();
+    loop {
+        while let Ok(update) = observer.try_recv().map(delivered) {
+            assert!(update.announce.is_empty());
+            for &(prefix, _) in update.unicast_withdrawals() {
+                assert!(withdrawn.insert(prefix));
+            }
+        }
+        if m.source_departure.is_none() {
+            break;
+        }
+        assert_eq!(
+            p.endpoint(),
+            Some(old.clone()),
+            "rebound after {} of {PAGED_ROWS} withdrawals",
+            withdrawn.len()
+        );
+        m.advance_source_departure();
+    }
+    assert_eq!(withdrawn, expected_rows(PAGED_ROWS));
+    assert_eq!(p.endpoint(), Some(new));
+    let withdrawals: Vec<_> = m
+        .route_event_history
+        .iter()
+        .filter(|event| event.event_type == RouteEventType::Withdrawn)
+        .map(|event| (event.peer, event.previous_peer))
+        .collect();
+    assert_eq!(withdrawals.len(), PAGED_ROWS as usize);
+    assert!(
+        withdrawals
+            .iter()
+            .all(|&named| named == (None, Some(IpAddr::V4(SOURCE)))),
+        "a withdrawal event named another endpoint"
+    );
+    assert!(
+        !m.route_event_history
+            .iter()
+            .any(|event| event.involves(new_ip, None))
+    );
+    assert_eq!(m.ribs.get(&p).map_or(0, AdjRibIn::len), 0);
+    assert_paced_fallbacks(&m.metrics, &[]);
+    assert!(p.is_live(), "a rebind keeps the handle");
+    drop(m);
+    assert!(p.release());
+}
+
+/// Session events for the expiring source and an export-policy reload,
+/// queued after the first withdrawal reaches a receiver. A paged expiry
+/// holds them until its last withdrawal; then they apply in FIFO order,
+/// leaving the same streams as a one-turn sweep.
+#[tokio::test(start_paused = true)]
+async fn events_queued_mid_gr_expiry_apply_after_the_last_withdrawal() {
+    let mut tails = Vec::new();
+    for rows in [1000, PAGED_ROWS] {
+        let (tx, rx) = mpsc::channel(16);
+        let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        m.outbound_row_credit_override = None;
+        register_test_peer(&mut m, peer_v4(SOURCE), 0);
+        let mut receivers: Vec<_> = (0..2).map(|i| join(&mut m, i, Shape::Grouped)).collect();
+        seed(&mut m, Shape::Grouped, rows);
+        for rx in &mut receivers {
+            assert_initial(rx, Shape::Grouped, rows);
+        }
+        m.handle_update(super::super::timer_cutoffs::restart(SOURCE, 0, 2, 60));
+        for rx in &mut receivers {
+            while rx.try_recv().is_ok() {}
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        SAW_DEPARTURE.set(false);
+        m.actor_turn_check = Some(observe_winner);
+        let (source_tx, _source_rx) = mpsc::channel(256);
+        let (reply, mut reloaded) = oneshot::channel();
+        let mut queued = Some((
+            tx,
+            [
+                test_peer_up(peer_v4(SOURCE), 1, source_tx),
+                super::super::lifecycle::test_session_routes_received(
+                    peer_v4(SOURCE),
+                    1,
+                    vec![make_route(prefix(0), SOURCE)],
+                ),
+                RibUpdate::ReplacePeerExportPolicy {
+                    peer: peer_v4(Ipv4Addr::from(0xc000_0201)),
+                    expected_registration: None,
+                    export_policy: Some(super::super::update_groups_oracle::deny_prefix_chain(
+                        prefix(0),
+                    )),
+                    reply,
+                },
+            ],
+        ));
+        // Per receiver: (prefix, announcing peer or None for a withdrawal).
+        let mut streams: Vec<Vec<(Prefix, Option<PeerId>)>> = vec![Vec::new(); 2];
+        let mut injected_after = None;
+        let mut actor = Box::pin(m.run_actor());
+        let end = poll_fn(|cx| {
+            let state = actor.as_mut().poll(cx);
+            for (rx, stream) in receivers.iter_mut().zip(&mut streams) {
+                while let Ok(update) = rx.try_recv().map(delivered) {
+                    stream.extend(update.unicast_withdrawals().map(|&(p, _)| (p, None)));
+                    stream.extend(update.announce.iter().map(|r| (r.prefix, Some(r.peer))));
+                }
+            }
+            if !streams[0].is_empty()
+                && let Some((tx, updates)) = queued.take()
+            {
+                injected_after = Some((streams[0].len(), SAW_DEPARTURE.get()));
+                for update in updates {
+                    tx.try_send(update).unwrap();
+                }
+            }
+            state
+        })
+        .await;
+        let (seen, departing) = injected_after.expect("expiry reached the receivers");
+        if rows > 1024 {
+            assert!(departing && seen < rows as usize, "not mid-page: {seen}");
+        } else {
+            assert!(!departing);
+        }
+        assert_eq!(reloaded.try_recv().unwrap(), Ok(()));
+        let mut tail = Vec::new();
+        for stream in &streams {
+            let (expired, rest) = stream.split_at(rows as usize);
+            assert!(expired.iter().all(|(_, peer)| peer.is_none()));
+            assert_eq!(
+                expired.iter().map(|&(p, _)| p).collect::<BTreeSet<_>>(),
+                expected_rows(rows)
+            );
+            tail.push(rest.to_vec());
+        }
+        let best = end.loc_rib.get(&Prefix::V4(prefix(0))).unwrap();
+        assert_eq!(best.peer, peer_v4(SOURCE));
+        assert_eq!(end.ribs.get(&peer_v4(SOURCE)).map(AdjRibIn::len), Some(1));
+        tails.push(tail);
+    }
+    let refreshed = Prefix::V4(prefix(0));
+    let source = Some(peer_v4(SOURCE));
+    assert_eq!(
+        tails[0],
+        [
+            vec![(refreshed, source), (refreshed, None)],
+            vec![(refreshed, source)]
+        ]
+    );
+    assert_eq!(tails[1], tails[0], "paged order differs from one turn");
+}
+
+type KeyEvents = BTreeMap<Prefix, Vec<(u32, Option<PeerId>)>>;
+
+/// Decoded per-key events. Pages may reorder keys, never one key's events.
+fn key_events(receiver: &mut mpsc::Receiver<OutboundRouteUpdate>, events: &mut KeyEvents) {
+    while let Ok(update) = receiver.try_recv().map(delivered) {
+        for &(prefix, id) in update.unicast_withdrawals() {
+            events.entry(prefix).or_default().push((id, None));
+        }
+        for route in update.announce.iter() {
+            events
+                .entry(route.prefix)
+                .or_default()
+                .push((route.path_id, Some(route.peer)));
+        }
+    }
+}
+
+/// GR expiry seen by a single-best and an Add-Path receiver while `OTHER`
+/// holds a retained alternate for every fourth prefix. Also reports whether the
+/// expiry paged.
+fn alternate_expiry(rows: u32) -> (bool, [KeyEvents; 2]) {
+    let (_tx, rx) = mpsc::channel(8);
+    let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    for source in [SOURCE, OTHER] {
+        register_test_peer(&mut m, peer_v4(source), 0);
+    }
+    let mut single = join(&mut m, 0, Shape::Grouped);
+    let (tx, mut add_path) = mpsc::channel(1024);
+    let mut up = test_peer_up(peer_v4(Ipv4Addr::new(192, 0, 2, 200)), 1, tx);
+    let RibUpdate::PeerUp {
+        add_path_send_families,
+        add_path_send_max,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *add_path_send_families = add_path_limits(ipv4_sendable(), 2);
+    *add_path_send_max = 2;
+    m.handle_update(up);
+    seed(&mut m, Shape::Grouped, rows);
+    let alternates = (0..rows)
+        .step_by(4)
+        .map(|row| make_route(prefix(row), OTHER))
+        .collect();
+    m.handle_update(test_routes_received(peer_v4(OTHER), alternates));
+    drain_route_chunks(&mut m);
+    // GR-stale ranks below fresh. Retaining the alternates too keeps the
+    // departing source best (address tie-break) until its own expiry.
+    m.handle_update(super::super::timer_cutoffs::restart(OTHER, 0, 2, 600));
+    m.handle_update(super::super::timer_cutoffs::restart(SOURCE, 0, 2, 60));
+    // Initial advertisements and stale marking are not part of the expiry.
+    let mut before = [KeyEvents::new(), KeyEvents::new()];
+    for (rx, events) in [&mut single, &mut add_path].into_iter().zip(&mut before) {
+        key_events(rx, events);
+    }
+    let mut streams = [KeyEvents::new(), KeyEvents::new()];
+
+    m.sweep_gr_stale(peer_v4(SOURCE));
+
+    let paged = m.source_departure.is_some();
+    loop {
+        for (rx, events) in [&mut single, &mut add_path].into_iter().zip(&mut streams) {
+            key_events(rx, events);
+        }
+        if m.source_departure.is_none() {
+            break;
+        }
+        m.advance_source_departure();
+    }
+    assert_eq!(m.ribs.get(&peer_v4(SOURCE)).map_or(0, AdjRibIn::len), 0);
+    (paged, streams)
+}
+
+/// Wire parity with alternate winners and an Add-Path receiver: the paged
+/// expiry sends each key exactly what the one-turn sweep sends. The control
+/// stays under one page; above its size each key matches its class.
+#[tokio::test]
+async fn paged_gr_expiry_matches_one_turn_streams_with_alternates_and_add_path() {
+    const SYNC_ROWS: u32 = 1000;
+    let (paged_run, paged) = alternate_expiry(PAGED_ROWS);
+    let (sync_run, sync) = alternate_expiry(SYNC_ROWS);
+    assert!(paged_run && !sync_run);
+    let other = Some(peer_v4(OTHER));
+    for (receiver, (paged, sync)) in ["single-best", "add-path"]
+        .into_iter()
+        .zip(paged.iter().zip(&sync))
+    {
+        assert_eq!(sync.len(), SYNC_ROWS as usize, "{receiver}");
+        assert_eq!(paged.len(), PAGED_ROWS as usize, "{receiver}");
+        for row in 0..PAGED_ROWS {
+            let control = if row < SYNC_ROWS { row } else { row % 4 };
+            assert_eq!(
+                paged.get(&Prefix::V4(prefix(row))),
+                sync.get(&Prefix::V4(prefix(control))),
+                "{receiver} row {row}"
+            );
+        }
+        // A key without an alternate is withdrawn once.
+        for row in 1..4 {
+            assert!(matches!(
+                sync[&Prefix::V4(prefix(row))].as_slice(),
+                [(_, None)]
+            ));
+        }
+        // The single-best receiver moves to the alternate; the Add-Path
+        // receiver loses only the departing path and keeps the alternate's.
+        let alternate = sync[&Prefix::V4(prefix(0))].as_slice();
+        if receiver == "single-best" {
+            assert_eq!(alternate, [(0, other)]);
+        } else {
+            assert!(matches!(alternate, [(_, None)]), "{alternate:?}");
+        }
+    }
 }
