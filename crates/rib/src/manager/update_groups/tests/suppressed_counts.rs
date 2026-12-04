@@ -320,3 +320,42 @@ fn rs_suppressed_member_install_work() {
         "suppressed rows must not be visited at member install"
     );
 }
+
+/// A standard `RS:T` allow alone undoes the `0:RS` announce-to-none for T.
+#[test]
+fn rs_suppressed_counts_honor_standard_allow_for_late_joiner() {
+    let mut group = empty_group();
+    let v6 = Prefix::V6(Ipv6Prefix::new(Ipv6Addr::LOCALHOST, 128));
+    let tags = vec![RS_ASN, (RS_ASN << 16) | TARGET_ASN];
+    for src in [
+        control_route(prefix(1), OTHER1, tags.clone(), vec![]),
+        control_route(v6, OTHER2, tags, vec![]),
+    ] {
+        group.apply_delta(&announce_route_delta(src));
+    }
+    // The first member builds the index; the later ones are seeded from counts.
+    group.add_rs_member(FOURTH, (RS_ASN, 64_399), &mut || {});
+    let joiners = [
+        (MEMBER, (RS_ASN, TARGET_ASN), [1, 1]),
+        (OTHER1, (RS_ASN, TARGET_ASN), [0, 1]),
+        (peer_v4(Ipv4Addr::LOCALHOST), (RS_ASN, 64_399), [0, 0]),
+    ];
+    for (member, ctx, expected) in joiners {
+        assert_eq!(group.rs_member_visits(member, ctx), 0, "{member}");
+        group.add_rs_member(member, ctx, &mut || {});
+        let wire = group.member_view_snapshot(member, Some(ctx), &HashSet::new());
+        let mut delivered = [0_u64; 2];
+        for (key, _) in wire.keys() {
+            delivered[GroupRibOut::count_slot(key)] += 1;
+        }
+        assert_eq!(delivered, expected, "{member}");
+        assert_eq!(group.advertised_count_for(member), wire.len(), "{member}");
+        let families: Vec<_> = [Afi::Ipv4, Afi::Ipv6]
+            .into_iter()
+            .zip(delivered)
+            .filter(|(_, n)| *n != 0)
+            .map(|(afi, n)| ((afi, Safi::Unicast), n))
+            .collect();
+        assert_eq!(group.family_counts_for(member), families, "{member}");
+    }
+}

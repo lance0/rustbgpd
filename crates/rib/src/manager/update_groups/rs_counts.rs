@@ -30,6 +30,11 @@ pub(super) struct Seed {
 /// generic RS denies, and their nine overlaps. Bound the *whole* projection,
 /// including named allow exceptions, so distinct winning sources cannot
 /// turn one shared wide allow list into sources × targets resident counters.
+/// A row past the cap keeps exact postings that members still walk on
+/// install: `RS:0:0` with 16 or more `RS:1:X` allows (`rs_all`, every
+/// rs-control member) and `0:RS` with 14 or more allows (under the RS ASN,
+/// every member of that RS); four or more standard `0:T` targets post under
+/// each named target, walked only by those targets.
 const MAX_TERMS: usize = 16;
 
 struct Terms(SmallVec<[(Term, i8); MAX_TERMS]>);
