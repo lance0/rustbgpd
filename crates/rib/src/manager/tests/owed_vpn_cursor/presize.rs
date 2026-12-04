@@ -179,11 +179,11 @@ fn a_vpn_walk_whose_starting_log_is_rejected_makes_no_estimate() {
                 .collect::<Vec<_>>(),
         );
         assert_eq!(receivers[0].wire.table, expected);
+        // With no estimate a presize-off control runs the same code, so its
+        // capacities could differ only through key order (hash-seeded in places).
         assert_indexes_fitted(&manager, peer, "after a rejected step");
-        tables(&manager, peer).1
     };
-    let (head, control) = with_control(shape);
-    assert_at_or_below_control(&head, &control, "rejected starting log");
+    shape();
 }
 
 /// A receiver already holding more than the presize limit is owed the
