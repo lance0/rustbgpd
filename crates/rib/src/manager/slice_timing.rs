@@ -29,6 +29,7 @@ const SAMPLE_EVERY: u32 = 64;
 struct Active {
     recorder: Box<RibActorSliceRecorder>,
     finished_departures: Vec<crate::PeerId>,
+    private_retirement_left: usize,
     /// Start of the open slice.
     mark: Instant,
 }
@@ -180,6 +181,25 @@ fn cut(stage: Stage, now: Instant) {
     });
 }
 
+/// Share one retirement page across ordinary teardowns dispatched in the same poll.
+pub(super) fn spend_private_retirement_page(retire: impl FnOnce(&mut usize)) -> usize {
+    let available = ACTIVE.with_borrow(|active| {
+        active
+            .as_ref()
+            .map_or(crate::loc_rib::REGISTRATION_PAGE_SIZE, |poll| {
+                poll.private_retirement_left
+            })
+    });
+    let mut remaining = available;
+    retire(&mut remaining);
+    ACTIVE.with_borrow_mut(|active| {
+        if let Some(poll) = active {
+            poll.private_retirement_left = remaining;
+        }
+    });
+    available - remaining
+}
+
 /// A finished source must be reported at the end of its physical poll. A
 /// synchronous dispatch can finish several sources before the next suspension.
 pub(super) fn source_departure_finished(peer: crate::PeerId) {
@@ -295,6 +315,7 @@ impl<F: Future> TimedActor<F> {
             *active = Some(Active {
                 recorder,
                 finished_departures: Vec::new(),
+                private_retirement_left: crate::loc_rib::REGISTRATION_PAGE_SIZE,
                 mark: started,
             });
         });

@@ -711,6 +711,9 @@ reloadstall <n_peers> <total_prefixes> <daemon_port> <daemon_pid> \
   departure closes only the first producer, checks the inventory at all
   699 survivors and requires a positive source-departure input page counter
   on both legs. Grade this pair with `--first-source-rows 200000`.
+  Each window also reports `departure_private_pages`, the pages that released
+  a departed peer's detached outbound tables. Grouped clients can report
+  zero, so the grader does not require a positive count.
 
   Each reload requires all members' new export inventories, one successfully
   applied SIGHUP and one IPv4 refresh reply per member, including the receive-only

@@ -1,5 +1,7 @@
 //! Retire a memberless, single-best unicast destination before reusing its slot.
 
+use crate::adj_rib_out::BucketCursor;
+
 use super::policy_transition::retire_inventory_vec;
 use super::{
     AddrMap, BatchedMemberSupplement, BatchedTransitionCounters, FastMap, GroupRibOut,
@@ -74,48 +76,6 @@ impl GroupRibOut {
         if crate::manager::distribution::otc_role_blocks(self.local_role) {
             self.otc_blocked = OtcBlocked::Optional(ShardedMap::default());
         }
-    }
-}
-
-#[derive(Default)]
-struct BucketCursor {
-    shard: usize,
-    bucket: usize,
-}
-
-impl BucketCursor {
-    /// Removal never moves neighboring buckets. Charge every inspected bucket.
-    fn next<K, V>(&mut self, map: &mut ShardedMap<K, V>, budget: &mut usize) -> Option<(K, V)> {
-        let shards = map.shards_mut();
-        while let Some(shard) = shards.get_mut(self.shard) {
-            while !shard.is_empty() && *budget > 0 {
-                let bucket = self.bucket;
-                self.bucket += 1;
-                *budget -= 1;
-                debug_assert!(bucket < shard.num_buckets());
-                if let Ok(entry) = shard.get_bucket_entry(bucket) {
-                    return Some(entry.remove().0);
-                }
-            }
-            if !shard.is_empty() {
-                return None;
-            }
-            self.shard += 1;
-            self.bucket = 0;
-        }
-        None
-    }
-
-    fn drain<K, V>(
-        &mut self,
-        map: &mut ShardedMap<K, V>,
-        budget: &mut usize,
-        mut retire: impl FnMut(V),
-    ) -> bool {
-        while let Some((_, value)) = self.next(map, budget) {
-            retire(value);
-        }
-        map.is_empty()
     }
 }
 

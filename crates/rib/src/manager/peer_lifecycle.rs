@@ -669,7 +669,14 @@ impl RibManager {
         self.retire_displaced_policy_writer(peer);
         self.live_sessions.remove(&peer);
         self.retention_owner.remove(&peer);
-        self.clear_policy_filtered_routes_for_peer(peer);
+        let mut private = super::private_departure::PrivateTables::default();
+        if pace_departure {
+            if let Some(history) = self.policy_filtered_routes.remove(&peer) {
+                private.add_denials(history);
+            }
+        } else {
+            self.clear_policy_filtered_routes_for_peer(peer);
+        }
         let successor = self.label_successor(peer);
         if self.gr_peers.remove(&peer).is_some() {
             self.gr_stale_deadlines.remove(&peer);
@@ -705,9 +712,24 @@ impl RibManager {
             self.publish_gr_stale_routes(successor);
         }
 
+        let had_input = self.ribs.contains_key(&peer);
         self.clear_peer_adj_rib_in_inner(peer, successor, pace_departure);
-
-        self.clear_outbound_peer_state(peer);
+        self.clear_outbound_peer_state_inner(peer, pace_departure.then_some(&mut private));
+        if pace_departure {
+            // Reselection may have evaluated this target again before deregistration.
+            if let Some(history) = self.policy_filtered_routes.remove(&peer) {
+                private.add_denials(history);
+            }
+            self.attach_private_departure(peer, private, had_input);
+            if had_input
+                && self
+                    .source_departure
+                    .as_ref()
+                    .is_none_or(|work| work.source != peer)
+            {
+                super::slice_timing::source_departure_finished(peer);
+            }
+        }
         self.peer_asn.remove(&peer);
         self.set_peer_group(peer, None);
         self.peer_bgp_id.remove(&peer);
@@ -1043,14 +1065,6 @@ impl RibManager {
                 }
             });
         });
-        if pace_departure
-            && self
-                .source_departure
-                .as_ref()
-                .is_none_or(|work| work.source != peer)
-        {
-            super::slice_timing::source_departure_finished(peer);
-        }
     }
 
     /// Reclaim dead interned sets after the peer's last export stage retires.
@@ -1998,11 +2012,19 @@ impl RibManager {
     /// (`peer_asn`/`peer_group`/`peer_bgp_id`) and the retained route-source
     /// classification (`peer_is_rr_client`) stay out: GR keeps them for stale
     /// routes and the returning peer; terminal `PeerDown` removes them.
+    pub(super) fn clear_outbound_peer_state(&mut self, peer: PeerId) {
+        self.clear_outbound_peer_state_inner(peer, None);
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "outbound teardown keeps per-registration cleanup and detached table retirement in their existing ownership order"
     )]
-    pub(super) fn clear_outbound_peer_state(&mut self, peer: PeerId) {
+    fn clear_outbound_peer_state_inner(
+        &mut self,
+        peer: PeerId,
+        mut private: Option<&mut super::private_departure::PrivateTables>,
+    ) {
         self.abort_initial_member_replay(peer);
         self.forget_peer_frozen_group_locals(peer);
         // A superseded handle's outbound series under the shared label are
@@ -2044,44 +2066,48 @@ impl RibManager {
             if !rib.is_empty_all_families() {
                 self.advance_advertised_pages();
             }
-            #[cfg(feature = "bench-internals")]
-            let retirement = super::bench_support::retirement_begin(|| {
-                (
-                    rib.len()
-                        + rib.vpn_len()
-                        + rib.evpn_len()
-                        + rib.flowspec_len()
-                        + rib.bgpls_len()
-                        + rib.labeled_len()
-                        + rib.rtc_len(),
-                    0,
-                )
-            });
-            // No policy transition is pending: ingest owner (with the
-            // executor handoff).
-            self.with_ingest_readiness(|manager| {
-                #[cfg(test)]
-                let observer = manager.replacement_readiness_test_hook.clone();
-                #[cfg(test)]
-                if let Some(observer) = &observer {
-                    observer("peer_adj_out_retirement_before");
-                }
-                rib.retire_with(&mut crate::adj_rib_out::ClassifiedCheckpoint(|progress| {
-                    super::replacement_readiness_cleanup_checkpoint(
-                        &manager.replacement_readiness,
-                        "peer_adj_out_retirement",
-                        progress,
-                    );
-                }));
-                drop(rib);
+            if let Some(tables) = private.as_deref_mut() {
+                tables.add_outbound(rib);
+            } else {
                 #[cfg(feature = "bench-internals")]
-                super::bench_support::retirement_end(2, retirement);
-                #[cfg(test)]
-                if let Some(observer) = &observer {
-                    observer("peer_adj_out_retirement_after");
-                }
-                manager.replacement_checkpoint(true);
-            });
+                let retirement = super::bench_support::retirement_begin(|| {
+                    (
+                        rib.len()
+                            + rib.vpn_len()
+                            + rib.evpn_len()
+                            + rib.flowspec_len()
+                            + rib.bgpls_len()
+                            + rib.labeled_len()
+                            + rib.rtc_len(),
+                        0,
+                    )
+                });
+                // No policy transition is pending: ingest owner (with the
+                // executor handoff).
+                self.with_ingest_readiness(|manager| {
+                    #[cfg(test)]
+                    let observer = manager.replacement_readiness_test_hook.clone();
+                    #[cfg(test)]
+                    if let Some(observer) = &observer {
+                        observer("peer_adj_out_retirement_before");
+                    }
+                    rib.retire_with(&mut crate::adj_rib_out::ClassifiedCheckpoint(|progress| {
+                        super::replacement_readiness_cleanup_checkpoint(
+                            &manager.replacement_readiness,
+                            "peer_adj_out_retirement",
+                            progress,
+                        );
+                    }));
+                    drop(rib);
+                    #[cfg(feature = "bench-internals")]
+                    super::bench_support::retirement_end(2, retirement);
+                    #[cfg(test)]
+                    if let Some(observer) = &observer {
+                        observer("peer_adj_out_retirement_after");
+                    }
+                    manager.replacement_checkpoint(true);
+                });
+            }
         }
         // The gauge reports the size of the table removed on the line
         // above, so it is zeroed here rather than at the `PeerDown` call
@@ -2215,35 +2241,41 @@ impl RibManager {
         // back.
         self.export_policy_counters.remove(&peer);
         if let Some(mut baseline) = self.pending_regroup_baseline.remove(&peer) {
-            #[cfg(feature = "bench-internals")]
-            let retirement = super::bench_support::retirement_begin(|| {
-                (baseline.unicast.len() + baseline.vpn.len(), 0)
-            });
-            // No policy transition is pending: ingest owner (with the
-            // executor handoff).
-            self.with_ingest_readiness(|manager| {
-                #[cfg(test)]
-                let observer = manager.replacement_readiness_test_hook.clone();
-                #[cfg(test)]
-                if let Some(observer) = &observer {
-                    observer("peer_regroup_retirement_before");
-                }
-                baseline.retire_with(&mut crate::adj_rib_out::ClassifiedCheckpoint(|progress| {
-                    super::replacement_readiness_cleanup_checkpoint(
-                        &manager.replacement_readiness,
-                        "peer_regroup_retirement",
-                        progress,
-                    );
-                }));
-                drop(baseline);
+            if let Some(tables) = private {
+                tables.add_baseline(baseline);
+            } else {
                 #[cfg(feature = "bench-internals")]
-                super::bench_support::retirement_end(3, retirement);
-                #[cfg(test)]
-                if let Some(observer) = &observer {
-                    observer("peer_regroup_retirement_after");
-                }
-                manager.replacement_checkpoint(true);
-            });
+                let retirement = super::bench_support::retirement_begin(|| {
+                    (baseline.unicast.len() + baseline.vpn.len(), 0)
+                });
+                // No policy transition is pending: ingest owner (with the
+                // executor handoff).
+                self.with_ingest_readiness(|manager| {
+                    #[cfg(test)]
+                    let observer = manager.replacement_readiness_test_hook.clone();
+                    #[cfg(test)]
+                    if let Some(observer) = &observer {
+                        observer("peer_regroup_retirement_before");
+                    }
+                    baseline.retire_with(&mut crate::adj_rib_out::ClassifiedCheckpoint(
+                        |progress| {
+                            super::replacement_readiness_cleanup_checkpoint(
+                                &manager.replacement_readiness,
+                                "peer_regroup_retirement",
+                                progress,
+                            );
+                        },
+                    ));
+                    drop(baseline);
+                    #[cfg(feature = "bench-internals")]
+                    super::bench_support::retirement_end(3, retirement);
+                    #[cfg(test)]
+                    if let Some(observer) = &observer {
+                        observer("peer_regroup_retirement_after");
+                    }
+                    manager.replacement_checkpoint(true);
+                });
+            }
         }
         self.pending_extra_withdraws.remove(&peer);
         // The last member's leave retires the group table, so it takes the

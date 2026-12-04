@@ -628,6 +628,19 @@ class PairedCells(unittest.TestCase):
                 self.assertEqual(row["on"]["departure_input_pages"], None if on_pages == "missing" else on_pages)
                 self.assertEqual(row["off"]["departure_input_pages"], off_pages)
 
+    def test_private_departure_pages_are_reported_without_gating(self):
+        for pages in (5, 0, None, "missing"):
+            with self.subTest(pages=pages):
+                self.windows[-1].pop("departure_private_pages", None)
+                if pages != "missing":
+                    self.windows[-1]["departure_private_pages"] = pages
+                self.write(self.on, True)
+                result = self.result()
+                row = result["windows"]["departure"]
+                self.assertEqual((result["verdict"], row["path_verdict"]), ("PASS", "PASS"))
+                self.assertEqual(row["on"]["departure_private_pages"], None if pages == "missing" else pages)
+                self.assertIsNone(row["off"]["departure_private_pages"])
+
     def test_source_zero_assignment_matches_provenance_and_actual_shape(self):
         for cell in (self.on, self.off):
             path = cell / "provenance.json"

@@ -1,6 +1,8 @@
 //! Source loss through the actor FIFO, including its actual executor poll boundaries.
 
 mod eligibility;
+mod private_retirement;
+mod private_retirement_work;
 
 use std::cell::Cell;
 use std::future::{Future, poll_fn};
@@ -2112,7 +2114,7 @@ fn forced_private_receiver_is_not_rebuilt_inside_a_departure_page() {
 }
 
 #[test]
-fn a_teardown_during_a_live_departure_stays_synchronous() {
+fn a_teardown_during_a_live_departure_selects_and_delivers_synchronously() {
     let (mut manager, _receivers) = private_receivers_with_unrelated_table();
     manager.handle_update(down(SOURCE));
     assert!(manager.source_departure.is_some());

@@ -765,6 +765,9 @@ fn policy_rejection_history_peer_down_services_interior_readiness() {
             peer: target(0),
             session_id: 0,
         });
+        while manager.source_departure.is_some() {
+            manager.advance_source_departure();
+        }
     });
     assert!(
         visits.get(HISTORY_CLEANUP).copied().unwrap_or_default() > 1,

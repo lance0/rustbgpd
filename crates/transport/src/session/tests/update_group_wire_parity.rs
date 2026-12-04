@@ -333,6 +333,38 @@ struct Receiver {
     _commands: mpsc::Sender<PeerCommand>,
 }
 
+impl Receiver {
+    async fn collect_wire(&mut self) -> Vec<Vec<u8>> {
+        let mut sentinel = empty_outbound_update();
+        sentinel.exact_export_snapshot = Some(self.session.publish_export_profile());
+        sentinel.announce = vec![make_sourced_route(
+            A,
+            Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 128), 25),
+            64_999,
+        )]
+        .into();
+        sentinel.next_hop_override = vec![None].into();
+        self.session.test_drain_outbound(sentinel).await;
+        let mut updates = Vec::new();
+        loop {
+            let frame = tokio::time::timeout(
+                Duration::from_secs(5),
+                read_single_raw_bgp_message(&mut self.wire),
+            )
+            .await
+            .expect("wire read timed out");
+            if frame[18] != 2 {
+                continue;
+            }
+            if frame.ends_with(&[25, 192, 0, 2, 128]) {
+                break;
+            }
+            updates.push(frame);
+        }
+        updates
+    }
+}
+
 /// One real RIB manager plus real receiver sessions.
 struct Run {
     private: bool,
@@ -408,6 +440,18 @@ impl Run {
     }
 
     async fn establish(&mut self, addr: Ipv4Addr, config: TransportConfig, policy: PolicyChain) {
+        self.establish_session(addr, config, policy, SessionIdentity::default())
+            .await;
+        self.settle().await;
+    }
+
+    async fn establish_session(
+        &mut self,
+        addr: Ipv4Addr,
+        config: TransportConfig,
+        policy: PolicyChain,
+        identity: SessionIdentity,
+    ) {
         let remote_asn = config.peer.remote_asn;
         let mut capabilities: Vec<_> = config
             .peer
@@ -417,7 +461,7 @@ impl Run {
             .collect();
         capabilities.push(Capability::FourOctetAs { asn: remote_asn });
         let (commands, cmd_rx) = mpsc::channel(8);
-        let mut session = PeerSession::new(
+        let mut session = PeerSession::new_with_identity_and_lifecycle(
             config,
             self.metrics.clone(),
             cmd_rx,
@@ -427,7 +471,10 @@ impl Run {
             None,
             None,
             None,
+            None,
+            None,
             false,
+            identity,
         );
         let (client, wire) = connected_stream_pair().await;
         session.test_install_stream(client);
@@ -449,7 +496,6 @@ impl Run {
             wire,
             _commands: commands,
         });
-        self.settle().await;
     }
 
     async fn send(&mut self, update: RibUpdate) {
@@ -528,32 +574,7 @@ impl Run {
     async fn finish(mut self) -> RunOutput {
         let mut frames = BTreeMap::new();
         for receiver in &mut self.receivers {
-            let mut sentinel = empty_outbound_update();
-            sentinel.exact_export_snapshot = Some(receiver.session.publish_export_profile());
-            sentinel.announce = vec![make_sourced_route(
-                A,
-                Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 128), 25),
-                64_999,
-            )]
-            .into();
-            sentinel.next_hop_override = vec![None].into();
-            receiver.session.test_drain_outbound(sentinel).await;
-            let mut updates = Vec::new();
-            loop {
-                let frame = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    read_single_raw_bgp_message(&mut receiver.wire),
-                )
-                .await
-                .expect("wire read timed out");
-                if frame[18] != 2 {
-                    continue;
-                }
-                if frame.ends_with(&[25, 192, 0, 2, 128]) {
-                    break;
-                }
-                updates.push(frame);
-            }
+            let updates = receiver.collect_wire().await;
             frames.insert(receiver.addr, updates);
         }
         self.manager.expect("running RIB").abort();
@@ -1012,5 +1033,6 @@ async fn wire_parity_trace_detects_attribute_and_eor_perturbations() {
 }
 
 mod initial_replay;
+mod private_departure;
 mod release_window;
 mod retirement_intake;
