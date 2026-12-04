@@ -689,9 +689,11 @@ The verdict pass costs O(rules × RS ASNs + named pairs), the copies cost
 O(tagged rows × RS ASNs), and each named member's private rows cost what its
 rules cover; those rows are rewritten one slice per probe stride, as is
 the plan of which rules name the member. Each rule's verdicts toward the
-targets it names come from one pass over its communities, and the rule
-index reserves its row bound before the walk, so it never rehashes inside
-a stride. None of
+targets it names come from one pass over its communities. The rule index
+reserves its row bound before the walk, and each RS ASN's target index
+reserves the rules' total control-community count, so neither rehashes
+inside a stride. A fallback after the copies exist releases them and any
+private rows a route per checkpoint. None of
 these grows with members that no rule names. Member install still visits
 every announce-to-none key once per rs-control member to seed its count
 correction. The commit stride charges each member that visit, so a stride
