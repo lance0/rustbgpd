@@ -20,6 +20,8 @@ async fn send_route_update_emits_vpn_reach_and_unreach() {
     let route = make_vpn_rib_route(4093);
     let key = route.key();
     session.send_route_update(OutboundRouteUpdate {
+        announce_rules: Arc::default(),
+        announce_rule_exclusion: None,
         credit: None,
         latch: None,
         shared_withdraw: SharedWithdrawals::default(),
@@ -75,6 +77,8 @@ async fn send_route_update_emits_vpn_reach_and_unreach() {
         "RD + MPLS label stack must round-trip verbatim"
     );
     session.send_route_update(OutboundRouteUpdate {
+        announce_rules: Arc::default(),
+        announce_rule_exclusion: None,
         credit: None,
         latch: None,
         shared_withdraw: SharedWithdrawals::default(),
@@ -174,6 +178,8 @@ async fn send_route_update_emits_vpn_add_path_reach_and_unreach() {
         "announcement must carry the outbound path ID"
     );
     session.send_route_update(OutboundRouteUpdate {
+        announce_rules: Arc::default(),
+        announce_rule_exclusion: None,
         credit: None,
         latch: None,
         shared_withdraw: SharedWithdrawals::default(),

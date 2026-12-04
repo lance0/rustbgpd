@@ -659,6 +659,38 @@ them would need a paged proof of both the group sets and each member's
 history, with entries for denied-only changes in the change log, and a
 recovery that also completes in pages under sustained churn.
 
+**Amended:** 2026-12-04 — a changed key that carries an RFC 7947 control
+community for one of the cohort's RS ASNs no longer sends the whole cohort to
+the authoritative path. Such a key's verdicts toward each member depend only on
+its SOURCE control communities, the RS ASN and the member's ASN, and an export
+policy reload does not change the source route. The inventory walk, the
+prestaged walk and the fenced re-check of logged keys therefore intern each
+distinct control set, projected onto the cohort's RS ASNs, as a rule. Each
+announcement row carries its rule id (`0` for no control community). A key
+whose two generations hold different control sets hands the cohort off as
+`clean_transition/rs_control_changed` before anything is sent. Both groups stage
+from the same Loc-RIB route, so this is a defensive check.
+
+After the inventory, one paced phase takes every rule's verdict toward members
+that the rule does not name, once per RS ASN. It also indexes the ASNs each
+rule names and rewrites the tagged rows into one copy per RS ASN, with control
+communities scrubbed and the shared prepend applied. That copy is built in
+1,024-row slices. Each rs-control member then takes three envelopes: the raw
+rows minus every tagged row, its RS ASN's copy minus the rules that suppress
+it, and a private envelope for rules naming it with their own prepend count.
+Members that no rule names share one exclusion `Arc`. A named member gets its
+own copy. Members with control off take the raw rows. Transport reads only
+the rule id of each row and the member's exclusion. The RIB remains the only
+evaluator. The shared encoder groups rows by source and rule and skips chunks
+of excluded rules.
+
+The verdict pass costs O(rules × RS ASNs + named pairs), the copies cost
+O(tagged rows × RS ASNs), and each named member's private rows cost what its
+rules cover. None of these grows with members that no rule names. Member
+install still visits every announce-to-none key once per rs-control member to
+seed its count correction. That is unchanged by this amendment. The
+authoritative batch still refuses a tagged cohort.
+
 ## Context
 
 A live policy reload can move hundreds of route-reflector or route-server

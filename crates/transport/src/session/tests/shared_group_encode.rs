@@ -36,6 +36,7 @@ fn shared_unicast_otc_gate_falls_back_only_for_blocked_roles() {
                 &mut super::export::PreparedAttrCache::default(),
                 std::slice::from_ref(&route),
                 &[None],
+                &[],
                 &[0],
             );
             if tagged && blocks_tagged {
@@ -109,6 +110,7 @@ fn shared_query_update(
         &mut super::export::PreparedAttrCache::default(),
         announce,
         &vec![None; announce.len()],
+        &[],
         &(0..announce.len()).collect::<Vec<_>>(),
     )
     .expect("control inventory encodes");
@@ -1850,6 +1852,7 @@ async fn shared_group_encode_midstream_failure_falls_back_without_skips() {
         &mut cache,
         &announce[..1],
         &[None],
+        &[],
         &[0],
     )
     .expect("head slice encodes");
@@ -2314,6 +2317,7 @@ async fn shared_group_consumer_streams_concurrently_with_live_encoder() {
         &mut cache,
         &announce,
         &[None, None],
+        &[],
         &[0],
     )
     .unwrap();
@@ -2322,6 +2326,7 @@ async fn shared_group_consumer_streams_concurrently_with_live_encoder() {
         &mut cache,
         &announce,
         &[None, None],
+        &[],
         &[1],
     )
     .unwrap();
@@ -2790,6 +2795,7 @@ async fn shared_group_mixed_pass_failure_resumes_at_announcements() {
         &mut super::export::PreparedAttrCache::default(),
         &announce,
         &[None, None, None],
+        &[],
         &[1],
     )
     .expect("head slice encodes");

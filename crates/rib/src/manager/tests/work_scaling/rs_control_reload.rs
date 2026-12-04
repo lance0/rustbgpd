@@ -1,16 +1,61 @@
 //! An export-policy reload of a grouped `rs_control_communities` cohort,
 //! driven the peer manager's way: offer the clean cohort transition, and on
 //! a fallback apply the cohort authoritatively, then walk any members the
-//! batch hands back with paced commands. One variant has no RFC 7947 control
-//! community in the table; the other tags ONE changed route
-//! `RS:0:<member 0's ASN>`.
+//! batch hands back with paced commands. The changed rows carry RFC 7947
+//! control communities in several shares and forms.
 use super::*;
 use crate::manager::distribution::CleanPolicyTransitionAdvance;
+use crate::manager::distribution::rs_control::{apply_rs_control_egress, rs_control_verdict};
 use crate::update::{ExportPolicyCohortOutcome, PeerExportPolicyReplacement};
+use rustbgpd_wire::LargeCommunity;
 
 const OLD: u32 = 0xFC00_0001;
 const NEW: u32 = 0xFC00_0011;
-const ROWS: usize = 1_024;
+/// Members whose ASNs the control communities name; present at both sizes.
+const NAMED: usize = 8;
+
+/// Which changed rows carry a control community.
+#[derive(Clone, Copy, Debug)]
+enum Tags {
+    None,
+    /// Row 0 only: `RS:0:<member 0>`.
+    One,
+    /// `percent` of the rows, cycling through the control forms.
+    Share(usize),
+    /// Every row its own control set, naming an ASN no member has.
+    Distinct,
+}
+
+fn large(local_data1: u32, local_data2: u32) -> LargeCommunity {
+    LargeCommunity {
+        global_admin: RS_AS,
+        local_data1,
+        local_data2,
+    }
+}
+
+/// Row `row`'s control communities: `0:X`, `RS:0:X`, `RS:0:0` with
+/// `RS:1:X`, a generic and a target prepend, and the bare `RS:X` form, with
+/// `X` one of the first [`NAMED`] members.
+fn control(tags: Tags, row: usize) -> (Vec<u32>, Vec<LargeCommunity>) {
+    let target = 65_100 + u32::try_from(row % NAMED).unwrap();
+    match tags {
+        Tags::One if row == 0 => (vec![], vec![large(0, 65_100)]),
+        Tags::Share(percent) if row % 100 < percent => match row % 6 {
+            0 => (vec![target], vec![]),
+            1 => (vec![], vec![large(0, target)]),
+            2 => (vec![], vec![large(0, 0), large(1, target)]),
+            3 => (vec![], vec![large(101, 0)]),
+            4 => (vec![], vec![large(101, 0), large(103, target)]),
+            _ => (vec![(RS_AS << 16) | target], vec![]),
+        },
+        Tags::Distinct => (
+            vec![],
+            vec![large(0, 1_000_000 + u32::try_from(row).unwrap())],
+        ),
+        Tags::None | Tags::One | Tags::Share(_) => (vec![], vec![]),
+    }
+}
 
 /// Totals across every turn of the reload.
 #[derive(Debug, Default)]
@@ -21,6 +66,8 @@ struct Reload {
     paced_commands: usize,
     longest: usize,
     total: Work,
+    /// Each member's export-policy permit and deny counters after the reload.
+    counters: Vec<(u64, u64)>,
 }
 
 impl Reload {
@@ -32,49 +79,98 @@ impl Reload {
     }
 }
 
+/// Per member, the routes it would put on the wire tagged `tag`: the
+/// transport's source and rule filters applied, the last copy of a key wins.
+fn wire_per_member(
+    receivers: &mut [mpsc::Receiver<OutboundRouteUpdate>],
+    tag: u32,
+) -> Vec<HashMap<Prefix, Route>> {
+    receivers
+        .iter_mut()
+        .map(|receiver| {
+            let mut routes = HashMap::new();
+            while let Ok(update) = receiver.try_recv() {
+                for (index, route) in update.announce.iter().enumerate() {
+                    if update.announces(index) && route.communities().contains(&tag) {
+                        routes.insert(route.prefix, route.clone());
+                    }
+                }
+            }
+            routes
+        })
+        .collect()
+}
+
+fn rs_control_reload(size: usize, rows: usize, tags: Tags) -> Reload {
+    reload_cohort(size, rows, tags, false)
+}
+
+/// [`rs_control_reload`], or with `authoritative` the peer manager's
+/// fallback alone: the authoritative batch and the paced walk.
 #[expect(
     clippy::too_many_lines,
     reason = "one fixture drives the clean offer, the authoritative batch and the paced walk the peer manager's way, pinning the wire"
 )]
-fn rs_control_reload(size: usize, tagged: bool) -> Reload {
+fn reload_cohort(size: usize, rows: usize, tags: Tags, authoritative: bool) -> Reload {
     let (_tx, mut manager) = manager();
     manager.paced_elapsed_for_test = Some(Duration::ZERO);
     let old = super::super::update_groups::community_chain(OLD);
     let new = super::super::update_groups::community_chain(NEW);
     let mut receivers = members(&mut manager, size, true, Some(&old));
+    // One member with control off rides the same group untouched.
+    let control_off = size;
+    let (off_rx, _) = join(&mut manager, control_off, false, Some(old.clone()));
+    receivers.push(off_rx);
     let group = manager.grouped_member_of(member(0));
     assert!(
-        group.is_some() && (0..size).all(|index| manager.grouped_member_of(member(index)) == group),
+        group.is_some()
+            && (0..=size).all(|index| manager.grouped_member_of(member(index)) == group),
         "size {size}: one update group"
     );
-    let mut update = routes_from(external(), 0, 1, ROWS);
-    if tagged {
-        let RibUpdate::RoutesReceived { announced, .. } = &mut update else {
-            unreachable!()
-        };
-        // "Do not announce to member 0" (RFC 7947 large-community form).
-        AttrSet::edit(&mut announced[0].attributes, |attrs| {
-            attrs.push(PathAttribute::LargeCommunities(vec![
-                rustbgpd_wire::LargeCommunity {
-                    global_admin: RS_AS,
-                    local_data1: 0,
-                    local_data2: 65_100,
-                },
-            ]));
+    let mut update = routes_from(external(), 0, 1, rows);
+    let RibUpdate::RoutesReceived { announced, .. } = &mut update else {
+        unreachable!()
+    };
+    let mut controls = HashMap::new();
+    for (row, route) in announced.iter_mut().enumerate() {
+        let (communities, large_communities) = control(tags, row);
+        AttrSet::edit(&mut route.attributes, |attrs| {
+            if !communities.is_empty() {
+                attrs.push(PathAttribute::Communities(communities.clone()));
+            }
+            if !large_communities.is_empty() {
+                attrs.push(PathAttribute::LargeCommunities(large_communities.clone()));
+            }
         });
+        controls.insert(route.prefix, (communities, large_communities));
     }
     manager.handle_update(update);
     drain_route_chunks(&mut manager);
-    let expected: Vec<usize> = (0..size)
-        .map(|index| ROWS - usize::from(tagged && index == 0))
+    // Every member is owed the rows its control verdict does not suppress.
+    let expected: Vec<usize> = (0..=size)
+        .map(|index| {
+            controls
+                .values()
+                .filter(|(communities, large_communities)| {
+                    index == control_off
+                        || !rs_control_verdict(
+                            communities,
+                            large_communities,
+                            RS_AS,
+                            65_100 + u32::try_from(index).unwrap(),
+                        )
+                        .0
+                })
+                .count()
+        })
         .collect();
     assert_eq!(
         tagged_per_member(&mut receivers, |_| OLD),
         expected,
-        "size {size} tagged {tagged}: initial tables"
+        "size {size} {tags:?}: initial tables"
     );
 
-    let all: Vec<PeerId> = (0..size).map(member).collect();
+    let all: Vec<PeerId> = (0..=size).map(member).collect();
     let replacements = |peers: &[PeerId]| {
         peers
             .iter()
@@ -92,13 +188,19 @@ fn rs_control_reload(size: usize, tagged: bool) -> Reload {
 
     // The clean cohort transition, one poll per turn as the run loop drives it.
     let (reply, mut response) = oneshot::channel();
-    reload.turn(checkpoints_in(|| {
-        manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
-            preparation: None,
-            replacements: replacements(&all),
-            reply,
-        });
-    }));
+    if authoritative {
+        let _ = reply.send(Ok(
+            ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+        ));
+    } else {
+        reload.turn(checkpoints_in(|| {
+            manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+                preparation: None,
+                replacements: replacements(&all),
+                reply,
+            });
+        }));
+    }
     while let Some(pending) = manager.pending_clean_policy_transition.take() {
         reload.turn(checkpoints_in(|| {
             match manager.advance_clean_policy_transition(pending) {
@@ -162,89 +264,138 @@ fn rs_control_reload(size: usize, tagged: bool) -> Reload {
         - shared_before;
     assert!(
         manager.dirty_peers.is_empty(),
-        "size {size} tagged {tagged}: members left dirty"
+        "size {size} {tags:?}: members left dirty"
     );
-    // Pin the wire: every member ends with its eligible rows under NEW.
-    assert_eq!(
-        tagged_per_member(&mut receivers, |_| NEW),
-        expected,
-        "size {size} tagged {tagged}: re-exported tables"
-    );
+    // Pin the wire: every member ends with exactly its eligible rows under
+    // NEW, each the post-policy route rewritten for that member: control
+    // communities scrubbed and its own prepend count applied. The member
+    // with control off gets the post-policy route unchanged.
+    reload.counters = all
+        .iter()
+        .map(|peer| {
+            let stats = manager.export_policy_counters[peer].snapshot();
+            (
+                stats.export_policy_routes_permitted,
+                stats.export_policy_routes_denied,
+            )
+        })
+        .collect();
+    let wire = wire_per_member(&mut receivers, NEW);
+    let destination = &manager.group_ribs[&manager.grouped_member_of(member(0)).unwrap()];
+    for (index, routes) in wire.iter().enumerate() {
+        assert_eq!(
+            routes.len(),
+            expected[index],
+            "size {size} {tags:?} member {index}"
+        );
+        let asn = 65_100 + u32::try_from(index).unwrap();
+        for (prefix, route) in routes {
+            let (communities, large_communities) = &controls[prefix];
+            let mut want = destination.table.get(prefix, 0).unwrap().clone();
+            if index != control_off {
+                let (suppressed, prepend) =
+                    rs_control_verdict(communities, large_communities, RS_AS, asn);
+                assert!(!suppressed, "member {index} got suppressed {prefix:?}");
+                apply_rs_control_egress(&mut want, RS_AS, prepend);
+            }
+            assert_eq!(
+                route.attributes, want.attributes,
+                "size {size} {tags:?} member {index} {prefix:?}"
+            );
+        }
+    }
     reload
 }
 
-/// Pins current behavior, not the goal. Untagged, the cohort commits on the
-/// clean transition and the reload's work is flat in members. One changed
-/// route tagged for one member makes the clean inventory degrade and the
-/// authoritative batch refuse its shared cohort, so EVERY member takes the
-/// paced per-member walk and resyncs the whole table: the walk's baseline
-/// counts members x rows, and the reload's total grows with the members.
-/// When the shared paths carry tagged keys (per-member eligibility already
-/// comes from the export kernel), flip the tagged assertions to match the
-/// untagged ones.
+fn summary(reload: &Reload) -> String {
+    format!(
+        "clean={:?} shared={} residual={} paced_commands={} total={} longest={} \
+         fallback_baseline={}",
+        reload.clean,
+        reload.shared_members,
+        reload.residual_members,
+        reload.paced_commands,
+        reload.total[ALL],
+        reload.longest,
+        reload.total.get("fallback_baseline").copied().unwrap_or(0),
+    )
+}
+
+/// A changed row's RFC 7947 control set no longer sends the cohort to the
+/// per-member walk: the clean transition commits under rule classes, and
+/// the reload's work stays flat in members (within 1.10x from 8 to 32) at
+/// every tagged share, while each member's wire matches its own verdict.
 #[test]
-fn rs_control_reload_one_tagged_route_walks_every_member() {
-    let run = |tagged| {
-        (
-            rs_control_reload(SMALL, tagged),
-            rs_control_reload(LARGE, tagged),
-        )
-    };
-    let summary = |reload: &Reload| {
-        format!(
-            "clean={:?} shared={} residual={} paced_commands={} total={} longest={} \
-             fallback_baseline={}",
-            reload.clean,
-            reload.shared_members,
-            reload.residual_members,
-            reload.paced_commands,
-            reload.total[ALL],
-            reload.longest,
-            reload.total.get("fallback_baseline").copied().unwrap_or(0),
-        )
-    };
-    let untagged = run(false);
-    let tagged = run(true);
-    for (name, (small, large)) in [("untagged", &untagged), ("tagged", &tagged)] {
-        eprintln!("{name} K={SMALL}: {}", summary(small));
-        eprintln!("{name} K={LARGE}: {}", summary(large));
+fn rs_control_reload_tagged_rows_ride_the_clean_transition() {
+    let mut runs = Vec::new();
+    for rows in [1_024, 4_096] {
+        for tags in [Tags::None, Tags::One, Tags::Share(10), Tags::Share(70)] {
+            let small = rs_control_reload(SMALL, rows, tags);
+            let large = rs_control_reload(LARGE, rows, tags);
+            eprintln!("rows={rows} {tags:?} K={SMALL}: {}", summary(&small));
+            eprintln!("rows={rows} {tags:?} K={LARGE}: {}", summary(&large));
+            runs.push((rows, tags, small, large));
+        }
     }
-
-    for (size, reload) in [(SMALL, &untagged.0), (LARGE, &untagged.1)] {
-        assert_eq!(
-            reload.clean,
-            Some(ExportPolicyCohortOutcome::Committed),
-            "untagged K={size}: {}",
-            summary(reload)
+    for (rows, tags, small, large) in &runs {
+        for (size, reload) in [(SMALL, small), (LARGE, large)] {
+            assert_eq!(
+                reload.clean,
+                Some(ExportPolicyCohortOutcome::Committed),
+                "rows={rows} {tags:?} K={size}: {}",
+                summary(reload)
+            );
+            assert_eq!(reload.residual_members, 0);
+            assert!(!reload.total.contains_key("fallback_baseline"));
+        }
+        assert!(
+            large.total[ALL] * 10 < small.total[ALL] * 11,
+            "rows={rows} {tags:?}: the reload's work grew with the members: {} -> {}",
+            small.total[ALL],
+            large.total[ALL]
         );
-        assert_eq!(reload.residual_members, 0);
-        assert!(!reload.total.contains_key("fallback_baseline"));
+    }
+}
+
+/// Every row its own control set: 32,768 rule classes, each verdict taken
+/// once for the RS ASN, still flat in members.
+#[test]
+fn rs_control_reload_distinct_control_sets_stay_flat() {
+    const ROWS: usize = 32_768;
+    let small = rs_control_reload(SMALL, ROWS, Tags::Distinct);
+    let large = rs_control_reload(LARGE, ROWS, Tags::Distinct);
+    eprintln!("distinct K={SMALL}: {}", summary(&small));
+    eprintln!("distinct K={LARGE}: {}", summary(&large));
+    for reload in [&small, &large] {
+        assert_eq!(reload.clean, Some(ExportPolicyCohortOutcome::Committed));
     }
     assert!(
-        untagged.1.total[ALL] < untagged.0.total[ALL] * 11 / 10,
-        "untagged: the reload's work grew with the members"
+        large.total[ALL] * 10 < small.total[ALL] * 11,
+        "distinct: {} -> {}",
+        small.total[ALL],
+        large.total[ALL]
     );
+}
 
-    for (size, reload) in [(SMALL, &tagged.0), (LARGE, &tagged.1)] {
+/// The clean transition counts each member's export-policy permits as the
+/// authoritative per-peer apply does: policy permits a control-suppressed
+/// row before RFC 7947 suppresses it, so the counts stay uniform.
+#[test]
+fn rs_control_reload_counts_match_the_authoritative_apply() {
+    for tags in [Tags::One, Tags::Share(70)] {
+        let clean = reload_cohort(SMALL, 1_024, tags, false);
+        let authoritative = reload_cohort(SMALL, 1_024, tags, true);
+        assert_eq!(clean.clean, Some(ExportPolicyCohortOutcome::Committed));
         assert_eq!(
-            reload.clean,
-            Some(ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply),
-            "tagged K={size}: {}",
-            summary(reload)
+            authoritative.clean,
+            Some(ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply)
         );
-        assert_eq!(reload.shared_members, 0, "tagged K={size}: shared cohort");
-        assert_eq!(
-            reload.residual_members, size,
-            "tagged K={size}: walked members"
+        assert!(
+            clean
+                .counters
+                .iter()
+                .all(|&(permitted, _)| permitted >= 2_048)
         );
-        assert_eq!(
-            reload.total["fallback_baseline"],
-            size * ROWS,
-            "tagged K={size}: each walked member baselines the whole table"
-        );
+        assert_eq!(clean.counters, authoritative.counters, "{tags:?}");
     }
-    assert!(
-        tagged.1.total[ALL] > tagged.0.total[ALL] * 3,
-        "tagged: the per-member walk no longer scales with the members"
-    );
 }

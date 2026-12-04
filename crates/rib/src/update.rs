@@ -1261,6 +1261,59 @@ impl std::ops::Deref for SharedWithdrawals {
     }
 }
 
+/// RFC 7947 control rule classes one member skips in a shared unicast
+/// announce payload ([`OutboundRouteUpdate::announce_rules`]).
+///
+/// The RIB interns each distinct set of route-server control communities on
+/// a shared clean policy transition as a rule id and decides, per member,
+/// which rules it must not receive from the shared rows. Rule `0` marks a
+/// row that carries no control community and is never excluded. Transport
+/// only reads the ids; it never evaluates control communities itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RuleExclusion {
+    every_rule: bool,
+    words: Vec<u64>,
+}
+
+impl RuleExclusion {
+    /// Excludes every nonzero rule: the member takes those rows elsewhere.
+    #[must_use]
+    pub fn every_rule() -> Self {
+        Self {
+            every_rule: true,
+            words: Vec::new(),
+        }
+    }
+
+    /// Whether rows of `rule` are skipped.
+    #[must_use]
+    #[inline]
+    pub fn excludes(&self, rule: u32) -> bool {
+        rule != 0
+            && (self.every_rule
+                || self
+                    .words
+                    .get(rule as usize / 64)
+                    .is_some_and(|word| word & (1 << (rule % 64)) != 0))
+    }
+
+    pub(crate) fn set(&mut self, rule: u32, excluded: bool) {
+        debug_assert!(rule != 0 && !self.every_rule);
+        let index = rule as usize / 64;
+        if self.words.len() <= index {
+            if !excluded {
+                return;
+            }
+            self.words.resize(index + 1, 0);
+        }
+        if excluded {
+            self.words[index] |= 1 << (rule % 64);
+        } else {
+            self.words[index] &= !(1 << (rule % 64));
+        }
+    }
+}
+
 /// Routes to be sent outbound to a peer.
 #[derive(Default)]
 pub struct OutboundRouteUpdate {
@@ -1273,6 +1326,12 @@ pub struct OutboundRouteUpdate {
     /// is exactly equivalent to materializing the member's split-horizon
     /// view.
     pub announce_source_exclusion: Option<PeerId>,
+    /// RFC 7947 control rule id of each `announce` row, parallel to it, on a
+    /// shared clean policy transition. Empty means every row is rule `0`.
+    pub announce_rules: Arc<Vec<u32>>,
+    /// The rules this member skips in `announce`, decided by the RIB. `None`
+    /// skips nothing.
+    pub announce_rule_exclusion: Option<Arc<RuleExclusion>>,
     /// Routes to announce to this peer. `Arc`-shared so an update-group
     /// fanout enqueues ONE staged announce vector to every in-sync
     /// member instead of cloning the `Route` shells per member
@@ -1370,6 +1429,25 @@ impl OutboundRouteUpdate {
     /// envelope's own.
     pub fn unicast_withdrawals(&self) -> impl Iterator<Item = &(Prefix, u32)> {
         self.shared_withdraw.iter().chain(&self.withdraw)
+    }
+
+    /// The control rule of `announce[index]`.
+    #[must_use]
+    #[inline]
+    pub fn announce_rule(&self, index: usize) -> u32 {
+        self.announce_rules.get(index).copied().unwrap_or(0)
+    }
+
+    /// Whether `announce[index]` reaches this member: neither its own source
+    /// (split horizon) nor a rule the RIB excluded for it.
+    #[must_use]
+    #[inline]
+    pub fn announces(&self, index: usize) -> bool {
+        self.announce_source_exclusion != Some(self.announce[index].peer)
+            && self
+                .announce_rule_exclusion
+                .as_deref()
+                .is_none_or(|exclusion| !exclusion.excludes(self.announce_rule(index)))
     }
 }
 

@@ -3535,7 +3535,7 @@ fn shared_unicast_form_frames<'r>(
     rows: &[usize],
 ) -> Vec<Bytes> {
     let actions: Vec<_> = table.iter().map(|row| row.1.clone()).collect();
-    shared_group::encode_shared_unicast_slice(profile, cache, routes, &actions, rows)
+    shared_group::encode_shared_unicast_slice(profile, cache, routes, &actions, &[], rows)
         .expect("shareable")
         .into_iter()
         .map(|chunk| chunk.bytes)

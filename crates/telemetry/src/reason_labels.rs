@@ -268,6 +268,9 @@ pub enum PacedFallbackCause {
     InventoryIncomplete,
     /// The fenced inventory failed its route or group checks.
     InventoryRejected,
+    /// A changed key's source RFC 7947 control communities differ between
+    /// the current and destination groups.
+    RsControlChanged,
     /// A dirty prestaged export proof could no longer certify the payload.
     DirtyProofRetired,
     /// An exact export probe or encoded length rejected a route.
@@ -280,7 +283,7 @@ pub enum PacedFallbackCause {
 
 impl PacedFallbackCause {
     /// Every bounded fallback cause.
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 37] = [
         Self::GroupChanged,
         Self::AlreadyDirty,
         Self::ScanRepairLimit,
@@ -313,6 +316,7 @@ impl PacedFallbackCause {
         Self::InventoryMissing,
         Self::InventoryIncomplete,
         Self::InventoryRejected,
+        Self::RsControlChanged,
         Self::DirtyProofRetired,
         Self::ExactExport,
         Self::SmallDeparture,
@@ -355,6 +359,7 @@ impl PacedFallbackCause {
             Self::InventoryMissing => "inventory_missing",
             Self::InventoryIncomplete => "inventory_incomplete",
             Self::InventoryRejected => "inventory_rejected",
+            Self::RsControlChanged => "rs_control_changed",
             Self::DirtyProofRetired => "dirty_proof_retired",
             Self::ExactExport => "exact_export",
             Self::SmallDeparture => "small_departure",

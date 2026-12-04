@@ -5302,17 +5302,17 @@ async fn clean_policy_transition_admits_rs_control_members_on_untagged_inventory
     handle.await.unwrap();
 }
 
-/// The tagged-inventory gate must consider the SOURCE routes: a policy
-/// that strips a "do not announce to PEER" community leaves the
-/// post-policy inventory clean while the member's verdict still
-/// diverges. The cohort must fall back to the authoritative per-peer
-/// path, and the suppressed member must never receive the route.
+/// The rule classes must consider the SOURCE routes: a policy that strips
+/// a "do not announce to PEER" community leaves the post-policy route clean
+/// while the member's verdict still diverges. The cohort commits on the
+/// shared transition, and the suppressed member must never receive the
+/// route: its rule exclusion drops the row.
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
     reason = "the tagged-source setup, fallback handoff, and per-member wire proofs form one scenario"
 )]
-async fn clean_policy_transition_tagged_source_keeps_rs_members_on_authoritative_path() {
+async fn clean_policy_transition_tagged_source_excludes_the_suppressed_rs_member() {
     const RS_AS: u32 = 64512;
     let deny_to_a = rustbgpd_wire::LargeCommunity {
         global_admin: RS_AS,
@@ -5419,23 +5419,24 @@ async fn clean_policy_transition_tagged_source_keeps_rs_members_on_authoritative
     let outcome = response.await.unwrap().unwrap();
     assert_eq!(
         outcome,
-        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
-        "a source-tagged inventory must keep rs members off the shared transition"
+        crate::update::ExportPolicyCohortOutcome::Committed,
+        "a source-tagged inventory rides the shared transition under its rule"
     );
-    apply_authoritative_policy_handoff(&tx, &peers, Some(next_policy.clone()), outcome).await;
 
     while let Ok(update) = receivers[0].try_recv().map(delivered) {
         assert!(
-            !update
-                .announce
-                .iter()
-                .any(|route| route.prefix == Prefix::V4(prefix)),
+            !(0..update.announce.len()).any(|index| update.announces(index)
+                && update.announce[index].prefix == Prefix::V4(prefix)),
             "the source-denied member must never receive the route through any transition path"
         );
     }
     let mut b_routes = Vec::new();
     while let Ok(update) = receivers[1].try_recv().map(delivered) {
-        b_routes.extend(update.announce.iter().cloned());
+        b_routes.extend(
+            (0..update.announce.len())
+                .filter(|&index| update.announces(index))
+                .map(|index| update.announce[index].clone()),
+        );
     }
     let reannounced = b_routes
         .iter()
@@ -5452,8 +5453,8 @@ async fn clean_policy_transition_tagged_source_keeps_rs_members_on_authoritative
         .unwrap();
     assert_eq!(
         stats_response.await.unwrap().0,
-        0,
-        "no shared plan may commit"
+        1,
+        "one shared plan commits"
     );
 
     drop(tx);
@@ -16736,16 +16737,26 @@ fn fixture_prefix(index: u8) -> Ipv4Prefix {
 }
 
 /// Inventory rows in key order, for comparison independent of walk order.
+type InventoryRow = (
+    Route,
+    Option<rustbgpd_policy::NextHopAction>,
+    Option<(Vec<u32>, Vec<rustbgpd_wire::LargeCommunity>)>,
+);
+
+/// Rows with their interned control sets: rule ids depend on visit order,
+/// the sets they name do not.
 fn sorted_inventory_rows(
     inventory: &super::super::update_groups::CleanPolicyTransitionInventory,
-) -> Vec<(Route, Option<rustbgpd_policy::NextHopAction>)> {
+) -> Vec<InventoryRow> {
     let mut rows = inventory
         .announce
         .iter()
         .cloned()
         .zip(inventory.next_hop_override.iter().cloned())
+        .enumerate()
+        .map(|(index, (route, next_hop))| (route, next_hop, inventory.row_control(index)))
         .collect::<Vec<_>>();
-    rows.sort_by_key(|(route, _)| (route.prefix, route.path_id));
+    rows.sort_by_key(|(route, ..)| (route.prefix, route.path_id));
     rows
 }
 
@@ -16885,15 +16896,15 @@ fn prestaged_inventory_recheck_matches_fenced_rebuild_after_churn() {
         sorted_inventory_rows(&fenced),
         sorted_inventory_rows(&prestaged),
     );
-    let keys_of = |rows: &[(Route, _)]| {
+    let keys_of = |rows: &[InventoryRow]| {
         rows.iter()
-            .map(|(route, _)| (route.prefix, route.path_id))
+            .map(|(route, ..)| (route.prefix, route.path_id))
             .collect::<Vec<_>>()
     };
     assert_eq!(keys_of(&prestaged_rows), keys_of(&fenced_rows));
     assert!(keys_of(&fenced_rows).contains(&(Prefix::V4(fixture_prefix(200)), 0)));
     assert!(!keys_of(&fenced_rows).contains(&(Prefix::V4(fixture_prefix(2)), 0)));
-    for ((fenced_route, fenced_nh), (prestaged_route, prestaged_nh)) in
+    for ((fenced_route, fenced_nh, fenced_rule), (prestaged_route, prestaged_nh, prestaged_rule)) in
         fenced_rows.iter().zip(&prestaged_rows)
     {
         assert!(
@@ -16901,10 +16912,11 @@ fn prestaged_inventory_recheck_matches_fenced_rebuild_after_churn() {
             "{fenced_route:?} vs {prestaged_route:?}"
         );
         assert_eq!(fenced_nh, prestaged_nh);
+        assert_eq!(fenced_rule, prestaged_rule);
     }
     let replaced = fenced_rows
         .iter()
-        .find(|(route, _)| route.prefix == Prefix::V4(fixture_prefix(1)))
+        .find(|(route, ..)| route.prefix == Prefix::V4(fixture_prefix(1)))
         .unwrap();
     assert!(
         replaced
@@ -17501,16 +17513,16 @@ fn prestaged_inventory_slab_reuse_during_walk_has_no_stale_or_duplicate_rows() {
     );
 }
 
-/// The prestaged rs-control verdict is exact for the cohort's own RS ASNs:
-/// a tag for the cohort's ASN degrades like the fenced walk, no cohort
-/// ASN means no tag check, and an ASN the walk never checked defers to
-/// the fenced walk.
+/// The prestaged rs-control rules match the fenced walk for the cohort's
+/// own RS ASNs: a policy-added tag for the cohort's ASN rides under a rule
+/// like the fenced walk, no cohort ASN means no rule, and an ASN the walk
+/// never checked defers to the fenced walk.
 #[test]
 fn prestaged_inventory_rs_control_tag_matches_fenced_walk() {
     use super::super::update_groups::PrestagedInventoryOutcome;
     const RS_ASN: u32 = 64_512;
     for (cohort_asns, expected) in [
-        (vec![RS_ASN], "degraded"),
+        (vec![RS_ASN], "ready"),
         (vec![], "ready"),
         (vec![64_999], "unusable"),
     ] {
@@ -17529,32 +17541,28 @@ fn prestaged_inventory_rs_control_tag_matches_fenced_walk() {
         while manager.pending_destination_prestage.is_some() {
             manager.advance_destination_prestage();
         }
+        let fenced = fenced_inventory(&mut manager, source, destination, &cohort_asns).unwrap();
         let outcome =
             match manager.take_prestaged_transition_inventory(source, destination, &cohort_asns) {
-                PrestagedInventoryOutcome::Ready(..) => "ready",
-                PrestagedInventoryOutcome::Degraded => "degraded",
+                PrestagedInventoryOutcome::Ready(prestaged, _) => {
+                    let prestaged = prestaged.finish(&mut |_| {});
+                    if cohort_asns.is_empty() {
+                        // The prestaged walk interned against the configured
+                        // RS ASN; the fenced walk with none interns nothing.
+                        assert!(fenced.rules.is_empty());
+                    } else {
+                        assert_inventories_equal(&fenced, &prestaged);
+                        assert!(
+                            !prestaged.rules.is_empty(),
+                            "the policy-added tag rides under a rule"
+                        );
+                    }
+                    "ready"
+                }
+                PrestagedInventoryOutcome::Degraded(_) => "degraded",
                 PrestagedInventoryOutcome::Unusable(_) => "unusable",
             };
         assert_eq!(outcome, expected, "cohort ASNs {cohort_asns:?}");
-        if expected == "degraded" {
-            let keys = manager
-                .begin_clean_policy_transition_inventory(source, destination)
-                .unwrap();
-            let mut fenced =
-                super::super::update_groups::CleanPolicyTransitionInventoryBuilder::default();
-            assert!(
-                manager
-                    .extend_clean_policy_transition_inventory(
-                        source,
-                        destination,
-                        &keys,
-                        &cohort_asns,
-                        &mut fenced,
-                    )
-                    .is_none(),
-                "the fenced walk degrades on the same tag"
-            );
-        }
     }
 }
 
@@ -17647,7 +17655,7 @@ fn prestaged_inventory_recheck_catches_source_only_change() {
     assert!(
         sorted_inventory_rows(&fenced)
             .iter()
-            .any(|(route, _)| (route.prefix, route.path_id) == key),
+            .any(|(route, ..)| (route.prefix, route.path_id) == key),
         "the fenced rebuild announces the source-side change"
     );
     assert_inventories_equal(&fenced, &prestaged);
@@ -17655,8 +17663,9 @@ fn prestaged_inventory_recheck_catches_source_only_change() {
 
 /// A tag-only source-control change (both chains strip the tag, so no
 /// staged route changes) reaches the key logs only through
-/// `commit_rs_transitions`; the fenced re-check must still flip the
-/// rs-control verdict exactly as the fenced walk does.
+/// `commit_rs_transitions`; the fenced re-check must still intern the new
+/// source control set exactly as the fenced walk does. Both groups saw the
+/// same UPDATE, so the set is equal on both sides and the key rides.
 #[test]
 fn prestaged_inventory_recheck_catches_tag_only_transition() {
     const RS_ASN: u32 = 64_512;
@@ -17687,14 +17696,184 @@ fn prestaged_inventory_recheck_catches_tag_only_transition() {
         "the policy strips the tag: no staged delta"
     );
 
-    assert!(
-        fenced_inventory(&mut manager, source, destination, &[RS_ASN]).is_none(),
-        "the fenced walk degrades on the new source-control tag"
+    let fenced = fenced_inventory(&mut manager, source, destination, &[RS_ASN])
+        .expect("the fenced walk carries the new source-control set");
+    let super::super::update_groups::PrestagedInventoryOutcome::Ready(prestaged, _) =
+        manager.take_prestaged_transition_inventory(source, destination, &[RS_ASN])
+    else {
+        panic!("the prestaged inventory re-checks to Ready");
+    };
+    let prestaged = prestaged.finish(&mut |_| {});
+    assert_inventories_equal(&fenced, &prestaged);
+    let (_, _, rule) = sorted_inventory_rows(&prestaged)
+        .into_iter()
+        .find(|(route, ..)| route.prefix == Prefix::V4(fixture_prefix(0)))
+        .expect("the policy community changed, so the key is a row");
+    assert_eq!(
+        rule,
+        Some((vec![TAG], vec![])),
+        "its rule is the new source set"
     );
-    assert!(matches!(
-        manager.take_prestaged_transition_inventory(source, destination, &[RS_ASN]),
-        super::super::update_groups::PrestagedInventoryOutcome::Degraded
-    ));
+}
+
+/// An UPDATE that changes a tagged key's control set after the prestage
+/// reaches both generations before the fence: the ordinary distribution
+/// withdraws the key from the members it now suppresses, the fenced re-check
+/// interns the new set from the key logs (equal on both sides), and the
+/// shared delta excludes those members. No member sees the key again.
+#[test]
+fn rs_control_update_between_prestage_and_fence_rides_with_exact_wire() {
+    use crate::update::{ExportPolicyCohortOutcome, PeerExportPolicyReplacement};
+    const RS_ASN: u32 = 64_512;
+    const NEW: u32 = 0xFDE8_2102;
+    let old_policy = community_chain(0xFDE8_2101);
+    let (mut manager, peers, mut receivers) =
+        direct_clean_transition_fixture(&old_policy, 2, 4, None, Some(RS_ASN));
+    let policy = community_chain(NEW);
+    complete_prestage(&mut manager, peers[0], &policy);
+    // `0:65000`: do not announce to 65000, every member's ASN.
+    let mut tagged =
+        crate::test_support::make_route(fixture_prefix(0), Ipv4Addr::new(192, 0, 2, 42));
+    AttrSet::edit(&mut tagged.attributes, |attrs| {
+        attrs.push(PathAttribute::Communities(vec![65_000]));
+    });
+    churn_fixture_source(&mut manager, vec![tagged], vec![]);
+    for receiver in &mut receivers {
+        let update = receiver.try_recv().map(delivered).unwrap();
+        assert_eq!(
+            update.unicast_withdrawals().copied().collect::<Vec<_>>(),
+            [(Prefix::V4(fixture_prefix(0)), 0)],
+            "the ordinary distribution withdraws the newly suppressed key"
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
+        replacements: peers
+            .iter()
+            .map(|&peer| PeerExportPolicyReplacement {
+                original_registration: None,
+                peer,
+                export_policy: Some(policy.clone()),
+            })
+            .collect(),
+        reply,
+    });
+    super::lifecycle::finish_clean_transition(&mut manager);
+    assert_eq!(
+        response.try_recv().unwrap().unwrap(),
+        ExportPolicyCohortOutcome::Committed
+    );
+    for receiver in &mut receivers {
+        let mut held = HashSet::new();
+        while let Ok(update) = receiver.try_recv().map(delivered) {
+            assert_eq!(update.unicast_withdrawals().count(), 0);
+            for (index, route) in update.announce.iter().enumerate() {
+                if update.announces(index) {
+                    assert!(route.communities().contains(&NEW));
+                    held.insert(route.prefix);
+                }
+            }
+        }
+        assert_eq!(
+            held,
+            (1..4)
+                .map(|index| Prefix::V4(fixture_prefix(index)))
+                .collect()
+        );
+    }
+}
+
+/// A key whose two generations hold different source control sets cannot
+/// ride the shared delta: member verdicts may flip, so the fenced re-check of
+/// the prestaged inventory reports its own cause, and the authoritative
+/// per-peer apply then delivers each member its exact table. Production
+/// stages both groups from the same Loc-RIB route, so the stale set is
+/// written directly into the old generation.
+#[test]
+fn rs_control_changed_between_generations_degrades_with_its_own_cause() {
+    use crate::manager::distribution::CleanPolicyTransitionAdvance;
+    use crate::update::{ExportPolicyCohortOutcome, PeerExportPolicyReplacement};
+    use rustbgpd_telemetry::reason_labels::PacedFallbackCause;
+    const RS_ASN: u32 = 64_512;
+    let old_policy = community_chain(0xFDE8_2101);
+    let (mut manager, peers, mut receivers) =
+        direct_clean_transition_fixture(&old_policy, 2, 4, None, Some(RS_ASN));
+    let policy = community_chain(0xFDE8_2102);
+    let (source, _) = complete_prestage(&mut manager, peers[0], &policy);
+    // "Do not announce to 65000", every member's ASN, recorded only in the
+    // old generation; the logged key sends the re-check to it.
+    let key = (Prefix::V4(fixture_prefix(0)), 0);
+    let group = manager.group_ribs.get_mut(&source).unwrap();
+    group.set_source_attrs_for_test(
+        key,
+        AttrSet::new(vec![PathAttribute::Communities(vec![65_000])]),
+    );
+    group.inventory_log.as_mut().unwrap().insert(key, None);
+
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
+        replacements: peers
+            .iter()
+            .map(|&peer| PeerExportPolicyReplacement {
+                original_registration: None,
+                peer,
+                export_policy: Some(policy.clone()),
+            })
+            .collect(),
+        reply,
+    });
+    let mut cause = None;
+    while let Some(pending) = manager.pending_clean_policy_transition.take() {
+        match manager.advance_clean_policy_transition(pending) {
+            CleanPolicyTransitionAdvance::Continue(next) => {
+                manager.pending_clean_policy_transition = Some(next);
+            }
+            CleanPolicyTransitionAdvance::Committed(_) => panic!("the changed set must not ride"),
+            CleanPolicyTransitionAdvance::Fallback(mut failed, fallback) => {
+                cause = Some(fallback);
+                failed
+                    .discard_uncommitted_transition(&mut manager)
+                    .expect("fallback cleanup succeeds");
+                if let Some(reply) = failed.take_reply() {
+                    let _ = reply.send(Ok(
+                        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+                    ));
+                }
+            }
+        }
+    }
+    assert_eq!(cause, Some(PacedFallbackCause::RsControlChanged));
+    assert_eq!(
+        response.try_recv().unwrap().unwrap(),
+        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+    );
+    for &peer in &peers {
+        let (reply, mut response) = oneshot::channel();
+        manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+            expected_registration: None,
+            peer,
+            export_policy: Some(policy.clone()),
+            reply,
+        });
+        assert_eq!(response.try_recv().unwrap(), Ok(()));
+    }
+    // The route carries no control community: both members hold all four
+    // rows under the new chain.
+    for receiver in &mut receivers {
+        let mut held = HashSet::new();
+        while let Ok(update) = receiver.try_recv().map(delivered) {
+            for (index, route) in update.announce.iter().enumerate() {
+                if update.announces(index) && route.communities().contains(&0xFDE8_2102) {
+                    held.insert(route.prefix);
+                }
+            }
+        }
+        assert_eq!(held.len(), 4);
+    }
 }
 
 #[test]
@@ -17735,9 +17914,9 @@ fn optional_eviction_detaches_both_change_logs_and_retires_the_completed_probe()
     assert_eq!(last.strong_count(), last_refs - 1);
 
     // Two remaining row bodies, their vector allocation, the next-hop,
-    // block-index and encoded-length allocations, one occupied length bucket,
-    // the encoder snapshot, and the two logs.
-    let mut allowance = 9;
+    // rule-column, block-index and encoded-length allocations, one occupied
+    // length bucket, the encoder snapshot, and the two logs.
+    let mut allowance = 10;
     assert!(!retirement.retire_page(&mut allowance));
     assert_eq!(allowance, 0);
     let mut allowance = 2;
@@ -17830,13 +18009,9 @@ fn fenced_inventory(
 ) -> Option<super::super::update_groups::CleanPolicyTransitionInventory> {
     let keys = manager.begin_clean_policy_transition_inventory(source, destination)?;
     let mut fenced = super::super::update_groups::CleanPolicyTransitionInventoryBuilder::default();
-    manager.extend_clean_policy_transition_inventory(
-        source,
-        destination,
-        &keys,
-        rs_asns,
-        &mut fenced,
-    )?;
+    manager
+        .extend_clean_policy_transition_inventory(source, destination, &keys, rs_asns, &mut fenced)
+        .ok()?;
     Some(fenced.finish(&mut |_| {}))
 }
 
@@ -17849,7 +18024,7 @@ fn assert_inventories_equal(
         sorted_inventory_rows(prestaged),
     );
     assert_eq!(fenced_rows.len(), prestaged_rows.len());
-    for ((fenced_route, fenced_nh), (prestaged_route, prestaged_nh)) in
+    for ((fenced_route, fenced_nh, fenced_rule), (prestaged_route, prestaged_nh, prestaged_rule)) in
         fenced_rows.iter().zip(&prestaged_rows)
     {
         assert!(
@@ -17857,6 +18032,7 @@ fn assert_inventories_equal(
             "{fenced_route:?} vs {prestaged_route:?}"
         );
         assert_eq!(fenced_nh, prestaged_nh);
+        assert_eq!(fenced_rule, prestaged_rule);
     }
     assert_eq!(prestaged.permit_totals, fenced.permit_totals);
     assert_eq!(prestaged.permit_by_source, fenced.permit_by_source);

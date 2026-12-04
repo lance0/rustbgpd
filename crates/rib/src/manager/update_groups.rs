@@ -69,6 +69,10 @@ pub(in crate::manager) mod recovery_provenance;
 pub(in crate::manager) use policy_transition::{
     OptionalInventoryRetirement, PrestagedInventoryOutcome, PrestagedTransitionInventory,
 };
+mod rule_classes;
+pub(in crate::manager) use rule_classes::{
+    MemberRules, RuleClasses, RuleVariants, RuleVariantsBuilder,
+};
 mod staging;
 mod views;
 
@@ -1806,6 +1810,17 @@ impl GroupRibOut {
                 self.rs_fallback.remove(&prefix);
             }
         }
+    }
+
+    /// TEST ONLY: overwrite the captured SOURCE attributes of `key`, to
+    /// stage a generation whose source control differs from its sibling's.
+    #[cfg(test)]
+    pub(in crate::manager) fn set_source_attrs_for_test(
+        &mut self,
+        key: (Prefix, u32),
+        attributes: Arc<AttrSet>,
+    ) {
+        self.source_attrs.insert(key, attributes);
     }
 
     /// RFC 7947 control-decision input for a staged table entry: either the

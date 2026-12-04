@@ -119,6 +119,102 @@ pub(in crate::manager) fn rs_control_prepend_count(
     }
 }
 
+/// The part of a SOURCE route's communities that can decide a suppress or
+/// prepend verdict for one of `rs_asns`: standard communities administered
+/// by `0` or by one of them, and large communities with one of them as
+/// global administrator and a control function. Sorted and deduplicated, so
+/// two routes with equal projections get equal verdicts toward every target.
+pub(in crate::manager) fn rs_control_projection(
+    communities: &[u32],
+    large_communities: &[LargeCommunity],
+    rs_asns: &[u32],
+) -> (
+    smallvec::SmallVec<[u32; 4]>,
+    smallvec::SmallVec<[LargeCommunity; 4]>,
+) {
+    let mut standard: smallvec::SmallVec<[u32; 4]> = communities
+        .iter()
+        .copied()
+        .filter(|&community| {
+            let admin = community >> 16;
+            admin == 0 || rs_asns.contains(&admin)
+        })
+        .collect();
+    standard.sort_unstable();
+    standard.dedup();
+    let mut large: smallvec::SmallVec<[LargeCommunity; 4]> = large_communities
+        .iter()
+        .copied()
+        .filter(|lc| {
+            rs_asns.contains(&lc.global_admin) && is_large_control_function(lc.local_data1)
+        })
+        .collect();
+    large.sort_unstable_by_key(|lc| (lc.global_admin, lc.local_data1, lc.local_data2));
+    large.dedup();
+    (standard, large)
+}
+
+/// The verdict toward every target peer whose ASN `rs_control_named_asns`
+/// does not list: `(suppressed, prepend count)`. A target-specific form can
+/// only change the verdict for the ASN it names.
+pub(in crate::manager) fn rs_control_generic_verdict(
+    communities: &[u32],
+    large_communities: &[LargeCommunity],
+    rs_asn: u32,
+) -> (bool, u8) {
+    let suppressed = std_community(0, rs_asn).is_some_and(|c| communities.contains(&c))
+        || large_communities
+            .iter()
+            .any(|lc| lc.global_admin == rs_asn && lc.local_data1 == 0 && lc.local_data2 == 0);
+    let prepend = large_communities
+        .iter()
+        .filter(|lc| lc.global_admin == rs_asn && lc.local_data2 == 0)
+        .filter_map(|lc| {
+            PREPEND_FUNCTIONS
+                .iter()
+                .find(|&&(function, _)| function == lc.local_data1)
+                .map(|&(_, count)| count)
+        })
+        .max()
+        .unwrap_or(0);
+    (suppressed, prepend)
+}
+
+/// Every target ASN a control community names for `rs_asn`, a superset of
+/// the targets whose verdict can differ from [`rs_control_generic_verdict`]:
+/// the value of each standard community administered by `0` or `RS`, and
+/// the target of each large community under `RS` (`0` included, though no
+/// session has ASN 0).
+pub(in crate::manager) fn rs_control_named_asns(
+    communities: &[u32],
+    large_communities: &[LargeCommunity],
+    rs_asn: u32,
+) -> impl Iterator<Item = u32> {
+    communities
+        .iter()
+        .filter(move |&&community| community >> 16 == 0 || community >> 16 == rs_asn)
+        .map(|&community| community & 0xFFFF)
+        .chain(
+            large_communities
+                .iter()
+                .filter(move |lc| lc.global_admin == rs_asn)
+                .map(|lc| lc.local_data2),
+        )
+}
+
+/// The exact verdict toward `(rs_asn, peer_asn)`: `(suppressed, prepend)`.
+pub(in crate::manager) fn rs_control_verdict(
+    communities: &[u32],
+    large_communities: &[LargeCommunity],
+    rs_asn: u32,
+    peer_asn: u32,
+) -> (bool, u8) {
+    (
+        rs_control_export_suppressed(communities, large_communities, rs_asn, peer_asn),
+        rs_control_prepend_count(large_communities, rs_asn, peer_asn),
+    )
+}
+
 /// A standard community in the control space: administered by `0` or
 /// `RS`, excluding the RFC 1997 well-known `0xFFFF____` space.
 fn is_std_control(community: u32, rs_asn: u32) -> bool {
@@ -268,7 +364,11 @@ fn leftmost_asn(as_path: Option<&AsPath>) -> Option<u32> {
 /// copy-on-write — only TAGGED routes pay a per-target attribute
 /// clone; untagged routes never reach this rewrite on the grouped
 /// emit-filter path (LAN-474).
-pub(super) fn apply_rs_control_egress(route: &mut crate::route::Route, rs_asn: u32, prepend: u8) {
+pub(in crate::manager) fn apply_rs_control_egress(
+    route: &mut crate::route::Route,
+    rs_asn: u32,
+    prepend: u8,
+) {
     let (communities_remove, large_communities_remove) =
         scrub_lists(route.communities(), route.large_communities(), rs_asn);
     let as_path_prepend: Vec<_> = (prepend > 0)
@@ -522,6 +622,74 @@ mod tests {
                 large(RS, 102, 0)
             ]
         );
+    }
+
+    /// Every target the named set omits gets the generic verdict, and the
+    /// projection decides exactly what the full community lists decide.
+    /// Exhaustive over a small domain of ASNs, functions and targets.
+    #[test]
+    fn generic_verdict_and_projection_match_the_exact_verdict() {
+        const OTHER_RS: u32 = 65010;
+        let asns = [0, 7, PEER_A, PEER_B, RS, OTHER_RS, 70_000];
+        let functions = [0, 1, 2, 101, 102, 103];
+        let mut standard_pool = vec![std(65_400, 1), rustbgpd_wire::COMMUNITY_NO_EXPORT];
+        for admin in [0, RS, OTHER_RS] {
+            for &value in &asns {
+                if let Some(community) = std_community(admin, value) {
+                    standard_pool.push(community);
+                }
+            }
+        }
+        let mut large_pool = vec![large(64_999, 0, PEER_A), large(RS, 1000, 7)];
+        for admin in [RS, OTHER_RS] {
+            for function in functions {
+                for &target in &asns {
+                    large_pool.push(large(admin, function, target));
+                }
+            }
+        }
+        // A fixed xorshift sequence keeps the cases reproducible.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state % bound as u64).unwrap()
+        };
+        for _ in 0..20_000 {
+            let communities: Vec<u32> = (0..next(4))
+                .map(|_| standard_pool[next(standard_pool.len())])
+                .collect();
+            let large_communities: Vec<LargeCommunity> = (0..next(5))
+                .map(|_| large_pool[next(large_pool.len())])
+                .collect();
+            let (projected, projected_large) =
+                rs_control_projection(&communities, &large_communities, &[RS, OTHER_RS]);
+            for rs_asn in [RS, OTHER_RS] {
+                let named: Vec<u32> =
+                    rs_control_named_asns(&communities, &large_communities, rs_asn).collect();
+                let generic = rs_control_generic_verdict(&communities, &large_communities, rs_asn);
+                assert_eq!(
+                    generic,
+                    rs_control_generic_verdict(&projected, &projected_large, rs_asn)
+                );
+                for peer_asn in asns.iter().copied().chain([65_003, 4_200_000_000]) {
+                    let exact =
+                        rs_control_verdict(&communities, &large_communities, rs_asn, peer_asn);
+                    assert_eq!(
+                        exact,
+                        rs_control_verdict(&projected, &projected_large, rs_asn, peer_asn),
+                        "{communities:?} {large_communities:?} rs {rs_asn} peer {peer_asn}"
+                    );
+                    if !named.contains(&peer_asn) {
+                        assert_eq!(
+                            exact, generic,
+                            "{communities:?} {large_communities:?} rs {rs_asn} peer {peer_asn}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

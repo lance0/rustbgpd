@@ -379,7 +379,8 @@ class PairedCells(unittest.TestCase):
 
     def test_archived_complete_fallback_roster(self):
         for roster, size, extra in ((checker.LEGACY_FALLBACKS, 232, "clean_transition/lag"),
-                                    (checker.PRE_RELEASE_SELECTION_FALLBACKS, 432, "release_selection/lag")):
+                                    (checker.PRE_RELEASE_SELECTION_FALLBACKS, 432, "release_selection/lag"),
+                                    (checker.PRE_RS_CONTROL_FALLBACKS, 468, "clean_transition/rs_control_changed")):
             with self.subTest(size=size):
                 old = dict.fromkeys(roster, 0)
                 self.assertEqual(len(old), size)
@@ -397,7 +398,7 @@ class PairedCells(unittest.TestCase):
                     checker.counter_delta({"fallbacks": old}, "fallbacks")
 
     def test_rejects_extra_fallback_series_on_both_legs(self):
-        self.assertEqual(len(checker.LABELS["fallbacks"]), 468)
+        self.assertEqual(len(checker.LABELS["fallbacks"]), 481)
         for jobs in (checker.JOBS[:1], checker.JOBS):
             with self.subTest(jobs=jobs):
                 windows = copy.deepcopy(self.windows)

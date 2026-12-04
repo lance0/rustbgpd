@@ -20,6 +20,8 @@ async fn send_route_update_emits_labeled_reach_and_unreach() {
     let route = make_labeled_rib_route(4093);
     let key = route.key();
     session.send_route_update(OutboundRouteUpdate {
+        announce_rules: Arc::default(),
+        announce_rule_exclusion: None,
         credit: None,
         latch: None,
         shared_withdraw: SharedWithdrawals::default(),
@@ -75,6 +77,8 @@ async fn send_route_update_emits_labeled_reach_and_unreach() {
         "MPLS label stack must round-trip verbatim"
     );
     session.send_route_update(OutboundRouteUpdate {
+        announce_rules: Arc::default(),
+        announce_rule_exclusion: None,
         credit: None,
         latch: None,
         shared_withdraw: SharedWithdrawals::default(),
@@ -147,6 +151,8 @@ async fn send_route_update_emits_labeled_add_path_reach_and_unreach() {
     route.path_id = 2;
     let key = route.key();
     session.send_route_update(OutboundRouteUpdate {
+        announce_rules: Arc::default(),
+        announce_rule_exclusion: None,
         credit: None,
         latch: None,
         shared_withdraw: SharedWithdrawals::default(),
