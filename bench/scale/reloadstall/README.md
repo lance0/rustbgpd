@@ -1009,10 +1009,12 @@ are byte-for-byte the historical ones.
   choices and the member ranking.
 
 A withheld route is excluded from that observer's initial-convergence and
-reload-completion targets. After each reload,
+reload-completion targets. An observer with nothing left to receive
+completes at the trigger. After each reload,
 `reloadstall_rs_control_leaks,reload,count` counts withheld routes that
-reached a changed observer with the new generation's marker; a nonzero
-count fails the run. The run prints one
+reached a changed observer. A nonzero count fails the run. A delivery
+during initial convergence or after that row stays latched. The check
+before the next reload or after the final teardown then fails the run. The run prints one
 `rs_control_tags_summary {...}` JSON line before the sessions start. It
 records `share`, `seed`, `routes`, `tagged`, `tagged_share`,
 `distinct_control_sets`, `announce_only`, `standard`, `large`, `zipf_s`,

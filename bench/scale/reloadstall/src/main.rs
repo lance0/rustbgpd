@@ -1309,7 +1309,15 @@ async fn finish_or_exit(stubs: Vec<Stub>, churn_tasks: Vec<tokio::task::JoinHand
 #[derive(Default)]
 struct GenerationProgress {
     export_pair: Option<u32>,
+    /// A latched integrity error: a wrong export-pair tag, or a route RS
+    /// control communities withhold from this observer. Checked during the
+    /// reload, before the next reset, and after the final teardown.
     pair_error: Option<String>,
+    /// Sorted base indices RS control communities withhold from this
+    /// observer (`RELOADSTALL_RS_CONTROL_TAG_SHARE`); empty otherwise.
+    withheld: Vec<usize>,
+    /// Withheld routes delivered since the last reset.
+    withheld_delivered: u64,
     seen: Vec<u64>,
     /// Every base prefix observed with the active generation marker BEFORE
     /// own-announcement exclusion — the LAN-892 received view. With overlap,
@@ -1373,6 +1381,8 @@ impl GenerationProgress {
     fn reset(&mut self, total_prefixes: u32, target: u64, excluded_start: u32, excluded_len: u32) {
         self.export_pair = None;
         self.pair_error = None;
+        self.withheld.clear();
+        self.withheld_delivered = 0;
         self.seen.clear();
         self.seen
             .resize(usize::try_from(total_prefixes).unwrap().div_ceil(64), 0);
@@ -1459,6 +1469,14 @@ impl GenerationProgress {
         self.target = self.target.saturating_sub(extra.len() as u64);
     }
 
+    /// Routes RS control communities withhold from this observer: excluded
+    /// from completion, and any delivery latches `pair_error`. Call after
+    /// `reset`.
+    fn withhold(&mut self, withheld: &[u32]) {
+        self.exclude_extra(withheld);
+        self.withheld = withheld.iter().map(|&idx| idx as usize).collect();
+    }
+
     /// Failover arm: count `prefix_index` only when the event direction is
     /// the one this observer expects for it (an alternate's announcement,
     /// or a withdrawal when the prefix has no alternate or the alternate is
@@ -1508,6 +1526,13 @@ impl GenerationProgress {
     fn observe(&mut self, prefix_index: usize, t_us: u64) {
         if let Some(slot) = self.received.get_mut(prefix_index / 64) {
             *slot |= 1u64 << (prefix_index % 64);
+        }
+        if self.withheld.binary_search(&prefix_index).is_ok() {
+            self.withheld_delivered += 1;
+            self.pair_error.get_or_insert_with(|| {
+                format!("base index {prefix_index} delivered despite RS control communities withholding it")
+            });
+            return;
         }
         if self.is_excluded(prefix_index) {
             return;
@@ -5100,7 +5125,7 @@ fn main() {
                 generation.reset(total, u64::from(total - own_len), own_start, own_len);
                 generation.exclude_extra(&ctx.extras[i]);
                 if let Some(tags) = rs_control_tags::TAGS.get() {
-                    generation.exclude_extra(&tags.suppressed[i]);
+                    generation.withhold(&tags.suppressed[i]);
                 }
                 if dualstack() {
                     let mut generation6 = observer.generation6.lock().unwrap();
@@ -5555,7 +5580,7 @@ fn main() {
                 generation.reset(total, u64::from(total - own_len), own_start, own_len);
                 generation.exclude_extra(&ctx.extras[i]);
                 if let Some(tags) = rs_control_tags::TAGS.get() {
-                    generation.exclude_extra(&tags.suppressed[i]);
+                    generation.withhold(&tags.suppressed[i]);
                 }
                 generation.set_filtered(&filtered);
                 generation.export_pair = observer_pairs.get(i).copied();
@@ -5597,6 +5622,9 @@ fn main() {
                 ActorWindow::new(r, before, actor_pre_us, actor_stage_us, daemon_log_at_trigger)
             });
             for observer in ctx.obs.iter().take(changed_peers as usize) {
+                // An observer with nothing to receive (every route withheld
+                // from it) completes at the trigger.
+                observer.generation.lock().unwrap().maybe_complete(t_hup);
                 observer
                     .expected_community
                     .store(expected_community, Ordering::Release);
@@ -5817,16 +5845,12 @@ fn main() {
                 println!("reloadstall_policy_transition,{r},{delta}");
             }
             // A route its control communities withhold from an observer must
-            // never reach it with the new generation's marker.
-            if let Some(tags) = rs_control_tags::TAGS.get() {
-                let leaked: usize = (0..changed_peers as usize)
-                    .map(|i| {
-                        let generation = ctx.obs[i].generation.lock().unwrap();
-                        tags.suppressed[i]
-                            .iter()
-                            .filter(|&&idx| generation.received[idx as usize / 64] & (1 << (idx % 64)) != 0)
-                            .count()
-                    })
+            // never reach it. A later delivery stays latched in `pair_error`
+            // for the next reset's and the final teardown's checks.
+            if rs_control_tags::TAGS.get().is_some() {
+                let leaked: u64 = ctx.obs[..changed_peers as usize]
+                    .iter()
+                    .map(|observer| observer.generation.lock().unwrap().withheld_delivered)
                     .sum();
                 println!("reloadstall_rs_control_leaks,{r},{leaked}");
                 if leaked > 0 {
@@ -7836,6 +7860,58 @@ mod tests {
         ] {
             assert!(parse_overlap_file(bad, 4, 8, 2).is_err(), "{why}");
         }
+    }
+
+    #[test]
+    fn withheld_delivery_after_the_leak_row_stays_latched_until_checked() {
+        let observers: Vec<Obs> = (0..2).map(|_| Obs::new()).collect();
+        {
+            let mut progress = observers[1].generation.lock().unwrap();
+            progress.reset(8, 6, 2, 2); // observer 1 of 4, per_peer 2
+            progress.withhold(&[0, 5]);
+            assert_eq!(progress.target, 4);
+            for index in [1, 4, 6, 7] {
+                progress.observe(index, 10);
+            }
+            assert_eq!(progress.completed_at_us, Some(10));
+            assert_eq!(progress.withheld_delivered, 0);
+            assert_eq!(progress.pair_error, None);
+            // The reload's leak row has been printed; a withheld route
+            // arrives during the quiesce.
+            progress.observe(5, 20);
+            assert_eq!(progress.withheld_delivered, 1);
+        }
+        let error =
+            latched_pair_error(&observers, 1).expect("a late withheld delivery fails the run");
+        assert!(
+            error.contains("observer 1 ipv4") && error.contains("base index 5"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn observer_with_every_route_withheld_completes_at_the_trigger() {
+        let mut progress = GenerationProgress::default();
+        progress.reset(4, 3, 0, 1);
+        progress.withhold(&[1, 2, 3]);
+        assert_eq!(progress.target, 0);
+        assert_eq!(progress.completed_at_us, None);
+        progress.maybe_complete(42);
+        assert_eq!(progress.completed_at_us, Some(42));
+        // The reload loop applies that check at the trigger, before SIGHUP.
+        let source = include_str!("main.rs");
+        let trigger = source
+            .find(&["let t_hup = ", "now_us(&ctx)"].concat())
+            .unwrap();
+        let complete = source[trigger..]
+            .find(&[".maybe_complete(", "t_hup)"].concat())
+            .unwrap()
+            + trigger;
+        let signal = source[trigger..]
+            .find(&["libc::kill(pid, ", "libc::SIGHUP)"].concat())
+            .unwrap()
+            + trigger;
+        assert!(complete < signal);
     }
 
     #[test]
