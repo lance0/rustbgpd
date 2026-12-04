@@ -210,7 +210,7 @@ struct TargetFacts {
 /// one pass over the set: the verdict toward every target it does not name,
 /// and each named target's facts. Each verdict then costs one lookup, so a
 /// set naming C targets costs O(C), not a rescan per target. Exactly
-/// [`rs_control_verdict`] for every target.
+/// `rs_control_verdict` for every target.
 pub(in crate::manager) struct RsControlVerdicts {
     /// Announce-to-none: `0:RS` or `RS:0:0`.
     none: bool,
