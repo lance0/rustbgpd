@@ -176,6 +176,129 @@ async fn source_departure_initial_eor_follows_every_withdrawal_and_releases_in_p
     }
 }
 
+/// More waiters than one finish releases, held across two back-to-back
+/// private-only jobs. Each job's end releases one page; the release timer
+/// releases the rest. Every waiter gets exactly one End-of-RIB, after its
+/// withdrawals.
+#[tokio::test(start_paused = true)]
+async fn departure_waiters_across_back_to_back_private_only_jobs_get_one_marker_each() {
+    const TARGETS: u8 = 28;
+    const DEPARTERS: [u8; 2] = [40, 41];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let (tx, rx) = mpsc::channel(16);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_eor_grace(EorGraceConfig {
+            peers: (0..TARGETS)
+                .map(|i| EorGracePeerConfig {
+                    peer: target(i).into(),
+                    deadline,
+                    families: vec![FAMILY],
+                })
+                .collect(),
+            replay_owners: vec![],
+        });
+    manager.outbound_row_credit_override = None;
+    super::distribution_window::untimed_window(&mut manager);
+    let rows = lost(64);
+    let mut outs: Vec<_> = (0..TARGETS)
+        .map(|i| register(&mut manager, target(i)))
+        .collect();
+    let _departers: Vec<_> = DEPARTERS
+        .map(|i| register(&mut manager, target(i)))
+        .into_iter()
+        .collect();
+    seed(&mut manager, &rows);
+    for output in &mut outs {
+        assert_initial(output, &rows, false);
+    }
+    // Each departer's private table outlasts one inline page.
+    for i in DEPARTERS {
+        let table = manager.adj_ribs_out.get_mut(&target(i)).unwrap();
+        for row in 0..4_096 {
+            let prefix = Ipv4Prefix::new(Ipv4Addr::from(0x0b00_0000 + row), 32);
+            table.insert(make_route(prefix, SURVIVOR));
+        }
+    }
+    let owed = |manager: &RibManager| {
+        (0..TARGETS)
+            .filter(|&i| manager.eor.owes(target(i), FAMILY))
+            .count()
+    };
+
+    manager.handle_update(down());
+    assert!(manager.source_departure.is_some());
+    manager.expire_eor_grace(deadline);
+    for i in 0..TARGETS {
+        assert!(
+            manager
+                .eor_holds(target(i), FAMILY)
+                .contains(EorHold::SourceDeparture)
+        );
+        manager.settle_eor_now(target(i));
+    }
+    while manager.source_departure.is_some() {
+        manager.advance_source_departure();
+    }
+    let mut released = usize::from(TARGETS) - owed(&manager);
+    assert_eq!(released, RESYNC_PEERS_PER_TICK);
+    for i in DEPARTERS {
+        manager.handle_update(RibUpdate::PeerDown {
+            peer: target(i),
+            session_id: 1,
+        });
+        assert!(
+            manager
+                .source_departure
+                .as_ref()
+                .is_some_and(|job| job.private_only),
+            "departer {i} did not start a private-only job"
+        );
+        while manager.source_departure.is_some() {
+            // A due release tick inside the job releases nothing.
+            manager.service_marker_release_backlog(RESYNC_PEERS_PER_TICK);
+            assert_eq!(usize::from(TARGETS) - owed(&manager), released);
+            manager.advance_source_departure();
+        }
+        let now = usize::from(TARGETS) - owed(&manager);
+        assert_eq!(now - released, RESYNC_PEERS_PER_TICK);
+        released = now;
+    }
+    assert!(
+        released < usize::from(TARGETS),
+        "the timer must have waiters"
+    );
+    assert!(manager.marker_release_pending());
+    manager.assert_eor_settled();
+
+    // The release timer, on the controlled clock, releases the rest.
+    let mut actor = Box::pin(manager.run_actor());
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut seen = vec![0_usize; usize::from(TARGETS)];
+    for _ in 0..usize::from(TARGETS) {
+        assert!(actor.as_mut().poll(&mut context).is_pending());
+        tokio::time::advance(crate::manager::DIRTY_RESYNC_BACKLOG_INTERVAL).await;
+    }
+    assert!(actor.as_mut().poll(&mut context).is_pending());
+    for (output, seen) in outs.iter_mut().zip(&mut seen) {
+        let mut pending = rows.clone();
+        while let Ok(update) = output.try_recv().map(delivered) {
+            for &(prefix, id) in update.unicast_withdrawals() {
+                assert!(*seen == 0 && id == 0 && pending.remove(&prefix));
+            }
+            if update.end_of_rib.contains(&FAMILY) {
+                assert!(pending.is_empty(), "marker overtook departure withdrawals");
+                *seen += 1;
+            }
+        }
+        assert!(pending.is_empty());
+    }
+    assert_eq!(seen, vec![1; usize::from(TARGETS)]);
+    drop(tx);
+    let manager = actor.await;
+    assert_eq!(owed(&manager), 0);
+    assert!(!manager.marker_release_pending());
+}
+
 #[tokio::test]
 async fn source_departure_queued_refresh_brackets_only_the_surviving_table_after_withdrawals() {
     let (tx, rx) = mpsc::channel(16);

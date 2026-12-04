@@ -1019,3 +1019,77 @@ async fn private_departure_holds_owed_rows_and_a_dirty_resync_until_it_ends() {
         assert_eq!(table, expected_rows(sent));
     }
 }
+
+/// A receiver's ORF End-of-RIB cap falls due during a private-only job. Each
+/// family's marker goes out exactly once, after the job.
+#[tokio::test(start_paused = true)]
+async fn an_orf_cap_during_a_private_departure_sends_one_end_of_rib_per_family() {
+    let (tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    // A GR helper's second session: its initial End-of-RIB waits for the ORF table.
+    let receiver = member(1);
+    let mut output = None;
+    for session_id in [1, 2] {
+        manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+            peer: receiver,
+            session_id,
+            peer_restart_state: false,
+            peer_gr_helper: true,
+            peer_gr_families: vec![],
+            peer_enhanced_refresh: true,
+            peer_llgr_families: vec![],
+            local_llgr_stale_time: 0,
+        });
+        let (outbound_tx, receiver_rx) = mpsc::channel(256);
+        let mut up = test_peer_up(receiver, session_id, outbound_tx);
+        let RibUpdate::PeerUp {
+            sendable_families,
+            negotiated_orf_recv,
+            ..
+        } = &mut up
+        else {
+            unreachable!()
+        };
+        *sendable_families = dual_stack_sendable();
+        *negotiated_orf_recv = dual_stack_sendable();
+        manager.handle_update(up);
+        if session_id == 1 {
+            manager.handle_update(RibUpdate::PeerDown {
+                peer: receiver,
+                session_id,
+            });
+            while manager.source_departure.is_some() {
+                manager.advance_source_departure();
+            }
+        } else {
+            output = Some(receiver_rx);
+        }
+    }
+    let mut output = output.unwrap();
+    let families = dual_stack_sendable();
+    for &family in &families {
+        assert!(manager.eor.behind_orf_table(receiver, family));
+    }
+    let mut markers = HashMap::<(Afi, Safi), usize>::new();
+    let count = |output: &mut mpsc::Receiver<OutboundRouteUpdate>,
+                 markers: &mut HashMap<(Afi, Safi), usize>| {
+        while let Ok(update) = output.try_recv().map(delivered) {
+            for &family in &update.end_of_rib {
+                *markers.entry(family).or_default() += 1;
+            }
+        }
+    };
+    count(&mut output, &mut markers);
+    assert!(markers.is_empty(), "the ORF hold released a marker early");
+    Box::pin(overdue_work_waits_for_the_job(
+        manager,
+        tx,
+        crate::manager::ORF_EOR_HOLD_CAP,
+        |manager| manager.orf_eor_hold.contains_key(&member(1)),
+        || assert!(output.try_recv().is_err(), "a marker passed the job"),
+    ))
+    .await;
+    count(&mut output, &mut markers);
+    let expected: HashMap<_, _> = families.into_iter().map(|family| (family, 1)).collect();
+    assert_eq!(markers, expected);
+}
