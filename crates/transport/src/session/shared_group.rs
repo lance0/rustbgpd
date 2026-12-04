@@ -785,8 +785,10 @@ impl PeerSession {
     }
 
     /// Discard abandoned snapshots, then answer the leading small operator
-    /// snapshots in order. The first other command, a mutation included,
-    /// stops the run, so no read passes it.
+    /// snapshots and ROUTE-REFRESH requests in order. A request only queues
+    /// on the writer's priority channel, so its bounded caller need not wait
+    /// for the owned work. The first other command, a mutation included,
+    /// stops the run, so nothing passes it.
     pub(super) fn serve_deferred_reads(&mut self) {
         self.deferred_commands
             .retain(|held| !held.is_canceled_read());
@@ -795,6 +797,9 @@ impl PeerSession {
                 crate::PeerCommand::QueryState { reply } => self.answer_state_query(reply),
                 crate::PeerCommand::QueryImportPolicyTermHits { reply } => {
                     self.answer_import_policy_term_hits(reply);
+                }
+                crate::PeerCommand::SendRouteRefresh { afi, safi, reply } => {
+                    let _ = reply.send(self.answer_route_refresh(afi, safi));
                 }
                 command => {
                     self.deferred_commands.push_front(command);
