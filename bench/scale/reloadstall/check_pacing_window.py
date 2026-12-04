@@ -21,10 +21,13 @@ LEGACY_CAUSES = ("group_changed", "already_dirty", "scan_repair_limit", "cohort_
           "ungrouped", "replay_cap", "unpublished_table", "prefix_limit", "retained_proof", "orf_pending",
           "proof_state", "proof_budget", "policy_evaluation", "source_changed", "lag", "slot_busy",
           "clean_transition", "owed_row_cap")
-JOBS = LEGACY_JOBS + ("clean_transition", "destination_prestage", "policy_inventory", "owed_rows")
+PRE_RELEASE_SELECTION_JOBS = LEGACY_JOBS + (
+    "clean_transition", "destination_prestage", "policy_inventory", "owed_rows")
+JOBS = PRE_RELEASE_SELECTION_JOBS + ("release_selection",)
 CAUSES = LEGACY_CAUSES + ("inventory_missing", "inventory_incomplete", "inventory_rejected",
                          "dirty_proof_retired", "exact_export", "small_departure", "outbound_credit")
 LEGACY_FALLBACKS = {f"{job}/{cause}" for job in LEGACY_JOBS for cause in LEGACY_CAUSES}
+PRE_RELEASE_SELECTION_FALLBACKS = {f"{job}/{cause}" for job in PRE_RELEASE_SELECTION_JOBS for cause in CAUSES}
 LABELS = {"fallbacks": {f"{job}/{cause}" for job in JOBS for cause in CAUSES},
           "transitions": {"committed", "fallback_handoff", "fallback_cleanup_error"}}
 MATRIX = Path(__file__).resolve().parent.parent / "matrix" / "verify-provenance.py"
@@ -418,7 +421,8 @@ def counter_delta(row, key):
     values = row[key]
     require(isinstance(values, dict), f"wrong {key} label roster")
     labels = values.keys()
-    require(labels == LABELS[key] or (key == "fallbacks" and labels == LEGACY_FALLBACKS),
+    require(labels == LABELS[key]
+            or (key == "fallbacks" and labels in (LEGACY_FALLBACKS, PRE_RELEASE_SELECTION_FALLBACKS)),
             f"wrong {key} label roster")
     for label in values:
         integer(values, label)

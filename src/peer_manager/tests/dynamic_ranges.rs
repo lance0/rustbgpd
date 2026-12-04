@@ -680,6 +680,7 @@ async fn replace_config_snapshot_rebuilds_dynamic_range_matcher() {
     internal_tx
         .send(InternalCommand::ReplaceConfigSnapshot {
             config: Box::new(replacement),
+            deletions: Vec::new(),
             ack: Some(ack_tx),
         })
         .await
@@ -735,6 +736,7 @@ async fn replace_config_snapshot_updates_dynamic_neighbor_limit_and_metrics() {
     internal_tx
         .send(InternalCommand::ReplaceConfigSnapshot {
             config: Box::new(replacement),
+            deletions: Vec::new(),
             ack: Some(ack_tx),
         })
         .await

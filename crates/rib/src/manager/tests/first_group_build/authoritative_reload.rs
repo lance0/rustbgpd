@@ -1,4 +1,5 @@
 //! Cold authoritative replacement: physical actor polls and the synchronous export oracle.
+mod grouped_limit_work;
 mod memo_capacity;
 
 use std::future::{Future, poll_fn};
@@ -77,6 +78,31 @@ impl Fleet {
     }
 
     fn with_members(rows: u16, sparse: bool, initial_tag: u32, members: u8) -> Self {
+        let (manager, tx, feeds) = Self::connect_members(rows, sparse, initial_tag, members);
+        let mut f = Self {
+            manager,
+            tx,
+            feeds,
+            wire: vec![Wire::new(); usize::from(members)],
+            last_deltas: Vec::new(),
+        };
+        f.read();
+        let accepted = f
+            .manager
+            .loc_rib
+            .iter()
+            .filter(|r| r.local_pref() < cutoff(initial_tag))
+            .count();
+        assert!(f.wire.iter().all(|view| view.len() == accepted));
+        f
+    }
+
+    fn connect_members(
+        rows: u16,
+        sparse: bool,
+        initial_tag: u32,
+        members: u8,
+    ) -> (RibManager, mpsc::Sender<RibUpdate>, Vec<Feed>) {
         let (mut manager, tx, _) = fixture(0);
         manager.first_group_build_min_routes = usize::MAX;
         let all = (0..rows)
@@ -124,26 +150,11 @@ impl Fleet {
             assert_eq!(manager.peer_rs_control[&peer], 64512);
             feeds.push(rx);
         }
-        let mut f = Self {
-            manager,
-            tx,
-            feeds,
-            wire: vec![Wire::new(); usize::from(members)],
-            last_deltas: Vec::new(),
-        };
-        f.read();
-        let accepted = f
-            .manager
-            .loc_rib
-            .iter()
-            .filter(|r| r.local_pref() < cutoff(initial_tag))
-            .count();
-        assert!(f.wire.iter().all(|view| view.len() == accepted));
         assert_eq!(
-            f.manager.grouped_member_of(receiver(1)),
-            f.manager.grouped_member_of(receiver(2))
+            manager.grouped_member_of(receiver(1)),
+            manager.grouped_member_of(receiver(2))
         );
-        f
+        (manager, tx, feeds)
     }
 
     fn read(&mut self) {
@@ -180,7 +191,10 @@ impl Reply {
                     actual,
                     (1..=*members)
                         .rev()
-                        .map(|n| PeerExportPolicyRestoreReceipt::Restored { peer: receiver(n) })
+                        .map(|n| PeerExportPolicyRestoreReceipt::Restored {
+                            peer: receiver(n),
+                            original_matched: false
+                        })
                         .collect::<Vec<_>>()
                 ),
                 Err(Empty) => return false,
@@ -195,6 +209,7 @@ fn command(target: &PolicyChain, restore: bool, members: u8) -> (RibUpdate, Repl
     // The live candidate bank is observable even while the staged policy is private.
     let replacements = (1..=members)
         .map(|n| PeerExportPolicyReplacement {
+            original_registration: None,
             peer: receiver(n),
             export_policy: Some(target.share()),
         })
@@ -669,6 +684,7 @@ fn paced_authoritative_commit_retires_the_old_source_after_reply_in_bounded_page
 fn apply_empty_clean_batch(manager: &mut RibManager) {
     let (reply, mut rx) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: Vec::new(),
         reply,
     });

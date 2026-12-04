@@ -14,6 +14,9 @@ use rustbgpd_policy::{
 
 use super::*;
 
+mod grouped_fleet_hold;
+mod held_policy;
+mod reserved_refusals;
 #[path = "update_groups_harness.rs"]
 mod update_groups_harness;
 use crate::attr_set::AttrSet;
@@ -542,7 +545,7 @@ async fn peer_up_with_capacity(
 ) -> mpsc::Receiver<OutboundRouteUpdate> {
     let (out_tx, mut out_rx) = mpsc::channel(capacity);
     let add_path_send_families = if spec.add_path_send_max > 0 {
-        ipv4_sendable()
+        add_path_limits(ipv4_sendable(), spec.add_path_send_max)
     } else {
         vec![]
     };
@@ -798,7 +801,7 @@ fn installed_export_chain_query_ignores_update_grouping() {
             add_path_send_families: if add_path_send_max == 0 {
                 vec![]
             } else {
-                ipv4_sendable()
+                add_path_limits(ipv4_sendable(), add_path_send_max)
             },
             add_path_send_max,
             negotiated_orf_recv: vec![],
@@ -2431,6 +2434,7 @@ async fn apply_authoritative_policy_handoff(
     for &peer in peers {
         let (reply, response) = oneshot::channel();
         tx.send(RibUpdate::ReplacePeerExportPolicy {
+            expected_registration: None,
             peer,
             export_policy: export_policy.clone(),
             reply,
@@ -2543,9 +2547,11 @@ async fn run_clean_transition_equivalence(force_ungrouped: bool) -> Vec<Vec<Stri
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(next_policy.clone()),
             })
@@ -2665,6 +2671,7 @@ async fn replace_export_policy_after_peer_down_returns_typed_not_found() {
     .unwrap();
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer,
         export_policy: None,
         reply,
@@ -3089,6 +3096,7 @@ async fn content_identical_policy_replace_is_key_stable() {
     // same interned index ⇒ identical key ⇒ no regroup.
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer,
         export_policy: Some(deny_chain(prefix)),
         reply: reply_tx,
@@ -3117,6 +3125,7 @@ async fn content_identical_policy_replace_is_key_stable() {
     let other = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer,
         export_policy: Some(deny_chain(other)),
         reply: reply_tx,
@@ -3143,6 +3152,7 @@ async fn content_identical_policy_replace_is_key_stable() {
     // path with the recorded reason (also a regroup).
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer,
         export_policy: Some(peer_context_chain()),
         reply: reply_tx,
@@ -3338,9 +3348,11 @@ async fn clean_policy_transition_builds_and_probes_once_per_wire_cohort() {
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(next_policy.clone()),
             })
@@ -3506,9 +3518,11 @@ async fn divergent_group_handoff_count(members: u8) -> f64 {
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: PeerId::from_addr(peer),
                 export_policy: Some(next_policy.clone()),
             })
@@ -3670,9 +3684,11 @@ async fn clean_policy_transition_replies_for_cohort_and_leaves_unrelated_debt_vi
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: cohort
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: PeerId::from_addr(peer),
                 export_policy: Some(next_policy.clone()),
             })
@@ -3839,9 +3855,11 @@ async fn clean_policy_transition_existing_destination_shares_every_members_count
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: moving
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(next_policy.clone()),
             })
@@ -3991,12 +4009,14 @@ async fn clean_policy_transition_isolates_readiness_from_general_query_flood() {
     let replacements = peers
         .iter()
         .map(|&peer| crate::update::PeerExportPolicyReplacement {
+            original_registration: None,
             peer: PeerId::from_addr(peer),
             export_policy: Some(next_policy.clone()),
         })
         .collect::<Vec<_>>();
     let (reply, mut response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements,
         reply,
     })
@@ -4169,7 +4189,7 @@ async fn rejected_policy_transition_batches_leave_observability_idle() {
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, metrics.clone());
 
     let (empty_reply, empty_response) = oneshot::channel();
-    manager.handle_replace_peer_export_policies(Vec::new(), empty_reply);
+    manager.handle_replace_peer_export_policies(None, Vec::new(), empty_reply);
     assert_eq!(
         empty_response.await.unwrap(),
         Ok(crate::update::ExportPolicyCohortOutcome::Committed)
@@ -4179,7 +4199,9 @@ async fn rejected_policy_transition_batches_leave_observability_idle() {
     // naming only unregistered peers settles like an empty one.
     let (unregistered_reply, unregistered_response) = oneshot::channel();
     manager.handle_replace_peer_export_policies(
+        None,
         vec![crate::update::PeerExportPolicyReplacement {
+            original_registration: None,
             peer: PeerId::from_addr("192.0.2.250".parse().unwrap()),
             export_policy: None,
         }],
@@ -4339,6 +4361,7 @@ async fn abandoned_authoritative_replacement_batch_is_skipped() {
 
         manager.handle_replace_peer_export_policies_authoritatively(
             vec![crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(deny_all),
             }],
@@ -4378,12 +4401,13 @@ async fn duplicate_pending_policy_transition_returns_internal_error_without_gaug
     let (outbound_tx, _outbound_rx) = mpsc::channel(1);
     manager.outbound_peers.insert(peer, outbound_tx);
     let replacement = crate::update::PeerExportPolicyReplacement {
+        original_registration: None,
         peer,
         export_policy: None,
     };
 
     let (first_reply, mut first_response) = oneshot::channel();
-    manager.handle_replace_peer_export_policies(vec![replacement.clone()], first_reply);
+    manager.handle_replace_peer_export_policies(None, vec![replacement.clone()], first_reply);
     assert!(matches!(
         first_response.try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
@@ -4395,7 +4419,7 @@ async fn duplicate_pending_policy_transition_returns_internal_error_without_gaug
     );
 
     let (duplicate_reply, duplicate_response) = oneshot::channel();
-    manager.handle_replace_peer_export_policies(vec![replacement], duplicate_reply);
+    manager.handle_replace_peer_export_policies(None, vec![replacement], duplicate_reply);
     assert_eq!(
         duplicate_response.await.unwrap().unwrap_err(),
         "internal RIB sequencing error: policy transition already in progress"
@@ -4433,7 +4457,9 @@ async fn accepted_policy_transition_does_not_drain_prequeued_general_queries() {
     manager.outbound_peers.insert(peer, outbound_tx);
     let (transition_reply, mut transition_response) = oneshot::channel();
     manager.handle_replace_peer_export_policies(
+        None,
         vec![crate::update::PeerExportPolicyReplacement {
+            original_registration: None,
             peer,
             export_policy: None,
         }],
@@ -4574,9 +4600,11 @@ async fn clean_policy_transition_finishes_after_reply_and_channels_close() {
 
     let (reply, dropped_response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: PeerId::from_addr(peer),
                 export_policy: Some(next_policy.clone()),
             })
@@ -4683,9 +4711,11 @@ async fn clean_policy_transition_fence_returns_exhausted_fleet_rows_without_new_
 
     let (reply, reply_rx) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: PeerId::from_addr(peer),
                 export_policy: Some(next_policy.clone()),
             })
@@ -4804,9 +4834,11 @@ async fn clean_policy_transition_falls_back_wholesale_on_member_ceiling_rejectio
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(next_policy.clone()),
             })
@@ -4929,9 +4961,11 @@ async fn clean_policy_transition_falls_back_wholesale_on_member_ceiling_rejectio
     // rollback destination canonicalizes every member, not just its creator.
     let (rollback_reply, rollback_response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(old_policy.clone()),
             })
@@ -5061,9 +5095,11 @@ async fn clean_policy_transition_falls_back_wholesale_for_add_path_member() {
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(next_policy.clone()),
             })
@@ -5215,9 +5251,11 @@ async fn clean_policy_transition_admits_rs_control_members_on_untagged_inventory
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(next_policy.clone()),
             })
@@ -5365,9 +5403,11 @@ async fn clean_policy_transition_tagged_source_keeps_rs_members_on_authoritative
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(next_policy.clone()),
             })
@@ -5487,9 +5527,11 @@ async fn clean_policy_transition_saturation_falls_back_and_heals_without_duplica
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(next_policy.clone()),
             })
@@ -5613,9 +5655,11 @@ async fn clean_policy_transition_generation_change_rejects_stale_plan() {
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(next_policy.clone()),
             })
@@ -5840,6 +5884,7 @@ async fn residue_gauge_clears_after_dirty_leaver_moves_to_per_peer_path() {
     // extra withdraw — still residue.
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer,
         export_policy: Some(peer_context_chain()),
         reply: reply_tx,
@@ -5957,6 +6002,7 @@ async fn content_identical_replace_keeps_export_term_hit_counters() {
     // SIGHUP / txn no-op shape). The installed instance must survive.
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer,
         export_policy: Some(deny_chain(denied)),
         reply: reply_tx,
@@ -5993,6 +6039,7 @@ async fn content_identical_replace_keeps_export_term_hit_counters() {
     // in the table), pinning "reset on material change".
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer,
         export_policy: Some(deny_chain(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24))),
         reply: reply_tx,
@@ -6514,9 +6561,11 @@ pub(super) fn start_clean_transition(
 ) -> oneshot::Receiver<Result<crate::update::ExportPolicyCohortOutcome, String>> {
     let (reply, response) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(next_policy.clone()),
             })
@@ -6536,9 +6585,11 @@ async fn assert_fenced_destination_waits_for_registration(
     manager.rx = rx;
     let (reply, response) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: members
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: None,
             })
@@ -6597,6 +6648,7 @@ async fn cold_registration_and_policy_use_one_destination_in_both_orders() {
         let prepare = |manager: &mut RibManager| {
             let (reply, response) = oneshot::channel();
             manager.handle_update(RibUpdate::PrepareExportPolicyDestination {
+                preparation: None,
                 peer: members[0],
                 export_policy: None,
                 reply,
@@ -7161,9 +7213,11 @@ async fn post_commit_query_trace_is_consumed_by_idle_select_arm_query() {
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(next_policy.clone()),
             })
@@ -7626,9 +7680,11 @@ async fn fence_holds_queued_work_until_commit_flush_terminal() {
     // all queued behind the owned transition.
     let (reply_mid, response_mid) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(mid_policy.clone()),
             })
@@ -7653,9 +7709,11 @@ async fn fence_holds_queued_work_until_commit_flush_terminal() {
     .unwrap();
     let (reply_final, response_final) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(final_policy.clone()),
             })
@@ -9608,6 +9666,7 @@ async fn prepared_destination_commits_with_interleaved_churn() {
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::PrepareExportPolicyDestination {
+        preparation: None,
         peer: PeerId::from_addr(peers[0]),
         export_policy: Some(next_policy.clone()),
         reply,
@@ -9643,9 +9702,11 @@ async fn prepared_destination_commits_with_interleaved_churn() {
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: PeerId::from_addr(peer),
                 export_policy: Some(next_policy.clone()),
             })
@@ -9729,6 +9790,7 @@ async fn discarded_prepared_destination_is_removed() {
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::PrepareExportPolicyDestination {
+        preparation: None,
         peer: PeerId::from_addr(peers[0]),
         export_policy: Some(next_policy.clone()),
         reply,
@@ -9739,6 +9801,7 @@ async fn discarded_prepared_destination_is_removed() {
     assert_eq!(query_uncommitted_policy_transition_groups(&tx).await, 1);
 
     tx.send(RibUpdate::DiscardPreparedExportPolicyDestination {
+        prepared_batch: None,
         peer: PeerId::from_addr(peers[0]),
         export_policy: Some(next_policy),
     })
@@ -9846,6 +9909,7 @@ async fn destination_prestage_completes_under_sustained_ingress() {
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::PrepareExportPolicyDestination {
+        preparation: None,
         peer: PeerId::from_addr(peers[0]),
         export_policy: Some(next_policy),
         reply,
@@ -9936,6 +10000,7 @@ async fn transition_immediately_after_prepare_commits_without_leaks() {
     // preparation mid-walk or find it complete — both must commit cleanly.
     let (prepare_reply, prepare_response) = oneshot::channel();
     tx.send(RibUpdate::PrepareExportPolicyDestination {
+        preparation: None,
         peer: PeerId::from_addr(peers[0]),
         export_policy: Some(next_policy.clone()),
         reply: prepare_reply,
@@ -9944,9 +10009,11 @@ async fn transition_immediately_after_prepare_commits_without_leaks() {
     .unwrap();
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: PeerId::from_addr(peer),
                 export_policy: Some(next_policy.clone()),
             })
@@ -10037,6 +10104,7 @@ async fn prestage_mid_walk_join_of_prestaged_destination() {
     // on the still-partial prestaged table.
     let (reply, prepare_response) = oneshot::channel();
     tx.send(RibUpdate::PrepareExportPolicyDestination {
+        preparation: None,
         peer: PeerId::from_addr(peers[0]),
         export_policy: Some(next_policy.clone()),
         reply,
@@ -10304,6 +10372,7 @@ async fn prestage_discarded_when_cohort_resolves_different_destination() {
     // Prepare one destination and let the walk complete.
     let (prepare_reply, prepare_response) = oneshot::channel();
     tx.send(RibUpdate::PrepareExportPolicyDestination {
+        preparation: None,
         peer: PeerId::from_addr(peers[0]),
         export_policy: Some(prepared_policy.clone()),
         reply: prepare_reply,
@@ -10315,9 +10384,11 @@ async fn prestage_discarded_when_cohort_resolves_different_destination() {
     // The cohort then commits under a DIFFERENT policy (different group key).
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: peers
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: PeerId::from_addr(peer),
                 export_policy: Some(committed_policy.clone()),
             })
@@ -10827,12 +10898,16 @@ fn replacement_cleanup_skips_scalar_walks_and_interleaves_owned_drops() {
 /// Four routes across both unicast families keep readiness counts distinct
 /// from either family's count without depending on scheduler timing.
 fn replacement_readiness_fleet(export_policy: &PolicyChain) -> BatchedPcbFleet {
+    replacement_readiness_fleet_n(export_policy, 4)
+}
+
+fn replacement_readiness_fleet_n(export_policy: &PolicyChain, members: u8) -> BatchedPcbFleet {
     let (_tx, rx) = mpsc::channel(1);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
     manager.flush_poll_budget = Duration::ZERO;
     let probes = Arc::new(AtomicUsize::new(0));
     let reuses = Arc::new(AtomicUsize::new(0));
-    let members: Vec<PeerId> = (1..=4)
+    let members: Vec<PeerId> = (1..=members)
         .map(|index| peer_v4(Ipv4Addr::new(10, 54, 0, index)))
         .collect();
     let mut receivers = Vec::new();
@@ -11340,12 +11415,12 @@ pub(super) fn queue_replacement_readiness(
 #[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "the regression exercises both registration paths and negotiated limit replay with all non-readiness lanes fenced"
+    reason = "the regression exercises grouped, ungrouped and Add-Path registrations with all non-readiness lanes fenced"
 )]
 fn initial_export_services_interior_readiness_and_fences_other_lanes() {
     // A grouped join scopes its inventory to the group residue (empty
     // here), so the full inventory walk is an ungrouped-join stage.
-    for (ungrouped, limits_update, stage) in [
+    for (ungrouped, add_path, stage) in [
         (true, false, "initial_inventory"),
         (false, false, "initial_group_replay"),
         (true, false, "initial_ungrouped_staging"),
@@ -11369,25 +11444,14 @@ fn initial_export_services_interior_readiness_and_fences_other_lanes() {
             orr_vantage: None,
             per_client_best: false,
             interpret_rfc1997: true,
-            add_path_send_families: if limits_update {
-                ipv4_sendable()
+            add_path_send_families: if add_path {
+                add_path_limits(ipv4_sendable(), 2)
             } else {
                 vec![]
             },
-            add_path_send_max: u32::from(limits_update),
+            add_path_send_max: if add_path { 2 } else { 0 },
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
-        };
-        let action = if limits_update {
-            fleet.manager.handle_update(registration);
-            while outbound_rx.try_recv().map(delivered).is_ok() {}
-            RibUpdate::PeerAddPathLimits {
-                peer,
-                session_id: 7,
-                limits: vec![((Afi::Ipv4, Safi::Unicast), 2)],
-            }
-        } else {
-            registration
         };
         fleet.manager.replacement_readiness_receipts.clear();
         let (readiness_tx, readiness_rx) = mpsc::channel(8);
@@ -11457,7 +11521,7 @@ fn initial_export_services_interior_readiness_and_fences_other_lanes() {
                 }
             }
         }));
-        fleet.manager.handle_update(action);
+        fleet.manager.handle_update(registration);
         assert!(
             visits.load(Ordering::Relaxed) >= 2,
             "{stage}: interior not reached"
@@ -11466,7 +11530,7 @@ fn initial_export_services_interior_readiness_and_fences_other_lanes() {
         assert_eq!(fleet.manager.outbound_session_ids.get(&peer), Some(&7));
         assert_eq!(fleet.manager.grouped_member_of(peer).is_none(), ungrouped);
         // A registration installs under the ingest owner, then exports
-        // under its own; a limits replay only exports.
+        // under its own.
         let receipts = &fleet.manager.replacement_readiness_receipts;
         let export = super::super::ReadinessOwnerKind::Replacement;
         assert_eq!(
@@ -11474,11 +11538,7 @@ fn initial_export_services_interior_readiness_and_fences_other_lanes() {
                 .iter()
                 .map(|receipt| receipt.kind)
                 .collect::<Vec<_>>(),
-            if limits_update {
-                vec![export]
-            } else {
-                vec![super::super::ReadinessOwnerKind::Ingest, export]
-            },
+            [super::super::ReadinessOwnerKind::Ingest, export],
             "{stage}"
         );
         assert_eq!(receipts.last().unwrap().serviced, 1);
@@ -15688,8 +15748,7 @@ fn replacement_readiness_services_production_interiors_before_ack_and_queued_mut
         let (reply, response) = oneshot::channel();
         let response = Arc::new(Mutex::new(response));
         // The forward batch hands residual members to the paced walk, so the
-        // per-member interiors run in a paced command, here one that admits
-        // every member.
+        // per-member interiors run in the paced commands that apply them.
         let residual = matches!(
             stage,
             "fallback_baseline" | "family_commit" | "outbound_limits"
@@ -15778,28 +15837,53 @@ fn replacement_readiness_services_production_interiors_before_ack_and_queued_mut
                     reply,
                 });
         }
-        assert!(
-            visits.load(Ordering::Relaxed) >= 2,
-            "{stage}: interior hook was not exercised"
-        );
-        assert_eq!(
-            terminals.load(Ordering::Relaxed),
-            1,
-            "{stage}: nested scope finalized early"
-        );
-        if residual {
+        let mut commands = 0;
+        loop {
+            commands += 1;
+            assert!(
+                visits.load(Ordering::Relaxed) >= 2,
+                "{stage}: interior hook was not exercised"
+            );
+            assert_eq!(
+                terminals.load(Ordering::Relaxed),
+                commands,
+                "{stage}: nested scope finalized early"
+            );
+            assert!(fleet.manager.replacement_readiness.is_none());
+            assert!(fleet.manager.pending_regroup_baseline.is_empty());
+            assert!(fleet.manager.dirty_peers.is_empty());
+            assert_eq!(fleet.manager.replacement_readiness_receipts.len(), commands);
+            assert_eq!(
+                fleet.manager.replacement_readiness_receipts[commands - 1].serviced,
+                1
+            );
+            assert_eq!(fleet.manager.loc_rib.len(), 4);
+            if !residual {
+                assert_eq!(response.lock().unwrap().try_recv().unwrap(), Ok(vec![]));
+                break;
+            }
             let outcome = paced_response.lock().unwrap().try_recv().unwrap().unwrap();
-            assert_eq!(outcome.pending, Vec::<PeerId>::new(), "{stage}");
-            assert_eq!(outcome.skipped, Vec::<PeerId>::new(), "{stage}");
-        } else {
-            assert_eq!(response.lock().unwrap().try_recv().unwrap(), Ok(vec![]));
+            assert!(outcome.skipped.is_empty(), "{stage}");
+            if stage == "outbound_limits" {
+                assert_eq!(outcome.applied, 1);
+                assert_eq!(outcome.pending, fleet.members[commands..]);
+            } else {
+                assert!(outcome.pending.is_empty(), "{stage}");
+            }
+            if outcome.pending.is_empty() {
+                break;
+            }
+            let (reply, next_response) = oneshot::channel();
+            *paced_response.lock().unwrap() = next_response;
+            visits.store(0, Ordering::Relaxed);
+            fleet
+                .manager
+                .handle_update(RibUpdate::ApplyPacedExportPolicies {
+                    replacements: batch_replacements(&outcome.pending, &next),
+                    cost: outcome.cost,
+                    reply,
+                });
         }
-        assert!(fleet.manager.replacement_readiness.is_none());
-        assert!(fleet.manager.pending_regroup_baseline.is_empty());
-        assert!(fleet.manager.dirty_peers.is_empty());
-        assert_eq!(fleet.manager.replacement_readiness_receipts.len(), 1);
-        assert_eq!(fleet.manager.replacement_readiness_receipts[0].serviced, 1);
-        assert_eq!(fleet.manager.loc_rib.len(), 4);
         if stage == "outbound_limits" {
             for peer in &fleet.members {
                 let rib_out = &fleet.manager.adj_ribs_out[peer];
@@ -16219,6 +16303,7 @@ fn batch_replacements(
     members
         .iter()
         .map(|&peer| crate::update::PeerExportPolicyReplacement {
+            original_registration: None,
             peer,
             export_policy: Some(export_policy.clone()),
         })
@@ -17675,6 +17760,7 @@ fn duplicate_peer_authoritative_batch_retires_prestaged_inventory() {
     let policy = community_chain(0xFDE8_2102);
     complete_prestage(&mut manager, peers[0], &policy);
     let duplicate = crate::update::PeerExportPolicyReplacement {
+        original_registration: None,
         peer: peers[1],
         export_policy: Some(policy.clone()),
     };
@@ -17987,10 +18073,12 @@ fn authoritative_rejected_and_duplicate_paths_emit_one_terminal_each() {
         .manager
         .apply_export_policy_replacements_synchronously(vec![
             crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(b.clone()),
             },
             crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(a.clone()),
             },
@@ -18023,14 +18111,17 @@ fn rollback_batch_reverses_order_reports_missing_and_rejects_duplicates() {
     let missing = peer_v4(Ipv4Addr::new(10, 99, 0, 1));
     let supplied = vec![
         PeerExportPolicyReplacement {
+            original_registration: None,
             peer: fleet.members[0],
             export_policy: Some(prior.clone()),
         },
         PeerExportPolicyReplacement {
+            original_registration: None,
             peer: fleet.members[1],
             export_policy: Some(prior.clone()),
         },
         PeerExportPolicyReplacement {
+            original_registration: None,
             peer: missing,
             export_policy: Some(prior.clone()),
         },
@@ -18044,9 +18135,11 @@ fn rollback_batch_reverses_order_reports_missing_and_rejects_duplicates() {
         vec![
             PeerExportPolicyRestoreReceipt::NotFound { peer: missing },
             PeerExportPolicyRestoreReceipt::Restored {
+                original_matched: false,
                 peer: fleet.members[1]
             },
             PeerExportPolicyRestoreReceipt::Restored {
+                original_matched: false,
                 peer: fleet.members[0]
             },
         ]
@@ -18064,10 +18157,12 @@ fn rollback_batch_reverses_order_reports_missing_and_rejects_duplicates() {
         .manager
         .restore_export_policy_replacements_synchronously(vec![
             PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: duplicate,
                 export_policy: Some(candidate.clone()),
             },
             PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: duplicate,
                 export_policy: None,
             },
@@ -18237,6 +18332,182 @@ fn batched_authoritative_pcb_cohort_commits_in_one_shared_transition() {
     }
 }
 
+#[test]
+fn held_policy_move_replays_a_newly_permitted_alternate_on_release() {
+    assert_held_alternate(false);
+}
+
+#[test]
+fn held_policy_restore_replays_a_newly_permitted_alternate_on_release() {
+    assert_held_alternate(true);
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one receiver follows a single policy move from its actual OLD advertisements to released attributes"
+)]
+fn assert_held_alternate(restore: bool) {
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let key = Prefix::V4(prefix);
+    let old = deny_prefixes_chain(&[key]);
+    let mut statement = deny_statement(prefix);
+    statement.action = PolicyAction::Permit;
+    statement.modifications.communities_add.push(0xFDE8_0002);
+    let new = PolicyChain::new(vec![Policy {
+        entries: vec![statement],
+        default_action: PolicyAction::Permit,
+    }]);
+    let mut fleet = batched_pcb_fleet(Some(if restore { &new } else { &old }));
+    let incumbent = fleet.members[3];
+    let manager = &mut fleet.manager;
+    if !restore {
+        assert_eq!(
+            manager
+                .apply_export_policy_replacements_deferring_residual(batch_replacements(
+                    &[incumbent],
+                    &new
+                ))
+                .unwrap(),
+            [] as [PeerId; 0]
+        );
+    }
+    let destination = manager.grouped_member_of(incumbent).unwrap();
+    let winner = manager.group_ribs[&destination]
+        .table
+        .get(&key, 0)
+        .unwrap()
+        .peer;
+    let alternate = fleet.members[..2]
+        .iter()
+        .copied()
+        .find(|&peer| peer != winner)
+        .unwrap();
+    let index = fleet
+        .members
+        .iter()
+        .position(|&peer| peer == winner)
+        .unwrap();
+    if restore {
+        assert_eq!(
+            manager
+                .apply_export_policy_replacements_deferring_residual(batch_replacements(
+                    &[winner],
+                    &old
+                ))
+                .unwrap(),
+            [] as [PeerId; 0]
+        );
+        let mut withdrawn = false;
+        while let Ok(update) = fleet.receivers[index].try_recv().map(delivered) {
+            withdrawn |= update.unicast_withdrawals().any(|&id| id == (key, 0));
+        }
+        assert!(withdrawn, "the no-hold forward move removed the alternate");
+    }
+    let waiter = Ipv4Addr::new(192, 0, 2, 83);
+    let family = (Afi::Ipv4, Safi::Unicast);
+    fleet.manager = fleet
+        .manager
+        .with_selection_deferral(crate::SelectionDeferralConfig {
+            timeout: Duration::from_secs(60),
+            waiters: vec![crate::SelectionDeferralWaiterConfig {
+                peer: peer_v4(waiter).into(),
+                families: vec![family],
+            }],
+        });
+    let manager = &mut fleet.manager;
+    let _waiter_rx =
+        super::selection_deferral_dirty_rtbh::connect(manager, waiter, 64, true, false);
+    assert!(manager.selection_deferred(family));
+    if restore {
+        manager.owe_eor(winner, family);
+    }
+    assert!(
+        !manager
+            .initial_group_admitted(winner)
+            .unwrap()
+            .contains(&ExactExportKey::Unicast(key, 0))
+    );
+    let replacements = batch_replacements(&[winner], &new);
+    if restore {
+        assert_eq!(
+            manager
+                .restore_export_policy_replacements_deferring_residual(replacements)
+                .unwrap(),
+            [crate::update::PeerExportPolicyRestoreReceipt::Restored {
+                peer: winner,
+                original_matched: false,
+            }]
+        );
+    } else {
+        assert_eq!(
+            manager
+                .apply_export_policy_replacements_deferring_residual(replacements)
+                .unwrap(),
+            [] as [PeerId; 0]
+        );
+    }
+    assert_eq!(
+        manager
+            .authoritative_transition_receipts
+            .last()
+            .unwrap()
+            .shared_members,
+        1
+    );
+    let received = |rx: &mut mpsc::Receiver<OutboundRouteUpdate>| {
+        let (mut routes, mut markers) = (0, 0);
+        while let Ok(update) = rx.try_recv().map(delivered) {
+            assert!(
+                update
+                    .unicast_withdrawals()
+                    .all(|(prefix, _)| *prefix != key),
+                "the receiver never held a route to withdraw here"
+            );
+            for row in update.announce.iter().filter(|row| {
+                row.prefix == key && Some(row.peer) != update.announce_source_exclusion
+            }) {
+                assert_eq!(markers, 0, "the family's End-of-RIB overtook its route");
+                assert_eq!((row.peer, row.path_id), (alternate, 0));
+                assert!(row.communities().contains(&0xFDE8_0002));
+                routes += 1;
+            }
+            markers += update
+                .end_of_rib
+                .iter()
+                .filter(|&&marker| marker == family)
+                .count();
+        }
+        (routes, markers)
+    };
+    assert_eq!(
+        received(&mut fleet.receivers[index]),
+        (0, 0),
+        "the alternate or its marker reached the receiver before release"
+    );
+    if restore {
+        manager.expire_selection_deferral();
+    } else {
+        manager.handle_update(RibUpdate::EndOfRib {
+            peer: peer_v4(waiter),
+            session_id: 83,
+            afi: family.0,
+            safi: family.1,
+        });
+    }
+    while manager.unicast_release_runnable() {
+        manager.advance_unicast_release();
+    }
+    for _ in 0..4 {
+        if manager.next_late_release_join().is_none() {
+            break;
+        }
+        manager.recover_late_release_join();
+    }
+    let (routes, markers) = received(&mut fleet.receivers[index]);
+    assert!(routes > 0, "release must send the permitted alternate");
+    assert_eq!(markers, usize::from(restore));
+}
+
 /// The batched wire delta is O(actual policy diff), not O(table): a
 /// chain change touching one prefix announces exactly that slot (and
 /// its lane substitution toward the winner's source) — every unchanged
@@ -18252,6 +18523,19 @@ fn batched_authoritative_apply_announces_only_changed_slots() {
         entries: vec![statement],
         default_action: PolicyAction::Permit,
     }]);
+    // Represent earlier refusals through the ordinary ledger writer. The
+    // shared winner's source receives this key only in its lane supplement.
+    let changed = ExactExportKey::Unicast(Prefix::V4(shared_prefix), 0);
+    let untouched =
+        ExactExportKey::Unicast(Prefix::V4(Ipv4Prefix::new(Ipv4Addr::LOCALHOST, 32)), 0);
+    for &peer in &fleet.members {
+        for key in [&changed, &untouched] {
+            fleet
+                .manager
+                .set_exact_export_rejection(peer, key.clone(), true);
+        }
+    }
+    let work_before = reserved_refusals::work();
     let passes_before = fleet.manager.adj_rib_out_commit_stats.metrics_handle_clones;
 
     let (reply, mut response) = oneshot::channel();
@@ -18263,6 +18547,24 @@ fn batched_authoritative_apply_announces_only_changed_slots() {
         });
     assert_eq!(response.try_recv().unwrap(), Ok(vec![]));
 
+    let work_after = reserved_refusals::work();
+    assert_eq!(work_after[3] - work_before[3], 1, "one private supplement");
+    assert_eq!(
+        work_after[4] - work_before[4],
+        4,
+        "one real clear per member"
+    );
+    assert_eq!(
+        work_after[5] - work_before[5],
+        4,
+        "only untouched records recounted"
+    );
+    for peer in &fleet.members {
+        assert_eq!(
+            fleet.manager.peer_unexportable[peer],
+            HashSet::from([untouched.clone()])
+        );
+    }
     let stats = fleet.manager.policy_transition_stats;
     assert_eq!(stats.batched_authoritative_shared_members, 4);
     assert_eq!(stats.batched_authoritative_fallback_members, 0);
@@ -18308,10 +18610,15 @@ fn batched_authoritative_apply_skips_unregistered_and_degrades_dead_channels() {
     let mut fleet = batched_pcb_fleet(Some(&old_policy));
     // Kill the last member's outbound channel before the batch.
     let dead = fleet.members[3];
+    let key = ExactExportKey::Unicast(Prefix::V4(fleet.shared_prefix), 0);
+    fleet
+        .manager
+        .set_exact_export_rejection(dead, key.clone(), true);
     drop(fleet.receivers.pop().unwrap());
     let unregistered = peer_v4(Ipv4Addr::new(10, 40, 9, 9));
     let mut replacements = batch_replacements(&fleet.members, &next_policy);
     replacements.push(crate::update::PeerExportPolicyReplacement {
+        original_registration: None,
         peer: unregistered,
         export_policy: Some(next_policy.clone()),
     });
@@ -18341,6 +18648,7 @@ fn batched_authoritative_apply_skips_unregistered_and_degrades_dead_channels() {
     let destination_gid = fleet.manager.grouped_member_of(fleet.members[0]).unwrap();
     assert_eq!(fleet.manager.grouped_member_of(dead), Some(destination_gid));
     assert!(!fleet.manager.dirty_peers.contains(&dead));
+    assert!(fleet.manager.peer_unexportable[&dead].contains(&key));
     for receiver in &mut fleet.receivers {
         let shared = receiver.try_recv().map(delivered).unwrap();
         assert_eq!(shared.announce.len(), 5);
@@ -19148,6 +19456,7 @@ async fn send_peer_down(tx: &mpsc::Sender<RibUpdate>, peer: PeerId) {
 async fn replace_one(tx: &mpsc::Sender<RibUpdate>, peer: PeerId, chain: PolicyChain) {
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer,
         export_policy: Some(chain),
         reply,
@@ -19275,14 +19584,17 @@ async fn export_roster_follows_the_rib_through_every_owner_transition() {
     tx.send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
         replacements: vec![
             crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: a,
                 export_policy: Some(community_chain(0xFDE8_3603)),
             },
             crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: b,
                 export_policy: Some(community_chain(0xFDE8_3603)),
             },
             crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: c,
                 export_policy: Some(peer_context_chain_for(65097)),
             },
@@ -19295,6 +19607,7 @@ async fn export_roster_follows_the_rib_through_every_owner_transition() {
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ApplyPacedExportPolicies {
         replacements: vec![crate::update::PeerExportPolicyReplacement {
+            original_registration: None,
             peer: c,
             export_policy: Some(peer_context_chain_for(65097)),
         }],
@@ -19326,10 +19639,12 @@ async fn export_roster_follows_the_rib_through_every_owner_transition() {
     tx.send(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
         replacements: vec![
             crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: a,
                 export_policy: Some(community_chain(0xFDE8_3601)),
             },
             crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: c,
                 export_policy: Some(peer_context_chain()),
             },
@@ -20900,6 +21215,7 @@ impl OverlapPolicy {
             Self::Single => {
                 let (reply, response) = oneshot::channel();
                 tx.try_send(RibUpdate::ReplacePeerExportPolicy {
+                    expected_registration: None,
                     peer: members[0],
                     export_policy: None,
                     reply,
@@ -20915,6 +21231,7 @@ impl OverlapPolicy {
                     replacements: members[..2]
                         .iter()
                         .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                            original_registration: None,
                             peer,
                             export_policy: None,
                         })
@@ -21221,6 +21538,7 @@ async fn closing_a_parked_policy_reply_cancels_forward_but_still_restores() {
         let replacements = members
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: None,
             })
@@ -21295,6 +21613,7 @@ async fn canceled_optional_preparation_returns_the_healthy_scan_to_the_founder()
         .unwrap();
     let (reply, response) = oneshot::channel();
     manager.handle_update(RibUpdate::PrepareExportPolicyDestination {
+        preparation: None,
         peer: members[0],
         export_policy: None,
         reply,
@@ -21346,6 +21665,7 @@ async fn discarding_a_paced_preparation_retires_its_hold_withdrawals() {
     let _founder = join_overlap_founder(&mut manager, 1);
     let (reply, mut prepared) = oneshot::channel();
     manager.handle_update(RibUpdate::PrepareExportPolicyDestination {
+        preparation: None,
         peer: members[0],
         export_policy: None,
         reply,
@@ -21379,6 +21699,7 @@ async fn discarding_a_paced_preparation_retires_its_hold_withdrawals() {
     assert!(manager.hold_exempt_withdrawn[&owner].contains(&(prefix, 0)));
 
     manager.handle_update(RibUpdate::DiscardPreparedExportPolicyDestination {
+        prepared_batch: None,
         peer: members[0],
         export_policy: None,
     });

@@ -1846,6 +1846,9 @@ async fn fake_typed_transaction_manager_actor(
             rx.close();
         }
         match command {
+            InternalCommand::SequentialCatalogDelete { .. } => {
+                panic!("unexpected sequential reload deletion")
+            }
             InternalCommand::PlanTransactionConfig {
                 candidate, reply, ..
             } => {
@@ -4293,6 +4296,9 @@ families = ["ipv4_unicast"]
     tokio::spawn(async move {
         while let Some(command) = internal_rx.recv().await {
             match command {
+                InternalCommand::SequentialCatalogDelete { .. } => {
+                    panic!("unexpected sequential reload deletion")
+                }
                 InternalCommand::PlanTransactionConfig {
                     candidate,
                     expected_runtime_snapshot_token,
@@ -10794,7 +10800,7 @@ async fn config_transaction_plan_matches_real_post_apply_heterogeneous_update_gr
             peer_manager.install_established_policy_test_peer(neighbor.clone(), session_id),
         );
         // Production PeerUp negotiated-state fixture; wire OPEN is out of scope.
-        let add_path = (index == 4).then_some(vec![(Afi::Ipv4, Safi::Unicast)]);
+        let add_path = (index == 4).then_some(vec![((Afi::Ipv4, Safi::Unicast), 4)]);
         rib_tx
             .send(rustbgpd_rib::RibUpdate::PeerUp {
                 supersedes: None,

@@ -3678,7 +3678,11 @@ async fn end_of_rib_family_scope_leaves_nothing_for_a_full_pass() {
             is_ebgp: true,
             route_reflector_client: false,
             orr_vantage: None,
-            add_path_send_families: if add_path { dual.clone() } else { vec![] },
+            add_path_send_families: if add_path {
+                add_path_limits(dual.clone(), 2)
+            } else {
+                vec![]
+            },
             add_path_send_max: u32::from(add_path) * 2,
             negotiated_orf_recv: Vec::new(),
             negotiated_llgr_families: Vec::new(),

@@ -2340,7 +2340,7 @@ impl BgpMetrics {
         let rib_paced_fallback = IntCounterVec::new(
             Opts::new(
                 "bgp_rib_paced_fallback_total",
-                "Paced RIB decisions to decline a path, restart, or hand work to recovery, by job and cause.",
+                "Paced RIB decisions to decline a path, restart, finish a prefix over budget, or hand work to recovery, by job and cause.",
             ),
             &["job", "cause"],
         )
@@ -12825,6 +12825,7 @@ mod tests {
         use crate::reason_labels::{PacedFallbackCause, PacedJob};
         let metrics = BgpMetrics::new();
         metrics.record_rib_paced_fallback(PacedJob::InitialReplay, PacedFallbackCause::Lag);
+        metrics.record_rib_paced_fallback(PacedJob::ReleaseSelection, PacedFallbackCause::Lag);
         let families = metrics.registry().gather();
         let family = families
             .iter()
@@ -12839,7 +12840,8 @@ mod tests {
             assert_eq!(labels.len(), 2);
             assert_eq!(labels[0].name(), "cause");
             assert_eq!(labels[1].name(), "job");
-            let hit = labels[0].value() == "lag" && labels[1].value() == "initial_replay";
+            let hit = labels[0].value() == "lag"
+                && matches!(labels[1].value(), "initial_replay" | "release_selection");
             assert_eq!(metric.get_counter().get_value(), f64::from(u8::from(hit)));
         }
     }

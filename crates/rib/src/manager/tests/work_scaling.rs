@@ -278,6 +278,7 @@ fn policy_reload(size: usize) -> Work {
     let new = deny_prefixes_chain(&[Prefix::V4(prefix(1, 0))]);
     let replacements: Vec<_> = (0..size)
         .map(|index| crate::update::PeerExportPolicyReplacement {
+            original_registration: None,
             peer: member(index),
             export_policy: Some(new.clone()),
         })
@@ -287,6 +288,7 @@ fn policy_reload(size: usize) -> Work {
     let work = checkpoints_in(|| {
         let (reply, mut response) = tokio::sync::oneshot::channel();
         manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+            preparation: None,
             replacements: replacements.clone(),
             reply,
         });
@@ -434,6 +436,7 @@ fn evpn_cohort_reload(size: usize, arm: EvpnArm) -> Work {
             fleet
                 .manager
                 .handle_update(RibUpdate::ReplacePeerExportPolicy {
+                    expected_registration: None,
                     peer,
                     export_policy: Some(deny.clone()),
                     reply,
@@ -766,6 +769,7 @@ fn residual_cohort_reload(size: usize, arm: ResidualArm) -> Work {
         peers
             .iter()
             .map(|peer| crate::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: *peer,
                 export_policy: Some(chains[peer].clone()),
             })
@@ -814,6 +818,7 @@ fn residual_cohort_reload(size: usize, arm: ResidualArm) -> Work {
         peers
             .iter()
             .map(|peer| crate::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: *peer,
                 export_policy: Some(arm.chain(OLD)),
             })
@@ -829,7 +834,7 @@ fn residual_cohort_reload(size: usize, arm: ResidualArm) -> Work {
             .try_recv()
             .unwrap()
             .unwrap()
-            .into_iter()
+            .iter()
             .filter(|receipt| {
                 matches!(
                     receipt,
@@ -986,6 +991,7 @@ fn paced_restore_runs_without_its_caller_and_skips_a_departed_member() {
         peers
             .iter()
             .map(|peer| crate::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: *peer,
                 export_policy: Some(arm.chain(OLD)),
             })
@@ -1092,6 +1098,7 @@ fn shared_pair_in_batches(size: usize) -> Work {
                 replacements: batch
                     .iter()
                     .map(|peer| crate::PeerExportPolicyReplacement {
+                        original_registration: None,
                         peer: *peer,
                         export_policy: Some(arm.chain(NEW)),
                     })
@@ -1201,6 +1208,7 @@ fn singleton_move(how: SingletonMove, fleet: usize) -> Work {
             let (reply, mut response) = oneshot::channel();
             manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
                 replacements: vec![crate::PeerExportPolicyReplacement {
+                    original_registration: None,
                     peer: mover,
                     export_policy: Some(next),
                 }],
@@ -1215,6 +1223,7 @@ fn singleton_move(how: SingletonMove, fleet: usize) -> Work {
         SingletonMove::PerPeer => {
             let (reply, mut response) = oneshot::channel();
             manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+                expected_registration: None,
                 peer: mover,
                 export_policy: Some(next),
                 reply,
@@ -1382,6 +1391,7 @@ fn restoring_an_untouched_ungrouped_member_costs_no_resync() {
                 .restore_export_policy_replacements_synchronously(
                     peers
                         .map(|index| crate::PeerExportPolicyReplacement {
+                            original_registration: None,
                             peer: member(index),
                             export_policy: Some(arm.chain(OLD)),
                         })
@@ -1464,6 +1474,7 @@ fn dataset_pair_batches_after_the_first_go_to_the_paced_walk() {
         peers
             .iter()
             .map(|peer| crate::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: *peer,
                 export_policy: Some(next.clone()),
             })
@@ -1550,6 +1561,7 @@ fn refused_cold_cohort_retires_before_the_next_registration() {
         peers
             .iter()
             .map(|peer| crate::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: *peer,
                 export_policy: Some(chain.clone()),
             })
@@ -1682,6 +1694,7 @@ fn refused_cold_cohort_retires_before_the_next_registration() {
                         .rev()
                         .map(
                             |&peer| crate::update::PeerExportPolicyRestoreReceipt::Restored {
+                                original_matched: false,
                                 peer
                             }
                         )
@@ -1756,6 +1769,7 @@ fn refused_batch_keeps_matching_prepare_owned_until_cold_contention() {
     manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
         replacements: (0..4)
             .map(|i| crate::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: member(i),
                 export_policy: Some(next.clone()),
             })
@@ -2143,8 +2157,10 @@ fn destination_prestage_churn(size: usize, prepare: bool) -> Work {
         assert_eq!(response.try_recv().unwrap(), Ok(()));
         let (reply, mut response) = oneshot::channel();
         manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+            preparation: None,
             replacements: (0..size)
                 .map(|index| crate::update::PeerExportPolicyReplacement {
+                    original_registration: None,
                     peer: member(index),
                     export_policy: Some(new.clone()),
                 })
@@ -2483,7 +2499,7 @@ fn deferred_unicast_received_replay(size: usize) -> Work {
             ..
         } = &mut up
         {
-            *add_path_send_families = vec![(Afi::Ipv4, Safi::Unicast)];
+            *add_path_send_families = add_path_limits([(Afi::Ipv4, Safi::Unicast)], 2);
             *add_path_send_max = 2;
         }
         manager.handle_update(up);
@@ -2768,7 +2784,8 @@ fn deferred_unicast_sibling_initial_replay(size: usize) -> Work {
             ..
         } = &mut up
         {
-            *add_path_send_families = vec![(Afi::Ipv4, Safi::Unicast)];
+            *add_path_send_families =
+                add_path_limits([(Afi::Ipv4, Safi::Unicast)], u32::try_from(count).unwrap());
             *add_path_send_max = u32::try_from(count).unwrap();
         }
         manager.handle_update(up);
@@ -3752,7 +3769,7 @@ fn late_private_up(peer: PeerId, outbound_tx: mpsc::Sender<OutboundRouteUpdate>)
     } = &mut up
     {
         *per_client_best = true;
-        *add_path_send_families = vec![(Afi::Ipv4, Safi::Unicast)];
+        *add_path_send_families = add_path_limits([(Afi::Ipv4, Safi::Unicast)], 2);
         *add_path_send_max = 2;
     }
     up
@@ -3929,7 +3946,7 @@ fn add_path_rtbh_demotion(size: usize) -> Work {
         ..
     } = &mut up
     {
-        *add_path_send_families = vec![(Afi::Ipv4, Safi::Unicast)];
+        *add_path_send_families = add_path_limits([(Afi::Ipv4, Safi::Unicast)], u32::MAX);
         *add_path_send_max = u32::MAX;
     }
     manager.handle_update(up);
@@ -4035,7 +4052,7 @@ fn held_bulk_promotion(size: usize) -> Work {
         ..
     } = &mut up
     {
-        *add_path_send_families = vec![(Afi::Ipv4, Safi::Unicast)];
+        *add_path_send_families = add_path_limits([(Afi::Ipv4, Safi::Unicast)], u32::MAX);
         *add_path_send_max = u32::MAX;
     }
     manager.handle_update(up);

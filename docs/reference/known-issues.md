@@ -100,7 +100,8 @@ resolved.
     4.6 s (about 0.4 s for unicast), in a single untimed harness run. The
     session bound above does not change it: the wait is inside one inbound
     message, where every receiver's EVPN table grows at the same row
-    counts.
+    counts. At 150,000 routes, [three growth points](../perf/rib-pacing-waits-2026-12.md#private-evpn-receivers)
+    coincided with single-message processing times of 1.0, 1.9 and 4.8 s.
   - Whole-family sends of IPv4 and IPv6 unicast, v0.83.0 and earlier: a
     receiver that was owed a released family, or whose owed keys exceeded
     the keyed threshold (a quarter of its table), was sent the whole family
@@ -190,6 +191,57 @@ resolved.
     FlowSpec, BGP-LS and RT-Constrain owed whole still go
     out as one operation per receiver that is not charged against the
     outbound credit, in one RIB turn that grows with the family's table.
+
+- **Bulk unicast input delays an unrelated UPDATE past the 50 ms target at
+  one measured route-server shape.** On release candidate `0413cfd82`, the
+  longest wait in the bulk window was 131 ms in one run. On the earlier
+  main `7d24a5ac3` (untagged, after v0.84.0), it was 115–123 ms over five
+  runs. The project's target is under 50 ms, so this is a miss, not a
+  pass. Each figure is a run's worst wait, not a typical one.
+  All runs used one lab host and the skewed pacing-window workload in
+  the [reload-stall harness](../../bench/scale/reloadstall/README.md): 700
+  route-server clients and a base table of 400,400 IPv4 prefixes in total
+  (not per client), plus the extra prefixes sent as bulk input. The bulk
+  window covers ordinary unicast announcements, their withdrawals and the
+  interval between them; on the release candidate the maximum fell in the
+  announcements. A route-server session outside the 700 sent the
+  unrelated UPDATEs. Each wait ran from just before an UPDATE was sent
+  until another session outside the 700 received it or a newer one.
+  On this path, new prefixes can make in-memory hash tables grow. Growing
+  the index of announcing peers moves all its entries in one step. The
+  selected-route table, and an update group's export-policy denial table
+  when it is hashed, move about 1/16 of their entries per step once split,
+  so those steps also grow with the table. This growth has not been proven
+  to explain the whole wait.
+  There is no known workaround. These results do not cover other client
+  counts, table sizes, address families, hardware or versions. This entry
+  does not cover reloads. See the [bulk-window maxima](../perf/rib-pacing-waits-2026-12.md#bulk-input-and-policy-reloads).
+
+- **Policy reloads can delay unrelated route updates even when readiness
+  stays responsive.** At 700 clients and 400,400 IPv4 routes, the release
+  candidate `0413cfd82` measured worst waits of 45 and 60 ms in its two
+  reload windows in one run; the earlier `7d24a5ac3` runs measured
+  49.9–64.0 ms. When every client's export policy changed at each reload,
+  the whole-reload maximum was 52.6 ms (21.5 ms inside the transition
+  fence) on `373b9ff18`, with the shorter commit path in this release.
+  Before that change, the same full change measured 341–363 ms per reload
+  on `afbcac6b6`. See the [reload measurements and later comparison](../perf/rib-pacing-waits-2026-12.md#bulk-input-and-policy-reloads).
+
+- **A burst of peers negotiating IPv4 unicast and FlowSpec can delay other
+  updates during initial replay, even with no FlowSpec routes.** With 32
+  joiners and 10,000 IPv4 routes, an unrelated UPDATE waited 99–107 ms
+  from admission to RIB application on `bdc880276`. Later measurements did
+  not probe the [shared replay for the remaining 31 peers](../perf/rib-pacing-waits-2026-12.md#unicast-and-flowspec-join).
+
+- **Moving clients between export policies can delay other groups.** At
+  32 sessions, eight movers and 12,288 IPv4 routes, the worst wire wait
+  when moving into a new group was 24–31 ms with the outbound-limit fix in
+  this release, against 51–61 ms on the earlier `8bc2a8e53`. Moving one
+  limited client per command costs time on cold moves (149 ms with the
+  fix vs 140 ms on main, cold forward without the startup hold) and
+  memory on restore. One client's
+  move can still span its whole table. The [policy-move measurements](../perf/rib-pacing-waits-2026-12.md#policy-moves-with-limited-clients)
+  do not qualify larger tables or fleets where every client has a limit.
 
 - **A GR helper can keep a deleted RTBH whose prefix still has another
   route until End-of-RIB.** This applies after a planned restart, when a

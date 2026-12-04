@@ -223,7 +223,7 @@ fn peer_up_with(
     {
         *policy = export_policy;
         if add_path != 0 {
-            *add_path_send_families = families.to_vec();
+            *add_path_send_families = add_path_limits(families.to_vec(), add_path);
         }
         *add_path_send_max = add_path;
     }
@@ -903,7 +903,7 @@ async fn a_byte_cap_cursor_ahead_of_acceptance_in_blocks_makes_no_estimate() {
         let presizes = manager.adj_rib_out_commit_stats.walk_presizes;
         ([routes, keys], presizes)
     };
-    let ((head, presizes), (control, _)) = with_control_async(shape).await;
+    let ((head, presizes), (control, _)) = Box::pin(with_control_async(shape)).await;
     assert_at_or_below_control(&head, &control, "byte-cap cursor, blocks ahead");
     assert_eq!(presizes, 0, "no estimate");
 }

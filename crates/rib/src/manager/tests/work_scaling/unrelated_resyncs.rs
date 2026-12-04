@@ -567,11 +567,13 @@ evpn_caller!(evpn_eorr_purge, EndRouteRefresh);
 // the forward operation never moved. Only the target has a different chain.
 fn mixed_replacements(count: usize) -> Vec<PeerExportPolicyReplacement> {
     let mut replacements = vec![PeerExportPolicyReplacement {
+        original_registration: None,
         peer: target(),
         export_policy: Some(update_groups::community_chain(5)),
     }];
     replacements.extend(
         (FIRST..FIRST + count).map(|index| PeerExportPolicyReplacement {
+            original_registration: None,
             peer: member(index),
             export_policy: None,
         }),
@@ -592,7 +594,10 @@ fn policy_rollback_with_unchanged_dirty_members() {
                 let expected: Vec<_> = replacements
                     .iter()
                     .rev()
-                    .map(|r| PeerExportPolicyRestoreReceipt::Restored { peer: r.peer })
+                    .map(|r| PeerExportPolicyRestoreReceipt::Restored {
+                        original_matched: false,
+                        peer: r.peer,
+                    })
                     .collect();
                 m.handle_update(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
                     replacements,

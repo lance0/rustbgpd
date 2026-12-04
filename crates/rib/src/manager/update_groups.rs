@@ -445,6 +445,14 @@ pub(super) struct UpdateGroupRegistry {
 }
 
 impl UpdateGroupRegistry {
+    #[cfg(test)]
+    pub(in crate::manager) fn fleet_registry_shape(&self) -> [(usize, usize); 2] {
+        [
+            (self.groups.len(), self.groups.capacity()),
+            (self.chains.len(), self.chains.capacity()),
+        ]
+    }
+
     /// Intern a chain by content, returning its stable index.
     fn intern_chain(
         &mut self,
@@ -452,12 +460,17 @@ impl UpdateGroupRegistry {
         mut receipt: Option<&mut super::AuthoritativeTransitionReceipt>,
     ) -> usize {
         for (idx, candidate) in self.chains.iter().enumerate() {
+            #[cfg(test)]
+            super::grouped_move_work::count("intern chain slots", 1);
+
             let Some(candidate) = candidate else {
                 continue;
             };
             if let Some(r) = receipt.as_deref_mut() {
                 r.intern_candidates += 1;
             }
+            #[cfg(test)]
+            super::grouped_move_work::count("intern policy comparisons", 1);
             if candidate == chain {
                 if let Some(r) = receipt {
                     r.intern_hits += 1;
@@ -468,6 +481,8 @@ impl UpdateGroupRegistry {
         if let Some(r) = receipt {
             r.intern_misses += 1;
         }
+        #[cfg(test)]
+        super::grouped_move_work::count("chain slots added", 1);
         self.chains.push(Some(chain.clone()));
         self.chains.len() - 1
     }
@@ -491,9 +506,15 @@ impl UpdateGroupRegistry {
 
     /// Look up (or create) the group for a key, returning its id.
     fn group_for(&mut self, key: GroupKey) -> usize {
-        if let Some(idx) = self.groups.iter().position(|g| *g == key) {
+        if let Some(idx) = self.groups.iter().position(|g| {
+            #[cfg(test)]
+            super::grouped_move_work::count("group key comparisons", 1);
+            *g == key
+        }) {
             return idx;
         }
+        #[cfg(test)]
+        super::grouped_move_work::count("group keys added", 1);
         self.groups.push(key);
         self.groups.len() - 1
     }
@@ -911,7 +932,13 @@ impl GroupRibOut {
         use crate::adj_rib_out::release_hash_map;
         #[cfg(test)]
         super::slice_timing::record_work("group_table_retired_rows", self.table.len());
+        #[cfg(test)]
+        super::slice_timing::record_work("synchronous_group_retirements", 1);
+        #[cfg(test)]
+        let phase = crate::manager::grouped_move_work::enter("group table retirement");
         self.table.retire_with(checkpoint);
+        #[cfg(test)]
+        drop(phase);
         release_hash_map(&mut self.evpn_inputs, checkpoint);
         release_hash_map(&mut self.evpn_policy_denied, checkpoint);
         self.source_attrs
@@ -2266,6 +2293,8 @@ impl GroupRibOut {
         let mut next_hop_overrides = FastMap::default();
         for staged in self.table.iter() {
             checkpoint(false);
+            #[cfg(test)]
+            crate::manager::tests::grouped_move_work::count("baseline table rows", 1);
             let key = (staged.prefix, staged.path_id);
             // The substitution shares the staged slot's key, so the
             // member-local rejection overlay applies identically.
@@ -2303,6 +2332,8 @@ impl GroupRibOut {
                 debug_assert!(next_hop_overrides.len() < next_hop_overrides.capacity());
                 next_hop_overrides.insert(key, action.clone());
             }
+            #[cfg(test)]
+            crate::manager::tests::grouped_move_work::count("baseline row insertions", 1);
             snapshot.insert(key, route);
         }
         checkpoint(true);
@@ -2577,19 +2608,30 @@ impl RibManager {
         &self,
         moves: impl IntoIterator<Item = (PeerId, Option<usize>)>,
     ) -> super::replacement_summaries::ReplacementSummaryScope {
+        #[cfg(test)]
+        let _phase = super::grouped_move_work::enter("summary scope");
         let mut scope = super::replacement_summaries::ReplacementSummaryScope::default();
         if self.summary_rx.is_none() || self.unicast_release_partial() {
             return scope;
         }
         for (peer, destination) in moves {
+            #[cfg(test)]
+            super::grouped_move_work::count("summary movers", 1);
+
             scope.peers.insert(peer);
             scope.groups.extend(self.grouped_member_of(peer));
             scope.groups.extend(destination);
             self.replacement_checkpoint(false);
         }
         for gid in &scope.groups {
+            #[cfg(test)]
+            super::grouped_move_work::count("summary distinct groups", 1);
+
             if let Some(group) = self.group_ribs.get(gid) {
                 for &peer in &group.members {
+                    #[cfg(test)]
+                    super::grouped_move_work::count("summary group members", 1);
+
                     scope.peers.insert(peer);
                     self.replacement_checkpoint(false);
                 }
@@ -3390,6 +3432,7 @@ impl RibManager {
                     records.iter().any(|record| {
                         record.session_id == *session_id
                             && (record.selection_initial_pending
+                                || record.held_policy_page.iter().any(Option::is_some)
                                 || record
                                     .selection_partial_pending
                                     .into_iter()
@@ -3827,6 +3870,9 @@ impl RibManager {
             let family = (afi, Safi::Unicast);
             (self.owed_release_open(family)
                 || self.release_marker_pending(peer, family)
+                || self
+                    .held_policy_page(peer, usize::from(afi == Afi::Ipv6))
+                    .is_some()
                 || self.late_release_join_pending(peer, family))
                 && self
                     .peer_sendable_families
@@ -4612,17 +4658,27 @@ impl RibManager {
     /// actually fail (the gate-metric rule). O(groups +
     /// members-with-residue) integer sums over small maps.
     pub(in crate::manager) fn refresh_group_residue_gauge(&self) {
+        #[cfg(test)]
+        let _phase = super::grouped_move_work::enter("residue gauge");
         let residue = self
             .group_ribs
             .values()
             .inspect(|_| self.replacement_checkpoint(false))
-            .map(|group| group.tombstones.len() + group.vpn_tombstones.len())
+            .map(|group| {
+                #[cfg(test)]
+                super::grouped_move_work::count("residue table visits", 1);
+                group.tombstones.len() + group.vpn_tombstones.len()
+            })
             .sum::<usize>()
             + self
                 .pending_extra_withdraws
                 .values()
                 .inspect(|_| self.replacement_checkpoint(false))
-                .map(|extras| extras.unicast.len() + extras.vpn.len())
+                .map(|extras| {
+                    #[cfg(test)]
+                    super::grouped_move_work::count("residue holder visits", 1);
+                    extras.unicast.len() + extras.vpn.len()
+                })
                 .sum::<usize>();
         self.metrics
             .set_update_group_residue_entries(i64::try_from(residue).unwrap_or(i64::MAX));
@@ -5307,6 +5363,8 @@ impl RibManager {
     /// lifecycle/config events, so a full recount beats incremental
     /// bookkeeping.
     fn refresh_update_group_gauges(&mut self) {
+        #[cfg(test)]
+        let _phase = super::grouped_move_work::enter("membership gauge");
         self.reclaim_unused_update_group_policies();
         let mut checkpoint = || self.replacement_checkpoint(false);
         self.replacement_checkpoint(true);
@@ -5319,6 +5377,9 @@ impl RibManager {
         // grouped↔grouped move, grouped↔fallback) — no guard. Peers that
         // left the map are removed at `remove_update_group_member`.
         for (peer, membership) in &self.update_groups.members {
+            #[cfg(test)]
+            super::grouped_move_work::count("membership gauge visits", 1);
+
             checkpoint();
             let group_id = if let GroupMembership::Grouped(id) = membership {
                 *member_counts.entry(*id).or_default() += 1;
@@ -5333,6 +5394,9 @@ impl RibManager {
             .set_update_groups(i64::try_from(member_counts.len()).unwrap_or(i64::MAX));
         self.metrics.set_update_group_fallback_peers(fallback);
         for id in 0..self.update_groups.groups.len() {
+            #[cfg(test)]
+            super::grouped_move_work::count("group gauge visits", 1);
+
             checkpoint();
             match member_counts.get(&id) {
                 Some(count) => self
@@ -5342,6 +5406,10 @@ impl RibManager {
             }
         }
         self.replacement_checkpoint(true);
+        #[cfg(test)]
+        super::grouped_move_work::count("member counts allocated slots", member_counts.capacity());
+        #[cfg(test)]
+        super::grouped_move_work::count("member counts released entries", member_counts.len());
         crate::adj_rib_out::release_hash_map(&mut member_counts, &mut checkpoint);
         self.replacement_checkpoint(true);
         // Group lifecycle (join builds a lane, the last leave drops
@@ -5352,10 +5420,18 @@ impl RibManager {
 
     /// Release only registry ownership. Installed policies and prepared
     /// transition work keep their own strong references until they finish.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "registry reclamation keeps work counts adjacent to the reachability and release passes"
+    )]
     pub(in crate::manager) fn reclaim_unused_update_group_policies(&mut self) {
+        #[cfg(test)]
+        let _phase = super::grouped_move_work::enter("policy reclamation");
         if self.update_groups.reclamation_deferred {
             return;
         }
+        #[cfg(test)]
+        super::grouped_move_work::count("full reclaims", 1);
         let group_bound = self
             .group_ribs
             .len()
@@ -5367,10 +5443,17 @@ impl RibManager {
         groups.extend(
             self.group_ribs
                 .keys()
-                .inspect(|_| self.replacement_checkpoint(false))
+                .inspect(|_| {
+                    #[cfg(test)]
+                    super::grouped_move_work::count("reclaim table visits", 1);
+                    self.replacement_checkpoint(false);
+                })
                 .copied(),
         );
         groups.extend(self.update_groups.members.values().filter_map(|member| {
+            #[cfg(test)]
+            super::grouped_move_work::count("reclaim membership visits", 1);
+
             self.replacement_checkpoint(false);
             if let GroupMembership::Grouped(id) = member {
                 Some(*id)
@@ -5404,6 +5487,9 @@ impl RibManager {
             groups.remove(&gid);
         }
         chains.extend(groups.drain().filter_map(|id| {
+            #[cfg(test)]
+            super::grouped_move_work::count("reclaim distinct group visits", 1);
+
             self.replacement_checkpoint(false);
             self.update_groups.group_key(id).and_then(|key| key.chain)
         }));
@@ -5425,9 +5511,14 @@ impl RibManager {
         {
             retiring.interned_policy = self.update_groups.chains[id].take();
         }
+        #[cfg(test)]
+        super::grouped_move_work::count("reclaim group capacity freed", groups.capacity());
         drop(groups);
         self.replacement_checkpoint(true);
         for id in 0..self.update_groups.chains.len() {
+            #[cfg(test)]
+            super::grouped_move_work::count("reclaim chain release slots", 1);
+
             self.replacement_checkpoint(false);
             if !chains.contains(&id) {
                 self.update_groups.chains[id] = None;
@@ -5440,7 +5531,11 @@ impl RibManager {
             .update_groups
             .chains
             .iter()
-            .inspect(|_| self.replacement_checkpoint(false))
+            .inspect(|_| {
+                #[cfg(test)]
+                super::grouped_move_work::count("reclaim retained chain slots", 1);
+                self.replacement_checkpoint(false);
+            })
             .filter(|chain| chain.is_some())
             .count();
         self.update_groups.optional_chain_owner =
@@ -5455,6 +5550,10 @@ impl RibManager {
             i64::try_from(self.update_groups.groups.len()).unwrap_or(i64::MAX),
         );
         self.replacement_checkpoint(true);
+        #[cfg(test)]
+        super::grouped_move_work::count("reclaim chain capacity freed", chains.capacity());
+        #[cfg(test)]
+        super::grouped_move_work::count("reclaim distinct chains", chains.len());
         super::retire_hash_set(&mut chains, &mut || self.replacement_checkpoint(false));
         self.replacement_checkpoint(true);
     }
@@ -5481,10 +5580,16 @@ impl RibManager {
     /// the group-lifecycle refresh — never behind a growth-only guard
     /// (the gate-metric rule). O(groups) integer sums.
     pub(in crate::manager) fn refresh_lane_gauge(&self) {
+        #[cfg(test)]
+        let _phase = super::grouped_move_work::enter("lane gauge");
         let entries = self
             .group_ribs
             .values()
-            .inspect(|_| self.replacement_checkpoint(false))
+            .inspect(|_| {
+                #[cfg(test)]
+                super::grouped_move_work::count("lane table visits", 1);
+                self.replacement_checkpoint(false);
+            })
             .map(GroupRibOut::runner_up_count)
             .sum::<usize>();
         self.metrics

@@ -881,6 +881,58 @@ fn outbound_teardown_and_family_unlock_take_the_ingest_owner() {
     assert_only_ingest_owners("family unlock", &owners);
 }
 
+/// Unlocking a family for an Add-Path peer resyncs its whole table at that
+/// family's limit. The turn answers the probe queued before it, one at
+/// every prefix it scans and one at every path it commits, so no stretch of
+/// it grows with the table.
+#[test]
+fn an_add_path_family_unlock_answers_readiness_inside_its_table() {
+    let family = (Afi::Ipv4, Safi::Unicast);
+    for routes in [64_u8, 250] {
+        let (mut manager, readiness_tx) = readiness_manager();
+        for address in [SOURCE, Ipv4Addr::new(10, 0, 0, 8)] {
+            register_test_peer(&mut manager, peer_v4(address), 0);
+            let announced = (0..routes)
+                .map(|n| make_route(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, n), 32), address))
+                .collect();
+            manager.handle_update(super::lifecycle::test_routes_received(
+                peer_v4(address),
+                announced,
+            ));
+            drain_route_chunks(&mut manager);
+        }
+        let (outbound_tx, mut outbound_rx) = mpsc::channel(64);
+        let mut up = super::lifecycle::test_peer_up(peer_v4(CLIENT), 7, outbound_tx);
+        let RibUpdate::PeerUp {
+            sendable_families, ..
+        } = &mut up
+        else {
+            unreachable!()
+        };
+        sendable_families.clear();
+        manager.handle_update(up);
+        while outbound_rx.try_recv().is_ok() {}
+        let counts = count_answered_readiness(&mut manager, readiness_tx, |manager| {
+            manager.handle_update(RibUpdate::PeerFamilySendable {
+                peer: peer_v4(CLIENT),
+                session_id: 7,
+                family,
+                add_path_send_limit: Some(2),
+            });
+        });
+        let updates: Vec<_> = std::iter::from_fn(|| outbound_rx.try_recv().ok()).collect();
+        let paths: usize = updates.iter().map(|update| update.announce.len()).sum();
+        assert_eq!(paths, 2 * usize::from(routes));
+        assert_eq!(updates.last().unwrap().end_of_rib, [family]);
+        assert!(
+            answered(&counts, PRE_QUEUED) == 1
+                && answered(&counts, "resync_loc_rib_key") >= usize::from(routes)
+                && answered(&counts, "family_commit") >= paths,
+            "{routes} routes: {counts:?}"
+        );
+    }
+}
+
 /// Which actor arm re-observes the condition.
 #[derive(Clone, Copy, Debug)]
 enum ConditionReobserve {

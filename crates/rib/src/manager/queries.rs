@@ -22,14 +22,14 @@ use crate::update::{
     BestPathCandidate, BestRoutesPage, DataplaneExactQueryError, DataplanePageError,
     DataplaneVersions, EvpnRoutePage, EvpnRouteQueryKey, ExactBestRoutes, ExactExportKey,
     ExactFibInstallCandidates, ExplainAdvertisedRoute, ExplainAdvertisedRouteError,
-    ExplainBestPath, ExportDestination, FibInstallCandidatesPage, LocalRouteExports, MrtPeerEntry,
-    MrtSnapshotChunk, MrtSnapshotCursor, MrtSnapshotData, MrtSnapshotPeer, MrtSnapshotPhase,
-    NeighborPolicyStats, NeighborRibSnapshot, NeighborRibSnapshotResponse, PeerRouteExport,
-    RibRowFilter, RouteExportCursor, RouteExportDisposition, RouteExportPage, RouteExportPageError,
-    RouteExportVersion, RoutePage, RoutePageError, RoutePageVersion, RouteQueryFilter,
-    RouteQueryKey, RouteQueryScope, UpdateGroupPeerComparison, VersionedPeerGroups,
-    WarmMrtSnapshotBudget, WarmMrtSnapshotView, ordered_route_query, prefix_route_query,
-    route_query_key,
+    ExplainBestPath, ExportDestination, FibInstallCandidatesPage, ImportRollbackTeardown,
+    LocalRouteExports, MrtPeerEntry, MrtSnapshotChunk, MrtSnapshotCursor, MrtSnapshotData,
+    MrtSnapshotPeer, MrtSnapshotPhase, NeighborPolicyStats, NeighborRibSnapshot,
+    NeighborRibSnapshotResponse, PeerRouteExport, RibRowFilter, RouteExportCursor,
+    RouteExportDisposition, RouteExportPage, RouteExportPageError, RouteExportVersion, RoutePage,
+    RoutePageError, RoutePageVersion, RouteQueryFilter, RouteQueryKey, RouteQueryScope,
+    UpdateGroupPeerComparison, VersionedPeerGroups, WarmMrtSnapshotBudget, WarmMrtSnapshotView,
+    ordered_route_query, prefix_route_query, route_query_key,
 };
 
 #[cfg(test)]
@@ -1276,7 +1276,13 @@ impl RibManager {
         // same state unicast export explain reads: its regroup baseline, or
         // a refusal when no admitted record exists.
         if let RouteQueryScope::Advertised { peer } = scope {
-            if self.grouped_unicast_admission_unknown(peer) {
+            if self.grouped_unicast_admission_unknown(peer, || {
+                filter.and_then(|f| {
+                    prefix_route_query(f)
+                        .map(|p| prefix_family(&p).0)
+                        .or_else(|| ordered_route_query(f).and_then(|(afi, _)| afi))
+                })
+            }) {
                 let _ = reply.send(Err(RoutePageError::ResyncInProgress));
                 return;
             }
@@ -2084,7 +2090,7 @@ impl RibManager {
         }
         if (rd.is_none()
             && !labeled
-            && self.grouped_unicast_admission_unknown(peer)
+            && self.grouped_unicast_admission_unknown(peer, || Some(prefix_family(&prefix).0))
             && !self.selection_rtbh_admission_known(peer, &prefix)
             && !self
                 .frozen_group_local_row(peer, &prefix)
@@ -3047,7 +3053,8 @@ impl RibManager {
             return !resyncing;
         }
         !self.outbound_channel_gone(peer)
-            && (!self.grouped_unicast_admission_unknown(peer)
+            && (!self
+                .grouped_unicast_admission_unknown(peer, || Some(prefix_family(&route.prefix).0))
                 || self
                     .frozen_group_local_row(peer, &route.prefix)
                     .is_some_and(|row| row.source.path_id == route.path_id))
@@ -3060,9 +3067,23 @@ impl RibManager {
     /// Its group view is then desired state, and no per-key record says
     /// which entries changed after the missed send, so unicast export explain
     /// and the advertised listing both refuse until the resync completes.
-    fn grouped_unicast_admission_unknown(&self, peer: PeerId) -> bool {
+    fn grouped_unicast_admission_unknown(
+        &self,
+        peer: PeerId,
+        family: impl FnOnce() -> Option<Afi>,
+    ) -> bool {
         self.private_unicast_admission_incomplete(peer)
             || self.initial_member_replay_changes_pending(peer)
+            || (self.held_policy_queue_active() && {
+                let afi = family();
+                [Afi::Ipv4, Afi::Ipv6]
+                    .into_iter()
+                    .enumerate()
+                    .any(|(i, f)| {
+                        afi.is_none_or(|wanted| f == wanted)
+                            && self.held_policy_page(peer, i).is_some()
+                    })
+            })
             || (self.grouped_member_of(peer).is_some()
                 && (self.dirty_peers.contains(&peer)
                     || self.outbound_channel_gone(peer)
@@ -4355,6 +4376,88 @@ impl RibManager {
         });
         let _ = reply.send(retained);
     }
+
+    /// Ordered import-rollback teardown confirmation for one peer.
+    ///
+    /// Reads registration/staging identity plus the seven Adj-RIB-In length
+    /// counters; never scans routes and keeps no teardown history. The
+    /// caller's ordered transport proof is what turns
+    /// [`ImportRollbackTeardown::Confirmed`] into a teardown proof — the RIB
+    /// only attests the state at this primary-FIFO position. The observer is
+    /// pure so `handle_update` can capture it at admission and deliver the
+    /// captured verdict later without re-reading mutated state.
+    pub(super) fn import_rollback_teardown(
+        &self,
+        peer: PeerId,
+        session_id: u64,
+    ) -> ImportRollbackTeardown {
+        let families = self.peer_family_lengths(peer);
+        // The canonical owner is the outbound registration or the newest live
+        // record. A session that staged its pre-`PeerUp` context but has not
+        // registered yet still owns the peer's next state, and a reconnect
+        // must not read as the old session being gone.
+        if let Some(owner) = self.current_session_id(peer) {
+            return ImportRollbackTeardown::SessionPresent {
+                peer,
+                requested_session_id: session_id,
+                session_id: owner,
+                families,
+            };
+        }
+        if self.staged_peer_session_present(peer) {
+            return ImportRollbackTeardown::StagingPresent {
+                peer,
+                requested_session_id: session_id,
+                families,
+            };
+        }
+        if families != [0; 7] {
+            return ImportRollbackTeardown::RowsRemain {
+                peer,
+                requested_session_id: session_id,
+                families,
+            };
+        }
+        ImportRollbackTeardown::Confirmed { peer, session_id }
+    }
+
+    /// Fail closed when earlier primary work is still held for paced work:
+    /// the message's FIFO position cannot be attested, so its state is not
+    /// read and the caller keeps its safety stop.
+    pub(super) fn import_rollback_teardown_unconfirmed(
+        &self,
+        peer: PeerId,
+        session_id: u64,
+    ) -> ImportRollbackTeardown {
+        ImportRollbackTeardown::Unconfirmed {
+            peer,
+            requested_session_id: session_id,
+            families: self.peer_family_lengths(peer),
+        }
+    }
+
+    /// The peer's live Adj-RIB-In lengths in GR retention's family order.
+    pub(super) fn peer_family_lengths(&self, peer: PeerId) -> [usize; 7] {
+        self.ribs
+            .get(&peer)
+            .map_or([0; 7], crate::adj_rib_in::AdjRibIn::family_table_lengths)
+    }
+
+    /// Whether any session has registration context staged before its
+    /// `PeerUp`. Each staging map is grouped by peer, so this is eight keyed
+    /// outer probes with an early exit: constant in unrelated peers and in
+    /// the number of ids staged for this peer, and never a representative id.
+    fn staged_peer_session_present(&self, peer: PeerId) -> bool {
+        self.pending_peer_export_context.contains_peer(peer)
+            || self.pending_peer_withheld_families.contains_peer(peer)
+            || self.pending_peer_rs_control.contains_peer(peer)
+            || self.pending_peer_export_encoders.contains_peer(peer)
+            || self.pending_peer_export_counters.contains_peer(peer)
+            || self.pending_peer_gr_context.contains_peer(peer)
+            || self.pending_peer_source_context.contains_peer(peer)
+            || self.pending_peer_policy_context.contains_peer(peer)
+    }
+
     /// ADR-0142: the peer's retained stale routes and its earliest GR or
     /// LLGR deadline. Keyed lookups only, never a route scan.
     pub(super) fn peer_retention(&self, peer: PeerId) -> crate::update::PeerRetention {

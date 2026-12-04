@@ -322,9 +322,11 @@ impl RibManager {
             && self.pending_clean_policy_transition.is_none()
             && !self.unicast_release_partial()
             && self.first_group_slot_available()
-            && let Some((source, gid)) = *pair.insert(self.reload_build_pair(replacements))
+            && let Some((source, gid, exemplar)) =
+                *pair.insert(self.reload_build_pair(replacements))
             && let Some(sessions) = replacements
                 .iter()
+                .filter(|r| !self.outbound_prefix_limits.contains_key(&r.peer))
                 .map(|r| {
                     let sender = self.outbound_peers.get(&r.peer)?;
                     let &session_id = self.outbound_session_ids.get(&r.peer)?;
@@ -346,7 +348,7 @@ impl RibManager {
                 destination: None,
             }));
             self.capture_reload_summaries(replacements.iter().map(|r| r.peer), gid);
-            let first = &replacements[0];
+            let first = &replacements[exemplar];
             let table = self.reload_group_table(source, first.export_policy.as_ref());
             let source = Box::new(ReloadSource {
                 gid: source,
@@ -403,14 +405,17 @@ impl RibManager {
         same_snapshot(source.vrp.as_ref(), self.vrp_table.as_ref())
             && same_snapshot(source.aspa.as_ref(), self.aspa_table.as_ref())
             && source.sessions.iter().all(|(peer, waiter)| {
-                self.outbound_session_ids.get(peer) == Some(&waiter.session_id)
-                    && self.outbound_peers.get(peer).is_some_and(|sender| {
-                        !sender.is_closed() && waiter.sender.same_channel(sender)
-                    })
+                self.outbound_prefix_limits.contains_key(peer)
+                    || (self.outbound_session_ids.get(peer) == Some(&waiter.session_id)
+                        && self.outbound_peers.get(peer).is_some_and(|sender| {
+                            !sender.is_closed() && waiter.sender.same_channel(sender)
+                        }))
             })
-            && self.reload_build_pair(authoritative_replacements(
-                job.writer.as_deref().expect("accepted reload"),
-            )) == Some((source.gid, job.gid))
+            && self
+                .reload_build_pair(authoritative_replacements(
+                    job.writer.as_deref().expect("accepted reload"),
+                ))
+                .is_some_and(|(old, new, _)| (old, new) == (source.gid, job.gid))
     }
 
     pub(super) fn take_authoritative_destination(&mut self, gid: usize) -> Option<GroupRibOut> {
@@ -462,6 +467,7 @@ impl RibManager {
             peer,
             export_policy,
             reply,
+            ..
         } = operation(update)
         {
             return !reply.is_closed()
@@ -541,12 +547,23 @@ impl RibManager {
             && self.completed_memberless_optional().is_none()
     }
 
-    fn completed_memberless_optional(&self) -> Option<usize> {
+    pub(super) fn completed_memberless_optional(&self) -> Option<usize> {
         self.prepared_destination.filter(|gid| {
             self.group_ribs
                 .get(gid)
                 .is_some_and(|group| group.members.is_empty())
         })
+    }
+
+    pub(super) fn settle_prepared_clean_batch(&mut self, batch: std::num::NonZeroU64) {
+        if self
+            .prepared_clean_batch
+            .take_if(|owner| *owner == batch)
+            .is_some()
+            && let Some(gid) = self.completed_memberless_optional()
+        {
+            self.retire_memberless_destination(gid, None);
+        }
     }
 
     /// An acknowledged Prepare is an optimization with no caller lifetime

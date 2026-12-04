@@ -2590,7 +2590,7 @@ impl RibManager {
                 orr_vantage: None,
                 per_client_best: false,
                 interpret_rfc1997: true,
-                add_path_send_families: vec![(Afi::Ipv4, Safi::Unicast)],
+                add_path_send_families: vec![((Afi::Ipv4, Safi::Unicast), send_max)],
                 add_path_send_max: send_max,
                 negotiated_orf_recv: Vec::new(),
                 negotiated_llgr_families: Vec::new(),
@@ -3434,6 +3434,7 @@ impl RibManager {
         self.policy_transition_stats = super::PolicyTransitionStats::default();
         let replacements = (0..n_peers)
             .map(|index| PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: Self::bench_peer_address(index),
                 export_policy: Some(export_policy.clone()),
             })

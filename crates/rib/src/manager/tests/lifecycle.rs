@@ -2670,9 +2670,11 @@ async fn cohort_skips_unregistered_member(member: UnregisteredMember) {
 
     let (reply, response) = tokio::sync::oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: [first, second, third]
             .into_iter()
             .map(|peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(new.clone()),
             })
@@ -2690,6 +2692,7 @@ async fn cohort_skips_unregistered_member(member: UnregisteredMember) {
                 [first, second, third]
                     .into_iter()
                     .map(|peer| crate::update::PeerExportPolicyReplacement {
+                        original_registration: None,
                         peer,
                         export_policy: Some(new.clone()),
                     })
@@ -2916,6 +2919,7 @@ async fn all_deferred_cohort_releases_prepared_destination() {
 
     let (reply, prepared) = tokio::sync::oneshot::channel();
     manager.handle_update(RibUpdate::PrepareExportPolicyDestination {
+        preparation: None,
         peer: members[0],
         export_policy: Some(new.clone()),
         reply,
@@ -2949,9 +2953,11 @@ async fn all_deferred_cohort_releases_prepared_destination() {
 
     let (reply, response) = tokio::sync::oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: members
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(new.clone()),
             })

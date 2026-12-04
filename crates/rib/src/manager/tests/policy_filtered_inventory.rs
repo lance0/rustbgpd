@@ -150,7 +150,11 @@ fn register_target(
         orr_vantage: None,
         per_client_best: grouped,
         interpret_rfc1997: true,
-        add_path_send_families: if grouped { Vec::new() } else { vec![FAMILY] },
+        add_path_send_families: if grouped {
+            Vec::new()
+        } else {
+            add_path_limits([FAMILY], u32::MAX)
+        },
         add_path_send_max: if grouped { 0 } else { u32::MAX },
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: vec![FAMILY],
@@ -268,6 +272,7 @@ fn observe_inventory(
     let (reply, mutation) = oneshot::channel();
     primary_tx
         .try_send(RibUpdate::ReplacePeerExportPolicy {
+            expected_registration: None,
             peer: target(0),
             export_policy: None,
             reply,
@@ -400,6 +405,7 @@ fn inventory_writer_uses_candidate_bounds(writer: Writer) {
                     manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
                         replacements: (0..2)
                             .map(|index| crate::update::PeerExportPolicyReplacement {
+                                original_registration: None,
                                 peer: target(index),
                                 export_policy: Some(policy.clone()),
                             })

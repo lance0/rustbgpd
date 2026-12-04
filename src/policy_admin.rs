@@ -81,7 +81,7 @@ fn config_add_path_to_api(add_path: Option<&AddPathConfig>) -> Option<AddPathDef
     })
 }
 
-fn api_statement_to_config(statement: PolicyStatementDefinition) -> PolicyStatementConfig {
+pub fn api_statement_to_config(statement: PolicyStatementDefinition) -> PolicyStatementConfig {
     PolicyStatementConfig {
         action: statement.action,
         prefix: statement.prefix,
@@ -110,7 +110,7 @@ fn api_statement_to_config(statement: PolicyStatementDefinition) -> PolicyStatem
     }
 }
 
-fn config_statement_to_api(statement: &PolicyStatementConfig) -> PolicyStatementDefinition {
+pub fn config_statement_to_api(statement: &PolicyStatementConfig) -> PolicyStatementDefinition {
     PolicyStatementDefinition {
         action: statement.action.clone(),
         prefix: statement.prefix.clone(),
@@ -628,6 +628,101 @@ fn raw_neighbor(raw: &PresenceAwareNeighborCreate) -> Result<Neighbor, ConfigErr
     })
 }
 
+/// A deletion in the reverse-dependency phase of a sequential reload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CatalogKind {
+    Group,
+    Policy,
+    NeighborSet,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CatalogDeletion {
+    pub(crate) kind: CatalogKind,
+    pub(crate) name: String,
+    pub(crate) affected: usize,
+}
+
+impl CatalogKind {
+    pub(crate) fn check_references(
+        self,
+        config: &Config,
+        name: &str,
+    ) -> Result<(), CatalogMutationError> {
+        let (kind, references) = match self {
+            Self::Group => ("peer group", peer_group_references(config, name)),
+            Self::Policy => ("policy", policy_references(config, name)),
+            Self::NeighborSet => ("neighbor set", neighbor_set_references(config, name)),
+        };
+        if references.is_empty() {
+            Ok(())
+        } else {
+            Err(CatalogMutationError::StillReferenced {
+                kind,
+                name: name.into(),
+                references,
+            })
+        }
+    }
+
+    /// Validate all configured owners, not just live sessions, before the
+    /// actor can produce an effect. Restore the same entry, without copying
+    /// a configuration; only the acknowledged outcome advances this view.
+    pub(crate) fn validate_delete(
+        self,
+        config: &mut Config,
+        name: &str,
+    ) -> Result<(), CatalogMutationError> {
+        self.check_references(config, name)?;
+        macro_rules! validate_without {
+            ($table:expr) => {{
+                let entry = $table.remove_entry(name);
+                let result = config.validate_structure();
+                if let Some((key, val)) = entry {
+                    $table.insert(key, val);
+                }
+                result
+            }};
+        }
+        match self {
+            Self::Group => validate_without!(config.peer_groups),
+            Self::Policy => validate_without!(config.policy.definitions),
+            Self::NeighborSet => validate_without!(config.policy.neighbor_sets),
+        }
+        .map_err(catalog_config_error)
+    }
+
+    pub(crate) fn bucket(self) -> &'static str {
+        match self {
+            Self::Group => "peer_group.delete",
+            Self::Policy => "policy.delete",
+            Self::NeighborSet => "neighbor_set.delete",
+        }
+    }
+
+    pub(crate) fn delete_event(self, name: String) -> ConfigEvent {
+        match self {
+            Self::Group => ConfigEvent::DeletePeerGroup { name, ack: None },
+            Self::Policy => ConfigEvent::DeletePolicy { name, ack: None },
+            Self::NeighborSet => ConfigEvent::DeleteNeighborSet { name, ack: None },
+        }
+    }
+
+    pub(crate) fn remove(self, config: &mut Config, name: &str) {
+        match self {
+            Self::Group => {
+                config.peer_groups.remove(name);
+            }
+            Self::Policy => {
+                config.policy.definitions.remove(name);
+            }
+            Self::NeighborSet => {
+                config.policy.neighbor_sets.remove(name);
+            }
+        }
+    }
+}
+
 /// Apply a config event to a config snapshot and validate the result.
 #[expect(
     clippy::too_many_lines,
@@ -845,7 +940,7 @@ pub fn apply_config_event(config: &mut Config, event: &ConfigEvent) -> Result<()
                 .insert(name.clone(), api_definition_to_config(definition.clone()));
         }
         ConfigEvent::DeletePolicy { name, .. } => {
-            config.policy.definitions.remove(name);
+            CatalogKind::Policy.remove(config, name);
         }
         ConfigEvent::SetNeighborSet {
             name, definition, ..
@@ -856,7 +951,7 @@ pub fn apply_config_event(config: &mut Config, event: &ConfigEvent) -> Result<()
                 .insert(name.clone(), api_neighbor_set_to_config(definition.clone()));
         }
         ConfigEvent::DeleteNeighborSet { name, .. } => {
-            config.policy.neighbor_sets.remove(name);
+            CatalogKind::NeighborSet.remove(config, name);
         }
         ConfigEvent::SetGlobalImportChain { policy_names, .. } => {
             config.policy.import_chain.clone_from(policy_names);
@@ -912,7 +1007,7 @@ pub fn apply_config_event(config: &mut Config, event: &ConfigEvent) -> Result<()
             config.peer_groups.insert(name.clone(), group);
         }
         ConfigEvent::DeletePeerGroup { name, .. } => {
-            config.peer_groups.remove(name);
+            CatalogKind::Group.remove(config, name);
         }
         ConfigEvent::SetNeighborPeerGroup {
             address,

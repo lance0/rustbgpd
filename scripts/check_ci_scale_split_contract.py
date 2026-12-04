@@ -59,6 +59,8 @@ MIN_ROOT_COMMANDS = {
     (WORKFLOWS[6], None): Counter(test=1),
 }
 SCALE_COMMANDS = (
+    "cargo test --locked -p rustbgpd-rib --lib --config 'profile.test.package.rustbgpd-rib.opt-level=1' "
+    '"$test_name" -- --ignored --exact --nocapture',
     "cargo test --locked -p enhanced-route-refresh-receipt -p reloadstall -p rrharness -p rrtransport",
     "cargo clippy --locked -p rrtransport --all-targets -- -D warnings",
     "cargo run --locked -p rrtransport -- smoke",
@@ -84,6 +86,8 @@ CORE_TESTS_COMMANDS = (
     "cargo test --locked --workspace --no-run --message-format=json-render-diagnostics",
     'python3 scripts/check_ci_test_shards.py check "$RUNNER_TEMP/workspace-tests.jsonl"',
     'cargo test --locked --workspace "${selectors[@]}"',
+    'filters=$(python3 scripts/check_ci_test_shards.py libtest-args "$SHARD")',
+    'cargo test --locked --workspace --lib -- "${filters[@]}"',
     "cargo test --locked --workspace --doc",
     "cargo doc --locked --workspace --lib --bin rustbgpd --bin rbgp --no-deps --document-private-items",
 )

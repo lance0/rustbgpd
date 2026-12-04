@@ -258,7 +258,7 @@ enum Op {
         generation: u64,
         capacity: usize,
     },
-    AddPathLimit {
+    UnlockIpv6 {
         peer: Ipv4Addr,
         generation: u64,
         limit: u32,
@@ -302,6 +302,7 @@ enum Op {
         prefix: Ipv4Prefix,
         expected: usize,
     },
+    AssertNoOutput(Ipv4Addr),
     AssertLocRibAbsent(Ipv4Prefix),
     RtcDefaultAnnounce {
         peer: Ipv4Addr,
@@ -423,6 +424,7 @@ impl ReplaySchedule {
                 op,
                 Op::AssertMembership { .. }
                     | Op::AssertAnnouncedPaths { .. }
+                    | Op::AssertNoOutput(_)
                     | Op::AssertLocRibAbsent(_)
             );
             !assertion
@@ -976,14 +978,12 @@ async fn apply(oracle: &mut Oracle, op: &Op, force_ungrouped: bool) {
                 )
                 .await;
         }
-        Op::AddPathLimit {
+        Op::UnlockIpv6 {
             peer,
             generation,
             limit,
         } => {
-            oracle
-                .peer_add_path_limits(*peer, *generation, *limit)
-                .await;
+            oracle.peer_ipv6_sendable(*peer, *generation, *limit).await;
         }
         Op::OrfPermitExact {
             peer,
@@ -1077,6 +1077,10 @@ async fn apply(oracle: &mut Oracle, op: &Op, force_ungrouped: bool) {
                 *expected,
                 "unexpected newly announced Add-Path identities for {prefix}: {paths:?}"
             );
+        }
+        Op::AssertNoOutput(peer) => {
+            let messages = oracle.drain_peer_available(*peer).await;
+            assert_eq!(messages, vec![], "displaced unlock sent output to {peer}");
         }
         Op::AssertLocRibAbsent(prefix) => {
             let routes = oracle.best_routes().await;
@@ -1571,22 +1575,19 @@ fn add_path_membership_schedule(seed: u64) -> Schedule {
                 prefix,
                 expected: 2,
             },
-            // The predecessor generation cannot narrow the active session's
-            // cap or trigger its replay.
-            Op::AddPathLimit {
+            // The predecessor is displaced. Its unlock cannot emit even a marker to the current session.
+            Op::UnlockIpv6 {
                 peer: RIGHT,
                 generation: 2,
                 limit: 1,
             },
-            Op::AssertAnnouncedPaths {
+            Op::AssertNoOutput(RIGHT),
+            // A lower cap comes only with a new session, which starts at it.
+            Op::PeerUpAddPath {
                 peer: RIGHT,
-                prefix,
-                expected: 0,
-            },
-            Op::AddPathLimit {
-                peer: RIGHT,
-                generation: 3,
-                limit: 1,
+                generation: 4,
+                capacity: 64,
+                send_max: 1,
             },
             Op::AssertAnnouncedPaths {
                 peer: RIGHT,
@@ -1600,13 +1601,13 @@ fn add_path_membership_schedule(seed: u64) -> Schedule {
             },
             Op::PeerUp {
                 peer: RIGHT,
-                generation: 4,
+                generation: 5,
                 capacity: 64,
                 families: FamilySet::Unicast,
             },
             Op::PeerDown {
                 peer: RIGHT,
-                generation: 3,
+                generation: 4,
             },
             Op::AssertMembership {
                 peer: RIGHT,

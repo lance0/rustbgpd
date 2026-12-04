@@ -200,15 +200,13 @@ fn peer_up_direct_with_negotiated_orf(
     peer: PeerId,
     negotiated_orf_recv: Vec<(Afi, Safi)>,
 ) -> mpsc::Receiver<OutboundRouteUpdate> {
-    peer_up_direct_with_options(manager, peer, 0, vec![], 0, negotiated_orf_recv)
+    peer_up_direct_with_options(manager, peer, 0, negotiated_orf_recv)
 }
 
 fn peer_up_direct_with_options(
     manager: &mut RibManager,
     peer: PeerId,
     session_id: u64,
-    add_path_send_families: Vec<(Afi, Safi)>,
-    add_path_send_max: u32,
     negotiated_orf_recv: Vec<(Afi, Safi)>,
 ) -> mpsc::Receiver<OutboundRouteUpdate> {
     let (outbound_tx, outbound_rx) = mpsc::channel(64);
@@ -226,8 +224,8 @@ fn peer_up_direct_with_options(
         is_ebgp: false,
         route_reflector_client: false,
         orr_vantage: None,
-        add_path_send_families,
-        add_path_send_max,
+        add_path_send_families: vec![],
+        add_path_send_max: 0,
         negotiated_orf_recv,
         negotiated_llgr_families: vec![],
     });
@@ -1708,14 +1706,20 @@ fn add_path_page_fixture() -> (
         );
     }
     let target = peer_v4(Ipv4Addr::new(10, 0, 0, 99));
-    let mut target_rx = peer_up_direct_with_options(
-        &mut manager,
-        target,
-        0,
-        vec![(Afi::Ipv4, Safi::Unicast)],
-        1,
-        vec![],
-    );
+    // Registered with the family withheld, for its unlock to bring the limit.
+    let (outbound_tx, mut target_rx) = mpsc::channel(64);
+    let mut up = super::lifecycle::test_peer_up(target, 0, outbound_tx);
+    let RibUpdate::PeerUp {
+        sendable_families,
+        is_ebgp,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    sendable_families.clear();
+    *is_ebgp = false;
+    manager.handle_update(up);
     let _ = drain_outbound(&mut target_rx);
     (manager, target, prefix, target_rx)
 }
@@ -1745,8 +1749,6 @@ fn lifecycle_page_fixture(collision: bool) -> LifecyclePageFixture {
             &mut manager,
             departing,
             1,
-            vec![],
-            0,
             vec![],
         ));
     }
@@ -1793,14 +1795,15 @@ fn lifecycle_page_fixture(collision: bool) -> LifecyclePageFixture {
 }
 
 #[test]
-fn stale_peer_add_path_limits_leave_all_page_versions_unchanged() {
+fn stale_add_path_family_unlock_leaves_all_page_versions_unchanged() {
     let (mut manager, target, _prefix, mut target_rx) = add_path_page_fixture();
     let before = route_page_versions(&manager);
 
-    manager.handle_update(RibUpdate::PeerAddPathLimits {
+    manager.handle_update(RibUpdate::PeerFamilySendable {
         peer: target,
         session_id: 1,
-        limits: vec![((Afi::Ipv4, Safi::Unicast), 2)],
+        family: (Afi::Ipv4, Safi::Unicast),
+        add_path_send_limit: Some(2),
     });
 
     assert_eq!(route_page_versions(&manager), before);
@@ -1808,14 +1811,15 @@ fn stale_peer_add_path_limits_leave_all_page_versions_unchanged() {
 }
 
 #[test]
-fn accepted_peer_add_path_limits_advance_advertised_after_two_path_replay() {
+fn accepted_add_path_family_unlock_advances_advertised_after_two_path_table() {
     let (mut manager, target, prefix, mut target_rx) = add_path_page_fixture();
     let before = route_page_versions(&manager);
 
-    manager.handle_update(RibUpdate::PeerAddPathLimits {
+    manager.handle_update(RibUpdate::PeerFamilySendable {
         peer: target,
         session_id: 0,
-        limits: vec![((Afi::Ipv4, Safi::Unicast), 2)],
+        family: (Afi::Ipv4, Safi::Unicast),
+        add_path_send_limit: Some(2),
     });
 
     let after = route_page_versions(&manager);
@@ -1831,7 +1835,7 @@ fn accepted_peer_add_path_limits_advance_advertised_after_two_path_replay() {
     assert_eq!(
         replayed_ids,
         vec![1, 2],
-        "effective limit replays two real paths"
+        "the unlocked table carries two real paths"
     );
 }
 
@@ -2336,7 +2340,9 @@ fn accepting_a_shared_policy_transition_invalidates_advertised_continuations() {
     let before = manager.route_page_advertised_version;
     let (reply, _response) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
         replacements: vec![crate::update::PeerExportPolicyReplacement {
+            original_registration: None,
             peer: peer_v4(Ipv4Addr::new(10, 0, 0, 1)),
             export_policy: None,
         }],

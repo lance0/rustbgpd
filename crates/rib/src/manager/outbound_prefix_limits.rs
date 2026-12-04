@@ -538,6 +538,31 @@ impl OutboundPrefixLimits {
 }
 
 impl RibManager {
+    /// A clean attribute-only move keeps the complete OLD set of advertised keys.
+    pub(in crate::manager) fn clean_admission_complete(&self, peer: PeerId) -> bool {
+        let Some(limits) = self.outbound_prefix_limits.get(&peer) else {
+            return true;
+        };
+        let Some(group) = self
+            .grouped_member_of(peer)
+            .and_then(|id| self.group_ribs.get(&id))
+        else {
+            return false;
+        };
+        if self.pending_group_admitted.contains_record(peer) {
+            return false;
+        }
+        let counts = group.family_counts_for(peer);
+        LIMITED_FAMILIES.into_iter().all(|afi| {
+            limits.family(afi).is_none_or(|family| {
+                let projected = counts.iter().find(|row| row.0 == (afi, Safi::Unicast));
+                family.limit.is_none()
+                    || (!family.blocking
+                        && projected.map_or(0, |row| row.1) == limits.grouped_len(afi) as u64)
+            })
+        })
+    }
+
     /// Resolve one batch against every limited family of `peer`, reading the
     /// advertised state that decides admission but mutating nothing.
     ///

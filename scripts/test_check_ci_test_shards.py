@@ -60,10 +60,31 @@ class ShardPartitionTests(unittest.TestCase):
         self.assertIn("test target runtime_config_settlement_matrix is in shards 1, 2",
                       self.errors(build_output(), table))
 
-    def test_library_selector_in_two_shards_fails(self) -> None:
+    def test_whole_library_cannot_also_run_unfiltered(self) -> None:
         table = {key: list(value) for key, value in shards.SHARDS.items()}
         table["1"].append("--lib")
-        self.assertIn("lib target rustbgpd_wire is in shards 1, 2", self.errors(build_output(), table))
+        self.assertIn("shard 1: unsupported selector --lib", self.errors(build_output(), table))
+
+    def test_library_filters_partition_real_libtest_inventory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "suite"
+            subprocess.run(["rustc", "--test", "-", "-o", str(binary)], text=True, check=True,
+                           input="mod manager { mod tests { mod first_group_build { #[test] fn a() {} }"
+                                 "mod owed_vpn_cursor { #[test] fn b() {} } } } #[test] fn ordinary() {}")
+
+            def listing(*args: str) -> set[str]:
+                out = subprocess.check_output([binary, "--list", *args], text=True)
+                return {line for line in out.splitlines() if line.endswith(": test")}
+
+            def selected(shard: str) -> set[str]:
+                args = subprocess.check_output([sys.executable, SCRIPT, "libtest-args", shard], text=True)
+                return listing(*args.split())
+
+            one, two = selected("1"), selected("2")
+            self.assertEqual(one, {"manager::tests::first_group_build::a: test",
+                                   "manager::tests::owed_vpn_cursor::b: test"})
+            self.assertEqual(two, {"ordinary: test"})
+            self.assertEqual(one | two, listing())
 
     def test_removed_bins_selector_drops_binaries(self) -> None:
         table = {key: [s for s in value if s != "--bins"] for key, value in shards.SHARDS.items()}

@@ -1384,7 +1384,7 @@ fn register_evpn_fixture_peer(
         per_client_best: matches!(mode, EvpnFixturePeer::PerClientBest),
         interpret_rfc1997: true,
         add_path_send_families: if add_path {
-            vec![(Afi::L2Vpn, Safi::Evpn)]
+            add_path_limits([(Afi::L2Vpn, Safi::Evpn)], 2)
         } else {
             vec![]
         },

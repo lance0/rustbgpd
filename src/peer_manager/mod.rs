@@ -330,6 +330,13 @@ const READINESS_QUERY_BUDGET_PER_POLICY_STEP: usize = 1;
 /// notification the walk holds.
 const OWNED_WALK_EVENT_BUDGET: usize = 8;
 
+struct RestoredPrimary {
+    acknowledged: u64,
+    owner: u64,
+    import: Option<PolicyChain>,
+    export: Option<PolicyChain>,
+}
+
 /// A resolved policy snapshot's walk owns the actor: what it has served at
 /// its seams, and the notifications it holds until it ends.
 pub(super) struct OwnedWalkEvents {
@@ -340,6 +347,9 @@ pub(super) struct OwnedWalkEvents {
     /// inexact, so they go back on the notification channel when the walk
     /// ends.
     held: Vec<SessionNotification>,
+    /// Scoped to this walk: only a successor installed with both restored
+    /// chains can take over the acknowledging primary's session proof.
+    restored_primaries: BTreeMap<PeerKey, RestoredPrimary>,
     /// When the walk last finished serving events, or began.
     served_at: tokio::time::Instant,
     /// Longest interval between two such instants.
@@ -665,7 +675,21 @@ struct LoadedCandidate {
     pending: PendingCandidate,
 }
 
+pub(crate) enum SequentialDeleteInput {
+    Group(String),
+    Policies {
+        rows: rustbgpd_api::peer_types::HonorPolicyRows,
+        removed_groups: Arc<BTreeSet<String>>,
+    },
+}
+
 pub(crate) enum InternalCommand {
+    /// Evaluate this delete against acknowledged peer records and earlier
+    /// successful deletions. Only the outer SIGHUP finalizer publishes them.
+    SequentialCatalogDelete {
+        input: SequentialDeleteInput,
+        reply: oneshot::Sender<(OwnedCatalogMutationOutcome, usize)>,
+    },
     /// ADR-0142 preflight of a SIGHUP candidate, before the reload route's
     /// first effect outside the peer manager. Acceptance holds the
     /// candidate's static link-local addresses closed to learned endpoints
@@ -691,6 +715,7 @@ pub(crate) enum InternalCommand {
     },
     ReplaceConfigSnapshot {
         config: Box<Config>,
+        deletions: Vec<crate::policy_admin::CatalogDeletion>,
         /// Optional acknowledgement, sent after `current_config` is assigned.
         /// The SIGHUP reload path awaits this before releasing the FIB
         /// coordinator lock so a following gRPC FIB-table CRUD can't have its
@@ -1360,6 +1385,20 @@ impl PeerManager {
         previous
     }
 
+    fn adopt_sighup_catalog(
+        &mut self,
+        config: Config,
+        deletions: Vec<crate::policy_admin::CatalogDeletion>,
+    ) {
+        self.replace_current_config(config);
+        for deletion in deletions {
+            self.publish_policy_config_event(
+                &deletion.kind.delete_event(deletion.name),
+                deletion.affected,
+            );
+        }
+    }
+
     /// [`Self::replace_current_config`], also returning whether the BFD
     /// membership followed the new configuration.
     fn install_current_config(&mut self, mut config: Config) -> (Config, Result<(), String>) {
@@ -1681,6 +1720,7 @@ impl PeerManager {
         }
         self.owned_walk = Some(OwnedWalkEvents {
             held: Vec::new(),
+            restored_primaries: BTreeMap::new(),
             served_at: tokio::time::Instant::now(),
             gap_max: Duration::ZERO,
             events_served: 0,
@@ -3396,9 +3436,29 @@ impl PeerManager {
             PeerManagerCommand::GetGlobalPolicyChains { reply } => {
                 let _ = reply.send(global_policy_chains_from_config(&self.current_config));
             }
+            PeerManagerCommand::SequentialHonor {
+                setting,
+                rows,
+                reply,
+            } => {
+                use rustbgpd_api::peer_types::SequentialHonor;
+                let prior = self.installed_policy_routes_reachability();
+                let result = match setting {
+                    SequentialHonor::GracefulShutdown(enabled) => {
+                        boxed(|| self.set_honor_graceful_shutdown(enabled, Some(*rows))).await
+                    }
+                    SequentialHonor::Blackhole(enabled) => {
+                        boxed(|| self.set_honor_blackhole(enabled, Some(*rows))).await
+                    }
+                };
+                if result.is_ok() {
+                    self.reap_retired_policy_routes(&prior);
+                }
+                let _ = reply.send(result);
+            }
             PeerManagerCommand::SetHonorGracefulShutdown { enabled, reply } => {
                 let policy_routes_prior = self.installed_policy_routes_reachability();
-                let result = boxed(|| self.set_honor_graceful_shutdown(enabled)).await;
+                let result = boxed(|| self.set_honor_graceful_shutdown(enabled, None)).await;
                 if result.is_ok() {
                     self.reap_retired_policy_routes(&policy_routes_prior);
                 }
@@ -3406,7 +3466,7 @@ impl PeerManager {
             }
             PeerManagerCommand::SetHonorBlackhole { enabled, reply } => {
                 let policy_routes_prior = self.installed_policy_routes_reachability();
-                let result = boxed(|| self.set_honor_blackhole(enabled)).await;
+                let result = boxed(|| self.set_honor_blackhole(enabled, None)).await;
                 if result.is_ok() {
                     self.reap_retired_policy_routes(&policy_routes_prior);
                 }
@@ -3643,6 +3703,10 @@ impl PeerManager {
                         Some(InternalCommand::PreflightReloadGeneration { candidate, route, reply }) => {
                             let _ = reply.send(self.preflight_reload_generation(&candidate, route));
                         }
+                        Some(InternalCommand::SequentialCatalogDelete { input, reply }) => {
+                            let result = boxed(|| self.sequential_catalog_delete(input)).await;
+                            let _ = reply.send(result);
+                        }
                         Some(InternalCommand::OpenDynamicBfdSockets { candidate, reply }) => {
                             let _ = reply.send(boxed(|| self.open_dynamic_bfd_sockets(&candidate)).await);
                         }
@@ -3663,8 +3727,8 @@ impl PeerManager {
                             }
                             let _ = reply.send(outcome);
                         }
-                        Some(InternalCommand::ReplaceConfigSnapshot { config, ack }) => {
-                            self.replace_current_config(*config);
+                        Some(InternalCommand::ReplaceConfigSnapshot { config, deletions, ack }) => {
+                            self.adopt_sighup_catalog(*config, deletions);
                             self.local_forwarding_state.publish_fib(&self.current_config.fib_tables);
                             self.config_snapshot_staged = false;
                             self.staged_policy_routes_prior = None;

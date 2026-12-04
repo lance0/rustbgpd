@@ -1,7 +1,7 @@
 //! One startup release producer per unicast AFI. A bounded key batch owns
 //! its group deltas through member admission; other batches reread live rows.
 
-use super::super::initial_member_replay::PacedFallbackCause;
+use super::super::initial_member_replay::{MAX_REARMS, PacedFallbackCause, PacedJob};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::task::Poll;
@@ -30,6 +30,9 @@ pub(in crate::manager) struct UnicastReleases {
     retiring_peers: bool,
     // Sessions that omitted a partially published family from their initial dump.
     late_joins: [BTreeSet<LateJoin>; 2],
+    /// Fast pages cannot advance either round-robin of parked writers.
+    late_after: [[Option<PeerId>; 2]; 2],
+    late_next: [usize; 2],
     pub(in crate::manager) rejections: ReleaseRejections,
     // After the family gate opens, each unvisited peer still owns its marker.
     markers: HashMap<Afi, Option<PeerId>>,
@@ -38,6 +41,9 @@ pub(in crate::manager) struct UnicastReleases {
 // Ready entries sort first so an AFI with only evicted receivers needs no scan.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum LateJoin {
+    PolicyPage(PeerId),
+    /// Range boundary only; never inserted.
+    RetryStart,
     Ready(PeerId),
     // The cap's whole-table owner checks the writer and any EVPN hold.
     Evicted(PeerId),
@@ -62,6 +68,7 @@ struct Walk {
     keys: VecDeque<Prefix>,
     retry: Option<Prefix>,
     selection: Option<ReleaseSelection>,
+    discards: u16,
     distribution: Option<ReleaseDistribution>,
     rejection_retirement: Option<RetireReleaseRejections>,
     covered: HashSet<Prefix>,
@@ -105,20 +112,80 @@ impl RibManager {
     ) -> bool {
         matches!(family, (Afi::Ipv4 | Afi::Ipv6, Safi::Unicast)) && {
             let joins = &self.unicast_release.late_joins[usize::from(family.0 == Afi::Ipv6)];
-            joins.contains(&LateJoin::Ready(peer)) || joins.contains(&LateJoin::Evicted(peer))
+            joins.contains(&LateJoin::Ready(peer))
+                || joins.contains(&LateJoin::Evicted(peer))
+                || joins.contains(&LateJoin::PolicyPage(peer))
         }
     }
 
     pub(in crate::manager) fn next_late_release_join(&self) -> Option<(usize, PeerId)> {
-        [Afi::Ipv4, Afi::Ipv6]
-            .into_iter()
-            .enumerate()
-            .find_map(|(index, afi)| {
-                let &LateJoin::Ready(peer) = self.unicast_release.late_joins[index].first()? else {
+        self.next_release_lane(false)
+            .or_else(|| self.next_release_lane(true))
+    }
+
+    fn next_release_lane(&self, pages: bool) -> Option<(usize, PeerId)> {
+        let lane = usize::from(pages);
+        (0..2).find_map(|slot| {
+            let index = (slot + self.unicast_release.late_next[lane]) % 2;
+            let afi = [Afi::Ipv4, Afi::Ipv6][index];
+            let joins = &self.unicast_release.late_joins[index];
+            if self.initial_selection_deferred((afi, Safi::Unicast)) {
+                return None;
+            }
+            if pages {
+                let Some(&LateJoin::PolicyPage(first)) = joins.first() else {
                     return None;
                 };
-                (!self.initial_selection_deferred((afi, Safi::Unicast))).then_some((index, peer))
-            })
+                if self.selection_convergence_held((afi, Safi::Unicast)) {
+                    return None;
+                }
+                let next = self.unicast_release.late_after[lane][index].and_then(|p| {
+                    joins
+                        .range((Excluded(LateJoin::PolicyPage(p)), Unbounded))
+                        .next()
+                });
+                return Some((
+                    index,
+                    match next {
+                        Some(&LateJoin::PolicyPage(peer)) => peer,
+                        _ => first,
+                    },
+                ));
+            }
+            let next = self.unicast_release.late_after[lane][index]
+                .and_then(|after| {
+                    joins
+                        .range((Excluded(LateJoin::Ready(after)), Unbounded))
+                        .next()
+                })
+                .filter(|next| matches!(next, LateJoin::Ready(_)))
+                .or_else(|| {
+                    joins
+                        .range((Excluded(LateJoin::RetryStart), Unbounded))
+                        .next()
+                });
+            let Some(&LateJoin::Ready(peer)) = next else {
+                return None;
+            };
+            Some((index, peer))
+        })
+    }
+
+    pub(in crate::manager) fn queue_held_policy_release(&mut self, peer: PeerId, index: usize) {
+        let joins = &mut self.unicast_release.late_joins[index];
+        joins.remove(&LateJoin::Ready(peer));
+        joins.insert(LateJoin::PolicyPage(peer));
+    }
+
+    pub(in crate::manager) fn park_held_policy_release(&mut self, peer: PeerId, index: usize) {
+        self.unicast_release.late_joins[index].insert(LateJoin::Ready(peer));
+    }
+
+    pub(in crate::manager) fn held_policy_queue_active(&self) -> bool {
+        self.unicast_release
+            .late_joins
+            .iter()
+            .any(|joins| !joins.is_empty())
     }
 
     /// Another operation took over or dropped the eviction. Recheck any
@@ -134,7 +201,9 @@ impl RibManager {
     pub(in crate::manager) fn take_late_joins_for_resync(&mut self, peer: PeerId) {
         for (index, afi) in [Afi::Ipv4, Afi::Ipv6].into_iter().enumerate() {
             let family = (afi, Safi::Unicast);
-            if !self.initial_selection_deferred(family) {
+            if !self.initial_selection_deferred(family)
+                && self.held_policy_page(peer, index).is_none()
+            {
                 let joins = &mut self.unicast_release.late_joins[index];
                 if joins.remove(&LateJoin::Evicted(peer)) || joins.remove(&LateJoin::Ready(peer)) {
                     self.handoff_late_refresh(peer, family);
@@ -152,13 +221,23 @@ impl RibManager {
     }
 
     pub(in crate::manager) fn recover_late_release_join(&mut self) {
-        use crate::manager::route_refresh::{FamilyReplayKind, FamilyReplayOutcome};
+        if let Some((index, peer)) = self.next_late_release_join() {
+            self.recover_selected_release(index, peer);
+        }
+    }
 
-        let Some((index, peer)) = self.next_late_release_join() else {
-            return;
-        };
+    fn recover_selected_release(&mut self, index: usize, peer: PeerId) {
+        use crate::manager::route_refresh::{FamilyReplayKind, FamilyReplayOutcome};
+        let page = self.unicast_release.late_joins[index].remove(&LateJoin::PolicyPage(peer));
+        let lane = usize::from(page);
+        self.unicast_release.late_next[lane] = 1 - index;
+        self.unicast_release.late_after[lane][index] = Some(peer);
         self.unicast_release.late_joins[index].remove(&LateJoin::Ready(peer));
         if self.outbound_channel_gone(peer) {
+            return;
+        }
+        if let Some(page) = self.held_policy_page(peer, index) {
+            self.advance_held_policy_page(peer, index, page);
             return;
         }
         if self.owed_row_evicted.contains(&peer) {
@@ -206,8 +285,8 @@ impl RibManager {
         for (index, afi) in [Afi::Ipv4, Afi::Ipv6].into_iter().enumerate() {
             let family = (afi, Safi::Unicast);
             if self.late_release_join_pending(peer, family) {
-                // An existing session can repeat its initial dump on a Paths-Limit
-                // change. Its earlier obligation survives a refusal of this one.
+                // A repeated initial dump keeps its earlier obligation, so a
+                // refusal of this one cannot drop it.
                 pending = true;
             } else if self.owed_release_open(family)
                 && self
@@ -230,6 +309,7 @@ impl RibManager {
         for joins in &mut self.unicast_release.late_joins {
             joins.remove(&LateJoin::Ready(peer));
             joins.remove(&LateJoin::Evicted(peer));
+            joins.remove(&LateJoin::PolicyPage(peer));
         }
     }
 
@@ -312,7 +392,16 @@ impl RibManager {
         !self.unicast_release.jobs.is_empty()
             || self.unicast_release.retiring_peers
             || self.unicast_release.rejections.retirement_pending()
+            || self.runnable_held_policy_page().is_some()
             || self.release_helper_retirement_pending()
+    }
+
+    fn runnable_held_policy_page(&self) -> Option<(usize, PeerId)> {
+        if self.unicast_distribution_pending() {
+            None
+        } else {
+            self.next_release_lane(true)
+        }
     }
 
     /// A marker visit can release the member's proof of its actual admitted rows.
@@ -401,6 +490,9 @@ impl RibManager {
                 && walk.keys.front().is_some_and(|key| affected.contains(key))
             {
                 // Revisit a changing prefix after other queued and newly discovered work.
+                walk.discards += 1;
+                #[cfg(test)]
+                tests::note_discard();
                 walk.selection = None;
                 walk.retry = walk.keys.pop_front();
             }
@@ -558,6 +650,9 @@ impl RibManager {
                     }
                 }
             }
+            if let Some((index, peer)) = self.runnable_held_policy_page() {
+                self.recover_selected_release(index, peer);
+            }
             return;
         };
         let family = (job.afi, Safi::Unicast);
@@ -577,6 +672,7 @@ impl RibManager {
                 keys: VecDeque::new(),
                 retry: None,
                 selection: None,
+                discards: 0,
                 distribution: None,
                 rejection_retirement: None,
                 covered: HashSet::new(),
@@ -647,6 +743,8 @@ impl RibManager {
             let mut committed = false;
             let mut removed_best = false;
             let mut budget = SELECTION_STEPS;
+            #[cfg(test)]
+            let mut charged = 0;
             while budget > 0
                 && walk.covered.len() < CHUNK_ROWS
                 && let Some(&key) = walk.keys.front()
@@ -654,16 +752,38 @@ impl RibManager {
                 let selection = walk
                     .selection
                     .get_or_insert_with(|| ReleaseSelection::new(key));
-                let Poll::Ready(withdrawn) = self.poll_release_selection(selection, &mut budget)
-                else {
+                // Once the walk has spent its restarts, finish this key against live inputs.
+                let available = if walk.discards >= MAX_REARMS {
+                    usize::MAX
+                } else {
+                    budget
+                };
+                let mut remaining = available;
+                let result = self.poll_release_selection(selection, &mut remaining);
+                let steps = available - remaining;
+                #[cfg(test)]
+                {
+                    charged += steps;
+                }
+                let Poll::Ready(withdrawn) = result else {
                     break;
                 };
+                if steps > budget {
+                    self.note_paced_fallback(
+                        PacedJob::ReleaseSelection,
+                        PacedFallbackCause::Lag,
+                        None,
+                    );
+                }
+                budget = budget.saturating_sub(steps);
                 removed_best |= withdrawn;
                 committed = true;
                 walk.keys.pop_front();
                 walk.selection = None;
                 walk.covered.insert(key);
             }
+            #[cfg(test)]
+            tests::note_poll_steps(charged);
             if committed {
                 self.advance_all_route_pages();
             }
@@ -721,3 +841,6 @@ impl RibManager {
         walk.exhausted && walk.keys.is_empty()
     }
 }
+
+#[cfg(test)]
+mod tests;

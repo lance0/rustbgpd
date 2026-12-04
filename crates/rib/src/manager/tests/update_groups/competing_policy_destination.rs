@@ -19,6 +19,7 @@ impl Command {
         let replacements = members
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(target.clone()),
             })
@@ -27,6 +28,7 @@ impl Command {
             Self::Clean => {
                 let (reply, response) = oneshot::channel();
                 manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+                    preparation: None,
                     replacements,
                     reply,
                 });
@@ -69,6 +71,7 @@ impl Command {
 fn acknowledge_founders_destination(manager: &mut RibManager, peer: PeerId) {
     let (reply, mut response) = oneshot::channel();
     manager.handle_update(RibUpdate::PrepareExportPolicyDestination {
+        preparation: None,
         peer,
         export_policy: None,
         reply,
@@ -249,6 +252,7 @@ async fn replayed_reload_keeps_later_routes_behind_retained_session_and_policy_c
             // The surviving receiver must remove its tag before it sees new input.
             primary
                 .try_send(RibUpdate::ReplacePeerExportPolicy {
+                    expected_registration: None,
                     peer: members[1],
                     export_policy: None,
                     reply,
@@ -457,6 +461,17 @@ fn replay_republished_writer_after_retirement(manager: &mut RibManager) {
     assert!(!manager.accepted_reload_build());
 }
 
+fn install_destination(manager: &mut RibManager, peer: PeerId, policy: &PolicyChain) {
+    let (reply, mut applied) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
+        peer,
+        export_policy: Some(policy.clone()),
+        reply,
+    });
+    assert_eq!(applied.try_recv().unwrap(), Ok(()));
+}
+
 #[tokio::test]
 async fn republished_founder_writer_precedes_eight_retained_policy_requests() {
     use tokio::sync::oneshot::error::TryRecvError::Empty;
@@ -465,13 +480,7 @@ async fn republished_founder_writer_precedes_eight_retained_policy_requests() {
     let (primary, rx) = mpsc::channel(16);
     manager.rx = rx;
     let target = community_chain(0xfde8_8100);
-    let (reply, mut applied) = oneshot::channel();
-    manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
-        peer: peers[2],
-        export_policy: Some(target.clone()),
-        reply,
-    });
-    assert_eq!(applied.try_recv().unwrap(), Ok(()));
+    install_destination(&mut manager, peers[2], &target);
     manager.first_group_build_min_routes = 1;
     let _founder = join_overlap_founder(&mut manager, 1);
     let (reply, mut original) = oneshot::channel();
@@ -479,10 +488,12 @@ async fn republished_founder_writer_precedes_eight_retained_policy_requests() {
         .try_send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
             replacements: vec![
                 crate::update::PeerExportPolicyReplacement {
+                    original_registration: None,
                     peer: peers[0],
                     export_policy: None,
                 },
                 crate::update::PeerExportPolicyReplacement {
+                    original_registration: None,
                     peer: peers[1],
                     export_policy: Some(target),
                 },
@@ -507,6 +518,7 @@ async fn republished_founder_writer_precedes_eight_retained_policy_requests() {
         let (reply, response) = oneshot::channel();
         primary
             .try_send(RibUpdate::ReplacePeerExportPolicy {
+                expected_registration: None,
                 peer: peers[3],
                 export_policy: Some(policy.clone()),
                 reply,
@@ -541,6 +553,7 @@ async fn republished_founder_writer_precedes_eight_retained_policy_requests() {
     let (reply, mut fresh) = oneshot::channel();
     primary
         .try_send(RibUpdate::ReplacePeerExportPolicy {
+            expected_registration: None,
             peer: peers[3],
             export_policy: None,
             reply,
@@ -567,13 +580,7 @@ async fn republished_founder_writer_precedes_eight_retained_policy_requests() {
 async fn occupied_policy_destination_can_commit_while_an_unrelated_founder_scans() {
     let (mut manager, members, _receivers) = direct_clean_transition_manager(3, 1, None);
     let policy = community_chain(0xfde8_2416);
-    let (reply, mut applied) = oneshot::channel();
-    manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
-        peer: members[2],
-        export_policy: Some(policy.clone()),
-        reply,
-    });
-    assert_eq!(applied.try_recv().unwrap(), Ok(()));
+    install_destination(&mut manager, members[2], &policy);
     let warm = manager.grouped_member_of(members[2]).unwrap();
     manager.first_group_build_min_routes = 1;
     let _founder = join_overlap_founder(&mut manager, 1);
@@ -615,6 +622,7 @@ async fn policy_removal_waits_for_a_different_plain_registration_profile() {
         replacements: members
             .iter()
             .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: None,
             })
@@ -661,6 +669,7 @@ async fn queued_distinct_policy_allows_old_policy_update_during_paced_prepare_re
     let _founder = join_overlap_founder(&mut manager, 1);
     let (reply, mut prepared) = oneshot::channel();
     manager.handle_update(RibUpdate::PrepareExportPolicyDestination {
+        preparation: None,
         peer: members[0],
         export_policy: None,
         reply,
@@ -684,6 +693,7 @@ async fn queued_distinct_policy_allows_old_policy_update_during_paced_prepare_re
             replacements: members[..2]
                 .iter()
                 .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                    original_registration: None,
                     peer,
                     export_policy: Some(policy.clone()),
                 })

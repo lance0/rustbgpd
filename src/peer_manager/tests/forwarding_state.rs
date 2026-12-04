@@ -134,6 +134,7 @@ async fn forwarding_state_transaction_stage_commit_rollback_and_reload_publicati
     internal_tx
         .send(InternalCommand::ReplaceConfigSnapshot {
             config: Box::new(reload),
+            deletions: Vec::new(),
             ack: Some(ack),
         })
         .await

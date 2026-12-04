@@ -151,7 +151,7 @@ fn register_ungrouped(manager: &mut RibManager, peer: PeerId, export_policy: Opt
         orr_vantage: None,
         per_client_best: false,
         interpret_rfc1997: true,
-        add_path_send_families: vec![(Afi::Ipv4, Safi::Unicast)],
+        add_path_send_families: add_path_limits([(Afi::Ipv4, Safi::Unicast)], 2),
         add_path_send_max: 2,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
@@ -205,6 +205,7 @@ async fn export_counters_are_created_at_every_install_path() {
     manager
         .apply_export_policy_replacements_synchronously(vec![
             crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: target,
                 export_policy: Some(chain(PolicyAction::Deny)),
             },
@@ -216,6 +217,7 @@ async fn export_counters_are_created_at_every_install_path() {
     manager
         .restore_export_policy_replacements_synchronously(vec![
             crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: target,
                 export_policy: Some(chain(PolicyAction::Permit)),
             },

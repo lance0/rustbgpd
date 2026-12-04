@@ -1,0 +1,549 @@
+//! Member-local repair for a policy move which committed during unicast selection deferral.
+//! The live registration owns two cursors; the existing charged key list is the only proof.
+use super::{
+    Afi, AlignedUnicastPayload, ExactExportKey, FastSet, LOCAL_PEER, OnReservationRefusal,
+    OutboundCommitBatch, OutboundRouteUpdate, PacedFallbackCause, PeerId, Prefix, RibManager, Safi,
+    UnicastDistributionResult, prefix_family, rs_control,
+};
+use crate::manager::update_groups::{
+    BatchedMemberSupplement, BatchedTransitionInventory, admitted_recovery::Key,
+};
+use crate::update::{RouteQueryKey, route_query_key};
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::manager) enum HeldPolicyPage {
+    Old(Option<Key>),
+    Current(Option<RouteQueryKey>),
+    /// Unaffected initial-family replay on collision failback. Its ordinary
+    /// updates stay admissible while the registration finishes its table.
+    CurrentUnheld(Option<RouteQueryKey>),
+}
+
+impl HeldPolicyPage {
+    pub(in crate::manager) fn holds_policy(self) -> bool {
+        !matches!(self, Self::CurrentUnheld(_))
+    }
+}
+
+impl RibManager {
+    pub(in crate::manager) fn held_policy_page(
+        &self,
+        peer: PeerId,
+        index: usize,
+    ) -> Option<HeldPolicyPage> {
+        let id = self.outbound_session_ids.get(&peer)?;
+        let sender = self.outbound_peers.get(&peer)?;
+        self.live_sessions
+            .get(&peer)?
+            .iter()
+            .rev()
+            .find(|r| r.session_id == *id && r.outbound_tx.same_channel(sender))?
+            .held_policy_page[index]
+    }
+
+    fn set_held_policy_page(&mut self, peer: PeerId, index: usize, page: Option<HeldPolicyPage>) {
+        if let Some(id) = self.outbound_session_ids.get(&peer).copied()
+            && let Some(record) = self.newest_live_session_mut(peer, id)
+        {
+            record.held_policy_page[index] = page;
+        }
+    }
+
+    pub(super) fn held_policy_mask(&self, peer: PeerId) -> usize {
+        if !self.selection_deferred_any() && !self.held_policy_queue_active() {
+            return 0;
+        }
+        let held = self.selection_receiver_held_families(peer);
+        (0..2).fold(0, |mask, i| {
+            mask | (usize::from(
+                held[i]
+                    || self
+                        .held_policy_page(peer, i)
+                        .is_some_and(HeldPolicyPage::holds_policy),
+            ) << i)
+        })
+    }
+
+    pub(super) fn enroll_held_policy_move(&mut self, peer: PeerId, mask: usize) {
+        self.pending_group_admitted.begin_reconcile(peer);
+        for index in 0..2 {
+            if mask & (1 << index) != 0 {
+                self.set_held_policy_page(peer, index, Some(HeldPolicyPage::Old(None)));
+                self.queue_held_policy_release(peer, index);
+            }
+        }
+    }
+
+    pub(super) fn held_policy_shared_payload(
+        &self,
+        destination: usize,
+        mask: usize,
+        all: &BatchedTransitionInventory,
+    ) -> BatchedTransitionInventory {
+        let can_send = |r: &crate::route::Route| {
+            mask & (1 << usize::from(matches!(r.prefix, Prefix::V6(_)))) == 0
+                || (r.peer == LOCAL_PEER
+                    && self.group_ribs[&destination]
+                        .table
+                        .local_export_source(&r.prefix, r.path_id)
+                        .is_some_and(|s| s.deferral_exempt))
+        };
+        let (routes, actions): (Vec<_>, Vec<_>) = all
+            .announce
+            .iter()
+            .zip(all.next_hop_override.iter())
+            .filter(|(route, _)| {
+                self.replacement_checkpoint(false);
+                can_send(route)
+            })
+            .map(|(r, a)| (r.clone(), a.clone()))
+            .unzip();
+        let mut view = BatchedTransitionInventory::default();
+        view.announce = routes.into();
+        view.next_hop_override = actions.into();
+        view
+    }
+
+    pub(super) fn held_policy_member_payload(
+        &self,
+        peer: PeerId,
+        destination: usize,
+        all: &BatchedTransitionInventory,
+        view: &mut BatchedTransitionInventory,
+        mask: usize,
+    ) {
+        let Some(lane) = all.supplements.get(&peer) else {
+            return;
+        };
+        let rs = self.rs_control_context(peer);
+        let proof = self
+            .initial_group_admitted(peer)
+            .expect("held policy member has a complete proof");
+        let announce = lane
+            .announce
+            .iter()
+            .filter(|(r, _)| {
+                self.replacement_checkpoint(false);
+                mask & (1 << usize::from(matches!(r.prefix, Prefix::V6(_)))) == 0
+                    || (r.peer == LOCAL_PEER
+                        && self.group_ribs[&destination]
+                            .adv_entry_for(peer, &r.prefix, r.path_id, rs)
+                            .and_then(|entry| entry.local_source)
+                            .is_some_and(|s| s.deferral_exempt))
+            })
+            .cloned()
+            .collect();
+        let withdraw = lane
+            .withdraw
+            .iter()
+            .filter(|&&(p, id)| {
+                self.replacement_checkpoint(false);
+                proof.contains(&ExactExportKey::Unicast(p, id))
+                    && !self.frozen_unicast_withdraw(peer, &p, id)
+            })
+            .copied()
+            .collect();
+        view.supplements
+            .insert(peer, BatchedMemberSupplement { announce, withdraw });
+    }
+
+    /// Before the OLD sweep finishes, even a released family can be staging
+    /// newer choices. The member's own page (removed from the ready set
+    /// while executing) is the only ordinary announcement producer.
+    pub(super) fn filter_held_policy_release(
+        &self,
+        peer: PeerId,
+        batch: &mut OutboundCommitBatch<'_>,
+    ) -> bool {
+        if !self.held_policy_queue_active() {
+            return false;
+        }
+        let held = [Afi::Ipv4, Afi::Ipv6].map(|afi| {
+            self.late_release_join_pending(peer, (afi, Safi::Unicast))
+                && matches!(
+                    self.held_policy_page(peer, usize::from(afi == Afi::Ipv6)),
+                    Some(HeldPolicyPage::Old(_))
+                )
+        });
+        if !held.contains(&true) || self.initial_group_admitted(peer).is_none() {
+            return false;
+        }
+        let before = batch.unicast.announce.len() + batch.unicast_withdrawals().len();
+        let keep = |row: &crate::route::Route| {
+            self.replacement_checkpoint(false);
+            !held[usize::from(matches!(row.prefix, Prefix::V6(_)))]
+                || (row.peer == LOCAL_PEER
+                    && self
+                        .exported_local_source(peer, row, &batch.local_sources)
+                        .is_some_and(|s| s.deferral_exempt))
+        };
+        if batch.unicast.announce.iter().any(|r| !keep(r)) {
+            let (ann, nh): (Vec<_>, Vec<_>) = batch
+                .unicast
+                .announce
+                .iter()
+                .zip(batch.unicast.next_hop_override.iter())
+                .filter(|(r, _)| keep(r))
+                .map(|(r, n)| (r.clone(), n.clone()))
+                .unzip();
+            batch.unicast = AlignedUnicastPayload {
+                announce: ann.into(),
+                next_hop_override: nh.into(),
+            };
+            batch.shared_group_encode = None;
+        }
+        let can_withdraw = |&(prefix, id): &(Prefix, u32)| {
+            self.replacement_checkpoint(false);
+            let family = prefix_family(&prefix);
+            if !held[usize::from(family.0 == Afi::Ipv6)] {
+                return true;
+            }
+            let actual = self.initial_group_admitted(peer);
+            actual.is_none_or(|p| p.contains(&ExactExportKey::Unicast(prefix, id)))
+                && ((!self.selection_deferred(family) && !self.owed_release_open(family))
+                    || self
+                        .adj_ribs_out
+                        .get(&peer)
+                        .and_then(|rib| rib.local_export_source(&prefix, id))
+                        .is_some_and(|s| s.deferral_exempt))
+        };
+        if let Some(shared) = &batch.shared_withdraw {
+            if shared.iter().any(|k| !can_withdraw(k)) {
+                batch.withdraw = shared.iter().filter(|k| can_withdraw(k)).copied().collect();
+                batch.shared_withdraw = None;
+            }
+        } else {
+            batch.withdraw.retain(can_withdraw);
+        }
+        before != batch.unicast.announce.len() + batch.unicast_withdrawals().len()
+    }
+
+    pub(super) fn reserve_held_policy_handoffs<'a>(
+        &mut self,
+        peer: PeerId,
+        updates: impl Iterator<Item = &'a OutboundRouteUpdate>,
+    ) -> Result<bool, super::super::update_groups::admitted_recovery::Failure> {
+        let additions = updates.flat_map(|u| {
+            u.announce
+                .iter()
+                .filter(move |r| u.announce_source_exclusion != Some(r.peer))
+                .map(|r| {
+                    #[cfg(test)]
+                    super::super::slice_timing::record_work("held_policy_reserve_candidates", 1);
+                    Key::Unicast(r.prefix, r.path_id)
+                })
+        });
+        self.with_summary_recovery_ledger(None, |ledger, _, ready, live| {
+            ledger.reserve_admitted_with_checkpoint(
+                peer,
+                additions,
+                OnReservationRefusal::StopBeforeSend,
+                &mut |force| super::super::checkpoint_with_summary_reader(ready, None, force, live),
+            )
+        })
+    }
+
+    /// The writer permit is already owned; this envelope cannot be part of a failed preparation.
+    pub(super) fn record_held_policy_handoffs<'a>(
+        &mut self,
+        peer: PeerId,
+        updates: impl Clone + Iterator<Item = &'a OutboundRouteUpdate>,
+        refusal: Option<super::super::update_groups::admitted_recovery::Failure>,
+    ) {
+        let mut counts = self.initial_group_admitted_counts(peer);
+        // Both permits are owned. Shared rows exclude their own source and
+        // the supplement covers only that source, so the prefix sets are
+        // disjoint. Measure both against OLD before a refused growth can
+        // discard it, even if only the first envelope needs another key.
+        if let (Some(proof), Some(counts)) = (self.initial_group_admitted(peer), counts.as_mut()) {
+            // A grouped delta has one output path per prefix. Shared and
+            // supplemental keys are disjoint after source exclusion, so no
+            // transient prefix map or body snapshot is needed.
+            for u in updates.clone() {
+                for &(p, id) in &u.withdraw {
+                    self.replacement_checkpoint(false);
+                    #[cfg(test)]
+                    super::super::slice_timing::record_work("held_policy_count_withdrawals", 1);
+                    if proof.contains(&ExactExportKey::Unicast(p, id)) {
+                        let afi = usize::from(matches!(p, Prefix::V6(_)));
+                        counts[afi] -= 1;
+                        counts[4 + afi] -= usize::from(
+                            proof.unicast_prefix_paths(p, &mut |_| {
+                                self.replacement_checkpoint(false);
+                            }) == 1,
+                        );
+                    }
+                }
+                for row in u
+                    .announce
+                    .iter()
+                    .filter(|r| u.announce_source_exclusion != Some(r.peer))
+                {
+                    self.replacement_checkpoint(false);
+                    #[cfg(test)]
+                    super::super::slice_timing::record_work("held_policy_count_candidates", 1);
+                    if !proof.contains(&ExactExportKey::Unicast(row.prefix, row.path_id)) {
+                        let afi = usize::from(matches!(row.prefix, Prefix::V6(_)));
+                        counts[afi] += 1;
+                        counts[4 + afi] += usize::from(
+                            proof.unicast_prefix_paths(row.prefix, &mut |_| {
+                                self.replacement_checkpoint(false);
+                            }) == 0,
+                        );
+                    }
+                }
+            }
+        }
+        // Nothing can invalidate the accepted permit between this ledger update
+        // and its send. A refused grow only changes this member's recovery.
+        let applied = self.with_summary_recovery_ledger(None, |ledger, _, ready, live| {
+            let mut checkpoint =
+                |force| super::super::checkpoint_with_summary_reader(ready, None, force, live);
+            if let Some(error) = refusal {
+                ledger.abandon_refused_policy_move(peer, error, &mut checkpoint);
+                return Err(error);
+            }
+            for u in updates {
+                let ann = u
+                    .announce
+                    .iter()
+                    .filter(|r| u.announce_source_exclusion != Some(r.peer))
+                    .map(|r| {
+                        #[cfg(test)]
+                        super::super::slice_timing::record_work("held_policy_apply_candidates", 1);
+                        Key::Unicast(r.prefix, r.path_id)
+                    });
+                let wd = u.withdraw.iter().map(|&(p, id)| {
+                    #[cfg(test)]
+                    super::super::slice_timing::record_work(
+                        "held_policy_apply_withdrawal_visits",
+                        1,
+                    );
+                    Key::Unicast(p, id)
+                });
+                ledger.apply_reserved_admitted_with_checkpoint(peer, ann, wd, &mut checkpoint)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = applied {
+            self.record_group_recovery_refusal(peer, error, false);
+        }
+        if let Some(counts) = counts {
+            self.set_initial_group_admitted_counts(peer, counts);
+        }
+        self.refresh_group_recovery_gauges();
+    }
+
+    pub(super) fn install_held_policy_sources<'a>(
+        &mut self,
+        peer: PeerId,
+        updates: impl Clone + Iterator<Item = &'a OutboundRouteUpdate>,
+    ) {
+        if let Some(gid) = self.grouped_member_of(peer) {
+            // The permit guarantees enqueue, not receipt. If the channel
+            // dies first, the GR helper can still hold a withdrawn exemption.
+            if self.helper_stale_may_hold(peer)
+                && self
+                    .adj_ribs_out
+                    .get(&peer)
+                    .is_some_and(crate::adj_rib_out::AdjRibOut::has_local_export_sources)
+            {
+                for &key in updates.clone().flat_map(|u| &u.withdraw) {
+                    self.replacement_checkpoint(false);
+                    if self.adj_ribs_out[&peer]
+                        .local_export_source(&key.0, key.1)
+                        .is_some_and(|source| source.deferral_exempt)
+                    {
+                        self.record_hold_exempt_withdrawn(
+                            crate::manager::HoldWithdrawOwner::Peer(peer),
+                            [key],
+                            "family_commit",
+                        );
+                    }
+                }
+            }
+            let rs = self.rs_control_context(peer);
+            let group = &self.group_ribs[&gid];
+            if let Some(rib) = self.adj_ribs_out.get_mut(&peer) {
+                if !rib.has_local_export_sources()
+                    && !group.table.has_local_export_sources()
+                    && group.runner_up_count() == 0
+                {
+                    return;
+                }
+                for update in updates {
+                    for &key in &update.withdraw {
+                        rib.set_local_export_source(key, None);
+                    }
+                    for r in update
+                        .announce
+                        .iter()
+                        .filter(|r| Some(r.peer) != update.announce_source_exclusion)
+                    {
+                        let source = (r.peer == LOCAL_PEER)
+                            .then(|| {
+                                group
+                                    .adv_entry_for(peer, &r.prefix, r.path_id, rs)
+                                    .and_then(|e| e.local_source)
+                            })
+                            .flatten();
+                        rib.set_local_export_source((r.prefix, r.path_id), source);
+                    }
+                }
+            }
+        }
+    }
+
+    /// One release unit: accepted OLD identities first, then all current rows (including
+    /// keys already present). Neither a permit failure nor an intervening poll advances the cursor.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the two bounded phases share one writer commit and cursor update"
+    )]
+    pub(in crate::manager) fn advance_held_policy_page(
+        &mut self,
+        peer: PeerId,
+        index: usize,
+        page: HeldPolicyPage,
+    ) {
+        let afi = [Afi::Ipv4, Afi::Ipv6][index];
+        let family = (afi, Safi::Unicast);
+        let Some(gid) = self.grouped_member_of(peer) else {
+            self.set_held_policy_page(peer, index, None);
+            self.mark_release_resync(peer, PacedFallbackCause::Ungrouped);
+            self.finish_unicast_release_peer(peer, family);
+            return;
+        };
+        let Some(proof) = self.initial_group_admitted(peer) else {
+            self.set_held_policy_page(peer, index, None);
+            self.mark_release_resync(
+                peer,
+                self.group_recovery_fallback(peer)
+                    .map_or(PacedFallbackCause::MissingProof, Into::into),
+            );
+            self.finish_unicast_release_peer(peer, family);
+            return;
+        };
+        if self.outbound_channel_full(peer)
+            || self.outbound_operation_live(peer)
+            || self.unicast_distribution_pending()
+        {
+            self.park_held_policy_release(peer, index);
+            return;
+        }
+        let rs = self.rs_control_context(peer);
+        let group = &self.group_ribs[&gid];
+        let mut rows: UnicastDistributionResult = UnicastDistributionResult::default();
+        let mut prior = FastSet::default();
+        let next = match page {
+            HeldPolicyPage::Old(after) => {
+                let (keys, next, _) =
+                    proof.sweep_unicast(after, crate::loc_rib::REGISTRATION_PAGE_SIZE);
+                let encoder = self.peer_export_encoders.get(&peer).map(|e| e.snapshot());
+                for key in keys {
+                    self.replacement_checkpoint(false);
+                    let Key::Unicast(p, id) = key else { continue };
+                    if prefix_family(&p) != family {
+                        continue;
+                    }
+                    let slot = group.adv_entry_post_backstop_for(peer, &p, id, rs);
+                    let keep = slot.is_some_and(|entry| {
+                        let (_, large) =
+                            group.source_control_for_route(entry.route, entry.source_attrs);
+                        let mut row = entry.route.clone();
+                        rs_control::rs_control_route_rewrite(&mut row, large, rs);
+                        self.outbound_prefix_limits
+                            .get(&peer)
+                            .is_none_or(|l| l.admits_grouped(&p))
+                            && encoder.as_ref().is_none_or(|s| {
+                                s.probe_announcement(crate::update::ExactExportCandidate::Unicast {
+                                    route: &row,
+                                    next_hop_override: entry.nh,
+                                })
+                                .is_ok()
+                            })
+                    });
+                    if !keep {
+                        rows.withdraw.push((p, id));
+                        prior.insert(ExactExportKey::Unicast(p, id));
+                    }
+                }
+                Some(next.map_or(HeldPolicyPage::Current(None), |k| {
+                    HeldPolicyPage::Old(Some(k))
+                }))
+            }
+            HeldPolicyPage::Current(after) | HeldPolicyPage::CurrentUnheld(after) => {
+                let mut n = 0;
+                let mut last = None;
+                for staged in group
+                    .table
+                    .iter_ordered_family_from(after, Some(afi))
+                    .take_while(|r| prefix_family(&r.prefix) == family)
+                    .take(crate::loc_rib::REGISTRATION_PAGE_SIZE)
+                {
+                    self.replacement_checkpoint(false);
+                    last = Some(route_query_key(staged));
+                    n += 1;
+                    let Some(entry) = group.adv_entry_for(peer, &staged.prefix, staged.path_id, rs)
+                    else {
+                        continue;
+                    };
+                    let (_, large) =
+                        group.source_control_for_route(entry.route, entry.source_attrs);
+                    let mut row = entry.route.clone();
+                    rs_control::rs_control_route_rewrite(&mut row, large, rs);
+                    if proof.contains(&ExactExportKey::Unicast(row.prefix, row.path_id)) {
+                        prior.insert(ExactExportKey::Unicast(row.prefix, row.path_id));
+                    }
+                    if let Some(s) = entry.local_source {
+                        rows.local_sources.insert((row.prefix, row.path_id), s);
+                    }
+                    rows.announce.push(row);
+                    rows.next_hop_override.push(entry.nh.cloned());
+                }
+                (n == crate::loc_rib::REGISTRATION_PAGE_SIZE).then_some(if page.holds_policy() {
+                    HeldPolicyPage::Current(last)
+                } else {
+                    HeldPolicyPage::CurrentUnheld(last)
+                })
+            }
+        };
+        if !rows.withdraw.is_empty() || !rows.announce.is_empty() {
+            let batch = OutboundCommitBatch {
+                held_policy_release_page: true,
+                force_unicast_replay: true,
+                unicast_otc_prechecked: false,
+                withdraw: rows.withdraw,
+                local_sources: rows.local_sources,
+                ..OutboundCommitBatch::with_unicast(
+                    rows.announce.into(),
+                    rows.next_hop_override.into(),
+                )
+            };
+            if self
+                .try_send_and_commit_outbound_update_with_group_prior(peer, batch, prior, None)
+                .is_err()
+            {
+                self.park_held_policy_release(peer, index);
+                return;
+            }
+        }
+        if self.group_recovery_fallback(peer).is_some() {
+            self.set_held_policy_page(peer, index, None);
+            self.mark_release_resync(
+                peer,
+                self.group_recovery_fallback(peer)
+                    .expect("current fallback")
+                    .into(),
+            );
+            self.finish_unicast_release_peer(peer, family);
+            return;
+        }
+        self.set_held_policy_page(peer, index, next);
+        if next.is_some() {
+            self.queue_held_policy_release(peer, index);
+        } else {
+            self.finish_unicast_release_peer(peer, family);
+        }
+    }
+}

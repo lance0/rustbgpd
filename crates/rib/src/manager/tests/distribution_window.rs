@@ -258,6 +258,7 @@ async fn barrier_update_settles_window_before_it_applies() {
             session_id: SESSION,
         }),
         ("export_policy", || RibUpdate::ReplacePeerExportPolicy {
+            expected_registration: None,
             peer: peer_v4(B),
             export_policy: Some(deny_prefix_chain(pfx(2, 0))),
             reply: oneshot::channel().0,

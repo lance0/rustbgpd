@@ -166,6 +166,7 @@ fn a_withdrawal_missed_before_an_evpn_hold_reaches_a_private_receiver_after_rele
     assert!(manager.outbound_channel_full(receiver));
     let (reply, mut result) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: receiver,
         export_policy: Some(private_chain(65002)),
         reply,

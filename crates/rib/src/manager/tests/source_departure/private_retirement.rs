@@ -134,6 +134,7 @@ async fn private_departure_fences_a_policy_reload_and_a_slow_peer_regroup() {
         let event = if reload {
             RibUpdate::ReplacePeerExportPolicy {
                 peer,
+                expected_registration: None,
                 export_policy: Some(crate::manager::tests::update_groups::peer_context_chain()),
                 reply,
             }

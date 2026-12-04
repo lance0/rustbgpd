@@ -620,8 +620,8 @@ run once. Members get the shared result, each less its own routes
 [ADR-0126](../adr/0126-shared-group-per-client-best.md)).
 
 **Private receivers.** The same pass stages each private receiver in turn,
-so its cost grows with receivers times changed rows. Two known waits
-remain on main.
+so its cost grows with receivers times changed rows. Two known
+private-receiver waits remain on main.
 
 - *EVPN fanout: bounded turns, not one turn.* An inbound EVPN chunk is
   committed to every private receiver. Once the 25 ms flush budget is
@@ -653,9 +653,11 @@ The writer's queued bytes are bounded
 ([receipt](../perf/writer-byte-budget-2026-11-07.md)).
 
 What "paced by read gate and window" in the matrix rests on: the read gate
-test above and the window thresholds. No public receipt times an unrelated peer's wait at a
-stated receiver count on main; the figures in known issues are single
-untimed harness runs and say so.
+test above and the window thresholds. No public receipt times an unrelated
+peer's wait at a stated receiver count on main. The read gate and window
+thresholds do not bound the time of one pass or of one table-growth step.
+The bulk-input wait in [known issues](known-issues.md) comes from five
+timed runs at one shape and is over the 50 ms target.
 
 ## Receiver falls behind
 
@@ -1015,8 +1017,13 @@ releases each family. IPv4 and IPv6 unicast release in batches of at most
 Route input and timers are admitted between batches, not while a batch
 is being delivered
 (`input_queued_mid_release_precedes_the_last_batch_and_its_marker`, same
-file). So the release is paced between batches and runs in bounded turns
-inside one.
+file).
+
+Best-path selection normally spends at most 1,024 steps per call. If the
+walk discards eight partial selections across its prefixes, each subsequent
+call may finish one prefix beyond that budget. The extra work depends on the
+paths and announcer entries for that prefix. Each new walk starts its own
+discard count. End-of-RIB still follows the family's outstanding delivery.
 
 A per-client-best group releases the same way on main. Its prefixes are
 ranked in bounded steps, staged together as one group delta, and sent to

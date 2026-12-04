@@ -188,6 +188,7 @@ async fn content_equal_policy_fanout_skips_unaffected_peers() {
                 RibUpdate::ReplacePeerExportPolicies {
                     replacements,
                     reply,
+                    ..
                 } => {
                     for replacement in replacements {
                         if replacement.peer == a {
@@ -305,6 +306,7 @@ async fn export_only_snapshot_uses_one_batched_rib_commit_and_preserves_priors()
                 RibUpdate::ReplacePeerExportPolicies {
                     replacements,
                     reply,
+                    ..
                 } => {
                     assert_eq!(replacements.len(), peers.len());
                     batch_count.fetch_add(1, Ordering::SeqCst);
@@ -456,6 +458,7 @@ async fn export_only_snapshot_selects_largest_local_policy_pair() {
                 RibUpdate::ReplacePeerExportPolicies {
                     replacements,
                     reply,
+                    ..
                 } => {
                     batches.push(
                         replacements
@@ -690,6 +693,7 @@ async fn export_only_snapshot_partitions_first_eligible_cohort_and_stable_remain
                 RibUpdate::ReplacePeerExportPolicies {
                     replacements,
                     reply,
+                    ..
                 } => {
                     batches.push(
                         replacements
@@ -966,6 +970,7 @@ async fn export_only_snapshot_cohort_failure_leaves_remainder_untouched() {
                         .map(|replacement| {
                             singles.push(replacement.peer.addr());
                             rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                original_matched: false,
                                 peer: replacement.peer,
                             }
                         })
@@ -1093,6 +1098,7 @@ async fn export_only_snapshot_remainder_failure_restores_remainder_then_cohort()
                         .map(|replacement| {
                             singles.push(replacement.peer.addr());
                             rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                original_matched: false,
                                 peer: replacement.peer,
                             }
                         })
@@ -1317,6 +1323,7 @@ async fn policy_rollback_rib_wait_has_one_cross_partition_deadline() {
                 .rev()
                 .map(
                     |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                        original_matched: false,
                         peer: replacement.peer,
                     },
                 )
@@ -1363,6 +1370,7 @@ async fn policy_rollback_rib_wait_has_one_cross_partition_deadline() {
                 .rev()
                 .map(
                     |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                        original_matched: false,
                         peer: replacement.peer,
                     },
                 )
@@ -1483,6 +1491,7 @@ async fn policy_rollback_rib_deadline_starts_after_session_restores() {
                 .rev()
                 .map(
                     |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                        original_matched: false,
                         peer: replacement.peer,
                     },
                 )
@@ -1590,6 +1599,7 @@ async fn timed_out_policy_rollback_rearms_import_and_export_retry_intent() {
             .rev()
             .map(
                 |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                    original_matched: false,
                     peer: replacement.peer,
                 },
             )
@@ -1737,6 +1747,7 @@ async fn export_only_snapshot_reasserts_prior_import_after_remainder_ack_loss() 
                 RibUpdate::ReplacePeerExportPolicies {
                     replacements,
                     reply,
+                    ..
                 } => {
                     batches.push(
                         replacements
@@ -1762,6 +1773,7 @@ async fn export_only_snapshot_reasserts_prior_import_after_remainder_ack_loss() 
                         .map(|replacement| {
                             singles.push(replacement.peer.addr());
                             rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                original_matched: false,
                                 peer: replacement.peer,
                             }
                         })
@@ -1901,6 +1913,7 @@ async fn authoritative_remainder_batches_each_shared_export_pair() {
                 RibUpdate::ReplacePeerExportPolicies {
                     replacements,
                     reply,
+                    ..
                 } => {
                     commands.push(("cohort", addrs(&replacements)));
                     let _ = reply.send(Ok(rustbgpd_rib::ExportPolicyCohortOutcome::Committed));
@@ -1926,6 +1939,7 @@ async fn authoritative_remainder_batches_each_shared_export_pair() {
                         .rev()
                         .map(
                             |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                original_matched: false,
                                 peer: replacement.peer,
                             },
                         )
@@ -2206,6 +2220,7 @@ async fn second_remainder_pair_failure_restores_both_pairs_after_first_pair_refr
                         .rev()
                         .map(
                             |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                original_matched: false,
                                 peer: replacement.peer,
                             },
                         )
@@ -2389,6 +2404,7 @@ async fn paced_policy_rollback(stall_at: Option<usize>, distinct_priors: bool) -
                         }
                     }
                     let _ = reply.send(Ok(rustbgpd_rib::PacedApplyOutcome {
+                        restored_sessions: Vec::new(),
                         pending,
                         skipped,
                         applied,
@@ -2600,6 +2616,7 @@ fn restored_receipts(
         .rev()
         .map(
             |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                original_matched: false,
                 peer: replacement.peer,
             },
         )
@@ -2645,6 +2662,7 @@ async fn timed_remainder_pair_batches(
                 RibUpdate::ReplacePeerExportPolicies {
                     replacements,
                     reply,
+                    ..
                 } => {
                     commands.push(("cohort", replacement_addrs(&replacements), at));
                     let _ = reply.send(Ok(rustbgpd_rib::ExportPolicyCohortOutcome::Committed));
@@ -2858,6 +2876,7 @@ async fn run_remainder_pair_with_deferred_members(
                     let (pending, skipped) = paced(paced_commands, &sent);
                     paced_commands += 1;
                     let _ = reply.send(Ok(rustbgpd_rib::PacedApplyOutcome {
+                        restored_sessions: Vec::new(),
                         applied: sent.len() - pending.len() - skipped.len(),
                         pending,
                         skipped,
@@ -3258,6 +3277,7 @@ async fn run_large_remainder_pair(layout: LargePairLayout) -> LargePairRun {
                     } => {
                         seen.push(("paced", replacement_addrs(&replacements)));
                         let _ = reply.send(Ok(rustbgpd_rib::PacedApplyOutcome {
+                            restored_sessions: Vec::new(),
                             pending: Vec::new(),
                             skipped: Vec::new(),
                             applied: replacements.len(),
@@ -3605,6 +3625,7 @@ async fn restored_rollback_partition_renews_the_budget_for_the_next_partition() 
                     tokio::time::sleep(Duration::from_secs(50)).await;
                     // One member restored per command.
                     let _ = reply.send(Ok(rustbgpd_rib::PacedApplyOutcome {
+                        restored_sessions: Vec::new(),
                         pending: replacements[1..]
                             .iter()
                             .map(|replacement| replacement.peer)
@@ -3897,6 +3918,7 @@ async fn unit_route_refreshes_do_not_spend_the_next_units_stall_timeout() {
                 RibUpdate::ReplacePeerExportPolicies {
                     replacements,
                     reply,
+                    ..
                 } => {
                     commands.push(("cohort", replacements.len(), at));
                     let _ = reply.send(Ok(rustbgpd_rib::ExportPolicyCohortOutcome::Committed));

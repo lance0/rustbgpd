@@ -50,6 +50,7 @@ fn prepare(
 ) -> oneshot::Receiver<Result<(), String>> {
     let (reply, response) = oneshot::channel();
     manager.handle_update(RibUpdate::PrepareExportPolicyDestination {
+        preparation: None,
         peer: neighbor(1),
         export_policy: Some(target.clone()),
         reply,
@@ -163,6 +164,7 @@ fn legacy_prepare_first_releases_an_idle_holder_for_a_cold_registration() {
     // transaction's authority nor the target it commits when it finally arrives.
     let (reply, mut applied) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: neighbor(1),
         export_policy: Some(target),
         reply,

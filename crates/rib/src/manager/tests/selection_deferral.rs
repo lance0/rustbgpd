@@ -2516,6 +2516,107 @@ fn timer_restarting_overflowed_stage_preserves_frozen_only_withdrawals() {
     assert!(advertised.is_empty());
 }
 
+/// The same frozen-only withdrawal still reaches its receiver before
+/// End-of-RIB when the walk finishes the prefix over budget.
+#[test]
+fn over_budget_frozen_withdrawal_reaches_its_receiver_before_end_of_rib() {
+    use crate::manager::initial_member_replay::MAX_REARMS;
+    use crate::manager::selection_deferral::UnicastReleases;
+
+    let source = peer(1);
+    let observer = peer(2);
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let (out_tx, mut out_rx) = mpsc::channel(32);
+    manager.handle_update(peer_up(observer, 7, out_tx));
+    while out_rx.try_recv().is_ok() {}
+    let route = make_indexed_route(0, Ipv4Addr::new(10, 0, 0, 1));
+    let key = route.prefix;
+    manager.enqueue_routes_received(
+        source,
+        vec![route],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        None,
+    );
+    drain_route_chunks(&mut manager);
+    assert!(
+        out_rx
+            .try_recv()
+            .unwrap()
+            .announce
+            .iter()
+            .any(|row| row.prefix == key)
+    );
+    // Index entries without a path each still charge a step.
+    for n in 1..=1_100 {
+        manager.register_unicast_announcer(peer_v4(Ipv4Addr::from(0x0B00_0000_u32 + n)), key);
+    }
+
+    manager = manager.with_selection_deferral(config(Duration::from_mins(1), &[source]));
+    super::arm_selection_waiter(&mut manager, source, &[FAMILY]);
+    manager.owe_eor(observer, FAMILY);
+    manager.set_deferred_selection_limits_for_test(0, 0);
+    manager.enqueue_routes_received(
+        source,
+        vec![],
+        vec![(key, 0)],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        None,
+    );
+    drain_route_chunks(&mut manager);
+    assert_eq!(
+        manager.deferred_selection_ledger_state_for_test(FAMILY),
+        (0, true)
+    );
+    manager.expire_selection_deferral();
+    // The inventory reads every announcer before it can name the prefix.
+    let first_page = (0..16)
+        .find_map(|_| {
+            UnicastReleases::start_step_capture();
+            manager.advance_unicast_release();
+            Some(UnicastReleases::take_step_capture()).filter(|steps| *steps != [0])
+        })
+        .expect("selection starts");
+    assert_eq!(first_page, [1_024]);
+    manager
+        .unicast_release
+        .seed_walk_discards(FAMILY.0, MAX_REARMS - 1);
+    UnicastReleases::take_discards();
+    manager.record_deferred_unicast(&HashSet::from([key]));
+    assert_eq!(UnicastReleases::take_discards(), 1);
+    assert!(manager.loc_rib.get(&key).is_some());
+    assert!(out_rx.try_recv().is_err());
+
+    UnicastReleases::start_step_capture();
+    drain_unicast_release(&mut manager);
+    drain_resync_ticks(&mut manager);
+    let mut steps = UnicastReleases::take_step_capture();
+    steps.retain(|&steps| steps != 0);
+    // 1,101 stale index entries, counting the source's, and the commit.
+    assert_eq!(steps, [1_102]);
+    super::assert_paced_fallbacks(&manager.metrics, &[("release_selection", "lag", 1.0)]);
+    let mut withdrawn = 0;
+    let mut markers = 0;
+    while let Ok(update) = out_rx.try_recv() {
+        for row in update.unicast_withdrawals() {
+            assert_eq!(*row, (key, 0));
+            withdrawn += 1;
+        }
+        if update.end_of_rib.contains(&FAMILY) {
+            assert_eq!(withdrawn, 1, "the withdrawal precedes End-of-RIB");
+            markers += 1;
+        }
+    }
+    assert_eq!((withdrawn, markers), (1, 1));
+}
+
 #[test]
 fn collision_failback_identity_cap_sweeps_full_unicast_union_before_release_eor() {
     collision_failback_overflow_receipt(1, usize::MAX, true);
