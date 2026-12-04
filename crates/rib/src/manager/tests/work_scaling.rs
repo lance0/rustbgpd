@@ -4225,3 +4225,4 @@ mod cohort_capture;
 mod cold_cohort_ownership;
 mod idle_pass_capture;
 mod retained_residue;
+mod rs_control_reload;
