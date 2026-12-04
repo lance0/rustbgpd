@@ -4118,7 +4118,8 @@ async fn shared_group_encode_skips_mixed_family_envelopes() {
 }
 
 /// A refresh-capable, Established fairness member with an open priority
-/// channel, optionally with Enhanced Route Refresh negotiated.
+/// channel and the writer's per-family pending-request set, optionally with
+/// Enhanced Route Refresh negotiated.
 fn shared_refresh_member(
     enhanced: bool,
 ) -> (
@@ -4138,14 +4139,18 @@ fn shared_refresh_member(
     }
     let (priority, priority_frames) = mpsc::unbounded_channel();
     member.writer_priority_tx = Some(priority);
+    // No writer task takes frames here, so a queued request stays claimed.
+    member.writer_refresh_pending = Some(super::writer::RefreshPending::default());
     (member, commands, frames, priority_frames)
 }
 
 /// A ROUTE-REFRESH request read during a multi-slice group encode is
 /// answered before the encode completes, so a bounded caller (a reload's
 /// deferred refresh) does not wait for the whole table. The request goes on
-/// the priority channel and never into the bulk stream; with Enhanced Route
-/// Refresh the encode's own `BoRR`/`EoRR` bracket is unchanged.
+/// the priority channel and never into the bulk stream; a second request for
+/// the family while the first is still queued is acknowledged without a
+/// second frame. With Enhanced Route Refresh the encode's own `BoRR`/`EoRR`
+/// bracket is unchanged.
 #[tokio::test]
 async fn shared_group_elected_encoder_answers_route_refresh_before_stream_terminal() {
     use super::shared_group::{ProgressiveGroupEncode, StreamTerminal};
@@ -4175,19 +4180,25 @@ async fn shared_group_elected_encoder_answers_route_refresh_before_stream_termin
             .unwrap();
         assert_eq!(stream.test_snapshot().1, None, "enhanced={enhanced}");
 
-        let (reply, mut response) = oneshot::channel();
-        commands
-            .try_send(PeerCommand::SendRouteRefresh {
-                afi: Afi::Ipv4,
-                safi: Safi::Unicast,
-                reply,
-            })
-            .unwrap();
+        let mut responses = Vec::new();
+        for _ in 0..2 {
+            let (reply, response) = oneshot::channel();
+            responses.push(response);
+            commands
+                .try_send(PeerCommand::SendRouteRefresh {
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                    reply,
+                })
+                .unwrap();
+        }
         assert!(delivery.as_mut().poll(&mut cx).is_pending());
-        response
-            .try_recv()
-            .expect("refresh answered between slices")
-            .unwrap();
+        for mut response in responses {
+            response
+                .try_recv()
+                .expect("refresh answered between slices")
+                .unwrap();
+        }
         assert_eq!(
             stream.test_snapshot().1,
             None,
@@ -4198,7 +4209,10 @@ async fn shared_group_elected_encoder_answers_route_refresh_before_stream_termin
             "refresh:0",
             "enhanced={enhanced}: one plain request on the priority channel"
         );
-        assert!(priority.try_recv().is_err());
+        assert!(
+            priority.try_recv().is_err(),
+            "enhanced={enhanced}: the queued request covers the second"
+        );
         while delivery.as_mut().poll(&mut cx).is_pending() {}
         drop(delivery);
         assert_eq!(
