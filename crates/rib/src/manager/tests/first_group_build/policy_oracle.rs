@@ -414,6 +414,7 @@ fn installed_policy_replacement_wins_while_the_founder_retires_its_pages() {
     drain_route_chunks(&mut manager);
     let (reply, mut result) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: incumbent,
         export_policy: Some(policy(TAG)),
         reply,

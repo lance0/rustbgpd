@@ -200,7 +200,7 @@ fn register_peer_with_selection(
         per_client_best,
         interpret_rfc1997: true,
         add_path_send_families: if add_path_send_max > 0 {
-            sendable_families.to_vec()
+            add_path_limits(sendable_families.to_vec(), add_path_send_max)
         } else {
             vec![]
         },
@@ -314,7 +314,7 @@ fn explain_export(
     response.try_recv().unwrap().unwrap()
 }
 
-fn advertised_prefixes(manager: &mut RibManager, peer: PeerId) -> HashSet<Prefix> {
+pub(super) fn advertised_prefixes(manager: &mut RibManager, peer: PeerId) -> HashSet<Prefix> {
     let (reply, mut response) = oneshot::channel();
     manager.handle_query_routes_page_versioned(
         crate::update::RouteQueryScope::Advertised { peer },

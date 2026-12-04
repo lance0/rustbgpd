@@ -45,11 +45,13 @@ mod outbound_owing;
 mod outbound_prefix_limits;
 mod parked_primaries;
 mod peer_lifecycle;
+mod pending_session;
 mod queries;
 mod replacement_summaries;
 use crate::PeerId;
 use crate::fast_hash::ShardedMap;
 use peer_lifecycle::{PeerUpRegistration, SessionTeardownDisposition};
+use pending_session::PendingSessionMap;
 mod route_refresh;
 mod selection_deferral;
 mod service_opportunity;
@@ -59,6 +61,8 @@ mod update_groups;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::grouped_move_work;
 
 #[cfg(test)]
 use crate::ERR_REFRESH_TIMEOUT;
@@ -268,6 +272,10 @@ struct AuthoritativeTransitionReceipt {
     shared_cohorts: usize,
     shared_members: usize,
     fallback_members: usize,
+    restore: bool,
+    held_policy_members: [usize; 2],
+    held_without_admitted_list: usize,
+    held_list_growth_refused: usize,
     destination_ensures: usize,
     destination_builds: usize,
     destination_adoptions: usize,
@@ -863,31 +871,31 @@ pub struct RibManager {
     evpn_feed_receipt_count: usize,
     /// Session-stamped local role staged before `PeerUp`, so the initial
     /// Adj-RIB-Out build can enforce RFC 9234 OTC egress rules.
-    pending_peer_export_context: HashMap<(PeerId, u64), Option<BgpRole>>,
+    pending_peer_export_context: PendingSessionMap<Option<BgpRole>>,
     /// Session-stamped negotiated-but-withheld families staged before
     /// `PeerUp` (`RibUpdate::SetPeerWithheldFamilies`).
-    pending_peer_withheld_families: HashMap<(PeerId, u64), Vec<crate::update::WithheldFamily>>,
+    pending_peer_withheld_families: PendingSessionMap<Vec<crate::update::WithheldFamily>>,
     /// Session-stamped RFC 7947 §2.3.2 control-community context staged
     /// before `PeerUp` (the RS-side local ASN when the session interprets
     /// route-server control communities).
-    pending_peer_rs_control: HashMap<(PeerId, u64), Option<u32>>,
+    pending_peer_rs_control: PendingSessionMap<Option<u32>>,
     /// Session-stamped exact encoder staged immediately before `PeerUp`.
     /// Keeping the handle separate from the legacy registration payload
     /// avoids making every non-transport `PeerUp` producer construct a fake
     /// wire encoder while still fencing collision losers by session id.
-    pending_peer_export_encoders: HashMap<(PeerId, u64), Arc<dyn ExactExportEncoder>>,
+    pending_peer_export_encoders: PendingSessionMap<Arc<dyn ExactExportEncoder>>,
     /// Neighbor export-policy totals staged before `PeerUp`, keyed like the
     /// encoders above.
-    pending_peer_export_counters: HashMap<(PeerId, u64), crate::update::ExportPolicyCounters>,
+    pending_peer_export_counters: PendingSessionMap<crate::update::ExportPolicyCounters>,
     /// Session-stamped peer GR capability context staged immediately before
     /// `PeerUp`, used only by the process-start RFC 4724 selection gate.
-    pending_peer_gr_context: HashMap<(PeerId, u64), PeerSelectionDeferralContext>,
+    pending_peer_gr_context: PendingSessionMap<PeerSelectionDeferralContext>,
     /// Accepted provenance awaiting its matching session registration.
-    pending_peer_source_context: HashMap<(PeerId, u64), Arc<crate::update::PeerSourceContext>>,
+    pending_peer_source_context: PendingSessionMap<Arc<crate::update::PeerSourceContext>>,
     /// Committed owner authority; history allocation remains absent in production.
     dampening_history: dampening_history::DampeningHistoryState,
     /// Policy identity awaiting its matching registration, before initial export.
-    pending_peer_policy_context: HashMap<(PeerId, u64), Option<String>>,
+    pending_peer_policy_context: PendingSessionMap<Option<String>>,
     /// Exact encoder owned by the active outbound registration. Every
     /// precommit pass captures one immutable snapshot from this handle and
     /// attaches that same snapshot to the outbound envelope.
@@ -916,9 +924,10 @@ pub struct RibManager {
     outbound_roster_generation: u64,
     /// Advances whenever a registered peer's export settings change without
     /// a session reset: its outbound prefix limits, conditional
-    /// advertisement gate, peer group, Add-Path send limits, sendable
-    /// families or ORF state. Folded into the export-disposition walk's
-    /// policy version so a paged walk detects such a change between pages.
+    /// advertisement gate, peer group, sendable families (and an unlocked
+    /// family's Add-Path send limit) or ORF state. Folded into the
+    /// export-disposition walk's policy version so a paged walk detects such
+    /// a change between pages.
     export_settings_generation: u64,
     /// Families for which each registered outbound peer advertised the
     /// Long-Lived Graceful Restart capability (RFC 9494). Gates the
@@ -1308,6 +1317,8 @@ pub struct RibManager {
     /// committing cohort that resolves a different destination discards
     /// the unadopted group instead of leaking it.
     prepared_destination: Option<usize>,
+    /// Identifies a completed preparation still available to an all-deferred clean batch.
+    prepared_clean_batch: Option<std::num::NonZeroU64>,
     /// The clean-transition inventory walked unfenced after the prestage
     /// that staged `prepared_destination`; consumed (re-checked against
     /// the churned keys only) by the fenced `BuildInventory`.
@@ -1471,6 +1482,9 @@ pub struct RibManager {
     /// on host load.
     #[cfg(test)]
     paced_elapsed_for_test: Option<std::time::Duration>,
+    /// Deterministic cost of each completed recompute when measuring work per paced command.
+    #[cfg(test)]
+    paced_recompute_for_test: Option<std::time::Duration>,
     /// Closed-cohort wire-oracle preparation only. Never configured by the daemon.
     #[cfg(feature = "bench-internals")]
     bench_evpn_group_ownership: bool,
@@ -2341,11 +2355,10 @@ pub(super) struct LiveSessionRecord {
     rs_control_asn: Option<u32>,
     add_path_send_families: Vec<(Afi, Safi)>,
     add_path_send_max: u32,
-    /// Per-family Paths-Limit caps (RFC-draft Paths-Limit), filtered to the
-    /// negotiated send families. Empty at `PeerUp`; the session emits its
-    /// `PeerAddPathLimits` exactly once, and the handler mirrors the accepted
-    /// map here so a collision failback replays it instead of clamping every
-    /// family back to the scalar `add_path_send_max`.
+    /// Per-family Paths-Limit caps (RFC-draft Paths-Limit), one per family
+    /// in `add_path_send_families`. Set from `PeerUp`, and by a family
+    /// unlock, so every registration of this session, a collision failback
+    /// included, starts from its exact limits.
     add_path_send_limits: HashMap<(Afi, Safi), u32>,
     /// Present only while another session owns this peer's outbound state.
     suspended_orf: Option<Box<SuspendedOrf>>,
@@ -2375,6 +2388,11 @@ pub(super) struct LiveSessionRecord {
     selection_initial_pending: bool,
     /// An omitted grouped row was admitted before this family's terminal.
     release_missing_admitted: [bool; 2],
+    /// Per-family progress over the existing proof and current group after a held move.
+    held_policy_page: [Option<distribution::HeldPolicyPage>; 2],
+    /// Per-family refresh and marker duties of this exact displaced writer.
+    /// All route evidence remains inside the existing charged ledger.
+    suspended_policy_duties: Option<u8>,
     /// A process-start hold retains this receiver's admitted projection.
     selection_partial_pending: [bool; 4],
     /// Every currently exportable change is admitted; only held work remains.
@@ -3324,15 +3342,15 @@ impl RibManager {
             retention_owner: HashMap::new(),
             superseded_session: HashMap::new(),
             evpn_feed_receipt_count: 0,
-            pending_peer_export_context: HashMap::new(),
-            pending_peer_withheld_families: HashMap::new(),
-            pending_peer_rs_control: HashMap::new(),
-            pending_peer_export_encoders: HashMap::new(),
-            pending_peer_export_counters: HashMap::new(),
-            pending_peer_gr_context: HashMap::new(),
-            pending_peer_source_context: HashMap::new(),
+            pending_peer_export_context: PendingSessionMap::default(),
+            pending_peer_withheld_families: PendingSessionMap::default(),
+            pending_peer_rs_control: PendingSessionMap::default(),
+            pending_peer_export_encoders: PendingSessionMap::default(),
+            pending_peer_export_counters: PendingSessionMap::default(),
+            pending_peer_gr_context: PendingSessionMap::default(),
+            pending_peer_source_context: PendingSessionMap::default(),
             dampening_history: dampening_history::DampeningHistoryState::default(),
-            pending_peer_policy_context: HashMap::new(),
+            pending_peer_policy_context: PendingSessionMap::default(),
             peer_export_encoders: HashMap::new(),
             peer_unexportable: HashMap::new(),
             #[cfg(test)]
@@ -3441,6 +3459,8 @@ impl RibManager {
             paced_member_costs: None,
             #[cfg(test)]
             paced_elapsed_for_test: None,
+            #[cfg(test)]
+            paced_recompute_for_test: None,
             #[cfg(feature = "bench-internals")]
             bench_evpn_group_ownership: false,
             #[cfg(feature = "bench-internals")]
@@ -3528,6 +3548,7 @@ impl RibManager {
             post_commit_query_trace: None,
             pending_destination_prestage: None,
             prepared_destination: None,
+            prepared_clean_batch: None,
             prestaged_inventory: None,
             pending_exact_export_withdrawals: HashSet::new(),
             pending_distribute_changed: HashSet::new(),
@@ -4513,6 +4534,11 @@ impl RibManager {
             | RibUpdate::QueryVpnRoutesPage { .. }
             | RibUpdate::QueryLabeledRoutes { .. }
             | RibUpdate::QueryLabeledRoutesPage { .. } => false,
+            // Everything else reads primary state. The import-rollback
+            // confirmation is handled at admission by `handle_update`: it is
+            // captured there when nothing earlier is held, and fails closed
+            // otherwise, so it never waits in `release_primary_reads` where a
+            // later mutation could change its answer.
             _ => true,
         }
     }
@@ -4631,6 +4657,17 @@ impl RibManager {
     /// through here so the post-commit query trace is consumed by the
     /// first general query dispatched, whichever path delivers it.
     fn serve_general_query(&mut self, query: RibUpdate) {
+        if matches!(
+            intake::operation(&query),
+            RibUpdate::ConfirmImportRollbackTeardown { .. }
+        ) {
+            // Ordered primary-FIFO read only: the general lane has no order
+            // against the peer's lifecycle/data stream, so an answer here
+            // cannot carry the proof the caller needs. Dropping the reply
+            // keeps the caller's safety stop.
+            debug!("dropping an import-rollback confirmation delivered on the general query lane");
+            return;
+        }
         if self.pending_clean_policy_transition.is_some() && !Self::service_read(&query) {
             self.parked_general = Some(Box::new(query));
             return;
@@ -5329,8 +5366,20 @@ impl RibManager {
                 > 0
     }
 
-    /// Probe one FIFO head at saturation. Mutations and compatible reads can
-    /// still proceed while only the legacy read buffer is full.
+    /// Whether a fenced read answers at admission and never occupies a
+    /// `release_primary_reads` slot. It still keeps earlier ordering: with
+    /// earlier reads parked it replies `Unconfirmed`. Exempting only this
+    /// operation from the release buffer capacity gate keeps it from parking
+    /// at the FIFO head and blocking later lifecycle work.
+    fn answers_at_admission(update: &RibUpdate) -> bool {
+        // Direct form only: that is the envelope `handle_update` intercepts
+        // and answers without queueing. A metered wrapper is not exempt.
+        matches!(update, RibUpdate::ConfirmImportRollbackTeardown { .. })
+    }
+
+    /// Probe one FIFO head at saturation. Mutations, compatible reads, and the
+    /// non-queueing confirmation can still proceed while only the legacy read
+    /// buffer is full.
     fn can_receive_release_primary(&mut self) -> bool {
         if self.first_group_commit_remaining == Some(0) || self.first_group_replay_due() {
             return false;
@@ -5340,10 +5389,9 @@ impl RibManager {
         }
         self.parked.peek(&mut self.rx);
         self.first_group_allows_lookahead()
-            && self
-                .parked
-                .head()
-                .is_none_or(|update| !self.release_fences_read(update))
+            && self.parked.head().is_none_or(|update| {
+                !self.release_fences_read(update) || Self::answers_at_admission(update)
+            })
     }
 
     fn admit_primary(&mut self, primary: impl Into<intake::Primary>) -> Option<RibUpdate> {
@@ -5355,7 +5403,9 @@ impl RibManager {
         self.retire_abandoned_destination_prestage();
         if self.first_group_commit_remaining == Some(0)
             || self.first_group_replay_due()
-            || (!self.release_primary_has_room() && self.release_fences_read(&primary.update))
+            || (!self.release_primary_has_room()
+                && self.release_fences_read(&primary.update)
+                && !Self::answers_at_admission(&primary.update))
         {
             self.parked.put_classified(primary);
             return None;
@@ -5680,6 +5730,29 @@ impl RibManager {
     /// summaries answered from a synchronous replacement's frozen projection.
     fn handle_update(&mut self, update: RibUpdate) {
         if self.release_fences_read(&update) {
+            if let RibUpdate::ConfirmImportRollbackTeardown {
+                peer,
+                session_id,
+                reply,
+            } = update
+            {
+                // A position-sensitive read must not wait in
+                // `release_primary_reads`: later primary work may pass the
+                // release before deferred reads are served, and it could
+                // remove the very registration or staging this answer
+                // refuses on. Capture the bounded observation here — the
+                // message is the FIFO head, so only work already parked
+                // ahead of it is missing — and send the captured verdict.
+                // If anything earlier is parked, the position cannot be
+                // attested: fail closed and never re-read later state.
+                let verdict = if self.release_primary_reads.is_empty() {
+                    self.import_rollback_teardown(peer, session_id)
+                } else {
+                    self.import_rollback_teardown_unconfirmed(peer, session_id)
+                };
+                let _ = reply.send(verdict);
+                return;
+            }
             self.release_primary_reads.push_back(update);
             return;
         }
@@ -6004,76 +6077,6 @@ impl RibManager {
                     negotiated_llgr_families,
                 },
             ),
-            RibUpdate::PeerAddPathLimits {
-                peer,
-                session_id,
-                limits,
-            } => {
-                // Transport emits this once per session from the immutable
-                // OPEN negotiation, immediately after PeerUp. Idempotency
-                // suppresses duplicate delivery; this is not a runtime cap
-                // reconfiguration surface (a decrease requires a new session
-                // so excess advertised path IDs are withdrawn by teardown).
-                let Some(send_families) = self
-                    .newest_live_session_mut(peer, session_id)
-                    .map(|record| record.add_path_send_families.clone())
-                else {
-                    return;
-                };
-                let mut rejected_families = Vec::new();
-                let new_limits: HashMap<_, _> = limits
-                    .into_iter()
-                    .filter(|(family, _)| {
-                        let accepted = send_families.contains(family);
-                        if !accepted {
-                            rejected_families.push(*family);
-                        }
-                        accepted
-                    })
-                    .collect();
-                if !rejected_families.is_empty() {
-                    rejected_families.sort_by_key(|(afi, safi)| (*afi as u16, *safi as u8));
-                    rejected_families.dedup();
-                    warn!(
-                        %peer,
-                        ?rejected_families,
-                        "ignoring Paths-Limit entries outside the negotiated Add-Path send families"
-                    );
-                }
-                // Stage the immutable negotiated map before registration. A
-                // deferred initial dump installs this record later; a stale
-                // superseded session cannot mutate the newest record.
-                self.newest_live_session_mut(peer, session_id)
-                    .expect("newest live session checked above")
-                    .add_path_send_limits
-                    .clone_from(&new_limits);
-
-                if self.outbound_session_ids.get(&peer).copied() == Some(session_id) {
-                    let page_versions = self.route_page_versions_snapshot();
-                    let scalar_limit = self.peer_add_path_send_max.get(&peer).copied().unwrap_or(0);
-                    let effective_limit_changed = self
-                        .peer_add_path_send_families
-                        .get(&peer)
-                        .is_some_and(|families| {
-                            families.iter().any(|family| {
-                                let old = self
-                                    .peer_add_path_send_limits
-                                    .get(&peer)
-                                    .and_then(|limits| limits.get(family))
-                                    .copied()
-                                    .unwrap_or(scalar_limit);
-                                let new = new_limits.get(family).copied().unwrap_or(scalar_limit);
-                                old != new
-                            })
-                        });
-                    self.peer_add_path_send_limits.insert(peer, new_limits);
-                    if effective_limit_changed {
-                        self.advance_export_settings();
-                        self.send_initial_table(peer);
-                    }
-                    self.ensure_advertised_pages_advanced(page_versions);
-                }
-            }
             RibUpdate::PeerOrfUpdate {
                 peer,
                 session_id,
@@ -6489,6 +6492,14 @@ impl RibManager {
             RibUpdate::QueryPeerRetention { peer, reply } => {
                 let _ = reply.send(self.peer_retention(peer));
             }
+            RibUpdate::ConfirmImportRollbackTeardown {
+                peer,
+                session_id,
+                reply,
+            } => {
+                let verdict = self.import_rollback_teardown(peer, session_id);
+                let _ = reply.send(verdict);
+            }
             RibUpdate::QueryPeerRetentions { peers, reply } => {
                 let _ = reply.send(
                     peers
@@ -6647,13 +6658,22 @@ impl RibManager {
             } => self.handle_apply_outbound_prefix_limits(txn, activate, reply),
             RibUpdate::ReplacePeerExportPolicy {
                 peer,
+                expected_registration,
                 export_policy,
                 reply,
-            } => self.handle_replace_peer_export_policy(peer, export_policy, reply),
+            } => {
+                self.handle_replace_peer_export_policy(
+                    peer,
+                    expected_registration.as_ref(),
+                    export_policy,
+                    reply,
+                );
+            }
             RibUpdate::ReplacePeerExportPolicies {
+                preparation,
                 replacements,
                 reply,
-            } => self.handle_replace_peer_export_policies(replacements, reply),
+            } => self.handle_replace_peer_export_policies(preparation, replacements, reply),
             RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
                 replacements,
                 reply,
@@ -6673,15 +6693,27 @@ impl RibManager {
                 reply,
             } => {
                 // Never skipped on a closed reply: see the command's contract.
-                let _ = reply.send(self.apply_paced_export_policies(replacements, cost));
+                let outcome = self.apply_paced_export_policies(replacements, cost, true);
+                self.publish_export_roster();
+                let _ = reply.send(outcome);
             }
             RibUpdate::PrepareExportPolicyDestination {
+                preparation,
                 peer,
                 export_policy,
                 reply,
-            } => self.prepare_export_policy_destination(peer, export_policy.as_ref(), reply),
-            RibUpdate::DiscardPreparedExportPolicyDestination { .. } => {
-                self.discard_prepared_export_destination();
+            } => self.prepare_export_policy_destination(
+                preparation,
+                peer,
+                export_policy.as_ref(),
+                reply,
+            ),
+            RibUpdate::DiscardPreparedExportPolicyDestination { prepared_batch, .. } => {
+                if let Some(batch) = prepared_batch {
+                    self.settle_prepared_clean_batch(batch);
+                } else {
+                    self.discard_prepared_export_destination();
+                }
             }
             RibUpdate::ReplayPeerOutbound {
                 peer,
@@ -8784,21 +8816,32 @@ impl RibManager {
                         manager.record_policy_transition_poll(kind, started.elapsed());
                         let member_count = done.member_count();
                         Self::warn_if_policy_transition_slow(&mut done, member_count);
-                        manager.finish_policy_transition_observability(
-                            RibPolicyTransitionOutcome::Committed,
-                            done.member_count(),
-                            done.elapsed(),
-                        );
+                        let deferred = std::mem::take(&mut done.deferred);
+                        let shared = member_count - deferred.len();
+                        let transition = if shared == 0 {
+                            RibPolicyTransitionOutcome::FallbackHandoff
+                        } else {
+                            RibPolicyTransitionOutcome::Committed
+                        };
+                        manager.finish_policy_transition_observability(transition, member_count, done.elapsed());
                         let batch = done.source_batch;
+                        let outcome = if deferred.is_empty() {
+                            crate::update::ExportPolicyCohortOutcome::Committed
+                        } else {
+                            let prepared_batch = done.preparation.filter(|id| shared == 0
+                                && manager.prepared_clean_batch == Some(*id)
+                                && manager.completed_memberless_optional().is_some());
+                            crate::update::ExportPolicyCohortOutcome::CommittedExcept { peers: deferred, prepared_batch }
+                        };
                         done.retire_inputs(manager);
                         let reply = done.take_reply();
                         drop(done);
                         manager.replacement_checkpoint(true);
                         if let Some(batch_id) = batch {
-                            Self::record_policy_source_batch(batch_id, 1, "committed");
+                            Self::record_policy_source_batch(batch_id, usize::from(shared != 0), if shared == 0 { "deferred" } else { "committed" });
                         }
                         if let Some(reply) = reply {
-                            terminal_reply = Some((reply, Ok(crate::update::ExportPolicyCohortOutcome::Committed)));
+                            terminal_reply = Some((reply, Ok(outcome)));
                         }
                         manager.post_commit_query_trace = Some(PostCommitQueryTrace {
                             since: std::time::Instant::now(),
@@ -8847,7 +8890,13 @@ impl RibManager {
                 } });
                 if let Some((reply, result)) = terminal_reply {
                     self.publish_export_roster();
-                    let _ = reply.send(result);
+                    if let Err(Ok(crate::update::ExportPolicyCohortOutcome::CommittedExcept {
+                        prepared_batch: Some(batch),
+                        ..
+                    })) = reply.send(result)
+                    {
+                        self.settle_prepared_clean_batch(batch);
+                    }
                 }
                 self.drain_readiness_queries(policy_transition_elapsed);
                 self.drain_general_queries_between_transition_polls();

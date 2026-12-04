@@ -3443,7 +3443,7 @@ async fn establish_inbound_superseding(
 }
 
 /// eBGP UPDATE from AS 65002 announcing `prefix`, plus `extra` attributes.
-fn peer_update(prefix: [u8; 4], extra: Option<rustbgpd_wire::PathAttribute>) -> Message {
+pub(super) fn peer_update(prefix: [u8; 4], extra: Option<rustbgpd_wire::PathAttribute>) -> Message {
     use rustbgpd_wire::{
         AsPath, AsPathSegment, Ipv4NlriEntry, Ipv4Prefix, Ipv4UnicastMode, Origin, PathAttribute,
         UpdateMessage,
@@ -4081,6 +4081,38 @@ async fn promote_candidate_after_pending_edit(
         }
     };
     (mgr, client, rib_rx, registered)
+}
+
+#[tokio::test]
+async fn synchronized_collision_winner_owns_the_acknowledged_restore() {
+    let mut mgr = test_peer_manager();
+    let (rib, rx) = mpsc::channel(64);
+    let rib_task = tokio::spawn(
+        rustbgpd_rib::RibManager::new(rx, mpsc::channel(1).1, None, None, mgr.metrics.clone())
+            .run(),
+    );
+    mgr.rib_tx = rib;
+    let addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let _ = mgr.allocate_session_id();
+    insert_test_managed_peer_with_asn(
+        &mut mgr,
+        addr,
+        65002,
+        acking_policy_handle(addr, SessionState::Active),
+        false,
+    );
+    let mut client = accept_real_candidate(&mut mgr, addr).await;
+    let notification = candidate_open_exchange(&mut mgr, &mut client, &mut BytesMut::new()).await;
+    mgr.settle_test_handoff(
+        key(addr),
+        permit_all_chain(),
+        async |mgr| {
+            mgr.handle_session_notification(notification).await;
+        },
+        true,
+    )
+    .await;
+    rib_task.abort();
 }
 
 /// LAN-2512: an export edit that lands while an inbound candidate is pending

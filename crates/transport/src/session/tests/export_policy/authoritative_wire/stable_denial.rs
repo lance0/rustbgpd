@@ -150,6 +150,7 @@ async fn stable_denial_wire(clean: bool) -> Vec<Vec<Vec<u8>>> {
     for tag in [NEW, OLD] {
         let replacements = peers
             .map(|peer| PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(stable_policy(tag)),
             })
@@ -158,6 +159,7 @@ async fn stable_denial_wire(clean: bool) -> Vec<Vec<Vec<u8>>> {
             let (reply, result) = oneshot::channel();
             primary
                 .send(RibUpdate::PrepareExportPolicyDestination {
+                    preparation: None,
                     peer: peers[0],
                     export_policy: Some(stable_policy(tag)),
                     reply,
@@ -168,6 +170,7 @@ async fn stable_denial_wire(clean: bool) -> Vec<Vec<Vec<u8>>> {
             let (reply, result) = oneshot::channel();
             primary
                 .send(RibUpdate::ReplacePeerExportPolicies {
+                    preparation: None,
                     replacements,
                     reply,
                 })

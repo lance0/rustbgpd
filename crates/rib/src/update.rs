@@ -1070,6 +1070,50 @@ pub struct PeerExportPolicyReplacement {
     pub peer: PeerId,
     /// New effective export policy (`None` = permit-all/global fallback resolved already).
     pub export_policy: Option<PolicyChain>,
+    /// Only a rollback snapshot with outstanding OLD export work supplies this
+    /// witness. It qualifies the receipt, not whether to repair the active peer.
+    pub original_registration: Option<ExportRegistration>,
+}
+
+/// One outbound registration. A reconnect in the same task reuses its session
+/// ID but replaces the queue. A weak sender does not keep that queue open.
+#[derive(Clone, Debug)]
+pub struct ExportRegistration {
+    /// Peer that registered this writer.
+    pub peer: PeerId,
+    /// The registering manager task's generation.
+    pub session_id: u64,
+    writer: tokio::sync::mpsc::WeakSender<OutboundRouteUpdate>,
+}
+
+impl ExportRegistration {
+    /// Capture the writer supplied in this registration's `PeerUp`.
+    #[must_use]
+    pub fn new(
+        peer: PeerId,
+        session_id: u64,
+        writer: &tokio::sync::mpsc::Sender<OutboundRouteUpdate>,
+    ) -> Self {
+        Self {
+            peer,
+            session_id,
+            writer: writer.downgrade(),
+        }
+    }
+
+    /// Check the stable identifiers, which alone do not distinguish reconnects.
+    #[must_use]
+    pub fn names(&self, peer: PeerId, session_id: u64) -> bool {
+        (self.peer, self.session_id) == (peer, session_id)
+    }
+
+    /// Compare a live writer without retaining it beyond this synchronous check.
+    #[must_use]
+    pub fn matches_writer(&self, writer: &tokio::sync::mpsc::Sender<OutboundRouteUpdate>) -> bool {
+        self.writer
+            .upgrade()
+            .is_some_and(|original| original.same_channel(writer))
+    }
 }
 
 /// The largest per-member cost a paced export-policy walk has measured so
@@ -1095,6 +1139,9 @@ pub struct PacedApplyOutcome {
     /// Members this command applied: every sent member that is neither
     /// pending nor skipped, all before the first pending one.
     pub applied: usize,
+    /// Applied peers whose supplied original registration matched at commit,
+    /// in caller order. Ordinary forward commands collect no evidence.
+    pub restored_sessions: Vec<PeerId>,
     /// The walk's cost estimate, updated with this command's measurements;
     /// `None` until a pass has measured an applied member.
     pub cost: Option<PacedMemberCost>,
@@ -1105,7 +1152,13 @@ pub struct PacedApplyOutcome {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PeerExportPolicyRestoreReceipt {
     /// The peer was registered and its prior export policy was restored.
-    Restored { peer: PeerId },
+    Restored {
+        peer: PeerId,
+        /// True only if this member supplied a witness and the writer that
+        /// completed the restore was the same registration. A successor can
+        /// legitimately be restored without discharging prior OLD work.
+        original_matched: bool,
+    },
     /// The peer was no longer registered when the rollback batch executed.
     NotFound { peer: PeerId },
     /// The peer is registered and still holds the chain being rolled back:
@@ -1116,25 +1169,34 @@ pub enum PeerExportPolicyRestoreReceipt {
 
 impl PeerExportPolicyRestoreReceipt {
     #[must_use]
-    pub const fn peer(self) -> PeerId {
+    pub const fn peer(&self) -> PeerId {
         match self {
-            Self::Restored { peer } | Self::NotFound { peer } | Self::Deferred { peer } => peer,
+            Self::Restored { peer, .. } | Self::NotFound { peer } | Self::Deferred { peer } => {
+                *peer
+            }
         }
     }
 }
 
 /// Result of attempting an optimized export-policy cohort transition.
 ///
-/// A handoff is fail-closed: the RIB has removed every uncommitted destination
+/// A whole-cohort handoff is fail-closed: the RIB has removed every uncommitted destination
 /// and has not changed any peer policy, group membership, counter, or wire
 /// state. The caller must then apply the replacements through one
 /// [`RibUpdate::ReplacePeerExportPoliciesAuthoritatively`] batch (or ordinary
 /// per-peer [`RibUpdate::ReplacePeerExportPolicy`] commands for genuinely
 /// single-peer operations).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExportPolicyCohortOutcome {
     /// The cohort transition committed atomically.
     Committed,
+    /// These registered peers remain unchanged and require individual admission in caller order.
+    CommittedExcept {
+        /// Registered peers that still need the ordinary admission writer.
+        peers: Vec<PeerId>,
+        /// Release this batch's completed preparation after the ordinary walk settles.
+        prepared_batch: Option<std::num::NonZeroU64>,
+    },
     /// The optimized transition was ineligible or became stale before commit.
     RequiresAuthoritativePerPeerApply,
 }
@@ -2510,6 +2572,79 @@ pub struct PeerRetention {
     pub next_deadline: Option<tokio::time::Instant>,
 }
 
+/// Reply to [`RibUpdate::ConfirmImportRollbackTeardown`].
+///
+/// Read at one primary-FIFO position. The RIB attests only the state it holds
+/// there: no registration and no rows does not by itself prove that a teardown
+/// happened. The caller pairs [`Self::Confirmed`] with the ordered transport
+/// proof that the query was enqueued behind the original session's terminal
+/// messages, including any detached tail. Fixed-size: no route is copied and
+/// no table is walked beyond the seven length counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportRollbackTeardown {
+    /// At this FIFO position no live, deferred or staged session of any id
+    /// owns the peer, and every Adj-RIB-In family is empty. `peer` and
+    /// `session_id` echo the request exactly so the caller can bind the
+    /// positive result to its own capture.
+    Confirmed {
+        /// The peer whose state was read.
+        peer: PeerId,
+        /// The original session id the state was read for.
+        session_id: u64,
+    },
+    /// A live or deferred session owns the peer: the original session still
+    /// present, or a replacement — possibly with zero rows. Never treat it as
+    /// the original being gone. `session_id` is the observed owner's actual
+    /// id.
+    SessionPresent {
+        /// The peer whose state was read.
+        peer: PeerId,
+        /// The exact id the caller asked about.
+        requested_session_id: u64,
+        /// The registered or deferred owner's session id.
+        session_id: u64,
+        /// Live Adj-RIB-In lengths in GR retention's family-table order:
+        /// unicast, `FlowSpec`, EVPN, BGP-LS, VPN, labeled-unicast, RTC.
+        families: [usize; 7],
+    },
+    /// One or more session ids have registration context staged before their
+    /// `PeerUp` (any id refuses; no representative id is selected). No live
+    /// or deferred registration owns the peer. Never treat it as the original
+    /// being gone.
+    StagingPresent {
+        /// The peer whose state was read.
+        peer: PeerId,
+        /// The exact id the caller asked about.
+        requested_session_id: u64,
+        /// Live Adj-RIB-In lengths in GR retention's family-table order:
+        /// unicast, `FlowSpec`, EVPN, BGP-LS, VPN, labeled-unicast, RTC.
+        families: [usize; 7],
+    },
+    /// No session owns the peer, but rows remain in its Adj-RIB-In families
+    /// (for example GR or LLGR retention, or an otherwise non-stale row).
+    RowsRemain {
+        /// The peer whose state was read.
+        peer: PeerId,
+        /// The exact id the caller asked about.
+        requested_session_id: u64,
+        /// Live Adj-RIB-In lengths in GR retention's family-table order:
+        /// unicast, `FlowSpec`, EVPN, BGP-LS, VPN, labeled-unicast, RTC.
+        families: [usize; 7],
+    },
+    /// The read was admitted while earlier primary work was still held for
+    /// paced work, so the RIB cannot attest this message's FIFO position.
+    /// Never a confirmation; the caller keeps its safety stop.
+    Unconfirmed {
+        /// The peer whose state was read.
+        peer: PeerId,
+        /// The exact id the caller asked about.
+        requested_session_id: u64,
+        /// Live Adj-RIB-In lengths in GR retention's family-table order:
+        /// unicast, `FlowSpec`, EVPN, BGP-LS, VPN, labeled-unicast, RTC.
+        families: [usize; 7],
+    },
+}
+
 /// Helper-side retention phase of one family's stale routes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrRetentionPhase {
@@ -3024,10 +3159,12 @@ pub enum RibUpdate {
         /// carrying either community are suppressed at staging. Resolved
         /// in config (default `!route_server_client`).
         interpret_rfc1997: bool,
-        /// Families for which this peer negotiated Add-Path Send/Both.
-        /// Multi-path export is only enabled for these families.
-        add_path_send_families: Vec<(Afi, Safi)>,
-        /// Maximum paths per prefix to send via Add-Path (0 = single-best only).
+        /// Sendable families for which this peer negotiated Add-Path
+        /// Send/Both, each with its effective send limit after applying the
+        /// peer's Paths-Limit. Multi-path export is only enabled for these
+        /// families.
+        add_path_send_families: Vec<((Afi, Safi), u32)>,
+        /// Lowest limit in `add_path_send_families` (0 = single-best only).
         add_path_send_max: u32,
         /// Families for which the peer negotiated sending us Address-Prefix ORF
         /// entries (RFC 5291/5292). Initial advertisement for these families is
@@ -3040,15 +3177,6 @@ pub enum RibUpdate {
         /// §4.6 `NO_EXPORT` + `LOCAL_PREF`-0 form instead, applied in
         /// transport.
         negotiated_llgr_families: Vec<(Afi, Safi)>,
-    },
-    /// Family-local effective Add-Path caps after applying peer Paths-Limit.
-    PeerAddPathLimits {
-        /// Peer address.
-        peer: PeerId,
-        /// Transport session identity; stale sessions are ignored.
-        session_id: u64,
-        /// Effective limit per negotiated Add-Path send family.
-        limits: Vec<((Afi, Safi), u32)>,
     },
     /// A negotiated family that the session withheld from `PeerUp`'s
     /// `sendable_families` became exportable mid-session, e.g. eBGP IPv6
@@ -3063,7 +3191,7 @@ pub enum RibUpdate {
         /// The family to start exporting.
         family: (Afi, Safi),
         /// Effective Add-Path send limit when Add-Path send was negotiated
-        /// for `family`, as `PeerAddPathLimits` would have carried it.
+        /// for `family`, as `PeerUp` would have carried it.
         add_path_send_limit: Option<u32>,
     },
     /// Peer pushed Address-Prefix ORF entries via ROUTE-REFRESH (RFC 5291).
@@ -3662,6 +3790,33 @@ pub enum RibUpdate {
         /// Response channel.
         reply: oneshot::Sender<PeerRetention>,
     },
+    /// Ordered read-only confirmation that an original session's import is
+    /// gone from one peer, across every Adj-RIB-In family.
+    ///
+    /// The peer manager sends this only on the primary lane, after the
+    /// original session's terminal messages (including the hand-off's
+    /// detached tail) were forwarded, so this message's FIFO position is the
+    /// caller's ordered proof. The RIB answers from registration/staging
+    /// state plus `AdjRibIn::family_table_lengths`; it never scans routes and
+    /// keeps no teardown record. A replacement
+    /// registered or staged before this message is
+    /// [`ImportRollbackTeardown::SessionPresent`] even with zero rows, so a
+    /// reconnect never reads as the old session being gone. During paced work
+    /// the message is a read that must not overtake an earlier lifecycle or
+    /// data message; the ready/`/readyz` fast lane cannot answer it. If a
+    /// selection release has already parked earlier primary work, the read
+    /// fails closed with [`ImportRollbackTeardown::Unconfirmed`]; otherwise
+    /// its bounded observation is captured at admission and never re-read
+    /// after later mutations, so a later state change cannot turn a refusal
+    /// into a confirmation.
+    ConfirmImportRollbackTeardown {
+        /// The peer whose Adj-RIB-In is checked.
+        peer: PeerId,
+        /// The original session's id, echoed by every reply.
+        session_id: u64,
+        /// Response channel.
+        reply: oneshot::Sender<ImportRollbackTeardown>,
+    },
     /// Query: [`Self::QueryPeerRetention`] for several peers in one turn,
     /// answered in the order asked. The peer manager keeps an idle dynamic
     /// neighbor's identity until its retention ends, and checks every due
@@ -3826,6 +3981,8 @@ pub enum RibUpdate {
     ReplacePeerExportPolicy {
         /// The target peer.
         peer: PeerId,
+        /// When retrying an obligation on one registration, do not mutate a successor.
+        expected_registration: Option<ExportRegistration>,
         /// New effective export policy (`None` = permit-all/global fallback resolved already).
         export_policy: Option<PolicyChain>,
         /// Response channel for success/failure.
@@ -3834,10 +3991,12 @@ pub enum RibUpdate {
     /// Replace a cohort of peer export policies as one optimized RIB transaction.
     ///
     /// Clean, equivalent grouped-to-grouped unicast members may share one
-    /// transition inventory and exact-probe plan. Every unsupported or
-    /// ambiguous batch returns a wholesale per-peer handoff before its first
-    /// emission.
+    /// transition inventory and exact-probe plan. A partial commit returns the
+    /// limited members that still need individual admission. A precommit
+    /// fallback hands the caller its whole batch.
     ReplacePeerExportPolicies {
+        /// Identity of the optional preparation issued by this transaction.
+        preparation: Option<std::num::NonZeroU64>,
         /// Replacements in caller transaction order.
         replacements: Vec<PeerExportPolicyReplacement>,
         /// Response channel for failure or the committed/per-peer-handoff outcome.
@@ -3940,6 +4099,8 @@ pub enum RibUpdate {
     /// [`RibUpdate::DiscardPreparedExportPolicyDestination`] if its cohort
     /// transaction fails before the transition command is sent.
     PrepareExportPolicyDestination {
+        /// Identity of the optional preparation issued by this transaction.
+        preparation: Option<std::num::NonZeroU64>,
         /// Exemplar cohort member; its peer flags seed the group profile.
         peer: PeerId,
         /// The destination export chain (`None` = permit-all resolved).
@@ -3948,16 +4109,17 @@ pub enum RibUpdate {
         /// reason the preparation was skipped.
         reply: oneshot::Sender<Result<(), String>>,
     },
-    /// Discard a previously prepared, still-unowned destination group after
-    /// the cohort transaction failed before its transition was sent, so an
-    /// orphaned staged table does not keep consuming per-churn staging
-    /// work. A destination that gained members (the transition committed)
-    /// is never removed.
+    /// Release an unused prepared destination when its cohort fails or its
+    /// individual admission walk settles. A scoped release identifies the
+    /// original preparation even if the same group has since been prepared
+    /// again. Occupied groups keep their tables.
     DiscardPreparedExportPolicyDestination {
         /// The exemplar peer passed to the matching prepare.
         peer: PeerId,
         /// The destination export chain passed to the matching prepare.
         export_policy: Option<PolicyChain>,
+        /// Restrict settlement of a partial clean batch to its own completed preparation.
+        prepared_batch: Option<std::num::NonZeroU64>,
     },
     /// Re-evaluate installed export policies after their shared dataset
     /// contents change. Each affected group is staged once, then its members
@@ -4716,7 +4878,6 @@ impl RibUpdate {
             | Self::RtcRoutesReceived { peer, .. }
             | Self::PeerDown { peer, .. }
             | Self::PeerUp { peer, .. }
-            | Self::PeerAddPathLimits { peer, .. }
             | Self::PeerFamilySendable { peer, .. }
             | Self::PeerOrfUpdate { peer, .. }
             | Self::PeerSlowState { peer, .. }
@@ -4771,8 +4932,7 @@ impl RibUpdate {
             | Self::ReleasePeer { .. }
             | Self::RebindPeer { .. }
             | Self::PeerGracefulRestart { .. } => RibActorTurnKind::PeerLifecycle,
-            Self::PeerAddPathLimits { .. }
-            | Self::PeerFamilySendable { .. }
+            Self::PeerFamilySendable { .. }
             | Self::PeerOrfUpdate { .. }
             | Self::PeerSlowState { .. }
             | Self::SetPeerSessionExportPolicy { .. }
@@ -4851,6 +5011,7 @@ impl RibUpdate {
             | Self::QueryPeerRetainedStale { .. }
             | Self::QueryPeerRetention { .. }
             | Self::QueryPeerRetentions { .. }
+            | Self::ConfirmImportRollbackTeardown { .. }
             | Self::QueryNeighborPolicyStats { .. }
             | Self::QueryPeerUpdateGroup { .. }
             | Self::QueryPeerOutboundState { .. }

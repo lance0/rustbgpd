@@ -76,7 +76,7 @@ pub(super) fn connect_session(
     outbound_rx
 }
 
-fn inject_host(manager: &mut RibManager, host: Ipv4Prefix) {
+pub(super) fn inject_host(manager: &mut RibManager, host: Ipv4Prefix) {
     let mut route = make_route(host, SOURCE);
     set_peer(&mut route, crate::PeerId::LOCAL);
     route.origin_type = crate::route::RouteOrigin::Local;
@@ -313,6 +313,7 @@ fn assert_rtbh_dirty_recovery_preserves_frozen_ordinary(grouped: bool, regroup: 
         let policy = private_policy(None);
         let (reply, mut response) = oneshot::channel();
         manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+            expected_registration: None,
             peer: observer,
             export_policy: Some(policy),
             reply,
@@ -472,7 +473,7 @@ fn target_with_policy(
         *per_client_best = mode != 2;
         *sendable_families = vec![FAMILY];
         if mode == 2 {
-            *add_path_send_families = vec![FAMILY];
+            *add_path_send_families = add_path_limits([FAMILY], 4);
             *add_path_send_max = 4;
         }
     }
@@ -895,6 +896,7 @@ fn clean_group_to_private_preserves_original_local_source_provenance() {
         assert!(!manager.dirty_peers.contains(&observer));
         let (reply, mut response) = oneshot::channel();
         manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+            expected_registration: None,
             peer: observer,
             export_policy: Some(private_policy(Some(blackhole))),
             reply,
@@ -1206,7 +1208,7 @@ fn held_add_path_prefix_keeps_capacity_until_its_last_actual_path_leaves() {
     } = &mut registration
     {
         *per_client_best = true;
-        *add_path_send_families = vec![FAMILY];
+        *add_path_send_families = add_path_limits([FAMILY], 2);
         *add_path_send_max = 2;
     }
     manager.handle_update(registration);
@@ -1619,6 +1621,7 @@ fn private_vpn_only_handoff_refuses_unproved_unicast_admission() {
     assert!(manager.dirty_peers.contains(&observer));
     let (reply, mut result) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: observer,
         export_policy: Some(private_policy(None)),
         reply,
@@ -1756,6 +1759,7 @@ fn refused_private_handoff_withdraws_removed_old_unicast_and_vpn_at_release() {
     assert!(manager.dirty_peers.contains(&observer));
     let (reply, mut result) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: observer,
         export_policy: Some(private_policy(None)),
         reply,
@@ -2044,6 +2048,7 @@ async fn assert_removed_rtbh_after_proof_refusal(
         RefusedRtbhRemoval::PolicyDeny => {
             let (reply, mut result) = oneshot::channel();
             manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+                expected_registration: None,
                 peer: observer,
                 export_policy: Some(deny_prefixes_chain(&[first])),
                 reply,
@@ -2281,7 +2286,7 @@ fn assert_late_waiter_private_counts(ipv6: bool, refuse_capture: bool, fresh_cha
         {
             *sendable_families = vec![family];
             *per_client_best = true;
-            *add_path_send_families = vec![family];
+            *add_path_send_families = add_path_limits([family], 2);
             *add_path_send_max = 2;
         }
         up
@@ -2727,7 +2732,7 @@ fn late_waiter_private_refused_capture_keeps_known_capacity_and_recovers_intent(
         {
             *sendable_families = vec![family];
             *per_client_best = true;
-            *add_path_send_families = vec![family];
+            *add_path_send_families = add_path_limits([family], 2);
             *add_path_send_max = 2;
         }
         up
@@ -2979,7 +2984,7 @@ fn assert_refused_proof_rtbh_replacement(add_path: bool, held_counts: bool) {
             *sendable_families = vec![FAMILY];
             if add_path {
                 *per_client_best = true;
-                *add_path_send_families = vec![FAMILY];
+                *add_path_send_families = add_path_limits([FAMILY], 2);
                 *add_path_send_max = 2;
             }
         }
@@ -3203,6 +3208,7 @@ fn refused_replacement_salvage_visits(prefixes: u8) -> usize {
     assert!(manager.dirty_peers.contains(&observer));
     let (reply, mut result) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: observer,
         export_policy: Some(private_policy(None)),
         reply,

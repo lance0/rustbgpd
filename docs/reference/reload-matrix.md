@@ -184,6 +184,34 @@ single-owner transaction, its one-cohort-plus-remainder partition, the
 RIB-local atomic commit boundary, and the compensating rollback used across
 session and RIB actors.
 
+For an in-place export change, a missed session-state reply does not tell
+the daemon whether the RIB still has an outbound registration. Once the
+session's export policy is known, the daemon asks the RIB to replace the
+policy for that peer. A timely acknowledgment can finish an export retry,
+including a retry of an unchanged honor setting. If the RIB has no entry
+for that exact peer after a missed probe, a fresh change can finish for
+the same static session with no competing owner: its next registration
+uses the policy it acknowledged. The same inference does not hold for a
+dynamic peer, which can reconnect under a different range or group.
+Absence does not finish an older retry. If the session answers its state
+query and accepts a different policy, that policy supersedes the old
+retry on success. Rolling back the change restores any unfinished old
+work. A different neighbor at the same address does not prove absence.
+These rules do not waive a required preflight or import Route Refresh.
+A RIB acknowledgment does not confirm receipt of a BGP UPDATE by the client.
+
+When a batched export-policy change or rollback moves a client with an
+outbound prefix limit, each paced RIB command moves at most one such client.
+Its resync enforces the client's own limit. On large tables, each move is a
+full-table step that can delay updates for every peer on the daemon. Other
+clients in the same command follow the usual time budget. If every mover for
+a destination has a limit, building a new destination table can occupy one
+RIB turn, even when an unlimited client stays in the old group. Emptying
+the old group can also free its table in one turn. Either turn can delay
+updates to other groups. Account for the individual resyncs and repeated
+fleet bookkeeping when planning a large change. During startup, each command
+can also revisit family waiters for each client whose summary it captures.
+
 ## `[[neighbors]]`
 
 The diff key is the `(address, interface)` pair. Changing either is

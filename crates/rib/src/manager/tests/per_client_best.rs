@@ -290,6 +290,7 @@ async fn no_advertise_winner_is_replaced_by_per_client_runner_up_before_policy()
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: target,
         export_policy: Some(super::unicast::no_advertise_addition_chain(false)),
         reply,
@@ -538,6 +539,7 @@ async fn candidate_churn_produces_minimal_deltas() {
     // content-equal contents — the resync must be fully suppressed.
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: client,
         export_policy: Some(deny_tagged_chain()),
         reply: reply_tx,

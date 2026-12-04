@@ -64,6 +64,7 @@ async fn routes_pass_an_optional_prepare_and_follow_an_effective_policy_on_eithe
             &general,
             !restore,
             RibUpdate::PrepareExportPolicyDestination {
+                preparation: None,
                 peer: peers[0],
                 export_policy: Some(one_prefix_chain(0xFDE8_2101)),
                 reply,
@@ -105,6 +106,7 @@ async fn routes_pass_an_optional_prepare_and_follow_an_effective_policy_on_eithe
         let after = source_route(41, 181, false);
         let deny = deny_chain(fixture_prefix(41));
         let replacements = vec![PeerExportPolicyReplacement {
+            original_registration: None,
             peer: peers[0],
             export_policy: Some(deny.clone()),
         }];
@@ -654,10 +656,11 @@ async fn retirement_chunk_start_defers_a_previously_indexed_fifo_head() {
 async fn retirement_chunk_start_requires_at_most_one_parked_head_before_and_after_admission() {
     for context_first in [false, true] {
         let (mut manager, tx, _receivers) = retirement_input_fixture();
-        let context = || RibUpdate::PeerAddPathLimits {
+        // Staging for a session that has not registered changes nothing.
+        let context = || RibUpdate::SetPeerExportPolicyCounters {
             peer: peer_v4(SOURCE),
-            session_id: 0,
-            limits: vec![],
+            session_id: 1,
+            counters: crate::update::ExportPolicyCounters::default(),
         };
         if context_first {
             tx.try_send(context()).unwrap();

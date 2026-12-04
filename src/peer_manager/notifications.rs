@@ -227,6 +227,7 @@ impl PeerManager {
         let (aborted, _) = self
             .peers
             .replace_handle(peer_key, replacement, new_session_id)?;
+        self.transfer_restored_primary(peer_key, old_session_id, new_session_id);
         // Join cancellation before publishing PeerDown, so the old actor
         // emits nothing new behind the fence. What it already held follows
         // from its own hand-off, ending with its PeerDown when it was
@@ -1089,6 +1090,7 @@ impl PeerManager {
         managed.enabled = false;
         self.peers
             .insert(peer.clone(), ManagedPeer::new(handle, session_id, managed));
+        self.transfer_restored_primary(peer, old_id, session_id);
         self.retiring_sessions.remove(&old_id);
         self.unregister_session(old_id);
         self.register_session(session_id, peer);

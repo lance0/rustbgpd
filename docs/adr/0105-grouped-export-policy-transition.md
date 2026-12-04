@@ -804,6 +804,14 @@ leaves retry intent where the existing per-peer path can preserve it. A later
 persistence failure replays the successful transaction's returned prior token
 through the same transaction owner.
 
+During forward cohort setup, a timeout or dropped reply does not say which
+export chain the session installed. If that member's import chain did not
+change, rollback starts with that member, even if the timeout was spent
+waiting for mailbox space. The ordinary restore reinstalls its prior session
+chain and accounts for the RIB registration. A definite session refusal or
+closed mailbox does not add the member to the RIB restore. Failure during
+rollback never puts the candidate back.
+
 Rollback session and bookkeeping restoration remains newest first and may do
 O(peers) bounded session work. PeerManager supplies the captured RIB priors in
 original forward order as one rollback-only exact batch. The RIB rejects
@@ -992,3 +1000,46 @@ semantics for both newly created and already-maintained destinations.
 - The measured completion win is retained together with its measured delivery-
   gap regression. Neither the ADR nor the microbenchmark receipts turn that
   regression into a success claim.
+
+### Exact-export refusals on reserved announcements
+
+A prepared member of a batched unicast transition clears an existing exact-export
+refusal immediately before moving groups when its reserved envelopes announce
+that key. The shared announcement excludes its source. A changed per-client
+lane has its own member-specific announcement. Degraded members retain their
+refusals for recovery. The ordinary refusal writer updates the source slot, and
+the destination join recounts the remaining refusals. Selection and clears can
+both grow with the number of members times the number of changed rows in a
+single actor turn.
+
+### 2026-12-01 amendment — limited clients in batched policy moves
+
+On apply and restore, the shared batch keeps eligible unlimited movers together.
+Each mover with an active outbound prefix limit takes the ordinary per-client
+resync, which enforces that client's admission limit. If every mover for a
+destination has a limit and no prepared destination table is usable, the first
+mover can build the table in one actor turn. An unlimited member can still be
+in the original group. If the last mover empties that group, releasing its table
+can also take one actor turn. Either operation can delay updates to unrelated
+groups on the same daemon.
+
+The size of a destination build, the rows and clones in a client resync, and
+the size of the old table released are separate costs. Regroup also updates
+membership and residue gauges, reclaims unused policy records and may publish
+and sort a new export roster. Recounting registered peers for each mover can
+make total peer visits grow quadratically when the fleet and mover counts
+grow together. Qualification must cover unrelated update waits during these
+operations in both directions, total move time and memory.
+
+When a startup gate exists, capturing summaries for Q clients can inspect
+every waiter in every affected family for each client. Repeating a capture
+over K commands can therefore take K × Q × W visits when those counts stay
+fixed, where W is the total number of waiters examined for one client.
+Measure startup holds and partially released holds with probes during
+capture. Include all of these visits in the whole-move comparison.
+
+A paced apply or restore moves at most one client with an active outbound
+prefix limit. Each limited move requires a full-table resync on large tables
+and can hold up the entire RIB actor. Unlimited movers still follow the
+usual time budget. When a second limited mover would enter the command,
+it and the remaining clients stay in caller order for the next command.

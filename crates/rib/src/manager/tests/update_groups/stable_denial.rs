@@ -188,6 +188,7 @@ async fn stable_denial_work_is_flat_in_members_and_rows() {
         let actor = tokio::spawn(manager.run_actor());
         let (reply, result) = oneshot::channel();
         let prepare = RibUpdate::PrepareExportPolicyDestination {
+            preparation: None,
             peer: peers[0],
             export_policy: Some(new.clone()),
             reply,
@@ -197,6 +198,7 @@ async fn stable_denial_work_is_flat_in_members_and_rows() {
         let (reply, result) = oneshot::channel();
         let replacements = batch_replacements(&peers, &new);
         let clean = RibUpdate::ReplacePeerExportPolicies {
+            preparation: None,
             replacements,
             reply,
         };
@@ -205,6 +207,7 @@ async fn stable_denial_work_is_flat_in_members_and_rows() {
         let committed = outcome == crate::update::ExportPolicyCohortOutcome::Committed;
         if !committed {
             let discard = RibUpdate::DiscardPreparedExportPolicyDestination {
+                prepared_batch: None,
                 peer: peers[0],
                 export_policy: Some(new.clone()),
             };
@@ -712,6 +715,7 @@ async fn stable_denial_refusal_counts_one_turn_only_when_authoritative_apply_sel
 
         let (reply, result) = oneshot::channel();
         tx.send(RibUpdate::ReplacePeerExportPolicies {
+            preparation: None,
             replacements: batch_replacements(&peers, &new),
             reply,
         })
@@ -732,6 +736,7 @@ async fn stable_denial_refusal_counts_one_turn_only_when_authoritative_apply_sel
         // Match PeerManager's discard then authoritative apply sequence. A
         // writer can close after the clean reply and before the next admission.
         tx.send(RibUpdate::DiscardPreparedExportPolicyDestination {
+            prepared_batch: None,
             peer: peers[0],
             export_policy: Some(new.clone()),
         })

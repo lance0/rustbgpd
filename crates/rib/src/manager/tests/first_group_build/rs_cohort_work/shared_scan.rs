@@ -538,6 +538,7 @@ fn a_flap_and_a_regroup_leave_the_other_riders_on_the_scan() {
     // still a counted fallback to the resync tick.
     let (reply, _result) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: receiver(3),
         export_policy: Some(crate::manager::tests::update_groups::community_chain(
             REGROUP_TAG,

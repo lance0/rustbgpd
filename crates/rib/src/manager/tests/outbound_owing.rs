@@ -1837,7 +1837,7 @@ fn oversized_send_all_keys_drain_one_per_credit_window() {
         ..
     } = &mut registration
     {
-        *add_path_send_families = ipv4_sendable();
+        *add_path_send_families = add_path_limits(ipv4_sendable(), u32::MAX);
         *add_path_send_max = u32::MAX;
     }
     manager.handle_update(registration);
@@ -2074,7 +2074,7 @@ fn a_partial_credit_window_preserves_the_oldest_owed_keys() {
         } = &mut registration
             && cap != 0
         {
-            *add_path_send_families = ipv4_sendable();
+            *add_path_send_families = add_path_limits(ipv4_sendable(), cap);
             *add_path_send_max = cap;
         }
         manager.handle_update(registration);
@@ -2563,15 +2563,10 @@ fn review_p2_vpn_add_path_pass_budgets_with_the_family_cap() {
         ..
     } = &mut registration
     {
-        *add_path_send_families = vec![V4, vpn];
+        *add_path_send_families = vec![(V4, 1), (vpn, PATHS)];
         *add_path_send_max = 1;
     }
     manager.handle_update(registration);
-    manager.handle_update(RibUpdate::PeerAddPathLimits {
-        peer,
-        session_id: 0,
-        limits: vec![(V4, 1), (vpn, PATHS)],
-    });
     send_all(&mut rx);
     let announced = (0..KEYS)
         .flat_map(|key| {
@@ -3221,15 +3216,10 @@ fn labeled_add_path_pass_budgets_with_the_family_cap() {
         ..
     } = &mut registration
     {
-        *add_path_send_families = vec![V4, labeled];
+        *add_path_send_families = vec![(V4, 1), (labeled, PATHS)];
         *add_path_send_max = 1;
     }
     manager.handle_update(registration);
-    manager.handle_update(RibUpdate::PeerAddPathLimits {
-        peer,
-        session_id: 0,
-        limits: vec![(V4, 1), (labeled, PATHS)],
-    });
     send_all(&mut rx);
     let announced = (0..KEYS)
         .flat_map(|key| {
@@ -3741,7 +3731,7 @@ fn typed_owed_drains_use_partial_credit_and_converge() {
                         ..
                     } = &mut registration
                 {
-                    *add_path_send_families = vec![V4];
+                    *add_path_send_families = add_path_limits([V4], u32::MAX);
                     *add_path_send_max = u32::MAX;
                 }
                 manager.handle_update(registration);
@@ -3968,7 +3958,7 @@ fn begin_close_flushes_typed_withdrawals_and_moves_only() {
                     ..
                 } = &mut registration
                 {
-                    *add_path_send_families = vec![family];
+                    *add_path_send_families = add_path_limits([family], 2);
                     *add_path_send_max = 2;
                 }
                 manager.handle_update(registration);

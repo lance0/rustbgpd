@@ -217,7 +217,7 @@ impl Receiver {
                 per_client_best: false,
                 interpret_rfc1997: true,
                 add_path_send_families: if scenario.add_path {
-                    vec![(Afi::Ipv4, Safi::Unicast)]
+                    vec![((Afi::Ipv4, Safi::Unicast), 2)]
                 } else {
                     vec![]
                 },
@@ -622,6 +622,7 @@ async fn apply_after_ack(
         return;
     }
     let replacement = || PeerExportPolicyReplacement {
+        original_registration: None,
         peer,
         export_policy: Some(policy.clone()),
     };

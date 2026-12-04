@@ -1252,7 +1252,8 @@ impl RibManager {
                             // A shared old→new delta cannot represent an
                             // unpublished group table or a partial initial dump.
                             && !self.owed_release_open(family)
-                            && !self.late_release_join_pending(peer, family)
+                            && (!self.late_release_join_pending(peer, family)
+                                || self.held_policy_page(peer,usize::from(family.0==rustbgpd_wire::Afi::Ipv6)).is_some())
                     })
             });
         only_unicast
@@ -1503,6 +1504,8 @@ impl RibManager {
         page_source_retirement: bool,
         source_batch: Option<u64>,
     ) {
+        #[cfg(test)]
+        crate::manager::slice_timing::record_work("shared_transition_member_commits", 1);
         // Every mover can leave the source control index for the retiring table.
         if self.leave_group_keeping_table(source, peer, page_source_retirement) {
             let paged = page_source_retirement

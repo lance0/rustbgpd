@@ -136,7 +136,7 @@ fn register_with(
         }
         if add_path {
             *per_client_best = true;
-            *add_path_send_families = vec![FAMILY];
+            *add_path_send_families = add_path_limits([FAMILY], 2);
             *add_path_send_max = 2;
         }
     }
@@ -1291,6 +1291,7 @@ fn group_ledger_follows_a_receiver_into_another_group() {
     delete(&mut manager, rtbh);
     let (reply, mut response) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: observer,
         export_policy: Some(super::update_groups::community_chain(0xFC00_0001)),
         reply,
@@ -3382,6 +3383,7 @@ fn grouped_helper_keeps_its_ordinary_row_across_a_batched_policy_move() {
     let (reply, mut response) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
         replacements: vec![crate::update::PeerExportPolicyReplacement {
+            original_registration: None,
             peer: observer,
             export_policy: Some(deny_external),
         }],
@@ -3547,3 +3549,4 @@ fn oversized_carried_set_retires_chunk_by_chunk() {
 }
 
 mod carry_cap;
+mod held_policy_move;

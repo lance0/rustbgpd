@@ -1,0 +1,372 @@
+use super::*;
+
+pub(super) fn work() -> [usize; 6] {
+    let counts = crate::manager::slice_timing::group_work();
+    [
+        "reserved_index",
+        "reserved_record",
+        "reserved_shared",
+        "reserved_supplement",
+        "reserved_clear",
+        "reserved_join",
+    ]
+    .map(|name| counts.get(name).copied().unwrap_or(0))
+}
+
+fn counted_commit(k: u16, n: u32, changed: u32, records: u32, covered: bool, sparse: bool) {
+    let mut fleet = batched_pcb_fleet_n(None, k + 1);
+    let (incumbent, movers) = fleet.members.split_last().unwrap();
+    let policy = PolicyChain::new(vec![Policy {
+        entries: vec![deny_statement(Ipv4Prefix::new(
+            Ipv4Addr::new(192, 0, 2, 255),
+            32,
+        ))],
+        default_action: PolicyAction::Permit,
+    }]);
+    let manager = &mut fleet.manager;
+    manager
+        .apply_export_policy_replacements_synchronously(batch_replacements(&[*incumbent], &policy))
+        .unwrap();
+    let source = manager.grouped_member_of(movers[0]).unwrap();
+    let dest = manager.grouped_member_of(*incumbent).unwrap();
+    assert_ne!(source, dest);
+    let next_hop = Ipv4Addr::new(192, 0, 2, 17);
+    // Model the two staged group inventories at commit. Keep the K members'
+    // real outbound queues, ordinary refusal writer, probes and reservations.
+    for i in 0..n {
+        let row = make_indexed_route(i, next_hop);
+        if i >= changed {
+            manager
+                .group_ribs
+                .get_mut(&source)
+                .unwrap()
+                .table
+                .insert(row.clone());
+        }
+        manager.group_ribs.get_mut(&dest).unwrap().table.insert(row);
+    }
+    for &peer in movers {
+        for i in 0..records {
+            let idx = if covered { i } else { changed + i };
+            let row = make_indexed_route(idx, next_hop);
+            manager.set_exact_export_rejection(peer, ExactExportKey::Unicast(row.prefix, 0), true);
+        }
+        if sparse {
+            let keys = manager.peer_unexportable.get_mut(&peer).unwrap();
+            keys.reserve(n as usize);
+            assert_eq!(keys.len(), 1);
+            assert!(keys.capacity() >= changed as usize);
+        }
+    }
+    let before = work();
+    let prior = crate::manager::slice_timing::checkpoint_count();
+    let shared_before = manager
+        .policy_transition_stats
+        .batched_authoritative_shared_members;
+    manager
+        .apply_export_policy_replacements_synchronously(batch_replacements(movers, &policy))
+        .unwrap();
+    let checkpoints = crate::manager::slice_timing::checkpoint_count() - prior;
+    let batch_members = manager
+        .policy_transition_stats
+        .batched_authoritative_shared_members
+        - shared_before;
+    assert_eq!(batch_members, movers.len());
+    let after = work();
+    let actual: [usize; 6] = std::array::from_fn(|i| after[i] - before[i]);
+    let (k, d, r) = (movers.len(), changed as usize, records as usize);
+    let cleared = if covered { r } else { 0 };
+    let expected = if r == 0 {
+        [0; 6]
+    } else if r < d && !sparse {
+        [d, k * r, 0, 0, k * cleared, k * (r - cleared)]
+    } else {
+        [0, 0, k * d, 0, k * cleared, k * (r - cleared)]
+    };
+    assert_eq!(actual, expected);
+    assert!(checkpoints >= actual.iter().sum());
+    eprintln!(
+        "K={k} N={n} D={d} R={r} covered={covered} sparse={sparse} index,records,shared,supplements,clears,recount={actual:?} whole-command checkpoints={checkpoints}"
+    );
+    for &peer in movers {
+        assert_eq!(
+            manager.peer_unexportable.get(&peer).map_or(0, HashSet::len),
+            r - cleared
+        );
+    }
+}
+
+#[test]
+fn reserved_refusals_count_actual_batch_commit_and_join() {
+    for k in [8, 32] {
+        for n in [12_288, 24_576] {
+            counted_commit(k, n, n, 0, true, false);
+            counted_commit(k, n, n, 1, true, false);
+            counted_commit(k, n, 1, 1_024, false, false);
+            counted_commit(k, n, 1, 4_096, false, false);
+            counted_commit(k, n, n, 1_024, true, false);
+            counted_commit(k, n, n, n, true, false);
+            counted_commit(k, n, 64, 1, true, true);
+        }
+    }
+}
+
+#[test]
+fn reserved_announcements_count_and_withdraw_once_per_member() {
+    let mut fleet = batched_pcb_fleet(None);
+    let source = Ipv4Addr::new(192, 0, 2, 9);
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 55), 32);
+    let key = ExactExportKey::Unicast(Prefix::V4(prefix), 0);
+    distribute_direct_route(&mut fleet.manager, source, prefix);
+    // Set up the old accounting directly with its normal writer. Exercise the
+    // actual reservation, move, ordinary withdrawal and member queues below.
+    let mut before = Vec::new();
+    for (&peer, rx) in fleet.members.iter().zip(&mut fleet.receivers) {
+        let update = delivered(rx.try_recv().unwrap());
+        assert_eq!(
+            update
+                .announce
+                .iter()
+                .filter(|r| r.prefix == Prefix::V4(prefix))
+                .count(),
+            1
+        );
+        assert!(rx.try_recv().is_err());
+        fleet
+            .manager
+            .set_exact_export_rejection(peer, key.clone(), true);
+        before.push(advertised_count(&mut fleet.manager, peer));
+    }
+    let mut statement = deny_statement(prefix);
+    statement.action = PolicyAction::Permit;
+    statement.modifications.communities_add.push(0xFDE8_0002);
+    let policy = PolicyChain::new(vec![Policy {
+        entries: vec![statement],
+        default_action: PolicyAction::Permit,
+    }]);
+    fleet
+        .manager
+        .apply_export_policy_replacements_synchronously(batch_replacements(&fleet.members, &policy))
+        .unwrap();
+    for ((&peer, rx), &old_count) in fleet.members.iter().zip(&mut fleet.receivers).zip(&before) {
+        let update = delivered(rx.try_recv().unwrap());
+        assert_eq!(update.announce.len(), 1);
+        assert_eq!(update.announce[0].prefix, Prefix::V4(prefix));
+        assert_ne!(update.announce[0].peer, peer);
+        assert_eq!(update.unicast_withdrawals().count(), 0);
+        assert!(rx.try_recv().is_err());
+        assert!(!fleet.manager.peer_unexportable.contains_key(&peer));
+        assert_eq!(advertised_count(&mut fleet.manager, peer), old_count + 1);
+    }
+    fleet.manager.handle_update(RibUpdate::RoutesReceived {
+        peer: peer_v4(source),
+        session_id: 0,
+        announced: vec![],
+        withdrawn: vec![(Prefix::V4(prefix), 0)],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    while fleet.manager.process_next_route_chunk() {}
+    for ((&peer, rx), &old_count) in fleet.members.iter().zip(&mut fleet.receivers).zip(&before) {
+        let update = delivered(rx.try_recv().unwrap());
+        assert_eq!(
+            update.unicast_withdrawals().copied().collect::<Vec<_>>(),
+            vec![(Prefix::V4(prefix), 0)]
+        );
+        assert!(update.announce.is_empty());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(advertised_count(&mut fleet.manager, peer), old_count);
+    }
+}
+
+fn advertised_count(manager: &mut RibManager, peer: PeerId) -> usize {
+    let (reply, mut count) = oneshot::channel();
+    manager.handle_update(RibUpdate::QueryAdvertisedCount { peer, reply });
+    let count = count.try_recv().unwrap();
+    assert_eq!(
+        manager.grouped_advertised_routes(peer).unwrap().len(),
+        count
+    );
+    assert_eq!(
+        super::super::exportability::bmp_advertised(manager, peer, (Afi::Ipv4, Safi::Unicast)),
+        count as u64
+    );
+    count
+}
+
+#[test]
+fn partial_member_reservation_retains_its_record_until_ordinary_resync() {
+    let old_policy = community_chain(0xFDE8_0001);
+    let mut fleet = batched_pcb_fleet(Some(&old_policy));
+    let source = fleet.manager.grouped_member_of(fleet.members[0]).unwrap();
+    let shared = Prefix::V4(fleet.shared_prefix);
+    let owner = fleet.manager.group_ribs[&source]
+        .table
+        .get(&shared, 0)
+        .unwrap()
+        .peer;
+    let sender = fleet.manager.outbound_peers[&owner].clone();
+    let permits: Vec<_> = (1..sender.capacity())
+        .map(|_| sender.clone().try_reserve_owned().unwrap())
+        .collect();
+    assert_eq!(sender.capacity(), 1);
+    let key = ExactExportKey::Unicast(shared, 0);
+    for &peer in &fleet.members {
+        fleet
+            .manager
+            .set_exact_export_rejection(peer, key.clone(), true);
+    }
+    let before = work();
+    let policy = community_chain(0xFDE8_0002);
+    fleet
+        .manager
+        .apply_export_policy_replacements_synchronously(batch_replacements(&fleet.members, &policy))
+        .unwrap();
+    let after = work();
+    let receipt = fleet
+        .manager
+        .authoritative_transition_receipts
+        .last()
+        .unwrap();
+    assert_eq!((receipt.emits_succeeded, receipt.emits_degraded), (3, 1));
+    assert_eq!(
+        after[4] - before[4],
+        3,
+        "only completely reserved members clear"
+    );
+    assert_eq!(
+        after[5] - before[5],
+        1,
+        "the failed reservation's record survives its move"
+    );
+    // The authoritative command runs ordinary dirty recovery after the move.
+    // It can enqueue one combined update only if the partial permit was freed.
+    assert_eq!(sender.capacity(), 0);
+    for (&peer, rx) in fleet.members.iter().zip(&mut fleet.receivers) {
+        let update = delivered(rx.try_recv().unwrap());
+        assert!(
+            update
+                .announce
+                .iter()
+                .any(|row| row.prefix == shared && row.peer != peer)
+        );
+        assert!(!fleet.manager.peer_unexportable.contains_key(&peer));
+        assert!(rx.try_recv().is_err());
+    }
+    drop(permits);
+}
+
+fn add_shared_routes(fleet: &mut BatchedPcbFleet, forwarder: Ipv4Addr, count: u32) {
+    if count == 0 {
+        return;
+    }
+    distribute_direct_routes(
+        &mut fleet.manager,
+        forwarder,
+        (0..count).map(|i| {
+            let Prefix::V4(prefix) = make_indexed_route(i, forwarder).prefix else {
+                unreachable!()
+            };
+            prefix
+        }),
+    );
+    for receiver in &mut fleet.receivers {
+        while receiver.try_recv().is_ok() {}
+    }
+}
+
+#[test]
+fn reserved_shared_source_keeps_its_unchanged_lane_record() {
+    for extra in [0, 16] {
+        let mut fleet = batched_pcb_fleet_n(None, 5);
+        let forwarder = Ipv4Addr::new(192, 0, 2, 33);
+        add_shared_routes(&mut fleet, forwarder, extra);
+        let prefix = Prefix::V4(fleet.shared_prefix);
+        let key = ExactExportKey::Unicast(prefix, 0);
+        let movers = &fleet.members[..4];
+        let incumbent = fleet.members[4];
+        let policy = PolicyChain::new(vec![Policy {
+            entries: vec![deny_statement(Ipv4Prefix::new(Ipv4Addr::LOCALHOST, 32))],
+            default_action: PolicyAction::Permit,
+        }]);
+        let manager = &mut fleet.manager;
+        manager
+            .apply_export_policy_replacements_synchronously(batch_replacements(
+                &[incumbent],
+                &policy,
+            ))
+            .unwrap();
+        let source = manager.grouped_member_of(movers[0]).unwrap();
+        let dest = manager.grouped_member_of(incumbent).unwrap();
+        assert_ne!(source, dest);
+        // Two occupied inventories differ in the shared winner's next hop.
+        // Both have the same per-client-best lane from the other announcer.
+        let mut winner = manager.group_ribs[&source]
+            .table
+            .get(&prefix, 0)
+            .unwrap()
+            .clone();
+        let owner = winner.peer;
+        assert!(movers.contains(&owner));
+        assert_ne!(
+            manager.group_ribs[&source]
+                .adv_entry_for(owner, &prefix, 0, None)
+                .unwrap()
+                .route
+                .peer,
+            owner
+        );
+        winner.next_hop = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 19));
+        let table = &mut manager.group_ribs.get_mut(&dest).unwrap().table;
+        table.insert(winner);
+        for i in 0..extra {
+            let route_key = make_indexed_route(i, forwarder).prefix;
+            let mut row = table.get(&route_key, 0).unwrap().clone();
+            row.next_hop = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55));
+            table.insert(row);
+        }
+        for &peer in movers {
+            manager.set_exact_export_rejection(peer, key.clone(), true);
+        }
+        let before = work();
+        manager
+            .apply_export_policy_replacements_synchronously(batch_replacements(movers, &policy))
+            .unwrap();
+        let after = work();
+        assert_eq!(
+            after[0] - before[0],
+            if extra == 0 { 0 } else { extra as usize + 1 }
+        );
+        assert_eq!(
+            after[3] - before[3],
+            0,
+            "unchanged alternative produces no supplement"
+        );
+        assert_eq!(after[4] - before[4], movers.len() - 1);
+        assert_eq!(after[5] - before[5], 1);
+        for (&peer, rx) in movers.iter().zip(&mut fleet.receivers) {
+            let shared = delivered(rx.try_recv().unwrap());
+            assert_eq!(shared.announce_source_exclusion, Some(peer));
+            assert!(
+                shared
+                    .announce
+                    .iter()
+                    .any(|r| r.prefix == prefix && r.peer == owner)
+            );
+            assert!(rx.try_recv().is_err());
+            assert_eq!(
+                manager
+                    .peer_unexportable
+                    .get(&peer)
+                    .is_some_and(|keys| keys.contains(&key)),
+                peer == owner
+            );
+            let view = manager.grouped_advertised_routes(peer).unwrap();
+            assert_eq!(view.iter().any(|r| r.prefix == prefix), peer != owner);
+            assert_eq!(view.len(), advertised_count(manager, peer));
+        }
+    }
+}

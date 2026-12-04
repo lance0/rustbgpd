@@ -6,7 +6,7 @@
 
 use crate::PeerId;
 use std::cmp::Ordering;
-use std::mem::size_of;
+use std::mem::{size_of, size_of_val};
 
 use rustbgpd_wire::{Prefix, VpnPrefix, VpnRouteKey};
 use smallvec::SmallVec;
@@ -236,6 +236,7 @@ const SLOT_MISMATCH_BUDGET: usize = 4_096;
 struct Snapshot {
     handle: SnapshotHandle,
     references: usize,
+    parked_references: usize,
     keys: Keys,
     /// Unicast slab slot -> key position for `..vpn_base`, then open-addressed
     /// VPN key buckets: VPN rows have no slab slot to index. An initial
@@ -600,7 +601,7 @@ impl AdmittedKeys {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     Capturing,
-    Complete,
+    Complete(Option<u64>), // Some(session) is inaccessible to the active writer.
     Failed(Failure),
 }
 
@@ -617,6 +618,10 @@ struct Record {
 }
 
 impl Record {
+    fn parked(&self) -> bool {
+        matches!(self.state, State::Complete(Some(_)))
+    }
+
     fn entries(&self) -> usize {
         self.masked + self.keys.0.len()
     }
@@ -764,7 +769,7 @@ impl AdmittedRecovery {
     )]
     pub(in crate::manager) fn get(&self, peer: &PeerId) -> Option<AdmittedKeyView<'_>> {
         let record = &self.records[self.index(*peer).ok()?];
-        if record.state != State::Complete {
+        if record.state != State::Complete(None) {
             return None;
         }
         let (universe, index) = match record.snapshot {
@@ -792,7 +797,7 @@ impl AdmittedRecovery {
         self.records
             .iter()
             .inspect(|_| visit())
-            .filter(|record| record.state == State::Complete)
+            .filter(|record| record.state == State::Complete(None))
             .map(|record| record.peer)
             .collect()
     }
@@ -810,7 +815,7 @@ impl AdmittedRecovery {
     pub(in crate::manager) fn keys(&self) -> impl Iterator<Item = &PeerId> {
         self.records
             .iter()
-            .filter_map(|record| (record.state == State::Complete).then_some(&record.peer))
+            .filter_map(|record| (record.state == State::Complete(None)).then_some(&record.peer))
     }
 
     fn snapshot_index(&self, handle: SnapshotHandle) -> Option<usize> {
@@ -838,13 +843,37 @@ impl AdmittedRecovery {
         self.index(peer).map_or(0, |index| self.peer_charge(index))
     }
 
+    /// The active slot (if any) sorts immediately before the parked slot.
+    fn peer_records(&self, index: usize) -> &[Record] {
+        let peer = self.records[index].peer;
+        let start = if index > 0 && self.records[index - 1].peer == peer {
+            index - 1
+        } else {
+            index
+        };
+        let end =
+            index + 1 + usize::from(self.records.get(index + 1).is_some_and(|r| r.peer == peer));
+        &self.records[start..end]
+    }
+
+    fn pool_charge(&self, handle: SnapshotHandle) -> usize {
+        self.snapshots[self.snapshot_index(handle).expect("referenced snapshot")].charge()
+    }
+
     fn peer_charge(&self, index: usize) -> usize {
-        let record = &self.records[index];
-        record.charge()
-            + record
-                .snapshot
-                .and_then(|handle| self.snapshot_index(handle))
-                .map_or(0, |index| self.snapshots[index].charge())
+        self.charge_records(self.peer_records(index))
+    }
+
+    fn charge_records(&self, records: &[Record]) -> usize {
+        let mut previous = None;
+        records
+            .iter()
+            .map(|r| {
+                let pool = r.snapshot.filter(|&h| Some(h) != previous);
+                previous = r.snapshot;
+                r.charge() + pool.map_or(0, |h| self.pool_charge(h))
+            })
+            .sum()
     }
 
     /// Unicast slots plus VPN buckets for a pool of `count` keys over `table`.
@@ -1121,14 +1150,27 @@ impl AdmittedRecovery {
             return Err(Self::overflow());
         };
         if resizing {
-            for record_index in 0..self.records.len() {
+            for slots in self.records.chunk_by(|a, b| a.peer == b.peer) {
                 checkpoint(false);
-                if self.records[record_index].snapshot.is_some() {
-                    let address = self.records[record_index].peer;
-                    let charge = self
-                        .peer_charge(record_index)
-                        .checked_add(size_of::<Snapshot>());
-                    let result = charge
+                let first = slots[0].snapshot;
+                let pools = usize::from(first.is_some())
+                    + usize::from(
+                        slots
+                            .get(1)
+                            .and_then(|r| r.snapshot)
+                            .is_some_and(|h| Some(h) != first),
+                    );
+                if pools != 0 {
+                    let address = slots[0].peer;
+                    // Growth of the pool index overlaps construction of the
+                    // new universe, including the requester's existing pins.
+                    let base = if address == peer {
+                        attempted_peer
+                    } else {
+                        self.charge_records(slots)
+                    };
+                    let result = base
+                        .checked_add(pools * size_of::<Snapshot>())
                         .ok_or_else(Self::overflow)
                         .and_then(|charge| self.check(address, charge, daemon));
                     if let Err(error) = result {
@@ -1173,6 +1215,7 @@ impl AdmittedRecovery {
         self.snapshots.push(Snapshot {
             handle,
             references: 0,
+            parked_references: 0,
             keys: owned,
             slot_positions,
             vpn_base: slot_count,
@@ -1340,26 +1383,21 @@ impl AdmittedRecovery {
             return Ok(Some(handle));
         }
         let peer = self.records[index].peer;
-        let words = Self::shared_words(count)?;
         let flat = shape
             .0
             .checked_mul(size_of::<Key>())
             .ok_or_else(Self::overflow)?;
         // A replay universe serves replays alone, and a group pool never does.
-        let reused = hint.filter(|handle| {
-            self.snapshot_index(*handle).is_some_and(|index| {
-                let snapshot = &self.snapshots[index];
-                snapshot.keyed == replay && (slot_source.is_none() || snapshot.indexed)
-            })
-        });
-        let (actual_words, snapshot_charge) = if let Some(handle) = reused {
-            let snapshot = &self.snapshots[self
-                .snapshot_index(handle)
-                .ok_or_else(|| self.missing_proof(peer))?];
+        let pool = hint
+            .and_then(|h| self.snapshot_index(h))
+            .map(|i| &self.snapshots[i])
+            .filter(|s| s.keyed == replay && (slot_source.is_none() || s.indexed));
+        let reused = pool.map(|s| s.handle);
+        let (actual_words, snapshot_charge) = if let Some(snapshot) = pool {
             (Self::shared_words(snapshot.mask_keys())?, snapshot.charge())
         } else {
             (
-                words,
+                Self::shared_words(count)?,
                 Self::snapshot_index_len(slot_source, replay, count)
                     .checked_mul(size_of::<u32>())
                     .and_then(|n| n.checked_add(count.checked_mul(size_of::<Key>())?))
@@ -1377,9 +1415,14 @@ impl AdmittedRecovery {
         if flat < bytes.checked_add(sparse).ok_or_else(Self::overflow)? {
             return Ok(None);
         }
-        let attempted_peer = self.records[index]
-            .charge()
-            .checked_add(snapshot_charge)
+        let shared_pin = reused.is_some_and(|handle| {
+            self.peer_records(index)
+                .iter()
+                .any(|r| r.snapshot == Some(handle))
+        });
+        let attempted_peer = self
+            .peer_charge(index)
+            .checked_add(if shared_pin { 0 } else { snapshot_charge })
             .and_then(|n| n.checked_add(bytes))
             .and_then(|n| n.checked_add(size_of::<Words>()))
             .ok_or_else(Self::overflow)?;
@@ -2086,7 +2129,7 @@ impl AdmittedRecovery {
 
     fn index(&self, peer: PeerId) -> Result<usize, usize> {
         self.records
-            .binary_search_by_key(&peer, |record| record.peer)
+            .binary_search_by_key(&(peer, false), |record| (record.peer, record.parked()))
     }
 
     fn index_with_checkpoint(
@@ -2096,8 +2139,71 @@ impl AdmittedRecovery {
     ) -> Result<usize, usize> {
         self.records.binary_search_by(|record| {
             checkpoint(false);
-            record.peer.cmp(&peer)
+            (record.peer, record.parked()).cmp(&(peer, false))
         })
+    }
+
+    fn parked_index(&self, peer: PeerId) -> Option<usize> {
+        self.records
+            .binary_search_by_key(&(peer, true), |r| (r.peer, r.parked()))
+            .ok()
+    }
+
+    /// Hide the original registration's complete evidence without allocating,
+    /// releasing credit or moving any key. There can be only one parked slot.
+    pub(in crate::manager) fn park_policy_proof(&mut self, peer: PeerId, id: u64) -> bool {
+        let Ok(i) = self.index(peer) else {
+            return false;
+        };
+        if self.records[i].state != State::Complete(None)
+            || self.records.get(i + 1).is_some_and(|r| r.peer == peer)
+        {
+            return false;
+        }
+        if let Some(h) = self.records[i].snapshot {
+            let s = self.snapshot_index(h).expect("referenced snapshot");
+            self.snapshots[s].parked_references += 1;
+        }
+        self.records[i].state = State::Complete(Some(id));
+        true
+    }
+
+    pub(in crate::manager) fn parked_policy_proof(&self, peer: PeerId, id: u64) -> bool {
+        self.parked_index(peer)
+            .is_some_and(|i| self.records[i].state == State::Complete(Some(id)))
+    }
+
+    pub(in crate::manager) fn resume_policy_proof(&mut self, peer: PeerId, id: u64) -> bool {
+        let Some(i) = self.parked_index(peer) else {
+            return false;
+        };
+        if self.records[i].state != State::Complete(Some(id))
+            || (i != 0 && self.records[i - 1].peer == peer)
+        {
+            return false;
+        }
+        if let Some(h) = self.records[i].snapshot {
+            let s = self.snapshot_index(h).expect("referenced snapshot");
+            self.snapshots[s].parked_references -= 1;
+        }
+        self.records[i].state = State::Complete(None);
+        true
+    }
+
+    pub(in crate::manager) fn drop_parked_policy_proof(
+        &mut self,
+        peer: PeerId,
+        id: u64,
+        checkpoint: &mut impl FnMut(bool),
+    ) -> bool {
+        let Some(i) = self.parked_index(peer) else {
+            return false;
+        };
+        if self.records[i].state != State::Complete(Some(id)) {
+            return false;
+        }
+        self.remove_record(i, checkpoint);
+        true
     }
 
     fn missing_proof(&self, peer: PeerId) -> Failure {
@@ -2187,24 +2293,19 @@ impl AdmittedRecovery {
         .checked_add(size_of::<Record>())
         .ok_or_else(Self::overflow)?;
         let daemon = self.used.checked_add(extra).ok_or_else(Self::overflow)?;
-        let target = size_of::<Record>()
-            .checked_mul(2)
+        let parked = self.records.get(index).filter(|r| r.peer == peer);
+        let target = (2 * size_of::<Record>())
+            .checked_add(parked.map_or(0, |r| self.charge_records(std::slice::from_ref(r))))
             .ok_or_else(Self::overflow)?;
         // A metadata resize also copies headers belonging to other peers.
         if resizing {
-            for record in &self.records {
+            for slots in self.records.chunk_by(|a, b| a.peer == b.peer) {
                 checkpoint(false);
-                let attempted = record
-                    .charge()
-                    .checked_add(
-                        record
-                            .snapshot
-                            .and_then(|handle| self.snapshot_index(handle))
-                            .map_or(0, |index| self.snapshots[index].charge()),
-                    )
-                    .and_then(|charge| charge.checked_add(size_of::<Record>()))
+                let attempted = self
+                    .charge_records(slots)
+                    .checked_add(size_of_val(slots))
                     .ok_or_else(Self::overflow)?;
-                self.check(record.peer, attempted, daemon)?;
+                self.check(slots[0].peer, attempted, daemon)?;
             }
         }
         self.check(peer, target, daemon)?;
@@ -2252,7 +2353,7 @@ impl AdmittedRecovery {
         if let Ok(index) = self.index_with_checkpoint(peer, checkpoint) {
             return match self.records[index].state {
                 State::Failed(error) => Err(error),
-                State::Capturing | State::Complete => Ok(false),
+                State::Capturing | State::Complete(_) => Ok(false),
             };
         }
         self.insert_record(peer, State::Capturing, checkpoint)?;
@@ -2267,10 +2368,10 @@ impl AdmittedRecovery {
         if let Ok(index) = self.index_with_checkpoint(peer, checkpoint) {
             return match self.records[index].state {
                 State::Failed(error) => Err(error),
-                State::Capturing | State::Complete => Ok(()),
+                State::Capturing | State::Complete(_) => Ok(()),
             };
         }
-        self.insert_record(peer, State::Complete, checkpoint)
+        self.insert_record(peer, State::Complete(None), checkpoint)
     }
 
     /// Start `peer`'s initial replay proof over a key universe of
@@ -2292,7 +2393,10 @@ impl AdmittedRecovery {
             return Ok(None);
         };
         let record = &self.records[index];
-        if record.state != State::Complete || record.entries() != 0 || record.snapshot.is_some() {
+        if record.state != State::Complete(None)
+            || record.entries() != 0
+            || record.snapshot.is_some()
+        {
             return Ok(None);
         }
         let rows = shared
@@ -2340,7 +2444,7 @@ impl AdmittedRecovery {
             return false;
         };
         let record = &mut self.records[index];
-        if record.state != State::Complete {
+        if record.state != State::Complete(None) {
             return false;
         }
         record.initial_replay = true;
@@ -2354,11 +2458,15 @@ impl AdmittedRecovery {
     /// replay also pays for its keyed universe.
     pub(in crate::manager) fn initial_replay_room(
         &self,
+        peer: PeerId,
         rows: usize,
         shared: Option<SnapshotHandle>,
     ) -> ReplayRoom {
-        let shared = shared.and_then(|handle| self.replay_universe_capacity(handle));
-        let rows = shared.unwrap_or(rows);
+        let shared = shared
+            .and_then(|h| self.snapshot_index(h))
+            .map(|i| &self.snapshots[i])
+            .filter(|s| s.keyed);
+        let rows = shared.map_or(rows, |s| s.keys.capacity());
         let growth = if self.snapshots.len() == self.snapshots.capacity() {
             (self.snapshots.capacity() * 2).max(1) * size_of::<Snapshot>() + size_of::<Snapshots>()
         } else {
@@ -2381,8 +2489,18 @@ impl AdmittedRecovery {
         let Some(alone) = member.checked_add(universe) else {
             return ReplayRoom::Never;
         };
-        // The universe counts toward each member's own limit, shared or not.
-        if alone > self.peer_limit {
+        let parked = self.parked_index(peer).map(|i| &self.records[i]);
+        let parked_bytes = parked.map_or(0, |r| {
+            r.charge() + r.snapshot.map_or(0, |h| self.pool_charge(h))
+        });
+        let peer_growth = shared.map_or(alone, |pool| {
+            member.saturating_add(if parked.is_some_and(|r| r.snapshot == Some(pool.handle)) {
+                0
+            } else {
+                pool.charge()
+            })
+        });
+        if peer_growth.saturating_add(parked_bytes) > self.peer_limit {
             return ReplayRoom::Never;
         }
         let now = if shared.is_some() {
@@ -2393,21 +2511,42 @@ impl AdmittedRecovery {
         if self.used.saturating_add(now) <= self.daemon_limit {
             return ReplayRoom::Fits;
         }
-        // Once the live replays end, their universes go with them: each is
-        // counted once, however many members share it.
-        let replays: usize = self
-            .records
-            .iter()
-            .filter(|record| record.initial_replay)
-            .map(Record::charge)
-            .chain(
-                self.snapshots
-                    .iter()
-                    .filter(|snapshot| snapshot.keyed)
-                    .map(Snapshot::charge),
-            )
-            .sum();
-        let after = alone.saturating_add(growth);
+        // A parked registration does not retire with the live replays, and
+        // its pin keeps even a shared replay pool from being reclaimed.
+        // Slot arrays retain their capacity until their last entry retires.
+        // Never promise their headers as free while a parked owner remains.
+        let mut replays = 0;
+        let mut all_records = true;
+        for r in &self.records {
+            if r.initial_replay && !r.parked() {
+                replays += r.charge() - size_of::<Record>();
+            } else {
+                all_records = false;
+            }
+        }
+        if all_records {
+            replays += self.records.capacity() * size_of::<Record>();
+        }
+        let mut all_pools = true;
+        for pool in &self.snapshots {
+            if pool.keyed && pool.parked_references == 0 {
+                replays += pool.charge() - size_of::<Snapshot>();
+            } else {
+                all_pools = false;
+            }
+        }
+        if all_pools {
+            replays += self.snapshots.capacity() * size_of::<Snapshot>();
+        }
+        let stays_shared = shared.is_some_and(|pool| pool.parked_references != 0);
+        let after = if stays_shared {
+            member
+        } else {
+            alone.saturating_add(growth)
+        };
+        if !stays_shared && alone.saturating_add(parked_bytes) > self.peer_limit {
+            return ReplayRoom::Never;
+        }
         if self.used.saturating_sub(replays).saturating_add(after) <= self.daemon_limit {
             ReplayRoom::AfterReplays
         } else {
@@ -2439,7 +2578,7 @@ impl AdmittedRecovery {
         // walk. A universe key must be admitted by its mask bit alone, so a
         // key any such overlay holds stays out of the universe.
         // Only a peer that enrolled with this universe references it.
-        let overlays: SmallVec<[usize; 0]> = enrolled
+        let mut overlays: SmallVec<[usize; 0]> = enrolled
             .iter()
             .filter_map(|peer| self.index(*peer).ok())
             .filter(|&index| {
@@ -2447,6 +2586,19 @@ impl AdmittedRecovery {
                 record.snapshot == Some(handle) && !record.keys.0.is_empty()
             })
             .collect();
+        if self.snapshots[snapshot].parked_references != 0 {
+            // Enrollment remembers the peer even after its writer changes.
+            // Keep the original sparse identities outside the growing pool.
+            overlays.extend(
+                enrolled
+                    .iter()
+                    .filter_map(|&peer| self.parked_index(peer))
+                    .filter(|&i| {
+                        let r = &self.records[i];
+                        r.snapshot == Some(handle) && !r.keys.0.is_empty()
+                    }),
+            );
+        }
         let records = &self.records;
         let Snapshot {
             keys: universe,
@@ -2556,12 +2708,16 @@ impl AdmittedRecovery {
         record.masked = 0;
         record.initial_replay = false;
         let snapshot = record.snapshot.take();
+        let parked = record.parked();
         self.used -= bytes;
         checkpoint(true);
         if let Some(handle) = snapshot
             && let Some(snapshot) = self.snapshot_index(handle)
         {
             self.snapshots[snapshot].references -= 1;
+            if parked {
+                self.snapshots[snapshot].parked_references -= 1;
+            }
             self.release_snapshot(handle, checkpoint);
         }
     }
@@ -2584,7 +2740,9 @@ impl AdmittedRecovery {
         checkpoint(false);
         match self.records[index].state {
             State::Failed(error) => return Err(error),
-            State::Complete => return Err(self.fail(index, self.missing_proof(peer), checkpoint)),
+            State::Complete(_) => {
+                return Err(self.fail(index, self.missing_proof(peer), checkpoint));
+            }
             State::Capturing => {}
         }
         if let Some(handle) = self.records[index].snapshot {
@@ -2628,15 +2786,28 @@ impl AdmittedRecovery {
         };
         match self.records[index].state {
             State::Failed(error) => return Err(error),
-            State::Complete => return Ok(()),
+            State::Complete(_) => return Ok(()),
             State::Capturing => {}
         }
         let keys = &mut self.records[index].keys.0;
         let prior = keys.len();
         Self::sort_keys(keys, checkpoint);
         self.entries -= prior - keys.len();
-        self.records[index].state = State::Complete;
+        self.records[index].state = State::Complete(None);
         Ok(())
+    }
+
+    /// The unmodified writer admitted the move after a real capacity refusal.
+    /// Its old evidence is no longer exact; retire it with the original cause.
+    pub(in crate::manager) fn abandon_refused_policy_move(
+        &mut self,
+        peer: PeerId,
+        error: Failure,
+        checkpoint: &mut impl FnMut(bool),
+    ) {
+        if let Ok(index) = self.index_with_checkpoint(peer, checkpoint) {
+            self.fail(index, error, checkpoint);
+        }
     }
 
     fn complete_index(
@@ -2650,7 +2821,7 @@ impl AdmittedRecovery {
         match self.records[index].state {
             State::Failed(error) => Err(error),
             State::Capturing => Err(self.fail(index, self.missing_proof(peer), checkpoint)),
-            State::Complete => Ok(Some(index)),
+            State::Complete(_) => Ok(Some(index)),
         }
     }
 
@@ -3011,6 +3182,11 @@ impl AdmittedRecovery {
                 if keys.len() == keys.capacity() {
                     return false;
                 }
+                #[cfg(test)]
+                crate::manager::slice_timing::record_work(
+                    "proof_keys_shifted_by_announce",
+                    keys.len() - position,
+                );
                 keys.insert(position, key);
             } else if keys[..old_len].binary_search(&key).is_err() {
                 if keys.len() == keys.capacity() {
@@ -3053,12 +3229,21 @@ impl AdmittedRecovery {
             };
             let at = read + found;
             let to = write.unwrap_or(read);
+            #[cfg(test)]
+            if to < read {
+                crate::manager::slice_timing::record_work(
+                    "proof_keys_shifted_by_withdraw",
+                    at - read,
+                );
+            }
             keys.copy_within(read..at, to);
             write = Some(to + at - read);
             read = at + 1;
         }
         if let Some(to) = write {
             let len = keys.len();
+            #[cfg(test)]
+            crate::manager::slice_timing::record_work("proof_keys_shifted_by_withdraw", len - read);
             keys.copy_within(read..len, to);
             keys.truncate(to + len - read);
         }
@@ -3089,6 +3274,13 @@ impl AdmittedRecovery {
             let next = keys[len + tail - 1];
             let at = keys[..run].partition_point(|prior| *prior < next);
             let duplicate = (at < run && keys[at] == next) || (end < len && keys[end] == next);
+            #[cfg(test)]
+            if end != run {
+                crate::manager::slice_timing::record_work(
+                    "proof_keys_shifted_by_announce",
+                    run - at,
+                );
+            }
             keys.copy_within(at..run, end - (run - at));
             end -= run - at;
             run = at;
@@ -3099,6 +3291,10 @@ impl AdmittedRecovery {
             tail -= 1;
         }
         // A dropped duplicate leaves a gap between the run and the placed keys.
+        #[cfg(test)]
+        if end != run {
+            crate::manager::slice_timing::record_work("proof_keys_shifted_by_announce", len - end);
+        }
         keys.copy_within(end..len, run);
         keys.truncate(run + len - end);
         checkpoint(true);
@@ -3116,6 +3312,11 @@ impl AdmittedRecovery {
         let Ok(index) = self.index_with_checkpoint(*peer, checkpoint) else {
             return false;
         };
+        self.remove_record(index, checkpoint);
+        true
+    }
+
+    fn remove_record(&mut self, index: usize, checkpoint: &mut impl FnMut(bool)) {
         self.free_keys(index, checkpoint);
         checkpoint(true);
         drop(self.records.remove(index));
@@ -3129,15 +3330,13 @@ impl AdmittedRecovery {
             self.used -= bytes;
             checkpoint(true);
         }
-        true
     }
 
     #[cfg(test)]
     pub(in crate::manager) fn clear_with_checkpoint(&mut self, checkpoint: &mut impl FnMut(bool)) {
-        while let Some(record) = self.records.last() {
-            let peer = record.peer;
+        while let Some(index) = self.records.len().checked_sub(1) {
             checkpoint(false);
-            self.remove_with_checkpoint(&peer, checkpoint);
+            self.remove_record(index, checkpoint);
         }
     }
 }
@@ -3238,6 +3437,172 @@ mod tests {
             Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, n), 32)),
             u32::from(n),
         )
+    }
+
+    #[test]
+    fn parked_policy_proof_distinguishes_absent_empty_and_original_admissions() {
+        let mut ledger = AdmittedRecovery::new();
+        let who = peer(1);
+        assert!(!ledger.park_policy_proof(who, 0));
+        ledger.begin_capture(who).unwrap();
+        assert!(!ledger.park_policy_proof(who, 0));
+        ledger.push_capture(who, key(7)).unwrap();
+        ledger.seal_capture(who).unwrap();
+        let before = ledger.bytes();
+        assert!(ledger.park_policy_proof(who, 0));
+        assert_eq!(ledger.bytes(), before);
+        assert!(ledger.parked_policy_proof(who, 0));
+        assert!(ledger.get(&who).is_none());
+        assert!(!ledger.contains_record(who));
+        assert!(ledger.complete_peers(|| {}).is_empty());
+        assert!(!ledger.remove(&who));
+        ledger.insert_empty(who).unwrap();
+        assert!(ledger.get(&who).unwrap().is_empty());
+        assert!(!ledger.park_policy_proof(who, 1));
+        assert!(!ledger.resume_policy_proof(who, 0));
+        ledger
+            .apply_admitted(who, [key(8)].into_iter(), [].into_iter())
+            .unwrap();
+        assert!(!ledger.get(&who).unwrap().contains_key(key(7)));
+        assert!(ledger.remove(&who));
+        assert!(!ledger.resume_policy_proof(who, 1));
+        assert!(!ledger.drop_parked_policy_proof(who, 1, &mut |_| {}));
+        assert!(ledger.resume_policy_proof(who, 0));
+        assert_eq!(
+            ledger.get(&who).unwrap().iter().collect::<Vec<_>>(),
+            [key(7).into()]
+        );
+        ledger.remove(&who);
+        ledger.insert_empty(who).unwrap();
+        assert!(ledger.park_policy_proof(who, u64::MAX));
+        assert!(ledger.resume_policy_proof(who, u64::MAX));
+        assert!(ledger.get(&who).unwrap().is_empty());
+        ledger.remove(&who);
+        assert_eq!(ledger.bytes(), size_of::<AdmittedRecovery>());
+    }
+
+    #[test]
+    fn parked_policy_proof_pins_one_universe_and_charges_the_second_only_if_distinct() {
+        let mut ledger = AdmittedRecovery::new();
+        let who = peer(1);
+        let rows = 2048;
+        ledger.insert_empty(who).unwrap();
+        let universe = ledger
+            .begin_initial_replay(who, rows, None)
+            .unwrap()
+            .unwrap();
+        ledger
+            .apply_admitted(who, [slot_key(0)].into_iter(), [].into_iter())
+            .unwrap();
+        assert!(ledger.park_policy_proof(who, 7));
+        let pool = ledger.pool_charge(universe);
+        let budget = ledger.bytes() + pool / 2;
+        ledger.set_test_daemon_limit(budget);
+        assert_eq!(
+            ledger.initial_replay_room(peer(2), rows, None),
+            ReplayRoom::Never
+        );
+        ledger.set_test_daemon_limit(DAEMON_LIMIT_BYTES);
+        ledger.set_test_peer_limit(pool + pool / 2);
+        assert_eq!(
+            ledger.initial_replay_room(who, rows, None),
+            ReplayRoom::Never
+        );
+        assert_eq!(
+            ledger.initial_replay_room(who, rows, Some(universe)),
+            ReplayRoom::Fits
+        );
+        ledger.insert_empty(who).unwrap();
+        assert_eq!(
+            ledger
+                .begin_initial_replay(who, rows, None)
+                .unwrap_err()
+                .cause,
+            FailureCause::PeerLimit
+        );
+        assert_eq!(
+            ledger
+                .begin_initial_replay(who, rows, Some(universe))
+                .unwrap(),
+            Some(universe)
+        );
+        // Both writers share one enrolled PeerId. B must not cause A's
+        // sparse admission to acquire an unset position in the shared pool.
+        assert!(ledger.extend_initial_replay_universe(universe, (0..2).map(slot_key), &[who]));
+        ledger
+            .apply_admitted(who, [slot_key(1)].into_iter(), [].into_iter())
+            .unwrap();
+        assert!(!ledger.get(&who).unwrap().contains_key(slot_key(0)));
+        ledger.remove(&who);
+        assert!(ledger.resume_policy_proof(who, 7));
+        let Key::Unicast(p, _) = slot_key(0) else {
+            unreachable!()
+        };
+        assert!(ledger.get(&who).unwrap().locate_unicast(p).1);
+        assert!(ledger.park_policy_proof(who, 8));
+        ledger.set_test_peer_limit(PEER_LIMIT_BYTES);
+        ledger.insert_empty(who).unwrap();
+        let separate = ledger
+            .begin_initial_replay(who, rows, None)
+            .unwrap()
+            .unwrap();
+        assert_ne!(separate, universe);
+        assert!(ledger.drop_parked_policy_proof(who, 8, &mut |_| {}));
+        assert!(!ledger.drop_parked_policy_proof(who, 8, &mut |_| {}));
+        assert_eq!(ledger.replay_universe_capacity(universe), None);
+        assert_eq!(ledger.replay_universe_capacity(separate), Some(rows));
+        assert!(ledger.get(&who).unwrap().is_empty());
+        assert_retained_credit(&ledger);
+        ledger.remove(&who);
+        assert_eq!(ledger.bytes(), size_of::<AdmittedRecovery>());
+    }
+
+    #[test]
+    fn parked_policy_proof_cannot_lend_its_private_credit_to_a_collision_or_resize() {
+        let mut ledger = AdmittedRecovery::new();
+        let who = peer(1);
+        ledger.begin_capture(who).unwrap();
+        for n in 0..64 {
+            ledger.push_capture(who, key(n)).unwrap();
+        }
+        ledger.seal_capture(who).unwrap();
+        let original = ledger.peer_charge(ledger.index(who).unwrap());
+        assert!(ledger.park_policy_proof(who, 1));
+        ledger.set_test_peer_limit(original + 2 * size_of::<Record>() - 1);
+        assert_eq!(
+            ledger.insert_empty(who).unwrap_err().cause,
+            FailureCause::PeerLimit
+        );
+        ledger.set_test_peer_limit(original + 2 * size_of::<Record>());
+        ledger.insert_empty(who).unwrap();
+        // A third record grows the slot array and briefly copies both of
+        // this peer's headers, even when the requester is a different peer.
+        let refusal = ledger.insert_empty(peer(2)).unwrap_err();
+        assert_eq!(
+            (refusal.cause, refusal.limiting_peer),
+            (FailureCause::PeerLimit, Some(who))
+        );
+        ledger.set_test_daemon_limit(ledger.bytes());
+        assert_eq!(
+            ledger
+                .reserve_admitted(who, [key(99)].into_iter())
+                .unwrap_err()
+                .cause,
+            FailureCause::DaemonLimit
+        );
+        assert!(ledger.drop_parked_policy_proof(who, 1, &mut |_| {}));
+        assert!(!ledger.resume_policy_proof(who, 1));
+        ledger.set_test_daemon_limit(DAEMON_LIMIT_BYTES);
+        ledger.remove(&who);
+        ledger.insert_empty(who).unwrap();
+        ledger
+            .apply_admitted(who, [key(99)].into_iter(), [].into_iter())
+            .unwrap();
+        assert_eq!(
+            ledger.get(&who).unwrap().iter().collect::<Vec<_>>(),
+            [key(99).into()]
+        );
+        assert_retained_credit(&ledger);
     }
 
     /// The hand-written `Key` order must equal the derived order it replaced:
@@ -3779,10 +4144,13 @@ mod tests {
         let table = ledger.bytes() - before;
         ledger.set_test_daemon_limit(ledger.bytes() + table / 2);
         assert_eq!(
-            ledger.initial_replay_room(rows, None),
+            ledger.initial_replay_room(peer(2), rows, None),
             ReplayRoom::AfterReplays
         );
-        assert_eq!(ledger.initial_replay_room(rows, universe), ReplayRoom::Fits);
+        assert_eq!(
+            ledger.initial_replay_room(peer(2), rows, universe),
+            ReplayRoom::Fits
+        );
         // Sixty-three more members fit the room half a table leaves.
         for n in 2..=64 {
             ledger.insert_empty(peer(n)).unwrap();
@@ -5934,6 +6302,70 @@ mod tests {
         assert!(!proof.contains(&slot_key(9_999).into()));
         assert!(proof.contains(&slot_key(20_000).into()));
         assert!(proof.contains(&slot_key(29_999).into()));
+        assert_retained_credit(&ledger);
+        // Adopt the surviving proof, as the paced writer does. A short
+        // page removes separated low identities with one bulk mutation.
+        assert!(ledger.begin_reconcile(peer(2)));
+        let shifted = || {
+            crate::manager::slice_timing::group_work()
+                .get("proof_keys_shifted_by_withdraw")
+                .copied()
+                .unwrap_or_default()
+        };
+        let before = shifted();
+        let withdrawals = [slot_key(20_000), slot_key(20_002)];
+        assert!(
+            ledger
+                .apply_reserved_admitted_with_checkpoint(
+                    peer(2),
+                    [].into_iter(),
+                    withdrawals.into_iter(),
+                    &mut |_| {}
+                )
+                .unwrap()
+        );
+        let proof = ledger.get(&peer(2)).unwrap();
+        assert_eq!(proof.len(), 9_998);
+        assert!(
+            withdrawals
+                .into_iter()
+                .all(|key| !proof.contains(&key.into()))
+        );
+        assert!(proof.contains(&slot_key(20_001).into()));
+        let moved = shifted() - before;
+        eprintln!(
+            "flat OLD bulk withdrawal: logical=2 shifted={moved} bytes={}",
+            moved * size_of::<Key>()
+        );
+        assert!(
+            moved <= proof.len(),
+            "one bulk page shifted a survivor twice"
+        );
+        let before = crate::manager::slice_timing::group_work()
+            .get("proof_keys_shifted_by_announce")
+            .copied()
+            .unwrap_or(0);
+        let new = [slot_key(19_997), slot_key(19_998)];
+        assert!(
+            ledger
+                .apply_admitted_with_checkpoint(
+                    peer(2),
+                    new.into_iter(),
+                    [].into_iter(),
+                    &mut |_| {}
+                )
+                .unwrap()
+        );
+        let proof = ledger.get(&peer(2)).unwrap();
+        assert_eq!(proof.len(), 10_000);
+        assert!(new.into_iter().all(|k| proof.contains(&k.into())));
+        let shifts =
+            crate::manager::slice_timing::group_work()["proof_keys_shifted_by_announce"] - before;
+        assert_eq!(shifts, 9_998);
+        eprintln!(
+            "flat NEW outside-universe bulk insert: logical=2 shifted={shifts} bytes={}",
+            shifts * size_of::<Key>()
+        );
         assert_retained_credit(&ledger);
     }
 

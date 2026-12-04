@@ -1730,8 +1730,13 @@ Capability code 76 implements the tuple format from the expired
 `draft-abraitis-idr-addpath-paths-limit-04`. Each AFI/SAFI receiver preference
 is applied only to the matching negotiated Add-Path send direction. This is an
 experimental interoperability feature, not an adopted IETF standard.
-rustbgpd caps what it sends at the peer's advertised limit. It also applies
-its own nonzero advertised limit locally to retained path identities per
+rustbgpd caps what it sends at the peer's advertised limit. Each sendable
+family's own limit applies from the session's first table, and the family's
+initial End-of-RIB follows that table, subject to the existing ORF and
+RT-Constrain cap exceptions. Limits that differ between families
+cause no second table or marker, and a withheld family's limit does not
+affect the others. rustbgpd also applies its own nonzero advertised limit
+locally to retained path identities per
 prefix (per RD + prefix for VPN) for every negotiated Add-Path receive family:
 IPv4/IPv6 unicast, VPNv4/VPNv6 and IPv4/IPv6 labeled unicast. With
 `receive_max` unset or 0, nothing is advertised and a default local cap of

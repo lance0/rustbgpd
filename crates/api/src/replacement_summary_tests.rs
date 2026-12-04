@@ -294,6 +294,7 @@ async fn replacement_summaries_complete_api_reads_inside_actual_rib_restore() {
     rib_tx
         .send(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
             replacements: vec![PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(chain(2)),
             }],

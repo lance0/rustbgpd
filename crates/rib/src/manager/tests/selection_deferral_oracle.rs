@@ -629,8 +629,8 @@ impl Harness {
     }
 
     /// The transport's Established sequence on the current channel and
-    /// session: staged context, `PeerUp`, `PeerAddPathLimits`, then the
-    /// configured limit and the peer's first ORF.
+    /// session: staged context, `PeerUp`, then the configured limit and the
+    /// peer's first ORF.
     fn establish(&mut self) {
         self.registered = true;
         let observer = peer_v4(OBSERVER);
@@ -672,15 +672,6 @@ impl Harness {
             peer_group: None,
         });
         self.register();
-        self.manager.handle_update(RibUpdate::PeerAddPathLimits {
-            peer: observer,
-            session_id,
-            limits: if self.config.add_path {
-                vec![(FAMILY, u32::try_from(ADD_PATH_MAX).unwrap())]
-            } else {
-                vec![]
-            },
-        });
         let config = self.config;
         let harness = self;
         if config.limit {
@@ -782,7 +773,8 @@ impl Harness {
             *per_client_best = self.config.per_client_best;
             *export_policy = self.export_policy();
             if self.config.add_path {
-                *add_path_send_families = vec![FAMILY];
+                *add_path_send_families =
+                    add_path_limits([FAMILY], u32::try_from(ADD_PATH_MAX).unwrap());
                 *add_path_send_max = u32::try_from(ADD_PATH_MAX).unwrap();
             }
             if self.config.orf {
@@ -1377,6 +1369,7 @@ impl Harness {
         let (reply, mut response) = oneshot::channel();
         self.manager
             .handle_update(RibUpdate::ReplacePeerExportPolicy {
+                expected_registration: None,
                 peer: peer_v4(OBSERVER),
                 export_policy,
                 reply,
@@ -1432,6 +1425,7 @@ impl Harness {
                 let (reply, mut response) = oneshot::channel();
                 self.manager
                     .handle_update(RibUpdate::ReplacePeerExportPolicy {
+                        expected_registration: None,
                         peer: observer,
                         export_policy: self.export_policy(),
                         reply,
@@ -3352,7 +3346,7 @@ fn received_blackhole_moves_between_peers_in_one_window() {
     {
         *sendable_families = vec![FAMILY];
         *export_policy = Some(private_policy(None));
-        *add_path_send_families = vec![FAMILY];
+        *add_path_send_families = add_path_limits([FAMILY], u32::try_from(ADD_PATH_MAX).unwrap());
         *add_path_send_max = u32::try_from(ADD_PATH_MAX).unwrap();
     }
     manager.handle_update(up);
@@ -3449,7 +3443,7 @@ fn otc_blocked_path_never_takes_the_departing_rtbh_key() {
     {
         *sendable_families = vec![FAMILY];
         *export_policy = Some(private_policy(None));
-        *add_path_send_families = vec![FAMILY];
+        *add_path_send_families = add_path_limits([FAMILY], u32::try_from(ADD_PATH_MAX).unwrap());
         *add_path_send_max = u32::try_from(ADD_PATH_MAX).unwrap();
     }
     manager.handle_update(up);

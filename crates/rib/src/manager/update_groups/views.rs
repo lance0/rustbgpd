@@ -198,7 +198,8 @@ impl RibManager {
     /// regroup one-shot diff compares wire state to wire state.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the resync assembly takes the member's full pending-withdraw context"
+        clippy::too_many_lines,
+        reason = "resync assembly keeps pending withdrawals and test work counts at the actual accesses"
     )]
     pub(in crate::manager) fn assemble_group_resync(
         group: &GroupRibOut,
@@ -220,6 +221,8 @@ impl RibManager {
         let mut suppressed_withdraws: HashSet<(Prefix, u32)> = HashSet::new();
         for staged in group.table.iter() {
             checkpoint(false);
+            #[cfg(test)]
+            crate::manager::tests::grouped_move_work::count("resync table rows", 1);
             let key = (staged.prefix, staged.path_id);
             // adv(m) resolves the slot ([`GroupRibOut::adv_entry`]):
             // the staged winner for a non-source member, the lane
@@ -249,6 +252,8 @@ impl RibManager {
             };
             let (_, source_large_communities) =
                 group.source_control_for_route(entry.route, entry.source_attrs);
+            #[cfg(test)]
+            crate::manager::tests::grouped_move_work::count("resync route clones", 1);
             let mut route = entry.route.clone();
             rs_control_route_rewrite(&mut route, source_large_communities, rs_control);
             if !is_force

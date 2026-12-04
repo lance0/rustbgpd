@@ -889,7 +889,7 @@ fn explain_best_path_add_path_ranks_match_live_rs_control_staging() {
             orr_vantage: None,
             per_client_best: false,
             interpret_rfc1997: false,
-            add_path_send_families: ipv4_sendable(),
+            add_path_send_families: add_path_limits(ipv4_sendable(), 4),
             add_path_send_max: 4,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],

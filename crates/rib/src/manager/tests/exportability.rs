@@ -1220,7 +1220,7 @@ async fn add_path_peer_up_with_encoder(
         is_ebgp: true,
         route_reflector_client: false,
         orr_vantage: None,
-        add_path_send_families: ipv4_sendable(),
+        add_path_send_families: add_path_limits(ipv4_sendable(), send_max),
         add_path_send_max: send_max,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
@@ -2280,6 +2280,7 @@ async fn grouped_classic_rejection_is_a_member_local_overlay_across_source_flip_
     let unrelated = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 99, 0, 0), 16));
     let (reply, result) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: classic,
         export_policy: Some(deny_prefixes_chain(&[unrelated])),
         reply,
@@ -3060,7 +3061,7 @@ fn sync_peer_up(
 }
 
 /// `peer`'s BMP Adj-RIB-Out (post-policy) count for `family`.
-fn bmp_advertised(manager: &mut RibManager, peer: PeerId, family: (Afi, Safi)) -> u64 {
+pub(super) fn bmp_advertised(manager: &mut RibManager, peer: PeerId, family: (Afi, Safi)) -> u64 {
     let (reply, mut result) = oneshot::channel();
     manager.handle_update(RibUpdate::QueryBmpPeerStats { reply });
     let counts = result.try_recv().unwrap().adj_rib_out_post;

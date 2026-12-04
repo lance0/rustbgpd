@@ -182,6 +182,7 @@ pub(super) async fn prepare(
         let (reply, result) = oneshot::channel();
         primary
             .send(RibUpdate::PrepareExportPolicyDestination {
+                preparation: None,
                 peer: exemplar,
                 export_policy: Some(tagged(target)),
                 reply,
@@ -200,6 +201,7 @@ pub(super) async fn replace(
 ) {
     let replacements = peers
         .map(|peer| PeerExportPolicyReplacement {
+            original_registration: None,
             peer,
             export_policy: Some(tagged(target)),
         })
@@ -208,6 +210,7 @@ pub(super) async fn replace(
         let (reply, result) = oneshot::channel();
         primary
             .send(RibUpdate::ReplacePeerExportPolicies {
+                preparation: None,
                 replacements,
                 reply,
             })
@@ -238,7 +241,10 @@ pub(super) async fn replace(
             .unwrap();
         assert_eq!(
             result.await.unwrap().unwrap(),
-            [peers[1], peers[0]].map(|peer| PeerExportPolicyRestoreReceipt::Restored { peer })
+            [peers[1], peers[0]].map(|peer| PeerExportPolicyRestoreReceipt::Restored {
+                original_matched: false,
+                peer
+            })
         );
     }
 }
@@ -446,3 +452,5 @@ async fn dirty_prestaged_held_multi_key_histories_match_authoritative() {
         "wire attribute bytes and withdrawals in order per prefix and receiver"
     );
 }
+
+mod limited_clean_wire;

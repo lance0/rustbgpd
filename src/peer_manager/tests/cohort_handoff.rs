@@ -332,6 +332,7 @@ async fn clean_state_session_gone_compensates_with_closed_code() {
         reply
             .send(Ok(vec![
                 rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                    original_matched: false,
                     peer: PeerId::from_addr(peer),
                 },
             ]))
@@ -487,6 +488,7 @@ async fn clean_state_retry_exhaustion_compensates_with_closed_code() {
         reply
             .send(Ok(vec![
                 rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                    original_matched: false,
                     peer: PeerId::from_addr(peer),
                 },
             ]))
@@ -558,6 +560,7 @@ async fn clean_state_cohort_shares_retry_window_and_compensates_on_late_exhausti
         let RibUpdate::ReplacePeerExportPolicies {
             replacements,
             reply,
+            ..
         } = rib_rx.recv().await.unwrap()
         else {
             panic!("expected the three-peer cohort RIB transition");
@@ -593,6 +596,7 @@ async fn clean_state_cohort_shares_retry_window_and_compensates_on_late_exhausti
                 .rev()
                 .map(
                     |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                        original_matched: false,
                         peer: replacement.peer,
                     },
                 )
@@ -724,6 +728,7 @@ async fn import_tolerant_cohort_defers_refresh_past_committed_batch() {
         let RibUpdate::ReplacePeerExportPolicies {
             replacements,
             reply,
+            ..
         } = rib_rx.recv().await.unwrap()
         else {
             panic!("expected cohort RIB command");
@@ -793,6 +798,56 @@ async fn import_tolerant_cohort_defers_refresh_past_committed_batch() {
 /// with no double refresh from the handoff itself.
 #[tokio::test]
 async fn import_tolerant_cohort_handoff_fires_deferred_refresh_once() {
+    Box::pin(check_refresh_after_handoff(false, false)).await;
+}
+
+#[tokio::test]
+async fn partial_clean_commit_delays_refresh_until_the_returned_client_settles() {
+    Box::pin(check_refresh_after_handoff(true, false)).await;
+}
+
+#[tokio::test]
+async fn partial_clean_commit_releases_its_preparation_after_success() {
+    Box::pin(check_refresh_after_handoff(true, true)).await;
+}
+
+async fn prepare_for_handoff(
+    rib_rx: &mut mpsc::Receiver<RibUpdate>,
+    prepared: bool,
+) -> Option<std::num::NonZeroU64> {
+    if !prepared {
+        skip_destination_prestage(rib_rx).await;
+        return None;
+    }
+    let RibUpdate::PrepareExportPolicyDestination {
+        preparation: Some(id),
+        reply,
+        ..
+    } = recv_rib(rib_rx).await
+    else {
+        panic!("expected the transaction's destination preparation");
+    };
+    reply.send(Ok(())).unwrap();
+    Some(id)
+}
+
+async fn expect_preparation_settled(
+    rib_rx: &mut mpsc::Receiver<RibUpdate>,
+    id: std::num::NonZeroU64,
+) {
+    let RibUpdate::DiscardPreparedExportPolicyDestination { prepared_batch, .. } =
+        recv_rib(rib_rx).await
+    else {
+        panic!("expected settlement before refresh or restore");
+    };
+    assert_eq!(prepared_batch, Some(id));
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "the shared fixture checks refresh ordering on both cohort handoff paths"
+)]
+async fn check_refresh_after_handoff(partial_clean: bool, prepared: bool) {
     use rustbgpd_api::peer_types::ResolvedPeerPolicy;
 
     let peers = [
@@ -812,7 +867,7 @@ async fn import_tolerant_cohort_handoff_fires_deferred_refresh_once() {
         None,
         None,
         BgpMetrics::new(),
-        rib_tx,
+        rib_tx.clone(),
         None,
     );
     for (peer, counter) in peers.iter().zip(&counters) {
@@ -838,12 +893,52 @@ async fn import_tolerant_cohort_handoff_fires_deferred_refresh_once() {
             .collect(),
     );
     let refresh_watch = counters.clone();
+    let mut deferred_cleanup = None;
     let drive_rib = async {
-        skip_destination_prestage(&mut rib_rx).await;
-        let RibUpdate::ReplacePeerExportPolicies { reply, .. } = rib_rx.recv().await.unwrap()
+        let issued = prepare_for_handoff(&mut rib_rx, prepared).await;
+        let RibUpdate::ReplacePeerExportPolicies {
+            replacements,
+            reply,
+            preparation,
+        } = recv_rib(&mut rib_rx).await
         else {
             panic!("expected cohort RIB command");
         };
+        assert_eq!(replacements.len(), peers.len());
+        assert_eq!(preparation, issued);
+        if partial_clean {
+            let deferred: Vec<_> = replacements
+                .iter()
+                .skip(usize::from(!prepared))
+                .map(|r| r.peer)
+                .collect();
+            reply
+                .send(Ok(
+                    rustbgpd_rib::ExportPolicyCohortOutcome::CommittedExcept {
+                        peers: deferred.clone(),
+                        prepared_batch: issued,
+                    },
+                ))
+                .unwrap();
+            let last = deferred.last().copied();
+            for peer in deferred {
+                let (_, reply) = expect_paced(&mut rib_rx, &[peer], &shared_export).await;
+                assert!(
+                    refresh_watch
+                        .iter()
+                        .all(|counter| counter.refreshes.load(Ordering::SeqCst) == 0)
+                );
+                if let Some(id) = issued.filter(|_| last == Some(peer)) {
+                    for _ in 0..rib_tx.capacity() {
+                        rib_tx.try_send(admission_filler(52)).unwrap();
+                    }
+                    assert_eq!(rib_tx.capacity(), 0);
+                    deferred_cleanup = Some(id);
+                }
+                reply.send(Ok(paced_reply(&[], 1, 1))).unwrap();
+            }
+            return;
+        }
         reply
             .send(Ok(
                 rustbgpd_rib::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
@@ -852,9 +947,9 @@ async fn import_tolerant_cohort_handoff_fires_deferred_refresh_once() {
         let RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
             replacements,
             reply,
-        } = rib_rx.recv().await.unwrap()
+        } = recv_rib(&mut rib_rx).await
         else {
-            panic!("expected batched authoritative RIB command");
+            panic!("expected authoritative batch");
         };
         assert_eq!(replacements.len(), peers.len());
         assert!(
@@ -865,9 +960,24 @@ async fn import_tolerant_cohort_handoff_fires_deferred_refresh_once() {
         );
         reply.send(Ok(Vec::new())).unwrap();
     };
-    let (result, ()) = tokio::join!(apply, drive_rib);
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(apply, drive_rib)
+    })
+    .await
+    .expect("the clean walk must settle with its RIB mailbox still full");
     result.expect("handoff cohort snapshot must commit");
 
+    if let Some(id) = deferred_cleanup {
+        assert_eq!(manager.deferred_rib.queue.len(), 1);
+        while let Ok(message) = rib_rx.try_recv() {
+            assert!(matches!(message, RibUpdate::PeerDown { .. }));
+        }
+        manager
+            .flush_deferred_rib_updates(OperatorReadAdmission::Served)
+            .await
+            .unwrap();
+        expect_preparation_settled(&mut rib_rx, id).await;
+    }
     for counter in &counters {
         assert_eq!(
             counter.refreshes.load(Ordering::SeqCst),
@@ -925,6 +1035,7 @@ async fn import_tolerant_cohort_rib_failure_restores_both_chains() {
                         .rev()
                         .map(
                             |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                original_matched: false,
                                 peer: replacement.peer,
                             },
                         )
@@ -1049,6 +1160,7 @@ async fn import_tolerant_cohort_export_failure_reasserts_failing_member_import()
                         .rev()
                         .map(
                             |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                original_matched: false,
                                 peer: replacement.peer,
                             },
                         )
@@ -1176,6 +1288,7 @@ async fn cohort_export_failure_resets_a_failing_member_that_lost_route_refresh()
                     .rev()
                     .map(
                         |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                            original_matched: false,
                             peer: replacement.peer,
                         },
                     )
@@ -1275,6 +1388,7 @@ async fn cohort_export_failure_repair_arms_pending_refresh_when_not_established(
                     .rev()
                     .map(
                         |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                            original_matched: false,
                             peer: replacement.peer,
                         },
                     )
@@ -1658,6 +1772,7 @@ async fn export_only_snapshot_handoff_failure_restores_every_peer_newest_first()
                 .copied()
                 .map(
                     |peer| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                        original_matched: false,
                         peer: PeerId::from_addr(peer),
                     },
                 )
@@ -1836,6 +1951,7 @@ async fn export_only_snapshot_handoff_timeout_restores_after_the_owned_forward_c
                 .copied()
                 .map(
                     |peer| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                        original_matched: false,
                         peer: PeerId::from_addr(peer),
                     },
                 )
@@ -1943,6 +2059,7 @@ async fn policy_rollback_registers_every_rib_restore_before_refresh_and_lifecycl
                 .rev()
                 .map(
                     |&peer| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                        original_matched: false,
                         peer: PeerId::from_addr(peer),
                     },
                 )
@@ -2133,6 +2250,7 @@ async fn policy_rollback_registered_rib_futures_survive_caller_cancellation() {
                 .copied()
                 .map(
                     |peer| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                        original_matched: false,
                         peer: PeerId::from_addr(peer)
                     }
                 )
@@ -2191,7 +2309,10 @@ async fn rollback_batch_can_complete_after_the_old_five_second_window() {
         tokio::time::advance(RIB_REPLY_TIMEOUT + Duration::from_secs(1)).await;
         reply
             .send(Ok(vec![
-                rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored { peer },
+                rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                    original_matched: false,
+                    peer,
+                },
             ]))
             .unwrap();
     };
@@ -2261,7 +2382,10 @@ async fn rollback_batch_timeout_keeps_late_repair_owned_and_pending_armed() {
     assert!(
         late_reply
             .send(Ok(vec![
-                rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored { peer },
+                rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                    original_matched: false,
+                    peer
+                },
             ]))
             .is_ok(),
         "detached late receiver must remain owned after local timeout"
@@ -2568,6 +2692,7 @@ async fn export_only_snapshot_restores_newest_first_after_session_failure() {
                         .rev()
                         .map(
                             |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                original_matched: false,
                                 peer: replacement.peer,
                             },
                         )
@@ -2687,7 +2812,12 @@ async fn export_only_snapshot_restores_newest_first_after_rib_batch_failure() {
                     let _ = reply.send(Ok(restore_order
                         .iter()
                         .copied()
-                        .map(|peer| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored { peer })
+                        .map(
+                            |peer| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                original_matched: false,
+                                peer,
+                            },
+                        )
                         .collect()));
                 }
                 _ => {}
@@ -2898,7 +3028,12 @@ async fn deferred_refresh_dispatch_keeps_target_order_and_stops_at_failing_membe
                     let _ = reply.send(Ok(peers
                         .into_iter()
                         .rev()
-                        .map(|peer| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored { peer })
+                        .map(
+                            |peer| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                original_matched: false,
+                                peer,
+                            },
+                        )
                         .collect()));
                 }
                 _ => {}
@@ -3196,6 +3331,7 @@ async fn expect_paced(
 
 fn paced_reply(pending: &[PeerId], applied: usize, millis: u64) -> rustbgpd_rib::PacedApplyOutcome {
     rustbgpd_rib::PacedApplyOutcome {
+        restored_sessions: Vec::new(),
         pending: pending.to_vec(),
         skipped: Vec::new(),
         applied,
@@ -3233,6 +3369,7 @@ async fn answer_restore(rib_rx: &mut mpsc::Receiver<RibUpdate>, peers: &[IpAddr]
             .rev()
             .map(
                 |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                    original_matched: false,
                     peer: replacement.peer,
                 },
             )
@@ -3263,6 +3400,7 @@ async fn paced_handoff_walks_the_deferred_list_until_none_remain() {
         );
         reply
             .send(Ok(rustbgpd_rib::PacedApplyOutcome {
+                restored_sessions: Vec::new(),
                 skipped: ids[2..].to_vec(),
                 ..paced_reply(&[], 0, 40)
             }))
@@ -3303,6 +3441,7 @@ async fn assert_paced_reply_refused(octet: u8, count: u8, steps: &[PacedStep<'_>
             let (_, reply) = expect_paced(&mut rib_rx, &pick(sent), &next).await;
             reply
                 .send(Ok(rustbgpd_rib::PacedApplyOutcome {
+                    restored_sessions: Vec::new(),
                     skipped: pick(skipped),
                     ..paced_reply(&pick(pending), applied, 1)
                 }))
@@ -3445,11 +3584,53 @@ async fn paced_admission_rechecks_the_deadline_after_waiting_for_capacity() {
 /// captured prior is restored: those already applied and those not yet.
 #[tokio::test]
 async fn paced_handoff_mid_walk_failure_restores_every_prior() {
+    check_partial_walk_rollback(false, false).await;
+}
+
+#[tokio::test]
+async fn partial_clean_commit_restores_all_clients_after_a_later_paced_failure() {
+    check_partial_walk_rollback(true, false).await;
+}
+
+#[tokio::test]
+async fn partial_clean_commit_releases_its_preparation_before_rollback() {
+    check_partial_walk_rollback(true, true).await;
+}
+
+async fn check_partial_walk_rollback(partial_clean: bool, prepared: bool) {
     let (mut manager, mut rib_rx, peers, installs) = paced_handoff_fixture(45, 3);
     let next = deny_policy_chain();
     let apply = manager.apply_resolved_policy_snapshot(paced_targets(&peers, &next));
     let drive_rib = async {
-        let ids = defer_from_batch(&mut rib_rx, &[0, 1, 2]).await;
+        let mut issued = None;
+        let ids = if partial_clean {
+            issued = prepare_for_handoff(&mut rib_rx, prepared).await;
+            let RibUpdate::ReplacePeerExportPolicies {
+                replacements,
+                reply,
+                preparation,
+            } = recv_rib(&mut rib_rx).await
+            else {
+                panic!("expected clean cohort");
+            };
+            assert_eq!(preparation, issued);
+            let deferred: Vec<_> = replacements
+                .iter()
+                .skip(usize::from(!prepared))
+                .map(|r| r.peer)
+                .collect();
+            reply
+                .send(Ok(
+                    rustbgpd_rib::ExportPolicyCohortOutcome::CommittedExcept {
+                        peers: deferred.clone(),
+                        prepared_batch: issued,
+                    },
+                ))
+                .unwrap();
+            deferred
+        } else {
+            defer_from_batch(&mut rib_rx, &[0, 1, 2]).await
+        };
         // The first command applies one member; the second fails partway
         // through the list.
         let (_, reply) = expect_paced(&mut rib_rx, &ids[..1], &next).await;
@@ -3460,6 +3641,9 @@ async fn paced_handoff_mid_walk_failure_restores_every_prior() {
                 "synthetic step failure",
             )))
             .unwrap();
+        if let Some(id) = issued {
+            expect_preparation_settled(&mut rib_rx, id).await;
+        }
         answer_restore(&mut rib_rx, &peers).await;
     };
     let (result, ()) = tokio::join!(apply, drive_rib);
@@ -3750,6 +3934,7 @@ fn spawn_restore_rib_stub(
                         .rev()
                         .map(
                             |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                original_matched: false,
                                 peer: replacement.peer,
                             },
                         )

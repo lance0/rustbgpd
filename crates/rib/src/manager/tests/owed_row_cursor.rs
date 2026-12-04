@@ -1926,7 +1926,7 @@ fn a_non_best_change_behind_the_cursor_is_revisited() {
                 if per_client {
                     *per_client_best = true;
                 } else {
-                    (*add_path_send_families, *add_path_send_max) = (vec![V4], 2);
+                    (*add_path_send_families, *add_path_send_max) = (add_path_limits([V4], 2), 2);
                 }
             }
         });

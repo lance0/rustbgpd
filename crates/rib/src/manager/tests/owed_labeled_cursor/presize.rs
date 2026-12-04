@@ -117,7 +117,11 @@ fn receiver_behind(
         is_ebgp: false,
         route_reflector_client: true,
         orr_vantage: None,
-        add_path_send_families: if add_path == 0 { vec![] } else { vec![L4] },
+        add_path_send_families: if add_path == 0 {
+            vec![]
+        } else {
+            add_path_limits([L4], add_path)
+        },
         add_path_send_max: add_path,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: Vec::new(),

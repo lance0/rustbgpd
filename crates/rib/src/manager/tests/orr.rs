@@ -1533,6 +1533,7 @@ async fn no_advertise_orr_winner_is_withdrawn_without_runner_up_fallback() {
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: client_b,
         export_policy: Some(super::unicast::no_advertise_addition_chain(false)),
         reply,
@@ -1746,7 +1747,7 @@ async fn orr_with_addpath_send_ranks_by_vantage_cost() {
         is_ebgp: false,
         route_reflector_client: true,
         orr_vantage: Some(vantage_at_node_b()),
-        add_path_send_families: vec![(Afi::Ipv4, Safi::Unicast)],
+        add_path_send_families: add_path_limits([(Afi::Ipv4, Safi::Unicast)], 2),
         add_path_send_max: 2,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
@@ -1932,7 +1933,7 @@ async fn vpn_orr_addpath_ranking_uses_vantage_costs() {
         is_ebgp: false,
         route_reflector_client: true,
         orr_vantage: Some(vantage_at_node_a()),
-        add_path_send_families: vec![(Afi::Ipv4, Safi::MplsVpn)],
+        add_path_send_families: add_path_limits([(Afi::Ipv4, Safi::MplsVpn)], 2),
         add_path_send_max: 2,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),

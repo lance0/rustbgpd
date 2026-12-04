@@ -257,6 +257,7 @@ async fn labeled_no_advertise_suppresses_resolved_orr_winner_without_plain_churn
     for (peer, _, _) in &receivers {
         let (reply, response) = oneshot::channel();
         tx.send(RibUpdate::ReplacePeerExportPolicy {
+            expected_registration: None,
             peer: PeerId::from_addr(*peer),
             export_policy: Some(add_no_advertise_for_next_hop(next_hop_y)),
             reply,
@@ -287,6 +288,7 @@ async fn labeled_no_advertise_suppresses_resolved_orr_winner_without_plain_churn
     for (peer, _, _) in &receivers {
         let (reply, response) = oneshot::channel();
         tx.send(RibUpdate::ReplacePeerExportPolicy {
+            expected_registration: None,
             peer: PeerId::from_addr(*peer),
             export_policy: Some(super::unicast::no_advertise_removal_chain(false)),
             reply,
@@ -343,7 +345,7 @@ async fn labeled_add_path_no_advertise_compacts_and_withdraws_ranks() {
         is_ebgp: true,
         route_reflector_client: false,
         orr_vantage: None,
-        add_path_send_families: labeled_sendable(),
+        add_path_send_families: add_path_limits(labeled_sendable(), 2),
         add_path_send_max: 2,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
@@ -401,6 +403,7 @@ async fn labeled_add_path_no_advertise_compacts_and_withdraws_ranks() {
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: target,
         export_policy: Some(super::unicast::no_advertise_addition_chain(false)),
         reply,
@@ -419,6 +422,7 @@ async fn labeled_add_path_no_advertise_compacts_and_withdraws_ranks() {
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: target,
         export_policy: Some(super::unicast::no_advertise_removal_chain(false)),
         reply,
@@ -737,6 +741,7 @@ async fn labeled_dirty_resync_equality_skip_does_not_resend_unchanged_route() {
 
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: target,
         export_policy: None,
         reply: reply_tx,
@@ -848,18 +853,10 @@ async fn labeled_addpath_send_stages_top_n_and_single_best_unchanged() {
         is_ebgp: true,
         route_reflector_client: false,
         orr_vantage: None,
-        add_path_send_families: vec![(Afi::Ipv4, Safi::LabeledUnicast)],
+        add_path_send_families: add_path_limits([(Afi::Ipv4, Safi::LabeledUnicast)], 2),
         add_path_send_max: 3,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
-    })
-    .await
-    .unwrap();
-    drain_eor(&mut addpath_out).await;
-    tx.send(RibUpdate::PeerAddPathLimits {
-        peer: addpath_target,
-        session_id: 0,
-        limits: vec![((Afi::Ipv4, Safi::LabeledUnicast), 2)],
     })
     .await
     .unwrap();

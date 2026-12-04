@@ -2854,6 +2854,7 @@ async fn evpn_policy_added_no_advertise_withdraws_exact_prior() {
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: target,
         export_policy: Some(evpn_no_advertise_policy(marker, false, false)),
         reply,
@@ -2872,6 +2873,7 @@ async fn evpn_policy_added_no_advertise_withdraws_exact_prior() {
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: target,
         export_policy: Some(evpn_no_advertise_policy(marker, true, false)),
         reply,
@@ -2889,6 +2891,7 @@ async fn evpn_policy_added_no_advertise_withdraws_exact_prior() {
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: target,
         export_policy: Some(evpn_no_advertise_policy(marker, false, false)),
         reply,

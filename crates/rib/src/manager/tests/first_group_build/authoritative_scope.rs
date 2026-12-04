@@ -39,6 +39,7 @@ fn authoritative_destination_requires_one_single_best_unicast_family() {
         let (reply, mut ack) = oneshot::channel();
         manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
             replacements: vec![PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(destination.clone()),
             }],
@@ -101,6 +102,7 @@ fn authoritative_batch_with_two_destinations_preserves_the_existing_handoff() {
             .into_iter()
             .zip(policies)
             .map(|(peer, chain)| PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(chain),
             })
@@ -148,6 +150,7 @@ fn an_authoritative_batch_that_moves_nothing_counts_no_fallback() {
     manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
         replacements: [peer, private]
             .map(|peer| PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: None,
             })

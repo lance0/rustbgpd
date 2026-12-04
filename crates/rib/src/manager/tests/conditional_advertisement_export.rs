@@ -149,7 +149,7 @@ fn peer_up(
         per_client_best: shape.per_client_best,
         interpret_rfc1997: true,
         add_path_send_families: if shape.add_path {
-            ipv4_sendable()
+            add_path_limits(ipv4_sendable(), 8)
         } else {
             Vec::new()
         },
@@ -587,7 +587,7 @@ async fn explain_best_path_gated_best_frees_the_only_add_path_slot() {
         orr_vantage: None,
         per_client_best: false,
         interpret_rfc1997: true,
-        add_path_send_families: ipv4_sendable(),
+        add_path_send_families: add_path_limits(ipv4_sendable(), 1),
         add_path_send_max: 1,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
@@ -694,6 +694,7 @@ async fn per_client_best_explain_keeps_both_causes_when_nothing_wins() {
     // tagged candidate, and the chain denies the untagged one.
     let (reply, _result) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: ip(TARGET),
         export_policy: Some(tagged_predicate()),
         reply,

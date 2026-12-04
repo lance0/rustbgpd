@@ -1674,6 +1674,7 @@ impl PeerManager {
                     OperatorReadAdmission::Fenced {
                         reason: "an inline hot update qualifies its import change before any effect",
                     },
+                    None,
                 )
                 .await
                 .pop()

@@ -133,6 +133,7 @@ fn rib_with_cohort_outcome(
                         .iter()
                         .map(
                             |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                original_matched: false,
                                 peer: replacement.peer,
                             },
                         )
@@ -206,6 +207,7 @@ async fn ordinary_commands_preserve_the_last_completed_policy_seam() {
             internal_tx
                 .send(InternalCommand::ReplaceConfigSnapshot {
                     config,
+                    deletions: Vec::new(),
                     ack: Some(reply),
                 })
                 .await

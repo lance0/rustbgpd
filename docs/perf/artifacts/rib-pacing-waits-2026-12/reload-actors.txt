@@ -1,0 +1,5 @@
+reloadstall_actor_csv_header,reload,outcome,scrapes,actor_poll_pre_us,actor_poll_stage_us,actor_poll_max_us,phase_lines,phase_outcome,cohort_targets,remainder_targets,authoritative_remainder_apply_us,phase_total_us
+reloadstall_actor_csv,1,complete,3,6597,5794,44773,0,absent,absent,absent,absent,absent
+reloadstall_actor_csv,2,complete,3,6046,6188,48983,0,absent,absent,absent,absent,absent
+reloadstall_actor_csv,3,complete,3,6359,5575,37770,0,absent,absent,absent,absent,absent
+reloadstall_actor_csv,4,complete,3,6845,5145,49266,0,absent,absent,absent,absent,absent

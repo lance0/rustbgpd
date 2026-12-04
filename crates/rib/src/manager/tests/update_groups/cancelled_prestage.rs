@@ -80,6 +80,7 @@ async fn abandoned_optional_walk_retires_while_updates_and_a_cold_join_progress(
         if phase == "inventory" {
             // A discard arriving before the next cancellation poll uses the same owner.
             manager.handle_update(RibUpdate::DiscardPreparedExportPolicyDestination {
+                prepared_batch: None,
                 peer: peers[0],
                 export_policy: Some(policy.clone()),
             });
@@ -214,6 +215,7 @@ async fn queued_cohort_observes_prepare_timeout_before_its_first_staging_turn() 
         manager.rx = rx;
         let (reply, applied) = oneshot::channel();
         tx.try_send(RibUpdate::ReplacePeerExportPolicies {
+            preparation: None,
             replacements: batch_replacements(&peers, &policy),
             reply,
         })

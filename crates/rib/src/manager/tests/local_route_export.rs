@@ -48,7 +48,7 @@ fn peer_up_with(
 ) -> mpsc::Receiver<OutboundRouteUpdate> {
     let (outbound_tx, outbound_rx) = mpsc::channel(capacity);
     let add_path_send_families = if add_path_send_max > 0 {
-        sendable_families.clone()
+        add_path_limits(sendable_families.clone(), add_path_send_max)
     } else {
         vec![]
     };
@@ -782,6 +782,7 @@ fn export_policy_replaced_mid_walk_invalidates_the_resumed_walk() {
     let (mut manager, _receivers, first) = walk_started();
     let (reply, mut rx) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: PeerId::from_addr(v4(2)),
         export_policy: Some(deny_prefixes_chain(&[v4_prefix()])),
         reply,
@@ -1901,7 +1902,7 @@ fn deferred_unicast_peer(
         per_client_best: per_client,
         interpret_rfc1997: true,
         add_path_send_families: if add_path {
-            deferred_unicast_families()
+            add_path_limits(deferred_unicast_families(), 4)
         } else {
             vec![]
         },
@@ -2876,6 +2877,7 @@ fn tagged_aggregate_keeps_deferral_exemption_after_export_policy_removes_blackho
         let policy = PolicyChain::from_named(policy.policies);
         let (reply, mut response) = oneshot::channel();
         manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+            expected_registration: None,
             peer: target,
             export_policy: Some(policy),
             reply,
@@ -3281,18 +3283,22 @@ fn peer_group_changed_mid_walk_invalidates_the_resumed_walk() {
     assert_walk_invalidated(&mut manager, &first);
 }
 
-/// A larger effective Add-Path send limit for a listed peer changes which
-/// paths it is sent, so it invalidates the walk. Red proof: not advancing
-/// the export-settings generation on an effective `PeerAddPathLimits`
-/// change fails this test.
+/// A listed Add-Path peer's withheld family becoming sendable, with its own
+/// send limit, changes what that peer is sent, so it invalidates the walk.
+/// An Add-Path peer is in no update group, so no regroup moves the walk's
+/// version. The unlock advances the export-settings generation.
 #[test]
-fn add_path_send_limit_changed_mid_walk_invalidates_the_resumed_walk() {
+fn add_path_family_unlocked_mid_walk_invalidates_the_resumed_walk() {
     let (mut manager, _receivers, first) = walk_started_with(1, |_| {});
-    manager.handle_update(RibUpdate::PeerAddPathLimits {
-        peer: PeerId::from_addr(v4(2)),
+    let peer = PeerId::from_addr(v4(2));
+    let family = (Afi::Ipv6, Safi::Unicast);
+    manager.handle_update(RibUpdate::PeerFamilySendable {
+        peer,
         session_id: 0,
-        limits: vec![((Afi::Ipv4, Safi::Unicast), 2)],
+        family,
+        add_path_send_limit: Some(2),
     });
+    assert_eq!(manager.peer_add_path_send_limits[&peer][&family], 2);
     assert_walk_invalidated(&mut manager, &first);
 }
 
@@ -4312,6 +4318,7 @@ fn regrouped_member_reads_back_its_baseline_row_during_the_hold() {
     let before = manager.grouped_member_of(observer).unwrap();
     let (reply, mut response) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: observer,
         export_policy: deferred_unicast_policy(false, true),
         reply,

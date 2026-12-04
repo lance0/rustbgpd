@@ -67,7 +67,6 @@ async fn registration(
 ) -> Result<(Writer, Vec<RibUpdate>)> {
     let expected_peer = PeerId::from_ipv4(ip);
     let mut registration = Vec::new();
-    let mut writer = None;
     let mut has_encoder = false;
     let mut has_rs_context = false;
     while let Some(event) = events.recv().await {
@@ -105,10 +104,7 @@ async fn registration(
                 add_path_send_families,
                 ..
             } => {
-                ensure!(
-                    has_encoder && has_rs_context && writer.is_none(),
-                    "invalid registration order"
-                );
+                ensure!(has_encoder && has_rs_context, "invalid registration order");
                 ensure!(
                     *peer == expected_peer
                         && *session_id == id
@@ -121,17 +117,9 @@ async fn registration(
                         && add_path_send_families.is_empty(),
                     "unexpected registration for {ip}"
                 );
-                writer = Some(outbound_tx.clone());
-            }
-            RibUpdate::PeerAddPathLimits {
-                peer, session_id, ..
-            } => {
-                ensure!(
-                    *peer == expected_peer && *session_id == id,
-                    "unexpected final registration owner"
-                );
+                let writer = outbound_tx.clone();
                 registration.push(event);
-                return Ok((writer.context("registry omitted PeerUp")?, registration));
+                return Ok((writer, registration));
             }
             RibUpdate::PeerDown { .. } | RibUpdate::PeerGracefulRestart { .. } => {
                 bail!("{ip} lost its session before registration");

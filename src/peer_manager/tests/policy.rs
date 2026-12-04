@@ -1631,7 +1631,10 @@ async fn owned_policy_failure_diagnostic_never_carries_rib_secret_text() {
         };
         reply
             .send(Ok(vec![
-                rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored { peer },
+                rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                    original_matched: false,
+                    peer,
+                },
             ]))
             .unwrap();
     };

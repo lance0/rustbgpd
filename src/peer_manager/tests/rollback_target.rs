@@ -1,0 +1,238 @@
+use super::*;
+
+fn context() -> PolicySnapshotContext {
+    PolicySnapshotContext {
+        forward: LazyRibBudget::default(),
+        rollback: LazyRibBudget::default(),
+        clean_state_window: CleanStateQueryWindow::default(),
+        down_imports: BTreeMap::new(),
+        settled_imports: Vec::new(),
+        carried_exports: Vec::new(),
+        operator_reads: OperatorReadAdmission::Served,
+        install: rustbgpd_transport::ImportPolicyInstall::Change,
+        reset_sessions: Vec::new(),
+    }
+}
+
+impl PeerManager {
+    /// Compensate a successful forward walk's actual priors after the client
+    /// independently observed its candidate chain. No induced failure.
+    pub(in crate::peer_manager) async fn compensate_after_client_observation(
+        &mut self,
+        targets: Vec<ResolvedPeerPolicy>,
+        observe: impl Future<Output = ()>,
+    ) {
+        let mut context = context();
+        assert!(self.begin_owned_walk());
+        self.preflight_import_transitions(
+            &targets,
+            &mut context.forward,
+            context.operator_reads,
+            Some(&mut context.down_imports),
+        )
+        .await
+        .unwrap_or_else(|error| {
+            panic!(
+                "the forward import changes did not qualify: {}",
+                error.message
+            )
+        });
+        let captured = self
+            .apply_resolved_policy_snapshot_authoritatively(targets, &mut context, true, &mut 0)
+            .await
+            .expect("the forward walk succeeds");
+        observe.await;
+        self.restore_resolved_policies(captured, &mut context, true)
+            .await
+            .unwrap_or_else(|error| panic!("restore failed: {error}"));
+        self.end_owned_walk();
+    }
+
+    pub(in crate::peer_manager) async fn settle_test_handoff(
+        &mut self,
+        key: PeerKey,
+        old: PolicyChain,
+        handoff: impl AsyncFnOnce(&mut PeerManager),
+        exact: bool,
+    ) {
+        let peer = self.rib_peer_of(&key);
+        assert_ne!(peer, PeerId::UNASSIGNED);
+        let mut context = context();
+        assert!(self.begin_owned_walk());
+        let mut plan = None;
+        self.update_runtime_policies_for_peer_key(
+            key.clone(),
+            Some(old.clone()),
+            Some(old),
+            RefreshFailureHandling::BestEffortRestorePrior {
+                pending_refresh: false,
+            },
+            rustbgpd_transport::ImportPolicyInstall::Restore,
+            Some((0, &mut plan)),
+            Some(&mut context.clean_state_window),
+            None,
+            context.operator_reads,
+            None,
+            None,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("session did not acknowledge OLD: {error}"));
+        let plan = plan.unwrap();
+        let work = self
+            .register_policy_rollback_rib(std::slice::from_ref(&plan), &mut context)
+            .await
+            .unwrap()
+            .unwrap();
+        handoff(self).await;
+        assert_ne!(plan.session_id, self.peers[&key].session_id());
+        assert_eq!(self.rib_peer_of(&key), peer);
+        assert_eq!(
+            work.task.await.unwrap().unwrap(),
+            [PeerExportPolicyRestoreReceipt::NotFound { peer }]
+        );
+        let mut code = None;
+        let mut expected_refresh = false;
+        assert_eq!(
+            self.finish_policy_rollback_refresh(&plan, &mut expected_refresh, None, &mut context)
+                .await,
+            !exact
+        );
+        let mut expected_export = false;
+        self.finish_policy_rollback_rib_success(
+            &plan,
+            false,
+            &mut context.carried_exports,
+            &mut expected_export,
+            &mut code,
+            &mut Vec::new(),
+        );
+        assert_eq!(
+            code,
+            (!exact).then_some(RuntimeConfigPolicyFailureCode::RollbackPeerGone)
+        );
+        assert_eq!(
+            (
+                self.peers[&key].pending_refresh,
+                self.peers[&key].pending_export_apply
+            ),
+            (!exact, !exact)
+        );
+        self.end_owned_walk();
+    }
+}
+
+#[test]
+fn open_publishing_during_the_owner_read_supplies_the_concrete_restore_target() {
+    let addr = "192.0.2.9".parse().unwrap();
+    let id = PeerId::from_addr(addr);
+    let slot = rustbgpd_transport::RibPeerSlot::resume_after_open(id, 65002);
+    assert_eq!(slot.current(addr), PeerId::UNASSIGNED);
+    let snapshot = freeze_rollback_target(
+        || {
+            slot.resolve(|| rustbgpd_rib::PeerEndpoint::new(addr, None), 65002);
+            Some(42)
+        },
+        &slot,
+        addr,
+    );
+    assert_eq!(snapshot, (Some(42), id));
+}
+
+/// Even an exact RIB reply and the same concrete neighbor handle do not
+/// transfer a primary's acknowledged policies to a different session.
+#[tokio::test]
+async fn same_rib_handle_does_not_credit_another_sessions_acknowledgement() {
+    use crate::peer_manager::tests::{make_config, test_peer_manager};
+    use rustbgpd_policy::{Policy, PolicyAction};
+    use rustbgpd_transport::{PeerHandle, SessionIdentity};
+    use tokio::sync::mpsc;
+
+    let mut mgr = test_peer_manager();
+    let (rib, rx) = mpsc::channel(32);
+    let manager = tokio::spawn(
+        rustbgpd_rib::RibManager::new(rx, mpsc::channel(1).1, None, None, mgr.metrics.clone())
+            .run(),
+    );
+    mgr.rib_tx = rib.clone();
+    let key = PeerKey::new("192.0.2.17".parse().unwrap(), None);
+    mgr.add_peer_with_admin_state(make_config(key.address, 65002), false, false)
+        .await
+        .unwrap();
+    let peer = mgr.rib_peer_of(&key);
+    assert_ne!(peer, PeerId::UNASSIGNED);
+    let old = PolicyChain::new(vec![Policy {
+        entries: Vec::new(),
+        default_action: PolicyAction::Permit,
+    }]);
+    mgr.settle_test_handoff(
+        key.clone(),
+        old,
+        async |mgr| {
+            // Turn over the handle, as distinct primary sessions can do, without
+            // starting either peer or opening a socket. This actor has never taken
+            // either restore command, nor was it constructed with the OLD chains.
+            let successor = mgr.allocate_session_id();
+            let handle = PeerHandle::spawn_with_identity(
+                mgr.peers[&key].transport_config.clone(),
+                mgr.metrics.clone(),
+                rib,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                SessionIdentity::primary(successor),
+            );
+            let (retiring, retired_id) = mgr.peers.replace_handle(&key, handle, successor).unwrap();
+            assert_ne!(successor, retired_id);
+            retiring.shutdown().await.unwrap().unwrap();
+        },
+        false,
+    )
+    .await;
+    manager.abort();
+}
+
+#[tokio::test]
+async fn disabled_notification_replacement_requires_both_restored_chains() {
+    use crate::peer_manager::tests::{make_config, test_peer_manager};
+    use rustbgpd_policy::{Policy, PolicyAction};
+    use tokio::sync::mpsc;
+    for (change_import, change_export) in [(false, false), (true, false), (false, true)] {
+        let mut mgr = test_peer_manager();
+        let (rib, rx) = mpsc::channel(32);
+        let rib_task = tokio::spawn(
+            rustbgpd_rib::RibManager::new(rx, mpsc::channel(1).1, None, None, mgr.metrics.clone())
+                .run(),
+        );
+        mgr.rib_tx = rib;
+        let key = PeerKey::new("192.0.2.17".parse().unwrap(), None);
+        mgr.add_peer_with_admin_state(make_config(key.address, 65002), false, false)
+            .await
+            .unwrap();
+        let old = PolicyChain::new(vec![Policy {
+            entries: Vec::new(),
+            default_action: PolicyAction::Permit,
+        }]);
+        mgr.settle_test_handoff(
+            key.clone(),
+            old,
+            async |mgr| {
+                let (handle, id, mut managed) = mgr.peers.remove(&key).unwrap().into_parts();
+                handle.shutdown().await.unwrap().unwrap();
+                if change_import {
+                    managed.import_policy = None;
+                }
+                if change_export {
+                    managed.export_policy = None;
+                }
+                mgr.finish_notification_replacement(&key, id, managed, None);
+            },
+            !change_import && !change_export,
+        )
+        .await;
+        rib_task.abort();
+    }
+}

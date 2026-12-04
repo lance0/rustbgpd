@@ -1,4 +1,7 @@
 use super::*;
+
+mod scoped_honor_identity;
+pub(in crate::peer_manager) mod scoped_honor_work;
 use rustbgpd_rib::PeerId;
 
 use std::collections::BTreeMap;
@@ -50,6 +53,9 @@ struct GenerationSessionCounters {
     /// 1-based state queries whose reply arrives only after the ordinary
     /// per-peer probe deadline.
     late_state_queries: Mutex<BTreeSet<u32>>,
+    /// Answer late the state query that follows this 1-based export-policy
+    /// install (0: none).
+    late_state_query_after_export: AtomicU32,
     export_owners: Mutex<Vec<PolicyOwners>>,
     stops: AtomicU32,
     starts: AtomicU32,
@@ -95,7 +101,11 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                     if let Some(owners) = policy.as_deref().and_then(PolicyOwners::observe) {
                         in_task.export_owners.lock().unwrap().push(owners);
                     }
-                    in_task.export_installs.fetch_add(1, Ordering::SeqCst);
+                    let installs = in_task.export_installs.fetch_add(1, Ordering::SeqCst) + 1;
+                    if installs == in_task.late_state_query_after_export.load(Ordering::SeqCst) {
+                        let next = in_task.state_queries.load(Ordering::SeqCst) + 1;
+                        in_task.late_state_queries.lock().unwrap().insert(next);
+                    }
                     *in_task.installed_export.lock().unwrap() = policy.as_deref().cloned();
                     if let Some(hook) = in_task.on_export_install.lock().unwrap().take() {
                         hook(policy.as_deref().cloned());
@@ -214,6 +224,7 @@ fn spawn_generation_rib(
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(256);
     let drainer = tokio::spawn(async move {
         while let Some(update) = rib_rx.recv().await {
+            scoped_honor_work::rib_message(&update);
             match update {
                 RibUpdate::ReplacePeerExportPolicy { reply, .. } => {
                     let _ = reply.send(Ok(()));
@@ -239,6 +250,7 @@ fn spawn_generation_rib(
                         .rev()
                         .map(
                             |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                original_matched: false,
                                 peer: replacement.peer,
                             },
                         )
@@ -278,6 +290,14 @@ impl GenerationHarness {
     /// As [`Self::new`], started inside a planned restart's window as the
     /// daemon starts: the startup neighbors are the restart's roster.
     fn new_at(config: &Config, restart_until: Option<std::time::Instant>) -> Self {
+        Self::with_sessions(config, restart_until, generation_session)
+    }
+
+    fn with_sessions(
+        config: &Config,
+        restart_until: Option<std::time::Instant>,
+        session: impl Fn(IpAddr) -> (PeerHandle, Arc<GenerationSessionCounters>),
+    ) -> Self {
         let (_tx, rx) = mpsc::channel(16);
         let (rib_tx, rib) = spawn_generation_rib(false);
         let mgr = PeerManager::new_with_config(
@@ -301,16 +321,23 @@ impl GenerationHarness {
         };
         for resolved in config.resolved_neighbors().unwrap() {
             let addr = resolved.transport_config.remote_addr.ip();
-            harness.install(&key(addr), resolved);
+            harness.install_session(&key(addr), resolved, session(addr));
         }
         harness
     }
 
     /// One fake Established session for `resolved`, keyed `peer_key`.
     fn install(&mut self, peer_key: &PeerKey, resolved: crate::config::ResolvedNeighbor) {
-        let addr = peer_key.address;
-        let (handle, session_counters) = generation_session(addr);
-        self.counters.insert(addr, session_counters);
+        self.install_session(peer_key, resolved, generation_session(peer_key.address));
+    }
+
+    fn install_session(
+        &mut self,
+        peer_key: &PeerKey,
+        resolved: crate::config::ResolvedNeighbor,
+        (handle, counters): (PeerHandle, Arc<GenerationSessionCounters>),
+    ) {
+        self.counters.insert(peer_key.address, counters);
         let session_id = self.mgr.next_session_id.max(1);
         let tcp_ao_protected = resolved.transport_config.tcp_ao.is_some();
         self.mgr.peers.insert(
@@ -1012,11 +1039,50 @@ async fn rollback_restores_mid_walk_registration(shape: &[(&str, &str)]) {
     rib.abort();
 }
 
+/// The exact-generation controls retry OLD work against the original RIB
+/// registration: use real registered writers rather than a peer-keyed mock ACK.
+async fn registered_generation(
+    prior: &Config,
+) -> (
+    GenerationHarness,
+    Vec<mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate>>,
+) {
+    let mut harness = GenerationHarness::new(prior);
+    harness.rib.abort();
+    let (tx, rx) = mpsc::channel(256);
+    harness.rib = tokio::spawn(
+        rustbgpd_rib::RibManager::new(
+            rx,
+            mpsc::channel(1).1,
+            None,
+            None,
+            harness.mgr.metrics.clone(),
+        )
+        .run(),
+    );
+    harness.mgr.rib_tx = tx;
+    let mut writers = Vec::new();
+    for (key, peer) in &harness.mgr.peers {
+        let (up, client) = generation_peer_up(
+            harness.mgr.rib_peer_of(key),
+            peer.session_id(),
+            peer.export_policy.clone(),
+        );
+        peer.handle()
+            .rib_registration_state()
+            .send_test_lifecycle(&harness.mgr.rib_tx, up)
+            .await
+            .unwrap();
+        writers.push(client);
+    }
+    (harness, writers)
+}
+
 #[tokio::test]
 async fn generated_filter_noop_keeps_pending_import_and_export_retry_work() {
     let fixture = generated_filter_fixture();
     let prior = fixture.load();
-    let mut harness = GenerationHarness::new(&prior);
+    let (mut harness, _clients) = registered_generation(&prior).await;
     let (rib_commands, relay) = record_generation_policy_commands(&mut harness);
     let stable: IpAddr = "127.1.0.4".parse().unwrap();
     let managed = harness.mgr.peers.get_mut(&key(stable)).unwrap();
@@ -1073,7 +1139,7 @@ async fn exact_equal_generation_retries_each_pending_direction() {
     {
         let fixture = generated_filter_fixture();
         let prior = fixture.load();
-        let mut harness = GenerationHarness::new(&prior);
+        let (mut harness, _clients) = registered_generation(&prior).await;
         let (rib_commands, relay) = record_generation_policy_commands(&mut harness);
         let stable: IpAddr = "127.1.0.4".parse().unwrap();
         let managed = harness.mgr.peers.get_mut(&key(stable)).unwrap();
@@ -2934,10 +3000,25 @@ async fn sighup_outer_failure_never_publishes_and_lost_publication_fences() {
     {
         let fixture = RsFixture::new();
         let accepted = Arc::new(AcceptedConfigSnapshot::load(&fixture.config_path, None).unwrap());
+        let mut working = accepted.config();
+        working
+            .peer_groups
+            .insert("retiring".into(), crate::config::PeerGroupConfig::default());
+        let mut manager = GenerationHarness::new(&working);
+        let mut events = manager.mgr.policy_events_tx.subscribe();
+        let deleted = Box::pin(crate::reload::scoped_honor::delete_once(
+            &mut working,
+            crate::policy_admin::CatalogKind::Group,
+            "retiring",
+            async |input| Box::pin(manager.mgr.sequential_catalog_delete(input)).await,
+        ))
+        .await
+        .unwrap();
         let authority = SighupAuthority {
-            runtime: accepted.config(),
+            runtime: working,
             desired: accepted,
             dialout_targets: Vec::new(),
+            deletions: vec![deleted],
             completion: SighupCompletion::Complete,
         };
         let (pm_tx, mut pm_rx) = mpsc::channel(1);
@@ -2964,11 +3045,42 @@ async fn sighup_outer_failure_never_publishes_and_lost_publication_fences() {
             ..SighupReloadTrace::default()
         }));
         let acknowledgements = tokio::spawn(async move {
-            let Some(InternalCommand::ReplaceConfigSnapshot { ack: Some(ack), .. }) =
-                internal_rx.recv().await
+            let Some(InternalCommand::ReplaceConfigSnapshot {
+                config,
+                deletions,
+                ack: Some(ack),
+            }) = internal_rx.recv().await
             else {
                 panic!("expected runtime snapshot adoption");
             };
+            assert!(
+                manager
+                    .mgr
+                    .current_config
+                    .peer_groups
+                    .contains_key("retiring")
+            );
+            assert!(matches!(
+                events.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
+            manager.mgr.adopt_sighup_catalog(*config, deletions);
+            let event = events.try_recv().unwrap();
+            assert_eq!(
+                (event.target.as_str(), event.affected_peer_count),
+                ("retiring", 0)
+            );
+            assert!(
+                !manager
+                    .mgr
+                    .current_config
+                    .peer_groups
+                    .contains_key("retiring")
+            );
+            assert!(matches!(
+                events.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
             ack.send(()).unwrap();
             let adopted = bridge_rx.recv().await.unwrap().into_adoption_reply();
             assert!(
@@ -2992,6 +3104,7 @@ async fn sighup_outer_failure_never_publishes_and_lost_publication_fences() {
                 );
                 drop(reply);
             }
+            manager.shutdown().await;
             pm_rx
         });
         let dialout = Arc::new(tokio::sync::Mutex::new(DialoutManager::new(
@@ -6274,6 +6387,7 @@ async fn failed_policy_snapshot_restores_the_conditional_install() {
                         .rev()
                         .map(
                             |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                original_matched: false,
                                 peer: replacement.peer,
                             },
                         )
@@ -6379,46 +6493,50 @@ fn condition_state(metrics: &BgpMetrics) -> Option<String> {
         .map(|label| label.value().to_string())
 }
 
+fn condition_route_update() -> RibUpdate {
+    let source = Ipv4Addr::new(10, 0, 0, 50);
+    RibUpdate::RoutesReceived {
+        peer: PeerId::from_addr(IpAddr::V4(source)),
+        session_id: 0,
+        announced: vec![rustbgpd_rib::Route {
+            prefix: rustbgpd_wire::Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+                Ipv4Addr::new(198, 51, 100, 0),
+                24,
+            )),
+            next_hop: IpAddr::V4(source),
+            link_local_next_hop: None,
+            next_hop_scope: None,
+            peer: PeerId::from_addr(IpAddr::V4(source)),
+            attributes: rustbgpd_rib::AttrSet::new(vec![rustbgpd_wire::PathAttribute::Origin(
+                rustbgpd_wire::Origin::Igp,
+            )]),
+            received_at: rustbgpd_rib::route::ReceivedAt::now(),
+            origin_type: rustbgpd_rib::RouteOrigin::Ebgp,
+            peer_router_id: source,
+            is_stale: false,
+            is_llgr_stale: false,
+            path_id: 0,
+            validation_state: rustbgpd_wire::RpkiValidation::NotFound,
+            aspa_state: rustbgpd_wire::AspaValidation::Unknown,
+            received_as_path: None,
+            aspa_context: rustbgpd_rib::route::AspaContextId::DEFAULT,
+        }],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    }
+}
+
 /// Feed `backup`'s condition route (198.51.100.0/24 from 10.0.0.50) into the
 /// real RIB and wait until `primary-up` observes it present.
 async fn inject_condition_route(harness: &GenerationHarness) {
-    let source = Ipv4Addr::new(10, 0, 0, 50);
     harness
         .mgr
         .rib_tx
-        .send(RibUpdate::RoutesReceived {
-            peer: PeerId::from_addr(IpAddr::V4(source)),
-            session_id: 0,
-            announced: vec![rustbgpd_rib::Route {
-                prefix: rustbgpd_wire::Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
-                    Ipv4Addr::new(198, 51, 100, 0),
-                    24,
-                )),
-                next_hop: IpAddr::V4(source),
-                link_local_next_hop: None,
-                next_hop_scope: None,
-                peer: PeerId::from_addr(IpAddr::V4(source)),
-                attributes: rustbgpd_rib::AttrSet::new(vec![rustbgpd_wire::PathAttribute::Origin(
-                    rustbgpd_wire::Origin::Igp,
-                )]),
-                received_at: rustbgpd_rib::route::ReceivedAt::now(),
-                origin_type: rustbgpd_rib::RouteOrigin::Ebgp,
-                peer_router_id: source,
-                is_stale: false,
-                is_llgr_stale: false,
-                path_id: 0,
-                validation_state: rustbgpd_wire::RpkiValidation::NotFound,
-                aspa_state: rustbgpd_wire::AspaValidation::Unknown,
-                received_as_path: None,
-                aspa_context: rustbgpd_rib::route::AspaContextId::DEFAULT,
-            }],
-            withdrawn: vec![],
-            flowspec_announced: vec![],
-            flowspec_withdrawn: vec![],
-            evpn_announced: vec![],
-            evpn_withdrawn: vec![],
-            validated_with: None,
-        })
+        .send(condition_route_update())
         .await
         .unwrap();
     let metrics = harness.mgr.metrics.clone();
@@ -7057,7 +7175,7 @@ async fn generation_retargets_a_peer_left_behind_by_an_honor_fan_out() {
 
     let partial = harness
         .mgr
-        .set_honor_blackhole(true)
+        .set_honor_blackhole(true, None)
         .await
         .expect_err("the dropped import reply leaves one peer behind");
     assert_eq!(partial.targeted, 2);
@@ -7130,7 +7248,7 @@ async fn honor_fan_out_names_and_generation_heals_a_peer_owing_route_refresh() {
 
         let partial = harness
             .mgr
-            .set_honor_graceful_shutdown(true)
+            .set_honor_graceful_shutdown(true, None)
             .await
             .expect_err("a peer owing its Route Refresh is left behind");
         assert_eq!(
@@ -7196,7 +7314,7 @@ async fn reverting_a_timed_out_import_update_resends_the_prior_chain() {
 
     let partial = harness
         .mgr
-        .set_honor_blackhole(true)
+        .set_honor_blackhole(true, None)
         .await
         .expect_err("the timed-out import update leaves the peer behind");
     assert_eq!(partial.failed.len(), 1);
@@ -7222,7 +7340,7 @@ async fn reverting_a_timed_out_import_update_resends_the_prior_chain() {
 
     harness
         .mgr
-        .set_honor_blackhole(false)
+        .set_honor_blackhole(false, None)
         .await
         .expect("the revert reaches the peer");
     assert_eq!(installs(&harness), 2, "the revert resends the prior chain");
@@ -7413,7 +7531,7 @@ async fn honor_redrive_retargets_only_the_peer_left_behind() {
 
     let partial = harness
         .mgr
-        .set_honor_blackhole(true)
+        .set_honor_blackhole(true, None)
         .await
         .expect_err("the dropped import reply leaves one peer behind");
     assert_eq!(failed_peers(&partial), vec![key(stale)]);
@@ -7425,7 +7543,7 @@ async fn honor_redrive_retargets_only_the_peer_left_behind() {
 
     let again = harness
         .mgr
-        .set_honor_blackhole(true)
+        .set_honor_blackhole(true, None)
         .await
         .expect_err("a re-drive that fails again names the peer again");
     assert_eq!(failed_peers(&again), vec![key(stale)]);
@@ -7433,7 +7551,7 @@ async fn honor_redrive_retargets_only_the_peer_left_behind() {
 
     harness
         .mgr
-        .set_honor_blackhole(true)
+        .set_honor_blackhole(true, None)
         .await
         .expect("the re-drive heals the peer once its session answers");
     assert_eq!(harness.mgr.peers[&key(stale)].import_policy, honored);
@@ -7456,7 +7574,7 @@ async fn honor_redrive_retargets_only_the_peer_left_behind() {
     let stale_installs = harness.counters[&stale]
         .import_installs
         .load(Ordering::SeqCst);
-    harness.mgr.set_honor_blackhole(true).await.unwrap();
+    harness.mgr.set_honor_blackhole(true, None).await.unwrap();
     assert_eq!(
         harness.counters[&stale]
             .import_installs
@@ -7482,7 +7600,7 @@ async fn honor_redrive_after_the_peer_is_deleted_or_reconfigured_is_clean() {
             .store(1, Ordering::SeqCst);
         harness
             .mgr
-            .set_honor_graceful_shutdown(true)
+            .set_honor_graceful_shutdown(true, None)
             .await
             .expect_err("the dropped import reply leaves one peer behind");
 
@@ -7508,7 +7626,7 @@ async fn honor_redrive_after_the_peer_is_deleted_or_reconfigured_is_clean() {
 
         harness
             .mgr
-            .set_honor_graceful_shutdown(true)
+            .set_honor_graceful_shutdown(true, None)
             .await
             .unwrap_or_else(|partial| panic!("deleted={deleted}: {partial}"));
         assert_eq!(
@@ -7538,7 +7656,7 @@ async fn honor_redrive_delivers_an_owed_route_refresh() {
         .store(1, Ordering::SeqCst);
     let partial = harness
         .mgr
-        .set_honor_graceful_shutdown(true)
+        .set_honor_graceful_shutdown(true, None)
         .await
         .expect_err("a lost state query leaves the refresh owed");
     assert_eq!(partial.failed.len(), 1);
@@ -7556,7 +7674,7 @@ async fn honor_redrive_delivers_an_owed_route_refresh() {
         .store(0, Ordering::SeqCst);
     harness
         .mgr
-        .set_honor_graceful_shutdown(true)
+        .set_honor_graceful_shutdown(true, None)
         .await
         .expect("the re-drive delivers the owed refresh");
     assert!(!harness.mgr.peers[&key(owed)].pending_refresh);
@@ -7576,14 +7694,13 @@ async fn honor_redrive_delivers_an_owed_route_refresh() {
     harness.shutdown().await;
 }
 
-/// A re-drive selects a peer whose chains match but whose RIB export apply
-/// is still pending. When its state query goes unanswered the apply stays
-/// deferred, so the fan-out must name the peer instead of reporting success
-/// and letting the reload clear its retry.
+/// The honor re-drive can finish an owed export on the registered RIB peer
+/// without a state reply. It must issue the replacement, not just drop the flag.
 #[tokio::test]
-async fn honor_redrive_names_a_peer_still_owing_its_export_apply() {
+async fn honor_redrive_settles_owed_export_on_real_rib_ok_after_a_missed_probe() {
     let prior = export_knob_group_config(2);
-    let mut harness = GenerationHarness::new(&prior);
+    let (mut harness, _clients) = registered_generation(&prior).await;
+    let (commands, recorder) = record_generation_policy_commands(&mut harness);
     let owed: IpAddr = "10.0.1.1".parse().unwrap();
     harness
         .mgr
@@ -7596,23 +7713,18 @@ async fn honor_redrive_names_a_peer_still_owing_its_export_apply() {
         .store(1, Ordering::SeqCst);
 
     let enabled = harness.mgr.current_config.global.honor_blackhole;
-    let partial = harness
+    harness
         .mgr
-        .set_honor_blackhole(enabled)
+        .set_honor_blackhole(enabled, None)
         .await
-        .expect_err("a deferred export apply keeps the peer behind");
-    assert_eq!(
-        partial
-            .failed
-            .iter()
-            .map(|(peer, reason)| (peer.clone(), reason.as_str()))
-            .collect::<Vec<_>>(),
-        vec![(key(owed), "export apply owed")],
-    );
+        .expect("the RIB actually replaced the registered peer's export policy");
+    assert_eq!(*commands.lock().unwrap(), vec![("replace", vec![owed])]);
     let managed = &harness.mgr.peers[&key(owed)];
-    assert!(managed.pending_export_apply);
+    assert!(!managed.pending_export_apply);
+    assert!(!managed.pending_refresh);
     assert!(!managed.policy_known_down);
     harness.shutdown().await;
+    recorder.abort();
 }
 
 /// A generation keeps a member's installed RPOL chains when only unused
@@ -7662,7 +7774,7 @@ async fn honor_redrive_keeps_chains_the_generation_retained() {
     let enabled = harness.mgr.current_config.global.honor_blackhole;
     harness
         .mgr
-        .set_honor_blackhole(enabled)
+        .set_honor_blackhole(enabled, None)
         .await
         .expect("nothing is behind");
     assert_eq!(counts(&harness), before);
@@ -8392,4 +8504,6 @@ async fn commit_keeps_the_crash_replacement_held_until_bfd_up() {
     );
 }
 
+mod dataset_export_marker;
 mod native_batches;
+mod scoped_honor_isolation;

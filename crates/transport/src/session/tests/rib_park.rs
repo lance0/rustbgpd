@@ -438,7 +438,9 @@ async fn rib_park_repeated_waits_keep_the_read_buffer_capped() {
         // Admit only the held UPDATE: the wait ends and the next buffered
         // UPDATE parks again at once, starting a new wait.
         rib_rx.try_recv().unwrap();
-        let reserved = inbound::poll_rib_reserve(&mut session.rib_reserve).await;
+        let reserved =
+            inbound::poll_rib_reserve(&mut session.rib_reserve, session.rib_backlog.front_mut())
+                .await;
         session.advance_rib_backlog(reserved).await;
         assert_eq!(session.rib_backlog.len(), 1, "parked again");
     }
@@ -493,7 +495,8 @@ async fn rib_park_budget_resets_on_processed_peer_input() {
     assert_eq!(session.rib_backlog.len(), 2);
     assert!(hold_expiry(&mut session).await);
     rib_rx.try_recv().unwrap();
-    let reserved = inbound::poll_rib_reserve(&mut session.rib_reserve).await;
+    let reserved =
+        inbound::poll_rib_reserve(&mut session.rib_reserve, session.rib_backlog.front_mut()).await;
     session.advance_rib_backlog(reserved).await;
     assert_eq!(session.rib_backlog.len(), 1, "only the head was admitted");
     assert_eq!(session.parked_hold_renewals, 1, "the wait goes on");
@@ -845,7 +848,7 @@ async fn rib_park_shutdown_sends_cease_then_delivers_in_order() {
 }
 
 /// Poll through the ready command arm until the actor is waiting again.
-async fn poll_parked_commands(session: &mut PeerSession) {
+pub(super) async fn poll_parked_commands(session: &mut PeerSession) {
     let mut run = std::pin::pin!(session.run());
     let result = std::future::poll_fn(|cx| {
         std::task::Poll::Ready(std::future::Future::poll(run.as_mut(), cx))
@@ -1762,7 +1765,8 @@ async fn rib_park_drops_held_messages_when_the_rib_closes() {
     session.send_to_rib(placeholder_routes_received()).unwrap();
     assert_eq!(session.rib_backlog.len(), 2);
     drop(rib_rx);
-    let reserved = inbound::poll_rib_reserve(&mut session.rib_reserve).await;
+    let reserved =
+        inbound::poll_rib_reserve(&mut session.rib_reserve, session.rib_backlog.front_mut()).await;
     assert!(reserved.is_err(), "the reservation sees the closed channel");
     session.advance_rib_backlog(reserved).await;
     assert!(session.rib_backlog.is_empty(), "held messages dropped");

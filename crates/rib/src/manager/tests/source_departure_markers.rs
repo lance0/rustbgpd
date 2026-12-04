@@ -400,6 +400,7 @@ async fn a_general_mutation_waits_for_departure_without_blocking_independent_pri
     let (reply, mut mutation) = oneshot::channel();
     general
         .try_send(RibUpdate::ReplacePeerExportPolicies {
+            preparation: None,
             replacements: vec![],
             reply,
         })

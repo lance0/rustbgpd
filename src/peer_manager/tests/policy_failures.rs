@@ -404,7 +404,7 @@ async fn honor_graceful_shutdown_hot_apply_targets_ebgp_only() {
         false,
     );
 
-    let result = mgr.set_honor_graceful_shutdown(true).await;
+    let result = mgr.set_honor_graceful_shutdown(true, None).await;
     assert!(result.is_ok(), "hot-apply must succeed: {result:?}");
     assert!(mgr.current_config.global.honor_graceful_shutdown);
     assert_eq!(

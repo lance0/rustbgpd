@@ -40,6 +40,7 @@ fn replacements(tag: u32) -> Vec<PeerExportPolicyReplacement> {
     [receiver(1), receiver(2)]
         .into_iter()
         .map(|peer| PeerExportPolicyReplacement {
+            original_registration: None,
             peer,
             export_policy: Some(community_chain(tag)),
         })
@@ -182,7 +183,10 @@ fn assert_tag(manager: &RibManager, peer: PeerId, prefix: Prefix, tag: u32) {
 }
 
 fn restored(peer: PeerId) -> PeerExportPolicyRestoreReceipt {
-    PeerExportPolicyRestoreReceipt::Restored { peer }
+    PeerExportPolicyRestoreReceipt::Restored {
+        original_matched: false,
+        peer,
+    }
 }
 
 #[tokio::test]
@@ -308,6 +312,7 @@ async fn rpki_refresh_behind_accepted_reload_revalidates_a_staged_prefix() {
         [receiver(1), receiver(2)]
             .into_iter()
             .map(|peer| PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(chain.clone()),
             })
@@ -367,6 +372,7 @@ async fn mutable_dataset_destination_uses_current_denials_on_the_synchronous_pat
         [receiver(1), receiver(2)]
             .into_iter()
             .map(|peer| PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(chain.clone()),
             })
