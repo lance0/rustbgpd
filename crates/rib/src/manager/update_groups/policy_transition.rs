@@ -150,9 +150,27 @@ pub(in crate::manager) struct PrestagedTransitionInventory {
     pub(in crate::manager) probe: Option<crate::manager::distribution::PrestagedTransitionProbe>,
     /// Keys failing a drift check as of their last visit.
     failed: ShardedMap<(Prefix, u32), &'static str>,
+    /// The keys of `failed` whose term is [`RS_CONTROL_CHANGED`], so the
+    /// fenced re-check finds the preferred cause without a scan.
+    rs_control_failed: ShardedMap<(Prefix, u32), ()>,
 }
 
 impl PrestagedTransitionInventory {
+    fn fail(&mut self, key: (Prefix, u32), term: &'static str) {
+        let prior = self.failed.insert(key, term);
+        if term == RS_CONTROL_CHANGED {
+            self.rs_control_failed.insert(key, ());
+        } else if prior == Some(RS_CONTROL_CHANGED) {
+            self.rs_control_failed.remove(&key);
+        }
+    }
+
+    fn clear_failure(&mut self, key: (Prefix, u32)) {
+        if self.failed.remove(&key) == Some(RS_CONTROL_CHANGED) {
+            self.rs_control_failed.remove(&key);
+        }
+    }
+
     fn original_position(&self, slot: u32, key: (Prefix, u32)) -> Option<usize> {
         let slot = slot as usize;
         let block = self.blocks.get(slot / 64)?;
@@ -272,6 +290,7 @@ impl OptionalInventoryRetirement {
             classes,
             probe,
             failed,
+            rs_control_failed,
         } = inventory;
         if !retire_inventory_vec(announce, budget)
             || !retire_inventory_vec(next_hop_override, budget)
@@ -293,7 +312,7 @@ impl OptionalInventoryRetirement {
             *budget -= 1;
             *probe = None;
         }
-        if !retire_plain_shards(failed, budget) {
+        if !retire_plain_shards(failed, budget) || !retire_plain_shards(rs_control_failed, budget) {
             return false;
         }
         for log in self.logs.iter_mut().flatten() {
@@ -635,6 +654,7 @@ impl RibManager {
             classes: Box::default(),
             probe: None,
             failed: ShardedMap::default(),
+            rs_control_failed: ShardedMap::default(),
         });
     }
 
@@ -705,9 +725,7 @@ impl RibManager {
                 continue;
             }
             match inventory_entry(old, new, route, &prestaged.rs_asns, &mut prestaged.classes) {
-                Err(term) => {
-                    prestaged.failed.insert(key, term);
-                }
+                Err(term) => prestaged.fail(key, term),
                 Ok(InventoryEntry::Unchanged) => {}
                 Ok(InventoryEntry::Changed { next_hop, rule }) => {
                     if prestaged.announce.capacity() == 0 {
@@ -866,12 +884,10 @@ impl RibManager {
                 .copied()
                 .unwrap_or_else(|| new.table.handle(&key.0, key.1));
             let position = slot.and_then(|slot| prestaged.original_position(slot, key));
-            prestaged.failed.remove(&key);
+            prestaged.clear_failure(key);
             if let Some(route) = new.table.get(&key.0, key.1) {
                 match inventory_entry(old, new, route, &prestaged.rs_asns, &mut prestaged.classes) {
-                    Err(term) => {
-                        prestaged.failed.insert(key, term);
-                    }
+                    Err(term) => prestaged.fail(key, term),
                     Ok(InventoryEntry::Unchanged) => {}
                     Ok(InventoryEntry::Changed { next_hop, rule }) => {
                         if let Some(index) = position {
@@ -960,11 +976,18 @@ impl RibManager {
         // Prefer the dedicated cause: any changed source control set blocks
         // the shared delta whatever else drifted.
         let failed = prestaged
-            .failed
-            .iter()
-            .find(|(_, term)| **term == RS_CONTROL_CHANGED)
-            .or_else(|| prestaged.failed.iter().next());
-        if let Some((&key, &term)) = failed {
+            .rs_control_failed
+            .keys()
+            .next()
+            .map(|&key| (key, RS_CONTROL_CHANGED))
+            .or_else(|| {
+                prestaged
+                    .failed
+                    .iter()
+                    .next()
+                    .map(|(&key, &term)| (key, term))
+            });
+        if let Some((key, term)) = failed {
             inventory_degraded(source, destination, Some(key), term);
             inventory.retire_with(&mut |force| self.replacement_checkpoint(force));
             return PrestagedInventoryOutcome::Degraded(degraded_cause(term));
@@ -1046,7 +1069,12 @@ impl RibManager {
         };
         // As in retire_plain_shards, these maps have no entry destructors.
         // Draining a sparse proof would visit its buckets inside the fence.
-        drop((logs, prestaged.failed, prestaged.blocks));
+        drop((
+            logs,
+            prestaged.failed,
+            prestaged.rs_control_failed,
+            prestaged.blocks,
+        ));
         prestaged
             .classes
             .retire_with(&mut || self.replacement_checkpoint(false));
@@ -1994,6 +2022,76 @@ mod growth_tests {
             .peer_rs_control
             .insert(PeerId::from_addr(Ipv4Addr::LOCALHOST.into()), 65_000);
         manager
+    }
+
+    /// The fenced re-check reports the dedicated cause whenever any key
+    /// fails with a changed source control set, however many other keys
+    /// failed first, and the first other failure otherwise; a re-checked
+    /// key that no longer fails drops out of both.
+    #[test]
+    fn prestaged_recheck_prefers_the_rs_control_cause() {
+        let degraded = |rs_control: bool, cleared: bool| {
+            let mut manager = inventory_manager();
+            let route = |index: u32, peer: u8| {
+                make_route_with_lp(
+                    Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000 + index), 32),
+                    Ipv4Addr::new(192, 0, 2, peer),
+                    100,
+                )
+            };
+            // Source flips.
+            for index in 0..256 {
+                manager
+                    .group_ribs
+                    .get_mut(&1)
+                    .unwrap()
+                    .table
+                    .insert(route(index, 1));
+                manager
+                    .group_ribs
+                    .get_mut(&2)
+                    .unwrap()
+                    .table
+                    .insert(route(index, 2));
+            }
+            let changed = (
+                Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0100), 32)),
+                0,
+            );
+            if rs_control {
+                // `0:65000` in the old generation only.
+                let mut tagged = route(256, 1);
+                let mut attrs = tagged.attributes.to_vec();
+                attrs.push(PathAttribute::Communities(vec![65_000]));
+                tagged.attributes = crate::attr_set::AttrSet::new(attrs);
+                manager.group_ribs.get_mut(&1).unwrap().table.insert(tagged);
+                manager
+                    .group_ribs
+                    .get_mut(&2)
+                    .unwrap()
+                    .table
+                    .insert(route(256, 1));
+            }
+            manager.begin_prestaged_transition_inventory(1, 2);
+            while !manager.extend_prestaged_transition_inventory() {}
+            if cleared {
+                // Churn drops the old set after the walk: the logged key is
+                // re-checked at the fence and no longer fails.
+                let group = manager.group_ribs.get_mut(&1).unwrap();
+                group.table.insert(route(256, 1));
+                group.inventory_log.as_mut().unwrap().insert(changed, None);
+            }
+            match manager.take_prestaged_transition_inventory(1, 2, &[65_000]) {
+                PrestagedInventoryOutcome::Degraded(cause) => cause,
+                _ => panic!("the source flips degrade the inventory"),
+            }
+        };
+        assert_eq!(
+            degraded(false, false),
+            PacedFallbackCause::InventoryRejected
+        );
+        assert_eq!(degraded(true, false), PacedFallbackCause::RsControlChanged);
+        assert_eq!(degraded(true, true), PacedFallbackCause::InventoryRejected);
     }
 
     fn growth_inventory() -> RibManager {

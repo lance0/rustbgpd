@@ -39,6 +39,9 @@ pub(in crate::manager) struct RuleControl {
 pub(in crate::manager) struct RuleClasses {
     controls: Vec<RuleControl>,
     index: hashbrown::HashTable<u32>,
+    /// Control communities across every rule: each named target is one of
+    /// them, so this bounds the targets one RS ASN's rules can name.
+    communities: usize,
 }
 
 fn control_hash(communities: &[u32], large: &[LargeCommunity]) -> u64 {
@@ -80,6 +83,7 @@ impl RuleClasses {
         }) {
             return rule;
         }
+        self.communities += communities.len() + large.len();
         self.controls.push(RuleControl {
             communities: communities.into(),
             large: large.into(),
@@ -243,18 +247,23 @@ pub(in crate::manager) struct RuleVariantsBuilder {
 }
 
 impl RuleVariantsBuilder {
-    /// One empty variant per RS ASN: O(RS ASNs).
-    pub(in crate::manager) fn new(rules: usize, rs_asns: &[u32]) -> Self {
+    /// One empty variant per RS ASN: O(RS ASNs). Each target index is
+    /// reserved for every target the rules could name, so taking the
+    /// verdicts never grows and rehashes it.
+    pub(in crate::manager) fn new(classes: &RuleClasses, rs_asns: &[u32]) -> Self {
         let variants = rs_asns
             .iter()
             .map(|&rs_asn| {
-                let mut generic = Vec::with_capacity(rules + 1);
+                let mut generic = Vec::with_capacity(classes.len() + 1);
                 generic.push((false, 0));
                 VariantBuild {
                     variant: RuleVariant {
                         rs_asn,
                         generic,
-                        named: FastMap::default(),
+                        named: FastMap::with_capacity_and_hasher(
+                            classes.communities,
+                            FastState::default(),
+                        ),
                         generic_exclusion: Arc::default(),
                         announce: Arc::default(),
                         next_hop_override: Arc::default(),
@@ -304,12 +313,21 @@ impl RuleVariantsBuilder {
                 }
                 for (asn, exact) in verdicts.named() {
                     checkpoint();
+                    #[cfg(test)]
+                    let capacity = build.variant.named.capacity();
                     build
                         .variant
                         .named
                         .entry(asn)
                         .or_default()
                         .push((rule, exact));
+                    #[cfg(test)]
+                    if build.variant.named.capacity() != capacity {
+                        crate::manager::slice_timing::record_work(
+                            "rule_index_rehash",
+                            build.variant.named.len(),
+                        );
+                    }
                     if !exact.0 {
                         if exact.1 == verdict.1 {
                             build.shared.insert(rule);
@@ -509,13 +527,14 @@ impl RuleVariants {
         true
     }
 
+    /// Release row by row: the last owner of a variant's rows drops each
+    /// rewritten route between checkpoints, never the whole table at once.
     pub(in crate::manager) fn retire_with(&mut self, checkpoint: &mut impl FnMut()) {
+        use crate::manager::distribution::retire_arc_vec;
         for mut variant in self.variants.drain(..) {
-            checkpoint();
-            drop(std::mem::take(&mut variant.announce));
-            checkpoint();
-            drop(std::mem::take(&mut variant.next_hop_override));
-            drop(std::mem::take(&mut variant.rules));
+            retire_arc_vec(std::mem::take(&mut variant.announce), checkpoint);
+            retire_arc_vec(std::mem::take(&mut variant.next_hop_override), checkpoint);
+            retire_arc_vec(std::mem::take(&mut variant.rules), checkpoint);
             for (_, rules) in variant.named.drain() {
                 checkpoint();
                 drop(rules);
@@ -565,7 +584,7 @@ mod tests {
                 work.get("rs_control_scan").copied().unwrap_or(0)
             };
             let before = crate::manager::slice_timing::group_work();
-            let mut builder = RuleVariantsBuilder::new(classes.len(), &[RS]);
+            let mut builder = RuleVariantsBuilder::new(&classes, &[RS]);
             assert!(builder.take_verdicts(&classes, classes.len(), &mut || {}));
             scans(&crate::manager::slice_timing::group_work()) - scans(&before)
         };
@@ -605,7 +624,7 @@ mod tests {
             .collect();
         let next_hops = vec![None; announce.len()];
         let rules = vec![rule; announce.len()];
-        let mut builder = RuleVariantsBuilder::new(classes.len(), &[RS]);
+        let mut builder = RuleVariantsBuilder::new(&classes, &[RS]);
         assert!(builder.take_verdicts(&classes, classes.len(), &mut || {}));
         assert!(builder.extend(&announce, &next_hops, &rules, announce.len(), &mut || {}));
         let variants = builder.finish();
@@ -655,7 +674,7 @@ mod tests {
         // `RS:0:0` + `RS:1:65102`: announce to 65102 only.
         let only_to_two =
             classes.rule_for(true, (&[], &[large(0, 0), large(1, 65_102)]), &[RS], 16);
-        let mut builder = RuleVariantsBuilder::new(classes.len(), &[RS]);
+        let mut builder = RuleVariantsBuilder::new(&classes, &[RS]);
         assert!(builder.take_verdicts(&classes, classes.len(), &mut || {}));
         let variants = builder.finish();
         let member = |asn| plan(&variants, asn).0;

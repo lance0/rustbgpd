@@ -551,7 +551,7 @@ pub(in crate::manager) struct AlignedUnicastPayload {
 /// Consume this owner without racing a concurrent final owner. Only the
 /// owner that obtains the vector retires its elements; other owners keep
 /// their immutable payload intact.
-fn retire_arc_vec<T>(values: Arc<Vec<T>>, checkpoint: &mut impl FnMut()) {
+pub(in crate::manager) fn retire_arc_vec<T>(values: Arc<Vec<T>>, checkpoint: &mut impl FnMut()) {
     if let Some(mut values) = Arc::into_inner(values) {
         super::retire_vec(&mut values, checkpoint);
     } else {
@@ -1158,6 +1158,22 @@ struct PreparedRuleEnvelopes {
     private_permit: Option<tokio::sync::mpsc::OwnedPermit<OutboundRouteUpdate>>,
 }
 
+impl PreparedRuleEnvelopes {
+    /// Release the private rows, finished or still being rewritten, one
+    /// route per checkpoint.
+    fn retire_with(&mut self, checkpoint: &mut impl FnMut()) {
+        retire_arc_vec(std::mem::take(&mut self.private_announce), checkpoint);
+        retire_arc_vec(
+            std::mem::take(&mut self.private_next_hop_override),
+            checkpoint,
+        );
+        if let Some(build) = &mut self.private_build {
+            super::retire_vec(&mut build.announce, checkpoint);
+            super::retire_vec(&mut build.next_hop_override, checkpoint);
+        }
+    }
+}
+
 /// The payload a member's clean probe walks: the raw rows, then for an
 /// rs-control member of a ruled inventory its variant and private rows.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1522,6 +1538,53 @@ impl CleanPolicyTransitionPhase {
         }
         checkpoint(true);
     }
+
+    /// Release the rule tables an uncommitted ruled transition built: each
+    /// RS ASN's variant rows and each rs-control member's private rows,
+    /// finished or still being rewritten, a route per checkpoint.
+    fn retire_rule_rows(&mut self, checkpoint: &mut impl FnMut()) {
+        let (inventory, prepared, active_probe) = match self {
+            Self::ProbeAndPrepare {
+                inventory,
+                prepared,
+                active_probe,
+                probe_cache,
+                ..
+            } => {
+                // The cache shares the proven variants' rows: release its
+                // references first so the variants own the last ones.
+                if !inventory.variants.variants.is_empty() {
+                    probe_cache.retire_with(checkpoint);
+                }
+                (inventory, &mut prepared[..], active_probe.as_deref_mut())
+            }
+            Self::Validate {
+                inventory,
+                prepared,
+                ..
+            }
+            | Self::CommitMembers {
+                inventory,
+                prepared,
+                ..
+            } => (inventory, &mut prepared[..], None),
+            Self::BuildRuleVariants { builder, .. } => {
+                builder.retire_with(checkpoint);
+                return;
+            }
+            Self::Classify { .. } | Self::StageDestination { .. } | Self::BuildInventory { .. } => {
+                return;
+            }
+        };
+        let probe_rules = active_probe.and_then(|probe| probe.rules.as_deref_mut());
+        let member_rules = prepared
+            .iter_mut()
+            .filter_map(|member| member.rules.as_deref_mut());
+        for rules in probe_rules.into_iter().chain(member_rules) {
+            rules.retire_with(checkpoint);
+        }
+        inventory.variants.retire_with(checkpoint);
+    }
 }
 
 /// The phase after a sealed clean inventory: rule variants when a row
@@ -1550,7 +1613,7 @@ fn clean_inventory_ready(
     }
     checkpoint();
     let builder = Box::new(super::update_groups::RuleVariantsBuilder::new(
-        inventory.classes.len(),
+        &inventory.classes,
         rs_asns,
     ));
     CleanPolicyTransitionPhase::BuildRuleVariants {
@@ -1824,6 +1887,9 @@ impl PendingCleanPolicyTransition {
     ) -> Result<(), String> {
         manager.with_replacement_readiness_age(self.elapsed(), |manager| {
         if let Some(mut phase) = self.phase.take() {
+            phase.retire_rule_rows(&mut || {
+                manager.replacement_checkpoint_at("rs_rule_retirement", false);
+            });
             phase.retire_with(&mut |force| manager.replacement_checkpoint_at("retirement", force));
             drop(phase);
         }

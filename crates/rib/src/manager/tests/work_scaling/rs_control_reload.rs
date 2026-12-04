@@ -527,8 +527,10 @@ fn rs_control_reload_slices_private_rows() {
     );
 }
 
-/// Interning reserves its bound before the walk: 4,096 distinct control
-/// sets never grow and rehash the rule index inside a stride.
+/// Interning reserves its bound before the walk, and the verdict pass
+/// reserves each RS ASN's target index from the rules' control communities:
+/// 4,096 distinct control sets naming 4,096 distinct targets never grow and
+/// rehash either index inside a stride.
 #[test]
 fn rs_control_reload_rule_index_never_rehashes() {
     let before = slice_timing::group_work();
@@ -557,5 +559,77 @@ fn rs_control_reload_plans_member_rules_in_slices() {
             <= super::super::POLICY_TRANSITION_ROUTE_SLICE,
         "{:?}",
         reload.longest_unit
+    );
+}
+
+/// A writer failure after member 0's private rows and its RS ASN's variant
+/// are built releases both a route at a time: the fallback turn passes a
+/// rule-row retirement checkpoint per rewritten route, never dropping a
+/// table whole.
+#[test]
+fn rs_control_fallback_retires_rule_rows_a_route_at_a_time() {
+    use rustbgpd_telemetry::reason_labels::PacedFallbackCause;
+    const ROWS: usize = 4_096;
+    let (_tx, mut manager) = manager();
+    manager.paced_elapsed_for_test = Some(Duration::ZERO);
+    let old = super::super::update_groups::community_chain(OLD);
+    let new = super::super::update_groups::community_chain(NEW);
+    let mut receivers = members(&mut manager, 2, true, Some(&old));
+    let mut update = routes_from(external(), 0, 1, ROWS);
+    let RibUpdate::RoutesReceived { announced, .. } = &mut update else {
+        unreachable!()
+    };
+    for (row, route) in announced.iter_mut().enumerate() {
+        let (_, large_communities) = control(Tags::Prepend, row);
+        AttrSet::edit(&mut route.attributes, |attrs| {
+            attrs.push(PathAttribute::LargeCommunities(large_communities));
+        });
+    }
+    manager.handle_update(update);
+    drain_route_chunks(&mut manager);
+    // Member 1's writer is gone once member 0 is prepared.
+    drop(receivers.pop());
+    drain(&mut receivers);
+    manager.flush_poll_budget = Duration::ZERO;
+
+    let (reply, _response) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
+        replacements: [member(0), member(1)]
+            .into_iter()
+            .map(|peer| PeerExportPolicyReplacement {
+                original_registration: None,
+                peer,
+                export_policy: Some(new.clone()),
+            })
+            .collect(),
+        reply,
+    });
+    let mut fallback = None;
+    while let Some(pending) = manager.pending_clean_policy_transition.take() {
+        let mut cause = None;
+        let work = checkpoints_in(|| match manager.advance_clean_policy_transition(pending) {
+            CleanPolicyTransitionAdvance::Continue(next) => {
+                manager.pending_clean_policy_transition = Some(next);
+            }
+            CleanPolicyTransitionAdvance::Committed(_) => panic!("member 1 has no writer"),
+            CleanPolicyTransitionAdvance::Fallback(mut failed, fell_back) => {
+                cause = Some(fell_back);
+                failed
+                    .discard_uncommitted_transition(&mut manager)
+                    .expect("fallback cleanup succeeds");
+            }
+        });
+        if cause.is_some() {
+            fallback = Some((cause, work));
+        }
+    }
+    let (cause, work) = fallback.expect("the transition fell back");
+    assert_eq!(cause, Some(PacedFallbackCause::WriterUnavailable));
+    let retired = work.get("rs_rule_retirement").copied().unwrap_or(0);
+    eprintln!("fallback turn: {retired} rule-row retirement checkpoints");
+    assert!(
+        retired >= 2 * ROWS,
+        "{retired} checkpoints for {ROWS} variant and {ROWS} private rows: {work:?}"
     );
 }
