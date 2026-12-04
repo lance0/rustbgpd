@@ -380,15 +380,35 @@ pub(super) async fn run(
     }
 
     update_wait::bracket(ctx).await?;
+    update_wait::finish(ctx, probe).await;
+    // With every fleet reader stopped, no row can be decoded after this reading.
+    let writers = stop_readers(slots).await;
     fleet.quiet_since(settled, "after reload_a")?;
     let announced_end = fleet.announced_rows();
-    update_wait::finish(ctx, probe).await;
     println!(
         "changed_row_lifetime {{\"start_unix_us\":{start_unix_us},\"end_unix_us\":{},\"announced_end\":{announced_end}}}",
         wall_us()
     );
-    close_fleet(slots).await;
+    for writer in writers {
+        writer.abort();
+        let _ = writer.await;
+    }
     Ok(())
+}
+
+/// Stop and join every fleet reader. Returns the writers, still running.
+async fn stop_readers(
+    slots: Vec<Option<Stub>>,
+) -> Vec<tokio::task::JoinHandle<Result<(), String>>> {
+    for s in slots.iter().flatten() {
+        s.reader.abort();
+    }
+    let mut writers = Vec::new();
+    for s in slots.into_iter().flatten() {
+        let _ = s.reader.await;
+        writers.push(s.writer);
+    }
+    writers
 }
 
 #[cfg(test)]
@@ -759,6 +779,61 @@ mod tests {
         assert_eq!(f.round.load(Ordering::Relaxed), 0);
         assert!(f.quiet_since(5, "").is_err());
         assert_eq!(f.quiet_since(6, ""), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn no_fleet_reader_decodes_a_row_after_the_final_reading() {
+        let ctx = small_fleet(Arm::Same);
+        let f = ctx.pacing.as_ref().unwrap();
+        // Each reader keeps decoding a repeated row until it's stopped.
+        let slots = (0..2)
+            .map(|peer| {
+                let ctx = Arc::clone(&ctx);
+                Some(Stub {
+                    tx: mpsc::channel(1).0,
+                    reader: tokio::spawn(async move {
+                        let f = ctx.pacing.as_ref().unwrap();
+                        let mut at = 0;
+                        loop {
+                            at += 1;
+                            announce(f, peer, 2, false, COMMUNITY_GEN_A, 1_000, at);
+                            tokio::task::yield_now().await;
+                        }
+                    }),
+                    writer: tokio::spawn(std::future::pending()),
+                    refreshes: Arc::default(),
+                })
+            })
+            .collect();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            f.announced_rows() >= 2,
+            "both readers decode before they're stopped"
+        );
+        let writers = stop_readers(slots).await;
+        let reading = (f.announced_rows(), f.last_update());
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!((f.announced_rows(), f.last_update()), reading);
+        assert_eq!(writers.len(), 2);
+        assert!(writers.iter().all(|writer| !writer.is_finished()));
+        writers.iter().for_each(tokio::task::JoinHandle::abort);
+    }
+
+    #[test]
+    fn the_final_reading_follows_the_probes_and_stopped_readers() {
+        let source = include_str!("changed_row.rs");
+        let run = &source[source.find("pub(super) async fn run(").unwrap()..];
+        let run = &run[..run.find("\n}\n").unwrap()];
+        let at = |needle: &str| run.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        let stop = at("stop_readers(slots).await");
+        assert!(at("update_wait::finish(ctx, probe)") < stop);
+        assert!(stop < at("quiet_since(settled, \"after reload_a\")"));
+        assert!(stop < at("let announced_end"));
+        assert!(stop < at("writer.abort()"));
     }
 
     #[test]

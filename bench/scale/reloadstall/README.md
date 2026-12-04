@@ -826,9 +826,10 @@ reloadstall <n_peers> <total_prefixes> <daemon_port> <daemon_pid> \
   The harness counts every announced row that the fleet receivers decode,
   including repeats, but not the probe route or End-of-RIB. It records the
   count just before each SIGHUP, right after each window and at the end. The
-  count can't change between the windows or after the last one. Each `S`
-  reload must add exactly 279,879,600 rows, one full table for every
-  receiver. Any other total could mean that `S` replies also sent something.
+  end count is taken after the probes finish and every fleet reader has
+  stopped. The count can't change between the windows or after the last
+  one. Each `S` reload must add exactly 279,879,600 rows, one full table for
+  every receiver. Any other total could mean that `S` replies also sent something.
   Each `X` reload must add at least 279,879,600 rows, because every receiver
   needs the new table at least once. `X` has no exact total or upper limit,
   because the daemon may combine updates.
