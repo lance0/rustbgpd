@@ -335,21 +335,73 @@ pub(in crate::manager) enum PrestagedInventoryOutcome {
 /// destination key present in the source) prove equal key sets.
 fn clean_inventory_pair(old: &GroupRibOut, new: &GroupRibOut) -> bool {
     let clean = |group: &GroupRibOut| {
-        // Per-client-best groups are excluded from the ADR-0105 narrow
-        // fast path outright — its clean predicate (zero
-        // policy-filtered routes on both sides) contradicts the
-        // mitigation's reason to exist. Re-inclusion is demand-gated
-        // (ADR-0126 Decision 8).
+        // Per-client-best denials and runner-up substitutions have their own
+        // receiver-specific semantics (ADR-0126 Decision 8).
         !group.per_client_best
             && group.dirty_members.is_empty()
             && group.tombstones.is_empty()
             && group.vpn_tombstones.is_empty()
             && group.table.vpn_len() == 0
-            && group.policy_filtered.is_empty()
             && group.vpn_policy_denied.is_empty()
             && group.otc_blocked.is_empty()
     };
-    clean(old) && clean(new) && old.table.len() == new.table.len()
+    clean(old)
+        && clean(new)
+        && old.table.len() == new.table.len()
+        && stable_denials(old, new).is_ok()
+}
+
+/// A single-best group's denial has no advertised slot or inventory-log row.
+/// Compare the live identities and labels both before prestaging and again
+/// under the fence. Never walk a sparse table just because few denials remain.
+fn stable_denials(old: &GroupRibOut, new: &GroupRibOut) -> Result<(), &'static str> {
+    // One short proof per cohort. The other table is only probed by key.
+    // It counts ordered entries or hash buckets: 64 buckets hold 56 entries.
+    const SCAN_LIMIT: usize = 64;
+    let old = &old.policy_filtered;
+    let new = &new.policy_filtered;
+    if old.len() != new.len() {
+        return Err("denial count changed");
+    }
+    if old.is_empty() {
+        return Ok(());
+    }
+    let slots = |rows: &super::PolicyRows<_, _>| match rows {
+        super::PolicyRows::Ordered(rows) => rows.len(),
+        super::PolicyRows::Sharded(rows) => rows
+            .shards()
+            .iter()
+            .map(hashbrown::HashTable::num_buckets)
+            .sum(),
+    };
+    let (scan, lookup) = if slots(old) <= slots(new) {
+        (old, new)
+    } else {
+        (new, old)
+    };
+    if slots(scan) > SCAN_LIMIT {
+        return Err("denial proof exceeds scan limit");
+    }
+    for (prefix, paths) in scan.iter() {
+        // Single-best staging replaces each prefix's complete bucket with
+        // one fresh identity. PCB, which retains multiple paths, is excluded.
+        if paths.len() != 1 {
+            return Err("denial has multiple or missing identities");
+        }
+        if paths.capacity() > SCAN_LIMIT {
+            return Err("denial path bucket exceeds scan limit");
+        }
+        let (key, label) = paths.iter().next().expect("one denial identity");
+        #[cfg(test)]
+        super::super::slice_timing::record_work("clean_denial_identity_probes", 1);
+        if !lookup
+            .get(prefix)
+            .is_some_and(|other| other.len() == 1 && other.get(key) == Some(label))
+        {
+            return Err("denial identity or policy label differs");
+        }
+    }
+    Ok(())
 }
 
 impl RibManager {
@@ -982,16 +1034,83 @@ impl RibManager {
         self.replacement_checkpoint(true);
     }
 
-    /// Apply the inventory's pre-aggregated permit counts to one member after
-    /// its writer slot has been reserved. This preserves the existing grouped
-    /// split-horizon counter semantics without another full-table walk.
-    pub(in crate::manager) fn apply_clean_policy_transition_counters(
+    /// Say why the fenced inventory was refused. The actor loop counts the
+    /// handoff once, as `clean_transition/inventory_rejected`.
+    pub(in crate::manager) fn debug_refused_clean_inventory(
+        &self,
+        source: usize,
+        destination: usize,
+        history_target: Option<PeerId>,
+    ) {
+        tracing::debug!(
+            source,
+            destination,
+            ?history_target,
+            reason = if history_target.is_some() {
+                "target denial history differs"
+            } else {
+                self.group_ribs
+                    .get(&source)
+                    .zip(self.group_ribs.get(&destination))
+                    .map_or("group missing", |(old, new)| {
+                        stable_denials(old, new)
+                            .err()
+                            .unwrap_or("advertised inventory or group state differs")
+                    })
+            },
+            "clean export-policy inventory refused; handing cohort to authoritative apply"
+        );
+    }
+
+    /// Stable denials already have a target-stamped event history. A differing
+    /// history must take the authoritative restamp before any writer receives
+    /// a clean envelope. Only visit the bounded denial set, in the member
+    /// prepare phase. A non-singleton bucket cannot be a single-best verdict.
+    pub(in crate::manager) fn clean_denial_history_matches(
+        &self,
+        peer: PeerId,
+        destination: usize,
+    ) -> bool {
+        let group = &self.group_ribs[&destination];
+        if group.policy_filtered.is_empty() {
+            return true;
+        }
+        let own: u64 = group
+            .single_best_denials
+            .labels
+            .values()
+            .filter_map(|(_, sources)| sources.get(&peer))
+            .sum();
+        let history = self.policy_filtered_routes.get(&peer);
+        history.map_or(0, std::collections::BTreeMap::len) as u64 + own
+            == group.policy_filtered.len() as u64
+            && history.into_iter().flatten().all(|(prefix, bucket)| {
+                #[cfg(test)]
+                super::super::slice_timing::record_work("clean_target_denial_probes", 1);
+                let super::super::PolicyFilteredBucket::One(key) = bucket else {
+                    return false;
+                };
+                key.target_peer == peer
+                    && key.source_peer != peer
+                    && key.prefix == *prefix
+                    && group
+                        .policy_filtered
+                        .get(prefix)
+                        .is_some_and(|paths| paths.contains_key(&(key.source_peer, key.path_id)))
+            })
+    }
+
+    /// Commit one member's policy history and evaluation counts. A verified
+    /// nonempty denial history stays in place; the destination group owns
+    /// the denial totals and the target's own-source exclusions.
+    pub(in crate::manager) fn commit_clean_policy_transition_verdicts(
         &mut self,
         peer: PeerId,
         inventory: &CleanPolicyTransitionInventory,
+        destination: usize,
     ) {
         let own = inventory.permit_by_source.get(&peer);
-        let rows = inventory
+        let mut rows = inventory
             .permit_totals
             .iter()
             .filter_map(|(label, total)| {
@@ -1004,6 +1123,14 @@ impl RibManager {
                 (count > 0).then_some((label.clone(), PolicyAction::Permit, count))
             })
             .collect::<Vec<_>>();
+        let group = &self.group_ribs[&destination];
+        if group.policy_filtered.is_empty() {
+            self.clear_policy_filtered_routes_for_peer(peer);
+        } else {
+            group
+                .single_best_denials
+                .extend_counter_rows(peer, &mut rows);
+        }
         self.bump_export_counters(peer, &rows);
     }
 

@@ -474,6 +474,118 @@ async fn clean(path: Path, limit: Option<u32>) -> Run {
     run
 }
 
+/// The prefix both policies of STABLE deny.
+const STABLE_DENIED: u8 = 3;
+
+/// Denies `STABLE_DENIED` and tags every other route with `tag`.
+fn stable_denial(tag: u32) -> PolicyChain {
+    let mut terms = community_chain(tag).policies;
+    let denial = deny(&[STABLE_DENIED])
+        .policies
+        .remove(0)
+        .policy
+        .entries
+        .remove(0);
+    terms[0].policy.entries.insert(0, denial);
+    PolicyChain::from_named(terms)
+}
+
+/// The reload changes one community; P3 is denied before and after.
+///
+/// With `set_aside`, the limited member's limit of one admits P1 and then
+/// refuses P2, so the clean cohort returns it for individual admission and
+/// commits only the sibling. Otherwise both members commit on the clean path
+/// with the stable denial in place. A set-aside run stops after the reload:
+/// the withdrawal phase would test freeing the refused prefix, which the
+/// parent module covers.
+async fn stable(path: Path, limit: Option<u32>, set_aside: bool) -> Run {
+    let tagged = |limited: &[u8], tag| Expected {
+        limited: set(limited),
+        sibling: set(&[1, 2]),
+        tags: vec![tag],
+        blocking: set_aside,
+    };
+    let policy = stable_denial(OLD);
+    let mut run = if set_aside {
+        // One message per prefix, so the admitted one does not depend on order.
+        let start = Expected {
+            tags: vec![OLD],
+            ..Expected::both(&[1])
+        };
+        let mut run = Run::new("STABLE", path, limit, &policy, &[1, STABLE_DENIED], &start);
+        run.announce("refused", &[2]);
+        run
+    } else {
+        let source = [1, 2, STABLE_DENIED];
+        Run::new(
+            "STABLE",
+            path,
+            limit,
+            &policy,
+            &source,
+            &tagged(&[1, 2], OLD),
+        )
+    };
+    let held: &[u8] = if set_aside { &[1] } else { &[1, 2] };
+    run.check("before reload", &tagged(held, OLD));
+    assert!(
+        run.wrong.is_empty()
+            && run
+                .lab
+                .manager
+                .loc_rib
+                .get(&prefix(STABLE_DENIED))
+                .is_some(),
+        "FIXTURE {}: the denied route is selected and the start is right: {:?}",
+        run.name,
+        run.wrong
+    );
+    let commits = || {
+        crate::manager::slice_timing::group_work()
+            .get("shared_transition_member_commits")
+            .copied()
+            .unwrap_or(0)
+    };
+    let outcome = |run: &Run, outcome| {
+        counter_metric_value(
+            &run.lab.manager.metrics,
+            "bgp_rib_policy_transition_total",
+            &[("outcome", outcome)],
+        )
+    };
+    let before = (commits(), outcome(&run, "committed"));
+    run.reload("reload", path, &stable_denial(NEW)).await;
+    let taken = (
+        commits() - before.0,
+        outcome(&run, "committed") - before.1,
+        outcome(&run, "fallback_handoff"),
+    );
+    println!("[reload] (member commits, committed, fallback_handoff) = {taken:?}");
+    if path == Path::Clean {
+        let members = if set_aside { 1 } else { 2 };
+        assert_eq!(
+            taken,
+            (members, 1.0, 0.0),
+            "RESULT {}: the stable denial must commit on the clean path",
+            run.name
+        );
+    }
+    run.check("reload", &tagged(held, NEW));
+    if set_aside {
+        return run;
+    }
+    run.phase = Phase::Then;
+    run.withdraw("withdraw");
+    run.check(
+        "withdraw",
+        &Expected {
+            sibling: set(&[1]),
+            ..tagged(&[1], NEW)
+        },
+    );
+    run
+}
+
 /// Four alternating reloads, as the prefixes each policy denies.
 struct Drift {
     case: &'static str,
@@ -614,6 +726,11 @@ cases! {
     clean_control_no_limit: clean(Path::Clean, None);
     clean_control_ordinary_limit: clean(Path::Ordinary, ROOM);
 
+    stable_denial_clean_room: stable(Path::Clean, ROOM, false);
+    stable_denial_clean_at_limit: stable(Path::Clean, Some(2), false);
+    stable_denial_control_clean_no_limit: stable(Path::Clean, None, false);
+    stable_denial_control_ordinary_limit: stable(Path::Ordinary, ROOM, false);
+
     drift_one_batched: drift(ONE, Path::Batched, FOUR);
     drift_one_control_no_limit: drift(ONE, Path::Batched, None);
     drift_one_control_ordinary_limit: drift(ONE, Path::Ordinary, FOUR);
@@ -635,6 +752,8 @@ cases! {
     remove_control_paged_no_limit: remove(Path::PagedReload, None);
     remove_control_ordinary_limit: remove(Path::Ordinary, ROOM);
     remove_control_ordinary_per_client_best_limit: remove(Path::OrdinaryPerClientBest, ROOM);
+
+    stable_denial_clean_set_aside: stable(Path::Clean, Some(1), true);
 }
 
 #[derive(Clone, Copy, Debug)]

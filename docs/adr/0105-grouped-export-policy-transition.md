@@ -603,6 +603,62 @@ the whole cohort. The normal probe budget and its reserved dirty-row
 headroom still apply. A successful proof still computes its current maximum
 when installed in the cache.
 
+**Amended:** 2026-12-01 — a single-best unicast cohort can keep a small,
+unchanged set of export denials across a reload. The source and destination
+must agree on each denied prefix, source peer, path ID and policy label. A
+denied prefix has no advertised row, so the write log above does not record
+a denial. The RIB therefore compares the live denials themselves, before
+preparation and again under the fence, and does so on the full fenced walk
+too. It walks the cheaper denial index and probes the other by key. Before
+reserving each member's writer slot, it also checks that the member's
+history holds exactly the group's denials, stamped with that member and
+without its own routes. No route, policy or session change runs between
+these fenced checks and the commit. The timers that can run between polls
+cannot change routes, denials or what a receiver is sent.
+
+A commit keeps that history and adds the destination's denials to the
+member's counters by policy label, leaving out its own routes. It publishes
+no denial events, as the authoritative batch publishes none for an unchanged
+denial. Renaming the policy changes the counter label, so that reload still
+takes authoritative apply. The retired source's denials share its existing
+page budget. Any other difference hands the cohort off before anything is
+sent, as `clean_transition/inventory_rejected`, and a debug line gives the
+reason. Groups with OTC-blocked routes are refused under the same cause.
+Members of VPN and per-client-best groups are still refused earlier, as
+`ineligible_shape` (ADR-0126 Decision 8 covers per-client best).
+
+The shared proof runs in one actor poll. Its walk covers at most **64 ordered
+entries or physical hash buckets**, and each checked prefix must hold a single
+identity in a map of bounded size. The bucket limit is the tighter one for
+ordinary groups: 57 denials grow a hash table to 128 buckets, so two such
+groups share a reload only up to 56. A table that a paged build published
+uses an ordered index, and a pair reaches 64 when either side has one. A
+clean commit moves its members to an ordinary table, so with 57 to 64 denials
+the next reload hands off. Counting only live entries would let a sparse
+hash table scan far more buckets. The limit also caps each member's history
+check. These checks add up across members, within the existing poll budget.
+The value 64 is a deliberate work limit. It is not a latency bound, and the
+cost at the limit has not been timed.
+
+In operator terms: a group in a normal table keeps at most 56 stable denials
+on this path. Larger sets take the authoritative path. Denial tables don't
+shrink when denials are removed, but the walk takes the cheaper side, so a
+reload hands off for size only when both the current group's and the
+destination group's denial tables once held more than 56. A freshly prepared
+destination with 56 or fewer denials passes whatever the current table's
+size.
+
+A dataset's contents can change without a table write. The staged verdicts
+then change only when the separate re-evaluation restages them, and this
+proof compares only staged verdicts. A reload generation publishes its
+datasets after the policy phase has settled every prepared destination, and
+its re-evaluation then restages the groups that its members joined.
+
+Larger unchanged denial sets still take the authoritative handoff. Sharing
+them would need a paged proof of both the group sets and each member's
+history, with entries for denied-only changes in the change log, and a
+recovery that also completes in pages under sustained churn.
+
 ## Context
 
 A live policy reload can move hundreds of route-reflector or route-server
@@ -677,9 +733,8 @@ the ordinary exact-probe path rather than growing retained state.
 
 The fast RIB path accepts only clean, grouped-to-grouped, plain single-best
 unicast members moving across one source/destination group pair. Clean
-requires zero policy-filtered routes in both the source and destination
-groups, so the fast path covers only permit-set-preserving (attribute-only)
-policy changes; a policy that filters even one route always falls back. Dirty
+requires an unchanged permit set. Existing denials must pass the bounded
+single-best identity, label and member-history checks described above. Dirty
 or forced members, Add-Path, per-client-best, ORF, RTC, VPN or other private
 family state, selection gates, stale generations, closed or saturated writer
 channels, and exact-export rejection cause a fail-closed handoff before the

@@ -2765,9 +2765,8 @@ impl RibManager {
             || (0..2).all(|index| self.held_policy_page(peer, index).is_none()));
         let current_session = self.outbound_session_ids.get(&peer).copied();
         // Members of a per-client-best group are excluded from the ADR-0105
-        // narrow fast path outright: its clean predicate (zero
-        // policy-filtered routes on both sides) contradicts the
-        // mitigation's reason to exist. Re-inclusion is demand-gated
+        // narrow fast path outright: their denials can change runner-up
+        // substitution for individual receivers. Re-inclusion is demand-gated
         // (ADR-0126 Decision 8).
         let not_per_client_best_group = self
             .grouped_member_of(peer)
@@ -3094,6 +3093,7 @@ impl RibManager {
                             return CleanPolicyTransitionAdvance::Continue(pending);
                         }
                         super::update_groups::PrestagedInventoryOutcome::Degraded => {
+                            manager.debug_refused_clean_inventory(source, destination, None);
                             pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory { source, destination, keys, cursor, inventory });
                             return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::InventoryRejected);
                         }
@@ -3101,6 +3101,7 @@ impl RibManager {
                             let Some(snapshot) =
                                 manager.begin_clean_policy_transition_inventory(source, destination)
                             else {
+                                manager.debug_refused_clean_inventory(source, destination, None);
                                 pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory { source, destination, keys, cursor, inventory });
                                 return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::InventoryRejected);
                             };
@@ -3138,6 +3139,7 @@ impl RibManager {
                         )
                         .is_none()
                     {
+                        manager.debug_refused_clean_inventory(source, destination, None);
                         pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory { source, destination, keys, cursor, inventory });
                         return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::InventoryRejected);
                     }
@@ -3258,6 +3260,11 @@ impl RibManager {
                     } else if cursor < pending.replacements.len() {
                         let replacement = &pending.replacements[cursor];
                         let peer = replacement.peer;
+                        if !manager.clean_denial_history_matches(peer, destination) {
+                            manager.debug_refused_clean_inventory(source, destination, Some(peer));
+                            pending.phase = Some(CleanPolicyTransitionPhase::ProbeAndPrepare { source, destination, inventory, cursor, probe_cache, prepared, active_probe, full_probe_count });
+                            return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::InventoryRejected);
+                        }
                         let Some(session_id) = manager.outbound_session_ids.get(&peer).copied() else {
                             pending.phase = Some(CleanPolicyTransitionPhase::ProbeAndPrepare { source, destination, inventory, cursor, probe_cache, prepared, active_probe, full_probe_count });
                             return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::SourceChanged);
@@ -3476,8 +3483,7 @@ impl RibManager {
                             page_source,
                             pending.source_batch,
                         );
-                        manager.clear_policy_filtered_routes_for_peer(member.peer);
-                        manager.apply_clean_policy_transition_counters(member.peer, &inventory);
+                        manager.commit_clean_policy_transition_verdicts(member.peer, &inventory, destination);
                         if let Some(permit) = member.permit {
                             permit.send(OutboundRouteUpdate {
                                 exact_export_snapshot: member.snapshot,
