@@ -16,7 +16,7 @@ const NAMED: usize = 8;
 
 /// Which changed rows carry a control community.
 #[derive(Clone, Copy, Debug)]
-enum Tags {
+pub(super) enum Tags {
     None,
     /// Row 0 only: `RS:0:<member 0>`.
     One,
@@ -32,7 +32,7 @@ enum Tags {
     NamesOne,
 }
 
-fn large(local_data1: u32, local_data2: u32) -> LargeCommunity {
+pub(super) fn large(local_data1: u32, local_data2: u32) -> LargeCommunity {
     LargeCommunity {
         global_admin: RS_AS,
         local_data1,
@@ -43,7 +43,7 @@ fn large(local_data1: u32, local_data2: u32) -> LargeCommunity {
 /// Row `row`'s control communities: `0:X`, `RS:0:X`, `RS:0:0` with
 /// `RS:1:X`, a generic and a target prepend, and the bare `RS:X` form, with
 /// `X` one of the first [`NAMED`] members.
-fn control(tags: Tags, row: usize) -> (Vec<u32>, Vec<LargeCommunity>) {
+pub(super) fn control(tags: Tags, row: usize) -> (Vec<u32>, Vec<LargeCommunity>) {
     let target = 65_100 + u32::try_from(row % NAMED).unwrap();
     match tags {
         Tags::One if row == 0 => (vec![], vec![large(0, 65_100)]),
