@@ -507,7 +507,7 @@ async fn stale_sweep_does_not_wait_for_input_behind_a_spent_budget() {
 /// bulk message.
 fn fleet_metered(update: RibUpdate, budget: &Arc<IngestBudget>, fleet: &FleetIngest) -> RibUpdate {
     let mut update = metered(update, budget);
-    let rows = fleet.rows_needed(&update, usize::MAX);
+    let rows = fleet.rows_needed(&update);
     assert!(rows > 0, "a fleet-paced message");
     assert!(
         fleet.admit_or_queue(&mut update, rows).is_none(),
@@ -544,30 +544,26 @@ async fn fleet_rows_return_from_every_reachable_holder_without_new_input() {
     assert_eq!(fleet.available(), Some(share), "pending batch");
 
     // A distribution window over a coalesced second message.
-    let fleet = FleetIngest::with_rows(5);
+    let fleet = FleetIngest::with_rows(34);
     let (tx, mut manager) = test_manager();
     super::distribution_window::untimed_window(&mut manager);
     let _source_rx = connect_peer(&mut manager, SOURCE, 1, false, false);
     let _observer_rx = connect_peer(&mut manager, OBSERVER, 1, false, false);
     let budget = IngestBudget::new();
-    let session_rows = |update, budget: &Arc<IngestBudget>| {
-        let mut update = metered(update, budget);
-        let rows = fleet.rows_needed(&update, usize::MAX);
-        assert!(fleet.admit_or_queue(&mut update, rows).is_none());
-        update
-    };
-    manager.handle_update(session_rows(
-        received(SOURCE, 1, host_routes(SOURCE, 0, 2)),
+    manager.handle_update(fleet_metered(
+        received(SOURCE, 1, host_routes(SOURCE, 0, 17)),
         &budget,
+        &fleet,
     ));
-    tx.try_send(session_rows(
-        received(SOURCE, 1, host_routes(SOURCE, 2, 3)),
+    tx.try_send(fleet_metered(
+        received(SOURCE, 1, host_routes(SOURCE, 17, 17)),
         &budget,
+        &fleet,
     ))
     .unwrap();
     assert_eq!(fleet.available(), Some(0), "window: exhausted");
     while manager.process_next_route_chunk() {}
-    assert_eq!(fleet.available(), Some(5), "distribution window");
+    assert_eq!(fleet.available(), Some(34), "distribution window");
 
     // A parked EVPN fan-out across actor turns.
     let fleet = FleetIngest::with_rows(1);
@@ -575,6 +571,8 @@ async fn fleet_rows_return_from_every_reachable_holder_without_new_input() {
     let source = Ipv4Addr::new(10, 0, 3, 1);
     register_test_peer(&mut manager, peer_v4(source), 0);
     let budget = IngestBudget::new();
+    // The next single-row EVPN envelope from this busy epoch needs a unit.
+    let _first = budget.charge(1);
     manager.handle_update(fleet_metered(
         evpn_update(source, vec![make_evpn_imet(source, 1)], vec![]),
         &budget,

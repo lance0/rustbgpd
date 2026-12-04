@@ -211,11 +211,9 @@ async fn a_small_message_never_passes_its_sessions_held_bulk_message() {
     assert_eq!(order, vec![2, 3], "session order");
 }
 
-/// A session may keep at most `FLEET_BYPASS_ROWS` rows queued outside the
-/// bound: with its bulk message in flight, or once its own small messages
-/// reach that many unfinished rows, the next small one needs fleet rows.
+/// With an exhausted fleet, only the idle source's first envelope gets in.
 #[tokio::test]
-async fn small_messages_bypass_only_while_the_session_has_little_unfinished() {
+async fn only_one_small_envelope_per_idle_epoch_bypasses_the_fleet() {
     let fleet = FleetIngest::with_rows(BULK);
     let (rib_tx, mut rib_rx) = mpsc::channel(256);
 
@@ -233,8 +231,8 @@ async fn small_messages_bypass_only_while_the_session_has_little_unfinished() {
         .filter(|update| tag_rows(update).0 == 1)
         .map(|update| tag_rows(&update).1)
         .sum();
-    assert_eq!(queued, FLEET_BYPASS_ROWS, "the rest wait for fleet rows");
-    assert_eq!(streamer.rib_backlog.len(), 100 - FLEET_BYPASS_ROWS);
+    assert_eq!(queued, 1, "the rest wait for fleet units");
+    assert_eq!(streamer.rib_backlog.len(), 99);
 }
 
 /// Progress: a held bulk message is admitted after one return of the rows
@@ -488,11 +486,8 @@ async fn policy_changes_are_refused_when_the_channel_is_also_full() {
     drop(holder);
 }
 
-/// An acquisition armed for one held message is never reused by a later,
-/// larger one. A one-row message waits for its row (its session has a bulk
-/// message unfinished); the session's end replaces its budget, so that
-/// message no longer needs a row; the session task ends and hands its
-/// backlog off. The bulk message behind it is still charged its own share.
+/// Detached delivery keeps each old-epoch envelope's original charge,
+/// including a fleet acquisition already armed for the first held message.
 #[tokio::test]
 async fn an_acquisition_armed_for_one_message_is_not_reused_by_the_next() {
     let cap = 2 * BULK;
@@ -533,12 +528,16 @@ async fn an_acquisition_armed_for_one_message_is_not_reused_by_the_next() {
             .unwrap();
         delivered.push(update);
     }
+    assert_eq!(tag_rows(&delivered[0]), (3, 1));
+    assert!(matches!(delivered[2], RibUpdate::LateSessionEnd(_)));
     assert_eq!(tag_rows(&delivered[1]), (4, BULK));
     assert_eq!(
         fleet.available(),
-        Some(cap - BULK),
-        "the bulk message holds its own share"
+        Some(cap - BULK - FLEET_BYPASS_ROWS),
+        "the old small envelope and the bulk envelope hold their own shares"
     );
+    drop(delivered);
+    assert_eq!(fleet.available(), Some(cap));
     drop(holder);
 }
 
@@ -1002,7 +1001,8 @@ async fn an_oversized_prefix_group_is_charged_its_actual_rows() {
 /// chunks past its window bounds; an unsplit message is not marked.
 #[tokio::test]
 async fn every_chunk_of_a_split_update_is_marked() {
-    let fleet = FleetIngest::new();
+    // Observe both messages in one drain: the unsplit trailer pays the minimum.
+    let fleet = FleetIngest::with_rows(EXTENDED + FLEET_BYPASS_ROWS);
     let (rib_tx, mut rib_rx) = mpsc::channel(64);
     let mut session = fleet_session(1, &rib_tx, &fleet);
     let extended = rows_message(&session, 1, EXTENDED);
@@ -1041,4 +1041,5 @@ async fn a_message_that_does_not_split_is_not_marked() {
     }
 }
 
+mod epoch;
 mod quiet_source;

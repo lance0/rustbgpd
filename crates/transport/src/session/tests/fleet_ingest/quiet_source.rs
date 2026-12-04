@@ -194,13 +194,11 @@ async fn assert_bounded_rank(rows: u8) {
 }
 
 #[tokio::test]
-#[ignore = "requires envelope admission shaping; main bounds rows, not envelopes"]
 async fn quiet_rank_after_eight_rows_per_source() {
     assert_bounded_rank(8).await;
 }
 
 #[tokio::test]
-#[ignore = "requires envelope admission shaping; main bounds rows, not envelopes"]
 async fn quiet_rank_after_thirty_two_rows_per_source() {
     assert_bounded_rank(32).await;
 }
