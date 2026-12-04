@@ -892,6 +892,11 @@ mod tests {
             ("RELOADSTALL_NLRI_PER_MSG", "1"),
             ("RELOADSTALL_READER_COUNT", "1"),
             ("RELOADSTALL_OVERLAP_FILE", "x"),
+            // Route-server control tags change the framing and each
+            // observer's targets, so this mode refuses them, even a zero share.
+            ("RELOADSTALL_RS_CONTROL_TAG_SHARE", "0.5"),
+            ("RELOADSTALL_RS_CONTROL_TAG_SHARE", "0"),
+            ("RELOADSTALL_RS_CONTROL_TAG_SEED", "1"),
             ("GEN_FILTER_COUNT", "1"),
             ("GEN_RPKI_CACHE", "127.0.0.1:1"),
             ("RELOADSTALL_A_LATER_KNOB", "0"),
