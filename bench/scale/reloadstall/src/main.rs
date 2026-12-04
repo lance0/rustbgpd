@@ -141,6 +141,12 @@
 //!   first `K` stubs (default: every stub). With `--flapstorm K` this makes
 //!   exactly the flapped members announce in small UPDATEs.
 //!
+//! RS control-community extension (`rs_control_tags.rs`): with
+//! `RELOADSTALL_RS_CONTROL_TAG_SHARE=F` (0.0..=1.0, default 0) and
+//! `RELOADSTALL_RS_CONTROL_TAG_SEED`, a seeded share of the IPv4 base routes
+//! carries RFC 7947 control communities. Withheld routes leave each observer's
+//! targets. Every native reload prints a `reloadstall_policy_transition` row.
+//!
 //! Dual-stack extensions (dual-stack policy-reload operating proof) —
 //! additive env vars; absent, the frozen IPv4-only contract is untouched:
 //! - `RELOADSTALL_DUALSTACK=1`: every stub negotiates IPv4 unicast AND
@@ -227,6 +233,7 @@ use tokio::sync::{mpsc, watch};
 
 mod pacing_windows;
 mod recovery_mass_dirty;
+mod rs_control_tags;
 mod update_wait;
 
 /// Receivers on every runtime worker reallocate their frame buffers and NLRI
@@ -603,6 +610,15 @@ async fn fetch_settlement_sample(addr: SocketAddr) -> Result<([u64; 5], Option<u
         .await
         .and_then(|body| settlement_sample(&body))
         .map_err(|error| format!("daemon settlement evidence: {error}"))
+}
+
+/// Cumulative `bgp_rib_policy_transition_total` by outcome; `None` when the
+/// scrape fails or the daemon does not export the family.
+async fn policy_transitions(addr: SocketAddr) -> Option<pacing_windows::Counters> {
+    let body = fetch_metrics(addr, Instant::now() + METRICS_DEADLINE)
+        .await
+        .ok()?;
+    pacing_windows::read_counters(&body, "bgp_rib_policy_transition_total").ok()
 }
 
 /// A settlement scrape before the trigger: no reload window exists yet.
@@ -1293,7 +1309,15 @@ async fn finish_or_exit(stubs: Vec<Stub>, churn_tasks: Vec<tokio::task::JoinHand
 #[derive(Default)]
 struct GenerationProgress {
     export_pair: Option<u32>,
+    /// A latched integrity error: a wrong export-pair tag, or a route RS
+    /// control communities withhold from this observer. Checked during the
+    /// reload, before the next reset, and after the final teardown.
     pair_error: Option<String>,
+    /// Sorted base indices RS control communities withhold from this
+    /// observer (`RELOADSTALL_RS_CONTROL_TAG_SHARE`); empty otherwise.
+    withheld: Vec<usize>,
+    /// Withheld routes delivered since the last reset.
+    withheld_delivered: u64,
     seen: Vec<u64>,
     /// Every base prefix observed with the active generation marker BEFORE
     /// own-announcement exclusion — the LAN-892 received view. With overlap,
@@ -1357,6 +1381,8 @@ impl GenerationProgress {
     fn reset(&mut self, total_prefixes: u32, target: u64, excluded_start: u32, excluded_len: u32) {
         self.export_pair = None;
         self.pair_error = None;
+        self.withheld.clear();
+        self.withheld_delivered = 0;
         self.seen.clear();
         self.seen
             .resize(usize::try_from(total_prefixes).unwrap().div_ceil(64), 0);
@@ -1431,14 +1457,24 @@ impl GenerationProgress {
         self.maybe_complete(t_us);
     }
 
-    /// Exclude the observer's extra own-announced prefixes (overlap second-
-    /// announcer role) from completion, shrinking the target to match. Call
-    /// after `reset`; the generator guarantees these are outside the
-    /// contiguous own slice.
+    /// Exclude prefixes the observer never depends on receiving (overlap
+    /// extras it announces itself, or routes RS control communities withhold
+    /// from it) from completion, shrinking the target to match. Call after
+    /// `reset`; each list must be disjoint from the own slice and from any
+    /// list added before it.
     fn exclude_extra(&mut self, extra: &[u32]) {
-        self.excluded_extra = extra.iter().map(|&idx| idx as usize).collect();
+        self.excluded_extra
+            .extend(extra.iter().map(|&idx| idx as usize));
         self.excluded_extra.sort_unstable();
         self.target = self.target.saturating_sub(extra.len() as u64);
+    }
+
+    /// Routes RS control communities withhold from this observer: excluded
+    /// from completion, and any delivery latches `pair_error`. Call after
+    /// `reset`.
+    fn withhold(&mut self, withheld: &[u32]) {
+        self.exclude_extra(withheld);
+        self.withheld = withheld.iter().map(|&idx| idx as usize).collect();
     }
 
     /// Failover arm: count `prefix_index` only when the event direction is
@@ -1490,6 +1526,13 @@ impl GenerationProgress {
     fn observe(&mut self, prefix_index: usize, t_us: u64) {
         if let Some(slot) = self.received.get_mut(prefix_index / 64) {
             *slot |= 1u64 << (prefix_index % 64);
+        }
+        if self.withheld.binary_search(&prefix_index).is_ok() {
+            self.withheld_delivered += 1;
+            self.pair_error.get_or_insert_with(|| {
+                format!("base index {prefix_index} delivered despite RS control communities withholding it")
+            });
+            return;
         }
         if self.is_excluded(prefix_index) {
             return;
@@ -2046,6 +2089,13 @@ fn announce_msgs(i: u32, prefixes: &[Ipv4Prefix]) -> Vec<Message> {
 /// Every announcement stub `i` makes: its own slice, then its overlap extras
 /// (prepended when [`ALTERNATE_PREPEND`] is set).
 fn announced_msgs(ctx: &Ctx, i: u32) -> Vec<Message> {
+    if let Some(tags) = rs_control_tags::TAGS.get() {
+        return tags
+            .announcements(ctx, i)
+            .into_iter()
+            .map(|(message, _)| message)
+            .collect();
+    }
     if !ALTERNATE_PREPEND.load(Ordering::Relaxed) {
         return announce_msgs(i, &announced_prefixes(ctx, i));
     }
@@ -2068,6 +2118,9 @@ fn announced_msgs(ctx: &Ctx, i: u32) -> Vec<Message> {
 /// Attach the generator's chunk sizes so the writer can count successful
 /// replay writes without decoding the UPDATE it just encoded.
 fn replay_messages(ctx: &Ctx, i: u32, ipv6: bool) -> Vec<(Message, u32)> {
+    if let (false, Some(tags)) = (ipv6, rs_control_tags::TAGS.get()) {
+        return tags.announcements(ctx, i);
+    }
     let (messages, sizes): (Vec<_>, Vec<_>) = if ipv6 {
         let prefixes = own_slice6(ctx, i);
         (
@@ -4874,6 +4927,38 @@ fn main() {
         }
         None => vec![Vec::new(); n_peers as usize],
     };
+    let tag_share: f64 = std::env::var("RELOADSTALL_RS_CONTROL_TAG_SHARE").map_or(0.0, |value| {
+        value
+            .parse()
+            .ok()
+            .filter(|share| (0.0..=1.0).contains(share))
+            .unwrap_or_else(|| {
+                eprintln!("RELOADSTALL_RS_CONTROL_TAG_SHARE must be in 0.0..=1.0, got {value:?}");
+                std::process::exit(2);
+            })
+    });
+    if tag_share > 0.0 {
+        assert!(
+            reloads > 0
+                && native_sighup
+                && flapstorm.is_none()
+                && !convergence_only
+                && !dualstack_enabled
+                && ibgp_rr.is_none()
+                && overlap_file.is_none()
+                && received_view_file.is_none()
+                && filter_count == 0
+                && trip_every == 0
+                && pacing.is_none(),
+            "RELOADSTALL_RS_CONTROL_TAG_SHARE requires the native SIGHUP IPv4 reload mode \
+             without flapstorm, dual-stack, iBGP-RR, overlap, received-view, filtering, \
+             trips, pacing windows, or --convergence-only"
+        );
+        let seed = env_u64("RELOADSTALL_RS_CONTROL_TAG_SEED", 1);
+        let tags = rs_control_tags::build(tag_share, seed, total, n_peers);
+        println!("rs_control_tags_summary {}", tags.summary);
+        assert!(rs_control_tags::TAGS.set(tags).is_ok());
+    }
     assert!(
         !converged_rejoin || converged_rejoin_allowed(flapstorm, reloads,
             rejoin_coverage_only || changed_peers != n_peers || reload_cmd.is_some()
@@ -5018,6 +5103,10 @@ fn main() {
             .iter()
             .enumerate()
             .map(|(i, extra)| u64::from(total - member_slice(total, n_peers, i as u32).1) - extra.len() as u64)
+            .zip(0..)
+            .map(|(target, i)| {
+                target - rs_control_tags::TAGS.get().map_or(0, |tags| tags.suppressed[i].len() as u64)
+            })
             .collect();
         let targets6: Vec<u64> = (0..n_peers)
             .map(|i| u64::from(total6 - member_slice(total6, n_peers, i).1))
@@ -5035,6 +5124,9 @@ fn main() {
                 let mut generation = observer.generation.lock().unwrap();
                 generation.reset(total, u64::from(total - own_len), own_start, own_len);
                 generation.exclude_extra(&ctx.extras[i]);
+                if let Some(tags) = rs_control_tags::TAGS.get() {
+                    generation.withhold(&tags.suppressed[i]);
+                }
                 if dualstack() {
                     let mut generation6 = observer.generation6.lock().unwrap();
                     let (own_start6, own_len6) = member_slice(total6, n_peers, i as u32);
@@ -5422,6 +5514,10 @@ fn main() {
                 }
                 None => (None, None),
             };
+            let transitions_before = match reload_metrics_addr {
+                Some(addr) => policy_transitions(addr).await,
+                None => None,
+            };
             let next = if r % 2 == 1 { &policy_b } else { &policy_a };
             let expected_community = if r % 2 == 1 {
                 COMMUNITY_GEN_B
@@ -5483,6 +5579,9 @@ fn main() {
                 let mut generation = observer.generation.lock().unwrap();
                 generation.reset(total, u64::from(total - own_len), own_start, own_len);
                 generation.exclude_extra(&ctx.extras[i]);
+                if let Some(tags) = rs_control_tags::TAGS.get() {
+                    generation.withhold(&tags.suppressed[i]);
+                }
                 generation.set_filtered(&filtered);
                 generation.export_pair = observer_pairs.get(i).copied();
                 drop(generation);
@@ -5523,6 +5622,9 @@ fn main() {
                 ActorWindow::new(r, before, actor_pre_us, actor_stage_us, daemon_log_at_trigger)
             });
             for observer in ctx.obs.iter().take(changed_peers as usize) {
+                // An observer with nothing to receive (every route withheld
+                // from it) completes at the trigger.
+                observer.generation.lock().unwrap().maybe_complete(t_hup);
                 observer
                     .expected_community
                     .store(expected_community, Ordering::Release);
@@ -5729,6 +5831,33 @@ fn main() {
                         Some(window),
                         run_actor_max_us,
                         Some(format!("FAIL: reload {r} {error}")),
+                    )
+                    .await;
+                }
+            }
+            // Which export-policy transition path this reload took: the
+            // `bgp_rib_policy_transition_total` increase by outcome.
+            if let (Some(addr), Some(before)) = (reload_metrics_addr, &transitions_before) {
+                let delta = match policy_transitions(addr).await {
+                    Some(after) => pacing_windows::delta(before, &after).unwrap_or_else(|error| format!("{error:?}")),
+                    None => "absent".to_owned(),
+                };
+                println!("reloadstall_policy_transition,{r},{delta}");
+            }
+            // A route its control communities withhold from an observer must
+            // never reach it. A later delivery stays latched in `pair_error`
+            // for the next reset's and the final teardown's checks.
+            if rs_control_tags::TAGS.get().is_some() {
+                let leaked: u64 = ctx.obs[..changed_peers as usize]
+                    .iter()
+                    .map(|observer| observer.generation.lock().unwrap().withheld_delivered)
+                    .sum();
+                println!("reloadstall_rs_control_leaks,{r},{leaked}");
+                if leaked > 0 {
+                    exit_after_actor_rows(
+                        None,
+                        run_actor_max_us,
+                        Some(format!("FAIL: reload {r} delivered {leaked} RS-control-withheld routes")),
                     )
                     .await;
                 }
@@ -7731,6 +7860,58 @@ mod tests {
         ] {
             assert!(parse_overlap_file(bad, 4, 8, 2).is_err(), "{why}");
         }
+    }
+
+    #[test]
+    fn withheld_delivery_after_the_leak_row_stays_latched_until_checked() {
+        let observers: Vec<Obs> = (0..2).map(|_| Obs::new()).collect();
+        {
+            let mut progress = observers[1].generation.lock().unwrap();
+            progress.reset(8, 6, 2, 2); // observer 1 of 4, per_peer 2
+            progress.withhold(&[0, 5]);
+            assert_eq!(progress.target, 4);
+            for index in [1, 4, 6, 7] {
+                progress.observe(index, 10);
+            }
+            assert_eq!(progress.completed_at_us, Some(10));
+            assert_eq!(progress.withheld_delivered, 0);
+            assert_eq!(progress.pair_error, None);
+            // The reload's leak row has been printed; a withheld route
+            // arrives during the quiesce.
+            progress.observe(5, 20);
+            assert_eq!(progress.withheld_delivered, 1);
+        }
+        let error =
+            latched_pair_error(&observers, 1).expect("a late withheld delivery fails the run");
+        assert!(
+            error.contains("observer 1 ipv4") && error.contains("base index 5"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn observer_with_every_route_withheld_completes_at_the_trigger() {
+        let mut progress = GenerationProgress::default();
+        progress.reset(4, 3, 0, 1);
+        progress.withhold(&[1, 2, 3]);
+        assert_eq!(progress.target, 0);
+        assert_eq!(progress.completed_at_us, None);
+        progress.maybe_complete(42);
+        assert_eq!(progress.completed_at_us, Some(42));
+        // The reload loop applies that check at the trigger, before SIGHUP.
+        let source = include_str!("main.rs");
+        let trigger = source
+            .find(&["let t_hup = ", "now_us(&ctx)"].concat())
+            .unwrap();
+        let complete = source[trigger..]
+            .find(&[".maybe_complete(", "t_hup)"].concat())
+            .unwrap()
+            + trigger;
+        let signal = source[trigger..]
+            .find(&["libc::kill(pid, ", "libc::SIGHUP)"].concat())
+            .unwrap()
+            + trigger;
+        assert!(complete < signal);
     }
 
     #[test]
