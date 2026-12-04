@@ -74,3 +74,41 @@ fn regroup_retirement_pages_next_hop_overrides_and_vpn() {
     assert_eq!(tables.retire_page(&mut manager), 1);
     assert!(tables.is_empty());
 }
+
+/// Merging two partly retired tables keeps one parked readiness owner and
+/// records the other at once. No owner is lost.
+#[test]
+fn appending_parked_tables_records_both_readiness_owners() {
+    let page = REGISTRATION_PAGE_SIZE;
+    let parked = |manager: &mut RibManager, first: u32| {
+        let peer = Ipv4Addr::new(192, 0, 2, 1);
+        let mut table = crate::adj_rib_out::AdjRibOut::new(crate::PeerId::LOCAL);
+        for index in 0..2 * u32::try_from(page).unwrap() {
+            let prefix = Ipv4Prefix::new(Ipv4Addr::from(first + index), 32);
+            table.insert(make_route(prefix, peer));
+        }
+        let mut tables = PrivateTables::default();
+        tables.add_outbound(table);
+        tables.retire_page(manager);
+        assert!(!tables.is_empty());
+        tables
+    };
+    let mut manager = RibManager::new(
+        mpsc::channel(1).1,
+        mpsc::channel(1).1,
+        None,
+        None,
+        BgpMetrics::new(),
+    );
+    let mut job = parked(&mut manager, 0x0a00_0000);
+    let joined = parked(&mut manager, 0x0b00_0000);
+    assert!(manager.replacement_readiness_receipts.is_empty());
+    job.append(joined).finish(&mut manager);
+    assert_eq!(manager.replacement_readiness_receipts.len(), 1);
+    while !job.is_empty() {
+        job.retire_page(&mut manager);
+    }
+    // Each table's remaining pages get their own owner after the first finishes.
+    assert_eq!(manager.replacement_readiness_receipts.len(), 3);
+    assert!(manager.replacement_readiness.is_none());
+}

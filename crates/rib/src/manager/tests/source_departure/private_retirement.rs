@@ -733,6 +733,67 @@ fn an_empty_private_table_adds_a_page_only_for_storage_beyond_the_allowance() {
     }
 }
 
+/// The inline page of an empty table can park its readiness owner. Merging the
+/// table into the live job must still record that owner when it finishes.
+#[tokio::test(start_paused = true)]
+async fn an_inline_private_page_owner_survives_the_merge_into_a_live_job() {
+    let (_tx, rx) = mpsc::channel(8);
+    let (probe_tx, probe_rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_readiness_queries(probe_rx);
+    let _survivor = join(&mut manager, 1, Shape::Private);
+    let _departing = join(&mut manager, 0, Shape::Private);
+    let input = (0..512)
+        .map(|row| make_route(prefix(row), member_addr(0)))
+        .collect();
+    manager.handle_update(
+        crate::manager::tests::lifecycle::test_session_routes_received(member(0), 1, input),
+    );
+    drain_route_chunks(&mut manager);
+    let table = manager
+        .adj_ribs_out
+        .entry(member(0))
+        .or_insert_with(|| AdjRibOut::new(member(0)));
+    for row in 0..4_096 {
+        table.insert(make_route(prefix(row), OTHER));
+    }
+    for row in 0..4_096 {
+        table.withdraw(&Prefix::V4(prefix(row)), 0);
+    }
+    // One probe, enqueued at the inline page's first boundary.
+    let (reply, mut answer) = oneshot::channel();
+    let reply = std::sync::Mutex::new(Some(reply));
+    manager.replacement_readiness_test_hook = Some(Arc::new(move |stage| {
+        if stage == "peer_adj_out_retirement_before"
+            && let Some(reply) = reply.lock().unwrap().take()
+        {
+            probe_tx
+                .try_send(RibReadinessQuery::LocRibCount {
+                    reply,
+                    enqueued: tokio::time::Instant::now().into_std(),
+                })
+                .unwrap();
+        }
+    }));
+    manager.replacement_readiness_receipts.clear();
+    manager.handle_update(down_member(0, 1));
+    assert!(manager.source_departure.is_some());
+    assert!(answer.try_recv().unwrap().is_ok(), "inline page served it");
+    while manager.source_departure.is_some() {
+        manager.advance_source_departure();
+    }
+    let serviced: Vec<_> = manager
+        .replacement_readiness_receipts
+        .iter()
+        .filter(|receipt| receipt.kind == ReadinessOwnerKind::Ingest)
+        .map(|receipt| receipt.serviced)
+        .collect();
+    assert!(
+        serviced.contains(&1),
+        "the inline page's owner was dropped: {serviced:?}"
+    );
+}
+
 /// Losing this peer's route selects an alternate its own policy denies, before
 /// its registration is removed. The next session must report that denial again.
 #[test]

@@ -8,7 +8,7 @@ use super::super::{
 };
 
 #[derive(Default)]
-pub(super) struct PageReadiness(Option<Arc<ReplacementReadinessContext>>);
+pub(in crate::manager) struct PageReadiness(Option<Arc<ReplacementReadinessContext>>);
 
 impl PageReadiness {
     pub(super) fn run(
@@ -74,6 +74,21 @@ impl PageReadiness {
             }
             done
         })
+    }
+
+    /// Keep one parked owner for merged tables and return the other one.
+    pub(super) fn adopt(&mut self, mut other: Self) -> Self {
+        if self.0.is_none() {
+            std::mem::swap(self, &mut other);
+        }
+        other
+    }
+
+    /// Record a parked owner that no later page will resume.
+    pub(in crate::manager) fn finish(mut self, manager: &mut RibManager) {
+        if self.0.is_some() {
+            self.run(manager, |_| true);
+        }
     }
 }
 

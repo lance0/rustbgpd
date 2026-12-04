@@ -61,8 +61,12 @@ impl PrivateTables {
         self.0.is_empty()
     }
 
-    pub(super) fn append(&mut self, other: &mut Self) {
+    /// Move `other`'s tables behind this job's. Finish the returned readiness
+    /// owner when this job already parks one.
+    #[must_use]
+    pub(super) fn append(&mut self, mut other: Self) -> PageReadiness {
         self.0.append(&mut other.0);
+        self.1.adopt(other.1)
     }
 
     /// Entries that can be counted without a walk, to skip an inline attempt that

@@ -618,7 +618,7 @@ impl RibManager {
             return;
         }
         if let Some(job) = self.source_departure.as_mut() {
-            job.private.append(&mut tables);
+            job.private.append(tables).finish(self);
         } else {
             self.source_departure = Some(Box::new(SourceDeparture::private_only(
                 source, tables, had_input,
