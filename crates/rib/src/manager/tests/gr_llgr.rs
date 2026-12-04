@@ -2965,12 +2965,7 @@ async fn reconnect_without_gr_or_llgr_capability_removes_all_stale_routes_at_pee
     assert!(!manager.gr_peers.contains_key(&source));
     assert!(!manager.llgr_peers.contains_key(&source));
     assert!(!manager.gr_stale_deadlines.contains_key(&source));
-    assert!(
-        !manager
-            .llgr_stale_deadlines
-            .keys()
-            .any(|&(peer, _, _)| peer == source)
-    );
+    assert_eq!(manager.llgr_stale_deadlines.for_peer(source), []);
 }
 
 /// A GR capability that lists a family twice must not delete that family:
@@ -3380,12 +3375,7 @@ async fn gr_eor_after_llgr_reconnect_resolves_mixed_paths() {
     assert_eq!(gr_gauges(&manager, source), (0.0, 0.0));
     assert!(!manager.gr_peers.contains_key(&source));
     assert!(!manager.llgr_peers.contains_key(&source));
-    assert!(
-        !manager
-            .llgr_stale_deadlines
-            .keys()
-            .any(|&(peer, _, _)| peer == source)
-    );
+    assert_eq!(manager.llgr_stale_deadlines.for_peer(source), []);
     assert!(manager.loc_rib.get(&retention_v6_prefix()).is_none());
 }
 
@@ -3469,12 +3459,7 @@ async fn peer_down_during_llgr_only_retention_clears_all_state() {
     assert!(adj_route(&manager, source, retention_v4_prefix()).is_none());
     assert!(!manager.llgr_peers.contains_key(&source));
     assert!(!manager.llgr_peer_config.contains_key(&source));
-    assert!(
-        !manager
-            .llgr_stale_deadlines
-            .keys()
-            .any(|&(peer, _, _)| peer == source)
-    );
+    assert_eq!(manager.llgr_stale_deadlines.for_peer(source), []);
     assert_eq!(gr_gauges(&manager, source), (0.0, 0.0));
 }
 

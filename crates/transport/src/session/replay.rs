@@ -108,7 +108,8 @@ impl PeerSession {
     }
 
     /// Keep each admission future's queue position and the operation's original
-    /// deadline while serving only snapshots that cannot change replay state.
+    /// deadline while serving only snapshots and ROUTE-REFRESH requests, which
+    /// cannot change replay state.
     /// Other commands queue for the run loop. A queued close, or a full
     /// queue, ends the wait and the replay, so a Stop is not hidden.
     async fn await_replay_admission<T>(

@@ -4447,7 +4447,7 @@ impl RibManager {
     /// `PeerUp`. Each staging map is grouped by peer, so this is eight keyed
     /// outer probes with an early exit: constant in unrelated peers and in
     /// the number of ids staged for this peer, and never a representative id.
-    fn staged_peer_session_present(&self, peer: PeerId) -> bool {
+    pub(super) fn staged_peer_session_present(&self, peer: PeerId) -> bool {
         self.pending_peer_export_context.contains_peer(peer)
             || self.pending_peer_withheld_families.contains_peer(peer)
             || self.pending_peer_rs_control.contains_peer(peer)

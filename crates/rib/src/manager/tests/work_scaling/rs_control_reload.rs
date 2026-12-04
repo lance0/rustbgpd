@@ -3,6 +3,7 @@
 //! a fallback apply the cohort authoritatively, then walk any members the
 //! batch hands back with paced commands. The changed rows carry RFC 7947
 //! control communities in several shares and forms.
+use super::super::update_groups::{community_chain, start_clean_transition};
 use super::*;
 use crate::manager::distribution::CleanPolicyTransitionAdvance;
 use crate::manager::distribution::rs_control::{apply_rs_control_egress, rs_control_verdict};
@@ -16,7 +17,7 @@ const NAMED: usize = 8;
 
 /// Which changed rows carry a control community.
 #[derive(Clone, Copy, Debug)]
-enum Tags {
+pub(super) enum Tags {
     None,
     /// Row 0 only: `RS:0:<member 0>`.
     One,
@@ -32,7 +33,7 @@ enum Tags {
     NamesOne,
 }
 
-fn large(local_data1: u32, local_data2: u32) -> LargeCommunity {
+pub(super) fn large(local_data1: u32, local_data2: u32) -> LargeCommunity {
     LargeCommunity {
         global_admin: RS_AS,
         local_data1,
@@ -43,7 +44,7 @@ fn large(local_data1: u32, local_data2: u32) -> LargeCommunity {
 /// Row `row`'s control communities: `0:X`, `RS:0:X`, `RS:0:0` with
 /// `RS:1:X`, a generic and a target prepend, and the bare `RS:X` form, with
 /// `X` one of the first [`NAMED`] members.
-fn control(tags: Tags, row: usize) -> (Vec<u32>, Vec<LargeCommunity>) {
+pub(super) fn control(tags: Tags, row: usize) -> (Vec<u32>, Vec<LargeCommunity>) {
     let target = 65_100 + u32::try_from(row % NAMED).unwrap();
     match tags {
         Tags::One if row == 0 => (vec![], vec![large(0, 65_100)]),
@@ -562,20 +563,12 @@ fn rs_control_reload_plans_member_rules_in_slices() {
     );
 }
 
-/// A writer failure after member 0's private rows and its RS ASN's variant
-/// are built releases both a route at a time: the fallback turn passes a
-/// rule-row retirement checkpoint per rewritten route, never dropping a
-/// table whole.
-#[test]
-fn rs_control_fallback_retires_rule_rows_a_route_at_a_time() {
-    use rustbgpd_telemetry::reason_labels::PacedFallbackCause;
-    const ROWS: usize = 4_096;
+fn prepend_reload_fixture(rows: usize) -> (RibManager, Vec<mpsc::Receiver<OutboundRouteUpdate>>) {
     let (_tx, mut manager) = manager();
     manager.paced_elapsed_for_test = Some(Duration::ZERO);
-    let old = super::super::update_groups::community_chain(OLD);
-    let new = super::super::update_groups::community_chain(NEW);
+    let old = community_chain(OLD);
     let mut receivers = members(&mut manager, 2, true, Some(&old));
-    let mut update = routes_from(external(), 0, 1, ROWS);
+    let mut update = routes_from(external(), 0, 1, rows);
     let RibUpdate::RoutesReceived { announced, .. } = &mut update else {
         unreachable!()
     };
@@ -587,24 +580,58 @@ fn rs_control_fallback_retires_rule_rows_a_route_at_a_time() {
     }
     manager.handle_update(update);
     drain_route_chunks(&mut manager);
-    // Member 1's writer is gone once member 0 is prepared.
-    drop(receivers.pop());
     drain(&mut receivers);
     manager.flush_poll_budget = Duration::ZERO;
 
-    let (reply, _response) = oneshot::channel();
-    manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
-        preparation: None,
-        replacements: [member(0), member(1)]
-            .into_iter()
-            .map(|peer| PeerExportPolicyReplacement {
-                original_registration: None,
-                peer,
-                export_policy: Some(new.clone()),
-            })
-            .collect(),
-        reply,
-    });
+    (manager, receivers)
+}
+
+/// Member 0 needs raw, variant and private envelopes. Its writer can accept
+/// the raw and variant, but not the private envelope at the end of planning.
+#[test]
+fn rs_control_plan_finish_refuses_a_partial_writer_reservation() {
+    use rustbgpd_telemetry::reason_labels::PacedFallbackCause;
+
+    let (mut manager, receivers) = prepend_reload_fixture(1);
+    let peers = [member(0), member(1)];
+    let source = manager.grouped_member_of(peers[0]).unwrap();
+    let writer = manager.outbound_peers[&peers[0]].clone();
+    let _occupied = writer.try_reserve_many(writer.capacity() - 2).unwrap();
+    let _response = start_clean_transition(&mut manager, &peers, &community_chain(NEW));
+    loop {
+        let pending = manager.pending_clean_policy_transition.take().unwrap();
+        match manager.advance_clean_policy_transition(pending) {
+            CleanPolicyTransitionAdvance::Continue(next) => {
+                manager.pending_clean_policy_transition = Some(next);
+            }
+            CleanPolicyTransitionAdvance::Committed(_) => panic!("no slot for the private rows"),
+            CleanPolicyTransitionAdvance::Fallback(mut failed, cause) => {
+                assert_eq!(cause, PacedFallbackCause::WriterUnavailable);
+                assert_eq!(writer.capacity(), 1, "the raw permit is still held");
+                failed.discard_uncommitted_transition(&mut manager).unwrap();
+                break;
+            }
+        }
+    }
+    assert_eq!(writer.capacity(), 2, "handoff releases all reservations");
+    for (peer, receiver) in peers.into_iter().zip(receivers) {
+        assert_eq!(manager.grouped_member_of(peer), Some(source));
+        assert!(receiver.is_empty(), "no partial policy update for {peer}");
+    }
+}
+
+/// A writer failure after member 0's private rows and its RS ASN's variant
+/// are built releases both a route at a time: the fallback turn passes a
+/// rule-row retirement checkpoint per rewritten route, never dropping a
+/// table whole.
+#[test]
+fn rs_control_fallback_retires_rule_rows_a_route_at_a_time() {
+    use rustbgpd_telemetry::reason_labels::PacedFallbackCause;
+    const ROWS: usize = 4_096;
+    let (mut manager, mut receivers) = prepend_reload_fixture(ROWS);
+    drop(receivers.pop());
+    let _response =
+        start_clean_transition(&mut manager, &[member(0), member(1)], &community_chain(NEW));
     let mut fallback = None;
     while let Some(pending) = manager.pending_clean_policy_transition.take() {
         let mut cause = None;

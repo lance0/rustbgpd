@@ -113,6 +113,8 @@ enum Page {
 
 pub(super) struct SourceDeparture {
     pub(super) source: PeerId,
+    /// Nonordinary resets have a terminal action and take one unit per poll.
+    pub(super) after: Option<super::peer_lifecycle::AfterDeparture>,
     private: PrivateTables,
     // Outbound-only retirement has no deferred selection or rejection cleanup.
     pub(super) private_only: bool,
@@ -147,6 +149,7 @@ impl SourceDeparture {
     fn private_only(source: PeerId, private: PrivateTables, had_input: bool) -> Self {
         Self {
             source,
+            after: None,
             private,
             private_only: true,
             had_input,
@@ -480,6 +483,7 @@ impl RibManager {
         };
         let mut work = Box::new(SourceDeparture {
             source,
+            after: None,
             peers,
             affected,
             detached,
@@ -679,6 +683,7 @@ impl RibManager {
             }
             let (source, private_only, had_input) =
                 (work.source, work.private_only, work.had_input);
+            let after = work.after.take();
             self.source_departure = None;
             // The last admitted export can release the final strong reference
             // to a departed route's attributes. Use the same retirement owner
@@ -696,6 +701,9 @@ impl RibManager {
                 });
             }
             self.finish_source_departure_markers();
+            if let Some(after) = after {
+                after.finish(self, source);
+            }
             if had_input {
                 super::slice_timing::source_departure_finished(source);
             }
@@ -749,6 +757,22 @@ impl RibManager {
             self.traced_route_chunk();
             return false;
         }
+        if self
+            .source_departure
+            .as_ref()
+            .is_some_and(|work| work.after.is_some())
+        {
+            if self.can_observe_page_cutoff() {
+                let deadlines = self.protocol_deadlines();
+                self.observe_page_cutoffs(deadlines, tokio::time::Instant::now());
+            }
+            if self.stale_expiry.is_some() || self.expiry_cutoffs.any_exhausted() {
+                // This source's disjointness proof does not cover another
+                // peer (or another timer) at the same drained cutoff.
+                self.advance_source_departure();
+                return true;
+            }
+        }
         let work = self
             .source_departure
             .as_mut()
@@ -779,8 +803,6 @@ impl RibManager {
                 }
             }
         }
-        // A key-page seam: one parked UPDATE may pass a head that waits for
-        // the whole departure, such as the next session end.
         // A key-page seam after enough of the departure's own work: one
         // parked UPDATE may pass a head that waits for the whole departure,
         // such as the next session end.

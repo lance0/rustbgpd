@@ -238,6 +238,34 @@ impl PeerSession {
         self.hard_reset_teardown = false;
     }
 
+    /// Run a `SendRouteRefresh` command. Synchronous and independent of
+    /// outbound state: the request goes on the writer's priority channel and
+    /// changes nothing an outbound encode or replay reads, so owned work
+    /// answers it inline when it reaches the head of the held commands.
+    pub(super) fn answer_route_refresh(
+        &mut self,
+        afi: Afi,
+        safi: Safi,
+    ) -> Result<(), PeerCommandError> {
+        if self.fsm.state() != SessionState::Established {
+            return Err(PeerCommandError::NotEstablished);
+        }
+        // A family that is never requested needs no capability.
+        if requests_route_refresh((afi, safi))
+            && !self
+                .negotiated
+                .as_ref()
+                .is_some_and(|n| n.peer_route_refresh)
+        {
+            return Err(PeerCommandError::RouteRefreshUnsupported);
+        }
+        if !self.negotiated_families().contains(&(afi, safi)) {
+            return Err(PeerCommandError::FamilyNotNegotiated { afi, safi });
+        }
+        self.send_route_refresh(afi, safi)
+            .map_err(PeerCommandError::SendFailed)
+    }
+
     /// Enqueue one plain ROUTE-REFRESH for a negotiated family.
     /// A request while one for the family is still queued is not queued
     /// again: the queued request reaches the peer after whatever prompted
@@ -1774,29 +1802,7 @@ impl PeerSession {
                 ControlFlow::Continue(())
             }
             PeerCommand::SendRouteRefresh { afi, safi, reply } => {
-                if self.fsm.state() != SessionState::Established {
-                    let _ = reply.send(Err(PeerCommandError::NotEstablished));
-                    return ControlFlow::Continue(());
-                }
-                // A family that is never requested needs no capability.
-                if requests_route_refresh((afi, safi))
-                    && !self
-                        .negotiated
-                        .as_ref()
-                        .is_some_and(|n| n.peer_route_refresh)
-                {
-                    let _ = reply.send(Err(PeerCommandError::RouteRefreshUnsupported));
-                    return ControlFlow::Continue(());
-                }
-                if !self.negotiated_families().contains(&(afi, safi)) {
-                    let _ = reply.send(Err(PeerCommandError::FamilyNotNegotiated { afi, safi }));
-                    return ControlFlow::Continue(());
-                }
-                if let Err(e) = self.send_route_refresh(afi, safi) {
-                    let _ = reply.send(Err(PeerCommandError::SendFailed(e)));
-                } else {
-                    let _ = reply.send(Ok(()));
-                }
+                let _ = reply.send(self.answer_route_refresh(afi, safi));
                 ControlFlow::Continue(())
             }
             PeerCommand::RevalidateImport { delta, reply } => {

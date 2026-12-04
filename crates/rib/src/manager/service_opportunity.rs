@@ -27,6 +27,14 @@ impl RibManager {
         super::intake::operation(query).actor_turn_kind() == RibActorTurnKind::Query
     }
 
+    pub(super) fn can_observe_page_cutoff(&self) -> bool {
+        self.pending_route_batches.is_empty()
+            && !self.distribution_window_open()
+            && self.first_group_deferred_intents.is_empty()
+            && matches!(self.first_group_held_head, HeldHead::Open)
+            && !self.departure_page_open()
+    }
+
     // A due checkpoint cannot capture a narrower FIFO while an older owner
     // still holds the actor. Capture only when expiry can fire in this turn.
     fn service_expiry_bound(
@@ -35,11 +43,7 @@ impl RibManager {
         earliest: Instant,
         now: Instant,
     ) -> Option<Instant> {
-        if !self.pending_route_batches.is_empty()
-            || self.distribution_window_open()
-            || !self.first_group_deferred_intents.is_empty()
-            || !matches!(self.first_group_held_head, HeldHead::Open)
-        {
+        if !self.can_observe_page_cutoff() {
             return None;
         }
         if let Some(bound) = self.expiry_cutoffs.captured_at(timer)
@@ -51,15 +55,28 @@ impl RibManager {
     }
 
     pub(super) fn departure_read_allowed(&self, query: &RibUpdate) -> bool {
+        let query = super::intake::operation(query);
+        if let Some(expiry) = self.stale_expiry {
+            // Pending owners can affect other families, not just the current
+            // source's. An unrelated installed writer's policy is independent.
+            return matches!(query, RibUpdate::QueryInstalledExportChain { peer, .. }
+                if !self.stale_expiry_covers(expiry, *peer)
+                    && self.source_departure.as_ref().is_none_or(|work| work.source != *peer));
+        }
         let Some(work) = &self.source_departure else {
             return true;
         };
-        match super::intake::operation(query) {
-            RibUpdate::QueryInstalledExportChain { .. } => true,
+        match query {
+            RibUpdate::QueryInstalledExportChain { peer, .. } => {
+                work.after.is_none() || work.source != *peer
+            }
             RibUpdate::LookupBestPath { prefix, .. }
             | RibUpdate::ExplainBestPath {
                 prefix, peer: None, ..
-            } => !work.holds_family(prefix_family(prefix)),
+            } => {
+                !work.holds_family(prefix_family(prefix))
+                    && (work.after.is_none() || !self.expiry_cutoffs.any_exhausted())
+            }
             _ => false,
         }
     }
@@ -103,28 +120,28 @@ impl RibManager {
         {
             return false;
         }
-        if self.source_departure.is_none() {
+        if self.source_departure.is_none() && self.stale_expiry.is_none() {
             self.settle_eor_after_pass();
             self.publish_export_roster();
         }
-        let reads_caught_up = self.offer_service_reads();
 
         let now = Instant::now();
         let mut blocked = false;
-        for (timer, deadline) in [
-            (ExpiryTimer::RtcEor, self.next_eor_hold_deadline()),
-            (
-                ExpiryTimer::Conditional,
-                self.next_conditional_advertisement_deadline(),
-            ),
-            (ExpiryTimer::GrStale, self.next_gr_deadline()),
-            (ExpiryTimer::LlgrStale, self.next_llgr_deadline()),
-            (ExpiryTimer::RefreshWindow, self.next_refresh_deadline()),
-            (
-                ExpiryTimer::SelectionDeferral,
-                self.next_selection_deferral_deadline(),
-            ),
-        ] {
+        let deadlines = self.protocol_deadlines();
+        if (self.stale_expiry.is_some()
+            || self
+                .source_departure
+                .as_ref()
+                .is_some_and(|work| work.after.is_some()))
+            && self.can_observe_page_cutoff()
+        {
+            self.observe_page_cutoffs(deadlines, now);
+        }
+        let reads_caught_up = self.offer_service_reads();
+        if self.stale_expiry.is_some() {
+            return false;
+        }
+        for (timer, deadline) in deadlines {
             let Some(earliest) = deadline.filter(|due| *due <= now) else {
                 continue;
             };
@@ -135,6 +152,13 @@ impl RibManager {
             if !self.service_timer_allowed(timer, bound) {
                 blocked = true;
                 continue;
+            }
+            if matches!(timer, ExpiryTimer::GrStale | ExpiryTimer::LlgrStale) {
+                // Only now is it safe to start expiry: no retained writer,
+                // route chunks or older owner can shorten these cutoffs.
+                // Admission may resume between this peer's departure pages;
+                // a sibling timer already due must keep *this* FIFO boundary.
+                self.observe_page_cutoffs(deadlines, now);
             }
             self.expiry_cutoffs.clear(timer);
             self.fire_protocol_expiry(timer, bound);
@@ -151,6 +175,44 @@ impl RibManager {
                 .summary_rx
                 .as_ref()
                 .is_none_or(tokio::sync::mpsc::Receiver::is_empty)
+    }
+
+    pub(super) fn protocol_deadlines(
+        &mut self,
+    ) -> [(ExpiryTimer, Option<Instant>); ExpiryTimer::COUNT] {
+        [
+            (ExpiryTimer::RtcEor, self.next_eor_hold_deadline()),
+            (
+                ExpiryTimer::Conditional,
+                self.next_conditional_advertisement_deadline(),
+            ),
+            (ExpiryTimer::GrStale, self.next_gr_deadline()),
+            (ExpiryTimer::LlgrStale, self.next_llgr_deadline()),
+            (ExpiryTimer::RefreshWindow, self.next_refresh_deadline()),
+            (
+                ExpiryTimer::SelectionDeferral,
+                self.next_selection_deferral_deadline(),
+            ),
+        ]
+    }
+
+    pub(super) fn observe_page_cutoffs(
+        &mut self,
+        deadlines: [(ExpiryTimer, Option<Instant>); ExpiryTimer::COUNT],
+        now: Instant,
+    ) {
+        let backlog = self.primary_backlog();
+        for (timer, due) in deadlines {
+            // This cutoff was already drained and owns all of its remaining peers.
+            if self
+                .stale_expiry
+                .is_some_and(|expiry| expiry.timer() == timer)
+            {
+                continue;
+            }
+            self.expiry_cutoffs
+                .observe(timer, due.filter(|&d| d <= now), now, backlog);
+        }
     }
 
     fn service_timer_allowed(&mut self, timer: ExpiryTimer, bound: Instant) -> bool {
@@ -181,17 +243,11 @@ impl RibManager {
                 self.fire_conditional_advertisement_timers(bound);
             }
             ExpiryTimer::GrStale => {
-                let expired: Vec<_> = self
-                    .gr_stale_deadlines
-                    .iter()
-                    .filter(|&(_, &deadline)| deadline <= bound)
-                    .map(|(&peer, _)| peer)
-                    .collect();
-                for peer in expired {
-                    self.sweep_gr_stale(peer);
-                }
+                self.stale_expiry = Some(super::graceful_restart::StaleExpiry::Gr(bound));
             }
-            ExpiryTimer::LlgrStale => self.sweep_expired_llgr_stale(bound),
+            ExpiryTimer::LlgrStale => {
+                self.stale_expiry = Some(super::graceful_restart::StaleExpiry::Llgr(bound));
+            }
             ExpiryTimer::RefreshWindow => self.expire_refresh_windows(bound),
             ExpiryTimer::SelectionDeferral => self.expire_selection_deferral(),
         }

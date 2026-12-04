@@ -157,11 +157,10 @@ pub(in crate::manager) struct PrestagedTransitionInventory {
 
 impl PrestagedTransitionInventory {
     fn fail(&mut self, key: (Prefix, u32), term: &'static str) {
-        let prior = self.failed.insert(key, term);
+        // The walk visits each untouched key once; reconciliation clears its old failure first.
+        self.failed.insert(key, term);
         if term == RS_CONTROL_CHANGED {
             self.rs_control_failed.insert(key, ());
-        } else if prior == Some(RS_CONTROL_CHANGED) {
-            self.rs_control_failed.remove(&key);
         }
     }
 

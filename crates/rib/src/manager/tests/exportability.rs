@@ -3615,8 +3615,12 @@ fn lifecycle_sweeps_prune_dead_rejections_and_keep_live_ones() {
             });
         }),
         ("gr expiry", RibManager::sweep_gr_stale),
-        ("llgr expiry", |manager, _| {
-            manager.sweep_expired_llgr_stale(tokio::time::Instant::now());
+        ("llgr expiry", |manager, peer| {
+            let now = tokio::time::Instant::now();
+            manager
+                .llgr_stale_deadlines
+                .insert((peer, DEFERRED_UNICAST.0, DEFERRED_UNICAST.1), now);
+            manager.sweep_expired_llgr_stale(now);
         }),
         ("llgr family expiry", |manager, peer| {
             manager.sweep_llgr_stale(peer, &[]);
