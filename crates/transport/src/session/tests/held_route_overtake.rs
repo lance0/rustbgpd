@@ -374,7 +374,7 @@ async fn run(scenario: Scenario, order: Order, two_paths: bool) -> (Vec<String>,
     }
     let before = receiver.read(&rib_tx).await;
     if order == Order::Unread {
-        return unread_run(scenario, receiver, rib_tx, actor, before).await;
+        return Box::pin(unread_run(scenario, receiver, rib_tx, actor, before)).await;
     }
 
     // The session's own path for the prefix, with enough other rows to need

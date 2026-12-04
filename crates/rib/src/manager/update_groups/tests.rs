@@ -6649,7 +6649,9 @@ fn stable_denial_rechecks_live_identity_and_label_after_prestaging() {
         write(manager.group_ribs.get_mut(&2).unwrap(), changed);
         assert!(matches!(
             manager.take_prestaged_transition_inventory(1, 2, &[]),
-            PrestagedInventoryOutcome::Degraded
+            PrestagedInventoryOutcome::Degraded(
+                rustbgpd_telemetry::reason_labels::PacedFallbackCause::InventoryRejected
+            )
         ));
         assert!(
             manager
@@ -6996,7 +6998,11 @@ const CLEAN_DESTINATION: usize = 2;
 
 /// Run one inventory chunk over `keys` against the manager's current
 /// group tables.
-fn extend_inventory(m: &RibManager, keys: &[(Prefix, u32)], rs_asns: &[u32]) -> Option<()> {
+fn extend_inventory(
+    m: &RibManager,
+    keys: &[(Prefix, u32)],
+    rs_asns: &[u32],
+) -> Result<(), rustbgpd_telemetry::reason_labels::PacedFallbackCause> {
     let mut inventory = CleanPolicyTransitionInventoryBuilder::default();
     m.extend_clean_policy_transition_inventory(
         CLEAN_SOURCE,
@@ -7017,9 +7023,10 @@ fn inventory_manager(source: GroupRibOut, destination: GroupRibOut) -> RibManage
 /// Degradation paths of the clean-transition inventory walk, each of
 /// which hands the whole cohort back to the authoritative per-peer
 /// machinery: a source flip under the snapshot, and an RFC 7947
-/// control-form community in the delta. Both are asserted against the
-/// accepting shape so the `None` is attributable to the tested term
-/// and not to the wire-form change that carries it.
+/// control set that differs between the generations. Both are asserted
+/// against the accepting shape so the `Err` is attributable to the tested
+/// term and not to the wire-form change that carries it. A control set
+/// equal on both sides rides the shared delta under its rule.
 #[test]
 fn clean_transition_inventory_degrades_on_source_flip_and_control_tag() {
     // Control-space for RS_ASN: administrator 0 (`0:TARGET_ASN`, the
@@ -7037,24 +7044,51 @@ fn clean_transition_inventory_degrades_on_source_flip_and_control_tag() {
 
     let m = inventory_manager(staged(OTHER1, None), staged(OTHER2, None));
     assert!(
-        extend_inventory(&m, &keys, &[]).is_none(),
+        extend_inventory(&m, &keys, &[]).is_err(),
         "a source flip under the snapshot degrades the cohort"
     );
 
     let m = inventory_manager(staged(OTHER1, None), staged(OTHER1, Some(PLAIN_COMM)));
     assert!(
-        extend_inventory(&m, &keys, &[RS_ASN]).is_some(),
+        extend_inventory(&m, &keys, &[RS_ASN]).is_ok(),
         "the same-source wire-form change alone stays on the shared path"
     );
 
     let m = inventory_manager(staged(OTHER1, None), staged(OTHER1, Some(TAGGED_COMM)));
-    assert!(
-        extend_inventory(&m, &keys, &[RS_ASN]).is_none(),
-        "a control-form community in the delta degrades the cohort"
+    assert_eq!(
+        extend_inventory(&m, &keys, &[RS_ASN]),
+        Err(rustbgpd_telemetry::reason_labels::PacedFallbackCause::RsControlChanged),
+        "a control set changed between the generations degrades the cohort"
     );
     assert!(
-        extend_inventory(&m, &keys, &[]).is_some(),
+        extend_inventory(&m, &keys, &[]).is_ok(),
         "with no rs-control ASN in the cohort the same delta stays shared"
+    );
+
+    // The same control set on both sides with a changed attribute rides.
+    let tagged = |local_pref| {
+        let mut route = route_with_comm(prefix(1), OTHER1, TAGGED_COMM);
+        let mut attrs = route.attributes.to_vec();
+        attrs.push(PathAttribute::LocalPref(local_pref));
+        route.attributes = crate::attr_set::AttrSet::new(attrs);
+        group_with(&[announce_route_delta(route)])
+    };
+    let m = inventory_manager(tagged(100), tagged(200));
+    let mut inventory = CleanPolicyTransitionInventoryBuilder::default();
+    assert_eq!(
+        m.extend_clean_policy_transition_inventory(
+            CLEAN_SOURCE,
+            CLEAN_DESTINATION,
+            &keys,
+            &[RS_ASN],
+            &mut inventory,
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        inventory.rules,
+        [1],
+        "the tagged row carries its interned rule"
     );
 }
 
@@ -7114,10 +7148,10 @@ fn clean_transition_source_flip_emits_one_structured_info_event() {
         // Sibling tests may register this process-wide callsite without a
         // subscriber. Warm it inside this scope, then refresh its cached
         // interest before measuring the real degradation.
-        assert!(extend_inventory(&manager, &[key], &[]).is_none());
+        assert!(extend_inventory(&manager, &[key], &[]).is_err());
         tracing::callsite::rebuild_interest_cache();
         captured.lock().unwrap().clear();
-        assert!(extend_inventory(&manager, &[key], &[]).is_none());
+        assert!(extend_inventory(&manager, &[key], &[]).is_err());
     });
 
     let events = captured.lock().unwrap();
@@ -7149,19 +7183,19 @@ fn clean_transition_inventory_degrades_on_table_drift() {
 
     let m = inventory_manager(staged(), group_with(&[]));
     assert!(
-        extend_inventory(&m, &keys, &[]).is_none(),
+        extend_inventory(&m, &keys, &[]).is_err(),
         "the destination no longer stages the snapshot key"
     );
 
     let m = inventory_manager(group_with(&[]), staged());
     assert!(
-        extend_inventory(&m, &keys, &[]).is_none(),
+        extend_inventory(&m, &keys, &[]).is_err(),
         "the source no longer stages the snapshot key"
     );
 
     let m = inventory_manager(staged(), staged());
     assert!(
-        extend_inventory(&m, &keys, &[]).is_some(),
+        extend_inventory(&m, &keys, &[]).is_ok(),
         "an undrifted pair completes the chunk"
     );
 }

@@ -665,8 +665,16 @@ fn tagged_keys(update: &OutboundRouteUpdate, tag: u32) -> Vec<String> {
         update
             .announce
             .iter()
-            .filter(|route| tagged(route.communities()))
-            .map(|route| format!("{:?}", route.prefix)),
+            .enumerate()
+            .filter(|&(index, route)| {
+                // The rule exclusion transport applies for this member.
+                let excluded = update
+                    .announce_rule_exclusion
+                    .as_deref()
+                    .is_some_and(|exclusion| exclusion.excludes(update.announce_rule(index)));
+                !excluded && tagged(route.communities())
+            })
+            .map(|(_, route)| format!("{:?}", route.prefix)),
     );
     keys.extend(
         update
@@ -4225,3 +4233,4 @@ mod cohort_capture;
 mod cold_cohort_ownership;
 mod idle_pass_capture;
 mod retained_residue;
+mod rs_control_reload;

@@ -318,6 +318,8 @@ pub(crate) fn chunkable(update: &OutboundRouteUpdate) -> bool {
         && !update.request_refresh_all_negotiated
         && update.shared_group_encode.is_none()
         && update.announce_source_exclusion.is_none()
+        && update.announce_rule_exclusion.is_none()
+        && update.announce_rules.is_empty()
         && update.shared_withdraw.is_empty()
         && (update.next_hop_override.is_empty()
             || update.next_hop_override.len() == update.announce.len())

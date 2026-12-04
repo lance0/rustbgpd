@@ -247,6 +247,7 @@ async fn authoritative_reload_and_restore_match_synchronous_receiver_updates() {
 }
 
 mod exact_probe_work;
+mod rs_control_rules;
 mod stable_denial;
 
 mod dirty_prestage;

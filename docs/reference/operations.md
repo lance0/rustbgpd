@@ -2232,6 +2232,7 @@ promotion that retains every route and cleanup of an empty peer add zero.
 | `owed_row_cap` | The receiver fell behind the owed-row list cap during the job and was evicted to a whole-table resync; `bgp_rib_outbound_owing_fallback_total` counts the same eviction |
 | `inventory_missing`, `inventory_incomplete` | A dense scan started because a prepared inventory was absent, unfinished or no longer covered the cohort |
 | `inventory_rejected` | The fenced inventory failed a check on group state, route identity, the groups' export denials or a member's denial history. A group in a normal table passes with at most 56 stable unicast denials. Larger sets take the authoritative path. Denial tables don't shrink, but the check reads the smaller of the current and destination tables, so a reload is refused for size only when both groups' denial tables once held more than 56 |
+| `rs_control_changed` | A changed route's RFC 7947 control communities differ between the current and destination groups' copies of its source route, so a member's suppression or prepend could change. Both groups normally hold the same source route, so this cause marks a defensive check. Routes whose control communities are unchanged go through the clean transition under shared rules |
 | `dirty_proof_retired` | Dirty-row reconciliation discarded a completed export proof. More than 1,024 rows needed probing or the changed-row probe failed. Withdrawals alone require no new encoded lengths. |
 | `exact_export` | The cohort could not prove exact export of its announcements |
 | `small_departure` | A nonempty source departure took the synchronous path at or below 256 receiver-keys (affected unicast prefixes and FlowSpec keys times registered outbound peers) |
@@ -2279,7 +2280,8 @@ For either fallback outcome, group the new series by the initiating cause.
 Member and slot checks report `ineligible_shape`, `group_changed`,
 `already_dirty`, `forced_resync`, `orf_pending`, `selection_release` or
 `slot_busy`. Inventory and send checks report `inventory_rejected`,
-`exact_export`, `source_changed`, `writer_unavailable` or `commit_refused`.
+`rs_control_changed`, `exact_export`, `source_changed`, `writer_unavailable`
+or `commit_refused`.
 The precommit watchdog reports `lag`.
 
 ```promql

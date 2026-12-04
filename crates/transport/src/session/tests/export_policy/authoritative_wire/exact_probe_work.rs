@@ -130,6 +130,7 @@ fn packed_source_frames(
             &mut cache,
             &update.announce,
             &update.next_hop_override,
+            &[],
             indices,
         )
         .expect("authoritative shared payload must encode");

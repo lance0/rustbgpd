@@ -3,7 +3,7 @@ use super::{
     BatchedMemberSupplement, BatchedTransitionCounters, BatchedTransitionInventory,
     CleanPolicyTransitionInventory, CleanPolicyTransitionInventoryBuilder, FastMap, GroupKey,
     GroupMembership, GroupRibOut, LargeCommunity, NextHopAction, PolicyAction, PolicyChain,
-    PolicyTransitionGroupStart, Prefix, RibManager, Route, UpdateGroupClassification,
+    PolicyTransitionGroupStart, Prefix, RibManager, Route, RuleClasses, UpdateGroupClassification,
     classify_update_group, routes_equal, source_control_input,
 };
 use crate::PeerId;
@@ -29,27 +29,47 @@ fn inventory_degraded(source: usize, destination: usize, key: Option<(Prefix, u3
 /// One destination entry's verdict in a clean-transition inventory walk.
 enum InventoryEntry {
     Unchanged,
-    /// Announced in the shared delta. `tagged` reports an RFC 7947
-    /// control-form community for one of the walk's RS ASNs.
+    /// Announced in the shared delta under its RFC 7947 control rule
+    /// (`0` when neither side carries a control community).
     Changed {
         next_hop: Option<NextHopAction>,
-        tagged: bool,
+        rule: u32,
     },
+}
+
+/// The inventory term of a key whose source control communities differ
+/// between the two groups: member verdicts may flip, so no shared delta can
+/// carry it.
+const RS_CONTROL_CHANGED: &str = "rs-control source changed";
+
+/// The paced fallback cause of an inventory term.
+fn degraded_cause(term: &str) -> PacedFallbackCause {
+    if term == RS_CONTROL_CHANGED {
+        PacedFallbackCause::RsControlChanged
+    } else {
+        PacedFallbackCause::InventoryRejected
+    }
 }
 
 /// The per-key checks every clean-transition inventory walk applies to one
 /// staged destination entry: the source group stages the same key (`Err`
 /// "source table drift") from the same source peer (`Err` "source flip").
-/// A changed entry is reported with its rs-control tag verdict, taken on
-/// EITHER side of policy (see
+/// With RS ASNs in play, both groups' SOURCE control communities must decide
+/// the same verdicts (`Err` [`RS_CONTROL_CHANGED`]): an export-policy reload
+/// never changes the source route, so every member keeps its verdict and the
+/// shared delta needs only a per-member filter. A changed entry tagged on
+/// EITHER side of policy for one of `rs_asns` is interned as a rule (see
 /// [`RibManager::extend_clean_policy_transition_inventory`]).
 fn inventory_entry(
     old: &GroupRibOut,
     new: &GroupRibOut,
     route: &Route,
     rs_asns: &[u32],
+    classes: &mut RuleClasses,
 ) -> Result<InventoryEntry, &'static str> {
-    use crate::manager::distribution::rs_control::rs_control_route_tagged;
+    use crate::manager::distribution::rs_control::{
+        rs_control_projection, rs_control_route_tagged,
+    };
     let key = (route.prefix, route.path_id);
     let prior = old
         .table
@@ -57,6 +77,15 @@ fn inventory_entry(
         .ok_or("source table drift")?;
     if prior.peer != route.peer {
         return Err("source flip");
+    }
+    let source = (!rs_asns.is_empty()).then(|| new.source_control(key));
+    if let Some((communities, large)) = source {
+        let (old_communities, old_large) = old.source_control(key);
+        if rs_control_projection(old_communities, old_large, rs_asns)
+            != rs_control_projection(communities, large, rs_asns)
+        {
+            return Err(RS_CONTROL_CHANGED);
+        }
     }
     let next_hop = new.nh_override(key);
     if routes_equal(prior, route) {
@@ -67,16 +96,20 @@ fn inventory_entry(
         // these on the authoritative path until shared qualification covers it.
         return Err("receiver next-hop action diff");
     }
-    let tagged = !rs_asns.is_empty() && {
-        let (old_communities, old_large) = old.source_control(key);
-        let (new_communities, new_large) = new.source_control(key);
-        rs_asns.iter().any(|&rs_asn| {
+    let rule = source.map_or(0, |(communities, large)| {
+        let tagged = rs_asns.iter().any(|&rs_asn| {
             rs_control_route_tagged(route.communities(), route.large_communities(), rs_asn)
-                || rs_control_route_tagged(old_communities, old_large, rs_asn)
-                || rs_control_route_tagged(new_communities, new_large, rs_asn)
-        })
-    };
-    Ok(InventoryEntry::Changed { next_hop, tagged })
+                || rs_control_route_tagged(communities, large, rs_asn)
+        });
+        // At most one rule per destination row, plus the bounded dirty suffix
+        // a prestaged reconciliation appends.
+        let rows = new
+            .table
+            .len()
+            .saturating_add(crate::manager::POLICY_TRANSITION_ROUTE_SLICE);
+        classes.rule_for(tagged, (communities, large), rs_asns, rows)
+    });
+    Ok(InventoryEntry::Changed { next_hop, rule })
 }
 
 /// An absent first-write handle means the key was inserted after tracking began.
@@ -99,7 +132,7 @@ struct InventoryBlock {
 pub(in crate::manager) struct PrestagedTransitionInventory {
     source: usize,
     destination: usize,
-    /// Every distinct RS ASN configured when the walk began; `tagged` is
+    /// Every distinct RS ASN configured when the walk began; `rules` are
     /// relative to this set.
     rs_asns: Vec<u32>,
     /// Next destination slab slot to visit.
@@ -111,14 +144,33 @@ pub(in crate::manager) struct PrestagedTransitionInventory {
     /// Owned rows probed in bounded slices and reconciled before final sealing.
     pub(in crate::manager) announce: Vec<Route>,
     pub(in crate::manager) next_hop_override: Vec<Option<NextHopAction>>,
+    /// The RFC 7947 control rule of each `announce` row, aligned with it.
+    rules: Vec<u32>,
+    classes: Box<RuleClasses>,
     pub(in crate::manager) probe: Option<crate::manager::distribution::PrestagedTransitionProbe>,
     /// Keys failing a drift check as of their last visit.
     failed: ShardedMap<(Prefix, u32), &'static str>,
-    /// Changed keys tagged for an ASN in `rs_asns`.
-    tagged: ShardedMap<(Prefix, u32), ()>,
+    /// The keys of `failed` whose term is [`RS_CONTROL_CHANGED`], so the
+    /// fenced re-check finds the preferred cause without a scan.
+    rs_control_failed: ShardedMap<(Prefix, u32), ()>,
 }
 
 impl PrestagedTransitionInventory {
+    fn fail(&mut self, key: (Prefix, u32), term: &'static str) {
+        let prior = self.failed.insert(key, term);
+        if term == RS_CONTROL_CHANGED {
+            self.rs_control_failed.insert(key, ());
+        } else if prior == Some(RS_CONTROL_CHANGED) {
+            self.rs_control_failed.remove(&key);
+        }
+    }
+
+    fn clear_failure(&mut self, key: (Prefix, u32)) {
+        if self.failed.remove(&key) == Some(RS_CONTROL_CHANGED) {
+            self.rs_control_failed.remove(&key);
+        }
+    }
+
     fn original_position(&self, slot: u32, key: (Prefix, u32)) -> Option<usize> {
         let slot = slot as usize;
         let block = self.blocks.get(slot / 64)?;
@@ -138,8 +190,8 @@ impl PrestagedTransitionInventory {
     fn apply_row_changes(
         &mut self,
         mut removals: Vec<usize>,
-        mut replacements: FastMap<usize, (&Route, Option<NextHopAction>)>,
-        additions: Vec<(&Route, Option<NextHopAction>)>,
+        mut replacements: FastMap<usize, (&Route, Option<NextHopAction>, u32)>,
+        additions: Vec<(&Route, Option<NextHopAction>, u32)>,
         checkpoint: impl Fn(),
     ) -> Vec<usize> {
         let mut changed_positions = Vec::with_capacity(replacements.len() + additions.len());
@@ -159,20 +211,22 @@ impl PrestagedTransitionInventory {
             );
             self.announce.swap_remove(index);
             self.next_hop_override.swap_remove(index);
+            self.rules.swap_remove(index);
             if let Some(probe) = &mut self.probe {
                 probe.forget_length_at(index);
                 probe.encoded_lengths.swap_remove(index);
             }
         }
-        for (index, (route, next_hop)) in replacements {
+        for (index, (route, next_hop, rule)) in replacements {
             checkpoint();
             #[cfg(test)]
             crate::manager::slice_timing::record_work("fenced_compaction_visits", 1);
             self.announce[index] = route.clone();
             self.next_hop_override[index] = next_hop;
+            self.rules[index] = rule;
             changed_positions.push(index);
         }
-        for (route, next_hop) in additions {
+        for (route, next_hop, rule) in additions {
             checkpoint();
             #[cfg(test)]
             if self.announce.capacity() == self.announce.len()
@@ -189,6 +243,7 @@ impl PrestagedTransitionInventory {
             changed_positions.push(self.announce.len());
             self.announce.push(route.clone());
             self.next_hop_override.push(next_hop);
+            self.rules.push(rule);
             if let Some(probe) = &mut self.probe {
                 probe.encoded_lengths.push(0);
             }
@@ -231,12 +286,16 @@ impl OptionalInventoryRetirement {
             blocks,
             announce,
             next_hop_override,
+            rules,
+            classes,
             probe,
             failed,
-            tagged,
+            rs_control_failed,
         } = inventory;
         if !retire_inventory_vec(announce, budget)
             || !retire_inventory_vec(next_hop_override, budget)
+            || !retire_inventory_vec(rules, budget)
+            || !classes.retire_page(budget)
             || !retire_inventory_vec(rs_asns, budget)
             || !retire_inventory_vec(blocks, budget)
         {
@@ -253,7 +312,7 @@ impl OptionalInventoryRetirement {
             *budget -= 1;
             *probe = None;
         }
-        if !retire_plain_shards(failed, budget) || !retire_plain_shards(tagged, budget) {
+        if !retire_plain_shards(failed, budget) || !retire_plain_shards(rs_control_failed, budget) {
             return false;
         }
         for log in self.logs.iter_mut().flatten() {
@@ -287,7 +346,7 @@ pub(super) fn retire_inventory_vec<T>(items: &mut Vec<T>, budget: &mut usize) ->
     true
 }
 
-/// Both the change logs and the failed/tagged proofs contain only Copy
+/// Both the change logs and the failed proofs contain only Copy
 /// entries. Hashbrown drops such a table by freeing its allocation, without
 /// iterating or clearing buckets. Only the fixed shard headers are inspected
 /// here, even when a mostly empty shard retains a large allocation.
@@ -320,8 +379,8 @@ pub(in crate::manager) enum PrestagedInventoryOutcome {
         Option<crate::manager::distribution::PrestagedTransitionProbe>,
     ),
     /// A drift check fails on the current tables: degrade exactly as the
-    /// fenced walk would.
-    Degraded,
+    /// fenced walk would, under the cause the fenced walk reports.
+    Degraded(PacedFallbackCause),
     /// The prestaged walk cannot vouch for the current tables (none, for
     /// another pair, unfinished, a group recreated, or an RS ASN outside
     /// the walk's set): run the fenced walk.
@@ -430,16 +489,15 @@ impl RibManager {
     }
 
     /// Accumulate one bounded key chunk. A withdrawal, source flip, or table
-    /// drift rejects the complete optimized plan before emission — and so
-    /// does a control-form community (RFC 7947 §2.3.2) for any of the
-    /// cohort's RS ASNs (`rs_asns`), on EITHER side of policy: the source
-    /// residue drives per-target suppression/prepend even when policy
-    /// strips the tag from the post-policy route, and a policy-added tag
-    /// needs the per-target scrub. Untagged (the overwhelming case) is
-    /// proven in this same single walk, so rs-control members ride the
-    /// shared cohort at zero extra passes; a tagged inventory hands the
-    /// whole cohort to the authoritative per-peer path, whose emit seams
-    /// apply the per-target filter.
+    /// drift rejects the complete optimized plan before emission, and so
+    /// does a key whose SOURCE control communities (RFC 7947 §2.3.2) decide
+    /// different verdicts for the cohort's RS ASNs (`rs_asns`) in the two
+    /// groups. A changed key tagged on EITHER side of policy (the source
+    /// residue drives per-target suppression and prepend even when policy
+    /// strips the tag, and a policy-added tag needs the per-target scrub)
+    /// rides the shared cohort under its interned rule: each member's
+    /// verdict is the same before and after the reload, so the shared emit
+    /// needs only the per-member rule exclusion, never a withdrawal.
     pub(in crate::manager) fn extend_clean_policy_transition_inventory(
         &self,
         source: usize,
@@ -447,14 +505,14 @@ impl RibManager {
         keys: &[(Prefix, u32)],
         rs_asns: &[u32],
         inventory: &mut CleanPolicyTransitionInventoryBuilder,
-    ) -> Option<()> {
+    ) -> Result<(), PacedFallbackCause> {
         let Some(old) = self.group_ribs.get(&source) else {
             inventory_degraded(source, destination, None, "source group missing");
-            return None;
+            return Err(PacedFallbackCause::InventoryRejected);
         };
         let Some(new) = self.group_ribs.get(&destination) else {
             inventory_degraded(source, destination, None, "destination group missing");
-            return None;
+            return Err(PacedFallbackCause::InventoryRejected);
         };
         self.replacement_checkpoint(true);
         // Fold permit counts per chunk keyed by borrowed labels, then merge
@@ -474,28 +532,27 @@ impl RibManager {
             let key = (prefix, path_id);
             let Some(route) = new.table.get(&prefix, path_id) else {
                 inventory_degraded(source, destination, Some(key), "destination table drift");
-                return None;
+                return Err(PacedFallbackCause::InventoryRejected);
             };
-            match inventory_entry(old, new, route, rs_asns) {
+            match inventory_entry(old, new, route, rs_asns, &mut inventory.classes) {
                 Err(term) => {
                     inventory_degraded(source, destination, Some(key), term);
-                    return None;
-                }
-                Ok(InventoryEntry::Changed { tagged: true, .. }) => {
-                    inventory_degraded(source, destination, Some(key), "rs-control tag");
-                    return None;
+                    return Err(degraded_cause(term));
                 }
                 Ok(InventoryEntry::Unchanged) => {}
-                Ok(InventoryEntry::Changed { next_hop, .. }) => {
+                Ok(InventoryEntry::Changed { next_hop, rule }) => {
                     if inventory.announce.capacity() == 0 {
                         self.replacement_checkpoint(true);
                         inventory.announce.reserve_exact(new.table.len());
                         self.replacement_checkpoint(true);
                         inventory.next_hop_override.reserve_exact(new.table.len());
                         self.replacement_checkpoint(true);
+                        inventory.rules.reserve_exact(new.table.len());
+                        self.replacement_checkpoint(true);
                     }
                     inventory.announce.push(route.clone());
                     inventory.next_hop_override.push(next_hop);
+                    inventory.rules.push(rule);
                 }
             }
 
@@ -540,7 +597,7 @@ impl RibManager {
             }
         }
         self.replacement_checkpoint(true);
-        Some(())
+        Ok(())
     }
 
     /// Start the unfenced inventory walk for a just-prestaged destination.
@@ -593,9 +650,11 @@ impl RibManager {
             blocks: Vec::with_capacity(initial_slots.div_ceil(64)),
             announce: Vec::new(),
             next_hop_override: Vec::new(),
+            rules: Vec::new(),
+            classes: Box::default(),
             probe: None,
             failed: ShardedMap::default(),
-            tagged: ShardedMap::default(),
+            rs_control_failed: ShardedMap::default(),
         });
     }
 
@@ -665,12 +724,10 @@ impl RibManager {
             if changed.is_some_and(|writes| writes.contains_key(&key)) {
                 continue;
             }
-            match inventory_entry(old, new, route, &prestaged.rs_asns) {
-                Err(term) => {
-                    prestaged.failed.insert(key, term);
-                }
+            match inventory_entry(old, new, route, &prestaged.rs_asns, &mut prestaged.classes) {
+                Err(term) => prestaged.fail(key, term),
                 Ok(InventoryEntry::Unchanged) => {}
-                Ok(InventoryEntry::Changed { next_hop, tagged }) => {
+                Ok(InventoryEntry::Changed { next_hop, rule }) => {
                     if prestaged.announce.capacity() == 0 {
                         // Reserve the retained proof's bounded dirty suffix
                         // while unfenced, before reconciliation can append it.
@@ -683,13 +740,13 @@ impl RibManager {
                         self.replacement_checkpoint(true);
                         prestaged.next_hop_override.reserve_exact(capacity);
                         self.replacement_checkpoint(true);
+                        prestaged.rules.reserve_exact(capacity);
+                        self.replacement_checkpoint(true);
                     }
                     prestaged.blocks[slot / 64].emitted |= 1 << (slot % 64);
                     prestaged.announce.push(route.clone());
                     prestaged.next_hop_override.push(next_hop);
-                    if tagged {
-                        prestaged.tagged.insert(key, ());
-                    }
+                    prestaged.rules.push(rule);
                 }
             }
         }
@@ -733,7 +790,6 @@ impl RibManager {
                 &mut prestaged,
                 &dirty,
                 logs[1].as_ref().expect("checked both logs"),
-                rs_asns,
             )
         } else {
             PrestagedInventoryOutcome::Unusable(PacedFallbackCause::InventoryIncomplete)
@@ -828,22 +884,16 @@ impl RibManager {
                 .copied()
                 .unwrap_or_else(|| new.table.handle(&key.0, key.1));
             let position = slot.and_then(|slot| prestaged.original_position(slot, key));
-            prestaged.failed.remove(&key);
-            prestaged.tagged.remove(&key);
+            prestaged.clear_failure(key);
             if let Some(route) = new.table.get(&key.0, key.1) {
-                match inventory_entry(old, new, route, &prestaged.rs_asns) {
-                    Err(term) => {
-                        prestaged.failed.insert(key, term);
-                    }
+                match inventory_entry(old, new, route, &prestaged.rs_asns, &mut prestaged.classes) {
+                    Err(term) => prestaged.fail(key, term),
                     Ok(InventoryEntry::Unchanged) => {}
-                    Ok(InventoryEntry::Changed { next_hop, tagged }) => {
-                        if tagged {
-                            prestaged.tagged.insert(key, ());
-                        }
+                    Ok(InventoryEntry::Changed { next_hop, rule }) => {
                         if let Some(index) = position {
-                            replacements.insert(index, (route, next_hop));
+                            replacements.insert(index, (route, next_hop, rule));
                         } else {
-                            additions.push((route, next_hop));
+                            additions.push((route, next_hop, rule));
                         }
                         continue;
                     }
@@ -899,49 +949,48 @@ impl RibManager {
         prestaged: &mut PrestagedTransitionInventory,
         dirty: &FastSet<(Prefix, u32)>,
         destination_writes: &InventoryLog,
-        rs_asns: &[u32],
     ) -> PrestagedInventoryOutcome {
         let (source, destination) = (prestaged.source, prestaged.destination);
         let (Some(old), Some(new)) = (
             self.group_ribs.get(&source),
             self.group_ribs.get(&destination),
         ) else {
-            return PrestagedInventoryOutcome::Degraded;
+            return PrestagedInventoryOutcome::Degraded(PacedFallbackCause::InventoryRejected);
         };
         if !clean_inventory_pair(old, new) {
-            return PrestagedInventoryOutcome::Degraded;
+            return PrestagedInventoryOutcome::Degraded(PacedFallbackCause::InventoryRejected);
         }
         let checkpoint = || {
             self.replacement_checkpoint_at("shared_inventory", false);
         };
         self.reconcile_prestaged_transition_rows(prestaged, dirty, destination_writes, old, new);
+        // Rules are relative to the walk's ASN superset, which covers the
+        // cohort's own ASNs: every verdict the cohort needs reads them.
         let mut inventory = CleanPolicyTransitionInventoryBuilder {
             announce: std::mem::take(&mut prestaged.announce),
             next_hop_override: std::mem::take(&mut prestaged.next_hop_override),
+            rules: std::mem::take(&mut prestaged.rules),
+            classes: std::mem::take(&mut prestaged.classes),
             ..CleanPolicyTransitionInventoryBuilder::default()
         };
-        if let Some((&key, &term)) = prestaged.failed.iter().next() {
+        // Prefer the dedicated cause: any changed source control set blocks
+        // the shared delta whatever else drifted.
+        let failed = prestaged
+            .rs_control_failed
+            .keys()
+            .next()
+            .map(|&key| (key, RS_CONTROL_CHANGED))
+            .or_else(|| {
+                prestaged
+                    .failed
+                    .iter()
+                    .next()
+                    .map(|(&key, &term)| (key, term))
+            });
+        if let Some((key, term)) = failed {
             inventory_degraded(source, destination, Some(key), term);
             inventory.retire_with(&mut |force| self.replacement_checkpoint(force));
-            return PrestagedInventoryOutcome::Degraded;
-        }
-        // `tagged` is relative to the walk's ASN superset: re-ask each
-        // tagged key about the cohort's own ASNs (none ⇒ no tag check).
-        if !rs_asns.is_empty() {
-            for &key in prestaged.tagged.keys() {
-                checkpoint();
-                let tagged = new.table.get(&key.0, key.1).is_some_and(|route| {
-                    matches!(
-                        inventory_entry(old, new, route, rs_asns),
-                        Ok(InventoryEntry::Changed { tagged: true, .. })
-                    )
-                });
-                if tagged {
-                    inventory_degraded(source, destination, Some(key), "rs-control tag");
-                    inventory.retire_with(&mut |force| self.replacement_checkpoint(force));
-                    return PrestagedInventoryOutcome::Degraded;
-                }
-            }
+            return PrestagedInventoryOutcome::Degraded(degraded_cause(term));
         }
         // Permit counts: one per staged entry under the group-uniform
         // label, so `source_counts` already holds the per-source fold
@@ -1020,7 +1069,18 @@ impl RibManager {
         };
         // As in retire_plain_shards, these maps have no entry destructors.
         // Draining a sparse proof would visit its buckets inside the fence.
-        drop((logs, prestaged.failed, prestaged.tagged, prestaged.blocks));
+        drop((
+            logs,
+            prestaged.failed,
+            prestaged.rs_control_failed,
+            prestaged.blocks,
+        ));
+        prestaged
+            .classes
+            .retire_with(&mut || self.replacement_checkpoint(false));
+        crate::manager::retire_vec(&mut prestaged.rules, &mut || {
+            self.replacement_checkpoint(false);
+        });
         if let Some(mut probe) = prestaged.probe.take() {
             probe.retire_with(&mut || self.replacement_checkpoint(false));
         }
@@ -1552,8 +1612,8 @@ impl RibManager {
     /// control-form community for one of the cohort's rs-control ASNs on
     /// either side of policy — per-target suppress/prepend/scrub cannot
     /// ride a shared payload, so the caller degrades the cohort to the
-    /// ordinary per-member machinery (the clean transition's
-    /// tagged-inventory posture). A speculative single-best refusal hands
+    /// ordinary per-member machinery (the clean transition carries
+    /// such keys under rule classes instead). A speculative single-best refusal hands
     /// any partial inventory to the newly created table's retirement owner.
     ///
     /// The shared announce carries each destination entry whose wire
@@ -1964,18 +2024,84 @@ mod growth_tests {
         manager
     }
 
-    fn growth_inventory(source_flip: bool) -> RibManager {
+    /// The fenced re-check reports the dedicated cause whenever any key
+    /// fails with a changed source control set, however many other keys
+    /// failed first, and the first other failure otherwise; a re-checked
+    /// key that no longer fails drops out of both.
+    #[test]
+    fn prestaged_recheck_prefers_the_rs_control_cause() {
+        let degraded = |rs_control: bool, cleared: bool| {
+            let mut manager = inventory_manager();
+            let route = |index: u32, peer: u8| {
+                make_route_with_lp(
+                    Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000 + index), 32),
+                    Ipv4Addr::new(192, 0, 2, peer),
+                    100,
+                )
+            };
+            // Source flips.
+            for index in 0..256 {
+                manager
+                    .group_ribs
+                    .get_mut(&1)
+                    .unwrap()
+                    .table
+                    .insert(route(index, 1));
+                manager
+                    .group_ribs
+                    .get_mut(&2)
+                    .unwrap()
+                    .table
+                    .insert(route(index, 2));
+            }
+            let changed = (
+                Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0100), 32)),
+                0,
+            );
+            if rs_control {
+                // `0:65000` in the old generation only.
+                let mut tagged = route(256, 1);
+                let mut attrs = tagged.attributes.to_vec();
+                attrs.push(PathAttribute::Communities(vec![65_000]));
+                tagged.attributes = crate::attr_set::AttrSet::new(attrs);
+                manager.group_ribs.get_mut(&1).unwrap().table.insert(tagged);
+                manager
+                    .group_ribs
+                    .get_mut(&2)
+                    .unwrap()
+                    .table
+                    .insert(route(256, 1));
+            }
+            manager.begin_prestaged_transition_inventory(1, 2);
+            while !manager.extend_prestaged_transition_inventory() {}
+            if cleared {
+                // Churn drops the old set after the walk: the logged key is
+                // re-checked at the fence and no longer fails.
+                let group = manager.group_ribs.get_mut(&1).unwrap();
+                group.table.insert(route(256, 1));
+                group.inventory_log.as_mut().unwrap().insert(changed, None);
+            }
+            match manager.take_prestaged_transition_inventory(1, 2, &[65_000]) {
+                PrestagedInventoryOutcome::Degraded(cause) => cause,
+                _ => panic!("the source flips degrade the inventory"),
+            }
+        };
+        assert_eq!(
+            degraded(false, false),
+            PacedFallbackCause::InventoryRejected
+        );
+        assert_eq!(degraded(true, false), PacedFallbackCause::RsControlChanged);
+        assert_eq!(degraded(true, true), PacedFallbackCause::InventoryRejected);
+    }
+
+    fn growth_inventory() -> RibManager {
         let mut manager = inventory_manager();
         // Seed the frozen slab before the walk. A later append follows the
         // ordinary dirty log and does not extend the initial walk.
         for index in 0..u32::try_from(2 * crate::fast_hash::SHARD_SPLIT_AT).unwrap() {
             let prefix = Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000 + index), 32);
             let old = make_route_with_lp(prefix, Ipv4Addr::new(192, 0, 2, 1), 100);
-            let mut new = make_route_with_lp(
-                prefix,
-                Ipv4Addr::new(192, 0, 2, if source_flip { 2 } else { 1 }),
-                200,
-            );
+            let mut new = make_route_with_lp(prefix, Ipv4Addr::new(192, 0, 2, 2), 200);
             let mut attrs = new.attributes.to_vec();
             attrs.push(PathAttribute::Communities(vec![(65_000 << 16) | 7]));
             new.attributes = crate::attr_set::AttrSet::new(attrs);
@@ -1986,46 +2112,24 @@ mod growth_tests {
         manager
     }
 
-    fn walk_growth_row(manager: &mut RibManager, index: u32, source_flip: bool) {
+    fn walk_growth_row(manager: &mut RibManager, index: u32) {
         manager.extend_prestaged_transition_inventory();
         let inventory = manager.prestaged_inventory.as_ref().unwrap();
-        let count = if source_flip {
-            inventory.failed.len()
-        } else {
-            inventory.tagged.len()
-        };
-        assert_eq!(count, usize::try_from(index).unwrap() + 1);
+        assert_eq!(inventory.failed.len(), usize::try_from(index).unwrap() + 1);
     }
 
     #[test]
     fn prestaged_failed_grows_one_shard_per_insert() {
         assert_growth_bounded(
             "prestaged failures",
-            &mut growth_inventory(true),
-            |manager, index| walk_growth_row(manager, index, true),
+            &mut growth_inventory(),
+            walk_growth_row,
             |manager| {
                 manager
                     .prestaged_inventory
                     .as_ref()
                     .unwrap()
                     .failed
-                    .capacity()
-            },
-        );
-    }
-
-    #[test]
-    fn prestaged_tagged_grows_one_shard_per_insert() {
-        assert_growth_bounded(
-            "prestaged tagged",
-            &mut growth_inventory(false),
-            |manager, index| walk_growth_row(manager, index, false),
-            |manager| {
-                manager
-                    .prestaged_inventory
-                    .as_ref()
-                    .unwrap()
-                    .tagged
                     .capacity()
             },
         );

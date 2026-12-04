@@ -551,7 +551,7 @@ pub(in crate::manager) struct AlignedUnicastPayload {
 /// Consume this owner without racing a concurrent final owner. Only the
 /// owner that obtains the vector retires its elements; other owners keep
 /// their immutable payload intact.
-fn retire_arc_vec<T>(values: Arc<Vec<T>>, checkpoint: &mut impl FnMut()) {
+pub(in crate::manager) fn retire_arc_vec<T>(values: Arc<Vec<T>>, checkpoint: &mut impl FnMut()) {
     if let Some(mut values) = Arc::into_inner(values) {
         super::retire_vec(&mut values, checkpoint);
     } else {
@@ -1140,6 +1140,47 @@ struct PreparedCleanPolicyTransitionPeer {
     snapshot: Option<Arc<dyn crate::update::ExactExportSnapshot>>,
     sender: tokio::sync::mpsc::Sender<OutboundRouteUpdate>,
     permit: Option<tokio::sync::mpsc::OwnedPermit<OutboundRouteUpdate>>,
+    /// An rs-control member's rule envelopes when the inventory has rules.
+    rules: Option<Box<PreparedRuleEnvelopes>>,
+}
+
+/// An rs-control member's share of a ruled clean inventory: the raw rows
+/// without any tagged row, its RS ASN's rewritten rows minus its excluded
+/// rules, and its private rows. Every permit is reserved before commit.
+struct PreparedRuleEnvelopes {
+    member: super::update_groups::MemberRules,
+    variant_permit: Option<tokio::sync::mpsc::OwnedPermit<OutboundRouteUpdate>>,
+    private_announce: Arc<Vec<crate::route::Route>>,
+    private_next_hop_override: Arc<Vec<Option<rustbgpd_policy::NextHopAction>>>,
+    /// The private rows still being rewritten, one route slice per probe
+    /// stride; `None` once `private_announce` holds them all.
+    private_build: Option<Box<super::update_groups::PrivateRowsBuild>>,
+    private_permit: Option<tokio::sync::mpsc::OwnedPermit<OutboundRouteUpdate>>,
+}
+
+impl PreparedRuleEnvelopes {
+    /// Release the private rows, finished or still being rewritten, one
+    /// route per checkpoint.
+    fn retire_with(&mut self, checkpoint: &mut impl FnMut()) {
+        retire_arc_vec(std::mem::take(&mut self.private_announce), checkpoint);
+        retire_arc_vec(
+            std::mem::take(&mut self.private_next_hop_override),
+            checkpoint,
+        );
+        if let Some(build) = &mut self.private_build {
+            super::retire_vec(&mut build.announce, checkpoint);
+            super::retire_vec(&mut build.next_hop_override, checkpoint);
+        }
+    }
+}
+
+/// The payload a member's clean probe walks: the raw rows, then for an
+/// rs-control member of a ruled inventory its variant and private rows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CleanProbeTarget {
+    Raw,
+    Variant,
+    Private,
 }
 
 /// Counts of successful encoded lengths on the optional prestaged payload. Keep
@@ -1383,12 +1424,23 @@ enum CleanPolicyTransitionPhase {
         destination: usize,
         keys: Option<Vec<(Prefix, u32)>>,
         cursor: usize,
-        inventory: super::update_groups::CleanPolicyTransitionInventoryBuilder,
+        inventory: Box<super::update_groups::CleanPolicyTransitionInventoryBuilder>,
+    },
+    /// Take every rule's verdicts per cohort RS ASN, then rewrite the tagged
+    /// rows once per RS ASN, both in bounded slices. Entered only when a row
+    /// carries a rule and the cohort has rs-control members; otherwise the
+    /// inventory goes straight to probing.
+    BuildRuleVariants {
+        source: usize,
+        destination: usize,
+        inventory: Box<super::update_groups::CleanPolicyTransitionInventory>,
+        probe_cache: SharedUnicastProbeCache,
+        builder: Box<super::update_groups::RuleVariantsBuilder>,
     },
     ProbeAndPrepare {
         source: usize,
         destination: usize,
-        inventory: super::update_groups::CleanPolicyTransitionInventory,
+        inventory: Box<super::update_groups::CleanPolicyTransitionInventory>,
         cursor: usize,
         probe_cache: SharedUnicastProbeCache,
         prepared: Vec<PreparedCleanPolicyTransitionPeer>,
@@ -1398,7 +1450,7 @@ enum CleanPolicyTransitionPhase {
     Validate {
         source: usize,
         destination: usize,
-        inventory: super::update_groups::CleanPolicyTransitionInventory,
+        inventory: Box<super::update_groups::CleanPolicyTransitionInventory>,
         prepared: Vec<PreparedCleanPolicyTransitionPeer>,
         full_probe_count: usize,
     },
@@ -1415,7 +1467,7 @@ enum CleanPolicyTransitionPhase {
     CommitMembers {
         source: usize,
         destination: usize,
-        inventory: super::update_groups::CleanPolicyTransitionInventory,
+        inventory: Box<super::update_groups::CleanPolicyTransitionInventory>,
         prepared: Vec<PreparedCleanPolicyTransitionPeer>,
         full_probe_count: usize,
         cursor: usize,
@@ -1444,6 +1496,16 @@ impl CleanPolicyTransitionPhase {
                 if let Some(keys) = keys {
                     super::retire_vec(keys, &mut || checkpoint(false));
                 }
+                inventory.retire_with(checkpoint);
+            }
+            Self::BuildRuleVariants {
+                inventory,
+                probe_cache,
+                builder,
+                ..
+            } => {
+                builder.retire_with(&mut || checkpoint(false));
+                probe_cache.retire_with(&mut || checkpoint(false));
                 inventory.retire_with(checkpoint);
             }
             Self::ProbeAndPrepare {
@@ -1476,6 +1538,91 @@ impl CleanPolicyTransitionPhase {
         }
         checkpoint(true);
     }
+
+    /// Release the rule tables an uncommitted ruled transition built: each
+    /// RS ASN's variant rows and each rs-control member's private rows,
+    /// finished or still being rewritten, a route per checkpoint.
+    fn retire_rule_rows(&mut self, checkpoint: &mut impl FnMut()) {
+        let (inventory, prepared, active_probe) = match self {
+            Self::ProbeAndPrepare {
+                inventory,
+                prepared,
+                active_probe,
+                probe_cache,
+                ..
+            } => {
+                // The cache shares the proven variants' rows: release its
+                // references first so the variants own the last ones.
+                if !inventory.variants.variants.is_empty() {
+                    probe_cache.retire_with(checkpoint);
+                }
+                (inventory, &mut prepared[..], active_probe.as_deref_mut())
+            }
+            Self::Validate {
+                inventory,
+                prepared,
+                ..
+            }
+            | Self::CommitMembers {
+                inventory,
+                prepared,
+                ..
+            } => (inventory, &mut prepared[..], None),
+            Self::BuildRuleVariants { builder, .. } => {
+                builder.retire_with(checkpoint);
+                return;
+            }
+            Self::Classify { .. } | Self::StageDestination { .. } | Self::BuildInventory { .. } => {
+                return;
+            }
+        };
+        let probe_rules = active_probe.and_then(|probe| probe.rules.as_deref_mut());
+        let member_rules = prepared
+            .iter_mut()
+            .filter_map(|member| member.rules.as_deref_mut());
+        for rules in probe_rules.into_iter().chain(member_rules) {
+            rules.retire_with(checkpoint);
+        }
+        inventory.variants.retire_with(checkpoint);
+    }
+}
+
+/// The phase after a sealed clean inventory: rule variants when a row
+/// carries an RFC 7947 control rule and the cohort has rs-control members,
+/// else straight to probing.
+fn clean_inventory_ready(
+    source: usize,
+    destination: usize,
+    inventory: Box<super::update_groups::CleanPolicyTransitionInventory>,
+    probe_cache: SharedUnicastProbeCache,
+    rs_asns: &[u32],
+    members: usize,
+    checkpoint: &mut impl FnMut(),
+) -> CleanPolicyTransitionPhase {
+    if inventory.classes.is_empty() || rs_asns.is_empty() {
+        return CleanPolicyTransitionPhase::ProbeAndPrepare {
+            source,
+            destination,
+            inventory,
+            cursor: 0,
+            probe_cache,
+            prepared: Vec::with_capacity(members),
+            active_probe: None,
+            full_probe_count: 0,
+        };
+    }
+    checkpoint();
+    let builder = Box::new(super::update_groups::RuleVariantsBuilder::new(
+        &inventory.classes,
+        rs_asns,
+    ));
+    CleanPolicyTransitionPhase::BuildRuleVariants {
+        source,
+        destination,
+        inventory,
+        probe_cache,
+        builder,
+    }
 }
 
 struct CleanPolicyTransitionProbe {
@@ -1485,8 +1632,66 @@ struct CleanPolicyTransitionProbe {
     snapshot: Arc<dyn crate::update::ExactExportSnapshot>,
     sender: tokio::sync::mpsc::Sender<OutboundRouteUpdate>,
     permit: Option<tokio::sync::mpsc::OwnedPermit<OutboundRouteUpdate>>,
+    rules: Option<Box<PreparedRuleEnvelopes>>,
+    /// An rs-control member's rules still being planned, a route slice per
+    /// stride, with its ASN; its envelopes are reserved once planned.
+    plan: Option<Box<(super::update_groups::MemberPlan, u32)>>,
+    target: CleanProbeTarget,
     cursor: usize,
     encoded_lengths: Vec<usize>,
+}
+
+type CleanProbePayload = (
+    Arc<Vec<crate::route::Route>>,
+    Arc<Vec<Option<rustbgpd_policy::NextHopAction>>>,
+);
+
+impl CleanPolicyTransitionProbe {
+    fn payload(
+        &self,
+        inventory: &super::update_groups::CleanPolicyTransitionInventory,
+    ) -> CleanProbePayload {
+        match (self.target, self.rules.as_deref()) {
+            (CleanProbeTarget::Variant, Some(rules)) => {
+                let variant = &inventory.variants.variants[rules.member.variant];
+                (
+                    Arc::clone(&variant.announce),
+                    Arc::clone(&variant.next_hop_override),
+                )
+            }
+            (CleanProbeTarget::Private, Some(rules)) => (
+                Arc::clone(&rules.private_announce),
+                Arc::clone(&rules.private_next_hop_override),
+            ),
+            _ => (
+                Arc::clone(&inventory.announce),
+                Arc::clone(&inventory.next_hop_override),
+            ),
+        }
+    }
+
+    /// Move to the member's next payload; `false` once every one is proven.
+    fn advance(&mut self) -> bool {
+        self.cursor = 0;
+        self.target = match (self.target, self.rules.is_some()) {
+            (CleanProbeTarget::Raw, true) => CleanProbeTarget::Variant,
+            (CleanProbeTarget::Variant, true) => CleanProbeTarget::Private,
+            _ => return false,
+        };
+        true
+    }
+
+    fn into_prepared(self) -> PreparedCleanPolicyTransitionPeer {
+        PreparedCleanPolicyTransitionPeer {
+            peer: self.peer,
+            session_id: self.session_id,
+            export_policy: self.export_policy,
+            snapshot: Some(self.snapshot),
+            sender: self.sender,
+            permit: self.permit,
+            rules: self.rules,
+        }
+    }
 }
 
 pub(super) enum CleanPolicyTransitionAdvance {
@@ -1548,6 +1753,21 @@ impl PendingCleanPolicyTransition {
         self.original_member_count
     }
 
+    /// The parked phase's name, for per-phase work bounds in tests.
+    #[cfg(test)]
+    pub(in crate::manager) fn phase_name(&self) -> &'static str {
+        match self.phase.as_ref() {
+            Some(CleanPolicyTransitionPhase::Classify { .. }) => "classify",
+            Some(CleanPolicyTransitionPhase::StageDestination { .. }) => "stage",
+            Some(CleanPolicyTransitionPhase::BuildInventory { .. }) => "inventory",
+            Some(CleanPolicyTransitionPhase::BuildRuleVariants { .. }) => "variants",
+            Some(CleanPolicyTransitionPhase::ProbeAndPrepare { .. }) => "probe",
+            Some(CleanPolicyTransitionPhase::Validate { .. }) => "validate",
+            Some(CleanPolicyTransitionPhase::CommitMembers { .. }) => "commit",
+            None => "none",
+        }
+    }
+
     pub(super) fn retire_inputs(&mut self, manager: &RibManager) {
         super::retire_vec(&mut self.replacements, &mut || {
             manager.replacement_checkpoint(false);
@@ -1570,6 +1790,11 @@ impl PendingCleanPolicyTransition {
                     ..
                 }
                 | CleanPolicyTransitionPhase::BuildInventory {
+                    source,
+                    destination,
+                    ..
+                }
+                | CleanPolicyTransitionPhase::BuildRuleVariants {
                     source,
                     destination,
                     ..
@@ -1662,6 +1887,9 @@ impl PendingCleanPolicyTransition {
     ) -> Result<(), String> {
         manager.with_replacement_readiness_age(self.elapsed(), |manager| {
         if let Some(mut phase) = self.phase.take() {
+            phase.retire_rule_rows(&mut || {
+                manager.replacement_checkpoint_at("rs_rule_retirement", false);
+            });
             phase.retire_with(&mut |force| manager.replacement_checkpoint_at("retirement", force));
             drop(phase);
         }
@@ -2736,12 +2964,10 @@ fn adj_rib_out_contains_exact_key(
 impl RibManager {
     /// Per-member eligibility for the shared clean export-policy
     /// transition. Route-server control members (RFC 7947 §2.3.2) are
-    /// eligible like ordinary members: the shared inventory/encode is
-    /// per-target-correct for them exactly when the inventory carries
-    /// no control-form community, which the inventory build proves per
-    /// RS ASN (`extend_clean_policy_transition_inventory`) — a tagged
-    /// inventory rejects the whole optimized plan there, before any
-    /// member is moved or an envelope emitted.
+    /// eligible like ordinary members: the inventory build interns each
+    /// tagged row's source control set as a rule per RS ASN
+    /// (`extend_clean_policy_transition_inventory`), and each member takes
+    /// the shared rows its rules admit, rewritten for its RS ASN.
     pub(super) fn clean_policy_transition_peer_ready(&self, peer: PeerId) -> bool {
         self.clean_policy_member_refusal(peer).is_none()
     }
@@ -3005,7 +3231,7 @@ impl RibManager {
                                 destination,
                                 keys: None,
                                 cursor: 0,
-                                inventory: super::update_groups::CleanPolicyTransitionInventoryBuilder::default(),
+                                inventory: Box::default(),
                             });
                         }
                         super::update_groups::PolicyTransitionGroupStart::Created => {
@@ -3055,7 +3281,7 @@ impl RibManager {
                     keys: None,
                     cursor: 0,
                     inventory:
-                        super::update_groups::CleanPolicyTransitionInventoryBuilder::default(),
+                        Box::default(),
                 });
                 CleanPolicyTransitionAdvance::Continue(pending)
             }
@@ -3067,8 +3293,8 @@ impl RibManager {
                 mut inventory,
             } => {
                 // The cohort's RS ASNs (typically zero or one distinct
-                // value): the inventory walk proves untagged-ness per
-                // ASN so rs-control members can ride the shared cohort.
+                // value): the inventory walk interns control rules for
+                // them so rs-control members can ride the shared cohort.
                 let mut rs_asns = pending
                     .replacements
                     .iter().inspect(|_| checkpoint())
@@ -3082,20 +3308,20 @@ impl RibManager {
                     // vectors once, then validate their aligned proof.
                     match manager.take_prestaged_transition_inventory(source, destination, &rs_asns) {
                         super::update_groups::PrestagedInventoryOutcome::Ready(prestaged, probe) => {
-                            let inventory = prestaged.finish(&mut |force| manager.replacement_checkpoint(force));
+                            let inventory = Box::new(prestaged.finish(&mut |force| manager.replacement_checkpoint(force)));
                             let probe_cache = manager.prestaged_transition_probe_cache(destination, &inventory, probe);
-                            super::retire_vec(&mut rs_asns, &mut || checkpoint());
                             debug!(announce_len = inventory.announce.len(), "clean policy transition entering ProbeAndPrepare with prestaged inventory");
-                            pending.phase = Some(CleanPolicyTransitionPhase::ProbeAndPrepare {
-                                source, destination, inventory, cursor: 0, probe_cache,
-                                prepared: Vec::with_capacity(pending.replacements.len()), active_probe: None, full_probe_count: 0,
-                            });
+                            pending.phase = Some(clean_inventory_ready(
+                                source, destination, inventory, probe_cache, &rs_asns,
+                                pending.replacements.len(), &mut || checkpoint(),
+                            ));
+                            super::retire_vec(&mut rs_asns, &mut || checkpoint());
                             return CleanPolicyTransitionAdvance::Continue(pending);
                         }
-                        super::update_groups::PrestagedInventoryOutcome::Degraded => {
+                        super::update_groups::PrestagedInventoryOutcome::Degraded(cause) => {
                             manager.debug_refused_clean_inventory(source, destination, None);
                             pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory { source, destination, keys, cursor, inventory });
-                            return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::InventoryRejected);
+                            return CleanPolicyTransitionAdvance::Fallback(pending, cause);
                         }
                         super::update_groups::PrestagedInventoryOutcome::Unusable(cause) => {
                             let Some(snapshot) =
@@ -3129,19 +3355,16 @@ impl RibManager {
                         snapshot.len(),
                         super::POLICY_TRANSITION_ROUTE_SLICE,
                     );
-                    if manager
-                        .extend_clean_policy_transition_inventory(
-                            source,
-                            destination,
-                            &snapshot[cursor..end],
-                            &rs_asns,
-                            &mut inventory,
-                        )
-                        .is_none()
-                    {
+                    if let Err(cause) = manager.extend_clean_policy_transition_inventory(
+                        source,
+                        destination,
+                        &snapshot[cursor..end],
+                        &rs_asns,
+                        &mut inventory,
+                    ) {
                         manager.debug_refused_clean_inventory(source, destination, None);
                         pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory { source, destination, keys, cursor, inventory });
-                        return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::InventoryRejected);
+                        return CleanPolicyTransitionAdvance::Fallback(pending, cause);
                     }
                     cursor = end;
                     if cursor == snapshot.len() || manager.poll_budget_spent(poll_start) {
@@ -3160,26 +3383,84 @@ impl RibManager {
                     if let Some(keys) = keys.as_mut() {
                         super::retire_vec(keys, &mut || manager.replacement_checkpoint_at("retirement", false));
                     }
-                    super::retire_vec(&mut rs_asns, &mut || checkpoint());
                     manager.replacement_checkpoint(true);
-                    let inventory = inventory.finish(&mut |force| manager.replacement_checkpoint(force));
+                    let inventory = Box::new(inventory.finish(&mut |force| manager.replacement_checkpoint(force)));
                     debug!(
                         announce_len = inventory.announce.len(),
                         elapsed_ms =
                             u64::try_from(pending.elapsed().as_millis()).unwrap_or(u64::MAX),
                         "clean policy transition entering ProbeAndPrepare"
                     );
-                    pending.phase = Some(CleanPolicyTransitionPhase::ProbeAndPrepare {
+                    pending.phase = Some(clean_inventory_ready(
                         source,
                         destination,
                         inventory,
-                        cursor: 0,
-                        probe_cache: SharedUnicastProbeCache::default(),
-                        prepared: Vec::with_capacity(pending.replacements.len()),
-                        active_probe: None,
-                        full_probe_count: 0,
-                    });
+                        SharedUnicastProbeCache::default(),
+                        &rs_asns,
+                        pending.replacements.len(),
+                        &mut || checkpoint(),
+                    ));
+                    super::retire_vec(&mut rs_asns, &mut || checkpoint());
                 }
+                CleanPolicyTransitionAdvance::Continue(pending)
+            }
+            CleanPolicyTransitionPhase::BuildRuleVariants {
+                source,
+                destination,
+                mut inventory,
+                probe_cache,
+                mut builder,
+            } => {
+                // Budgeted stride loop, as in the inventory walk: each stride
+                // takes one route slice of rules' verdicts, then rewrites one
+                // route slice of raw rows into every variant.
+                let poll_start = std::time::Instant::now();
+                loop {
+                    checkpoint();
+                    if builder.verdicts < inventory.classes.len() {
+                        let end = super::policy_transition_slice_end(
+                            builder.verdicts,
+                            inventory.classes.len(),
+                            super::POLICY_TRANSITION_ROUTE_SLICE,
+                        );
+                        builder.take_verdicts(&inventory.classes, end, &mut || {
+                            manager.replacement_checkpoint_at("rs_rule_verdicts", false);
+                        });
+                    } else if builder.extend(
+                        &inventory.announce,
+                        &inventory.next_hop_override,
+                        &inventory.rules,
+                        super::policy_transition_slice_end(
+                            builder.cursor,
+                            inventory.announce.len(),
+                            super::POLICY_TRANSITION_ROUTE_SLICE,
+                        ),
+                        &mut || checkpoint(),
+                    ) {
+                        break;
+                    }
+                    if manager.poll_budget_spent(poll_start) {
+                        pending.phase = Some(CleanPolicyTransitionPhase::BuildRuleVariants {
+                            source,
+                            destination,
+                            inventory,
+                            probe_cache,
+                            builder,
+                        });
+                        return CleanPolicyTransitionAdvance::Continue(pending);
+                    }
+                }
+                                inventory.variants = Box::new(builder.finish());
+                pending.phase = Some(CleanPolicyTransitionPhase::ProbeAndPrepare {
+                    source,
+                    destination,
+                    inventory,
+                    cursor: 0,
+                    probe_cache,
+                    prepared: Vec::with_capacity(pending.replacements.len()),
+                    active_probe: None,
+                    full_probe_count: 0,
+                });
                 CleanPolicyTransitionAdvance::Continue(pending)
             }
             CleanPolicyTransitionPhase::ProbeAndPrepare {
@@ -3192,6 +3473,12 @@ impl RibManager {
                 mut active_probe,
                 mut full_probe_count,
             } => {
+                macro_rules! fall_back {
+                    ($cause:expr) => {{
+                        pending.phase = Some(CleanPolicyTransitionPhase::ProbeAndPrepare { source, destination, inventory, cursor, probe_cache, prepared, active_probe, full_probe_count });
+                        return CleanPolicyTransitionAdvance::Fallback(pending, $cause);
+                    }};
+                }
                 // Budgeted stride loop, matching the commit flush and dirty
                 // resync: one stride is a POLICY_TRANSITION_ROUTE_SLICE probe
                 // slice or one member classification; keep striding until the
@@ -3205,56 +3492,150 @@ impl RibManager {
                 loop {
                     checkpoint();
                     if let Some(mut probe) = active_probe.take() {
-                        let end = super::policy_transition_slice_end(
-                            probe.cursor,
-                            inventory.announce.len(),
-                            super::POLICY_TRANSITION_ROUTE_SLICE,
-                        );
-                        let candidates = inventory.announce[probe.cursor..end]
-                            .iter().inspect(|_| checkpoint())
-                            .zip(inventory.next_hop_override[probe.cursor..end].iter().inspect(|_| checkpoint()))
-                            .map(|(route, next_hop_override)| {
-                                crate::update::ExactExportCandidate::Unicast {
-                                    route,
-                                    next_hop_override: next_hop_override.as_ref(),
-                                }
-                            })
-                            .collect::<Vec<_>>();
-                        let (results, cardinality_correct) = probe_exact_export_announcements(
-                            probe.peer,
-                            probe.snapshot.as_ref(),
-                            &candidates,
-                            &mut || manager.replacement_checkpoint(true),
-                        );
-                        if !cardinality_correct || results.iter().inspect(|_| checkpoint()).any(Result::is_err) {
+                        if let Some(planning) = probe.plan.as_deref_mut() {
+                            let (plan, peer_asn) = planning;
+                            if inventory.variants.extend_member_plan(
+                                plan,
+                                *peer_asn,
+                                super::POLICY_TRANSITION_ROUTE_SLICE,
+                                &mut || manager.replacement_checkpoint_at("rs_member_rules", false),
+                            ) {
+                                let (plan, _) = *probe.plan.take().expect("matched above");
+                                let (member, private_len) = inventory.variants.finish_member_plan(plan);
+                                // The private rows are rewritten a route
+                                // slice per stride before their probe.
+                                let reserve = |rows: usize| match rows {
+                                    0 => Ok(None),
+                                    _ => probe.sender.clone().try_reserve_owned().map(Some),
+                                };
+                                let variant_rows = inventory.variants.variants[member.variant].announce.len();
+                                let (Ok(variant_permit), Ok(private_permit)) =
+                                    (reserve(variant_rows), reserve(private_len))
+                                else {
+                                    active_probe = Some(probe);
+                                    fall_back!(PacedFallbackCause::WriterUnavailable);
+                                };
+                                probe.rules = Some(Box::new(PreparedRuleEnvelopes {
+                                    member,
+                                    variant_permit,
+                                    private_announce: Arc::default(),
+                                    private_next_hop_override: Arc::default(),
+                                    private_build: (private_len > 0).then(|| {
+                                        let mut build = Box::<super::update_groups::PrivateRowsBuild>::default();
+                                        build.announce.reserve_exact(private_len);
+                                        build.next_hop_override.reserve_exact(private_len);
+                                        build
+                                    }),
+                                    private_permit,
+                                }));
+                            }
                             active_probe = Some(probe);
-                            pending.phase = Some(CleanPolicyTransitionPhase::ProbeAndPrepare { source, destination, inventory, cursor, probe_cache, prepared, active_probe, full_probe_count });
-                            return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::ExactExport);
+                            if manager.poll_budget_spent(poll_start) {
+                                break;
+                            }
+                            continue;
                         }
-                        full_probe_count = full_probe_count.saturating_add(results.len());
-                        probe.encoded_lengths.extend(
-                            results.into_iter().inspect(|_| checkpoint()).filter_map(|result| {
-                                result.ok().map(|accepted| accepted.encoded_len)
-                            }),
-                        );
-                        probe.cursor = end;
-                        if probe.cursor < inventory.announce.len() {
+                        if probe.target == CleanProbeTarget::Private
+                            && let Some(rules) = probe.rules.as_deref_mut()
+                            && let Some(build) = rules.private_build.as_deref_mut()
+                        {
+                            if inventory.variants.extend_private_rows(
+                                &rules.member,
+                                &inventory.announce,
+                                &inventory.next_hop_override,
+                                build,
+                                super::POLICY_TRANSITION_ROUTE_SLICE,
+                                &mut || manager.replacement_checkpoint_at("rs_private_rows", false),
+                            ) {
+                                let build = rules.private_build.take().expect("matched above");
+                                rules.private_announce = Arc::new(build.announce);
+                                rules.private_next_hop_override = Arc::new(build.next_hop_override);
+                            }
+                            active_probe = Some(probe);
+                            if manager.poll_budget_spent(poll_start) {
+                                break;
+                            }
+                            continue;
+                        }
+                        let (announce, next_hop_override) = probe.payload(&inventory);
+                        // A payload's first visit: an empty one needs no proof,
+                        // and a sibling's full probe of the same `Arc`s proves it.
+                        let settled = probe.cursor == 0
+                            && (announce.is_empty()
+                                || match probe_cache.reuse_grouped_exact_export_maximum(
+                                    destination,
+                                    &announce,
+                                    &next_hop_override,
+                                    probe.snapshot.as_ref(),
+                                ) {
+                                    Some(Err(_)) => {
+                                        active_probe = Some(probe);
+                                        fall_back!(PacedFallbackCause::ExactExport);
+                                    }
+                                    Some(Ok(_)) => true,
+                                    None => false,
+                                });
+                        if !settled {
+                            let end = super::policy_transition_slice_end(
+                                probe.cursor,
+                                announce.len(),
+                                super::POLICY_TRANSITION_ROUTE_SLICE,
+                            );
+                            let candidates = announce[probe.cursor..end]
+                                .iter().inspect(|_| checkpoint())
+                                .zip(next_hop_override[probe.cursor..end].iter().inspect(|_| checkpoint()))
+                                .map(|(route, next_hop_override)| {
+                                    crate::update::ExactExportCandidate::Unicast {
+                                        route,
+                                        next_hop_override: next_hop_override.as_ref(),
+                                    }
+                                })
+                                .collect::<Vec<_>>();
+                            let (results, cardinality_correct) = probe_exact_export_announcements(
+                                probe.peer,
+                                probe.snapshot.as_ref(),
+                                &candidates,
+                                &mut || manager.replacement_checkpoint(true),
+                            );
+                            drop(candidates);
+                            if !cardinality_correct || results.iter().inspect(|_| checkpoint()).any(Result::is_err) {
+                                active_probe = Some(probe);
+                                fall_back!(PacedFallbackCause::ExactExport);
+                            }
+                            full_probe_count = full_probe_count.saturating_add(results.len());
+                            probe.encoded_lengths.extend(
+                                results.into_iter().inspect(|_| checkpoint()).filter_map(|result| {
+                                    result.ok().map(|accepted| accepted.encoded_len)
+                                }),
+                            );
+                            probe.cursor = end;
+                            if probe.cursor < announce.len() {
+                                active_probe = Some(probe);
+                            } else {
+                                let mut encoded_lengths = std::mem::take(&mut probe.encoded_lengths);
+                                if probe.target == CleanProbeTarget::Private {
+                                    // Private rows are this member's own: no
+                                    // sibling can reuse their proof.
+                                    super::retire_vec(&mut encoded_lengths, &mut || checkpoint());
+                                } else {
+                                    probe_cache.store(
+                                        destination,
+                                        announce,
+                                        next_hop_override,
+                                        Arc::clone(&probe.snapshot),
+                                        encoded_lengths, &mut || checkpoint());
+                                }
+                                if probe.advance() {
+                                    active_probe = Some(probe);
+                                } else {
+                                    prepared.push(probe.into_prepared());
+                                    cursor += 1;
+                                }
+                            }
+                        } else if probe.advance() {
                             active_probe = Some(probe);
                         } else {
-                            probe_cache.store(
-                                destination,
-                                Arc::clone(&inventory.announce),
-                                Arc::clone(&inventory.next_hop_override),
-                                Arc::clone(&probe.snapshot),
-                                probe.encoded_lengths, &mut || checkpoint());
-                            prepared.push(PreparedCleanPolicyTransitionPeer {
-                                peer: probe.peer,
-                                session_id: probe.session_id,
-                                export_policy: probe.export_policy,
-                                snapshot: Some(probe.snapshot),
-                                sender: probe.sender,
-                                permit: probe.permit,
-                            });
+                            prepared.push(probe.into_prepared());
                             cursor += 1;
                         }
                     } else if cursor < pending.replacements.len() {
@@ -3262,25 +3643,13 @@ impl RibManager {
                         let peer = replacement.peer;
                         if !manager.clean_denial_history_matches(peer, destination) {
                             manager.debug_refused_clean_inventory(source, destination, Some(peer));
-                            pending.phase = Some(CleanPolicyTransitionPhase::ProbeAndPrepare { source, destination, inventory, cursor, probe_cache, prepared, active_probe, full_probe_count });
-                            return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::InventoryRejected);
+                            fall_back!(PacedFallbackCause::InventoryRejected);
                         }
                         let Some(session_id) = manager.outbound_session_ids.get(&peer).copied() else {
-                            pending.phase = Some(CleanPolicyTransitionPhase::ProbeAndPrepare { source, destination, inventory, cursor, probe_cache, prepared, active_probe, full_probe_count });
-                            return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::SourceChanged);
+                            fall_back!(PacedFallbackCause::SourceChanged);
                         };
                         let Some(sender) = manager.outbound_peers.get(&peer).cloned() else {
-                            pending.phase = Some(CleanPolicyTransitionPhase::ProbeAndPrepare { source, destination, inventory, cursor, probe_cache, prepared, active_probe, full_probe_count });
-                            return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::WriterUnavailable);
-                        };
-                        let permit = if inventory.announce.is_empty() {
-                            None
-                        } else {
-                            let Ok(permit) = sender.clone().try_reserve_owned() else {
-                                pending.phase = Some(CleanPolicyTransitionPhase::ProbeAndPrepare { source, destination, inventory, cursor, probe_cache, prepared, active_probe, full_probe_count });
-                                return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::WriterUnavailable);
-                            };
-                            Some(permit)
+                            fall_back!(PacedFallbackCause::WriterUnavailable);
                         };
                         let export_policy = replacement.export_policy.clone();
                         if inventory.announce.is_empty() {
@@ -3290,18 +3659,20 @@ impl RibManager {
                                 export_policy,
                                 snapshot: None,
                                 sender,
-                                permit,
+                                permit: None,
+                                rules: None,
                             });
                             cursor += 1;
                         } else {
+                            let Ok(permit) = sender.clone().try_reserve_owned() else {
+                                fall_back!(PacedFallbackCause::WriterUnavailable);
+                            };
                             let Some(encoder) = manager.peer_export_encoders.get(&peer) else {
-                                pending.phase = Some(CleanPolicyTransitionPhase::ProbeAndPrepare { source, destination, inventory, cursor, probe_cache, prepared, active_probe, full_probe_count });
-                                return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::ExactExport);
+                                fall_back!(PacedFallbackCause::ExactExport);
                             };
                             let snapshot = encoder.snapshot();
                             if snapshot.owner_id() != encoder.owner_id() {
-                                pending.phase = Some(CleanPolicyTransitionPhase::ProbeAndPrepare { source, destination, inventory, cursor, probe_cache, prepared, active_probe, full_probe_count });
-                                return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::SourceChanged);
+                                fall_back!(PacedFallbackCause::SourceChanged);
                             }
                             if probe_cache.prestaged_origin.is_some_and(|(origin, owner, generation)| {
                                 peer == origin && (snapshot.owner_id() != owner || snapshot.generation() != generation)
@@ -3309,47 +3680,48 @@ impl RibManager {
                                 manager.note_paced_fallback(PacedJob::PolicyInventory, PacedFallbackCause::ProofState, peer);
                                 probe_cache.retire_with(&mut || checkpoint());
                             }
-                            let reuse = probe_cache.reuse_grouped_exact_export_maximum(
-                                destination,
-                                &inventory.announce,
-                                &inventory.next_hop_override,
-                                snapshot.as_ref(),
-                            );
+                            // An rs-control member of a ruled inventory takes
+                            // the raw rows minus every ruled row, its RS ASN's
+                            // variant minus its excluded rules, and its private
+                            // rows, each on its own reserved permit.
+                            let rs_control = manager
+                                .peer_rs_control
+                                .get(&peer)
+                                .copied()
+                                .zip(manager.peer_asn.get(&peer).copied());
+                            // Its rules are planned a route slice per
+                            // stride before the raw probe starts.
+                            let plan = match rs_control {
+                                Some((rs_asn, peer_asn)) if !inventory.variants.variants.is_empty() => {
+                                    let Some(plan) = inventory.variants.plan_member(rs_asn) else {
+                                        fall_back!(PacedFallbackCause::InventoryRejected);
+                                    };
+                                    Some(Box::new((plan, peer_asn)))
+                                }
+                                _ => None,
+                            };
                             debug!(
                                 %peer,
-                                reused = reuse.is_some(),
+                                ruled = plan.is_some(),
                                 cursor,
                                 full_probe_count,
                                 elapsed_ms =
                                     u64::try_from(pending.elapsed().as_millis()).unwrap_or(u64::MAX),
-                                "clean policy transition member probe decision"
+                                "clean policy transition member probe start"
                             );
-                            if let Some(maximum) = reuse {
-                                if maximum.is_err() {
-                                    pending.phase = Some(CleanPolicyTransitionPhase::ProbeAndPrepare { source, destination, inventory, cursor, probe_cache, prepared, active_probe, full_probe_count });
-                                    return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::ExactExport);
-                                }
-                                prepared.push(PreparedCleanPolicyTransitionPeer {
-                                    peer,
-                                    session_id,
-                                    export_policy,
-                                    snapshot: Some(snapshot),
-                                    sender,
-                                    permit,
-                                });
-                                cursor += 1;
-                            } else {
-                                active_probe = Some(Box::new(CleanPolicyTransitionProbe {
-                                    peer,
-                                    session_id,
-                                    export_policy,
-                                    snapshot,
-                                    sender,
-                                    permit,
-                                    cursor: 0,
-                                    encoded_lengths: Vec::with_capacity(inventory.announce.len()),
-                                }));
-                            }
+                            active_probe = Some(Box::new(CleanPolicyTransitionProbe {
+                                peer,
+                                session_id,
+                                export_policy,
+                                snapshot,
+                                sender,
+                                permit: Some(permit),
+                                rules: None,
+                                plan,
+                                target: CleanProbeTarget::Raw,
+                                cursor: 0,
+                                encoded_lengths: Vec::new(),
+                            }));
                         }
                     }
                     if cursor == pending.replacements.len() && active_probe.is_none() {
@@ -3427,7 +3799,13 @@ impl RibManager {
                     }) {
                         return Some(PacedFallbackCause::SourceChanged);
                     }
-                    (inventory.announce.is_empty() != member.permit.is_none()).then_some(PacedFallbackCause::CommitRefused)
+                    let envelopes_complete = member.rules.as_deref().is_none_or(|rules| {
+                        let variant = &inventory.variants.variants[rules.member.variant];
+                        variant.announce.is_empty() == rules.variant_permit.is_none()
+                            && rules.private_announce.is_empty() == rules.private_permit.is_none()
+                    });
+                    (inventory.announce.is_empty() != member.permit.is_none() || !envelopes_complete)
+                        .then_some(PacedFallbackCause::CommitRefused)
                 });
                 if let Some(cause) = refusal {
                     pending.phase = Some(CleanPolicyTransitionPhase::Validate { source, destination, inventory, prepared, full_probe_count });
@@ -3473,7 +3851,23 @@ impl RibManager {
                 let page_source = prepared.len() == manager.group_ribs[&source].members.len();
                 loop {
                     checkpoint();
-                    let batch = super::COMMIT_MEMBERS_PER_POLL.min(prepared.len());
+                    // Whole members, each charged the keys its rs-control
+                    // install visits, until one route slice of that work or
+                    // COMMIT_MEMBERS_PER_POLL members, so one stride stays
+                    // bounded when every member installs a large control
+                    // index. A member with no install work costs nothing.
+                    let mut batch = 0;
+                    let mut charged = 0_usize;
+                    for member in prepared.iter().take(super::COMMIT_MEMBERS_PER_POLL) {
+                        checkpoint();
+                        batch += 1;
+                        charged += manager.rs_control_context(member.peer).map_or(0, |rs_control| {
+                            manager.group_ribs[&destination].rs_member_visits(member.peer, rs_control)
+                        });
+                        if charged >= super::POLICY_TRANSITION_ROUTE_SLICE {
+                            break;
+                        }
+                    }
                     for member in prepared.drain(..batch) {
                         checkpoint();
                         manager.commit_clean_policy_transition_member(
@@ -3486,13 +3880,44 @@ impl RibManager {
                         manager.commit_clean_policy_transition_verdicts(member.peer, &inventory, destination);
                         if let Some(permit) = member.permit {
                             permit.send(OutboundRouteUpdate {
-                                exact_export_snapshot: member.snapshot,
+                                exact_export_snapshot: member.snapshot.clone(),
                                 announce_source_exclusion: Some(member.peer),
                                 announce: Arc::clone(&inventory.announce),
                                 next_hop_override: Arc::clone(&inventory.next_hop_override),
+                                announce_rules: Arc::clone(&inventory.rules),
+                                // An rs-control member takes every ruled row
+                                // from its variant or private envelope.
+                                announce_rule_exclusion: member
+                                    .rules
+                                    .is_some()
+                                    .then(|| Arc::clone(&inventory.variants.every_rule)),
                                 shared_group_encode: Some(Arc::clone(&shared_encode)),
                                 ..OutboundRouteUpdate::default()
                             });
+                        }
+                        if let Some(rules) = member.rules {
+                            let variant = &inventory.variants.variants[rules.member.variant];
+                            if let Some(permit) = rules.variant_permit {
+                                permit.send(OutboundRouteUpdate {
+                                    exact_export_snapshot: member.snapshot.clone(),
+                                    announce_source_exclusion: Some(member.peer),
+                                    announce: Arc::clone(&variant.announce),
+                                    next_hop_override: Arc::clone(&variant.next_hop_override),
+                                    announce_rules: Arc::clone(&variant.rules),
+                                    announce_rule_exclusion: Some(rules.member.exclusion),
+                                    shared_group_encode: Some(Arc::clone(&variant.shared_encode)),
+                                    ..OutboundRouteUpdate::default()
+                                });
+                            }
+                            if let Some(permit) = rules.private_permit {
+                                permit.send(OutboundRouteUpdate {
+                                    exact_export_snapshot: member.snapshot,
+                                    announce_source_exclusion: Some(member.peer),
+                                    announce: rules.private_announce,
+                                    next_hop_override: rules.private_next_hop_override,
+                                    ..OutboundRouteUpdate::default()
+                                });
+                            }
                         }
                         let advertised = manager
                             .grouped_advertised_unicast_lens(member.peer)
@@ -6694,6 +7119,8 @@ impl RibManager {
         let update = OutboundRouteUpdate {
             exact_export_snapshot,
             announce_source_exclusion,
+            announce_rules: Arc::default(),
+            announce_rule_exclusion: None,
             announce,
             shared_withdraw,
             withdraw,

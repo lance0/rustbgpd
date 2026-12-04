@@ -1290,6 +1290,8 @@ async fn export_policy_totals_survive_a_session_reset() {
 /// All-empty `OutboundRouteUpdate` for the rib-out BMP tap tests.
 fn empty_outbound_update() -> OutboundRouteUpdate {
     OutboundRouteUpdate {
+        announce_rules: Arc::default(),
+        announce_rule_exclusion: None,
         credit: None,
         latch: None,
         shared_withdraw: SharedWithdrawals::default(),
