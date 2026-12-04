@@ -640,6 +640,11 @@ check. These checks add up across members, within the existing poll budget.
 The value 64 is a deliberate work limit. It is not a latency bound, and the
 cost at the limit has not been timed.
 
+In operator terms: a group in a normal table keeps at most 56 stable denials
+on this path. Denial tables don't shrink when denials are removed, so a
+group that once grew past 56 can keep refusing the proof with fewer
+denials. Larger sets take the authoritative path.
+
 A dataset's contents can change without a table write. The staged verdicts
 then change only when the separate re-evaluation restages them, and this
 proof compares only staged verdicts. A reload generation publishes its

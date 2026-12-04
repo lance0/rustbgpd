@@ -2231,7 +2231,7 @@ promotion that retains every route and cleanup of an empty peer add zero.
 | `clean_transition` | A clean policy transition occupied or took over the requested slot |
 | `owed_row_cap` | The receiver fell behind the owed-row list cap during the job and was evicted to a whole-table resync; `bgp_rib_outbound_owing_fallback_total` counts the same eviction |
 | `inventory_missing`, `inventory_incomplete` | A dense scan started because a prepared inventory was absent, unfinished or no longer covered the cohort |
-| `inventory_rejected` | The fenced inventory failed a check on group state, route identity, the groups' export denials or a member's denial history. Unchanged unicast denials pass only up to 64 ordered entries or hash buckets: 56 denials between ordinary groups, or 64 when a paged build published either group's table |
+| `inventory_rejected` | The fenced inventory failed a check on group state, route identity, the groups' export denials or a member's denial history. A group in a normal table passes with at most 56 stable unicast denials. Denial tables don't shrink, so a group that once held more can stay above the limit. Larger sets take the authoritative path |
 | `dirty_proof_retired` | Dirty-row reconciliation discarded a completed export proof. More than 1,024 rows needed probing or the changed-row probe failed. Withdrawals alone require no new encoded lengths. |
 | `exact_export` | The cohort could not prove exact export of its announcements |
 | `small_departure` | A nonempty source departure took the synchronous path at or below 256 receiver-keys (affected unicast prefixes and FlowSpec keys times registered outbound peers) |
