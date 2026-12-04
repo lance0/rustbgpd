@@ -1,24 +1,34 @@
 //! The wire order each receiver sees when UPDATEs arrive while a clean
 //! shared export-policy transition is pending.
 //!
-//! Today the run loop holds every primary update behind the transition:
-//! between polls only the readiness lane and a bounded query budget get in.
-//! An UPDATE enqueued in any phase is therefore applied after the terminal
-//! commit, or after the fallback handoff and ahead of the peer manager's
-//! authoritative apply. These tests drive the transition one poll at a time,
-//! as the run loop does, hold the UPDATEs in a FIFO the same way, and pin
-//! each receiver's sequence.
+//! Today the run loop receives nothing from the primary channel while the
+//! transition is pending: between polls only the readiness lane and a
+//! bounded query budget get in. An UPDATE queued in any phase is therefore
+//! received after the terminal commit, or after the fallback handoff and
+//! ahead of the peer manager's authoritative apply. These tests drive the
+//! transition one poll at a time, as the run loop does, queue the UPDATEs
+//! on the manager's real primary channel, and then receive them through
+//! the run loop's synchronous intake (receive, route chunks, and the
+//! distribution window's lookahead), pinning each receiver's sequence.
+//!
+//! The distribution window coalesces UPDATEs already queued behind one
+//! another: a change and the withdrawal of the same key, queued together,
+//! distribute in one pass, so the change never reaches the wire. Apart,
+//! with the withdrawal arriving after the change's window has settled,
+//! each goes out in its own envelope. Both orders are pinned.
 //!
 //! What a later change may alter. Deferred pair delivery admits these
-//! UPDATEs mid-transition, replacing the held FIFO here with its own
-//! admission. It may change only the receiver outside both transition
-//! groups: that receiver may get the same envelopes earlier, marked
-//! `pending:`, with the same content and order. Every other receiver must
-//! keep its pinned sequence exactly: the mover already sent, the movers
-//! still pending, the sender, the member without control, and the old
-//! group's member outside the cohort. A cohort member gets the UPDATE when
-//! the transition commits, or before the reply when it falls back, never
-//! while it is pending.
+//! UPDATEs mid-transition, in place of the queue wait here. It may change
+//! only the receiver outside both transition groups: that receiver may get
+//! the same envelopes earlier, marked `pending:`, with the same content and
+//! order. Every other receiver must keep its pinned sequence exactly: the
+//! mover already sent, the movers still pending, the sender, the member
+//! without control, and the old group's member outside the cohort. A cohort
+//! member gets the UPDATE when the transition commits, or before the reply
+//! when it falls back, never while it is pending. Seam admission must keep
+//! the same coalescing for those receivers: UPDATEs that would share one
+//! window behind the fence must reach them as one pass, or their wire
+//! gains the intermediate announcement.
 use super::rs_control_reload::{Tags, control, large};
 use super::*;
 use crate::manager::distribution::CleanPolicyTransitionAdvance;
@@ -219,6 +229,15 @@ fn outside(size: usize) -> usize {
     size + 2
 }
 
+/// How the held UPDATEs reach the RIB's primary channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arrival {
+    /// Both queue at the seam, so one distribution window takes both.
+    Together,
+    /// The withdrawal arrives only after the change's window has settled.
+    Apart,
+}
+
 struct Run {
     outcome: ExportPolicyCohortOutcome,
     fallback: Option<PacedFallbackCause>,
@@ -230,15 +249,16 @@ struct Run {
 }
 
 /// Reload the cohort's export policy from OLD to NEW through the clean
-/// transition, enqueueing [`held_updates`] at `seam`. With `fallback` the
-/// transition then exceeds its pre-commit ownership budget and hands the
-/// cohort to the peer manager's authoritative apply and paced walk.
+/// transition, queueing [`held_updates`] on the primary channel at `seam`.
+/// With `fallback` the transition then exceeds its pre-commit ownership
+/// budget and hands the cohort to the peer manager's authoritative apply
+/// and paced walk.
 #[expect(
     clippy::too_many_lines,
-    reason = "one fixture drives setup, the transition's polls, the held FIFO and the fallback walk in run-loop order"
+    reason = "one fixture drives setup, the transition's polls, primary intake and the fallback walk in run-loop order"
 )]
-async fn run(size: usize, seam: Seam, fallback: bool) -> Run {
-    let (_tx, mut manager) = manager();
+async fn run(size: usize, seam: Seam, fallback: bool, arrival: Arrival) -> Run {
+    let (tx, mut manager) = manager();
     manager.paced_elapsed_for_test = Some(Duration::ZERO);
     let old = super::super::update_groups::community_chain(OLD);
     let new = super::super::update_groups::community_chain(NEW);
@@ -317,9 +337,10 @@ async fn run(size: usize, seam: Seam, fallback: bool) -> Run {
         replacements: replacements(&cohort),
         reply,
     });
-    // The run loop's primary FIFO: nothing in it is applied while the
-    // transition is pending.
-    let mut held = Vec::new();
+    // The run loop receives nothing from the primary channel while the
+    // transition is pending; the UPDATEs wait there.
+    let mut queued = 0;
+    let mut late = None;
     let mut phases = Vec::new();
     let mut commit_polls = 0;
     let mut sent_before_seam = Vec::new();
@@ -334,8 +355,15 @@ async fn run(size: usize, seam: Seam, fallback: bool) -> Run {
             Seam::Probe => phase == "probe",
             Seam::Commit => phase == "commit" && commit_polls == 1,
         };
-        if at_seam && held.is_empty() {
-            held = held_updates();
+        if at_seam && queued == 0 {
+            for update in held_updates() {
+                if arrival == Arrival::Apart && queued == 1 {
+                    late = Some(update);
+                } else {
+                    tx.try_send(update).expect("the primary channel has room");
+                    queued += 1;
+                }
+            }
             sent_before_seam = (0..wires.len())
                 .filter(|&index| !wires[index].sequence.is_empty())
                 .collect();
@@ -377,17 +405,24 @@ async fn run(size: usize, seam: Seam, fallback: bool) -> Run {
         record_all(&mut wires, &mut receivers, still_pending);
     }
     assert!(
-        phases.contains(&"variants") && !held.is_empty(),
+        phases.contains(&"variants") && queued > 0,
         "size {size} {seam:?}: the UPDATEs were enqueued; phases {phases:?}"
     );
+    assert_eq!(
+        manager.primary_backlog(),
+        queued,
+        "size {size} {seam:?}: the UPDATEs waited out the transition"
+    );
     let outcome = response.try_recv().unwrap().unwrap();
-    // The fence lifts: the run loop applies the held UPDATEs in order, ahead
-    // of anything the peer manager sends after the reply.
-    for update in held {
-        manager.handle_update(update);
-        drain_route_chunks(&mut manager);
-    }
+    // The fence lifts: the run loop's primary intake receives the queued
+    // UPDATEs ahead of anything the peer manager sends after the reply.
+    super::super::distribution_window::drain_primary(&mut manager);
     record_all(&mut wires, &mut receivers, false);
+    if let Some(update) = late {
+        tx.try_send(update).expect("the primary channel has room");
+        super::super::distribution_window::drain_primary(&mut manager);
+        record_all(&mut wires, &mut receivers, false);
+    }
     if outcome == ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
         let (reply, mut response) = oneshot::channel();
         manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
@@ -420,36 +455,236 @@ async fn run(size: usize, seam: Seam, fallback: bool) -> Run {
     }
 }
 
-/// The new group's rows every rs-control mover but the sender gets first:
-/// the untagged inventory rows and the sender's key it later withdraws.
-const SHARED_ROWS: &str = "pending: +10.1.0.7/32{as64500,new} +10.1.0.8/32{as64500,new} \
-     +10.1.0.9/32{as64500,new} +10.9.0.0/32{as65101,new}";
-/// The held UPDATEs as a mover sees them under NEW.
-const HELD_NEW: [&str; 2] = [
-    "-10.9.0.0/32 +10.9.0.1/32{med50,as65101,new} +10.9.0.2/32{as65101,new}",
-    "-10.9.0.1/32",
-];
-/// The held UPDATEs under OLD, as the old group sees them.
-const HELD_OLD: [&str; 2] = [
-    "-10.9.0.0/32 +10.9.0.1/32{med50,as65101,old} +10.9.0.2/32{as65101,old}",
-    "-10.9.0.1/32",
-];
-/// The held UPDATEs under the third group's chain.
-const HELD_OTHER: [&str; 2] = [
-    "-10.9.0.0/32 +10.9.0.1/32{med50,as65101,other} +10.9.0.2/32{as65101,other}",
-    "-10.9.0.1/32",
-];
-
-fn assert_sequence(run: &Run, index: usize, want: &[&str], what: &str) {
-    assert_eq!(run.wires[index].sequence, want, "{what} (receiver {index})");
+/// A pinned receiver.
+#[derive(Clone, Copy, Debug)]
+enum Role {
+    /// Member 0: at the commit seam, the mover already sent.
+    AlreadySent,
+    /// The sender, a mover.
+    Sender,
+    /// Member 2, a pending mover that never held the tagged key.
+    NewlyAllowed,
+    /// Member 3, a pending mover the changed key now excludes.
+    NewlySuppressed,
+    /// Member 4, a pending mover with a private envelope.
+    PrivateRows,
+    /// The pending mover without control; it commits last.
+    ControlOff,
+    /// The old group's member outside the cohort.
+    NonMover,
+    /// The third group's member.
+    Outside,
 }
 
-/// UPDATEs enqueued while a clean transition is pending reach every
-/// receiver only after it commits, whether they arrive while the rule
-/// variants are built, while members are probed, or between member commit
-/// batches. Each mover gets its commit envelopes, then the held UPDATEs
-/// under NEW; the old group's member outside the cohort and the third group
-/// get them under their own chains, also after commit.
+const ROLES: [Role; 8] = [
+    Role::AlreadySent,
+    Role::Sender,
+    Role::NewlyAllowed,
+    Role::NewlySuppressed,
+    Role::PrivateRows,
+    Role::ControlOff,
+    Role::NonMover,
+    Role::Outside,
+];
+
+impl Role {
+    fn index(self, size: usize) -> usize {
+        match self {
+            Self::AlreadySent => 0,
+            Self::Sender => SENDER,
+            Self::NewlyAllowed => 2,
+            Self::NewlySuppressed => 3,
+            Self::PrivateRows => 4,
+            Self::ControlOff => control_off(size),
+            Self::NonMover => non_mover(size),
+            Self::Outside => outside(size),
+        }
+    }
+
+    /// The tag the receiver's chain adds once the transition settles.
+    fn chain(self, fell_back: bool) -> &'static str {
+        match self {
+            Self::NonMover => "old",
+            Self::Outside => "other",
+            _ if fell_back => "old",
+            _ => "new",
+        }
+    }
+
+    /// The receiver's commit envelopes, sent while the transition is
+    /// pending except for the last member's.
+    fn commit(self) -> Vec<String> {
+        const SHARED: &str = "pending: +10.1.0.7/32{as64500,new} +10.1.0.8/32{as64500,new} \
+                              +10.1.0.9/32{as64500,new} +10.9.0.0/32{as65101,new}";
+        let rows: &[&str] = match self {
+            Self::AlreadySent => &[
+                SHARED,
+                "pending: +10.1.0.1/32{as64500,new} +10.1.0.3/32{as64500_64500,new} \
+                 +10.1.0.4/32{as64500_64500,new} +10.1.0.5/32{as64500,new} \
+                 +10.1.0.6/32{as64500,new} +10.9.0.1/32{as65101,new}",
+            ],
+            Self::Sender => &[
+                "pending: +10.1.0.7/32{as64500,new} +10.1.0.8/32{as64500,new} \
+                 +10.1.0.9/32{as64500,new}",
+                "pending: +10.1.0.0/32{as64500,new} +10.1.0.3/32{as64500_64500,new} \
+                 +10.1.0.4/32{as64500_64500,new} +10.1.0.5/32{as64500,new} \
+                 +10.1.0.6/32{as64500,new}",
+            ],
+            Self::NewlyAllowed => &[
+                SHARED,
+                "pending: +10.1.0.0/32{as64500,new} +10.1.0.1/32{as64500,new} \
+                 +10.1.0.2/32{as64500,new} +10.1.0.3/32{as64500_64500,new} \
+                 +10.1.0.4/32{as64500_64500,new} +10.1.0.5/32{as64500,new} \
+                 +10.1.0.6/32{as64500,new}",
+            ],
+            Self::NewlySuppressed => &[
+                SHARED,
+                "pending: +10.1.0.0/32{as64500,new} +10.1.0.1/32{as64500,new} \
+                 +10.1.0.3/32{as64500_64500,new} +10.1.0.4/32{as64500_64500,new} \
+                 +10.1.0.5/32{as64500,new} +10.1.0.6/32{as64500,new} \
+                 +10.9.0.1/32{as65101,new}",
+            ],
+            Self::PrivateRows => &[
+                SHARED,
+                "pending: +10.1.0.0/32{as64500,new} +10.1.0.1/32{as64500,new} \
+                 +10.1.0.3/32{as64500_64500,new} +10.1.0.5/32{as64500,new} \
+                 +10.1.0.6/32{as64500,new} +10.9.0.1/32{as65101,new}",
+                "pending: +10.1.0.4/32{as64500_64500_64500_64500,new}",
+            ],
+            // Every row with its control communities, in the terminal poll.
+            Self::ControlOff => &[
+                "+10.1.0.0/32{as64500,0:65100,new} +10.1.0.1/32{as64500,L0:65101,new} \
+                 +10.1.0.2/32{as64500,L0:0,L1:65102,new} +10.1.0.3/32{as64500,L101:0,new} \
+                 +10.1.0.4/32{as64500,L101:0,L103:65104,new} \
+                 +10.1.0.5/32{as64500,65000:65105,new} +10.1.0.6/32{as64500,0:65106,new} \
+                 +10.1.0.7/32{as64500,new} +10.1.0.8/32{as64500,new} \
+                 +10.1.0.9/32{as64500,new} +10.9.0.0/32{as65101,new} \
+                 +10.9.0.1/32{L0:65102,as65101,new}",
+            ],
+            Self::NonMover | Self::Outside => &[],
+        };
+        rows.iter().map(ToString::to_string).collect()
+    }
+
+    /// The held UPDATEs as the receiver gets them under `chain`. Queued
+    /// together, one distribution window takes both, so the changed key's
+    /// intermediate announcement never reaches the wire. Apart, the change
+    /// goes out first and the withdrawal follows in its own envelope.
+    fn held(self, arrival: Arrival, chain: &str) -> Vec<String> {
+        let tagged = match self {
+            Self::ControlOff => "L0:65103,",
+            _ => "",
+        };
+        match (self, arrival) {
+            (Self::Sender, _) => vec![],
+            (Self::NewlyAllowed, Arrival::Together) => {
+                vec![format!("-10.9.0.0/32 +10.9.0.2/32{{as65101,{chain}}}")]
+            }
+            (_, Arrival::Together) | (Self::NewlySuppressed, Arrival::Apart) => vec![format!(
+                "-10.9.0.0/32 -10.9.0.1/32 +10.9.0.2/32{{as65101,{chain}}}"
+            )],
+            (_, Arrival::Apart) => vec![
+                format!(
+                    "-10.9.0.0/32 +10.9.0.1/32{{{tagged}med50,as65101,{chain}}} \
+                     +10.9.0.2/32{{as65101,{chain}}}"
+                ),
+                "-10.9.0.1/32".to_string(),
+            ],
+        }
+    }
+
+    /// The peer manager's paced walk after a fallback: one envelope with
+    /// the receiver's whole table under NEW.
+    fn walk(self) -> Vec<String> {
+        let row: &str = match self {
+            Self::AlreadySent => {
+                "+10.1.0.1/32{as64500,new} +10.1.0.3/32{as64500_64500,new} \
+                 +10.1.0.4/32{as64500_64500,new} +10.1.0.5/32{as64500,new} \
+                 +10.1.0.6/32{as64500,new} +10.1.0.7/32{as64500,new} \
+                 +10.1.0.8/32{as64500,new} +10.1.0.9/32{as64500,new} \
+                 +10.9.0.2/32{as65101,new}"
+            }
+            Self::Sender => {
+                "+10.1.0.0/32{as64500,new} +10.1.0.3/32{as64500_64500,new} \
+                 +10.1.0.4/32{as64500_64500,new} +10.1.0.5/32{as64500,new} \
+                 +10.1.0.6/32{as64500,new} +10.1.0.7/32{as64500,new} \
+                 +10.1.0.8/32{as64500,new} +10.1.0.9/32{as64500,new}"
+            }
+            Self::NewlyAllowed => {
+                "+10.1.0.0/32{as64500,new} +10.1.0.1/32{as64500,new} \
+                 +10.1.0.2/32{as64500,new} +10.1.0.3/32{as64500_64500,new} \
+                 +10.1.0.4/32{as64500_64500,new} +10.1.0.5/32{as64500,new} \
+                 +10.1.0.6/32{as64500,new} +10.1.0.7/32{as64500,new} \
+                 +10.1.0.8/32{as64500,new} +10.1.0.9/32{as64500,new} \
+                 +10.9.0.2/32{as65101,new}"
+            }
+            Self::NewlySuppressed => {
+                "+10.1.0.0/32{as64500,new} +10.1.0.1/32{as64500,new} \
+                 +10.1.0.3/32{as64500_64500,new} +10.1.0.4/32{as64500_64500,new} \
+                 +10.1.0.5/32{as64500,new} +10.1.0.6/32{as64500,new} \
+                 +10.1.0.7/32{as64500,new} +10.1.0.8/32{as64500,new} \
+                 +10.1.0.9/32{as64500,new} +10.9.0.2/32{as65101,new}"
+            }
+            Self::PrivateRows => {
+                "+10.1.0.0/32{as64500,new} +10.1.0.1/32{as64500,new} \
+                 +10.1.0.3/32{as64500_64500,new} \
+                 +10.1.0.4/32{as64500_64500_64500_64500,new} +10.1.0.5/32{as64500,new} \
+                 +10.1.0.6/32{as64500,new} +10.1.0.7/32{as64500,new} \
+                 +10.1.0.8/32{as64500,new} +10.1.0.9/32{as64500,new} \
+                 +10.9.0.2/32{as65101,new}"
+            }
+            Self::ControlOff => {
+                "+10.1.0.0/32{as64500,0:65100,new} +10.1.0.1/32{as64500,L0:65101,new} \
+                 +10.1.0.2/32{as64500,L0:0,L1:65102,new} +10.1.0.3/32{as64500,L101:0,new} \
+                 +10.1.0.4/32{as64500,L101:0,L103:65104,new} \
+                 +10.1.0.5/32{as64500,65000:65105,new} +10.1.0.6/32{as64500,0:65106,new} \
+                 +10.1.0.7/32{as64500,new} +10.1.0.8/32{as64500,new} \
+                 +10.1.0.9/32{as64500,new} +10.9.0.2/32{as65101,new}"
+            }
+            Self::NonMover | Self::Outside => return vec![],
+        };
+        vec![row.to_string()]
+    }
+
+    /// The receiver's whole pinned sequence for one run shape.
+    fn sequence(self, arrival: Arrival, fell_back: bool) -> Vec<String> {
+        let held = self.held(arrival, self.chain(fell_back));
+        if fell_back {
+            [held, self.walk()].concat()
+        } else {
+            [self.commit(), held].concat()
+        }
+    }
+}
+
+/// Every pinned receiver's sequence, and every receiver's sequence equal
+/// across the runs.
+fn assert_sequences(size: usize, arrival: Arrival, fell_back: bool, runs: &[(Seam, Run)]) {
+    let (_, first) = &runs[0];
+    for (seam, run) in runs {
+        for (index, wire) in run.wires.iter().enumerate() {
+            assert_eq!(
+                wire.sequence, first.wires[index].sequence,
+                "size {size} {arrival:?} {seam:?} receiver {index}: the seam changed it"
+            );
+        }
+        for role in ROLES {
+            assert_eq!(
+                run.wires[role.index(size)].sequence,
+                role.sequence(arrival, fell_back),
+                "size {size} {arrival:?} {seam:?} fell_back={fell_back}: {role:?}"
+            );
+        }
+    }
+}
+
+/// UPDATEs queued while a clean transition is pending reach every receiver
+/// only after it commits, whether they arrive while the rule variants are
+/// built, while members are probed, or between member commit batches. Each
+/// mover gets its commit envelopes, then the held UPDATEs under NEW; the old
+/// group's member outside the cohort and the third group get them under
+/// their own chains, also after commit. Queued together, the change and the
+/// withdrawal share one distribution window; apart, each has its own.
 ///
 /// Rows within an envelope are sorted; everything else is wire order.
 /// `pending:` marks an envelope sent while the transition was still
@@ -460,267 +695,75 @@ fn assert_sequence(run: &Run, index: usize, want: &[&str], what: &str) {
 /// Under deferred pair delivery only the outside receiver's sequence may
 /// change, and only by gaining `pending:` on the same envelopes.
 #[tokio::test(start_paused = true)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the pinned sequences are the contract and stay together"
-)]
 async fn an_update_during_a_clean_transition_reaches_the_cohort_after_commit() {
     for size in [SMALL, LARGE] {
-        let mut runs = Vec::new();
-        for seam in [Seam::Variants, Seam::Probe, Seam::Commit] {
-            let run = Box::pin(run(size, seam, false)).await;
-            assert_eq!(run.outcome, ExportPolicyCohortOutcome::Committed);
-            assert_eq!(run.fallback, None);
-            assert_eq!(
-                run.phases,
-                [
-                    "classify",
-                    "stage",
-                    "inventory",
-                    "variants",
-                    "probe",
-                    "validate",
-                    "commit"
-                ],
-                "size {size} {seam:?}: the tagged rows take the variants phase"
-            );
-            let sent = if seam == Seam::Commit {
-                vec![0]
-            } else {
-                vec![]
-            };
-            assert_eq!(
-                run.sent_before_seam, sent,
-                "size {size} {seam:?}: receivers sent before the UPDATEs"
-            );
-            runs.push((seam, run));
-        }
-        // Where the UPDATEs arrive changes no receiver's sequence.
-        let (_, first) = &runs[0];
-        for (seam, run) in &runs[1..] {
-            for (index, wire) in run.wires.iter().enumerate() {
+        for arrival in [Arrival::Together, Arrival::Apart] {
+            let mut runs = Vec::new();
+            for seam in [Seam::Variants, Seam::Probe, Seam::Commit] {
+                let run = Box::pin(run(size, seam, false, arrival)).await;
+                assert_eq!(run.outcome, ExportPolicyCohortOutcome::Committed);
+                assert_eq!(run.fallback, None);
                 assert_eq!(
-                    wire.sequence, first.wires[index].sequence,
-                    "size {size} {seam:?} receiver {index}"
+                    run.phases,
+                    [
+                        "classify",
+                        "stage",
+                        "inventory",
+                        "variants",
+                        "probe",
+                        "validate",
+                        "commit"
+                    ],
+                    "size {size} {seam:?}: the tagged rows take the variants phase"
                 );
+                let sent = if seam == Seam::Commit {
+                    vec![0]
+                } else {
+                    vec![]
+                };
+                assert_eq!(
+                    run.sent_before_seam, sent,
+                    "size {size} {seam:?}: receivers sent before the UPDATEs"
+                );
+                runs.push((seam, run));
             }
-        }
-        for (seam, run) in &runs {
-            let what = |role: &str| format!("size {size} {seam:?}: {role}");
-            // The withdrawn key and the changed tagged key follow the
-            // commit; the change ("not to member 3") newly reaches member 0.
-            let mut want = vec![
-                SHARED_ROWS,
-                "pending: +10.1.0.1/32{as64500,new} +10.1.0.3/32{as64500_64500,new} \
-                 +10.1.0.4/32{as64500_64500,new} +10.1.0.5/32{as64500,new} \
-                 +10.1.0.6/32{as64500,new} +10.9.0.1/32{as65101,new}",
-            ];
-            want.extend(HELD_NEW);
-            assert_sequence(run, 0, &want, &what("mover already sent"));
-            // The sender gets neither its own keys nor the held UPDATEs.
-            assert_sequence(
-                run,
-                SENDER,
-                &[
-                    "pending: +10.1.0.7/32{as64500,new} +10.1.0.8/32{as64500,new} \
-                     +10.1.0.9/32{as64500,new}",
-                    "pending: +10.1.0.0/32{as64500,new} +10.1.0.3/32{as64500_64500,new} \
-                     +10.1.0.4/32{as64500_64500,new} +10.1.0.5/32{as64500,new} \
-                     +10.1.0.6/32{as64500,new}",
-                ],
-                &what("sender"),
-            );
-            // Member 2 never held the tagged key; the change announces it,
-            // then the withdrawal removes it.
-            let mut want = vec![
-                SHARED_ROWS,
-                "pending: +10.1.0.0/32{as64500,new} +10.1.0.1/32{as64500,new} \
-                 +10.1.0.2/32{as64500,new} +10.1.0.3/32{as64500_64500,new} \
-                 +10.1.0.4/32{as64500_64500,new} +10.1.0.5/32{as64500,new} \
-                 +10.1.0.6/32{as64500,new}",
-            ];
-            want.extend(HELD_NEW);
-            assert_sequence(run, 2, &want, &what("mover pending, key newly allowed"));
-            // Member 3 loses the tagged key in the change itself.
-            assert_sequence(
-                run,
-                3,
-                &[
-                    SHARED_ROWS,
-                    "pending: +10.1.0.0/32{as64500,new} +10.1.0.1/32{as64500,new} \
-                     +10.1.0.3/32{as64500_64500,new} +10.1.0.4/32{as64500_64500,new} \
-                     +10.1.0.5/32{as64500,new} +10.1.0.6/32{as64500,new} \
-                     +10.9.0.1/32{as65101,new}",
-                    "-10.9.0.0/32 -10.9.0.1/32 +10.9.0.2/32{as65101,new}",
-                ],
-                &what("mover pending, key newly suppressed"),
-            );
-            // Member 4's thrice-prepended row rides its private envelope.
-            let mut want = vec![
-                SHARED_ROWS,
-                "pending: +10.1.0.0/32{as64500,new} +10.1.0.1/32{as64500,new} \
-                 +10.1.0.3/32{as64500_64500,new} +10.1.0.5/32{as64500,new} \
-                 +10.1.0.6/32{as64500,new} +10.9.0.1/32{as65101,new}",
-                "pending: +10.1.0.4/32{as64500_64500_64500_64500,new}",
-            ];
-            want.extend(HELD_NEW);
-            assert_sequence(run, 4, &want, &what("mover pending, private rows"));
-            // Without control the member takes every row with its control
-            // communities, in the terminal poll.
-            assert_sequence(
-                run,
-                control_off(size),
-                &[
-                    "+10.1.0.0/32{as64500,0:65100,new} +10.1.0.1/32{as64500,L0:65101,new} \
-                     +10.1.0.2/32{as64500,L0:0,L1:65102,new} \
-                     +10.1.0.3/32{as64500,L101:0,new} \
-                     +10.1.0.4/32{as64500,L101:0,L103:65104,new} \
-                     +10.1.0.5/32{as64500,65000:65105,new} \
-                     +10.1.0.6/32{as64500,0:65106,new} +10.1.0.7/32{as64500,new} \
-                     +10.1.0.8/32{as64500,new} +10.1.0.9/32{as64500,new} \
-                     +10.9.0.0/32{as65101,new} +10.9.0.1/32{L0:65102,as65101,new}",
-                    "-10.9.0.0/32 +10.9.0.1/32{L0:65103,med50,as65101,new} \
-                     +10.9.0.2/32{as65101,new}",
-                    HELD_NEW[1],
-                ],
-                &what("mover pending, control off"),
-            );
-            assert_sequence(
-                run,
-                non_mover(size),
-                &HELD_OLD,
-                &what("old group, outside the cohort"),
-            );
-            // The one receiver deferred pair delivery may change.
-            assert_sequence(
-                run,
-                outside(size),
-                &HELD_OTHER,
-                &what("outside both groups"),
-            );
+            assert_sequences(size, arrival, false, &runs);
         }
     }
 }
 
-/// UPDATEs enqueued before a clean transition falls back mid-prepare (its
+/// UPDATEs queued before a clean transition falls back mid-prepare (its
 /// pre-commit ownership budget runs out in the variants or the probe phase)
 /// reach the old group under OLD before the peer manager's authoritative
 /// apply, which then moves every member to NEW. Each receiver ends holding
 /// exactly what it holds after a clean commit.
 #[tokio::test(start_paused = true)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the pinned sequences are the contract and stay together"
-)]
 async fn an_update_before_a_clean_transition_falls_back_reaches_the_old_group_first() {
     for size in [SMALL, LARGE] {
-        let committed = Box::pin(run(size, Seam::Variants, false)).await;
-        let mut runs = Vec::new();
-        for (seam, phase) in [(Seam::Variants, "variants"), (Seam::Probe, "probe")] {
-            let run = Box::pin(run(size, seam, true)).await;
-            assert_eq!(
-                run.outcome,
-                ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
-            );
-            assert_eq!(run.fallback, Some(PacedFallbackCause::Lag));
-            assert_eq!(
-                run.phases.last(),
-                Some(&phase),
-                "size {size}: fell back in {phase}"
-            );
-            for (index, wire) in run.wires.iter().enumerate() {
+        for arrival in [Arrival::Together, Arrival::Apart] {
+            let committed = Box::pin(run(size, Seam::Variants, false, arrival)).await;
+            let mut runs = Vec::new();
+            for (seam, phase) in [(Seam::Variants, "variants"), (Seam::Probe, "probe")] {
+                let run = Box::pin(run(size, seam, true, arrival)).await;
                 assert_eq!(
-                    wire.held, committed.wires[index].held,
-                    "size {size} {seam:?} receiver {index}: final Adj-RIB-Out"
+                    run.outcome,
+                    ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
                 );
+                assert_eq!(run.fallback, Some(PacedFallbackCause::Lag));
+                assert_eq!(
+                    run.phases.last(),
+                    Some(&phase),
+                    "size {size}: fell back in {phase}"
+                );
+                for (index, wire) in run.wires.iter().enumerate() {
+                    assert_eq!(
+                        wire.held, committed.wires[index].held,
+                        "size {size} {arrival:?} {seam:?} receiver {index}: final Adj-RIB-Out"
+                    );
+                }
+                runs.push((seam, run));
             }
-            runs.push((seam, run));
-        }
-        for (seam, run) in &runs {
-            let what = |role: &str| format!("size {size} {seam:?}: {role}");
-            // Nothing reaches any receiver before the fallback; the held
-            // UPDATEs go out under OLD, then the walk installs NEW.
-            let mut want = HELD_OLD.to_vec();
-            want.push(
-                "+10.1.0.1/32{as64500,new} +10.1.0.3/32{as64500_64500,new} \
-                 +10.1.0.4/32{as64500_64500,new} +10.1.0.5/32{as64500,new} \
-                 +10.1.0.6/32{as64500,new} +10.1.0.7/32{as64500,new} \
-                 +10.1.0.8/32{as64500,new} +10.1.0.9/32{as64500,new} \
-                 +10.9.0.2/32{as65101,new}",
-            );
-            assert_sequence(run, 0, &want, &what("mover"));
-            assert_sequence(
-                run,
-                SENDER,
-                &["+10.1.0.0/32{as64500,new} +10.1.0.3/32{as64500_64500,new} \
-                   +10.1.0.4/32{as64500_64500,new} +10.1.0.5/32{as64500,new} \
-                   +10.1.0.6/32{as64500,new} +10.1.0.7/32{as64500,new} \
-                   +10.1.0.8/32{as64500,new} +10.1.0.9/32{as64500,new}"],
-                &what("sender"),
-            );
-            let mut want = HELD_OLD.to_vec();
-            want.push(
-                "+10.1.0.0/32{as64500,new} +10.1.0.1/32{as64500,new} \
-                 +10.1.0.2/32{as64500,new} +10.1.0.3/32{as64500_64500,new} \
-                 +10.1.0.4/32{as64500_64500,new} +10.1.0.5/32{as64500,new} \
-                 +10.1.0.6/32{as64500,new} +10.1.0.7/32{as64500,new} \
-                 +10.1.0.8/32{as64500,new} +10.1.0.9/32{as64500,new} \
-                 +10.9.0.2/32{as65101,new}",
-            );
-            assert_sequence(run, 2, &want, &what("mover, key newly allowed"));
-            assert_sequence(
-                run,
-                3,
-                &[
-                    "-10.9.0.0/32 -10.9.0.1/32 +10.9.0.2/32{as65101,old}",
-                    "+10.1.0.0/32{as64500,new} +10.1.0.1/32{as64500,new} \
-                     +10.1.0.3/32{as64500_64500,new} +10.1.0.4/32{as64500_64500,new} \
-                     +10.1.0.5/32{as64500,new} +10.1.0.6/32{as64500,new} \
-                     +10.1.0.7/32{as64500,new} +10.1.0.8/32{as64500,new} \
-                     +10.1.0.9/32{as64500,new} +10.9.0.2/32{as65101,new}",
-                ],
-                &what("mover, key newly suppressed"),
-            );
-            let mut want = HELD_OLD.to_vec();
-            want.push(
-                "+10.1.0.0/32{as64500,new} +10.1.0.1/32{as64500,new} \
-                 +10.1.0.3/32{as64500_64500,new} \
-                 +10.1.0.4/32{as64500_64500_64500_64500,new} +10.1.0.5/32{as64500,new} \
-                 +10.1.0.6/32{as64500,new} +10.1.0.7/32{as64500,new} \
-                 +10.1.0.8/32{as64500,new} +10.1.0.9/32{as64500,new} \
-                 +10.9.0.2/32{as65101,new}",
-            );
-            assert_sequence(run, 4, &want, &what("mover, private rows"));
-            assert_sequence(
-                run,
-                control_off(size),
-                &[
-                    "-10.9.0.0/32 +10.9.0.1/32{L0:65103,med50,as65101,old} \
-                     +10.9.0.2/32{as65101,old}",
-                    HELD_OLD[1],
-                    "+10.1.0.0/32{as64500,0:65100,new} +10.1.0.1/32{as64500,L0:65101,new} \
-                     +10.1.0.2/32{as64500,L0:0,L1:65102,new} \
-                     +10.1.0.3/32{as64500,L101:0,new} \
-                     +10.1.0.4/32{as64500,L101:0,L103:65104,new} \
-                     +10.1.0.5/32{as64500,65000:65105,new} \
-                     +10.1.0.6/32{as64500,0:65106,new} +10.1.0.7/32{as64500,new} \
-                     +10.1.0.8/32{as64500,new} +10.1.0.9/32{as64500,new} \
-                     +10.9.0.2/32{as65101,new}",
-                ],
-                &what("mover, control off"),
-            );
-            assert_sequence(
-                run,
-                non_mover(size),
-                &HELD_OLD,
-                &what("old group, outside the cohort"),
-            );
-            assert_sequence(
-                run,
-                outside(size),
-                &HELD_OTHER,
-                &what("outside both groups"),
-            );
+            assert_sequences(size, arrival, true, &runs);
         }
     }
 }

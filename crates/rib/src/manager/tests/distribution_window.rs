@@ -323,7 +323,7 @@ async fn barrier_update_settles_window_before_it_applies() {
 
 /// Synchronous actor turns: finish the queued route batch chunk by chunk and
 /// admit the next primary update only when none remains.
-fn drain_primary(manager: &mut RibManager) {
+pub(super) fn drain_primary(manager: &mut RibManager) {
     loop {
         if manager.process_next_route_chunk() {
             continue;
