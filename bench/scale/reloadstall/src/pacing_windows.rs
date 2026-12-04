@@ -1,4 +1,5 @@
 //! Exact receive-side inventory for the five isolated-probe windows.
+mod changed_row;
 mod reload_settlement;
 
 use super::*;
@@ -19,6 +20,9 @@ pub(super) struct Fleet {
     generation: AtomicU32,
     withdrawn_base: AtomicU32,
     bulk_live: AtomicBool,
+    changed_row: Option<changed_row::Arm>,
+    /// Reloads triggered so far in the changed-row mode.
+    round: AtomicU32,
     peers: Vec<Mutex<Inventory>>,
 }
 
@@ -29,6 +33,12 @@ struct Inventory {
     eor_target: u32,
     eor: bool,
     changed_at: u64,
+    /// Changed-row mode: the newest MED seen on each producer's first row.
+    meds: Vec<u32>,
+    /// Newest fleet UPDATE, even one that repeats known rows.
+    last_at: u64,
+    /// Every announced row decoded, including repeats. Probes never reach the fleet.
+    announced: u64,
 }
 
 impl Inventory {
@@ -39,6 +49,9 @@ impl Inventory {
             eor_target,
             eor: false,
             changed_at: 0,
+            meds: Vec::new(),
+            last_at: 0,
+            announced: 0,
         }
     }
 
@@ -62,6 +75,12 @@ impl Inventory {
 }
 
 pub(super) fn configured(peers: u32, total: u32) -> Option<Fleet> {
+    if let Some(arm) = changed_row::configured() {
+        let mut fleet = Fleet::new(peers, total);
+        fleet.read_first_source();
+        fleet.use_changed_row(arm);
+        return Some(fleet);
+    }
     match std::env::var("RELOADSTALL_PACING_WINDOWS").as_deref() {
         Ok("1") => {
             let mut fleet = Fleet::new(peers, total);
@@ -70,16 +89,7 @@ pub(super) fn configured(peers: u32, total: u32) -> Option<Fleet> {
                 Err(std::env::VarError::NotPresent) | Ok("0") => false,
                 _ => panic!("RELOADSTALL_PACING_DENY must be 0 or 1"),
             };
-            fleet.first_source = std::env::var("RELOADSTALL_PACING_FIRST_SOURCE_ROWS")
-                .unwrap_or_else(|_| "0".into())
-                .parse()
-                .expect("invalid first source population");
-            assert!(
-                fleet.first_source == 0
-                    || (fleet.first_source > member_slice(total, peers - 1, 0).1
-                        && fleet.first_source <= total - (peers - 2)),
-                "each producer needs at least one row and the skewed source must exceed the uniform slice"
-            );
+            fleet.read_first_source();
             fleet.extended = match std::env::var("RELOADSTALL_PACING_EXTENDED").as_deref() {
                 Ok("1") => true,
                 Err(std::env::VarError::NotPresent) | Ok("0") => false,
@@ -135,9 +145,33 @@ impl Fleet {
             generation: AtomicU32::new(1),
             withdrawn_base: AtomicU32::new(0),
             bulk_live: AtomicBool::new(false),
+            changed_row: None,
+            round: AtomicU32::new(0),
             peers: (0..peers)
                 .map(|_| Mutex::new(Inventory::new(rows, 0)))
                 .collect(),
+        }
+    }
+
+    fn read_first_source(&mut self) {
+        self.first_source = std::env::var("RELOADSTALL_PACING_FIRST_SOURCE_ROWS")
+            .unwrap_or_else(|_| "0".into())
+            .parse()
+            .expect("invalid first source population");
+        assert!(
+            self.first_source == 0
+                || (self.first_source > member_slice(self.total, self.producers, 0).1
+                    && self.first_source <= self.total - (self.producers - 1)),
+            "each producer needs at least one row and the skewed source must exceed the uniform slice"
+        );
+    }
+
+    /// Prefix of every record this run prints, so the modes never share a label.
+    pub(super) fn label(&self) -> &'static str {
+        if self.changed_row.is_some() {
+            "changed_row"
+        } else {
+            "pacing"
         }
     }
 
@@ -233,6 +267,8 @@ impl Fleet {
         at: u64,
     ) -> Result<(), String> {
         let mut inventory = self.peers[peer as usize].lock().unwrap();
+        inventory.last_at = at;
+        inventory.announced += nlri.v4_ann.len() as u64;
         if eor {
             let seen = inventory.counts[1] + inventory.counts[2];
             if inventory.eor || seen != inventory.eor_target {
@@ -276,7 +312,12 @@ impl Fleet {
             // Independent of the source encoder: these are the generator's neighbor
             // AS and the unchanged route-server export for this source's fixture.
             let wanted = rs_fixture_attrs(source, PathAttribute::Communities(vec![marker]));
-            if attrs.len() != wanted.len() || !wanted.iter().all(|a| attrs.contains(a)) {
+            // Changed-row mode: each first row travels alone, and only it has a MED.
+            let first_row = self.changed_row.map(|_| self.slice(source).0);
+            let alone = first_row == Some(index as u32);
+            if attrs.len() != wanted.len() + usize::from(alone)
+                || !wanted.iter().all(|a| attrs.contains(a))
+            {
                 return Err(format!(
                     "wrong attributes from {source} for {first:?}: {attrs:?}"
                 ));
@@ -289,12 +330,16 @@ impl Fleet {
                     || self.owner(i as u32) != source
                     || i < removed as usize
                     || (i >= self.total as usize && !extra_live(i))
+                    || first_row.is_some_and(|row| (row == i as u32) != alone)
                 {
                     return Err(format!(
                         "unexpected source or export for {prefix:?} at peer {peer}"
                     ));
                 }
                 inventory.change(i, generation as u8, at)?;
+            }
+            if alone {
+                self.observe_med(&mut inventory, source, attrs, at)?;
             }
         }
         Ok(())
@@ -378,19 +423,23 @@ struct Snapshot {
 
 async fn counters(addr: SocketAddr, group_peers: Option<u32>) -> Result<Snapshot, String> {
     let body = fetch_metrics(addr, Instant::now() + METRICS_DEADLINE).await?;
+    parse_counters(&body, group_peers)
+}
+
+fn parse_counters(body: &str, group_peers: Option<u32>) -> Result<Snapshot, String> {
     Ok(Snapshot {
-        groups: group_peers.map(|n| group_roster(&body, n)).transpose()?,
-        eor_turns: metric_value(&body, EOR_TURNS)?,
-        sighup: reload_outcomes(&body)?,
-        fallbacks: read_counters(&body, "bgp_rib_paced_fallback_total")?,
-        transitions: read_counters(&body, "bgp_rib_policy_transition_total")?,
+        groups: group_peers.map(|n| group_roster(body, n)).transpose()?,
+        eor_turns: metric_value(body, EOR_TURNS)?,
+        sighup: reload_outcomes(body)?,
+        fallbacks: read_counters(body, "bgp_rib_paced_fallback_total")?,
+        transitions: read_counters(body, "bgp_rib_policy_transition_total")?,
         departure_pages: [
             optional_metric_value(
-                &body,
+                body,
                 r#"bgp_rib_actor_work_duration_seconds_count{work_unit="source_departure_input"}"#,
             )?,
             optional_metric_value(
-                &body,
+                body,
                 r#"bgp_rib_actor_work_duration_seconds_count{work_unit="source_departure_private"}"#,
             )?,
         ],
@@ -506,7 +555,10 @@ async fn ready(ctx: &Ctx, members: std::ops::Range<u32>) -> Result<(u64, u64), S
             let seen = fleet.peers[i as usize].lock().unwrap();
             let generation = fleet.generation.load(Ordering::Relaxed) as usize;
             let count = seen.counts[generation];
-            ready &= seen.eor && count == fleet.expected(i) && seen.counts[3 - generation] == 0;
+            ready &= seen.eor
+                && count == fleet.expected(i)
+                && seen.counts[3 - generation] == 0
+                && fleet.meds_current(i, &seen);
             rows += u64::from(count);
             end = end.max(seen.changed_at);
         }
@@ -756,6 +808,32 @@ impl TerminalLog {
     }
 }
 
+// Initial empty-table markers precede source input.
+async fn initial_markers(fleet: &Fleet, count: u32) -> Result<(), String> {
+    for i in 0..count {
+        tokio::time::timeout(CONNECT_WINDOW, async {
+            while !fleet.peers[i as usize].lock().unwrap().eor {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .map_err(|_| format!("member {i} missing initial EoR"))?;
+    }
+    Ok(())
+}
+
+// Close the remaining readers before teardown withdrawals, outside the final observation.
+async fn close_fleet(slots: Vec<Option<Stub>>) {
+    for s in slots.iter().flatten() {
+        s.reader.abort();
+    }
+    for s in slots.into_iter().flatten() {
+        let _ = s.reader.await;
+        s.writer.abort();
+        let _ = s.writer.await;
+    }
+}
+
 pub(super) async fn run(
     ctx: &Arc<Ctx>,
     pid: i32,
@@ -764,6 +842,9 @@ pub(super) async fn run(
 ) -> Result<(), String> {
     let start_unix_us = wall_us();
     let fleet = ctx.pacing.as_ref().unwrap();
+    if let Some(arm) = fleet.changed_row {
+        return changed_row::run(ctx, fleet, arm, pid, policies, metrics).await;
+    }
     let n = ctx.n_peers;
     let sources = fleet.producers;
     let total = fleet.total;
@@ -775,16 +856,7 @@ pub(super) async fn run(
         fleet.slice(0).1
     );
     connect(ctx, &mut slots, 0..sources).await?;
-    // Initial empty-table markers precede source input.
-    for i in 0..sources {
-        tokio::time::timeout(CONNECT_WINDOW, async {
-            while !fleet.peers[i as usize].lock().unwrap().eor {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .map_err(|_| format!("member {i} missing initial EoR"))?;
-    }
+    initial_markers(fleet, sources).await?;
     send_rows(ctx, &slots, sources, false, false).await?;
     ready(ctx, 0..sources).await?;
     let probe = update_wait::start(ctx).await;
@@ -992,21 +1064,70 @@ pub(super) async fn run(
         "pacing_lifetime {{\"start_unix_us\":{start_unix_us},\"end_unix_us\":{}}}",
         wall_us()
     );
-    // Close the remaining readers before teardown withdrawals, outside the final observation.
-    for s in slots.iter().flatten() {
-        s.reader.abort();
-    }
-    for s in slots.into_iter().flatten() {
-        let _ = s.reader.await;
-        s.writer.abort();
-        let _ = s.writer.await;
-    }
+    close_fleet(slots).await;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Start stub `i` on a local socket pair. With `refresh`, wait for its
+    /// ROUTE-REFRESH reply; otherwise send its base rows. Return all it wrote.
+    pub(super) async fn frames(ctx: &Arc<Ctx>, i: u32, refresh: bool) -> Vec<u8> {
+        let (client, mut server) = crate::tests::finish_test_connection().await;
+        let stub = start_stub(Arc::clone(ctx), i, client, false);
+        let work = async {
+            let cease = Message::Notification(NotificationMessage::new(
+                NotificationCode::Cease,
+                cease_subcode::ADMINISTRATIVE_SHUTDOWN,
+                bytes::Bytes::new(),
+            ));
+            let tx = stub.tx.clone();
+            if refresh {
+                let request =
+                    Message::RouteRefresh(RouteRefreshMessage::new(Afi::Ipv4, Safi::Unicast));
+                server
+                    .write_all(&encode_message(&request).unwrap())
+                    .await
+                    .unwrap();
+                let replies = &ctx.obs[i as usize].refresh4.completed;
+                while replies.load(Ordering::Relaxed) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            } else {
+                let slots = [Some(stub)];
+                send_rows(ctx, &slots, 1, false, false).await.unwrap();
+            }
+            tx.send(cease.into()).await.unwrap();
+            let mut bytes = Vec::new();
+            server.read_to_end(&mut bytes).await.unwrap();
+            bytes
+        };
+        tokio::time::timeout(Duration::from_secs(10), work)
+            .await
+            .unwrap()
+    }
+
+    /// Exact bytes recorded on the revision before the changed-row mode existed.
+    #[tokio::test]
+    async fn existing_modes_keep_their_exact_frames() {
+        fn hex(bytes: &[u8]) -> String {
+            bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+        }
+        let mut ctx = crate::tests::finish_test_ctx();
+        Arc::get_mut(&mut ctx).unwrap().totals[0] = 2 * CHURNERS;
+        let plain = hex(&frames(&ctx, 1, true).await);
+        let mut ctx = crate::tests::finish_test_ctx();
+        Arc::get_mut(&mut ctx).unwrap().pacing = Some(Fleet::new(4, 8));
+        let base = hex(&frames(&ctx, 0, false).await);
+        let reply = hex(&frames(&ctx, 0, true).await);
+        let receive_only = hex(&frames(&ctx, 3, true).await);
+        assert_eq!(
+            [plain, base, reply, receive_only],
+            ["ffffffffffffffffffffffffffffffff003302000000144001010040020602010000fc014003040a0900021814000218140003ffffffffffffffffffffffffffffffff0015030602", "ffffffffffffffffffffffffffffffff003702000000144001010040020602010000fc004003040a090001181400001814000118140002ffffffffffffffffffffffffffffffff0015030602", "ffffffffffffffffffffffffffffffff003702000000144001010040020602010000fc004003040a090001181400001814000118140002ffffffffffffffffffffffffffffffff00170200000000ffffffffffffffffffffffffffffffff0015030602", "ffffffffffffffffffffffffffffffff00170200000000ffffffffffffffffffffffffffffffff0015030602"]
+        );
+    }
 
     #[test]
     fn group_roster_requires_every_fleet_and_probe_peer() {

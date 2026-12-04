@@ -51,6 +51,27 @@ struct Sample {
     direct: bool,
 }
 
+impl Sample {
+    fn line(&self, label: &str, seq: usize) -> String {
+        let arrived = self
+            .arrived_us
+            .map_or_else(|| "null".into(), |t| t.to_string());
+        format!(
+            "{label}_sample {{\"seq\":{seq},\"sent_us\":{},\"arrived_us\":{arrived},\"direct\":{}}}",
+            self.sent_us, self.direct
+        )
+    }
+}
+
+/// The changed-row mode labels its summary too, so nothing can read it as an older mode's.
+fn summary_label(label: Option<&str>) -> &'static str {
+    if label == Some("changed_row") {
+        "changed_row_summary"
+    } else {
+        "update_wait_summary"
+    }
+}
+
 #[derive(Default)]
 struct State {
     phases: Vec<String>,
@@ -107,8 +128,25 @@ impl WaitProbe {
         self.state.lock().unwrap().phases.push(label);
     }
 
+    fn pair_line(&self, label: &str) -> String {
+        format!(
+            "{label}_pair {{\"source\":{},\"witness\":{},\"established\":2,\"eor\":2,\"train_enabled\":{}}}",
+            self.source, self.witness, self.train_enabled
+        )
+    }
+
+    /// The first `count` samples sent at or after `start`, once they all exist:
+    /// their first and last sequences, and when the last one was sent.
+    fn window(&self, start: u64, count: usize) -> Option<(usize, usize, u64)> {
+        let state = self.state.lock().unwrap();
+        let first = state.samples.partition_point(|s| s.sent_us < start) + 1;
+        let last = first + count - 1;
+        let sample = state.samples.get(last - 1)?;
+        Some((first, last, sample.sent_us))
+    }
+
     /// Record a sample before its UPDATE is written; returns its sequence (from 1).
-    fn sent(&self, at_us: u64) -> u32 {
+    pub(crate) fn sent(&self, at_us: u64) -> u32 {
         let mut state = self.state.lock().unwrap();
         let phase = state.phases.len() - 1;
         state.samples.push(Sample {
@@ -488,11 +526,8 @@ async fn run_pair(
             .writers
             .push(tokio::spawn(write_loop(Arc::clone(ctx), writer, train)));
     }
-    if ctx.pacing.is_some() {
-        println!(
-            "pacing_pair {{\"source\":{},\"witness\":{},\"established\":2,\"eor\":2,\"train_enabled\":{}}}",
-            probe.source, probe.witness, probe.train_enabled
-        );
+    if let Some(fleet) = &ctx.pacing {
+        println!("{}", probe.pair_line(fleet.label()));
     }
     let _ = ready.send(());
     let _ = stop.wait_for(|stopped| *stopped).await;
@@ -547,6 +582,26 @@ pub(super) async fn bracket(ctx: &Ctx) -> Result<(), String> {
     .map_err(|_| "no decoded bracket marker".to_owned())
 }
 
+/// Wait for [`WaitProbe::window`], whether or not its samples have arrived.
+pub(super) async fn window(
+    ctx: &Ctx,
+    start: u64,
+    count: usize,
+) -> Result<(usize, usize, u64), String> {
+    let probe = ctx.wait_probe.as_ref().ok_or("missing probe train")?;
+    let limit = DRAIN_TIMEOUT + INTERVAL * 2 * u32::try_from(count).unwrap();
+    tokio::time::timeout(limit, async {
+        loop {
+            if let Some(window) = probe.window(start, count) {
+                return window;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .map_err(|_| format!("fewer than {count} probes sent in time"))
+}
+
 /// Stop the train, let recorded samples land, print the summary line, then
 /// close both sessions.
 pub(crate) async fn finish(ctx: &Ctx, sessions: Option<Sessions>) {
@@ -558,21 +613,14 @@ pub(crate) async fn finish(ctx: &Ctx, sessions: Option<Sessions>) {
         .await
         .unwrap()
         .expect("update-wait thread panicked");
-    if ctx.pacing.is_some() {
+    let label = ctx.pacing.as_ref().map(|fleet| fleet.label());
+    if let Some(label) = label {
         for (i, s) in probe.state.lock().unwrap().samples.iter().enumerate() {
-            let arrived = s
-                .arrived_us
-                .map_or_else(|| "null".into(), |t| t.to_string());
-            println!(
-                "pacing_sample {{\"seq\":{},\"sent_us\":{},\"arrived_us\":{arrived},\"direct\":{}}}",
-                i + 1,
-                s.sent_us,
-                s.direct
-            );
+            println!("{}", s.line(label, i + 1));
         }
     }
     if probe.train_enabled {
-        println!("update_wait_summary {json}");
+        println!("{} {json}", summary_label(label));
     }
     if let Some(error) = error {
         eprintln!("FAIL: update-wait probe: {error}");
@@ -619,6 +667,55 @@ mod tests {
             json.contains("{\"phase\":\"reload1\",\"n\":1,\"max_us\":1500,"),
             "{json}"
         );
+    }
+
+    #[test]
+    fn existing_probe_records_keep_their_exact_text() {
+        let pair = r#"{"source":12,"witness":13,"established":2,"eor":2,"train_enabled":"#;
+        assert_eq!(
+            WaitProbe::new(12).pair_line("pacing"),
+            format!("pacing_pair {pair}true}}")
+        );
+        assert_eq!(
+            WaitProbe::silent(12).pair_line("pacing"),
+            format!("pacing_pair {pair}false}}")
+        );
+        let mut sample = Sample {
+            sent_us: 20,
+            phase: 0,
+            arrived_us: None,
+            direct: false,
+        };
+        assert_eq!(
+            sample.line("pacing", 3),
+            r#"pacing_sample {"seq":3,"sent_us":20,"arrived_us":null,"direct":false}"#
+        );
+        (sample.arrived_us, sample.direct) = (Some(25), true);
+        assert_eq!(
+            sample.line("pacing", 3),
+            r#"pacing_sample {"seq":3,"sent_us":20,"arrived_us":25,"direct":true}"#
+        );
+        for label in [None, Some("pacing")] {
+            assert_eq!(summary_label(label), "update_wait_summary");
+        }
+        assert_eq!(summary_label(Some("changed_row")), "changed_row_summary");
+    }
+
+    #[test]
+    fn a_window_is_the_first_probes_sent_from_its_start_even_if_unanswered() {
+        let probe = WaitProbe::new(12);
+        for at in [0, 20_000, 40_000, 60_000] {
+            probe.sent(at);
+        }
+        // A probe stamped exactly at the start counts; earlier ones never do.
+        assert_eq!(probe.window(20_000, 2), Some((2, 3, 40_000)));
+        assert_eq!(probe.window(20_001, 2), Some((3, 4, 60_000)));
+        assert_eq!(probe.window(20_001, 3), None);
+        probe.sent(80_000);
+        assert_eq!(probe.window(20_001, 3), Some((3, 5, 80_000)));
+        // Later probes never extend or move it.
+        probe.sent(100_000);
+        assert_eq!(probe.window(20_001, 3), Some((3, 5, 80_000)));
     }
 
     #[test]

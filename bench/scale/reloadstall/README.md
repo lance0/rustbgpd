@@ -769,6 +769,88 @@ reloadstall <n_peers> <total_prefixes> <daemon_port> <daemon_pid> \
   decoded marker. Qualification requires each valid full-size window and
   the lifetime maximum to be below 50 ms.
 
+- `RELOADSTALL_CHANGED_ROW=S|X` runs one leg of the
+  `one-changed-row-per-reply` campaign. **This report-only stress case isn't
+  a typical client mix and can't pass the pacing finish line. It has never
+  been run live.** Only its unit and checker tests have run.
+
+  All 700 clients connect before the two reloads. There is no join, flap,
+  bulk change, departure or denial. In both arms, each producer sends its
+  first row alone in an UPDATE with a MED, then its other rows without one.
+  `S` always sends MED 1000. `X` sends 1001 after the first reload and 1002
+  after the second. Rows, messages and bytes are the same in both arms. Each
+  refresh reply still ends with one test-added End-of-RIB.
+
+  Run four legs in the order S, X, X, S, with the same binaries. Give each
+  leg its own new `ARTIFACTS_DIR` in one otherwise empty folder outside the
+  source tree:
+
+  ```sh
+  N_PEERS=700 TOTAL_PREFIXES=400400 RELOADS=2 GEN_UPDATE_WAIT=1 \
+    RELOADSTALL_UPDATE_WAIT=1 RELOADSTALL_PACING_FIRST_SOURCE_ROWS=200000 \
+    RELOADSTALL_CHANGED_ROW=S ARTIFACTS_DIR="$ROOT/changed-row-1-S" \
+    bash bench/scale/matrix/run-matrix.sh rustbgpd
+  # Then X in changed-row-2-X, X in changed-row-3-X and S in changed-row-4-S.
+  python3 bench/scale/reloadstall/check_changed_row.py "$ROOT"
+  ```
+
+  Run the compiler sampler for each leg, as described above, and save
+  `compiler-watch.json` beside `reloadstall.log`. The harness refuses any
+  other `GEN_*` or `RELOADSTALL_*` setting, any extra argument and any reload
+  count other than two. The matrix sets `RELOADSTALL_DAEMON_LOG` and
+  `RELOADSTALL_RELOAD_METRICS_ADDR` itself. It also refuses pacing windows,
+  denials, flaps, joiners, query load and existing leg folders. For this
+  mode only, it also refuses `RUSTBGPD_WORKER_THREADS`, `RUST_LOG`,
+  `MALLOC_CONF`, `_RJEM_MALLOC_CONF` and any `RUSTBGPD_BENCH_*` variable that
+  is set, even if it's empty. The daemon could inherit them, and the recorded
+  inputs don't include them. Build and run from a clean source tree. The
+  checker rejects a leg unless its provenance says the tree was clean.
+
+  Each reload is graded over the first 500 probes sent from its SIGHUP, in
+  both arms. The window doesn't shrink when a reload finishes early or grow
+  when it finishes late. During it, the harness reads `/metrics` 19 times,
+  after probes 25, 50 and so on up to 475. It records when each of those
+  probes was sent and when its read finished. Each read must finish before
+  the next of those probes is sent, and the last must finish before the
+  500th is sent. The harness never skips or moves a read, so a late one
+  makes the leg INVALID. One of the reads must show that the reload finished,
+  and `applied_us` must equal a recorded read finish time. It also can't be
+  earlier than the daemon's settlement of that reload could have been, because
+  the reload counter moves only after settlement. This can't prove that it was
+  the first read to show completion, because the records don't include each
+  read's counters.
+  If work finishes after the 500th probe is sent, or no read shows that it
+  finished in time, the leg is INVALID. A gap over 40 ms between probes is
+  also INVALID, including just before the first one and after the 500th.
+
+  The harness counts every announced row that the fleet receivers decode,
+  including repeats, but not the probe route or End-of-RIB. It records the
+  count just before each SIGHUP, right after each window and at the end. The
+  end count is taken after the probes finish and every fleet reader has
+  stopped. The count can't change between the windows or after the last
+  one. Each `S` reload must add exactly 279,879,600 rows, one full table for
+  every receiver. Any other total could mean that `S` replies also sent something.
+  Each `X` reload must add at least 279,879,600 rows, because every receiver
+  needs the new table at least once. `X` has no exact total or upper limit,
+  because the daemon may combine updates.
+
+  All records start with `changed_row_` and use schema
+  `reloadstall-changed-row-v1`. The checker accepts only these four legs, so
+  they can't be pooled or compared with other modes. The four real leg
+  folders must be the only entries in the root, and each must hold only a
+  real `rustbgpd` folder. Extra files, folders and symlinks directly inside
+  the root or a leg are refused. Extra files inside `rustbgpd` are allowed.
+  Duplicate keys in any JSON record the checker parses are refused. It
+  reports each reload separately. For each one, it compares the range of the
+  two S maxima with the range of the two X maxima, and reports `UNDECIDED`
+  if they overlap or touch. `X_ABOVE_S` and `X_BELOW_S` only mean that the
+  ranges don't overlap, even if the gap is only 1 µs. The checker never
+  reports pass or fail, and two legs per arm can't show statistical
+  significance. `X` makes receivers on the daemon's host decode more
+  UPDATEs, so an S/X difference can include observer load. The checker exits
+  0 for a report. For missing or bad data, it prints `INVALID` with no
+  results and exits 2. Keep an invalid leg and stop.
+
 - `RELOADSTALL_SESSION_NOTIFICATION_METRICS_ADDR` — optional B2 receipt seam,
   valid only with `--flapstorm`. It must be a loopback socket address with a
   nonzero port. The exact 700-peer/400400-prefix/50-flap shape polls the

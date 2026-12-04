@@ -1120,6 +1120,10 @@ struct RefreshAccounting {
     suppressed: AtomicU64,
     completed: AtomicU64,
     sent_nlri: AtomicU64,
+    /// Every replay message written, the ones with no rows, and their encoded bytes.
+    sent_messages: AtomicU64,
+    sent_markers: AtomicU64,
+    sent_bytes: AtomicU64,
 }
 
 struct RejoinProgress {
@@ -2629,6 +2633,9 @@ fn start_stub(ctx: Arc<Ctx>, i: u32, stream: TcpStream, track_rejoin: bool) -> S
                         if let Some(replay) = outbound.replay {
                             let counts = refresh_accounting(&writer_ctx.obs[i as usize], replay.ipv6);
                             counts.sent_nlri.fetch_add(u64::from(replay.nlri), Ordering::Relaxed);
+                            counts.sent_messages.fetch_add(1, Ordering::Relaxed);
+                            counts.sent_markers.fetch_add(u64::from(replay.nlri == 0), Ordering::Relaxed);
+                            counts.sent_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
                             if replay.last {
                                 counts.completed.fetch_add(1, Ordering::Relaxed);
                             }
@@ -3022,7 +3029,10 @@ fn start_stub(ctx: Arc<Ctx>, i: u32, stream: TcpStream, track_rejoin: bool) -> S
                             }
                         }
                         refresh_tasks.spawn(async move {
-                            let mut messages = replay_messages(&rc, i, ipv6);
+                            let changed_row =
+                                rc.pacing.as_ref().and_then(|f| f.changed_row_messages(i));
+                            let mut messages =
+                                changed_row.unwrap_or_else(|| replay_messages(&rc, i, ipv6));
                             if rc.pacing.is_some() {
                                 // A FIFO end marker lets the controller wait for the RIB to
                                 // apply the replay, including identical route announcements.
@@ -6322,7 +6332,7 @@ mod tests {
         .unwrap();
     }
 
-    fn finish_test_ctx() -> Arc<Ctx> {
+    pub(crate) fn finish_test_ctx() -> Arc<Ctx> {
         Arc::new(Ctx {
             t0: Instant::now(),
             converged_rejoin: false,
@@ -6342,7 +6352,7 @@ mod tests {
         })
     }
 
-    async fn finish_test_connection() -> (TcpStream, TcpStream) {
+    pub(crate) async fn finish_test_connection() -> (TcpStream, TcpStream) {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();

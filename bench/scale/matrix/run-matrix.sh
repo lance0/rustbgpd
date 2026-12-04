@@ -45,6 +45,9 @@
 #                RELOADSTALL_DUALSTACK=1; filtering: GEN_FILTER_COUNT=K +
 #                RELOADSTALL_FILTER_COUNT=K). RELOADSTALL_IPV4_PREFIXES selects
 #                an exact IPv4 inventory in dual-stack mode; IPv6 gets the rest.
+#              RELOADSTALL_CHANGED_ROW=S|X (rustbgpd cell only) runs one leg of the
+#                report-only changed-row reload campaign. ARTIFACTS_DIR must be
+#                that leg's new folder (see reloadstall/README.md).
 #              RELOADSTALL_MEMBERSHIP_CHURN=1 adds two rotating receive-only
 #                members to the rustbgpd dual-stack cell (see reloadstall/README.md).
 set -u
@@ -213,6 +216,44 @@ if [ "${1:-}" = --self-test-prepare-order ]; then
     exit $?
 fi
 
+# Check one changed-row leg. No older mode's default folder has these names, and a leg
+# never reuses a folder, so results can't mix.
+check_changed_row_leg() {
+    case "${RELOADSTALL_CHANGED_ROW-}:$(basename "$ART")" in
+        S:changed-row-1-S | X:changed-row-2-X | X:changed-row-3-X | S:changed-row-4-S) ;;
+        *)
+            echo 'changed-row legs need ARTIFACTS_DIR=<root>/changed-row-{1-S,2-X,3-X,4-S} with the matching RELOADSTALL_CHANGED_ROW' >&2
+            return 1
+            ;;
+    esac
+    if [ "$*" != rustbgpd ] || [ "$RELOADS" != 2 ] || [ "$MEMBERSHIP_CHURN" != 0 ] ||
+        [ -n "$CHANGED_PEERS$FLAPSTORM$FLAP_ROUNDS$PROBE_PREFIXES${RELOADSTALL_CONTAINER_IMAGE_ID:-}" ] ||
+        [ "${RELOADSTALL_PACING_WINDOWS:-0}${RELOADSTALL_PACING_DENY:-0}" != 00 ]; then
+        echo 'changed-row legs need exactly the native rustbgpd cell and RELOADS=2, with no pacing windows, denial, flap, joiner, bulk or query load' >&2
+        return 1
+    fi
+    # The daemon would inherit these, and the recorded inputs don't include them.
+    local name
+    while read -r name; do
+        case $name in
+            RUSTBGPD_WORKER_THREADS | RUST_LOG | MALLOC_CONF | _RJEM_MALLOC_CONF | RUSTBGPD_BENCH_*)
+                echo "changed-row legs refuse $name, even if it's empty; unset it" >&2
+                return 1
+                ;;
+        esac
+    done < <(compgen -e)
+    if [ -e "$ART" ] || [ -L "$ART" ]; then
+        echo 'changed-row legs need a new ARTIFACTS_DIR; earlier legs are kept' >&2
+        return 1
+    fi
+}
+
+# Check a leg and exit before the host lock, any daemon or any file.
+if [ "${1:-}" = --self-test-changed-row ]; then
+    check_changed_row_leg "${@:2}"
+    exit $?
+fi
+
 CELLS=("$@")
 [ ${#CELLS[@]} -eq 0 ] && CELLS=(rustbgpd bird openbgpd)
 if [ "${RELOADSTALL_PACING_WINDOWS:-0}" = 1 ] && { [ "${CELLS[*]}" != rustbgpd ] ||
@@ -220,6 +261,9 @@ if [ "${RELOADSTALL_PACING_WINDOWS:-0}" = 1 ] && { [ "${CELLS[*]}" != rustbgpd ]
     [ -n "${RELOADSTALL_CONTAINER_IMAGE_ID:-}" ]; }; then
     echo 'pacing windows require exactly the native rustbgpd cell, RELOADS=2 and disjoint IPv4 inputs' >&2
     exit 2
+fi
+if [[ -v RELOADSTALL_CHANGED_ROW ]]; then
+    check_changed_row_leg "${CELLS[@]}" || exit 2
 fi
 if [ "$MEMBERSHIP_CHURN" = 1 ] && { [ ${#CELLS[@]} -ne 1 ] || [ "${CELLS[0]}" != rustbgpd ]; }; then
     echo 'membership churn requires exactly the rustbgpd cell' >&2
@@ -752,7 +796,7 @@ run_cell() {
     if [ "$cell" = rustbgpd ] && [ -n "$FLAPSTORM" ]; then
         settlement_env+=(RELOADSTALL_HEAP_METRICS_ADDR=127.0.0.1:9179)
     fi
-    if [ "${RELOADSTALL_PACING_WINDOWS:-0}" = 1 ]; then
+    if [ "${RELOADSTALL_PACING_WINDOWS:-0}" = 1 ] || [[ -v RELOADSTALL_CHANGED_ROW ]]; then
         settlement_env+=("RELOADSTALL_DAEMON_LOG=$cdir/daemon.log")
     fi
     env "${settlement_env[@]}" "$HARNESS" "${hargs[@]}" >"$cdir/reloadstall.log" 2>&1 &
