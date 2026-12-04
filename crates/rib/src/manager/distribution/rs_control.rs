@@ -54,6 +54,16 @@ use rustbgpd_wire::{AsPath, AsPathSegment, LargeCommunity};
 /// with their prepend counts.
 const PREPEND_FUNCTIONS: [(u32, u8); 3] = [(101, 1), (102, 2), (103, 3)];
 
+/// Count `entries` community-list entries visited by one verdict scan, so
+/// work-count tests can see a per-target rescan.
+#[cfg(test)]
+fn scanned(entries: usize) {
+    crate::manager::slice_timing::record_work("rs_control_scan", entries);
+}
+
+#[cfg(not(test))]
+fn scanned(_entries: usize) {}
+
 /// Standard community `admin:value`, only representable when both
 /// halves fit 16 bits.
 fn std_community(admin: u32, value: u32) -> Option<u32> {
@@ -69,6 +79,7 @@ pub(super) fn rs_control_export_suppressed(
     rs_asn: u32,
     peer_asn: u32,
 ) -> bool {
+    scanned(communities.len() + large_communities.len());
     let has_std =
         |admin, value| std_community(admin, value).is_some_and(|c| communities.contains(&c));
     let has_large = |data1: u32, data2: u32| {
@@ -95,6 +106,7 @@ pub(in crate::manager) fn rs_control_prepend_count(
     rs_asn: u32,
     peer_asn: u32,
 ) -> u8 {
+    scanned(large_communities.len());
     let mut target_count = 0u8;
     let mut global_count = 0u8;
     for lc in large_communities {
@@ -154,14 +166,17 @@ pub(in crate::manager) fn rs_control_projection(
     (standard, large)
 }
 
-/// The verdict toward every target peer whose ASN `rs_control_named_asns`
-/// does not list: `(suppressed, prepend count)`. A target-specific form can
-/// only change the verdict for the ASN it names.
+/// The verdict toward every target peer a set does not name:
+/// `(suppressed, prepend count)`, the reference for
+/// [`RsControlVerdicts::generic`]. A target-specific form can only change
+/// the verdict for the ASN it names.
+#[cfg(test)]
 pub(in crate::manager) fn rs_control_generic_verdict(
     communities: &[u32],
     large_communities: &[LargeCommunity],
     rs_asn: u32,
 ) -> (bool, u8) {
+    scanned(communities.len() + large_communities.len());
     let suppressed = std_community(0, rs_asn).is_some_and(|c| communities.contains(&c))
         || large_communities
             .iter()
@@ -180,29 +195,111 @@ pub(in crate::manager) fn rs_control_generic_verdict(
     (suppressed, prepend)
 }
 
-/// Every target ASN a control community names for `rs_asn`, a superset of
-/// the targets whose verdict can differ from [`rs_control_generic_verdict`]:
-/// the value of each standard community administered by `0` or `RS`, and
-/// the target of each large community under `RS` (`0` included, though no
-/// session has ASN 0).
-pub(in crate::manager) fn rs_control_named_asns(
-    communities: &[u32],
-    large_communities: &[LargeCommunity],
-    rs_asn: u32,
-) -> impl Iterator<Item = u32> {
-    communities
-        .iter()
-        .filter(move |&&community| community >> 16 == 0 || community >> 16 == rs_asn)
-        .map(|&community| community & 0xFFFF)
-        .chain(
-            large_communities
-                .iter()
-                .filter(move |lc| lc.global_admin == rs_asn)
-                .map(|lc| lc.local_data2),
-        )
+/// The control facts one community set states about one named target.
+#[derive(Clone, Copy, Default)]
+struct TargetFacts {
+    /// `0:PEER` or `RS:0:PEER`.
+    deny: bool,
+    /// `RS:PEER` or `RS:1:PEER`.
+    allow: bool,
+    /// The largest `RS:10x:PEER` count.
+    prepend: u8,
 }
 
-/// The exact verdict toward `(rs_asn, peer_asn)`: `(suppressed, prepend)`.
+/// Every verdict one community set decides toward `rs_asn`'s targets, from
+/// one pass over the set: the verdict toward every target it does not name,
+/// and each named target's facts. Each verdict then costs one lookup, so a
+/// set naming C targets costs O(C), not a rescan per target. Exactly
+/// [`rs_control_verdict`] for every target.
+pub(in crate::manager) struct RsControlVerdicts {
+    /// Announce-to-none: `0:RS` or `RS:0:0`.
+    none: bool,
+    /// The largest `RS:10x:0` count.
+    global_prepend: u8,
+    named: crate::fast_hash::FastMap<u32, TargetFacts>,
+}
+
+impl RsControlVerdicts {
+    pub(in crate::manager) fn new(
+        communities: &[u32],
+        large_communities: &[LargeCommunity],
+        rs_asn: u32,
+    ) -> Self {
+        scanned(communities.len() + large_communities.len());
+        let mut verdicts = Self {
+            none: false,
+            global_prepend: 0,
+            named: crate::fast_hash::FastMap::default(),
+        };
+        for &community in communities {
+            let (admin, value) = (community >> 16, community & 0xFFFF);
+            if admin == 0 {
+                verdicts.named.entry(value).or_default().deny = true;
+                verdicts.none |= value == rs_asn;
+            }
+            if admin == rs_asn {
+                verdicts.named.entry(value).or_default().allow = true;
+            }
+        }
+        for lc in large_communities {
+            if lc.global_admin != rs_asn {
+                continue;
+            }
+            let target = lc.local_data2;
+            match lc.local_data1 {
+                0 => {
+                    verdicts.named.entry(target).or_default().deny = true;
+                    verdicts.none |= target == 0;
+                }
+                1 => verdicts.named.entry(target).or_default().allow = true,
+                function => {
+                    if let Some(&(_, count)) =
+                        PREPEND_FUNCTIONS.iter().find(|&&(f, _)| f == function)
+                    {
+                        let facts = verdicts.named.entry(target).or_default();
+                        facts.prepend = facts.prepend.max(count);
+                        if target == 0 {
+                            verdicts.global_prepend = verdicts.global_prepend.max(count);
+                        }
+                    }
+                }
+            }
+        }
+        verdicts
+    }
+
+    /// The verdict toward every target the set does not name.
+    pub(in crate::manager) fn generic(&self) -> (bool, u8) {
+        (self.none, self.global_prepend)
+    }
+
+    /// Each named target with its exact verdict, a superset of the targets
+    /// whose verdict differs from [`Self::generic`].
+    pub(in crate::manager) fn named(&self) -> impl Iterator<Item = (u32, (bool, u8))> + '_ {
+        self.named
+            .iter()
+            .map(|(&target, &facts)| (target, self.decide(facts)))
+    }
+
+    /// The exact verdict toward `peer_asn`.
+    #[cfg(test)]
+    pub(in crate::manager) fn verdict(&self, peer_asn: u32) -> (bool, u8) {
+        self.decide(self.named.get(&peer_asn).copied().unwrap_or_default())
+    }
+
+    fn decide(&self, facts: TargetFacts) -> (bool, u8) {
+        let prepend = if facts.prepend > 0 {
+            facts.prepend
+        } else {
+            self.global_prepend
+        };
+        (facts.deny || (self.none && !facts.allow), prepend)
+    }
+}
+
+/// The exact verdict toward `(rs_asn, peer_asn)`: `(suppressed, prepend)`,
+/// the reference [`RsControlVerdicts`] is tested against.
+#[cfg(test)]
 pub(in crate::manager) fn rs_control_verdict(
     communities: &[u32],
     large_communities: &[LargeCommunity],
@@ -666,9 +763,10 @@ mod tests {
             let (projected, projected_large) =
                 rs_control_projection(&communities, &large_communities, &[RS, OTHER_RS]);
             for rs_asn in [RS, OTHER_RS] {
-                let named: Vec<u32> =
-                    rs_control_named_asns(&communities, &large_communities, rs_asn).collect();
+                let verdicts = RsControlVerdicts::new(&communities, &large_communities, rs_asn);
+                let named: Vec<u32> = verdicts.named().map(|(target, _)| target).collect();
                 let generic = rs_control_generic_verdict(&communities, &large_communities, rs_asn);
+                assert_eq!(generic, verdicts.generic());
                 assert_eq!(
                     generic,
                     rs_control_generic_verdict(&projected, &projected_large, rs_asn)
@@ -681,6 +779,11 @@ mod tests {
                         rs_control_verdict(&projected, &projected_large, rs_asn, peer_asn),
                         "{communities:?} {large_communities:?} rs {rs_asn} peer {peer_asn}"
                     );
+                    assert_eq!(
+                        exact,
+                        verdicts.verdict(peer_asn),
+                        "{communities:?} {large_communities:?} rs {rs_asn} peer {peer_asn}"
+                    );
                     if !named.contains(&peer_asn) {
                         assert_eq!(
                             exact, generic,
@@ -688,6 +791,58 @@ mod tests {
                         );
                     }
                 }
+                for (target, verdict) in verdicts.named() {
+                    assert_eq!(
+                        verdict,
+                        rs_control_verdict(&communities, &large_communities, rs_asn, target)
+                    );
+                }
+            }
+        }
+    }
+
+    /// A set naming hundreds of targets: every target's indexed verdict is
+    /// the exact scan's, named or not.
+    #[test]
+    fn indexed_verdicts_match_the_exact_verdict_for_wide_sets() {
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = |bound: u32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            u32::try_from(state % u64::from(bound)).unwrap()
+        };
+        for _ in 0..20 {
+            let mut communities = Vec::new();
+            let mut large_communities = Vec::new();
+            for _ in 0..500 {
+                let target = 1 + next(300);
+                match next(7) {
+                    0 => communities.push(target),
+                    1 => communities.push((RS << 16) | target),
+                    2 => large_communities.push(large(RS, 0, target)),
+                    3 => large_communities.push(large(RS, 1, target)),
+                    function => large_communities.push(large(RS, 97 + function, target)),
+                }
+            }
+            // Announce-to-none and a global prepend, each in half the sets.
+            if next(2) == 0 {
+                large_communities.push(large(RS, 0, 0));
+            }
+            if next(2) == 0 {
+                large_communities.push(large(RS, 102, 0));
+            }
+            if next(2) == 0 {
+                communities.push(std(0, RS));
+            }
+            let verdicts = RsControlVerdicts::new(&communities, &large_communities, RS);
+            assert!(verdicts.named().count() >= 200);
+            for peer_asn in 0..=302 {
+                assert_eq!(
+                    verdicts.verdict(peer_asn),
+                    rs_control_verdict(&communities, &large_communities, RS, peer_asn),
+                    "peer {peer_asn}"
+                );
             }
         }
     }

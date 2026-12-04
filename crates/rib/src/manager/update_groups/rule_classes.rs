@@ -20,8 +20,7 @@
 use super::{LargeCommunity, NextHopAction, Route};
 use crate::fast_hash::{FastMap, FastSet, FastState};
 use crate::manager::distribution::rs_control::{
-    apply_rs_control_egress, rs_control_generic_verdict, rs_control_named_asns,
-    rs_control_projection, rs_control_verdict,
+    RsControlVerdicts, apply_rs_control_egress, rs_control_projection,
 };
 use crate::update::{RuleExclusion, SharedGroupEncode};
 use std::hash::BuildHasher;
@@ -48,15 +47,25 @@ fn control_hash(communities: &[u32], large: &[LargeCommunity]) -> u64 {
 
 impl RuleClasses {
     /// The rule of a changed row: `0` unless `tagged`, else the interned
-    /// projection of its source control over `rs_asns`.
+    /// projection of its source control over `rs_asns`. `rows` bounds the
+    /// rows the walk can intern; the first tagged row reserves it, so the
+    /// index never rehashes its rules inside a walk stride.
     pub(in crate::manager) fn rule_for(
         &mut self,
         tagged: bool,
         source: (&[u32], &[LargeCommunity]),
         rs_asns: &[u32],
+        rows: usize,
     ) -> u32 {
         if !tagged {
             return 0;
+        }
+        if self.index.capacity() == 0 {
+            let controls = &self.controls;
+            self.index.reserve(rows, |&rule| {
+                let control = &controls[rule as usize - 1];
+                control_hash(&control.communities, &control.large)
+            });
         }
         let (communities, large) = rs_control_projection(source.0, source.1, rs_asns);
         self.intern(&communities, &large)
@@ -78,6 +87,9 @@ impl RuleClasses {
         let rule = u32::try_from(self.controls.len()).expect("one rule per table row at most");
         let controls = &self.controls;
         self.index.insert_unique(hash, rule, |&rule| {
+            // Called only when the index grows and rehashes its rules.
+            #[cfg(test)]
+            crate::manager::slice_timing::record_work("rule_index_rehash", 1);
             let control = &controls[rule as usize - 1];
             control_hash(&control.communities, &control.large)
         });
@@ -120,13 +132,18 @@ impl RuleClasses {
     }
 }
 
+/// A rule naming a target, with its exact `(suppressed, prepend)` verdict
+/// toward that target.
+type NamedRule = (u32, (bool, u8));
+
 /// One RS ASN's verdicts and rewritten rows, sealed for emission.
 pub(in crate::manager) struct RuleVariant {
     pub(in crate::manager) rs_asn: u32,
     /// `(suppressed, prepend)` toward every unnamed target, by rule.
     generic: Vec<(bool, u8)>,
-    /// The rules naming each target ASN.
-    named: FastMap<u32, Vec<u32>>,
+    /// The rules naming each target ASN, each with its exact verdict
+    /// toward that target, in rule order.
+    named: FastMap<u32, Vec<NamedRule>>,
     /// Rules every unnamed member of this ASN skips.
     pub(in crate::manager) generic_exclusion: Arc<RuleExclusion>,
     pub(in crate::manager) announce: Arc<Vec<Route>>,
@@ -141,6 +158,16 @@ pub(in crate::manager) struct MemberRules {
     pub(in crate::manager) exclusion: Arc<RuleExclusion>,
     /// Rows of these rules, rewritten with this prepend count for the member.
     pub(in crate::manager) private: Vec<(u32, u8)>,
+}
+
+/// One rs-control member's rules, planned a route slice per stride.
+pub(in crate::manager) struct MemberPlan {
+    variant: usize,
+    /// Rules naming the member planned so far.
+    cursor: usize,
+    exclusion: Option<RuleExclusion>,
+    private: Vec<(u32, u8)>,
+    private_len: usize,
 }
 
 /// Every cohort RS ASN's variant, plus the raw rows each private rule owns.
@@ -266,24 +293,23 @@ impl RuleVariantsBuilder {
             let (communities, large) = classes.control(rule);
             for build in &mut self.variants {
                 checkpoint();
-                let rs_asn = build.variant.rs_asn;
-                let verdict = rs_control_generic_verdict(communities, large, rs_asn);
+                // One pass over the set, then one lookup per named target.
+                let verdicts = RsControlVerdicts::new(communities, large, build.variant.rs_asn);
+                let verdict = verdicts.generic();
                 build.variant.generic.push(verdict);
                 if verdict.0 {
                     build.exclusion.set(rule, true);
                 } else {
                     build.shared.insert(rule);
                 }
-                for asn in rs_control_named_asns(communities, large, rs_asn) {
+                for (asn, exact) in verdicts.named() {
                     checkpoint();
-                    let rules = build.variant.named.entry(asn).or_default();
-                    // Rules are visited in order, so a target repeated
-                    // within one rule is always the last entry.
-                    if rules.last() == Some(&rule) {
-                        continue;
-                    }
-                    rules.push(rule);
-                    let exact = rs_control_verdict(communities, large, rs_asn, asn);
+                    build
+                        .variant
+                        .named
+                        .entry(asn)
+                        .or_default()
+                        .push((rule, exact));
                     if !exact.0 {
                         if exact.1 == verdict.1 {
                             build.shared.insert(rule);
@@ -378,59 +404,69 @@ impl RuleVariantsBuilder {
 }
 
 impl RuleVariants {
-    /// The variant and exclusion of member `(rs_asn, peer_asn)`. Members no
-    /// rule names share the variant's generic exclusion `Arc`; a named member
-    /// gets its own copy, O(named rules + rules / 64).
-    pub(in crate::manager) fn member(
+    /// Start planning member `(rs_asn, peer_asn)`: `None` when no variant
+    /// serves its RS ASN.
+    pub(in crate::manager) fn plan_member(&self, rs_asn: u32) -> Option<MemberPlan> {
+        Some(MemberPlan {
+            variant: self.variants.iter().position(|v| v.rs_asn == rs_asn)?,
+            cursor: 0,
+            exclusion: None,
+            private: Vec::new(),
+            private_len: 0,
+        })
+    }
+
+    /// Plan up to `budget` more of the rules naming `peer_asn`. Members no
+    /// rule names keep the variant's generic exclusion `Arc`; a named member
+    /// gets its own copy, O(rules / 64) once. Returns whether every rule
+    /// naming it is planned.
+    pub(in crate::manager) fn extend_member_plan(
         &self,
-        classes: &RuleClasses,
-        rs_asn: u32,
+        plan: &mut MemberPlan,
         peer_asn: u32,
+        mut budget: usize,
         checkpoint: &mut impl FnMut(),
-    ) -> Option<MemberRules> {
-        let variant = self.variants.iter().position(|v| v.rs_asn == rs_asn)?;
-        let entry = &self.variants[variant];
-        let mut exclusion: Option<RuleExclusion> = None;
-        let mut private = Vec::new();
-        for &rule in entry.named.get(&peer_asn).into_iter().flatten() {
+    ) -> bool {
+        let entry = &self.variants[plan.variant];
+        let named = entry.named.get(&peer_asn).map_or(&[][..], Vec::as_slice);
+        while let Some(&(rule, exact)) = named.get(plan.cursor) {
+            if budget == 0 {
+                return false;
+            }
             checkpoint();
-            let (communities, large) = classes.control(rule);
-            let exact = rs_control_verdict(communities, large, rs_asn, peer_asn);
+            budget -= 1;
+            plan.cursor += 1;
             let generic = entry.generic[rule as usize];
             if exact == generic {
                 continue;
             }
             let excluded = exact.0 || exact.1 != generic.1;
             if excluded != generic.0 {
-                exclusion
+                plan.exclusion
                     .get_or_insert_with(|| (*entry.generic_exclusion).clone())
                     .set(rule, excluded);
             }
             if !exact.0 && exact.1 != generic.1 {
-                private.push((rule, exact.1));
+                plan.private.push((rule, exact.1));
+                plan.private_len += self.rule_rows.get(&rule).map_or(0, Vec::len);
             }
         }
-        Some(MemberRules {
-            variant,
-            exclusion: exclusion.map_or_else(|| Arc::clone(&entry.generic_exclusion), Arc::new),
-            private,
-        })
+        true
     }
 
-    /// How many private rows the member takes: O(its private rules).
-    pub(in crate::manager) fn private_len(
-        &self,
-        member: &MemberRules,
-        checkpoint: &mut impl FnMut(),
-    ) -> usize {
-        member
-            .private
-            .iter()
-            .map(|(rule, _)| {
-                checkpoint();
-                self.rule_rows.get(rule).map_or(0, Vec::len)
-            })
-            .sum()
+    /// The planned member's rules, and how many private rows it takes.
+    pub(in crate::manager) fn finish_member_plan(&self, plan: MemberPlan) -> (MemberRules, usize) {
+        let entry = &self.variants[plan.variant];
+        (
+            MemberRules {
+                variant: plan.variant,
+                exclusion: plan
+                    .exclusion
+                    .map_or_else(|| Arc::clone(&entry.generic_exclusion), Arc::new),
+                private: plan.private,
+            },
+            plan.private_len,
+        )
     }
 
     /// Rewrite up to `budget` more of the member's private rows into
@@ -498,12 +534,47 @@ mod tests {
 
     const RS: u32 = 65_000;
 
+    /// Plan member `asn` of `RS` in one stride.
+    fn plan(variants: &RuleVariants, asn: u32) -> (MemberRules, usize) {
+        let mut plan = variants.plan_member(RS).unwrap();
+        assert!(variants.extend_member_plan(&mut plan, asn, usize::MAX, &mut || {}));
+        variants.finish_member_plan(plan)
+    }
+
     fn large(local_data1: u32, local_data2: u32) -> LargeCommunity {
         LargeCommunity {
             global_admin: RS,
             local_data1,
             local_data2,
         }
+    }
+
+    /// One rule naming C targets costs O(C) community visits to take its
+    /// verdicts: one pass over the set, then one lookup per target, not a
+    /// rescan per target.
+    #[test]
+    fn a_rule_naming_many_targets_costs_linear_work() {
+        let visits = |targets: u32| {
+            let mut control = vec![large(0, 0)];
+            for target in 1..=targets {
+                control.push(large([0, 1, 101][(target % 3) as usize], 65_000 + target));
+            }
+            let mut classes = RuleClasses::default();
+            classes.rule_for(true, (&[], &control), &[RS], 16);
+            let scans = |work: &std::collections::BTreeMap<&str, usize>| {
+                work.get("rs_control_scan").copied().unwrap_or(0)
+            };
+            let before = crate::manager::slice_timing::group_work();
+            let mut builder = RuleVariantsBuilder::new(classes.len(), &[RS]);
+            assert!(builder.take_verdicts(&classes, classes.len(), &mut || {}));
+            scans(&crate::manager::slice_timing::group_work()) - scans(&before)
+        };
+        let (small, wide) = (visits(50), visits(200));
+        assert!(small > 0);
+        assert!(
+            wide * 10 <= small * 4 * 12,
+            "50 targets: {small}, 200 targets: {wide}"
+        );
     }
 
     /// Rows rewritten from one interned source attribute set share one
@@ -515,7 +586,7 @@ mod tests {
         let mut classes = RuleClasses::default();
         // Prepend once to everyone and three times to 65101.
         let control = [large(101, 0), large(103, 65_101)];
-        let rule = classes.rule_for(true, (&[], &control), &[RS]);
+        let rule = classes.rule_for(true, (&[], &control), &[RS], 16);
         let attributes = crate::attr_set::AttrSet::new(vec![
             PathAttribute::AsPath(AsPath {
                 segments: vec![AsPathSegment::AsSequence(vec![65_009])],
@@ -549,7 +620,7 @@ mod tests {
                 .iter()
                 .all(|route| Arc::ptr_eq(&route.attributes, &shared[0].attributes))
         );
-        let member = variants.member(&classes, RS, 65_101, &mut || {}).unwrap();
+        let (member, _) = plan(&variants, 65_101);
         assert_eq!(member.private, [(rule, 3)]);
         let mut build = PrivateRowsBuild::default();
         assert!(variants.extend_private_rows(
@@ -580,13 +651,14 @@ mod tests {
     fn unnamed_members_share_the_generic_exclusion() {
         let mut classes = RuleClasses::default();
         // `RS:0:65101`: do not announce to 65101.
-        let not_to_one = classes.rule_for(true, (&[], &[large(0, 65_101)]), &[RS]);
+        let not_to_one = classes.rule_for(true, (&[], &[large(0, 65_101)]), &[RS], 16);
         // `RS:0:0` + `RS:1:65102`: announce to 65102 only.
-        let only_to_two = classes.rule_for(true, (&[], &[large(0, 0), large(1, 65_102)]), &[RS]);
+        let only_to_two =
+            classes.rule_for(true, (&[], &[large(0, 0), large(1, 65_102)]), &[RS], 16);
         let mut builder = RuleVariantsBuilder::new(classes.len(), &[RS]);
         assert!(builder.take_verdicts(&classes, classes.len(), &mut || {}));
         let variants = builder.finish();
-        let member = |asn| variants.member(&classes, RS, asn, &mut || {}).unwrap();
+        let member = |asn| plan(&variants, asn).0;
         let generic = &variants.variants[0].generic_exclusion;
         assert!(generic.excludes(only_to_two) && !generic.excludes(not_to_one));
         for asn in [65_103, 65_104] {

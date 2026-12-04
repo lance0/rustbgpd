@@ -27,6 +27,9 @@ enum Tags {
     /// Every row prepended once to everyone and three times to member 0,
     /// whose private envelope then holds the whole table.
     Prepend,
+    /// Every row its own control set, each not announced to member 0, so
+    /// every rule names member 0.
+    NamesOne,
 }
 
 fn large(local_data1: u32, local_data2: u32) -> LargeCommunity {
@@ -57,6 +60,13 @@ fn control(tags: Tags, row: usize) -> (Vec<u32>, Vec<LargeCommunity>) {
             vec![large(0, 1_000_000 + u32::try_from(row).unwrap())],
         ),
         Tags::Prepend => (vec![], vec![large(101, 0), large(103, 65_100)]),
+        Tags::NamesOne => (
+            vec![],
+            vec![
+                large(0, 65_100),
+                large(0, 1_000_000 + u32::try_from(row).unwrap()),
+            ],
+        ),
         Tags::None | Tags::One | Tags::Share(_) => (vec![], vec![]),
     }
 }
@@ -512,6 +522,39 @@ fn rs_control_reload_slices_private_rows() {
     assert_eq!(reload.total["rs_private_rows"], ROWS);
     assert!(
         reload.longest_unit["rs_private_rows"] <= super::super::POLICY_TRANSITION_ROUTE_SLICE,
+        "{:?}",
+        reload.longest_unit
+    );
+}
+
+/// Interning reserves its bound before the walk: 4,096 distinct control
+/// sets never grow and rehash the rule index inside a stride.
+#[test]
+fn rs_control_reload_rule_index_never_rehashes() {
+    let before = slice_timing::group_work();
+    let reload = rs_control_reload(SMALL, 4_096, Tags::Distinct);
+    let after = slice_timing::group_work();
+    assert_eq!(reload.clean, Some(ExportPolicyCohortOutcome::Committed));
+    let rehashed =
+        |work: &BTreeMap<&str, usize>| work.get("rule_index_rehash").copied().unwrap_or(0);
+    assert_eq!(rehashed(&after) - rehashed(&before), 0);
+}
+
+/// A member's rules are planned a route slice per probe stride: with 4,096
+/// distinct rules all naming member 0, no turn plans more than one slice.
+#[test]
+fn rs_control_reload_plans_member_rules_in_slices() {
+    const ROWS: usize = 4_096;
+    let reload = paged_reload(SMALL, ROWS, Tags::NamesOne);
+    assert_eq!(reload.clean, Some(ExportPolicyCohortOutcome::Committed));
+    assert!(reload.total.get("rs_member_rules").copied().unwrap_or(0) >= ROWS);
+    assert!(
+        reload
+            .longest_unit
+            .get("rs_member_rules")
+            .copied()
+            .unwrap_or(usize::MAX)
+            <= super::super::POLICY_TRANSITION_ROUTE_SLICE,
         "{:?}",
         reload.longest_unit
     );

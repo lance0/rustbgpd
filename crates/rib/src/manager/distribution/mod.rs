@@ -1570,6 +1570,9 @@ struct CleanPolicyTransitionProbe {
     sender: tokio::sync::mpsc::Sender<OutboundRouteUpdate>,
     permit: Option<tokio::sync::mpsc::OwnedPermit<OutboundRouteUpdate>>,
     rules: Option<Box<PreparedRuleEnvelopes>>,
+    /// An rs-control member's rules still being planned, a route slice per
+    /// stride, with its ASN; its envelopes are reserved once planned.
+    plan: Option<Box<(super::update_groups::MemberPlan, u32)>>,
     target: CleanProbeTarget,
     cursor: usize,
     encoded_lengths: Vec<usize>,
@@ -3423,6 +3426,49 @@ impl RibManager {
                 loop {
                     checkpoint();
                     if let Some(mut probe) = active_probe.take() {
+                        if let Some(planning) = probe.plan.as_deref_mut() {
+                            let (plan, peer_asn) = planning;
+                            if inventory.variants.extend_member_plan(
+                                plan,
+                                *peer_asn,
+                                super::POLICY_TRANSITION_ROUTE_SLICE,
+                                &mut || manager.replacement_checkpoint_at("rs_member_rules", false),
+                            ) {
+                                let (plan, _) = *probe.plan.take().expect("matched above");
+                                let (member, private_len) = inventory.variants.finish_member_plan(plan);
+                                // The private rows are rewritten a route
+                                // slice per stride before their probe.
+                                let reserve = |rows: usize| match rows {
+                                    0 => Ok(None),
+                                    _ => probe.sender.clone().try_reserve_owned().map(Some),
+                                };
+                                let variant_rows = inventory.variants.variants[member.variant].announce.len();
+                                let (Ok(variant_permit), Ok(private_permit)) =
+                                    (reserve(variant_rows), reserve(private_len))
+                                else {
+                                    active_probe = Some(probe);
+                                    fall_back!(PacedFallbackCause::WriterUnavailable);
+                                };
+                                probe.rules = Some(Box::new(PreparedRuleEnvelopes {
+                                    member,
+                                    variant_permit,
+                                    private_announce: Arc::default(),
+                                    private_next_hop_override: Arc::default(),
+                                    private_build: (private_len > 0).then(|| {
+                                        let mut build = Box::<super::update_groups::PrivateRowsBuild>::default();
+                                        build.announce.reserve_exact(private_len);
+                                        build.next_hop_override.reserve_exact(private_len);
+                                        build
+                                    }),
+                                    private_permit,
+                                }));
+                            }
+                            active_probe = Some(probe);
+                            if manager.poll_budget_spent(poll_start) {
+                                break;
+                            }
+                            continue;
+                        }
                         if probe.target == CleanProbeTarget::Private
                             && let Some(rules) = probe.rules.as_deref_mut()
                             && let Some(build) = rules.private_build.as_deref_mut()
@@ -3577,43 +3623,20 @@ impl RibManager {
                                 .get(&peer)
                                 .copied()
                                 .zip(manager.peer_asn.get(&peer).copied());
-                            let rules = match rs_control {
+                            // Its rules are planned a route slice per
+                            // stride before the raw probe starts.
+                            let plan = match rs_control {
                                 Some((rs_asn, peer_asn)) if !inventory.variants.variants.is_empty() => {
-                                    let Some(member) = inventory.variants.member(&inventory.classes, rs_asn, peer_asn, &mut || checkpoint()) else {
+                                    let Some(plan) = inventory.variants.plan_member(rs_asn) else {
                                         fall_back!(PacedFallbackCause::InventoryRejected);
                                     };
-                                    // The private rows are rewritten a route
-                                    // slice per stride before their probe.
-                                    let private_len = inventory.variants.private_len(&member, &mut || checkpoint());
-                                    let reserve = |rows: usize| match rows {
-                                        0 => Ok(None),
-                                        _ => sender.clone().try_reserve_owned().map(Some),
-                                    };
-                                    let variant_rows = inventory.variants.variants[member.variant].announce.len();
-                                    let (Ok(variant_permit), Ok(private_permit)) =
-                                        (reserve(variant_rows), reserve(private_len))
-                                    else {
-                                        fall_back!(PacedFallbackCause::WriterUnavailable);
-                                    };
-                                    Some(Box::new(PreparedRuleEnvelopes {
-                                        member,
-                                        variant_permit,
-                                        private_announce: Arc::default(),
-                                        private_next_hop_override: Arc::default(),
-                                        private_build: (private_len > 0).then(|| {
-                                            let mut build = Box::<super::update_groups::PrivateRowsBuild>::default();
-                                            build.announce.reserve_exact(private_len);
-                                            build.next_hop_override.reserve_exact(private_len);
-                                            build
-                                        }),
-                                        private_permit,
-                                    }))
+                                    Some(Box::new((plan, peer_asn)))
                                 }
                                 _ => None,
                             };
                             debug!(
                                 %peer,
-                                ruled = rules.is_some(),
+                                ruled = plan.is_some(),
                                 cursor,
                                 full_probe_count,
                                 elapsed_ms =
@@ -3627,7 +3650,8 @@ impl RibManager {
                                 snapshot,
                                 sender,
                                 permit: Some(permit),
-                                rules,
+                                rules: None,
+                                plan,
                                 target: CleanProbeTarget::Raw,
                                 cursor: 0,
                                 encoded_lengths: Vec::new(),

@@ -101,7 +101,13 @@ fn inventory_entry(
             rs_control_route_tagged(route.communities(), route.large_communities(), rs_asn)
                 || rs_control_route_tagged(communities, large, rs_asn)
         });
-        classes.rule_for(tagged, (communities, large), rs_asns)
+        // At most one rule per destination row, plus the bounded dirty suffix
+        // a prestaged reconciliation appends.
+        let rows = new
+            .table
+            .len()
+            .saturating_add(crate::manager::POLICY_TRANSITION_ROUTE_SLICE);
+        classes.rule_for(tagged, (communities, large), rs_asns, rows)
     });
     Ok(InventoryEntry::Changed { next_hop, rule })
 }
