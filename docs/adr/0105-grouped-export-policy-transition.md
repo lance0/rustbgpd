@@ -641,9 +641,12 @@ The value 64 is a deliberate work limit. It is not a latency bound, and the
 cost at the limit has not been timed.
 
 In operator terms: a group in a normal table keeps at most 56 stable denials
-on this path. Denial tables don't shrink when denials are removed, so a
-group that once grew past 56 can keep refusing the proof with fewer
-denials. Larger sets take the authoritative path.
+on this path. Larger sets take the authoritative path. Denial tables don't
+shrink when denials are removed, but the walk takes the cheaper side, so a
+reload hands off for size only when both the current group's and the
+destination group's denial tables once held more than 56. A freshly prepared
+destination with 56 or fewer denials passes whatever the current table's
+size.
 
 A dataset's contents can change without a table write. The staged verdicts
 then change only when the separate re-evaluation restages them, and this
