@@ -153,99 +153,110 @@ pub(in crate::manager) struct RuleVariants {
     pub(in crate::manager) every_rule: Arc<RuleExclusion>,
 }
 
-/// One variant under construction: its verdicts and its rewritten rows,
-/// next-hop actions and rules.
-type VariantRows = (
-    RuleVariant,
-    Vec<Route>,
-    Vec<Option<NextHopAction>>,
-    Vec<u32>,
-);
+/// One RS ASN's variant under construction.
+struct VariantBuild {
+    variant: RuleVariant,
+    exclusion: RuleExclusion,
+    /// Rules some member of this variant can take from its shared rows.
+    shared: FastSet<u32>,
+    rows: Vec<Route>,
+    next_hops: Vec<Option<NextHopAction>>,
+    rules: Vec<u32>,
+}
 
-/// The variant rows under construction, built in bounded row slices.
+/// The variants under construction: first every rule's verdicts, then the
+/// rewritten rows, each in bounded slices.
 pub(in crate::manager) struct RuleVariantsBuilder {
-    variants: Vec<VariantRows>,
-    /// Rules some member of each variant can take from its shared rows.
-    shared: Vec<FastSet<u32>>,
+    variants: Vec<VariantBuild>,
     /// Rules some member takes privately.
     private: FastSet<u32>,
     rule_rows: FastMap<u32, Vec<u32>>,
+    /// Rules whose verdicts are taken, in rule order.
+    pub(in crate::manager) verdicts: usize,
+    /// Raw rows rewritten.
     pub(in crate::manager) cursor: usize,
 }
 
 impl RuleVariantsBuilder {
-    /// Take every rule's verdict once per RS ASN and index the ASNs it
-    /// names: O(rules × RS ASNs + named pairs).
-    pub(in crate::manager) fn new(
-        classes: &RuleClasses,
-        rs_asns: &[u32],
-        checkpoint: &mut impl FnMut(),
-    ) -> Self {
-        let mut private = FastSet::default();
-        let mut shared = Vec::with_capacity(rs_asns.len());
+    /// One empty variant per RS ASN: O(RS ASNs).
+    pub(in crate::manager) fn new(rules: usize, rs_asns: &[u32]) -> Self {
         let variants = rs_asns
             .iter()
             .map(|&rs_asn| {
-                let mut generic = Vec::with_capacity(classes.len() + 1);
+                let mut generic = Vec::with_capacity(rules + 1);
                 generic.push((false, 0));
-                let mut named: FastMap<u32, Vec<u32>> = FastMap::default();
-                let mut exclusion = RuleExclusion::default();
-                let mut takes_shared = FastSet::default();
-                for index in 0..classes.len() {
-                    checkpoint();
-                    let rule = u32::try_from(index + 1).expect("rule ids fit u32");
-                    let (communities, large) = classes.control(rule);
-                    let verdict = rs_control_generic_verdict(communities, large, rs_asn);
-                    generic.push(verdict);
-                    if verdict.0 {
-                        exclusion.set(rule, true);
-                    } else {
-                        takes_shared.insert(rule);
-                    }
-                    for asn in rs_control_named_asns(communities, large, rs_asn) {
-                        checkpoint();
-                        let rules = named.entry(asn).or_default();
-                        // Rules are visited in order, so a target repeated
-                        // within one rule is always the last entry.
-                        if rules.last() == Some(&rule) {
-                            continue;
-                        }
-                        rules.push(rule);
-                        let exact = rs_control_verdict(communities, large, rs_asn, asn);
-                        if !exact.0 {
-                            if exact.1 == verdict.1 {
-                                takes_shared.insert(rule);
-                            } else {
-                                private.insert(rule);
-                            }
-                        }
-                    }
-                }
-                shared.push(takes_shared);
-                (
-                    RuleVariant {
+                VariantBuild {
+                    variant: RuleVariant {
                         rs_asn,
                         generic,
-                        named,
-                        generic_exclusion: Arc::new(exclusion),
+                        named: FastMap::default(),
+                        generic_exclusion: Arc::default(),
                         announce: Arc::default(),
                         next_hop_override: Arc::default(),
                         rules: Arc::default(),
                         shared_encode: Arc::default(),
                     },
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                )
+                    exclusion: RuleExclusion::default(),
+                    shared: FastSet::default(),
+                    rows: Vec::new(),
+                    next_hops: Vec::new(),
+                    rules: Vec::new(),
+                }
             })
             .collect();
         Self {
             variants,
-            shared,
-            private,
+            private: FastSet::default(),
             rule_rows: FastMap::default(),
+            verdicts: 0,
             cursor: 0,
         }
+    }
+
+    /// Take the verdicts of rules `verdicts + 1..=end` toward every RS ASN
+    /// and index the ASNs each names: O(rules × RS ASNs + named pairs) over
+    /// the whole pass. Returns whether every rule is done.
+    pub(in crate::manager) fn take_verdicts(
+        &mut self,
+        classes: &RuleClasses,
+        end: usize,
+        checkpoint: &mut impl FnMut(),
+    ) -> bool {
+        for index in self.verdicts..end {
+            let rule = u32::try_from(index + 1).expect("rule ids fit u32");
+            let (communities, large) = classes.control(rule);
+            for build in &mut self.variants {
+                checkpoint();
+                let rs_asn = build.variant.rs_asn;
+                let verdict = rs_control_generic_verdict(communities, large, rs_asn);
+                build.variant.generic.push(verdict);
+                if verdict.0 {
+                    build.exclusion.set(rule, true);
+                } else {
+                    build.shared.insert(rule);
+                }
+                for asn in rs_control_named_asns(communities, large, rs_asn) {
+                    checkpoint();
+                    let rules = build.variant.named.entry(asn).or_default();
+                    // Rules are visited in order, so a target repeated
+                    // within one rule is always the last entry.
+                    if rules.last() == Some(&rule) {
+                        continue;
+                    }
+                    rules.push(rule);
+                    let exact = rs_control_verdict(communities, large, rs_asn, asn);
+                    if !exact.0 {
+                        if exact.1 == verdict.1 {
+                            build.shared.insert(rule);
+                        } else {
+                            self.private.insert(rule);
+                        }
+                    }
+                }
+            }
+        }
+        self.verdicts = end;
+        end == classes.len()
     }
 
     /// Rewrite raw rows `cursor..end` into each variant. Returns whether the
@@ -264,22 +275,20 @@ impl RuleVariantsBuilder {
             if rule == 0 {
                 continue;
             }
-            for ((variant, rows, next_hops, row_rules), shared) in
-                self.variants.iter_mut().zip(&self.shared)
-            {
+            for build in &mut self.variants {
                 checkpoint();
-                if !shared.contains(&rule) {
+                if !build.shared.contains(&rule) {
                     continue;
                 }
                 let mut route = announce[position].clone();
                 apply_rs_control_egress(
                     &mut route,
-                    variant.rs_asn,
-                    variant.generic[rule as usize].1,
+                    build.variant.rs_asn,
+                    build.variant.generic[rule as usize].1,
                 );
-                rows.push(route);
-                next_hops.push(next_hop_override[position].clone());
-                row_rules.push(rule);
+                build.rows.push(route);
+                build.next_hops.push(next_hop_override[position].clone());
+                build.rules.push(rule);
             }
             if self.private.contains(&rule) {
                 self.rule_rows
@@ -297,10 +306,12 @@ impl RuleVariantsBuilder {
             variants: self
                 .variants
                 .into_iter()
-                .map(|(mut variant, rows, next_hops, rules)| {
-                    variant.announce = Arc::new(rows);
-                    variant.next_hop_override = Arc::new(next_hops);
-                    variant.rules = Arc::new(rules);
+                .map(|build| {
+                    let mut variant = build.variant;
+                    variant.generic_exclusion = Arc::new(build.exclusion);
+                    variant.announce = Arc::new(build.rows);
+                    variant.next_hop_override = Arc::new(build.next_hops);
+                    variant.rules = Arc::new(build.rules);
                     variant
                 })
                 .collect(),
@@ -310,10 +321,14 @@ impl RuleVariantsBuilder {
     }
 
     pub(in crate::manager) fn retire_with(&mut self, checkpoint: &mut impl FnMut()) {
-        for (_, rows, next_hops, rules) in &mut self.variants {
-            crate::manager::retire_vec(rows, checkpoint);
-            crate::manager::retire_vec(next_hops, checkpoint);
-            crate::manager::retire_vec(rules, checkpoint);
+        for build in &mut self.variants {
+            crate::manager::retire_vec(&mut build.rows, checkpoint);
+            crate::manager::retire_vec(&mut build.next_hops, checkpoint);
+            crate::manager::retire_vec(&mut build.rules, checkpoint);
+            for (_, rules) in build.variant.named.drain() {
+                checkpoint();
+                drop(rules);
+            }
         }
         for (_, rows) in self.rule_rows.drain() {
             checkpoint();
@@ -362,28 +377,59 @@ impl RuleVariants {
         })
     }
 
-    /// The member's private rows: each private rule's raw rows, rewritten
-    /// for its RS ASN with its own prepend count.
-    pub(in crate::manager) fn private_rows(
+    /// How many private rows the member takes: O(its private rules).
+    pub(in crate::manager) fn private_len(
+        &self,
+        member: &MemberRules,
+        checkpoint: &mut impl FnMut(),
+    ) -> usize {
+        member
+            .private
+            .iter()
+            .map(|(rule, _)| {
+                checkpoint();
+                self.rule_rows.get(rule).map_or(0, Vec::len)
+            })
+            .sum()
+    }
+
+    /// Rewrite up to `budget` more of the member's private rows: each
+    /// private rule's raw rows, rewritten for its RS ASN with the member's
+    /// own prepend count. `cursor` is the private rule and the row within it
+    /// where the rewrite resumes. Returns whether every row is done.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the raw rows, the resumable cursor and the output columns are separate borrows of the paced probe state"
+    )]
+    pub(in crate::manager) fn extend_private_rows(
         &self,
         member: &MemberRules,
         announce: &[Route],
         next_hop_override: &[Option<NextHopAction>],
+        cursor: &mut (usize, usize),
+        rows: &mut Vec<Route>,
+        next_hops: &mut Vec<Option<NextHopAction>>,
+        mut budget: usize,
         checkpoint: &mut impl FnMut(),
-    ) -> (Vec<Route>, Vec<Option<NextHopAction>>) {
+    ) -> bool {
         let rs_asn = self.variants[member.variant].rs_asn;
-        let mut rows = Vec::new();
-        let mut next_hops = Vec::new();
-        for &(rule, prepend) in &member.private {
-            for &position in self.rule_rows.get(&rule).into_iter().flatten() {
+        while let Some(&(rule, prepend)) = member.private.get(cursor.0) {
+            let positions = self.rule_rows.get(&rule).map_or(&[][..], Vec::as_slice);
+            while let Some(&position) = positions.get(cursor.1) {
+                if budget == 0 {
+                    return false;
+                }
                 checkpoint();
+                budget -= 1;
                 let mut route = announce[position as usize].clone();
                 apply_rs_control_egress(&mut route, rs_asn, prepend);
                 rows.push(route);
                 next_hops.push(next_hop_override[position as usize].clone());
+                cursor.1 += 1;
             }
+            *cursor = (cursor.0 + 1, 0);
         }
-        (rows, next_hops)
+        true
     }
 
     pub(in crate::manager) fn retire_with(&mut self, checkpoint: &mut impl FnMut()) {
@@ -402,5 +448,49 @@ impl RuleVariants {
             checkpoint();
             drop(rows);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RS: u32 = 65_000;
+
+    fn large(local_data1: u32, local_data2: u32) -> LargeCommunity {
+        LargeCommunity {
+            global_admin: RS,
+            local_data1,
+            local_data2,
+        }
+    }
+
+    /// Members no rule names take the variant's generic exclusion by
+    /// pointer, so their exclusion costs nothing per member; a named member
+    /// gets its own copy with its exact verdicts.
+    #[test]
+    fn unnamed_members_share_the_generic_exclusion() {
+        let mut classes = RuleClasses::default();
+        // `RS:0:65101`: do not announce to 65101.
+        let not_to_one = classes.rule_for(true, (&[], &[large(0, 65_101)]), &[RS]);
+        // `RS:0:0` + `RS:1:65102`: announce to 65102 only.
+        let only_to_two = classes.rule_for(true, (&[], &[large(0, 0), large(1, 65_102)]), &[RS]);
+        let mut builder = RuleVariantsBuilder::new(classes.len(), &[RS]);
+        assert!(builder.take_verdicts(&classes, classes.len(), &mut || {}));
+        let variants = builder.finish();
+        let member = |asn| variants.member(&classes, RS, asn, &mut || {}).unwrap();
+        let generic = &variants.variants[0].generic_exclusion;
+        assert!(generic.excludes(only_to_two) && !generic.excludes(not_to_one));
+        for asn in [65_103, 65_104] {
+            let unnamed = member(asn);
+            assert!(Arc::ptr_eq(&unnamed.exclusion, generic), "AS{asn}");
+            assert_eq!(unnamed.private, []);
+        }
+        let one = member(65_101);
+        assert!(!Arc::ptr_eq(&one.exclusion, generic));
+        assert!(one.exclusion.excludes(not_to_one) && one.exclusion.excludes(only_to_two));
+        let two = member(65_102);
+        assert!(!Arc::ptr_eq(&two.exclusion, generic));
+        assert!(!two.exclusion.excludes(not_to_one) && !two.exclusion.excludes(only_to_two));
     }
 }

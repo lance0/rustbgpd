@@ -1666,6 +1666,32 @@ impl GroupRibOut {
         }
     }
 
+    /// The keys [`Self::add_rs_member`] would visit for `member`, duplicates
+    /// included, plus the table when it is the first member to index it.
+    /// O(1): a paced caller charges a member's install against its page.
+    pub(in crate::manager) fn rs_member_visits(
+        &self,
+        member: PeerId,
+        rs_control: (u32, u32),
+    ) -> usize {
+        if self.rs_members.get(&member) == Some(&rs_control) {
+            return 0;
+        }
+        let (rs_asn, member_asn) = rs_control;
+        let named = |asn| self.rs_named.get(&asn).map_or(0, PolicyRows::len);
+        let by_rs = if rs_asn == member_asn {
+            0
+        } else {
+            named(rs_asn)
+        };
+        let index = if self.rs_members.is_empty() && !self.rs_index_current {
+            self.table.len()
+        } else {
+            0
+        };
+        self.rs_all.len() + named(member_asn) + by_rs + index
+    }
+
     /// Drop a leaving member's rs-control state. When all members are moving,
     /// the emptied source's retirement owns the index.
     fn remove_rs_member(

@@ -24,6 +24,9 @@ enum Tags {
     Share(usize),
     /// Every row its own control set, naming an ASN no member has.
     Distinct,
+    /// Every row prepended once to everyone and three times to member 0,
+    /// whose private envelope then holds the whole table.
+    Prepend,
 }
 
 fn large(local_data1: u32, local_data2: u32) -> LargeCommunity {
@@ -53,6 +56,7 @@ fn control(tags: Tags, row: usize) -> (Vec<u32>, Vec<LargeCommunity>) {
             vec![],
             vec![large(0, 1_000_000 + u32::try_from(row).unwrap())],
         ),
+        Tags::Prepend => (vec![], vec![large(101, 0), large(103, 65_100)]),
         Tags::None | Tags::One | Tags::Share(_) => (vec![], vec![]),
     }
 }
@@ -65,6 +69,10 @@ struct Reload {
     residual_members: usize,
     paced_commands: usize,
     longest: usize,
+    /// The longest clean-transition turn by the phase it started in.
+    longest_by_phase: BTreeMap<&'static str, usize>,
+    /// The most of each work unit any one turn did.
+    longest_unit: Work,
     total: Work,
     /// Each member's export-policy permit and deny counters after the reload.
     counters: Vec<(u64, u64)>,
@@ -74,6 +82,8 @@ impl Reload {
     fn turn(&mut self, work: Work) {
         self.longest = self.longest.max(work[ALL]);
         for (unit, count) in work {
+            let longest = self.longest_unit.entry(unit).or_default();
+            *longest = (*longest).max(count);
             *self.total.entry(unit).or_default() += count;
         }
     }
@@ -102,7 +112,14 @@ fn wire_per_member(
 }
 
 fn rs_control_reload(size: usize, rows: usize, tags: Tags) -> Reload {
-    reload_cohort(size, rows, tags, false)
+    reload_cohort(size, rows, tags, false, false)
+}
+
+/// [`rs_control_reload`] with a zero poll budget, so every turn of the
+/// clean transition is exactly one stride and its longest turn is the
+/// largest unit of work the job does without yielding.
+fn paged_reload(size: usize, rows: usize, tags: Tags) -> Reload {
+    reload_cohort(size, rows, tags, false, true)
 }
 
 /// [`rs_control_reload`], or with `authoritative` the peer manager's
@@ -111,7 +128,13 @@ fn rs_control_reload(size: usize, rows: usize, tags: Tags) -> Reload {
     clippy::too_many_lines,
     reason = "one fixture drives the clean offer, the authoritative batch and the paced walk the peer manager's way, pinning the wire"
 )]
-fn reload_cohort(size: usize, rows: usize, tags: Tags, authoritative: bool) -> Reload {
+fn reload_cohort(
+    size: usize,
+    rows: usize,
+    tags: Tags,
+    authoritative: bool,
+    one_stride_turns: bool,
+) -> Reload {
     let (_tx, mut manager) = manager();
     manager.paced_elapsed_for_test = Some(Duration::ZERO);
     let old = super::super::update_groups::community_chain(OLD);
@@ -185,6 +208,9 @@ fn reload_cohort(size: usize, rows: usize, tags: Tags, authoritative: bool) -> R
         .policy_transition_stats
         .batched_authoritative_shared_members;
     let mut reload = Reload::default();
+    if one_stride_turns {
+        manager.flush_poll_budget = Duration::ZERO;
+    }
 
     // The clean cohort transition, one poll per turn as the run loop drives it.
     let (reply, mut response) = oneshot::channel();
@@ -202,31 +228,33 @@ fn reload_cohort(size: usize, rows: usize, tags: Tags, authoritative: bool) -> R
         }));
     }
     while let Some(pending) = manager.pending_clean_policy_transition.take() {
-        reload.turn(checkpoints_in(|| {
-            match manager.advance_clean_policy_transition(pending) {
-                CleanPolicyTransitionAdvance::Continue(next) => {
-                    manager.pending_clean_policy_transition = Some(next);
-                }
-                CleanPolicyTransitionAdvance::Committed(mut done) => {
-                    manager.with_replacement_readiness_age(done.elapsed(), |manager| {
-                        done.retire_inputs(manager);
-                    });
-                    if let Some(reply) = done.take_reply() {
-                        let _ = reply.send(Ok(ExportPolicyCohortOutcome::Committed));
-                    }
-                }
-                CleanPolicyTransitionAdvance::Fallback(mut failed, _) => {
-                    failed
-                        .discard_uncommitted_transition(&mut manager)
-                        .expect("fallback cleanup succeeds");
-                    if let Some(reply) = failed.take_reply() {
-                        let _ = reply.send(Ok(
-                            ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
-                        ));
-                    }
+        let phase = pending.phase_name();
+        let work = checkpoints_in(|| match manager.advance_clean_policy_transition(pending) {
+            CleanPolicyTransitionAdvance::Continue(next) => {
+                manager.pending_clean_policy_transition = Some(next);
+            }
+            CleanPolicyTransitionAdvance::Committed(mut done) => {
+                manager.with_replacement_readiness_age(done.elapsed(), |manager| {
+                    done.retire_inputs(manager);
+                });
+                if let Some(reply) = done.take_reply() {
+                    let _ = reply.send(Ok(ExportPolicyCohortOutcome::Committed));
                 }
             }
-        }));
+            CleanPolicyTransitionAdvance::Fallback(mut failed, _) => {
+                failed
+                    .discard_uncommitted_transition(&mut manager)
+                    .expect("fallback cleanup succeeds");
+                if let Some(reply) = failed.take_reply() {
+                    let _ = reply.send(Ok(
+                        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+                    ));
+                }
+            }
+        });
+        let longest = reload.longest_by_phase.entry(phase).or_default();
+        *longest = (*longest).max(work[ALL]);
+        reload.turn(work);
     }
     let clean = response.try_recv().unwrap().unwrap();
     let fell_back = clean == ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply;
@@ -383,8 +411,8 @@ fn rs_control_reload_distinct_control_sets_stay_flat() {
 #[test]
 fn rs_control_reload_counts_match_the_authoritative_apply() {
     for tags in [Tags::One, Tags::Share(70)] {
-        let clean = reload_cohort(SMALL, 1_024, tags, false);
-        let authoritative = reload_cohort(SMALL, 1_024, tags, true);
+        let clean = reload_cohort(SMALL, 1_024, tags, false, false);
+        let authoritative = reload_cohort(SMALL, 1_024, tags, true, false);
         assert_eq!(clean.clean, Some(ExportPolicyCohortOutcome::Committed));
         assert_eq!(
             authoritative.clean,
@@ -398,4 +426,92 @@ fn rs_control_reload_counts_match_the_authoritative_apply() {
         );
         assert_eq!(clean.counters, authoritative.counters, "{tags:?}");
     }
+}
+
+/// The longest clean-transition turn after staging. Staging retires its
+/// export memo, one entry per distinct attribute set, in one turn; that
+/// cost is the same with or without rule classes and is not bounded here.
+fn longest_after_staging(reload: &Reload) -> usize {
+    reload
+        .longest_by_phase
+        .iter()
+        .filter(|(phase, _)| !matches!(**phase, "classify" | "stage"))
+        .map(|(_, &work)| work)
+        .max()
+        .unwrap()
+}
+
+/// The verdict pass over every rule class is paged like the inventory walk:
+/// with 32,768 distinct control sets, no turn after staging is more than
+/// 1.2x the untagged clean path's longest turn.
+#[test]
+fn rs_control_reload_pages_the_rule_verdicts() {
+    const ROWS: usize = 32_768;
+    let untagged = paged_reload(SMALL, ROWS, Tags::None);
+    let distinct = paged_reload(SMALL, ROWS, Tags::Distinct);
+    eprintln!(
+        "untagged: {} {:?}",
+        summary(&untagged),
+        untagged.longest_by_phase
+    );
+    eprintln!(
+        "distinct: {} {:?}",
+        summary(&distinct),
+        distinct.longest_by_phase
+    );
+    for reload in [&untagged, &distinct] {
+        assert_eq!(reload.clean, Some(ExportPolicyCohortOutcome::Committed));
+    }
+    assert!(
+        longest_after_staging(&distinct) * 10 <= longest_after_staging(&untagged) * 12,
+        "distinct sets: longest turn {} against {} untagged: {:?}",
+        longest_after_staging(&distinct),
+        longest_after_staging(&untagged),
+        distinct.longest_by_phase
+    );
+    assert!(
+        distinct.total["rs_rule_verdicts"] >= ROWS,
+        "every rule's verdict taken"
+    );
+}
+
+/// A commit stride charges each member the keys its rs-control install
+/// visits: with about 12% of the rows announce-to-none, the longest commit
+/// turn stays within 1.2x the untagged one and flat from 8 to 32 members.
+#[test]
+fn rs_control_reload_commit_strides_charge_member_installs() {
+    const ROWS: usize = 4_096;
+    let mut commits = Vec::new();
+    for size in [SMALL, LARGE] {
+        let untagged = paged_reload(size, ROWS, Tags::None);
+        let tagged = paged_reload(size, ROWS, Tags::Share(70));
+        let (plain, ruled) = (
+            untagged.longest_by_phase["commit"],
+            tagged.longest_by_phase["commit"],
+        );
+        eprintln!("K={size}: commit turn {ruled} tagged, {plain} untagged");
+        assert_eq!(tagged.clean, Some(ExportPolicyCohortOutcome::Committed));
+        assert!(
+            ruled * 10 <= plain * 12,
+            "K={size}: commit turn {ruled} against {plain} untagged"
+        );
+        commits.push(ruled);
+    }
+    assert!(commits[1] * 10 <= commits[0] * 11, "{commits:?}");
+}
+
+/// A member's private rows are rewritten a route slice per probe stride: a
+/// prepend rule naming member 0 over every row never rewrites more than one
+/// slice in a turn.
+#[test]
+fn rs_control_reload_slices_private_rows() {
+    const ROWS: usize = 4_096;
+    let reload = paged_reload(SMALL, ROWS, Tags::Prepend);
+    assert_eq!(reload.clean, Some(ExportPolicyCohortOutcome::Committed));
+    assert_eq!(reload.total["rs_private_rows"], ROWS);
+    assert!(
+        reload.longest_unit["rs_private_rows"] <= super::super::POLICY_TRANSITION_ROUTE_SLICE,
+        "{:?}",
+        reload.longest_unit
+    );
 }

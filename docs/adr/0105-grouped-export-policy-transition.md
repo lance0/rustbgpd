@@ -674,8 +674,9 @@ from the same Loc-RIB route, so this is a defensive check.
 After the inventory, one paced phase takes every rule's verdict toward members
 that the rule does not name, once per RS ASN. It also indexes the ASNs each
 rule names and rewrites the tagged rows into one copy per RS ASN, with control
-communities scrubbed and the shared prepend applied. That copy is built in
-1,024-row slices. Each rs-control member then takes three envelopes: the raw
+communities scrubbed and the shared prepend applied. Both steps run in
+1,024-item slices under the poll budget. Each rs-control member then takes
+three envelopes: the raw
 rows minus every tagged row, its RS ASN's copy minus the rules that suppress
 it, and a private envelope for rules naming it with their own prepend count.
 Members that no rule names share one exclusion `Arc`. A named member gets its
@@ -686,10 +687,13 @@ of excluded rules.
 
 The verdict pass costs O(rules × RS ASNs + named pairs), the copies cost
 O(tagged rows × RS ASNs), and each named member's private rows cost what its
-rules cover. None of these grows with members that no rule names. Member
-install still visits every announce-to-none key once per rs-control member to
-seed its count correction. That is unchanged by this amendment. The
-authoritative batch still refuses a tagged cohort.
+rules cover; those rows are rewritten one slice per probe stride. None of
+these grows with members that no rule names. Member install still visits
+every announce-to-none key once per rs-control member to seed its count
+correction. The commit stride charges each member that visit, so a stride
+holds whole members up to one route slice of work, but the total remains
+O(rs-control members × announce-to-none keys). The authoritative batch still
+refuses a tagged cohort.
 
 ## Context
 
