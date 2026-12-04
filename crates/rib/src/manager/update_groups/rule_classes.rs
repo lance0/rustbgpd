@@ -596,6 +596,68 @@ mod tests {
         );
     }
 
+    #[test]
+    fn indexing_many_targets_of_one_rule_does_not_rehash() {
+        use crate::manager::slice_timing::group_work;
+        let targets = 65_100..65_132;
+        let control: Vec<_> = targets.clone().map(|asn| large(0, asn)).collect();
+        let mut classes = RuleClasses::default();
+        let rule = classes.rule_for(true, (&[], &control), &[RS], 1);
+        let mut builder = RuleVariantsBuilder::new(&classes, &[RS]);
+        let before = group_work();
+        assert!(builder.take_verdicts(&classes, 1, &mut || {}));
+        assert_eq!(
+            group_work().get("rule_index_rehash"),
+            before.get("rule_index_rehash"),
+            "indexing all targets must fit the initial reservation"
+        );
+        let variants = builder.finish();
+        for asn in targets {
+            assert!(plan(&variants, asn).0.exclusion.excludes(rule), "AS{asn}");
+        }
+    }
+
+    #[test]
+    fn sliced_member_plan_reserves_all_private_rows() {
+        const TARGET: u32 = 65_101;
+        let mut classes = RuleClasses::default();
+        let first = classes.rule_for(true, (&[], &[large(101, TARGET)]), &[RS], 5);
+        let second = classes.rule_for(true, (&[], &[large(102, TARGET)]), &[RS], 5);
+        let rules = [first, second, first, second, second];
+        let announce: Vec<_> = (0..5)
+            .map(|index| {
+                crate::test_support::make_route(
+                    rustbgpd_wire::Ipv4Prefix::new(std::net::Ipv4Addr::new(10, 0, index, 0), 24),
+                    std::net::Ipv4Addr::new(192, 0, 2, 1),
+                )
+            })
+            .collect();
+        let hops = [const { None }; 5];
+        let mut builder = RuleVariantsBuilder::new(&classes, &[RS]);
+        assert!(builder.take_verdicts(&classes, classes.len(), &mut || {}));
+        assert!(builder.extend(&announce, &hops, &rules, announce.len(), &mut || {}));
+        let variants = builder.finish();
+        let mut planning = variants.plan_member(RS).unwrap();
+        assert!(!variants.extend_member_plan(&mut planning, TARGET, 1, &mut || {}));
+        assert!(variants.extend_member_plan(&mut planning, TARGET, 1, &mut || {}));
+        let (member, reserved_rows) = variants.finish_member_plan(planning);
+        let mut build = PrivateRowsBuild::default();
+        assert!(variants.extend_private_rows(
+            &member,
+            &announce,
+            &hops,
+            &mut build,
+            usize::MAX,
+            &mut || {}
+        ));
+        assert_eq!(build.announce.len(), rules.len());
+        assert_eq!(
+            reserved_rows,
+            build.announce.len(),
+            "the plan must reserve for both strides before rewriting starts"
+        );
+    }
+
     /// Rows rewritten from one interned source attribute set share one
     /// rewritten `Arc`, in the variant and in a private envelope, so the
     /// shared encoder packs them into one UPDATE.
