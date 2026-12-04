@@ -306,9 +306,9 @@ impl Fleet {
 }
 
 // Boundaries are sampled synchronously. A delayed scrape never shortens the measured wire window.
-type Counters = BTreeMap<String, u64>;
+pub(super) type Counters = BTreeMap<String, u64>;
 
-fn read_counters(body: &str, family: &str) -> Result<Counters, String> {
+pub(super) fn read_counters(body: &str, family: &str) -> Result<Counters, String> {
     let mut values = Counters::new();
     for line in body.lines().filter_map(|line| line.strip_prefix(family)) {
         let Some((labels, value)) = line.strip_prefix('{').and_then(|s| s.split_once("} ")) else {
@@ -390,7 +390,7 @@ async fn counters(addr: SocketAddr, group_peers: Option<u32>) -> Result<Snapshot
     })
 }
 
-fn delta(before: &Counters, after: &Counters) -> Result<String, String> {
+pub(super) fn delta(before: &Counters, after: &Counters) -> Result<String, String> {
     if before.keys().ne(after.keys()) {
         return Err("metric series changed within window".into());
     }
