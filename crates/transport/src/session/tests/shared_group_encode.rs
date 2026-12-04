@@ -4116,3 +4116,219 @@ async fn shared_group_encode_skips_mixed_family_envelopes() {
         assert!(shared.cell.get().is_none(), "{name}: ordinary path");
     }
 }
+
+/// A refresh-capable, Established fairness member with an open priority
+/// channel and the writer's per-family pending-request set, optionally with
+/// Enhanced Route Refresh negotiated.
+fn shared_refresh_member(
+    enhanced: bool,
+) -> (
+    PeerSession,
+    mpsc::Sender<PeerCommand>,
+    mpsc::Receiver<Bytes>,
+    mpsc::UnboundedReceiver<Bytes>,
+) {
+    let (mut member, commands, frames) = shared_fairness_member();
+    if enhanced {
+        install_enhanced_refresh_session(&mut member, vec![(Afi::Ipv4, Safi::Unicast)], false);
+    } else {
+        let mut negotiated = negotiated_session(65002, false);
+        negotiated.peer_route_refresh = true;
+        install_test_negotiated_session(&mut member, negotiated);
+        enter_test_fsm_established(&mut member);
+    }
+    let (priority, priority_frames) = mpsc::unbounded_channel();
+    member.writer_priority_tx = Some(priority);
+    // No writer task takes frames here, so a queued request stays claimed.
+    member.writer_refresh_pending = Some(super::writer::RefreshPending::default());
+    (member, commands, frames, priority_frames)
+}
+
+/// A ROUTE-REFRESH request read during a multi-slice group encode is
+/// answered before the encode completes, so a bounded caller (a reload's
+/// deferred refresh) does not wait for the whole table. The request goes on
+/// the priority channel and never into the bulk stream; a second request for
+/// the family while the first is still queued is acknowledged without a
+/// second frame. With Enhanced Route Refresh the encode's own `BoRR`/`EoRR`
+/// bracket is unchanged.
+#[tokio::test]
+async fn shared_group_elected_encoder_answers_route_refresh_before_stream_terminal() {
+    use super::shared_group::{ProgressiveGroupEncode, StreamTerminal};
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    for enhanced in [false, true] {
+        let (mut member, commands, mut frames, mut priority) = shared_refresh_member(enhanced);
+        let shared = Arc::new(rustbgpd_rib::SharedGroupEncode::default());
+        let routes = Arc::new(shared_fairness_routes());
+        let mut update =
+            shared_group_envelope(&member, &shared, Ipv4Addr::new(10, 44, 0, 2), &routes);
+        if enhanced {
+            update.refresh_markers = vec![
+                (Afi::Ipv4, Safi::Unicast, RouteRefreshSubtype::BoRR),
+                (Afi::Ipv4, Safi::Unicast, RouteRefreshSubtype::EoRR),
+            ];
+        }
+        let mut delivery = Box::pin(member.handle_outbound_route_update(update));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(delivery.as_mut().poll(&mut cx).is_pending());
+        let stream = shared
+            .cell
+            .get()
+            .unwrap()
+            .downcast_ref::<ProgressiveGroupEncode>()
+            .unwrap();
+        assert_eq!(stream.test_snapshot().1, None, "enhanced={enhanced}");
+
+        let mut responses = Vec::new();
+        for _ in 0..2 {
+            let (reply, response) = oneshot::channel();
+            responses.push(response);
+            commands
+                .try_send(PeerCommand::SendRouteRefresh {
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                    reply,
+                })
+                .unwrap();
+        }
+        assert!(delivery.as_mut().poll(&mut cx).is_pending());
+        for mut response in responses {
+            response
+                .try_recv()
+                .expect("refresh answered between slices")
+                .unwrap();
+        }
+        assert_eq!(
+            stream.test_snapshot().1,
+            None,
+            "enhanced={enhanced}: answered while the encode is still running"
+        );
+        assert_eq!(
+            refresh_frame_kind(priority.try_recv().unwrap()),
+            "refresh:0",
+            "enhanced={enhanced}: one plain request on the priority channel"
+        );
+        assert!(
+            priority.try_recv().is_err(),
+            "enhanced={enhanced}: the queued request covers the second"
+        );
+        while delivery.as_mut().poll(&mut cx).is_pending() {}
+        drop(delivery);
+        assert_eq!(
+            stream.test_snapshot(),
+            (routes.len(), Some(StreamTerminal::Complete)),
+            "enhanced={enhanced}: the group encode completes"
+        );
+        assert!(member.deferred_commands.is_empty());
+
+        let mut observed = Vec::new();
+        for _ in 0..64 {
+            while let Ok(frame) = frames.try_recv() {
+                observed.push(refresh_frame_kind(frame));
+            }
+            if member.pending_outbound.is_none() {
+                break;
+            }
+            member.advance_pending_outbound();
+        }
+        assert!(member.pending_outbound.is_none());
+        assert!(
+            observed.iter().any(|kind| kind.starts_with("update:0/")),
+            "enhanced={enhanced}: the member's announcements were checked: {observed:?}"
+        );
+        assert!(
+            !observed.contains(&"refresh:0".to_owned()),
+            "enhanced={enhanced}: no request in the bulk stream: {observed:?}"
+        );
+        let markers: Vec<_> = observed
+            .iter()
+            .filter(|kind| kind.starts_with("refresh:"))
+            .collect();
+        if enhanced {
+            assert_eq!(markers, ["refresh:1", "refresh:2"]);
+            assert_eq!(observed.first().unwrap(), "refresh:1", "BoRR leads");
+            assert_eq!(observed.last().unwrap(), "refresh:2", "EoRR closes");
+        } else {
+            assert!(markers.is_empty(), "{observed:?}");
+        }
+        assert!(priority.try_recv().is_err(), "no second request");
+    }
+}
+
+/// A ROUTE-REFRESH request read during a group encode behind a held
+/// mutation keeps its place: it is not answered or sent until the run loop
+/// has run the mutation.
+#[tokio::test]
+async fn shared_group_elected_encoder_keeps_mutation_before_later_route_refresh() {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    let (mut member, commands, _frames, mut priority) = shared_refresh_member(false);
+    let generation = member.import_policy_generation;
+    let shared = Arc::new(rustbgpd_rib::SharedGroupEncode::default());
+    let update = shared_group_envelope(
+        &member,
+        &shared,
+        Ipv4Addr::new(10, 44, 0, 2),
+        &Arc::new(shared_fairness_routes()),
+    );
+    let mut delivery = Box::pin(member.handle_outbound_route_update(update));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(delivery.as_mut().poll(&mut cx).is_pending());
+    let (reply, mut mutation) = oneshot::channel();
+    commands
+        .try_send(PeerCommand::UpdateImportPolicy {
+            policy: Some(Box::new(PolicyChain::new(vec![Policy {
+                entries: vec![],
+                default_action: PolicyAction::Deny,
+            }]))),
+            // An ordering probe, not a policy change: exempt from the
+            // Route Refresh refusal.
+            install: crate::handle::ImportPolicyInstall::Restore,
+            reply,
+        })
+        .unwrap();
+    let (reply, mut response) = oneshot::channel();
+    commands
+        .try_send(PeerCommand::SendRouteRefresh {
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+            reply,
+        })
+        .unwrap();
+    while delivery.as_mut().poll(&mut cx).is_pending() {
+        assert!(matches!(
+            response.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(priority.try_recv().is_err(), "not sent past the mutation");
+    }
+    drop(delivery);
+    assert!(matches!(
+        mutation.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        response.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(priority.try_recv().is_err());
+    {
+        let actor = member.run();
+        tokio::pin!(actor);
+        tokio::select! {
+            reply = &mut response => reply.unwrap().unwrap(),
+            stopped = &mut actor => panic!("actor stopped before the refresh reply: {stopped:?}"),
+        }
+        mutation
+            .try_recv()
+            .expect("mutation acknowledged before the refresh")
+            .unwrap();
+    }
+    assert_eq!(member.import_policy_generation, generation + 1);
+    assert_eq!(
+        refresh_frame_kind(priority.try_recv().unwrap()),
+        "refresh:0"
+    );
+}
