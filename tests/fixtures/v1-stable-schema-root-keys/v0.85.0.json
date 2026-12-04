@@ -1,0 +1,29 @@
+{
+  "source_tag": "v0.85.0",
+  "schema_path": "docs/reference/rustbgpd.schema.json",
+  "schema_sha256": "6a5cd2fcfd655745c46e14249e9715e14234615aa88a0c9515ac7b42f979a899",
+  "additional_properties": false,
+  "properties": [
+    "apply_bum_enforcement",
+    "bfd_profiles",
+    "bmp",
+    "config_epoch",
+    "dynamic_neighbors",
+    "ethernet_segments",
+    "evpn_core_isolation",
+    "evpn_instances",
+    "evpn_ip_vrfs",
+    "fib_tables",
+    "flowspec",
+    "global",
+    "gnmi_dialout",
+    "inbound_admission",
+    "managed_netdevs",
+    "mrt",
+    "neighbors",
+    "peer_groups",
+    "policy",
+    "rpki",
+    "security"
+  ]
+}
