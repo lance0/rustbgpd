@@ -18,6 +18,20 @@ The [reload-stall harness](../../bench/scale/reloadstall/README.md) ran five pro
 | Comparison 2 | 115.267 | 52.744 | 53.982 |
 | Confirmation | 123.411 | 63.995 | 53.031 |
 
+The release candidate `0413cfd82` ran the same harness and shape on December 3, with the first producer sending 200,000 of the base prefixes and matched probe-on and probe-off legs. Three windows were gated at 50 ms and passed; the rest are report-only. Each value is that window's longest send-to-witness wait, in milliseconds:
+
+| Window | Gated | Worst wait |
+| --- | --- | ---: |
+| Join | yes | 3.640 |
+| Flap and rejoin | yes | 15.682 |
+| Permanent departure | yes | 11.280 |
+| Reload A | no | 59.822 |
+| Reload B | no | 45.492 |
+| Bulk (announcements through withdrawals) | no | 131.110 |
+| Bulk withdrawals | no | 18.112 |
+
+The bulk maximum fell in the announcement phase, and was also the run's overall maximum. The `7d24a5ac3` legs above are the earlier measurement.
+
 In a separate full-change run on instrumented main `afbcac6b6`, all 700 clients changed export policy at each of four reloads, with the same base route count. The per-reload wire maxima ranged from 341 to 363 ms (per-reload p99: 321–343 ms). All four transitions committed; their worst actor slices were 38–49 ms. The roughly 350 ms wait was not one actor turn. Later, on [the shorter commit path](https://github.com/lance0/rustbgpd/pull/3991) (`373b9ff18`), the worst wait inside the transition fence was 21.5 ms, but the whole-reload maximum was 52.6 ms, after commit.
 
 ## Unicast and FlowSpec join

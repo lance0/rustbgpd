@@ -7,11 +7,13 @@
     "929935ffa": "929935ffaf41fd76e445f5f37c991f6adb8e1fe1",
     "8bc2a8e53": "8bc2a8e53b88f3676c3194e5ff3bc0bd45c17b75",
     "a489944de": "a489944de933f90a8f9e7a8d017e290ca2e8c8f7",
-    "5c3be7e47": "5c3be7e47354777b1cb4ac424edaa7cdcc55d77c"
+    "5c3be7e47": "5c3be7e47354777b1cb4ac424edaa7cdcc55d77c",
+    "0413cfd82": "0413cfd824fca7b551f55153ebaf7e8e585abef6"
   },
-  "scope": "Historical local campaigns; not release-candidate qualification",
+  "scope": "Local campaigns; the 0413cfd82 release-candidate run is one probe-matched reload-stall run, the rest are historical",
   "source_columns": [
     "scored-windows.csv",
+    "release-candidate-windows.csv",
     "window-maxima.csv",
     "join-probes.csv",
     "policy-moves.csv",
