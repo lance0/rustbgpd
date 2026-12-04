@@ -52,7 +52,11 @@ jobs:
     # so no artifact can ship from a tagged commit whose tests did
     # not run and pass in this exact workflow run.
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # The full workspace suite took 26-30 min on hosted runners for
+    # v0.85.0 and was cancelled at a 30-minute limit with no failures.
+    # A rerun uses the tagged workflow file, so a limit that is too low
+    # can only be fixed by moving the tag; keep about 2x headroom.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
