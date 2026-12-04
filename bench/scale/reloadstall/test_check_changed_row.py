@@ -429,7 +429,7 @@ class ChangedRowCampaign(unittest.TestCase):
         early = reload_record(0, "X")["metrics_reads"][0][1]
         largest_offset = OFFSET + 100_000_000 + 1
         for settle, status in ((early + largest_offset, "REPORT_ONLY"), (early + largest_offset + 1, None)):
-            def move(lines):
+            def move(lines, settle=settle):
                 index, = (i for i, line in enumerate(lines) if line["fields"]["message"] == pacing.SETTLE
                           and line["fields"]["operation_id"] == 11)
                 lines[index] = event(settle, pacing.SETTLE, kind="sighup", operation_id=11)
