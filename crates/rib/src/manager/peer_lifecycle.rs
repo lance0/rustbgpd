@@ -18,6 +18,7 @@ use super::{
     ExactExportKey, LiveSessionRecord, MAX_LIVE_SESSIONS_PER_PEER, PolicyFilteredRouteKey,
     RibManager,
 };
+use crate::adj_rib_in::AdjRibIn;
 use crate::adj_rib_out::AdjRibOut;
 use crate::attr_set::AttrSet;
 use crate::update::OutboundRouteUpdate;
@@ -50,6 +51,38 @@ pub(super) enum SessionTeardownDisposition {
 enum ActiveSessionRegistration {
     PeerUp,
     CollisionFailback,
+}
+
+/// The source owner fences a successor until its last incumbent withdrawal.
+pub(super) enum AfterDeparture {
+    Expiry,
+    Deleted {
+        label: Option<Arc<str>>,
+        keep_series: bool,
+    },
+    Rebind(crate::PeerEndpoint),
+    Replacement,
+    Failback,
+}
+
+impl AfterDeparture {
+    pub(super) fn finish(self, manager: &mut RibManager, peer: PeerId) {
+        match self {
+            Self::Expiry => {}
+            Self::Deleted { label, keep_series } => {
+                manager.finish_peer_deleted(peer, label, keep_series);
+            }
+            Self::Rebind(endpoint) => manager.finish_rebind_peer(peer, endpoint),
+            Self::Replacement => {
+                manager.register_active_session(peer, ActiveSessionRegistration::PeerUp);
+            }
+            Self::Failback => {
+                manager.register_active_session(peer, ActiveSessionRegistration::CollisionFailback);
+                manager.request_inbound_refresh(peer);
+                manager.settle_selection_sessions();
+            }
+        }
+    }
 }
 
 /// Session registration fields of a `RibUpdate::PeerUp`, passed by name to
@@ -513,13 +546,15 @@ impl RibManager {
         // Same reset shape as the replacement-PeerUp: the dead session's
         // received routes go, GR/LLGR-retained routes stay (deadline-
         // bounded, swept on End-of-RIB or expiry).
+        let mut private = None;
         if !self.gr_peers.contains_key(&peer) && !self.llgr_peers.contains_key(&peer) {
-            self.clear_policy_filtered_routes_for_peer(peer);
-            self.clear_peer_adj_rib_in(peer, self.label_successor(peer));
+            private = self.clear_replaced_input(peer);
         }
-        self.clear_outbound_peer_state(peer);
-        self.register_active_session(peer, ActiveSessionRegistration::CollisionFailback);
-        self.request_inbound_refresh(peer);
+        self.start_registration_wait(peer);
+        if !self.clear_replaced_output(peer, private, AfterDeparture::Failback) {
+            self.register_active_session(peer, ActiveSessionRegistration::CollisionFailback);
+            self.request_inbound_refresh(peer);
+        }
     }
 
     /// Ask the active session's peer to re-advertise its routes
@@ -658,7 +693,7 @@ impl RibManager {
         self.peer_down_teardown_inner(peer, false);
     }
 
-    fn peer_down_teardown_inner(&mut self, peer: PeerId, pace_departure: bool) {
+    pub(super) fn peer_down_teardown_inner(&mut self, peer: PeerId, pace_departure: bool) {
         // Full teardown drops every live-session record with the
         // registration — any session event arriving for the address
         // afterwards is classified against an empty state (accept-all
@@ -699,8 +734,7 @@ impl RibManager {
         // survive re-establishment while routes remain LLGR-stale); a full
         // teardown ends retention outright, and with it the retention
         // series those deadlines kept active.
-        if self.llgr_stale_deadlines.keys().any(|&(p, _, _)| p == peer) {
-            self.llgr_stale_deadlines.retain(|&(p, _, _)| p != peer);
+        if self.llgr_stale_deadlines.remove_peer(peer) {
             self.clear_gr_gauges(peer, successor);
         }
         // A superseded handle's own GR state may already be gone (its timer
@@ -736,13 +770,74 @@ impl RibManager {
         self.peer_is_rr_client.remove(&peer);
     }
 
-    /// Remove every Adj-RIB-In route learned from `peer` and redistribute
-    /// the result. Shared by the `PeerDown` teardown and the
-    /// replacement-`PeerUp` session reset (a new session for an address
-    /// whose previous session was never torn down must not inherit its
-    /// predecessor's received routes).
-    fn clear_peer_adj_rib_in(&mut self, peer: PeerId, successor: Option<PeerId>) {
-        self.clear_peer_adj_rib_in_inner(peer, successor, false);
+    /// An installed predecessor is still a receiver of the synchronous
+    /// reset (it can learn an alternate). Detached departure excludes its
+    /// source, so only an unregistered predecessor can use that owner.
+    pub(super) fn can_detach_reset_input(&self, peer: PeerId) -> bool {
+        peer.is_live()
+            && !peer.is_superseded()
+            && !self.outbound_peers.contains_key(&peer)
+            && self.ribs.get(&peer).is_some_and(|rib| {
+                rib.needs_paged_unicast_retirement(super::ROUTES_RECEIVED_CHUNK_SIZE)
+                    && self.detached_input_refusal(rib).is_none()
+            })
+    }
+
+    fn clear_replaced_input(
+        &mut self,
+        peer: PeerId,
+    ) -> Option<super::private_departure::PrivateTables> {
+        let pace = self.can_detach_reset_input(peer);
+        let mut private = pace.then(super::private_departure::PrivateTables::default);
+        if let Some(tables) = &mut private {
+            if let Some(history) = self.policy_filtered_routes.remove(&peer) {
+                tables.add_denials(history);
+            }
+        } else {
+            self.clear_policy_filtered_routes_for_peer(peer);
+        }
+        self.clear_peer_adj_rib_in_inner(peer, self.label_successor(peer), pace);
+        private
+    }
+
+    fn clear_replaced_output(
+        &mut self,
+        peer: PeerId,
+        mut private: Option<super::private_departure::PrivateTables>,
+        after: AfterDeparture,
+    ) -> bool {
+        self.clear_outbound_peer_state_inner(peer, private.as_mut());
+        if let Some(private) = private {
+            self.attach_private_departure(peer, private, true);
+            self.source_departure
+                .as_mut()
+                .expect("detached reset input")
+                .after = Some(after);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn detached_input_refusal(&self, rib: &AdjRibIn) -> Option<PacedFallbackCause> {
+        if self.source_departure.is_some() {
+            Some(PacedFallbackCause::SlotBusy)
+        } else if self
+            .selection_deferral
+            .as_ref()
+            .is_some_and(super::selection_deferral::SelectionDeferral::may_hold)
+        {
+            Some(PacedFallbackCause::SelectionRelease)
+        } else if self.outbound_limit_configured() {
+            Some(PacedFallbackCause::PrefixLimit)
+        } else if !rib.only_unicast_retirement()
+            || self.conditional_advertisements.any_defined()
+            || self.flowspec_validation_enabled()
+        {
+            Some(PacedFallbackCause::IneligibleShape)
+        } else {
+            None
+        }
     }
 
     #[expect(
@@ -801,24 +896,7 @@ impl RibManager {
         let input_refused = if pace_departure
             && rib.needs_paged_unicast_retirement(super::ROUTES_RECEIVED_CHUNK_SIZE)
         {
-            let cause = if self.source_departure.is_some() {
-                Some(PacedFallbackCause::SlotBusy)
-            } else if self
-                .selection_deferral
-                .as_ref()
-                .is_some_and(super::selection_deferral::SelectionDeferral::may_hold)
-            {
-                Some(PacedFallbackCause::SelectionRelease)
-            } else if self.outbound_limit_configured() {
-                Some(PacedFallbackCause::PrefixLimit)
-            } else if !rib.only_unicast_retirement()
-                || self.conditional_advertisements.any_defined()
-                || self.flowspec_validation_enabled()
-            {
-                Some(PacedFallbackCause::IneligibleShape)
-            } else {
-                None
-            };
+            let cause = self.detached_input_refusal(&rib);
             if let Some(cause) = cause {
                 self.note_paced_fallback(PacedJob::SourceDeparture, cause, peer);
                 true
@@ -1112,7 +1190,19 @@ impl RibManager {
         label: Option<Arc<str>>,
         keep_series: bool,
     ) {
-        self.peer_down_teardown(peer);
+        let pace = self.can_detach_reset_input(peer);
+        self.peer_down_teardown_inner(peer, pace);
+        if pace {
+            self.source_departure
+                .as_mut()
+                .expect("detached deletion")
+                .after = Some(AfterDeparture::Deleted { label, keep_series });
+        } else {
+            self.finish_peer_deleted(peer, label, keep_series);
+        }
+    }
+
+    fn finish_peer_deleted(&mut self, peer: PeerId, label: Option<Arc<str>>, keep_series: bool) {
         self.forget_idle_outbound_credit();
         // An interface-only neighbor's retired endpoint keeps its handle
         // (`keep_series`): a rebind to a new endpoint forgets the carry,
@@ -1182,7 +1272,7 @@ impl RibManager {
     fn in_graceful_restart(&self, peer: PeerId) -> bool {
         self.gr_peers.contains_key(&peer)
             || self.llgr_peers.contains_key(&peer)
-            || self.llgr_stale_deadlines.keys().any(|&(p, _, _)| p == peer)
+            || !self.llgr_stale_deadlines.for_peer(peer).is_empty()
     }
 
     /// End `peer`'s Graceful Restart gauges, unless a successor holds the
@@ -1217,7 +1307,19 @@ impl RibManager {
             "neighbor endpoint changed: purging state retained from the previous endpoint"
         );
         // Idempotent, and it covers every family's retained routes.
-        self.peer_down_teardown(peer);
+        let pace = self.can_detach_reset_input(peer);
+        self.peer_down_teardown_inner(peer, pace);
+        if pace {
+            self.source_departure
+                .as_mut()
+                .expect("detached rebind")
+                .after = Some(AfterDeparture::Rebind(endpoint));
+        } else {
+            self.finish_rebind_peer(peer, endpoint);
+        }
+    }
+
+    fn finish_rebind_peer(&mut self, peer: PeerId, endpoint: crate::PeerEndpoint) {
         self.forget_helper_stale_exempt(peer);
         // The label may follow the endpoint: the next `PeerUp` binds again.
         self.peer_metric_series.remove(&peer);
@@ -2360,9 +2462,11 @@ impl RibManager {
         // deleted, its routes become stale, and this session's End-of-RIB or
         // the stale timer removes what it does not re-announce. Only an
         // unnamed collision during retention leaves the routes untouched.
+        let mut register_after_departure = false;
         if self.outbound_peers.contains_key(&peer)
             || self.pending_initial_registrations.contains(&peer)
         {
+            let mut private = None;
             if let Some(previous_session_id) = self.outbound_session_ids.get(&peer).copied()
                 && let Some(selection) = self.selection_deferral.as_mut()
             {
@@ -2397,8 +2501,7 @@ impl RibManager {
                 self.carry_helper_stale_exempt(peer, previous_session_id);
             }
             if !self.gr_peers.contains_key(&peer) && !self.llgr_peers.contains_key(&peer) {
-                self.clear_policy_filtered_routes_for_peer(peer);
-                self.clear_peer_adj_rib_in(peer, self.label_successor(peer));
+                private = self.clear_replaced_input(peer);
             } else if retires_registered {
                 // RFC 4724 §4.2 consecutive restart; the mark keeps
                 // LLGR-stale routes (RFC 9494 §4.2). Deduplicated: a family
@@ -2527,7 +2630,8 @@ impl RibManager {
                     eor_cap_passed: self.orf_eor_cap_passed.remove(&peer),
                 }));
             }
-            self.clear_outbound_peer_state(peer);
+            register_after_departure =
+                self.clear_replaced_output(peer, private, AfterDeparture::Replacement);
         }
         // The session this one names is already retired by the peer
         // manager, unlike a collision's other side: drop its record now, so
@@ -2656,7 +2760,10 @@ impl RibManager {
             );
         }
 
-        self.register_active_session(peer, ActiveSessionRegistration::PeerUp);
+        self.start_registration_wait(peer);
+        if !register_after_departure {
+            self.register_active_session(peer, ActiveSessionRegistration::PeerUp);
+        }
     }
 
     /// The newest live session, when `session_id` names it.
@@ -2671,6 +2778,20 @@ impl RibManager {
             .filter(|record| record.session_id == session_id)
     }
 
+    /// Start the wait when the successor owns the session, not after the
+    /// predecessor's final withdrawal. A waiting survivor keeps its stamp.
+    fn start_registration_wait(&mut self, peer: PeerId) {
+        let now = tokio::time::Instant::now();
+        self.live_sessions
+            .get_mut(&peer)
+            .and_then(|sessions| sessions.last_mut())
+            .expect("registration starts with a live session")
+            .registration_wait_since
+            .get_or_insert(now);
+        self.registration_wait_sample_at
+            .get_or_insert(now + super::REGISTRATION_WAIT_SAMPLE_INTERVAL);
+    }
+
     /// Register the most recent live session (the last `live_sessions`
     /// entry) as the peer's active outbound registration and send it the
     /// initial table dump. Shared by `handle_peer_up` and collision failback;
@@ -2682,8 +2803,6 @@ impl RibManager {
         reason = "session classification (GR, LLGR, RTC, selection deferral) stays in one auditable pass"
     )]
     fn register_active_session(&mut self, peer: PeerId, registration: ActiveSessionRegistration) {
-        // A wait starts at PeerUp; a failback onto a survivor that never
-        // registered keeps that survivor's PeerUp stamp.
         let Some(record) = self
             .live_sessions
             .get_mut(&peer)
@@ -2692,12 +2811,6 @@ impl RibManager {
             debug_assert!(false, "register_active_session with no live session");
             return;
         };
-        record
-            .registration_wait_since
-            .get_or_insert_with(tokio::time::Instant::now);
-        self.registration_wait_sample_at.get_or_insert_with(|| {
-            tokio::time::Instant::now() + super::REGISTRATION_WAIT_SAMPLE_INTERVAL
-        });
         let suspended_orf = record.suspended_orf.take();
         let session_id = record.session_id;
         let peer_asn = record.peer_asn;

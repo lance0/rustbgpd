@@ -48,8 +48,8 @@ pub(super) struct GrStaleTimer {
 }
 
 /// Deadline registry with a cached minimum. The actor loop probes the
-/// nearest GR / LLGR / refresh deadline on every iteration; with the cache
-/// that probe is O(1) while the registry is untouched, and the only full
+/// nearest refresh, ORF and grace deadlines on every iteration; with the
+/// cache that probe is O(1) while the registry is untouched, and the only full
 /// scan happens on the first probe after an entry whose deadline equals the
 /// cached minimum is removed or overwritten — conservative on ties: any tied
 /// entry invalidates, even when another entry still holds that deadline.
@@ -162,6 +162,21 @@ impl<'a, K> IntoIterator for &'a DeadlineMap<K> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum StaleExpiry {
+    Gr(tokio::time::Instant),
+    Llgr(tokio::time::Instant),
+}
+
+impl StaleExpiry {
+    pub(super) fn timer(self) -> super::ExpiryTimer {
+        match self {
+            Self::Gr(_) => super::ExpiryTimer::GrStale,
+            Self::Llgr(_) => super::ExpiryTimer::LlgrStale,
+        }
+    }
+}
+
 impl RibManager {
     /// Publish `bgp_gr_stale_routes{peer}` from the peer's maintained stale
     /// counters: every route held GR- or LLGR-stale, across every family
@@ -209,7 +224,7 @@ impl RibManager {
         self.gr_peers
             .keys()
             .chain(self.llgr_peers.keys())
-            .chain(self.llgr_stale_deadlines.keys().map(|(peer, _, _)| peer))
+            .chain(self.llgr_stale_deadlines.owners())
             .copied()
             .collect()
     }
@@ -1015,10 +1030,18 @@ impl RibManager {
         // per-family deadlines survive reconnects) are not touched by the
         // GR-stale sweeps below; they stay until those deadlines fire, so
         // retention accounting stays active while any remain.
-        let llgr_retention_remains = self.llgr_stale_deadlines.keys().any(|&(p, _, _)| p == peer);
+        let llgr_retention_remains = !self.llgr_stale_deadlines.for_peer(peer).is_empty();
         if !llgr_retention_remains && let Some(peer_label) = &peer_label {
             self.metrics.set_gr_active(peer_label, false);
             self.metrics.set_gr_stale_routes(peer_label, 0);
+        }
+
+        if !llgr_retention_remains
+            && page_topology.is_none()
+            && self.can_detach_stale_input(peer, &gr_families, false)
+        {
+            self.detach_expired_peer(peer);
+            return;
         }
 
         self.with_selection_readiness(|manager| {
@@ -1566,22 +1589,55 @@ impl RibManager {
         super::retire_hash_set(&mut rtc_affected, &mut checkpoint);
     }
 
-    /// Sweep every (peer, AFI, SAFI) whose LLGR stale deadline is at or
-    /// before `due`, grouped per peer. The run loop passes the time the LLGR
-    /// timer's cutoff was captured, whose drained backlog covers every
-    /// deadline at or before it; a later deadline waits for its own cutoff.
-    pub(super) fn sweep_expired_llgr_stale(&mut self, due: tokio::time::Instant) {
-        let mut expired: std::collections::HashMap<PeerId, Vec<(Afi, Safi)>> =
-            std::collections::HashMap::new();
-        for (&(peer, afi, safi), &deadline) in &self.llgr_stale_deadlines {
-            if deadline <= due {
-                expired.entry(peer).or_default().push((afi, safi));
+    /// Resume the same drained cutoff, never a new snapshot of the FIFO.
+    /// The index finds the next peer without first collecting every due timer.
+    pub(super) fn advance_stale_expiry(&mut self, expiry: StaleExpiry) {
+        let more = match expiry {
+            StaleExpiry::Gr(bound) => {
+                if let Some((_, peer)) =
+                    self.gr_stale_deadlines.first().filter(|(d, _)| *d <= bound)
+                {
+                    self.sweep_gr_stale(peer);
+                }
+                self.next_gr_deadline().is_some_and(|d| d <= bound)
             }
+            StaleExpiry::Llgr(bound) => {
+                self.sweep_expired_llgr_stale(bound);
+                self.next_llgr_deadline().is_some_and(|d| d <= bound)
+            }
+        };
+        if more {
+            self.stale_expiry = Some(expiry);
         }
-        for (peer, families) in expired {
+    }
+
+    pub(super) fn stale_expiry_covers(&self, expiry: StaleExpiry, peer: PeerId) -> bool {
+        match expiry {
+            StaleExpiry::Gr(bound) => self
+                .gr_stale_deadlines
+                .get(&peer)
+                .is_some_and(|d| *d <= bound),
+            StaleExpiry::Llgr(bound) => self
+                .llgr_stale_deadlines
+                .for_peer(peer)
+                .iter()
+                .any(|(_, d)| *d <= bound),
+        }
+    }
+
+    /// All LLGR families of *one* peer due under this cutoff are one sweep
+    /// (and, if needed, one counted fallback), even on tied deadlines.
+    pub(super) fn sweep_expired_llgr_stale(&mut self, due: tokio::time::Instant) {
+        if let Some((_, peer)) = self.llgr_stale_deadlines.first().filter(|(d, _)| *d <= due) {
+            let families: Vec<_> = self
+                .llgr_stale_deadlines
+                .for_peer(peer)
+                .iter()
+                .filter(|(_, d)| *d <= due)
+                .map(|&((_, afi, safi), _)| (afi, safi))
+                .collect();
             self.sweep_llgr_stale(peer, &families);
         }
-        self.prune_exact_export_rejections();
     }
 
     /// Sweep LLGR-stale routes for the given families of a peer whose LLGR
@@ -1604,13 +1660,26 @@ impl RibManager {
             page_topology
         };
         info!(%peer, ?families, "LLGR timer expired — sweeping LLGR-stale routes");
+        if page_topology.is_none()
+            && !self.gr_peers.contains_key(&peer)
+            && self
+                .llgr_stale_deadlines
+                .for_peer(peer)
+                .iter()
+                .all(|&((_, afi, safi), _)| families.contains(&(afi, safi)))
+            && self.can_detach_stale_input(peer, families, true)
+        {
+            self.llgr_stale_deadlines.remove_peer(peer);
+            self.finish_llgr_expiry(peer, true);
+            return;
+        }
         self.with_selection_readiness(|manager| {
             manager.retire_page_topology(page_topology);
             manager.sweep_llgr_stale_with_readiness(peer, families);
         });
 
         self.prune_exact_export_rejections();
-        self.finish_llgr_expiry(peer);
+        self.finish_llgr_expiry(peer, false);
     }
 
     /// Purge, recompute, distribute and clean up after LLGR expiry under
@@ -1811,13 +1880,13 @@ impl RibManager {
 
     /// Publish the retention state left by an LLGR expiry, releasing the
     /// peer once no retention phase remains.
-    fn finish_llgr_expiry(&mut self, peer: PeerId) {
+    fn finish_llgr_expiry(&mut self, peer: PeerId, detached: bool) {
         let peer_label = Self::owned_label(peer);
 
         // Terminal only when no family retains an LLGR deadline: other
         // families with longer stale times keep their retention (and the
         // peer's config, needed for a later re-promotion) alive.
-        if self.llgr_stale_deadlines.keys().any(|&(p, _, _)| p == peer) {
+        if !self.llgr_stale_deadlines.for_peer(peer).is_empty() {
             self.publish_gr_stale_routes(peer);
             return;
         }
@@ -1836,7 +1905,36 @@ impl RibManager {
             self.metrics.set_gr_active(peer_label, false);
             self.metrics.set_gr_stale_routes(peer_label, 0);
         }
-        self.release_peer_state_if_departed(peer);
+        if detached {
+            self.detach_expired_peer(peer);
+        } else {
+            self.release_peer_state_if_departed(peer);
+        }
+    }
+
+    /// Whole-table departure is equivalent to a selective purge only when
+    /// the returning session cannot own fresh rows and every physical path
+    /// in the live input is counted under the expiring families/stale kind.
+    fn can_detach_stale_input(&self, peer: PeerId, families: &[(Afi, Safi)], llgr: bool) -> bool {
+        self.retention_owner.contains_key(&peer)
+            && self.can_detach_reset_input(peer)
+            // PeerUp installs its live record before deferring the writer.
+            // A stale entry in the registration FIFO has no session to install.
+            && self.live_sessions.get(&peer).is_none_or(Vec::is_empty)
+            && !self.staged_peer_session_present(peer)
+            && self.ribs.get(&peer).is_some_and(|rib| {
+                [Afi::Ipv4, Afi::Ipv6].into_iter().zip(rib.unicast_lens())
+                        .all(|(afi, n)| n == 0 || (families.contains(&(afi, Safi::Unicast))
+                            && rib.retained_family_len((afi, Safi::Unicast), llgr) == n))
+            })
+    }
+
+    fn detach_expired_peer(&mut self, peer: PeerId) {
+        self.peer_down_teardown_inner(peer, true);
+        self.source_departure
+            .as_mut()
+            .expect("eligible detached input")
+            .after = Some(super::peer_lifecycle::AfterDeparture::Expiry);
     }
 
     /// Release a departed peer's remaining per-peer state once GR/LLGR
@@ -1871,12 +1969,12 @@ impl RibManager {
 
     /// Find the nearest GR stale deadline, if any.
     pub(super) fn next_gr_deadline(&mut self) -> Option<tokio::time::Instant> {
-        self.gr_stale_deadlines.min()
+        self.gr_stale_deadlines.first().map(|(d, _)| d)
     }
 
     /// Find the nearest LLGR stale deadline, if any.
     pub(super) fn next_llgr_deadline(&mut self) -> Option<tokio::time::Instant> {
-        self.llgr_stale_deadlines.min()
+        self.llgr_stale_deadlines.first().map(|(d, _)| d)
     }
 
     /// Find the nearest enhanced route refresh deadline, if any.

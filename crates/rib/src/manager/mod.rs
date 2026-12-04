@@ -53,6 +53,7 @@ use crate::fast_hash::ShardedMap;
 use peer_lifecycle::{PeerUpRegistration, SessionTeardownDisposition};
 use pending_session::PendingSessionMap;
 mod private_departure;
+mod retention_deadlines;
 mod route_refresh;
 mod selection_deferral;
 mod service_opportunity;
@@ -1085,7 +1086,7 @@ pub struct RibManager {
     /// Value is the set of (AFI, SAFI) families still awaiting End-of-RIB.
     gr_peers: HashMap<PeerId, HashSet<(Afi, Safi)>>,
     /// Deadlines for sweeping stale routes per GR peer.
-    gr_stale_deadlines: graceful_restart::DeadlineMap<PeerId>,
+    gr_stale_deadlines: retention_deadlines::RetentionDeadlines<PeerId>,
     /// Configured End-of-RIB wait and any deadline inherited across resets.
     gr_stale_timers: HashMap<PeerId, graceful_restart::GrStaleTimer>,
     /// Peers currently in LLGR stale phase (RFC 9494), keyed by peer address.
@@ -1097,7 +1098,7 @@ pub struct RibManager {
     /// deliberately survives re-establishment while routes remain
     /// LLGR-stale: the ORIGINAL Long-Lived Stale Time bounds total
     /// retention, so a reconnect-then-down never restarts the timer.
-    llgr_stale_deadlines: graceful_restart::DeadlineMap<(PeerId, Afi, Safi)>,
+    llgr_stale_deadlines: retention_deadlines::RetentionDeadlines<(PeerId, Afi, Safi)>,
     /// Configured per-peer LLGR parameters, stored on `PeerGracefulRestart`.
     llgr_peer_config: HashMap<PeerId, LlgrPeerConfig>,
     /// Maximum Add-Path paths per prefix per peer (0 = single-best only).
@@ -1382,6 +1383,9 @@ pub struct RibManager {
     /// extend past an exhausted cutoff. Sustained ingress therefore cannot
     /// postpone any of these deadlines indefinitely.
     expiry_cutoffs: ExpiryCutoffs,
+    /// A drained cutoff owns every peer due at its original bound. Admit one
+    /// owner per poll, resuming here after any detached departure finishes.
+    stale_expiry: Option<graceful_restart::StaleExpiry>,
     /// Primary messages still ahead of a prepared first group's commit.
     /// An exhausted frontier keeps later admissions queued until publication.
     first_group_commit_remaining: Option<usize>,
@@ -3416,10 +3420,10 @@ impl RibManager {
             refresh_stale_rtc: HashMap::new(),
             refresh_stale_counts: HashMap::new(),
             gr_peers: HashMap::new(),
-            gr_stale_deadlines: graceful_restart::DeadlineMap::default(),
+            gr_stale_deadlines: retention_deadlines::RetentionDeadlines::default(),
             gr_stale_timers: HashMap::new(),
             llgr_peers: HashMap::new(),
-            llgr_stale_deadlines: graceful_restart::DeadlineMap::default(),
+            llgr_stale_deadlines: retention_deadlines::RetentionDeadlines::default(),
             llgr_peer_config: HashMap::new(),
             peer_add_path_send_max: HashMap::new(),
             peer_add_path_send_limits: HashMap::new(),
@@ -3562,6 +3566,7 @@ impl RibManager {
             distribution_window: distribution::DistributionWindow::default(),
             distribution_window_limits: distribution::DistributionWindowLimits::default(),
             expiry_cutoffs: ExpiryCutoffs::default(),
+            stale_expiry: None,
             first_group_commit_remaining: None,
             first_group_deferred_intents: VecDeque::new(),
             first_group_held_head: first_group_order::HeldHead::Open,
@@ -8682,6 +8687,14 @@ impl RibManager {
                     self.service_deadline = Some(next);
                 }
             }
+            if self.source_departure.is_none()
+                && let Some(expiry) = self.stale_expiry.take()
+            {
+                self.advance_stale_expiry(expiry);
+                self.drain_readiness_queries(None);
+                tokio::task::yield_now().await;
+                continue;
+            }
             if self.source_departure.is_some() {
                 // An UPDATE admitted between departure batches can lose the
                 // capacity notice lane. Fail stop as the loop top does.
@@ -8729,6 +8742,10 @@ impl RibManager {
                     }
                     if !departed
                         || retirement_page
+                        || self
+                            .source_departure
+                            .as_ref()
+                            .is_some_and(|work| work.after.is_some())
                         || self.source_departure.is_none()
                         || self.dampening_history.notice_failed()
                         || !self.source_departure_quiet()

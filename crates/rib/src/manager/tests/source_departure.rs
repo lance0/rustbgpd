@@ -3,6 +3,7 @@
 mod eligibility;
 mod private_retirement;
 mod private_retirement_work;
+mod stale_expiry;
 
 use std::cell::Cell;
 use std::future::{Future, poll_fn};
@@ -359,6 +360,16 @@ pub(in crate::manager) fn count_selection(prefixes: usize) {
     INPUT_WORK.set([visits, selected + prefixes]);
 }
 
+fn observe_input_work(manager: &mut RibManager) {
+    manager.replacement_readiness_test_hook = Some(Arc::new(|stage| {
+        if stage == "peer_down_collect_unicast" {
+            let [visits, selected] = INPUT_WORK.get();
+            INPUT_WORK.set([visits + 1, selected]);
+        }
+    }));
+    INPUT_WORK.set([0; 2]);
+}
+
 async fn departure(shape: Shape, count: u8, rows: u32, arrival: ProbeArrival) -> PollCounts {
     let (tx, rx) = mpsc::channel(16);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
@@ -387,13 +398,7 @@ async fn departure(shape: Shape, count: u8, rows: u32, arrival: ProbeArrival) ->
         assert_initial(rx, shape, rows);
     }
     assert!(manager.dirty_peers.is_empty());
-    manager.replacement_readiness_test_hook = Some(Arc::new(|stage| {
-        if stage == "peer_down_collect_unicast" {
-            let [visits, selected] = INPUT_WORK.get();
-            INPUT_WORK.set([visits + 1, selected]);
-        }
-    }));
-    INPUT_WORK.set([0; 2]);
+    observe_input_work(&mut manager);
     let (mut max_input, mut total_input) = ([0; 2], [0; 2]);
     pace_for_arrival(&mut manager, arrival);
     WINNER_DURING_DEPARTURE.set(false);

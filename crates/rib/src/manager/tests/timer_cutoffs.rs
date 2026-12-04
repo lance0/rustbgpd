@@ -1078,6 +1078,253 @@ async fn later_llgr_deadline_waits_for_its_own_backlog() {
     );
 }
 
+/// The periodic service seam can fire GR before the main loop snapshots
+/// the due timers. Neither an LLGR expiry nor an enhanced refresh window
+/// at that same instant may borrow FIFO work queued during GR retirement.
+#[tokio::test(start_paused = true)]
+async fn service_gr_departure_preserves_llgr_and_refresh_cutoffs() {
+    for refresh_lag in [0, 1] {
+        check_service_cutoffs(Duration::from_secs(refresh_lag)).await;
+    }
+}
+
+async fn check_service_cutoffs(refresh_lag: Duration) {
+    let (a, b, c, observer) = (
+        SOURCE,
+        Ipv4Addr::new(10, 0, 0, 2),
+        Ipv4Addr::new(10, 0, 0, 3),
+        Ipv4Addr::new(10, 0, 0, 4),
+    );
+    let (tx, rx) = mpsc::channel(16);
+    let metrics = BgpMetrics::new();
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, metrics.clone());
+    let _a = connect_peer(&mut manager, a, 1, false, false);
+    let _b = connect_llgr_peer(&mut manager, b, 1);
+    let _c = connect_peer(&mut manager, c, 1, false, false);
+    let mut out = connect_llgr_peer(&mut manager, observer, 1);
+    let b_prefix = followed();
+    let c_prefix = Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 1), 32);
+    manager.handle_update(received(
+        a,
+        1,
+        (0..2048)
+            .map(|i| make_route(Ipv4Prefix::new(Ipv4Addr::from(0x0a01_0000 + i), 32), a))
+            .collect(),
+    ));
+    manager.handle_update(received(b, 1, vec![make_route(b_prefix, b)]));
+    manager.handle_update(received(c, 1, vec![make_route(c_prefix, c)]));
+    drain_route_chunks(&mut manager);
+    manager.handle_update(RibUpdate::BeginRouteRefresh {
+        peer: peer_v4(c),
+        session_id: 1,
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+    });
+    let before_gr = crate::ERR_REFRESH_TIMEOUT
+        .checked_sub(Duration::from_secs(10) + refresh_lag)
+        .unwrap();
+    tokio::time::advance(before_gr).await;
+    manager.handle_update(restart(a, 1, 10, 360));
+    manager.handle_update(llgr_end(b));
+    let _returning = connect_llgr_peer(&mut manager, b, 2);
+    let due = manager.gr_stale_deadlines[&peer_v4(a)];
+    assert_eq!(
+        manager.llgr_stale_deadlines[&(peer_v4(b), Afi::Ipv4, Safi::Unicast)],
+        due
+    );
+    assert_eq!(manager.next_refresh_deadline(), Some(due + refresh_lag));
+    while out.try_recv().is_ok() {}
+
+    let mut actor = Box::pin(manager.run());
+    let mut cx = Context::from_waker(Waker::noop());
+    // Arm the real service deadline before Tokio wakes the timer select.
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    tokio::time::advance(Duration::from_secs(10)).await;
+    for _ in 0..16 {
+        assert!(actor.as_mut().poll(&mut cx).is_pending());
+        if gr_timer_expirations(&metrics) > 0.5 {
+            break;
+        }
+    }
+    assert!(gr_timer_expirations(&metrics) > 0.5);
+    if !refresh_lag.is_zero() {
+        // The service opportunity observes refresh newly due on a closed
+        // page seam with no UPDATE queued yet.
+        tokio::time::advance(refresh_lag).await;
+        assert!(actor.as_mut().poll(&mut cx).is_pending());
+    }
+    tx.try_send(received(b, 2, vec![make_route(b_prefix, b)]))
+        .unwrap();
+    tx.try_send(received(c, 1, vec![make_route(c_prefix, c)]))
+        .unwrap();
+    tx.try_send(RibUpdate::EndOfRib {
+        peer: peer_v4(b),
+        session_id: 2,
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+    })
+    .unwrap();
+    let (reply, mut barrier) = oneshot::channel();
+    tx.try_send(RibUpdate::QueryLocRibCount { reply }).unwrap();
+    run_until(&mut actor, &mut barrier);
+    let history: Vec<_> = std::iter::from_fn(|| out.try_recv().ok())
+        .map(delivered)
+        .collect();
+    for p in [b_prefix, c_prefix] {
+        assert_eq!(
+            trace_of(&history, p),
+            ["withdraw", "announce"],
+            "expired route {p}"
+        );
+    }
+}
+
+/// Tied peers must not be collected/swept in one physical actor poll; a
+/// policy query unrelated to every expiring source can run between pages.
+#[tokio::test(start_paused = true)]
+async fn tied_gr_owners_share_no_full_sweep_or_policy_read_barrier() {
+    for count in [8_u8, 32] {
+        let (_tx, rx) = mpsc::channel(16);
+        let (read, queries) = mpsc::channel(16);
+        let metrics = BgpMetrics::new();
+        let mut manager = RibManager::new(rx, queries, None, None, metrics.clone());
+        let observer = Ipv4Addr::new(192, 0, 2, 254);
+        let mut out = connect_peer(&mut manager, observer, 1, false, false);
+        let mut sources = Vec::new();
+        for i in 1..=count {
+            let a = Ipv4Addr::new(10, 0, 0, i);
+            sources.push(connect_peer(&mut manager, a, 1, false, false));
+            let rows = if i == 1 { 4096 } else { 1 };
+            manager.handle_update(received(
+                a,
+                1,
+                (0..rows)
+                    .map(|row| {
+                        make_route(
+                            Ipv4Prefix::new(
+                                Ipv4Addr::from(0x0a80_0000 + (u32::from(i) << 12) + row),
+                                32,
+                            ),
+                            a,
+                        )
+                    })
+                    .collect(),
+            ));
+            drain_route_chunks(&mut manager);
+            manager.handle_update(restart(a, 1, 2, 60));
+        }
+        assert!(
+            manager
+                .gr_stale_deadlines
+                .first()
+                .is_some_and(|(_, p)| p == source())
+        );
+        while out.try_recv().is_ok() {}
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let mut actor = Box::pin(manager.run());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(actor.as_mut().poll(&mut cx).is_pending());
+        let (reply, mut result) = oneshot::channel();
+        read.try_send(RibUpdate::QueryInstalledExportChain {
+            peer: peer_v4(observer),
+            reply,
+        })
+        .unwrap();
+        tokio::time::advance(super::super::FLUSH_POLL_BUDGET).await;
+        let mut got_read = false;
+        let mut retired = 0;
+        let mut large_rows = 0;
+        for _ in 0..5000 {
+            assert!(actor.as_mut().poll(&mut cx).is_pending());
+            let mut small = 0;
+            while let Ok(update) = out.try_recv().map(delivered) {
+                for (prefix, _) in update.unicast_withdrawals() {
+                    let Prefix::V4(p) = prefix else {
+                        unreachable!()
+                    };
+                    if (u32::from(p.addr) - 0x0a80_0000) >> 12 == 1 {
+                        large_rows += 1;
+                    } else {
+                        small += 1;
+                    }
+                }
+            }
+            assert!(
+                small <= 1,
+                "{small} one-row expiries in one physical poll at K={count}"
+            );
+            retired += small;
+            if !got_read && let Ok(installed) = result.try_recv() {
+                assert!(installed.is_some());
+                assert!(
+                    large_rows < 4096 && retired == 0,
+                    "read waited behind tied source withdrawals"
+                );
+                got_read = true;
+            }
+            if retired == usize::from(count - 1) {
+                break;
+            }
+        }
+        assert_eq!(
+            (large_rows, retired, got_read),
+            (4096, usize::from(count - 1), true)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn promoted_offline_llgr_source_withdraws_each_retained_path_through_the_paged_owner() {
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let a = source();
+    let _a = connect_llgr_peer(&mut manager, SOURCE, 0);
+    let mut out = connect_llgr_peer(&mut manager, Ipv4Addr::new(192, 0, 2, 1), 1);
+    let keys: BTreeSet<_> = (0..2048)
+        .map(|n| Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0x0a80_0000 + n), 32)))
+        .collect();
+    let routes = keys
+        .iter()
+        .map(|key| {
+            let Prefix::V4(p) = key else { unreachable!() };
+            make_route(*p, SOURCE)
+        })
+        .collect();
+    manager.handle_update(received(SOURCE, 0, routes));
+    drain_route_chunks(&mut manager);
+    manager.handle_update(graceful_restart(10));
+    while out.try_recv().is_ok() {}
+
+    let gr = manager.gr_stale_deadlines[&a];
+    tokio::time::advance(gr.saturating_duration_since(tokio::time::Instant::now())).await;
+    manager.sweep_gr_stale(a);
+    let mut promoted = BTreeSet::new();
+    while let Ok(update) = out.try_recv().map(delivered) {
+        assert!(update.unicast_withdrawals().next().is_none());
+        for r in update.announce.iter() {
+            assert!(r.is_llgr_stale && promoted.insert(r.prefix));
+        }
+    }
+    assert_eq!(promoted, keys);
+    let llgr = manager.llgr_stale_deadlines[&(a, Afi::Ipv4, Safi::Unicast)];
+    tokio::time::advance(llgr.saturating_duration_since(tokio::time::Instant::now())).await;
+    manager.sweep_expired_llgr_stale(llgr);
+    assert!(manager.source_departure.is_some());
+    let mut retired = BTreeSet::new();
+    while manager.source_departure.is_some() {
+        manager.advance_source_departure();
+        while let Ok(update) = out.try_recv().map(delivered) {
+            assert!(update.announce.is_empty());
+            for &(p, path_id) in update.unicast_withdrawals() {
+                assert!(path_id == 0 && retired.insert(p));
+            }
+        }
+    }
+    assert_eq!(retired, keys);
+    assert!(manager.next_llgr_deadline().is_none());
+    assert_paced_fallbacks(&manager.metrics, &[]);
+}
+
 /// An advertise-if-absent definition over one exact condition prefix with a
 /// 5 s settle time.
 fn absent_if(name: &str, condition: Ipv4Prefix) -> crate::ConditionalAdvertisement {
