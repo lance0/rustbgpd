@@ -687,7 +687,11 @@ of excluded rules.
 
 The verdict pass costs O(rules × RS ASNs + named pairs), the copies cost
 O(tagged rows × RS ASNs), and each named member's private rows cost what its
-rules cover; those rows are rewritten one slice per probe stride. None of
+rules cover; those rows are rewritten one slice per probe stride, as is
+the plan of which rules name the member. Each rule's verdicts toward the
+targets it names come from one pass over its communities, and the rule
+index reserves its row bound before the walk, so it never rehashes inside
+a stride. None of
 these grows with members that no rule names. Member install still visits
 every announce-to-none key once per rs-control member to seed its count
 correction. The commit stride charges each member that visit, so a stride
