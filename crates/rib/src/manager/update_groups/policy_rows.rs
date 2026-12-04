@@ -16,6 +16,23 @@ pub(super) struct SingleBestDenials {
 }
 
 impl SingleBestDenials {
+    pub(super) fn extend_counter_rows(
+        &self,
+        peer: PeerId,
+        rows: &mut Vec<(Option<String>, rustbgpd_policy::PolicyAction, u64)>,
+    ) {
+        for (label, (total, by_source)) in &self.labels {
+            let count = total - by_source.get(&peer).copied().unwrap_or_default();
+            if count != 0 {
+                rows.push((
+                    label.as_deref().map(str::to_owned),
+                    rustbgpd_policy::PolicyAction::Deny,
+                    count,
+                ));
+            }
+        }
+    }
+
     pub(super) fn add(&mut self, source: PeerId, label: Option<PolicyLabel>) {
         let (total, sources) = self.labels.entry(label).or_default();
         *total += 1;

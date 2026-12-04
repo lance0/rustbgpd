@@ -280,6 +280,15 @@ leaving a Notification GR peer's routes retained. It removes the deprecated
 config key spellings and the v0.64 offline downgrade. It publishes no library
 crate and keeps wire 0.28.0, FSM 0.15.1 and RPKI 0.10.1. It ships on its
 per-change regression tests and main CI; no flagship receipt covers it.
+v0.85.0 (2026-12-04) is a minor release that sends large initial tables to
+new single-best and per-client-best update-group members in pages, pages
+large non-GR source departures and the old group's release after an
+export-policy reload, bounds queued route input across all sessions, admits
+small UPDATEs ahead of other sessions' queued session ends, and adds
+`bgp_rib_paced_fallback_total`. It fixes export-policy rollback and dataset
+reload cases that could leave a peer under the wrong policy. It publishes no
+library crate and keeps wire 0.28.0, FSM 0.15.1 and RPKI 0.10.1. It ships on
+its per-change regression tests and main CI; no flagship receipt covers it.
 Under the [release checklist](release-checklist.md#flagship-operating-proof), a
 qualifying 24-hour management-load soak on the selected candidate is what a
 flagship operating claim requires; a release may ship without one when this
@@ -318,8 +327,9 @@ remain visible without automatically blocking a release whose agreed gates pass.
   700-client × 400,400-route mixed run is now measured: shared cohort work cuts
   median completion p50 116.185x and median completion maximum 149.261x, while
   full-fleet delivery gaps regress 2.070x / 2.899x. The shared-cohort speedup
-  applies to permit-set-preserving (attribute-only) reloads — a policy that
-  filters even one route takes the authoritative fallback path. Member resync
+  applies to permit-set-preserving (attribute-only) reloads. A small,
+  unchanged set of single-best export denials can stay on that path; any other
+  denial takes the authoritative fallback. Member resync
   and the post-commit flush are now chunked (#935: commit/flush at most eight
   members per actor poll, dirty resync at most eight peers per tick); post-fix
   the reload `/readyz` peak at the 500-client × 1M shape fell from 1.6–2.4 s

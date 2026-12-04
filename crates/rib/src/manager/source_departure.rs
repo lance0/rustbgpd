@@ -6,6 +6,7 @@ use super::distribution::ReleaseDistribution;
 use super::helpers::{LOCAL_PEER, prefix_family, unicast_deferral_exempt};
 use super::initial_member_replay::PacedFallbackCause;
 use super::intake::{RouteInput, operation};
+use super::private_departure::PrivateTables;
 use super::{Afi, HashSet, Overtake, PeerId, Prefix, RibManager, RibUpdate, Safi};
 use crate::adj_rib_in::AdjRibIn;
 use crate::route::{FlowSpecKey, Route};
@@ -112,6 +113,11 @@ enum Page {
 
 pub(super) struct SourceDeparture {
     pub(super) source: PeerId,
+    private: PrivateTables,
+    // Outbound-only retirement has no deferred selection or rejection cleanup.
+    pub(super) private_only: bool,
+    // The source owned an Adj-RIB-In, so its completion is logged.
+    had_input: bool,
     peers: Vec<PeerId>,
     // Retain the identities independently of the consuming iterator. FIFO
     // lookahead can prove a new unicast message independent in O(message rows).
@@ -138,6 +144,29 @@ pub(super) struct SourceDeparture {
 }
 
 impl SourceDeparture {
+    fn private_only(source: PeerId, private: PrivateTables, had_input: bool) -> Self {
+        Self {
+            source,
+            private,
+            private_only: true,
+            had_input,
+            peers: Vec::new(),
+            affected: HashSet::new(),
+            detached: None,
+            retired_prefixes: Vec::new(),
+            best: HashSet::new(),
+            held: HashSet::new(),
+            unicast: Default::default(),
+            exporters: [Exporters::Private; 2],
+            flowspec: HashSet::new().into_iter(),
+            families: HashSet::new(),
+            page: None,
+            primary: PrimaryTurn::CheckFrom(0),
+            page_rows: 0,
+            progress: 0,
+        }
+    }
+
     pub(super) fn holds_family(&self, family: (Afi, Safi)) -> bool {
         self.families.contains(&family)
     }
@@ -211,6 +240,11 @@ impl SourceDeparture {
             return PrimaryHead::Fenced;
         }
         let rows = announced.len() + withdrawn.len();
+        // Nothing to conflict with: a job that only retires outbound tables
+        // or delivers `FlowSpec` rules owns no unicast key.
+        if self.affected.is_empty() && self.retired_prefixes.is_empty() && self.detached.is_none() {
+            return PrimaryHead::Independent(rows);
+        }
         let end = (offset + KEYS_PER_PAGE).min(rows);
         for index in offset..end {
             #[cfg(test)]
@@ -449,6 +483,9 @@ impl RibManager {
             peers,
             affected,
             detached,
+            private: PrivateTables::default(),
+            private_only: false,
+            had_input: true,
             retired_prefixes: Vec::new(),
             best,
             held,
@@ -560,6 +597,45 @@ impl RibManager {
         }
     }
 
+    pub(super) fn attach_private_departure(
+        &mut self,
+        source: PeerId,
+        mut tables: PrivateTables,
+        had_input: bool,
+    ) {
+        // A live job frees rows only after delivery. A table without entries
+        // owns only storage, so it adds a page only if that storage outlasts
+        // this poll's allowance.
+        let inline_entries = if self.source_departure.is_some() {
+            0
+        } else {
+            crate::loc_rib::REGISTRATION_PAGE_SIZE
+        };
+        if tables.visible_entries() <= inline_entries {
+            tables.retire_page(self);
+        }
+        if tables.is_empty() {
+            return;
+        }
+        if let Some(job) = self.source_departure.as_mut() {
+            job.private.append(tables).finish(self);
+        } else {
+            self.source_departure = Some(Box::new(SourceDeparture::private_only(
+                source, tables, had_input,
+            )));
+        }
+    }
+
+    pub(super) fn departure_private_page_due(&self) -> bool {
+        self.source_departure.as_ref().is_some_and(|work| {
+            !work.private.is_empty()
+                && work.detached.is_none()
+                && work.page.is_none()
+                && work.unicast.iter().all(Vec::is_empty)
+                && work.flowspec.len() == 0
+        })
+    }
+
     pub(super) fn advance_source_departure(&mut self) {
         if self.departure_input_page_due() {
             let started = std::time::Instant::now();
@@ -587,19 +663,42 @@ impl RibManager {
             page
         });
         let Some(mut page) = page else {
-            let source = work.source;
+            if !work.private.is_empty() {
+                let started = std::time::Instant::now();
+                let mut tables = std::mem::take(&mut work.private);
+                let retired = tables.retire_page(self);
+                self.metrics
+                    .observe_rib_actor_work("source_departure_private", started.elapsed());
+                let work = self.source_departure.as_mut().expect("active departure");
+                work.private = tables;
+                work.progress += retired;
+                if let PrimaryTurn::AfterBatch(offset) = work.primary {
+                    work.primary = PrimaryTurn::CheckFrom(offset);
+                }
+                return;
+            }
+            let (source, private_only, had_input) =
+                (work.source, work.private_only, work.had_input);
             self.source_departure = None;
             // The last admitted export can release the final strong reference
             // to a departed route's attributes. Use the same retirement owner
             // as synchronous teardown once the rejection proofs are consumed.
-            super::with_executor_handoff(|| {
-                self.with_replacement_readiness(|manager| {
-                    manager.prune_exact_export_rejections();
-                    manager.finish_peer_attribute_gc();
+            if private_only {
+                // A sweep during the job kept sets that only its detached
+                // rows still held. Leave them to the next deadline sweep.
+                self.arm_attr_gc();
+            } else {
+                super::with_executor_handoff(|| {
+                    self.with_replacement_readiness(|manager| {
+                        manager.prune_exact_export_rejections();
+                        manager.finish_peer_attribute_gc();
+                    });
                 });
-            });
+            }
             self.finish_source_departure_markers();
-            super::slice_timing::source_departure_finished(source);
+            if had_input {
+                super::slice_timing::source_departure_finished(source);
+            }
             return;
         };
         let done = match &mut page {

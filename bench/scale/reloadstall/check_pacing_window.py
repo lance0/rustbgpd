@@ -24,10 +24,14 @@ LEGACY_CAUSES = ("group_changed", "already_dirty", "scan_repair_limit", "cohort_
 PRE_RELEASE_SELECTION_JOBS = LEGACY_JOBS + (
     "clean_transition", "destination_prestage", "policy_inventory", "owed_rows")
 JOBS = PRE_RELEASE_SELECTION_JOBS + ("release_selection",)
-CAUSES = LEGACY_CAUSES + ("inventory_missing", "inventory_incomplete", "inventory_rejected",
-                         "dirty_proof_retired", "exact_export", "small_departure", "outbound_credit")
+PRE_RS_CONTROL_CAUSES = LEGACY_CAUSES + ("inventory_missing", "inventory_incomplete", "inventory_rejected",
+                                        "dirty_proof_retired", "exact_export", "small_departure",
+                                        "outbound_credit")
+CAUSES = PRE_RS_CONTROL_CAUSES + ("rs_control_changed",)
 LEGACY_FALLBACKS = {f"{job}/{cause}" for job in LEGACY_JOBS for cause in LEGACY_CAUSES}
-PRE_RELEASE_SELECTION_FALLBACKS = {f"{job}/{cause}" for job in PRE_RELEASE_SELECTION_JOBS for cause in CAUSES}
+PRE_RELEASE_SELECTION_FALLBACKS = {f"{job}/{cause}" for job in PRE_RELEASE_SELECTION_JOBS
+                                   for cause in PRE_RS_CONTROL_CAUSES}
+PRE_RS_CONTROL_FALLBACKS = {f"{job}/{cause}" for job in JOBS for cause in PRE_RS_CONTROL_CAUSES}
 LABELS = {"fallbacks": {f"{job}/{cause}" for job in JOBS for cause in CAUSES},
           "transitions": {"committed", "fallback_handoff", "fallback_cleanup_error"}}
 MATRIX = Path(__file__).resolve().parent.parent / "matrix" / "verify-provenance.py"
@@ -422,7 +426,8 @@ def counter_delta(row, key):
     require(isinstance(values, dict), f"wrong {key} label roster")
     labels = values.keys()
     require(labels == LABELS[key]
-            or (key == "fallbacks" and labels in (LEGACY_FALLBACKS, PRE_RELEASE_SELECTION_FALLBACKS)),
+            or (key == "fallbacks"
+                and labels in (LEGACY_FALLBACKS, PRE_RELEASE_SELECTION_FALLBACKS, PRE_RS_CONTROL_FALLBACKS)),
             f"wrong {key} label roster")
     for label in values:
         integer(values, label)
@@ -502,7 +507,8 @@ def grade_windows(on_windows, off_windows, samples, summary, peers, prefixes, st
                         f"{label}: invalid daemon memory at convergence")
                 row[label] = dict(start_us=start, end_us=end, completion_us=end-start, wire_rows=event["wire_rows"],
                                   rss_kib=event["rss_kib"], hwm_kib=event["hwm_kib"],
-                                  departure_input_pages=event.get("departure_input_pages"))
+                                  departure_input_pages=event.get("departure_input_pages"),
+                                  departure_private_pages=event.get("departure_private_pages"))
                 if phase in ("reload_b", "reload_a"):
                     reload = event["reload"]
                     require(integer(reload, "completed") == 1 and integer(reload, "refresh_replies") == integer(reload, "rib_eor_turns") == peers

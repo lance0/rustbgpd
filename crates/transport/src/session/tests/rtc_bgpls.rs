@@ -84,6 +84,8 @@ async fn oversized_bgpls_output_tears_down_session() {
     )
     .expect("oversize-for-peer fixture still fits BGP-LS NLRI length");
     session.send_route_update(OutboundRouteUpdate {
+        announce_rules: Arc::default(),
+        announce_rule_exclusion: None,
         credit: None,
         latch: None,
         shared_withdraw: SharedWithdrawals::default(),
@@ -556,6 +558,8 @@ async fn send_route_update_emits_rtc_reach_and_unreach() {
         path_id: 0,
     };
     session.send_route_update(OutboundRouteUpdate {
+        announce_rules: Arc::default(),
+        announce_rule_exclusion: None,
         credit: None,
         latch: None,
         shared_withdraw: SharedWithdrawals::default(),
@@ -622,6 +626,8 @@ async fn send_route_update_emits_rtc_reach_and_unreach() {
         "local default must be emitted with the session-local address, got {seen_next_hops:?}"
     );
     session.send_route_update(OutboundRouteUpdate {
+        announce_rules: Arc::default(),
+        announce_rule_exclusion: None,
         credit: None,
         latch: None,
         shared_withdraw: SharedWithdrawals::default(),

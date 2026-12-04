@@ -580,6 +580,14 @@ fn register_deferred_test_peer(
     assert!(!manager.outbound_peers.contains_key(&peer));
 }
 
+/// `families`, each with the same Add-Path send `limit`.
+fn add_path_limits(
+    families: impl IntoIterator<Item = (Afi, Safi)>,
+    limit: u32,
+) -> Vec<((Afi, Safi), u32)> {
+    families.into_iter().map(|family| (family, limit)).collect()
+}
+
 /// Sendable families for dual-stack test peers.
 fn dual_stack_sendable() -> Vec<(Afi, Safi)> {
     vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)]
@@ -1466,6 +1474,7 @@ fn route_chunk_and_its_coalesced_flush_are_observed_as_separate_work_units() {
             ("attribute_gc".to_owned(), 0),
             ("flowspec_validation".to_owned(), 0),
             ("source_departure_input".to_owned(), 0),
+            ("source_departure_private".to_owned(), 0),
         ]),
         "one announce batch is one chunk plus one drained-batch tail"
     );
@@ -1780,7 +1789,7 @@ async fn llgr_gate_peer_up(
         is_ebgp,
         route_reflector_client: !is_ebgp,
         orr_vantage: None,
-        add_path_send_families: add_path.map(|(family, _)| vec![family]).unwrap_or_default(),
+        add_path_send_families: add_path.into_iter().collect(),
         add_path_send_max: add_path.map_or(0, |(_, max)| max),
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: llgr_families,
@@ -1830,12 +1839,15 @@ mod flowspec_advertised;
 mod flowspec_departure_commit;
 mod gr_helper_stale_exempt;
 mod gr_llgr;
+pub(crate) mod grouped_move_work;
 mod hold_release_owed_drain;
+mod import_rollback_teardown;
 mod inbound_overtake;
 mod inbound_overtake_oracle;
 mod incremental_best;
 mod ingest_budget;
 mod ingest_readiness;
+mod initial_eor_limits;
 mod injection_lease;
 mod join_cohort;
 mod labeled;
@@ -1854,6 +1866,7 @@ mod orr;
 mod outbound_commit_accounting;
 mod outbound_credit;
 mod outbound_limit_install;
+mod outbound_limit_policy_transition;
 mod outbound_owing;
 mod outbound_prefix_limits;
 mod outbound_resync_state;

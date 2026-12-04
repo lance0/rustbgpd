@@ -1122,7 +1122,11 @@ impl Harness {
                 is_ebgp: false,
                 route_reflector_client: true,
                 orr_vantage: None,
-                add_path_send_families: if add_path { config.unicast() } else { vec![] },
+                add_path_send_families: if add_path {
+                    add_path_limits(config.unicast(), config.add_path)
+                } else {
+                    vec![]
+                },
                 add_path_send_max: config.add_path,
                 negotiated_orf_recv: if config.orf {
                     vec![(Afi::Ipv4, Safi::Unicast)]
@@ -1277,6 +1281,7 @@ impl Harness {
                 for arm in &mut self.arms {
                     let reply = arm.reply();
                     arm.send(RibUpdate::ReplacePeerExportPolicy {
+                        expected_registration: None,
                         peer: peer_id(peer),
                         export_policy: policy(variant),
                         reply,

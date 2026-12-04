@@ -351,9 +351,9 @@ impl Fleet {
 }
 
 // Boundaries are sampled synchronously. A delayed scrape never shortens the measured wire window.
-type Counters = BTreeMap<String, u64>;
+pub(super) type Counters = BTreeMap<String, u64>;
 
-fn read_counters(body: &str, family: &str) -> Result<Counters, String> {
+pub(super) fn read_counters(body: &str, family: &str) -> Result<Counters, String> {
     let mut values = Counters::new();
     for line in body.lines().filter_map(|line| line.strip_prefix(family)) {
         let Some((labels, value)) = line.strip_prefix('{').and_then(|s| s.split_once("} ")) else {
@@ -416,7 +416,8 @@ struct Snapshot {
     sighup: [u64; 5],
     fallbacks: Counters,
     transitions: Counters,
-    departure_pages: Option<u64>,
+    /// Source input pages, then detached private-table pages.
+    departure_pages: [Option<u64>; 2],
     groups: Option<Vec<i64>>,
 }
 
@@ -432,14 +433,20 @@ fn parse_counters(body: &str, group_peers: Option<u32>) -> Result<Snapshot, Stri
         sighup: reload_outcomes(body)?,
         fallbacks: read_counters(body, "bgp_rib_paced_fallback_total")?,
         transitions: read_counters(body, "bgp_rib_policy_transition_total")?,
-        departure_pages: optional_metric_value(
-            body,
-            r#"bgp_rib_actor_work_duration_seconds_count{work_unit="source_departure_input"}"#,
-        )?,
+        departure_pages: [
+            optional_metric_value(
+                body,
+                r#"bgp_rib_actor_work_duration_seconds_count{work_unit="source_departure_input"}"#,
+            )?,
+            optional_metric_value(
+                body,
+                r#"bgp_rib_actor_work_duration_seconds_count{work_unit="source_departure_private"}"#,
+            )?,
+        ],
     })
 }
 
-fn delta(before: &Counters, after: &Counters) -> Result<String, String> {
+pub(super) fn delta(before: &Counters, after: &Counters) -> Result<String, String> {
     if before.keys().ne(after.keys()) {
         return Err("metric series changed within window".into());
     }
@@ -449,6 +456,18 @@ fn delta(before: &Counters, after: &Counters) -> Result<String, String> {
         values.push(format!("{label:?}:{change}"));
     }
     Ok(format!("{{{}}}", values.join(",")))
+}
+
+/// Pages counted within a window, or `null` for a daemon without the series.
+fn page_delta(before: Option<u64>, after: Option<u64>) -> Result<String, String> {
+    match (before, after) {
+        (None, None) => Ok("null".to_owned()),
+        (Some(a), Some(b)) => Ok(b
+            .checked_sub(a)
+            .ok_or("departure page counter decreased")?
+            .to_string()),
+        _ => Err("departure page series changed within window".into()),
+    }
 }
 
 struct Window {
@@ -491,14 +510,9 @@ impl Window {
         let after = counters(self.metrics, None).await?;
         let fallbacks = delta(&self.before.fallbacks, &after.fallbacks)?;
         let transitions = delta(&self.before.transitions, &after.transitions)?;
-        let pages = match (self.before.departure_pages, after.departure_pages) {
-            (None, None) => "null".to_owned(),
-            (Some(a), Some(b)) => b
-                .checked_sub(a)
-                .ok_or("departure page counter decreased")?
-                .to_string(),
-            _ => return Err("departure page series changed within window".into()),
-        };
+        let [input, private] = self.before.departure_pages;
+        let input_pages = page_delta(input, after.departure_pages[0])?;
+        let private_pages = page_delta(private, after.departure_pages[1])?;
         if observed != expected || end < self.start {
             return Err(format!(
                 "{} inventory {observed}/{expected}, boundary {}",
@@ -519,7 +533,7 @@ impl Window {
         let hwm = kib("VmHWM:")?;
         let (first, count, rows) = sources;
         println!(
-            "pacing_window {{\"phase\":\"{}\",\"start_us\":{},\"end_us\":{end},\"source_first\":{first},\"source_count\":{count},\"source_rows\":{rows},\"receivers\":{receivers},\"expected_rows\":{expected},\"wire_rows\":{observed},\"rss_kib\":{rss},\"hwm_kib\":{hwm},\"exact\":true,\"departure_input_pages\":{pages},\"fallbacks\":{fallbacks},\"transitions\":{transitions}}}",
+            "pacing_window {{\"phase\":\"{}\",\"start_us\":{},\"end_us\":{end},\"source_first\":{first},\"source_count\":{count},\"source_rows\":{rows},\"receivers\":{receivers},\"expected_rows\":{expected},\"wire_rows\":{observed},\"rss_kib\":{rss},\"hwm_kib\":{hwm},\"exact\":true,\"departure_input_pages\":{input_pages},\"departure_private_pages\":{private_pages},\"fallbacks\":{fallbacks},\"transitions\":{transitions}}}",
             self.name, self.start
         );
         update_wait::set_phase(ctx, "between");
@@ -1129,6 +1143,16 @@ mod tests {
         assert!(group_roster(&complete.replace(&row(3, 0), &row(4, 0)), 2).is_err());
         assert!(group_roster(&complete.replace(&row(3, 0), &row(1, 0)), 2).is_err());
         assert!(group_roster(&complete.replace("-1", "-2"), 2).is_err());
+    }
+
+    #[test]
+    fn page_delta_requires_the_same_monotonic_series() {
+        assert_eq!(page_delta(None, None).unwrap(), "null");
+        assert_eq!(page_delta(Some(3), Some(3)).unwrap(), "0");
+        assert_eq!(page_delta(Some(3), Some(7)).unwrap(), "4");
+        for (before, after) in [(Some(3), Some(2)), (None, Some(1)), (Some(1), None)] {
+            assert!(page_delta(before, after).is_err());
+        }
     }
 
     #[test]

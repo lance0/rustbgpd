@@ -110,6 +110,8 @@ enum Drive {
     /// As `ForwardWalk`, with the target carrying export retry intent: its
     /// RIB step is the per-peer command.
     ForwardRetryWalk,
+    /// Forward owner rolling back a changed import after the source has exited.
+    EndedImport,
     /// One target moving the RFC 8212 import verdict (preflight qualifies it).
     Rfc8212Transition {
         established: bool,
@@ -627,6 +629,22 @@ const WAIT_SITES: &[WaitSite] = &[
         },
         completion: Completion::ExportRestored,
     },
+    // The forward owner admits live reads through compensation. OLD was
+    // adopted before the read; it is the original producer's receipt, not
+    // a read of this manager, that can discharge the import obligation.
+    WaitSite {
+        site: "policy.rs::finish_ended_import",
+        awaits: "the exited source's ordered ConfirmImportRollbackTeardown reply",
+        drive: Drive::EndedImport,
+        rib: RibHold::Reply(|update| {
+            matches!(update, RibUpdate::ConfirmImportRollbackTeardown { .. })
+        }),
+        session: answer_all,
+        additional_entry: None,
+        window: HELD_FOREVER,
+        contract: Contract::Served,
+        completion: Completion::Finished,
+    },
     // Deliberately served together with the rollback enqueue row above.
     WaitSite {
         site: "policy.rs::restore_resolved_policies",
@@ -1132,6 +1150,7 @@ fn answer_rib(
             ..
         } => {
             let _ = reply.send(Ok(rustbgpd_rib::PacedApplyOutcome {
+                restored_sessions: Vec::new(),
                 pending: Vec::new(),
                 skipped: Vec::new(),
                 applied: replacements.len(),
@@ -1152,6 +1171,7 @@ fn answer_rib(
                 .iter()
                 .rev()
                 .map(|replacement| PeerExportPolicyRestoreReceipt::Restored {
+                    original_matched: false,
                     peer: replacement.peer,
                 })
                 .collect()));
@@ -1561,6 +1581,7 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
             false,
         ),
         Drive::CatalogPolicyRefresh
+        | Drive::EndedImport
         | Drive::HonorGracefulShutdown
         | Drive::HonorBlackhole
         | Drive::CompensatingReplay
@@ -1599,17 +1620,21 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
             .await
             .map(drop)
             .map_err(|failure| failure.message),
+        Drive::EndedImport => {
+            super::dynamic_retention::ended_import::drive_wait_site(manager).await;
+            Ok(())
+        }
         Drive::ApiPolicyImpact => manager
             .apply_policy_impact_snapshot(targets, Vec::new())
             .await
             .map(drop)
             .map_err(|error| error.to_string()),
         Drive::HonorGracefulShutdown => manager
-            .set_honor_graceful_shutdown(true)
+            .set_honor_graceful_shutdown(true, None)
             .await
             .map_err(|error| error.to_string()),
         Drive::HonorBlackhole => manager
-            .set_honor_blackhole(true)
+            .set_honor_blackhole(true, None)
             .await
             .map_err(|error| error.to_string()),
         Drive::CatalogPolicyRefresh => {
@@ -1717,7 +1742,7 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
         Drive::RetainedStaleCapacity => manager.query_peer_retained_stale(
             &key(peers[0]), None, OperatorReadAdmission::Served).await.map(drop).map_err(|e| e.to_string()),
         Drive::ExportReplacementCapacity => manager.replace_peer_export_policy_in_rib(
-            &key(peers[0]), Some(deny_policy_chain()), None, OperatorReadAdmission::Served).await.map_err(|e| e.to_string()),
+            manager.rib_peer_of(&key(peers[0])), Some(deny_policy_chain()), None, None, OperatorReadAdmission::Served).await.map_err(|e| e.to_string()),
         Drive::DatasetExportCapacity { failed_restore } => manager.reevaluate_dataset_exports(
             peers.iter().copied().map(key).collect(), if failed_restore { OperatorReadAdmission::Fenced {
                 reason: "an earlier failed restoration retains its fence while awaiting capacity",
@@ -2102,6 +2127,7 @@ async fn run(row: &WaitSite) {
         Drive::ForwardCohort { .. }
         | Drive::ForwardWalk { .. }
         | Drive::ForwardRetryWalk
+        | Drive::EndedImport
         | Drive::ApiPolicyImpact
         | Drive::CatalogPolicyRefresh
         | Drive::HonorGracefulShutdown
@@ -2193,24 +2219,33 @@ async fn run(row: &WaitSite) {
         })
         .await
         .unwrap();
-    let expected = if matches!(
-        row.drive,
-        Drive::DatasetGeneration { .. } | Drive::CompensatingReplay
-    ) {
-        3
-    } else {
-        2
+    let expected = match row.drive {
+        Drive::DatasetGeneration { .. } | Drive::CompensatingReplay => 3,
+        Drive::EndedImport => 4,
+        _ => 2,
     };
     // Import statistics read the published roster at every site, served or
     // fenced: they never wait for the parked owner (ADR-0136).
     let rows = tokio::time::timeout(HALF_QUERY, roster_import_rows(&import_roster))
         .await
         .unwrap_or_else(|_| panic!("{site}: import stats waited for the parked owner"));
-    // A session whose drive installed no import chain adds no row.
-    assert!(
-        matches!(rows, Ok(ref rows) if !rows.is_empty() && rows.len() <= expected),
-        "{site}: {rows:?}"
-    );
+    if matches!(row.drive, Drive::EndedImport) {
+        // The held producer really exited. Its roster read must fail promptly,
+        // not return fabricated counters or wait for the manager to replay its exit.
+        assert!(
+            matches!(
+                rows,
+                Err(rustbgpd_transport::handle::ImportPolicyStatsError::SessionGone)
+            ),
+            "{site}: {rows:?}"
+        );
+    } else {
+        // A session whose drive installed no import chain adds no row.
+        assert!(
+            matches!(&rows, Ok(rows) if !rows.is_empty() && rows.len() <= expected),
+            "{site}: {rows:?}"
+        );
+    }
     let read_deadline = tokio::time::Instant::now() + row.window;
     let mut infos = list_peers(&operator_tx).await;
     let mut known = has_peer_address(&operator_tx, first).await;
@@ -3406,8 +3441,9 @@ async fn expired_capacity_wait_finishes_its_admitted_read_without_late_dispatch(
                     .map_err(|error| error.to_string()),
                 CapacityStep::ExportReplacement => manager
                     .replace_peer_export_policy_in_rib(
-                        &target,
+                        manager.rib_peer_of(&target),
                         Some(deny_policy_chain()),
+                        None,
                         Some(&mut walk),
                         reads,
                     )
@@ -3467,6 +3503,186 @@ async fn expired_capacity_wait_finishes_its_admitted_read_without_late_dispatch(
     }
 }
 
+async fn registered_retry_rib(
+    manager: &PeerManager,
+    addr: IpAddr,
+) -> (
+    mpsc::Sender<RibUpdate>,
+    mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (actual, inbox) = mpsc::channel(8);
+    let actor = tokio::spawn(
+        rustbgpd_rib::RibManager::new(
+            inbox,
+            mpsc::channel(1).1,
+            None,
+            None,
+            manager.metrics.clone(),
+        )
+        .run(),
+    );
+    let client = super::policy_apply::register_rib_session(&actual, manager, addr, None).await;
+    (actual, client, actor)
+}
+
+/// The single RIB command is already admitted when `GetPeerState` holds the
+/// manager. Only a guarded OLD retry observed before its deadline earns credit;
+/// even the rejected rows leave its real install intact.
+#[tokio::test(start_paused = true)]
+async fn original_export_credit_uses_its_deadline_after_admission() {
+    assert_export_receipt_deadline(DeadlineExport::Original).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn fresh_export_install_and_typed_absence_require_timely_receipts() {
+    assert_export_receipt_deadline(DeadlineExport::Registered).await;
+    assert_export_receipt_deadline(DeadlineExport::Absent).await;
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DeadlineExport {
+    Original,
+    Registered,
+    Absent,
+}
+
+async fn remove_registered_writer(
+    manager: &PeerManager,
+    addr: IpAddr,
+    actual: &mpsc::Sender<RibUpdate>,
+) {
+    let member = &manager.peers[&key(addr)];
+    member
+        .handle()
+        .rib_registration_state()
+        .send_test_lifecycle(
+            actual,
+            RibUpdate::PeerDown {
+                peer: manager.rib_peer_of(&key(addr)),
+                session_id: member.session_id(),
+            },
+        )
+        .await
+        .unwrap();
+}
+
+async fn assert_deadline_install(actual: &mpsc::Sender<RibUpdate>, peer: PeerId, absent: bool) {
+    let (reply, installed) = oneshot::channel();
+    actual
+        .send(RibUpdate::QueryInstalledExportChain { peer, reply })
+        .await
+        .unwrap();
+    assert_eq!(
+        installed
+            .await
+            .unwrap()
+            .and_then(|installed| installed.chain),
+        (!absent).then(|| deny_policy_chain().compiled_shared())
+    );
+}
+
+async fn advance_to_millis(start: tokio::time::Instant, ms: u64) {
+    tokio::time::advance(
+        (start + Duration::from_millis(ms)).saturating_duration_since(tokio::time::Instant::now()),
+    )
+    .await;
+}
+
+async fn assert_export_receipt_deadline(kind: DeadlineExport) {
+    // Milliseconds after the operator read begins, 50 ms before expiry.
+    for (reply_at, resume_at, timely) in [
+        (Some(40), 40, true),
+        (Some(50), 50, false),
+        (Some(51), 51, false),
+        (Some(40), 51, false),
+        (None, 51, false),
+    ] {
+        let (mut manager, _) = rfc8212_status_manager();
+        let addr = "10.39.3.5".parse::<IpAddr>().unwrap();
+        let gate = Gate::new();
+        let (handle, _) = spawn_session(addr, true, gate.clone(), hold_first_state, false);
+        insert_test_managed_peer(&mut manager, addr, handle, false);
+        let (actual, _client, actor) = registered_retry_rib(&manager, addr).await;
+        let member = &manager.peers[&key(addr)];
+        let peer = manager.rib_peer_of(&key(addr));
+        let original = member
+            .handle()
+            .capture_export_registration(peer, member.session_id())
+            .unwrap();
+        let absent = matches!(kind, DeadlineExport::Absent);
+        if absent {
+            remove_registered_writer(&manager, addr, &actual).await;
+        }
+        let (send, mut received) = mpsc::channel(1);
+        manager.rib_tx = send;
+        let (operator, reads) = mpsc::channel(1);
+        manager = manager.with_operator_queries(reads);
+        let start = tokio::time::Instant::now();
+        let operation = tokio::spawn(async move {
+            let mut walk = super::super::policy::LazyRibBudget::default();
+            manager
+                .replace_peer_export_policy_in_rib(
+                    peer,
+                    Some(deny_policy_chain()),
+                    matches!(kind, DeadlineExport::Original).then_some(&original),
+                    Some(&mut walk),
+                    OperatorReadAdmission::Served,
+                )
+                .await
+        });
+        let mut command = received.recv().await.unwrap();
+        let RibUpdate::ReplacePeerExportPolicy { reply, .. } = &mut command else {
+            panic!("replacement not admitted")
+        };
+        let (real, applied) = oneshot::channel();
+        let mut caller = Some(std::mem::replace(reply, real));
+        let read_at = start + RIB_BATCH_REPLY_TIMEOUT - Duration::from_millis(50);
+        tokio::time::sleep_until(read_at).await;
+        let (reply, row) = oneshot::channel();
+        operator
+            .send(
+                PeerManagerOperatorQuery::GetPeerState {
+                    peer: key(addr),
+                    reply,
+                }
+                .into(),
+            )
+            .await
+            .unwrap();
+        gate.held().await;
+        if let Some(ms) = reply_at {
+            advance_to_millis(read_at, ms).await;
+        }
+        actual.send(command).await.unwrap();
+        let receipt = applied.await.unwrap();
+        assert_eq!(
+            matches!(receipt, Err(rustbgpd_rib::RibCommandError::NotFound(_))),
+            absent
+        );
+        if reply_at.is_some() {
+            caller.take().unwrap().send(receipt).unwrap();
+        }
+        advance_to_millis(read_at, resume_at).await;
+        assert!(
+            !operation.is_finished(),
+            "admitted GetPeerState must finish"
+        );
+        gate.release();
+        assert!(!row.await.unwrap().unwrap().stale);
+        let result = operation.await.unwrap();
+        match (timely, absent, result) {
+            (true, true, Err(rustbgpd_rib::RibCommandError::NotFound(_)))
+            | (true, false, Ok(())) => {}
+            (false, _, Err(error)) => assert!(error.to_string().contains("budget"), "{error}"),
+            (_, _, result) => panic!("{kind:?} {reply_at:?}/{resume_at}: {result:?}"),
+        }
+        drop(caller);
+        assert_deadline_install(&actual, peer, absent).await;
+        actor.abort();
+    }
+}
+
 /// The single-peer export replacement runs only inside an owned hot update,
 /// whose settlement owner bounds it, and a miss there fences. So with no
 /// walk budget it waits for capacity past `RIB_REPLY_TIMEOUT` rather than
@@ -3490,8 +3706,9 @@ async fn inline_capacity_wait_outlives_rib_reply_timeout_and_then_dispatches() {
     let transaction = tokio::spawn(async move {
         let result = manager
             .replace_peer_export_policy_in_rib(
-                &key(peer),
+                manager.rib_peer_of(&key(peer)),
                 Some(deny_policy_chain()),
+                None,
                 None,
                 OperatorReadAdmission::Served,
             )

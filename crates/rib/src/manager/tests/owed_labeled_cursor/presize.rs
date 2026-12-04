@@ -117,7 +117,11 @@ fn receiver_behind(
         is_ebgp: false,
         route_reflector_client: true,
         orr_vantage: None,
-        add_path_send_families: if add_path == 0 { vec![] } else { vec![L4] },
+        add_path_send_families: if add_path == 0 {
+            vec![]
+        } else {
+            add_path_limits([L4], add_path)
+        },
         add_path_send_max: add_path,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: Vec::new(),
@@ -411,8 +415,7 @@ fn accepted_labeled_prefixes_denied_after_a_default_step_fit() {
 /// one default step (about 205 rows) the peer manager publishes a swap to
 /// one in fifty, and 8 steps run before the RIB receives the
 /// re-evaluation. A receiver whose export policy reads a dataset makes no
-/// estimate, so the table fits the control. Red when it estimates: the
-/// sample mixes both contents' rows.
+/// estimate. Red when it estimates: the sample mixes both contents' rows.
 #[test]
 fn a_labeled_dataset_swap_published_before_its_re_evaluation_fits() {
     use rustbgpd_policy::datasets::{DatasetHandle, DatasetKind};
@@ -454,10 +457,8 @@ fn a_labeled_dataset_swap_published_before_its_re_evaluation_fits() {
             manager.adj_rib_out_commit_stats.walk_presizes,
         )
     };
-    let ((head, presizes), (control, _)) = with_control(shape);
-    assert_eq!(
-        presizes, 0,
-        "no estimate (capacities {head:?}, control {control:?})"
-    );
-    assert_within_control_spread(&head, &control, "dataset swap before its re-evaluation");
+    // With no estimate a presize-off control runs the same code, so its
+    // capacities could differ only through key order (hash-seeded in places).
+    let (head, presizes) = shape();
+    assert_eq!(presizes, 0, "no estimate (capacities {head:?})");
 }

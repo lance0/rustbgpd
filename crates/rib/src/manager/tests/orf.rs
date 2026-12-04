@@ -1007,7 +1007,11 @@ fn check_dirty_initial_refresh(add_path: bool) {
         is_ebgp: true,
         route_reflector_client: false,
         orr_vantage: None,
-        add_path_send_families: if add_path { vec![family] } else { vec![] },
+        add_path_send_families: if add_path {
+            add_path_limits([family], 1)
+        } else {
+            vec![]
+        },
         add_path_send_max: u32::from(add_path),
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
@@ -1329,7 +1333,7 @@ fn register_orf_session(
         add_path_send_families: if add_path_max == 0 {
             vec![]
         } else {
-            ipv4_sendable()
+            add_path_limits(ipv4_sendable(), add_path_max)
         },
         add_path_send_max: add_path_max,
         negotiated_orf_recv: dual_stack_sendable(),
@@ -1788,7 +1792,7 @@ fn explain_best_path_orf_case(afi: Afi, denied: Prefix, permitted: Prefix) {
         orr_vantage: None,
         per_client_best: false,
         interpret_rfc1997: true,
-        add_path_send_families: dual_stack_sendable(),
+        add_path_send_families: add_path_limits(dual_stack_sendable(), 4),
         add_path_send_max: 4,
         negotiated_orf_recv: vec![(afi, Safi::Unicast)],
         negotiated_llgr_families: vec![],

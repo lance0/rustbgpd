@@ -39,6 +39,15 @@ pub struct ExportRoster {
     global: Option<Arc<PolicyHitCounters>>,
 }
 
+#[cfg(test)]
+impl Drop for ExportRoster {
+    fn drop(&mut self) {
+        let _phase = crate::manager::grouped_move_work::enter("roster retirement");
+        crate::manager::grouped_move_work::count("rows released", self.peers.len());
+        crate::manager::grouped_move_work::count("vector capacity released", self.peers.capacity());
+    }
+}
+
 impl ExportRoster {
     /// Publication sequence number; 0 is the empty roster before the first
     /// publication.
@@ -111,7 +120,14 @@ impl ExportRosterPublisher {
         mut peers: Vec<ExportRosterPeer>,
         global: Option<Arc<PolicyHitCounters>>,
     ) {
+        #[cfg(test)]
+        let _phase = crate::manager::grouped_move_work::enter("roster publication");
+        #[cfg(test)]
+        let mut peers =
+            crate::manager::grouped_move_work::CountedRoster(std::mem::take(&mut peers));
         peers.sort_unstable_by_key(|(address, _)| *address);
+        #[cfg(test)]
+        let peers = peers.0;
         self.version += 1;
         self.cell.roster.store(Arc::new(ExportRoster {
             version: self.version,

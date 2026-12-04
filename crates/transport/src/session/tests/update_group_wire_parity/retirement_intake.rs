@@ -91,6 +91,7 @@ async fn stage_commit(
     let peers = [A, B].map(PeerId::from_ipv4);
     let (reply, prepared) = oneshot::channel();
     run.send(RibUpdate::PrepareExportPolicyDestination {
+        preparation: None,
         peer: peers[0],
         export_policy: Some(policy(NEW, false)),
         reply,
@@ -101,8 +102,10 @@ async fn stage_commit(
     let (reply, committed) = oneshot::channel();
     run.rib_tx
         .try_send(RibUpdate::ReplacePeerExportPolicies {
+            preparation: None,
             replacements: peers
                 .map(|peer| PeerExportPolicyReplacement {
+                    original_registration: None,
                     peer,
                     export_policy: Some(policy(NEW, false)),
                 })
@@ -127,6 +130,7 @@ async fn exercise(overlap: bool, restore: bool) -> BTreeMap<Ipv4Addr, WireTrace>
     let (reply, mut pending) = oneshot::channel();
     run.rib_tx
         .try_send(RibUpdate::PrepareExportPolicyDestination {
+            preparation: None,
             peer: peers[0],
             export_policy: Some(policy(OLD, false)),
             reply,
@@ -148,6 +152,7 @@ async fn exercise(overlap: bool, restore: bool) -> BTreeMap<Ipv4Addr, WireTrace>
         run.settle().await;
     }
     let replacements = vec![PeerExportPolicyReplacement {
+        original_registration: None,
         peer: peers[0],
         export_policy: Some(policy(NEW, true)),
     }];
@@ -283,6 +288,7 @@ async fn chunk_intake_trace(overlap: bool) -> BTreeMap<Ipv4Addr, WireTrace> {
     run.rib_tx
         .try_send(RibUpdate::ApplyPacedExportPolicies {
             replacements: vec![PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: PeerId::from_ipv4(A),
                 export_policy: Some(policy(NEW, true)),
             }],

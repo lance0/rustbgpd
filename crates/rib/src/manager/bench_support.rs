@@ -434,6 +434,13 @@ impl RetirementReadiness {
         self.entered
     }
 
+    /// The actor held the receiver between pages. Only this page's admissions
+    /// and callback intervals belong to the resumed cleanup owner.
+    pub(in crate::manager) fn resume(&mut self, now: tokio::time::Instant) {
+        self.entered = now;
+        self.last_callback = now;
+    }
+
     pub(in crate::manager) fn checkpoint(
         &mut self,
         now: tokio::time::Instant,
@@ -2583,7 +2590,7 @@ impl RibManager {
                 orr_vantage: None,
                 per_client_best: false,
                 interpret_rfc1997: true,
-                add_path_send_families: vec![(Afi::Ipv4, Safi::Unicast)],
+                add_path_send_families: vec![((Afi::Ipv4, Safi::Unicast), send_max)],
                 add_path_send_max: send_max,
                 negotiated_orf_recv: Vec::new(),
                 negotiated_llgr_families: Vec::new(),
@@ -3427,6 +3434,7 @@ impl RibManager {
         self.policy_transition_stats = super::PolicyTransitionStats::default();
         let replacements = (0..n_peers)
             .map(|index| PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: Self::bench_peer_address(index),
                 export_policy: Some(export_policy.clone()),
             })

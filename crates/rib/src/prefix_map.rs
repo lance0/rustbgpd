@@ -121,25 +121,49 @@ impl<V> FamilyPrefixMap<V> {
         checkpoint: &mut C,
         mut retire: impl FnMut(V, &mut C),
     ) {
-        loop {
-            let mut prefixes = [None; 32];
-            for (slot, (prefix, _)) in prefixes.iter_mut().zip(self.iter_from(None)) {
-                *slot = Some(prefix);
-                checkpoint.checkpoint(RetirementProgress::Progress);
+        while self.retire_prefix_batch(usize::MAX, checkpoint, &mut retire) != 0 {}
+    }
+
+    /// Remove at most the caller's remaining prefix entries, pruning each branch.
+    pub(crate) fn retire_page(
+        &mut self,
+        budget: &mut usize,
+        checkpoint: &mut impl RetirementCheckpoint,
+    ) -> bool {
+        while *budget > 0 {
+            let removed =
+                self.retire_prefix_batch(*budget, checkpoint, &mut |value, _| drop(value));
+            if removed == 0 {
+                return true;
             }
-            if prefixes[0].is_none() {
-                break;
-            }
-            for prefix in prefixes.into_iter().flatten() {
-                checkpoint.checkpoint(RetirementProgress::Progress);
-                let retired = self.remove(&prefix);
-                debug_assert!(retired.is_some(), "iterated prefix must still be present");
-                if let Some(value) = retired {
-                    retire(value, checkpoint);
-                }
-                checkpoint.checkpoint(RetirementProgress::Progress);
-            }
+            *budget -= removed;
         }
+        self.v4.is_empty() && self.v6.is_empty()
+    }
+
+    fn retire_prefix_batch<C: RetirementCheckpoint>(
+        &mut self,
+        limit: usize,
+        checkpoint: &mut C,
+        retire: &mut impl FnMut(V, &mut C),
+    ) -> usize {
+        let mut prefixes = [None; 32];
+        let mut count = 0;
+        for (slot, (prefix, _)) in prefixes.iter_mut().take(limit).zip(self.iter_from(None)) {
+            *slot = Some(prefix);
+            count += 1;
+            checkpoint.checkpoint(RetirementProgress::Progress);
+        }
+        for prefix in prefixes.into_iter().flatten() {
+            checkpoint.checkpoint(RetirementProgress::Progress);
+            let retired = self.remove(&prefix);
+            debug_assert!(retired.is_some(), "iterated prefix must still be present");
+            if let Some(value) = retired {
+                retire(value, checkpoint);
+            }
+            checkpoint.checkpoint(RetirementProgress::Progress);
+        }
+        count
     }
 
     /// Retire every prefix, then release the empty trie roots.

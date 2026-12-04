@@ -912,7 +912,11 @@ impl LocRib {
 
     /// Iterate over all best routes.
     pub fn iter(&self) -> impl Iterator<Item = &Route> {
-        self.routes.values().map(|(route, _)| route)
+        self.routes.values().map(|(route, _)| {
+            #[cfg(test)]
+            crate::manager::grouped_move_work::count("best route iter visits", 1);
+            route
+        })
     }
 
     /// Every prefix with a unicast best route, each exactly once (the
@@ -1087,6 +1091,8 @@ impl LocRib {
     /// Look up the best route for a prefix.
     #[must_use]
     pub fn get(&self, prefix: &Prefix) -> Option<&Route> {
+        #[cfg(test)]
+        crate::manager::grouped_move_work::count("best route lookups", 1);
         self.routes.get(prefix).map(|(route, _)| route)
     }
 

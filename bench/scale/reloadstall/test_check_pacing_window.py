@@ -379,7 +379,8 @@ class PairedCells(unittest.TestCase):
 
     def test_archived_complete_fallback_roster(self):
         for roster, size, extra in ((checker.LEGACY_FALLBACKS, 232, "clean_transition/lag"),
-                                    (checker.PRE_RELEASE_SELECTION_FALLBACKS, 432, "release_selection/lag")):
+                                    (checker.PRE_RELEASE_SELECTION_FALLBACKS, 432, "release_selection/lag"),
+                                    (checker.PRE_RS_CONTROL_FALLBACKS, 468, "clean_transition/rs_control_changed")):
             with self.subTest(size=size):
                 old = dict.fromkeys(roster, 0)
                 self.assertEqual(len(old), size)
@@ -397,7 +398,7 @@ class PairedCells(unittest.TestCase):
                     checker.counter_delta({"fallbacks": old}, "fallbacks")
 
     def test_rejects_extra_fallback_series_on_both_legs(self):
-        self.assertEqual(len(checker.LABELS["fallbacks"]), 468)
+        self.assertEqual(len(checker.LABELS["fallbacks"]), 481)
         for jobs in (checker.JOBS[:1], checker.JOBS):
             with self.subTest(jobs=jobs):
                 windows = copy.deepcopy(self.windows)
@@ -626,6 +627,19 @@ class PairedCells(unittest.TestCase):
                                  (verdict, verdict, "PASS"))
                 self.assertEqual(row["on"]["departure_input_pages"], None if on_pages == "missing" else on_pages)
                 self.assertEqual(row["off"]["departure_input_pages"], off_pages)
+
+    def test_private_departure_pages_are_reported_without_gating(self):
+        for pages in (5, 0, None, "missing"):
+            with self.subTest(pages=pages):
+                self.windows[-1].pop("departure_private_pages", None)
+                if pages != "missing":
+                    self.windows[-1]["departure_private_pages"] = pages
+                self.write(self.on, True)
+                result = self.result()
+                row = result["windows"]["departure"]
+                self.assertEqual((result["verdict"], row["path_verdict"]), ("PASS", "PASS"))
+                self.assertEqual(row["on"]["departure_private_pages"], None if pages == "missing" else pages)
+                self.assertIsNone(row["off"]["departure_private_pages"])
 
     def test_source_zero_assignment_matches_provenance_and_actual_shape(self):
         for cell in (self.on, self.off):

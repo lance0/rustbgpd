@@ -11,6 +11,467 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.85.0] — 2026-12-04
+
+### Added
+
+- `bgp_rib_paced_fallback_total` has a new `cause` value, `cohort_lag`: a
+  joiner fell 64 pages behind the Loc-RIB scan it shares with the other
+  joiners of its update group, because its writer stayed full while theirs
+  drained, and left that scan. It normally rescans on its own in pages and
+  is not counted; the cause counts for the `initial_replay` job when it
+  cannot. See the
+  [paced-job fallbacks](docs/reference/operations.md#paced-job-fallbacks)
+  reference.
+- `bgp_rib_paced_fallback_total{job,cause}` counts each time a paced RIB job
+  hands its work to a one-turn path: a dirty resync of the member's table, a
+  one-turn initial table, or a synchronous group build. `job` names the paced
+  work (`first_group_build`, `per_client_best_build`, `reload_build`,
+  `initial_replay`, `source_departure`, `release_fanout`) and `cause` the
+  condition, such as `scan_repair_limit` or `ineligible_shape`. Each fallback
+  also logs a debug event with the peer, job and cause. Initial tables below
+  the 10,000-route pacing threshold are not counted. See
+  [Paced-job fallbacks](docs/reference/operations.md#paced-job-fallbacks).
+
+### Changed
+
+- After a non-GR source disconnects, the RIB sends larger unicast and
+  FlowSpec withdrawal batches while its primary queue is empty. A queued
+  update narrows delivery immediately and can apply at the next completed
+  page when its routes are independent of the departure.
+- The RIB resolves each outbound peer's `peer` label and its per-commit
+  metric series (`bgp_rib_adj_out_prefixes`, `bgp_outbound_prefix_usage`,
+  `bgp_outbound_prefix_blocking`, export `bgp_policy_routes_total` and
+  `bgp_peer_update_group`) once per registration instead of on every
+  Adj-RIB-Out commit, which took a few percent of RIB actor CPU when one
+  peer's announcements fan out to hundreds of members. Metric names, labels
+  and values are unchanged, including after a peer's series are removed and
+  published again.
+- A paced withdrawal after a non-GR source disconnects no longer takes a
+  forced readiness checkpoint for each receiver and prefix that has no
+  policy-filtered candidate, which shortens convergence for private
+  receivers.
+- During a paced unicast source departure, the RIB classifies each queued route
+  batch once instead of re-inspecting its keys for every conflict page, which
+  reduces departure work while many UPDATEs are waiting.
+- Export-policy reloads and rollbacks skip building the denial prefix set
+  when no moving peer needs it. If every source route key survives, the
+  transition also skips a second scan for withdrawals.
+- Bulk route input queued for the RIB is now bounded across all sessions,
+  at 16,384 routes. When many peers send at once, for example every member
+  of a route server answering the Route Refresh that an import-policy reload
+  sends, the sessions beyond the bound hold their next message and TCP paces
+  those peers, as for a full RIB channel. A small UPDATE (at most 16 routes)
+  from a session with at most 16 routes unfinished takes no part of the
+  bound, so an unrelated peer's change no longer waits for every member's
+  answer to be applied first. Each session's messages keep their order. A
+  message charges at most 1,536 routes against the bound, so one peer's
+  oversized Extended Message never waits for the whole bound or holds it.
+  See the [metric reference](docs/reference/operations.md).
+- Unicast route input of more than 1,536 routes in one UPDATE, such as an
+  RFC 8654 Extended Message, is now sent to the RIB in chunks of about
+  1,536 routes, each charged its actual routes against the fleet-wide bound
+  on queued route input and each waiting its own turn. Every route of one
+  prefix stays in one chunk, and chunks already queued for the RIB share
+  distribution passes of up to 16,384 routes. Another peer's messages are
+  admitted between the chunks, and the session's later messages still
+  follow them. Before, each message was charged at most 1,536 routes and
+  sent whole, so ten Extended Messages of about 16,000 routes could queue
+  about 164,000 routes ahead of an unrelated peer's UPDATE. Every message is now charged its
+  actual routes, capped at the bound, including input that is not split
+  (other families, FlowSpec or EVPN input, one prefix's many Add-Path
+  paths). A full standard UPDATE of /24s is below the chunk size and is not
+  split. See
+  [ADR-0078](docs/adr/0078-inbound-rib-backpressure.md).
+- When a source departure leaves the FlowSpec table empty, clean receivers
+  reuse their advertised rule keys for withdrawals, avoiding a copy of each
+  rule's components.
+- When an UPDATE reaches a route-server group whose members' outbound
+  queues are all full, the RIB records the members' previously admitted
+  routes with two walks of the group table in total instead of two per
+  member, so the turn that other peers' UPDATEs wait behind no longer grows
+  with the number of members.
+- During synchronous export-policy changes and rollback, neighbor listings
+  and detail reads keep entry values for the named peers and members of their
+  source and destination update groups. Other peers report current state,
+  so a listing can contain observations from different times. Update-group
+  comparisons still use a consistent pair of memberships.
+- The RIB offers eligible timer and operator-read work between paced jobs
+  using a shared 25 ms budget. An in-progress publication, an earlier FIFO
+  update or an indivisible work unit can extend the wait.
+- Route servers now build a cold per-client-best group in bounded steps for
+  policy-free eBGP sessions limited to IPv4 or IPv6 unicast and without a
+  configured role. Unrelated updates can run while the group ranks candidates
+  and prepares the first member’s route-server controls. If sustained updates
+  overflow the build's change log twice, the first member falls back to the
+  one-turn build. The initial table replay still runs in one turn.
+- A unicast update-group member that falls behind now resyncs in pages
+  when its initial table would be paged (a table of at least 10,000 routes),
+  instead of receiving its whole table in one RIB turn. The resync tick
+  enrolls the same paced reconcile an interrupted initial replay uses: it
+  rescans the table against what the member was sent, then withdraws what
+  the table no longer holds, and other peers' updates run between its pages.
+  A resync sends no End-of-RIB of its own. A paced replay, initial or
+  resync, that rewinds more than 8 times now takes one resync counted
+  `lag` whatever made it rewind (a dirty mark, a forced refresh or a
+  release, not only a repair-log overflow).
+- A new single-best unicast update-group member receives large initial tables
+  in pages. The RIB can process other peers' updates between pages. A member
+  whose writer fills resumes from its admitted routes, and receives End-of-RIB
+  after its initial routes. A source session going down during the join, or
+  more concurrent changes than the replay's change log holds, is sent with the
+  remaining pages instead of restarting the member's whole table. A departure
+  or burst that changes more than about 4,096 best paths during the join
+  rewinds the member into a paced reconcile of its table instead of a
+  one-turn resync, and End-of-RIB still follows the complete table. Churn
+  that overflows the reconcile on more than 8 rescans takes one resync,
+  counted with cause `lag`.
+- A new member of a policy-free per-client-best route-server group now
+  receives a large initial table in pages, as single-best members already
+  do. Other peers' updates run between pages, and End-of-RIB follows the
+  last page. A change during the join to the member's own slot, including
+  its runner-up and its route-server control view, is sent as a repair of
+  that key from the current table. A join under steady churn now completes
+  once a page drains the queued repairs, instead of waiting for a turn with
+  no new change. More than about 4,096 changed keys during the join still
+  fall back to a full resync of the member's table. A per-client-best
+  session with an export policy still receives its initial table in one turn.
+- A first member with a group-shareable export policy can build its single-best
+  unicast update group across RIB actor turns. Other peers can install route
+  updates between build pages. Initial replay still takes one turn.
+- During an export-policy reload or rollback, eligible single-best unicast
+  peers can continue processing route updates while the RIB builds the new
+  group's export table. The old policy remains in effect until commit. For
+  peers still receiving their initial routes, the reload withdraws only
+  routes already advertised to that peer.
+- A route-server client with RFC 7947 control communities in a single-best
+  update group now receives a large initial table in pages, as other
+  single-best members already do, with its own view: rows its control
+  communities suppress are left out, and the prepend and scrub rewrite is
+  applied. When such clients rejoin together, each gets its own paged
+  replay instead of the whole cohort's tables being sent in one RIB turn.
+  A change during the join to a client's view, including a control
+  community that the export policy hides, is sent as a repair of that key
+  from the current table. A client that is the first member of its group
+  still builds the group table in its registration turn, then receives its
+  own table in pages. Past 64 concurrent paged joins, or when the paged
+  joins in progress fill the admitted-key proof budget, a further joiner
+  that could be paged waits for one of them to end, in arrival order,
+  instead of receiving its whole table in one RIB turn. Each paged row finds
+  its admission state by key, so the cost per row no longer grows with the
+  table.
+- A clean export-policy reload no longer releases the old update group's
+  table inside its transition fence. The old table leaves service at the
+  commit as before, and its memory is released in bounded turns afterwards,
+  so unrelated route updates wait less during a large route-server reload. A
+  table that cannot be released in turns is released at the commit as before
+  and counted by `bgp_rib_paced_fallback_total{job="source_retirement"}`; see
+  [Paced-job fallbacks](docs/reference/operations.md#paced-job-fallbacks).
+- While the RIB retires a group table after a policy reload, an established
+  source's unicast UPDATE can start its first route chunk in its admission
+  turn when the next queued message closes the distribution window. The
+  existing chunk budget and FIFO order still apply.
+- A clean export-policy reload whose members enforce RFC 7947 route-server
+  control communities now builds the destination group's control index while
+  the reload prepares the destination, before the transition fence. The first
+  such member no longer indexes the whole table inside the fence, so unrelated
+  route updates wait less during a large route-server reload.
+- After a source session goes down without graceful restart, the RIB sends
+  large unicast and FlowSpec changes in batches. An unrelated unicast
+  UPDATE at the head of the input queue can be applied between batches.
+- Paged initial tables for joiners of the same update group now share one
+  set of admitted-key proof keys instead of holding one each. The keys and
+  their index (about 38 bytes per route) are charged to the 512 MiB proof
+  budget once per group table, and each joiner adds a mask of one bit per
+  route plus the keys it admitted that the shared set lacks. The walk of
+  the group table that fills the set also runs once, not once per joiner.
+  See the [RIB lifecycle reference](docs/reference/rib-lifecycle.md).
+- When several members of an update group withdraw their own routes in one
+  distribution pass, each of them now takes the group's shared withdrawals
+  minus its own instead of walking every change in the pass on its own. The
+  per-member walk, the per-change admission check and the hashed dedupe of
+  every withdrawal are gone for those members; what remains for each is one
+  ordered copy of the other members' withdrawals. The withdrawals each
+  member receives are unchanged.
+- The RIB admits a small unicast UPDATE (at most 16 routes) ahead of other
+  sessions' queued session-down, session-up and table messages, so an
+  unrelated peer's change no longer waits for a flap's whole fan-out. With
+  700 route-server clients and 50 of them flapping at once, such an UPDATE
+  waited behind every queued session end or member table: 7 key pages behind
+  8 session ends and 31 behind 32 in the work-count test, now 1 behind 8, 32
+  or 50. A session's own messages keep their order, as do all messages for
+  one prefix; End-of-RIB, refresh, ORF updates, policy changes, injected
+  routes, queries, a draining expiry timer and a first-group build keep
+  strict arrival order for everything behind them, and so does a context
+  change of an already registered session. The queue also keeps strict
+  arrival order throughout while a conditional advertisement is defined,
+  any outbound prefix limit is configured, RFC 9117 FlowSpec validation is
+  enabled, or a planned restart's selection deferral may still hold a
+  family. The trade: in a 50-member simultaneous flap the withdrawals reach
+  surviving members later at the median, about 1.1 times with ordinary
+  traffic and about 1.6 times while other peers send a steady stream of
+  small UPDATEs, since each one admitted between departures costs a
+  distribution pass. In exchange, unrelated updates no longer wait behind
+  the queued departures. See
+  [RIB lifecycle](docs/reference/rib-lifecycle.md#overview).
+- When a large unicast source disconnects outside graceful restart, the RIB
+  selects and retires its routes in pages so unrelated UPDATEs can run during
+  teardown. The `source_departure_input` work histogram label measures each
+  page.
+  The RIB logs completion of each ordinary source teardown at the end of its
+  actor poll.
+
+### Fixed
+
+- Add-Path sessions now use each family's exact limit in the first routing
+  table. Initial End-of-RIB is no longer sent before those paths or repeated
+  because limits differ between families.
+- Back-to-back export-policy reloads keep old-group retirement paged.
+  While the next destination preparation waits for the build slot,
+  unrelated sessions can finish a refresh and deliver later route updates
+  under the installed policy. Effective policy and limit changes keep their
+  order against later updates.
+- A batched unicast policy reload now clears a neighbor's earlier export
+  refusal when the batch reserves an announcement for that route. This keeps
+  its advertised-route count and subsequent withdrawals consistent.
+- A clean export-policy reload discovers routes for a new destination group in
+  bounded pages, so preparing the group no longer copies every Loc-RIB prefix
+  before the RIB can service another update.
+- If a session times out or drops its reply during an export-only cohort
+  update, rollback now restores that member's prior export policy in the RIB
+  as well as in the session before reporting the change fully compensated.
+- A dataset reload, or its rollback, no longer clears the marker for
+  export-policy work a peer already owed. The dataset step re-evaluates the
+  export policy installed in the RIB, but doesn't replace it. It could clear
+  that marker while the RIB kept the wrong policy, so later reloads no longer
+  retried the work. Unless its result is ambiguous, the step now puts each
+  peer's export marker back as it was before the step. The policy restore
+  after a rejected dataset step also no longer sees export markers that only
+  that step set. This keeps the retry. It doesn't prevent a wrong policy in
+  the RIB or repair one that is already there.
+- When many non-GR sources disconnect together, update-group receivers get
+  their withdrawals sooner. Each paced departure poll now covers up to 16,384
+  receiver-keys and 256 members, up from 256 receiver-keys. A departure that
+  starts with another PeerDown already queued sends wide batches from its
+  first page. While nothing admissible waits, a group key page holds up to
+  1,024 keys whatever the roster size, so a typical departure reaches each
+  member once instead of once per narrow page. Receivers that run their own
+  export walk stay capped at eight per poll, and queued departures still run
+  one after another.
+- A paced departure no longer runs its first batch of units in the same actor
+  turn that tore its source down, and a run of departure units stops before a
+  unit that would overrun its 10 ms budget.
+- A failed policy reload no longer triggers a safety stop solely because a
+  neighbor stayed down while its import policy changed and was restored.
+  If the connection ended during the reload, rollback requires confirmation
+  from the RIB that no routes or outstanding work survived. In either case
+  the neighbor keeps any refresh it already owed.
+- A policy rollback no longer requires a RIB reply for a dynamic neighbor
+  that acknowledged its previous export policy before registration. Neighbors
+  already registered in the same rollback still require their own replies.
+- A missed session-state reply during an export-policy change could leave
+  a registered peer advertising under the previous policy after the daemon
+  reported success. The daemon now asks the RIB to replace that peer's
+  export policy. Retrying an unchanged honor setting can finish once the
+  RIB confirms the replacement, without waiting for another state reply.
+  A missing RIB entry does not clear a peer's outstanding export retry.
+- Retain previously GR-stale routes when the RIB receives a second
+  graceful restart from a session that exchanged the Notification bit.
+  The peer's original End-of-RIB deadline still bounds the GR wait.
+- When a reconnect is replaced while another family still awaits
+  End-of-RIB under GR or LLGR, retain fresh routes in the GR families
+  that already completed. The replacement can refresh them before its
+  own End-of-RIB or stale timer removes the remaining stale routes.
+  A family the reconnect listed only in its LLGR capability enters the
+  LLGR stale phase, as it does when the reconnect's end arrives first.
+- A one-prefix update to an update group no longer scans unrelated OTC-blocked
+  winners or each member's retained exact-export refusals to count advertised
+  routes.
+- During graceful restart, export disposition and advertised-route explain
+  can identify an ordinary local injection already admitted to a grouped
+  neighbor, even after the group selects or withdraws a different route.
+  Readback stays pending when the current export differs from the admitted
+  row or the RIB could not retain proof. This also fixes a false `COMMITTED`
+  for a grouped neighbor that had caught up after a missed update but had
+  not yet received the route its group now holds.
+- On batched unicast policy changes and rollbacks during planned restart,
+  a route-server client with a complete list of admitted routes keeps the
+  held family's ordinary advertisements until selection resumes. Permitted
+  hold-exempt routes can still update immediately. On release, the client
+  receives obsolete path withdrawals and current route attributes for the held
+  family before any owed End-of-RIB. A successful reload does not mean all
+  clients have converged. The configured restart window is usually 120
+  seconds; a slow writer can finish later. Do not rely on a reload to
+  withdraw a frozen route immediately. This change covers grouped unicast
+  clients; clients receiving multiple paths use a separate export path.
+- A rollback without a saved list keeps its existing behavior. If memory
+  runs out at capture, on an admitted write, or during release, only that
+  client returns to its existing recovery path. Check
+  `bgp_update_group_recovery_fallback_total{cause}` for the memory limit
+  or allocation failure; an absent list alone is not a memory failure.
+- With 700 clients and 400,400 prefixes, a repair page serves one client
+  and examines at most 1,024 route positions. Shared-table bit changes move
+  no stored identities. A 4,004-key private overlay can shift 128,128 bytes
+  per bulk edit; removing the first of 399,828 private keys can shift
+  12,794,464 bytes. With 4,004 more keys, a private list can shift 12.93 MB
+  for an edit (12.95 MB if the client receives all prefixes). A page that
+  both withdraws and inserts can shift the list twice; growing the buffer
+  may copy it once more. The 512 MiB daemon limit permits 38 such full
+  private lists alongside one shared pool **before** growth, not 700.
+  These are data-movement estimates, not measured pauses. In a 10,000-key
+  private list, removing two low keys shifted 319,936 bytes; inserting two
+  low keys shifted the same amount. In a separate eight-client release,
+  each client grew from 1,027 to 1,154 IPv4 routes. Saved-list memory
+  peaked at 105,980 bytes with all eight lists funded.
+- Batched export-policy changes and restores apply each limited client's
+  outbound admission rules during regroup. Each paced command moves at most
+  one limited client. Eligible unlimited movers keep sharing their update.
+  See the [reload matrix](docs/reference/reload-matrix.md) for the daemon-wide
+  delays possible during a full-table resync, cold build or final cleanup.
+  In a test with 32 clients, eight movers and 12,288 routes, a cold move took
+  149 ms versus 140 ms on the previous code. On warm restore, settled daemon
+  memory was 119 MiB versus 105 MiB in that confirmation run. Across 12
+  repeated restores in a separate diagnostic, both versions returned to the
+  same live group rows and admitted route keys after every restore.
+- A single-best unicast peer joining a group can finish its initial table
+  while another peer continuously changes an already advertised route.
+- A paced unicast export-policy reload or rollback that moves the last
+  member out of a group releases its old table in pages after committing.
+  Single-best policy denials and the route-server control index share that
+  page budget. The daemon logs when the old group has released its final
+  page and identifies the SIGHUP policy batch that moved its members.
+- A lagged grouped unicast receiver now gets a large batch of outstanding
+  withdrawals in pages even after the live routing table has shrunk.
+- After a paced export-policy rollback, `rbgp policy stats` shows counters
+  for the restored policy as soon as the rollback is acknowledged.
+- IPv4 and IPv6 unicast route-server clients using `per_client_best`
+  receive their best eligible alternate when the preferred path is blocked
+  by the Only-to-Customer egress rule.
+- Route reflectors now refresh the ORIGINATOR_ID on retained unicast, EVPN,
+  VPNv4/v6, labeled unicast, RT-Constrain, and BGP-LS routes when the source
+  reconnects with a new BGP Identifier. Routes carrying their own
+  ORIGINATOR_ID keep it.
+- Grouped BGP receivers joining during startup selection deferral no longer
+  receive a withdrawal for a prefix they never received when a route update
+  overlaps their initial End-of-RIB.
+- IPv4 and IPv6 unicast selection release now discards at most eight partial
+  best-path selections per walk. After that, one prefix per call may finish
+  beyond the usual 1,024-step budget. The
+  `bgp_rib_paced_fallback_total{job="release_selection",cause="lag"}` counter
+  records each such finish.
+- `/readyz` now identifies stalled RIB ingest and other synchronous RIB
+  work separately from an actual stalled export-policy transition.
+- A rejected policy reload no longer fences the daemon just because a peer
+  finished an earlier import refresh or export policy update. If the peer's
+  policy did not change and the earlier work is still pending, rollback leaves
+  it pending rather than reinstalling the same policy.
+- When a full outbound queue refuses End-of-RIB after selection release,
+  a receiver whose release replay had no missing rows retries the marker
+  without rebuilding and resending routes from unrelated families.
+- A sequential reload that changes a neighbor's policy and removes an unused
+  policy or neighbor set no longer restores the neighbor's old policy. Policy,
+  neighbor-set and peer-group deletions check the attachments already applied
+  by that reload.
+- Sequential configuration reloads now preserve each eBGP neighbor's accepted
+  import and export policies when retrying an earlier change to
+  `honor_graceful_shutdown` or `honor_blackhole`. Previously a reload could
+  report success while a changed or newly added neighbor used the wrong policy.
+- A clean export-policy reload now reconciles changed unicast routes against
+  the prepared announcement list by key. A single change during preparation
+  no longer makes the RIB inspect the entire list while ordinary UPDATEs wait.
+- Clean export-policy reloads reuse the prepared destination's largest encoded
+  message length when checking receiver ceilings. Replacing or withdrawing
+  the longest route updates that maximum without rescanning all encoded lengths.
+
+### Documentation
+
+- [Known issues](docs/reference/known-issues.md) now records that an
+  unrelated UPDATE missed the project's under-50 ms wait target during bulk
+  unicast input at one measured route-server shape.
+- The Unix socket example in the [gRPC API reference](docs/reference/api.md)
+  now puts every grpcurl flag before the socket path. That page and
+  [Use Cases](docs/explanation/use-cases.md) explain how to connect with
+  grpcurl 1.9.2 and 1.9.3, which ignore `-unix` when dialing.
+- The [RIB lifecycle reference](docs/reference/rib-lifecycle.md) now shows
+  which source departures use paced fanout, how backpressured group members
+  recover, and which neighbor summaries an export-policy change freezes.
+
+### Upgrade notes
+
+- `bgp_inbound_rib_backpressure_total` now also counts
+  `cause="fleet_budget"`: bulk route input held for the daemon-wide ingest
+  bound, which is ordinary pacing during bursts such as a reload's Route
+  Refresh answers. Select `cause="channel_full"` to keep the counter's old
+  meaning (a full RIB channel) in alerts and dashboards. During such bursts an
+  operator outbound replay request also returns `ReplayUnavailable` more
+  often, because it is refused while a session holds input; retry it. The
+  counter gains a `cause` label, `channel_full` or `fleet_budget`; queries
+  that select only `peer` still match.
+- No configuration change is needed for the Add-Path initial limit fix. After
+  a restart, rustbgpd may send fewer initial UPDATE and End-of-RIB messages
+  on affected new sessions.
+- A successful export-policy replacement applies the change and gives each
+  affected peer a retry before replying. Unrelated dirty peers recover on
+  the RIB resync tick. Operators waiting for all peers to catch up should
+  check outbound convergence and `bgp_rib_outbound_dirty_peers` after the
+  policy reply. A full writer can also leave an affected peer pending.
+- Replacing a peer's export policy with a content-equal one, without changing
+  its update-group membership, is now a no-op. An ungrouped peer used to take a
+  full outbound resync for it.
+- When every client moving to an export-policy group has an outbound
+  prefix limit, the first mover can build the destination in one RIB turn.
+  An unlimited client can still be in the original group. Emptying that
+  group can free its table in one turn. Updates for unrelated peers can
+  wait through either operation during a change or rollback. A limited
+  client's move is a full-table step on large tables and can delay every peer on
+  the daemon. Each paced command moves at most one limited client.
+  During startup, summary capture can revisit family waiters for each client.
+- `bgp_rib_paced_fallback_total` now counts a declined paced path, a restart,
+  or a handoff to recovery. A successor may itself run in pages. For policy
+  cohorts, `policy_inventory/dirty_proof_retired` records a discarded export
+  proof after a dirty-row repair fails. Encoder drift or inconsistent retained
+  lengths add one `policy_inventory/proof_state`. A fresh fenced probe can
+  still succeed. A `committed` cohort adds no terminal fallback. Both
+  `fallback_handoff` and
+  `fallback_cleanup_error` add one `job="clean_transition"` event with the
+  original cause. Continue using `bgp_rib_policy_transition_total` to track
+  cleanup errors. Historical cohort outcomes cannot identify the original
+  refusal cause.
+  [Dashboard queries and compatibility series](docs/reference/operations.md#upgrading-policy-transition-dashboards).
+- `bgp_rib_outbound_owing_fallback_total` can read lower than on the previous
+  release: it no longer counts closed receivers, repeat evictions of the same
+  receiver, or refusals already handed to recovery.
+- Operators who added or changed an eBGP neighbor during a sequential reload
+  with an outstanding `honor_graceful_shutdown` or `honor_blackhole` retry
+  should verify its received and advertised routes against the intended
+  policies. With `ebgp_requires_policy = false`, a newly added neighbor could
+  receive routes its configured export policy denied. With
+  `ebgp_requires_policy = true`, it could miss routes its policy permitted.
+  Neither setting prevents every form of this policy mismatch.
+- `bgp_rib_paced_fallback_total` has a new `cause` value, `cohort_lag`, and a
+  new `job` value, `grouped_resync`, for a lagging unicast group member in a
+  shape that still takes the one-turn resync. A dashboard or alert that lists
+  `cause` or `job` values needs the new ones. `bgp_rib_outbound_dirty_peers`
+  keeps counting a member that resyncs in pages until its reconcile
+  completes. See
+  [Paced-job fallbacks](docs/reference/operations.md#paced-job-fallbacks).
+- `bgp_rib_inbound_overtake_total{seam}` counts small UPDATEs admitted ahead
+  of other sessions' queued messages, by seam (`departure`, `drain`,
+  `receive`), and `bgp_rib_ingest_channel_depth` can now read up to 1,024
+  above the channel capacity, because it includes the messages read ahead.
+- A mass join of one update group no longer waits for proof budget below the
+  64-join limit, and `bgp_update_group_recovery_bytes` and its peak grow by
+  the shared proof keys once rather than per joiner. Joiners of different
+  groups still each need their own keys and can wait for budget.
+- A dataset reload can now be rejected before it changes anything, with
+  `has unsettled policy refresh work`, because real export work is still
+  owed. Clearing the marker could hide that work. A reload that retries
+  policy work for that peer can settle it: for example, a generation-route
+  reload without a dataset change, once the peer answers. Then repeat the
+  dataset reload. If the peer's session restarts first, the RIB can already
+  have the right policy, but the marker and the rejection stay until that
+  retry.
+
 ## [0.84.0] — 2026-11-22
 
 ### Added

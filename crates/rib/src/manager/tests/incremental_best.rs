@@ -77,7 +77,11 @@ fn srv6_unicast_eligibility_covers_incremental_export_multipath_and_recovery() {
             is_ebgp: vantage.is_none(),
             route_reflector_client: vantage.is_some(),
             orr_vantage: vantage,
-            add_path_send_families: if add_path > 0 { vec![FAMILY] } else { vec![] },
+            add_path_send_families: if add_path > 0 {
+                add_path_limits([FAMILY], add_path)
+            } else {
+                vec![]
+            },
             add_path_send_max: add_path,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],

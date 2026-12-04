@@ -25,7 +25,7 @@ async fn cold_join(pages: u16, member: Member) -> ReplayWork {
 }
 
 async fn cold_join_holding(pages: u16, member: Member, hold_last: bool) -> ReplayWork {
-    cold_join_with(pages, member, hold_last, 0).await
+    Box::pin(cold_join_with(pages, member, hold_last, 0)).await
 }
 
 /// `hold_last` keeps the newest envelope, and its operation latch, alive
@@ -164,7 +164,7 @@ async fn reconcile_bounds_visits_per_physical_poll() {
                     .unwrap_or(0)
             };
             let before = reconciles();
-            let work = cold_join_with(pages, member, false, BURST).await;
+            let work = Box::pin(cold_join_with(pages, member, false, BURST)).await;
             eprintln!("reconcile {member:?}, pages={pages}, {work:?}");
             assert_eq!(reconciles() - before, 1, "{member:?} pages={pages}");
             let rows = usize::from(pages) * REGISTRATION_PAGE_SIZE + usize::from(BURST);

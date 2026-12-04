@@ -339,7 +339,7 @@ impl RibManager {
         let shared = gid.and_then(|gid| self.replay_cohort(self.replay_cohort_key(peer, gid)?));
         let room = self
             .pending_group_admitted
-            .initial_replay_room(rows, shared);
+            .initial_replay_room(peer, rows, shared);
         (room != ReplayRoom::Never).then_some(room)
     }
 

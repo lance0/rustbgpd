@@ -56,7 +56,10 @@ fn replace(manager: &mut RibManager, id: PeerId, tag: u32, restore: bool) {
         assert_eq!(
             result.try_recv().unwrap(),
             Ok(vec![
-                crate::update::PeerExportPolicyRestoreReceipt::Restored { peer: id }
+                crate::update::PeerExportPolicyRestoreReceipt::Restored {
+                    original_matched: false,
+                    peer: id
+                }
             ])
         );
     } else {

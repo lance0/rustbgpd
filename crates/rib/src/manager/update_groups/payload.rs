@@ -465,6 +465,12 @@ pub(in crate::manager) type SharedUnicastPayload = (
 pub(in crate::manager) struct CleanPolicyTransitionInventory {
     pub(in crate::manager) announce: std::sync::Arc<Vec<Route>>,
     pub(in crate::manager) next_hop_override: std::sync::Arc<Vec<Option<NextHopAction>>>,
+    /// The RFC 7947 control rule of each `announce` row (empty: all `0`).
+    pub(in crate::manager) rules: std::sync::Arc<Vec<u32>>,
+    pub(in crate::manager) classes: Box<super::RuleClasses>,
+    /// Each cohort RS ASN's rewritten rows, built after the inventory when
+    /// any row carries a rule and the cohort has rs-control members.
+    pub(in crate::manager) variants: Box<super::RuleVariants>,
     /// Destination-group permit verdicts, aggregated once for counter replay.
     pub(in crate::manager) permit_totals: HashMap<Option<String>, u64>,
     /// The subset of each aggregate sourced by one peer. Split-horizon
@@ -473,6 +479,19 @@ pub(in crate::manager) struct CleanPolicyTransitionInventory {
 }
 
 impl CleanPolicyTransitionInventory {
+    /// The interned control set of row `index`, `None` for rule `0`.
+    #[cfg(test)]
+    pub(in crate::manager) fn row_control(
+        &self,
+        index: usize,
+    ) -> Option<(Vec<u32>, Vec<rustbgpd_wire::LargeCommunity>)> {
+        let rule = self.rules.get(index).copied().unwrap_or(0);
+        (rule != 0).then(|| {
+            let (communities, large) = self.classes.control(rule);
+            (communities.to_vec(), large.to_vec())
+        })
+    }
+
     pub(in crate::manager) fn retire_with(&mut self, checkpoint: &mut impl FnMut(bool)) {
         checkpoint(true);
         retire_clean_policy_counts(
@@ -483,6 +502,10 @@ impl CleanPolicyTransitionInventory {
         drop(std::mem::take(&mut self.announce));
         checkpoint(true);
         drop(std::mem::take(&mut self.next_hop_override));
+        checkpoint(true);
+        drop(std::mem::take(&mut self.rules));
+        self.classes.retire_with(&mut || checkpoint(false));
+        self.variants.retire_with(&mut || checkpoint(false));
         checkpoint(true);
     }
 }
@@ -517,6 +540,8 @@ fn retire_clean_policy_counts(
 pub(in crate::manager) struct CleanPolicyTransitionInventoryBuilder {
     pub(super) announce: Vec<Route>,
     pub(super) next_hop_override: Vec<Option<NextHopAction>>,
+    pub(super) rules: Vec<u32>,
+    pub(super) classes: Box<super::RuleClasses>,
     pub(super) permit_totals: HashMap<Option<String>, u64>,
     pub(super) permit_by_source: HashMap<PeerId, HashMap<Option<String>, u64>>,
 }
@@ -526,6 +551,8 @@ impl CleanPolicyTransitionInventoryBuilder {
         checkpoint(true);
         crate::manager::retire_vec(&mut self.announce, &mut || checkpoint(false));
         crate::manager::retire_vec(&mut self.next_hop_override, &mut || checkpoint(false));
+        crate::manager::retire_vec(&mut self.rules, &mut || checkpoint(false));
+        self.classes.retire_with(&mut || checkpoint(false));
         retire_clean_policy_counts(
             &mut self.permit_totals,
             &mut self.permit_by_source,
@@ -543,6 +570,13 @@ impl CleanPolicyTransitionInventoryBuilder {
         checkpoint(true);
         let next_hop_override = Arc::new(self.next_hop_override);
         checkpoint(true);
+        // An all-zero column carries no rule: keep the envelope's default.
+        let rules = if self.classes.is_empty() {
+            Arc::default()
+        } else {
+            Arc::new(self.rules)
+        };
+        checkpoint(true);
         tracing::debug!(
             target: "rustbgpd_rib::clean_export_probe",
             phase = "fenced",
@@ -552,6 +586,9 @@ impl CleanPolicyTransitionInventoryBuilder {
         CleanPolicyTransitionInventory {
             announce,
             next_hop_override,
+            rules,
+            classes: self.classes,
+            variants: Box::default(),
             permit_totals: self.permit_totals,
             permit_by_source: self.permit_by_source,
         }
@@ -1048,6 +1085,7 @@ impl GroupStageOutput {
 /// equality-suppressed announce/withdraw payload every member shares
 /// (split horizon via `announce_source_exclusion`), the member-scoped
 /// lane/source-flip corrections, and the pre-aggregated counter rows.
+#[derive(Default)]
 pub(in crate::manager) struct BatchedTransitionInventory {
     /// Destination entries whose wire form differs from the source
     /// entry at the same key — `Arc`-shared across every member

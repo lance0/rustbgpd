@@ -22,6 +22,8 @@ use crate::adj_rib_out::AdjRibOut;
 use crate::attr_set::AttrSet;
 use crate::update::OutboundRouteUpdate;
 
+mod held_policy_collision;
+
 /// How a session-down event (`PeerDown` / `PeerGracefulRestart`) relates
 /// to the peer's registration state — the dispatch result of
 /// [`RibManager::classify_session_teardown`]. Covers every interleaving
@@ -71,7 +73,7 @@ pub(super) struct PeerUpRegistration {
     pub(super) orr_vantage: Option<IpAddr>,
     pub(super) per_client_best: bool,
     pub(super) interpret_rfc1997: bool,
-    pub(super) add_path_send_families: Vec<(Afi, Safi)>,
+    pub(super) add_path_send_families: Vec<((Afi, Safi), u32)>,
     pub(super) add_path_send_max: u32,
     pub(super) negotiated_orf_recv: Vec<(Afi, Safi)>,
     pub(super) negotiated_llgr_families: Vec<(Afi, Safi)>,
@@ -341,10 +343,12 @@ impl RibManager {
         // session's final input and teardown. Only remove the ending session's
         // pending metadata; its replacement still needs the accepted context.
         self.drop_staged_session_context(peer, session_id);
+        self.retire_parked_policy_writer(peer, session_id);
         let Some(registered) = self.current_session_id(peer) else {
             if let Some(selection) = self.selection_deferral.as_mut() {
                 selection.session_down(peer, session_id, &self.metrics);
             }
+            self.retire_displaced_policy_writer(peer);
             self.live_sessions.remove(&peer);
             return SessionTeardownDisposition::NoRegistration;
         };
@@ -662,9 +666,17 @@ impl RibManager {
         // contexts belong to their stamped sessions: ordinary teardown and
         // GR expiry must preserve a replacement staged before its PeerUp.
         self.drop_evpn_feed_receipts(peer, None);
+        self.retire_displaced_policy_writer(peer);
         self.live_sessions.remove(&peer);
         self.retention_owner.remove(&peer);
-        self.clear_policy_filtered_routes_for_peer(peer);
+        let mut private = super::private_departure::PrivateTables::default();
+        if pace_departure {
+            if let Some(history) = self.policy_filtered_routes.remove(&peer) {
+                private.add_denials(history);
+            }
+        } else {
+            self.clear_policy_filtered_routes_for_peer(peer);
+        }
         let successor = self.label_successor(peer);
         if self.gr_peers.remove(&peer).is_some() {
             self.gr_stale_deadlines.remove(&peer);
@@ -700,9 +712,24 @@ impl RibManager {
             self.publish_gr_stale_routes(successor);
         }
 
+        let had_input = self.ribs.contains_key(&peer);
         self.clear_peer_adj_rib_in_inner(peer, successor, pace_departure);
-
-        self.clear_outbound_peer_state(peer);
+        self.clear_outbound_peer_state_inner(peer, pace_departure.then_some(&mut private));
+        if pace_departure {
+            // Reselection may have evaluated this target again before deregistration.
+            if let Some(history) = self.policy_filtered_routes.remove(&peer) {
+                private.add_denials(history);
+            }
+            self.attach_private_departure(peer, private, had_input);
+            if had_input
+                && self
+                    .source_departure
+                    .as_ref()
+                    .is_none_or(|work| work.source != peer)
+            {
+                super::slice_timing::source_departure_finished(peer);
+            }
+        }
         self.peer_asn.remove(&peer);
         self.set_peer_group(peer, None);
         self.peer_bgp_id.remove(&peer);
@@ -1038,14 +1065,6 @@ impl RibManager {
                 }
             });
         });
-        if pace_departure
-            && self
-                .source_departure
-                .as_ref()
-                .is_none_or(|work| work.source != peer)
-        {
-            super::slice_timing::source_departure_finished(peer);
-        }
     }
 
     /// Reclaim dead interned sets after the peer's last export stage retires.
@@ -1103,22 +1122,14 @@ impl RibManager {
             self.forget_helper_stale_exempt(peer);
         }
         self.eor_grace_peer_deleted(peer, keep_series);
-        self.pending_peer_export_context
-            .retain(|(context_peer, _), _| *context_peer != peer);
-        self.pending_peer_withheld_families
-            .retain(|(context_peer, _), _| *context_peer != peer);
-        self.pending_peer_rs_control
-            .retain(|(context_peer, _), _| *context_peer != peer);
-        self.pending_peer_export_encoders
-            .retain(|(context_peer, _), _| *context_peer != peer);
-        self.pending_peer_export_counters
-            .retain(|(context_peer, _), _| *context_peer != peer);
-        self.pending_peer_gr_context
-            .retain(|(context_peer, _), _| *context_peer != peer);
-        self.pending_peer_source_context
-            .retain(|(context_peer, _), _| *context_peer != peer);
-        self.pending_peer_policy_context
-            .retain(|(context_peer, _), _| *context_peer != peer);
+        self.pending_peer_export_context.remove_peer(peer);
+        self.pending_peer_withheld_families.remove_peer(peer);
+        self.pending_peer_rs_control.remove_peer(peer);
+        self.pending_peer_export_encoders.remove_peer(peer);
+        self.pending_peer_export_counters.remove_peer(peer);
+        self.pending_peer_gr_context.remove_peer(peer);
+        self.pending_peer_source_context.remove_peer(peer);
+        self.pending_peer_policy_context.remove_peer(peer);
         // Deletion also removes the peer from the startup selection-deferral
         // roster: no future session can satisfy its waiters, and leaving them
         // in a blocking state would freeze the family until timer expiry even
@@ -2001,11 +2012,19 @@ impl RibManager {
     /// (`peer_asn`/`peer_group`/`peer_bgp_id`) and the retained route-source
     /// classification (`peer_is_rr_client`) stay out: GR keeps them for stale
     /// routes and the returning peer; terminal `PeerDown` removes them.
+    pub(super) fn clear_outbound_peer_state(&mut self, peer: PeerId) {
+        self.clear_outbound_peer_state_inner(peer, None);
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "outbound teardown keeps per-registration cleanup and detached table retirement in their existing ownership order"
     )]
-    pub(super) fn clear_outbound_peer_state(&mut self, peer: PeerId) {
+    fn clear_outbound_peer_state_inner(
+        &mut self,
+        peer: PeerId,
+        mut private: Option<&mut super::private_departure::PrivateTables>,
+    ) {
         self.abort_initial_member_replay(peer);
         self.forget_peer_frozen_group_locals(peer);
         // A superseded handle's outbound series under the shared label are
@@ -2014,6 +2033,14 @@ impl RibManager {
         let keeps_label = self.label_successor(peer).is_none();
         self.invalidate_evpn_feed_completion(peer);
         self.retire_evpn_recovery(peer);
+        // A still-live writer with a parked proof keeps its family obligations,
+        // but a new or genuinely ended session cannot inherit them.
+        if let Some(id) = self.outbound_session_ids.get(&peer).copied()
+            && let Some(record) = self.newest_live_session_mut(peer, id)
+            && record.suspended_policy_duties.is_none()
+        {
+            record.held_policy_page = [None; 2];
+        }
         let was_registered = self.outbound_peers.remove(&peer).is_some();
         self.outbound_session_ids.remove(&peer);
         self.untrack_release_peer(peer);
@@ -2039,44 +2066,48 @@ impl RibManager {
             if !rib.is_empty_all_families() {
                 self.advance_advertised_pages();
             }
-            #[cfg(feature = "bench-internals")]
-            let retirement = super::bench_support::retirement_begin(|| {
-                (
-                    rib.len()
-                        + rib.vpn_len()
-                        + rib.evpn_len()
-                        + rib.flowspec_len()
-                        + rib.bgpls_len()
-                        + rib.labeled_len()
-                        + rib.rtc_len(),
-                    0,
-                )
-            });
-            // No policy transition is pending: ingest owner (with the
-            // executor handoff).
-            self.with_ingest_readiness(|manager| {
-                #[cfg(test)]
-                let observer = manager.replacement_readiness_test_hook.clone();
-                #[cfg(test)]
-                if let Some(observer) = &observer {
-                    observer("peer_adj_out_retirement_before");
-                }
-                rib.retire_with(&mut crate::adj_rib_out::ClassifiedCheckpoint(|progress| {
-                    super::replacement_readiness_cleanup_checkpoint(
-                        &manager.replacement_readiness,
-                        "peer_adj_out_retirement",
-                        progress,
-                    );
-                }));
-                drop(rib);
+            if let Some(tables) = private.as_deref_mut() {
+                tables.add_outbound(rib);
+            } else {
                 #[cfg(feature = "bench-internals")]
-                super::bench_support::retirement_end(2, retirement);
-                #[cfg(test)]
-                if let Some(observer) = &observer {
-                    observer("peer_adj_out_retirement_after");
-                }
-                manager.replacement_checkpoint(true);
-            });
+                let retirement = super::bench_support::retirement_begin(|| {
+                    (
+                        rib.len()
+                            + rib.vpn_len()
+                            + rib.evpn_len()
+                            + rib.flowspec_len()
+                            + rib.bgpls_len()
+                            + rib.labeled_len()
+                            + rib.rtc_len(),
+                        0,
+                    )
+                });
+                // No policy transition is pending: ingest owner (with the
+                // executor handoff).
+                self.with_ingest_readiness(|manager| {
+                    #[cfg(test)]
+                    let observer = manager.replacement_readiness_test_hook.clone();
+                    #[cfg(test)]
+                    if let Some(observer) = &observer {
+                        observer("peer_adj_out_retirement_before");
+                    }
+                    rib.retire_with(&mut crate::adj_rib_out::ClassifiedCheckpoint(|progress| {
+                        super::replacement_readiness_cleanup_checkpoint(
+                            &manager.replacement_readiness,
+                            "peer_adj_out_retirement",
+                            progress,
+                        );
+                    }));
+                    drop(rib);
+                    #[cfg(feature = "bench-internals")]
+                    super::bench_support::retirement_end(2, retirement);
+                    #[cfg(test)]
+                    if let Some(observer) = &observer {
+                        observer("peer_adj_out_retirement_after");
+                    }
+                    manager.replacement_checkpoint(true);
+                });
+            }
         }
         // The gauge reports the size of the table removed on the line
         // above, so it is zeroed here rather than at the `PeerDown` call
@@ -2210,35 +2241,41 @@ impl RibManager {
         // back.
         self.export_policy_counters.remove(&peer);
         if let Some(mut baseline) = self.pending_regroup_baseline.remove(&peer) {
-            #[cfg(feature = "bench-internals")]
-            let retirement = super::bench_support::retirement_begin(|| {
-                (baseline.unicast.len() + baseline.vpn.len(), 0)
-            });
-            // No policy transition is pending: ingest owner (with the
-            // executor handoff).
-            self.with_ingest_readiness(|manager| {
-                #[cfg(test)]
-                let observer = manager.replacement_readiness_test_hook.clone();
-                #[cfg(test)]
-                if let Some(observer) = &observer {
-                    observer("peer_regroup_retirement_before");
-                }
-                baseline.retire_with(&mut crate::adj_rib_out::ClassifiedCheckpoint(|progress| {
-                    super::replacement_readiness_cleanup_checkpoint(
-                        &manager.replacement_readiness,
-                        "peer_regroup_retirement",
-                        progress,
-                    );
-                }));
-                drop(baseline);
+            if let Some(tables) = private {
+                tables.add_baseline(baseline);
+            } else {
                 #[cfg(feature = "bench-internals")]
-                super::bench_support::retirement_end(3, retirement);
-                #[cfg(test)]
-                if let Some(observer) = &observer {
-                    observer("peer_regroup_retirement_after");
-                }
-                manager.replacement_checkpoint(true);
-            });
+                let retirement = super::bench_support::retirement_begin(|| {
+                    (baseline.unicast.len() + baseline.vpn.len(), 0)
+                });
+                // No policy transition is pending: ingest owner (with the
+                // executor handoff).
+                self.with_ingest_readiness(|manager| {
+                    #[cfg(test)]
+                    let observer = manager.replacement_readiness_test_hook.clone();
+                    #[cfg(test)]
+                    if let Some(observer) = &observer {
+                        observer("peer_regroup_retirement_before");
+                    }
+                    baseline.retire_with(&mut crate::adj_rib_out::ClassifiedCheckpoint(
+                        |progress| {
+                            super::replacement_readiness_cleanup_checkpoint(
+                                &manager.replacement_readiness,
+                                "peer_regroup_retirement",
+                                progress,
+                            );
+                        },
+                    ));
+                    drop(baseline);
+                    #[cfg(feature = "bench-internals")]
+                    super::bench_support::retirement_end(3, retirement);
+                    #[cfg(test)]
+                    if let Some(observer) = &observer {
+                        observer("peer_regroup_retirement_after");
+                    }
+                    manager.replacement_checkpoint(true);
+                });
+            }
         }
         self.pending_extra_withdraws.remove(&peer);
         // The last member's leave retires the group table, so it takes the
@@ -2303,6 +2340,7 @@ impl RibManager {
         let supersedes = supersedes
             .map(std::num::NonZeroU64::get)
             .filter(|&old| old != session_id);
+        self.retire_replaced_policy_slot(peer, session_id, supersedes);
         // Two live sessions for one peer address can overlap during the
         // RFC 4271 §6.8 collision window. A `PeerUp` that finds a
         // still-registered sender is a NEW session taking over from a
@@ -2459,6 +2497,7 @@ impl RibManager {
                         .is_some_and(|previous| previous.same_channel(&outbound_tx)),
                 "same-channel PeerUp replay for {peer} session {session_id}"
             );
+            self.park_displaced_policy_writer(peer, session_id, supersedes, &outbound_tx);
             if let Some(previous) = self.live_sessions.get_mut(&peer).and_then(|s| s.last_mut())
                 && previous.session_id != session_id
                 && Some(previous.session_id) != supersedes
@@ -2573,11 +2612,9 @@ impl RibManager {
             per_client_best,
             interpret_rfc1997,
             rs_control_asn,
-            add_path_send_families,
+            add_path_send_families: add_path_send_families.iter().map(|(f, _)| *f).collect(),
             add_path_send_max,
-            // Filled in by the `PeerAddPathLimits` handler; the session
-            // emits its per-family Paths-Limit map after this `PeerUp`.
-            add_path_send_limits: std::collections::HashMap::new(),
+            add_path_send_limits: add_path_send_families.into_iter().collect(),
             negotiated_orf_recv,
             suspended_orf: None,
             registration_orf_refresh: [false; 2],
@@ -2593,6 +2630,8 @@ impl RibManager {
             group_recovery_fallback: None,
             selection_initial_pending: false,
             release_missing_admitted: [false; 2],
+            held_policy_page: [None; 2],
+            suspended_policy_duties: None,
             selection_partial_pending: [false; 4],
             selection_initial_admitted: [0; 6],
             selection_partial_caught_up: false,
@@ -2620,7 +2659,7 @@ impl RibManager {
         self.register_active_session(peer, ActiveSessionRegistration::PeerUp);
     }
 
-    /// Resolve Paths-Limit against only the newest live session.
+    /// The newest live session, when `session_id` names it.
     pub(super) fn newest_live_session_mut(
         &mut self,
         peer: PeerId,
@@ -3045,7 +3084,8 @@ impl RibManager {
 
     /// Everything [`Self::complete_outbound_registration`] does before the
     /// initial table: install the CURRENT live session's outbound state and
-    /// update-group membership. `false` only when no live session exists.
+    /// update-group membership. Returns whether this registration needs a fresh
+    /// dump; the exact surviving writer already owns its paged reconciliation.
     ///
     /// The first member of a group builds the group table from the whole
     /// Loc-RIB here, and a reconnect releases its predecessor's EVPN
@@ -3069,6 +3109,7 @@ impl RibManager {
         record.registration_policy_fallback = false;
         record.registration_pcb_overflows = 0;
         let orf_refresh = std::mem::take(&mut record.registration_orf_refresh);
+        let parked = record.suspended_policy_duties.is_some();
         let session_id = record.session_id;
         let outbound_tx = record.outbound_tx.clone();
         let export_policy = record.export_policy.clone();
@@ -3108,7 +3149,9 @@ impl RibManager {
         self.drop_peer_owing(peer);
         self.outbound_session_ids.insert(peer, session_id);
         self.track_release_peer(peer);
-        self.resume_registration_unicast_refresh(peer, orf_refresh);
+        if !parked {
+            self.resume_registration_unicast_refresh(peer, orf_refresh);
+        }
         self.metrics.set_rib_outbound_registered_peers(
             i64::try_from(self.outbound_peers.len()).unwrap_or(i64::MAX),
         );
@@ -3144,16 +3187,10 @@ impl RibManager {
         self.peer_add_path_send_families
             .insert(peer, add_path_send_families);
         self.peer_add_path_send_max.insert(peer, add_path_send_max);
-        // Replay the session's per-family Paths-Limit map (collision
-        // failback: the session sent it exactly once, and the stale-session
-        // fence drops any re-send). Absent and empty are equivalent — every
-        // consumer falls back per family to the scalar limit — so an empty
-        // record map (limits never received, or explicitly empty) keeps the
-        // plain-PeerUp behavior of no stored entry.
-        if !add_path_send_limits.is_empty() {
-            self.peer_add_path_send_limits
-                .insert(peer, add_path_send_limits);
-        }
+        // Before `recompute_update_group` and the initial table, so both use
+        // this session's exact limits.
+        self.peer_add_path_send_limits
+            .insert(peer, add_path_send_limits);
         // Per-registration knob (like `per_client_best`, installed in the
         // immediate half) — installed before `recompute_update_group`
         // below reads it (an enabled session is disqualified from
@@ -3171,25 +3208,18 @@ impl RibManager {
         // Initial replay is produced after the new registration owns its
         // fresh/retained proof, rather than retaining payload across deferral.
         let _ = self.recompute_update_group(peer);
+        let resumed = parked && self.resume_parked_policy_writer(peer, session_id);
+        if parked {
+            self.resume_registration_unicast_refresh(peer, orf_refresh);
+        }
         // ADR-0113: resolve this generation's effective outbound maxima
         // before the initial dump, so a reconnecting limited peer admits its
         // feed up to the cap rather than flooding and only then discovering
         // it is over one. `recompute_update_group` above decided whether the
         // bounded member set or the private prefix index is authoritative.
         self.install_registration_outbound_limits(peer);
-        // A fresh session has admitted no route, even when its group table
-        // already contains routes learned from other peers.
-        if self.grouped_member_of(peer).is_some() {
-            let readiness = self.replacement_readiness.clone();
-            if let Err(error) =
-                self.pending_group_admitted
-                    .insert_empty_with_checkpoint(peer, &mut |force| {
-                        super::replacement_readiness_checkpoint(&readiness, force);
-                    })
-            {
-                self.record_group_recovery_refusal(peer, error, false);
-            }
-            self.refresh_group_recovery_gauges();
+        if !resumed && self.grouped_member_of(peer).is_some() {
+            self.seed_fresh_registration_proof(peer);
         }
         self.register_evpn_recovery(peer, true);
         if self.evpn_grouped_member_of(peer).is_none()
@@ -3201,7 +3231,22 @@ impl RibManager {
             // to the private projection.
             self.begin_private_evpn_handoff(peer);
         }
-        true
+        !resumed
+    }
+
+    /// An actually fresh session has admitted nothing, even if other peers
+    /// already populated its destination group. Never seed a surviving writer.
+    fn seed_fresh_registration_proof(&mut self, peer: PeerId) {
+        let readiness = self.replacement_readiness.clone();
+        if let Err(error) =
+            self.pending_group_admitted
+                .insert_empty_with_checkpoint(peer, &mut |force| {
+                    super::replacement_readiness_checkpoint(&readiness, force);
+                })
+        {
+            self.record_group_recovery_refusal(peer, error, false);
+        }
+        self.refresh_group_recovery_gauges();
     }
 
     /// Seed metric series, keeping the held UC/VPN admitted counts of a
@@ -3250,10 +3295,11 @@ impl RibManager {
             .and_then(|records| records.last())
             .filter(|record| {
                 record.selection_initial_admitted_valid
-                    && record
-                        .selection_partial_pending
-                        .into_iter()
-                        .any(|held| held)
+                    && (record.suspended_policy_duties.is_some()
+                        || record
+                            .selection_partial_pending
+                            .into_iter()
+                            .any(|held| held))
             })
             .map(|record| record.selection_initial_admitted);
         for &(family, afi, safi) in rustbgpd_wire::CONFIGURED_FAMILIES {
@@ -3475,6 +3521,7 @@ impl RibManager {
                     .and_then(|sessions| sessions.last())
                     .is_some_and(|record| {
                         self.outbound_session_ids.get(&peer) != Some(&record.session_id)
+                            && record.suspended_policy_duties.is_none()
                             && record.export_policy == profile.export_policy
                             && record.sendable_families == profile.sendable_families
                             && record.is_ebgp == profile.is_ebgp

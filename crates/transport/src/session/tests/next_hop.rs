@@ -281,6 +281,8 @@ async fn route_server_client_extended_nexthop_preserves_ipv6_next_hop() {
     session.negotiated = Some(Arc::new(negotiated));
     let v6_nh: Ipv6Addr = "2001:db8::1".parse().unwrap();
     let update = OutboundRouteUpdate {
+        announce_rules: Arc::default(),
+        announce_rule_exclusion: None,
         credit: None,
         latch: None,
         shared_withdraw: SharedWithdrawals::default(),
@@ -360,6 +362,8 @@ async fn unnumbered_ipv4_extended_nexthop_sends_link_local_mp_reach() {
     let negotiated = negotiated_session(65002, true);
     session.negotiated = Some(Arc::new(negotiated));
     let update = OutboundRouteUpdate {
+        announce_rules: Arc::default(),
+        announce_rule_exclusion: None,
         credit: None,
         latch: None,
         shared_withdraw: SharedWithdrawals::default(),
@@ -422,6 +426,8 @@ async fn unnumbered_ipv4_recomputes_link_local_companion_after_next_hop_self() {
     route.next_hop = IpAddr::V6(remote_ll);
     route.link_local_next_hop = Some(remote_ll);
     let update = OutboundRouteUpdate {
+        announce_rules: Arc::default(),
+        announce_rule_exclusion: None,
         credit: None,
         latch: None,
         shared_withdraw: SharedWithdrawals::default(),
@@ -484,6 +490,8 @@ async fn extended_nexthop_clears_companion_when_primary_next_hop_is_rewritten() 
     route.next_hop = IpAddr::V6("2001:db8::2".parse().unwrap());
     route.link_local_next_hop = Some("fe80::2".parse().unwrap());
     let update = OutboundRouteUpdate {
+        announce_rules: Arc::default(),
+        announce_rule_exclusion: None,
         credit: None,
         latch: None,
         shared_withdraw: SharedWithdrawals::default(),
@@ -541,6 +549,8 @@ async fn unnumbered_ipv4_without_extended_nexthop_does_not_fallback_to_body_nlri
     let negotiated = negotiated_session(65002, false);
     session.negotiated = Some(Arc::new(negotiated));
     let update = OutboundRouteUpdate {
+        announce_rules: Arc::default(),
+        announce_rule_exclusion: None,
         credit: None,
         latch: None,
         shared_withdraw: SharedWithdrawals::default(),
@@ -669,6 +679,8 @@ async fn route_server_client_ipv6_preserves_next_hop() {
     session.negotiated = Some(Arc::new(negotiated));
     let v6_nh: Ipv6Addr = "2001:db8::2".parse().unwrap();
     let update = OutboundRouteUpdate {
+        announce_rules: Arc::default(),
+        announce_rule_exclusion: None,
         credit: None,
         latch: None,
         shared_withdraw: SharedWithdrawals::default(),
@@ -752,6 +764,8 @@ async fn ipv6_next_hop_self_clears_stale_link_local_companion() {
     let mut route = make_v6_unicast_route(remote_global);
     route.link_local_next_hop = Some("fe80::2".parse().unwrap());
     let update = OutboundRouteUpdate {
+        announce_rules: Arc::default(),
+        announce_rule_exclusion: None,
         credit: None,
         latch: None,
         shared_withdraw: SharedWithdrawals::default(),
@@ -814,6 +828,8 @@ async fn scoped_peer_does_not_send_ipv6_unicast_with_link_local_primary_next_hop
     session.negotiated = Some(Arc::new(negotiated));
     let route_next_hop = "2001:db8::2".parse().unwrap();
     let update = OutboundRouteUpdate {
+        announce_rules: Arc::default(),
+        announce_rule_exclusion: None,
         credit: None,
         latch: None,
         shared_withdraw: SharedWithdrawals::default(),
@@ -2579,7 +2595,7 @@ async fn hot_applied_ipv6_next_hop_unlocks_only_a_withheld_family() {
 }
 
 /// A withheld family that negotiated Add-Path send carries its effective
-/// send limit, as `PeerAddPathLimits` would have at establishment.
+/// send limit, as `PeerUp` would have at establishment.
 #[tokio::test]
 async fn hot_applied_ipv6_next_hop_carries_the_add_path_send_limit() {
     let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
@@ -3886,7 +3902,7 @@ async fn check_mpls_set_next_hop_keeps_link_local(safi: Safi, add_path: bool) {
                 orr_vantage: None,
                 per_client_best: false,
                 interpret_rfc1997: true,
-                add_path_send_families: add_path_families.clone(),
+                add_path_send_families: add_path_families.iter().map(|&f| (f, 1)).collect(),
                 add_path_send_max: u32::from(add_path),
                 negotiated_orf_recv: vec![],
                 negotiated_llgr_families: vec![],
@@ -4388,6 +4404,7 @@ async fn action_only_replacement_frames(
         peers
             .into_iter()
             .map(|peer| PeerExportPolicyReplacement {
+                original_registration: None,
                 peer: PeerId::from_addr(peer),
                 export_policy: Some(policy(!initially_self)),
             })
@@ -4433,6 +4450,7 @@ async fn action_only_replacement_frames(
             session
                 .rib_tx
                 .send(RibUpdate::ReplacePeerExportPolicies {
+                    preparation: None,
                     replacements: replacements(),
                     reply,
                 })

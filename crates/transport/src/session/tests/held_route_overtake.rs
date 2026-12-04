@@ -217,7 +217,7 @@ impl Receiver {
                 per_client_best: false,
                 interpret_rfc1997: true,
                 add_path_send_families: if scenario.add_path {
-                    vec![(Afi::Ipv4, Safi::Unicast)]
+                    vec![((Afi::Ipv4, Safi::Unicast), 2)]
                 } else {
                     vec![]
                 },
@@ -374,7 +374,7 @@ async fn run(scenario: Scenario, order: Order, two_paths: bool) -> (Vec<String>,
     }
     let before = receiver.read(&rib_tx).await;
     if order == Order::Unread {
-        return unread_run(scenario, receiver, rib_tx, actor, before).await;
+        return Box::pin(unread_run(scenario, receiver, rib_tx, actor, before)).await;
     }
 
     // The session's own path for the prefix, with enough other rows to need
@@ -622,6 +622,7 @@ async fn apply_after_ack(
         return;
     }
     let replacement = || PeerExportPolicyReplacement {
+        original_registration: None,
         peer,
         export_policy: Some(policy.clone()),
     };

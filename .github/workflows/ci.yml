@@ -486,10 +486,8 @@ jobs:
           cargo test --locked -p rustbgpd-mrt --bench snapshot_allocation -- timing --candidate --smoke
           cargo test --locked -p rustbgpd-mrt --features snapshot-allocation-diagnostics --bench snapshot_allocation -- diagnostic --candidate --smoke
 
-  # Two shards on separate runners. Both build the identical workspace test
-  # set; each runs only its own binaries, one after another, so no two test
-  # binaries share a host (the CLI doctor tests discover live daemons, and
-  # several tests own process-global signal state).
+  # Both runners build the same workspace. Run binaries sequentially: CLI
+  # doctor tests discover live daemons and some tests own process-global signals.
   core_tests:
     name: core tests / rustdoc (shard ${{ matrix.shard }})
     runs-on: ubuntu-latest
@@ -514,7 +512,7 @@ jobs:
         run: >-
           cargo test --locked --workspace --no-run --message-format=json-render-diagnostics
           > "$RUNNER_TEMP/workspace-tests.jsonl"
-      - name: Prove the shards cover every workspace test target exactly once
+      - name: Check workspace test coverage
         run: |
           python3 -m unittest -v scripts/test_check_ci_test_shards.py
           python3 scripts/check_ci_test_shards.py check "$RUNNER_TEMP/workspace-tests.jsonl"
@@ -525,7 +523,13 @@ jobs:
           selectors=$(python3 scripts/check_ci_test_shards.py args "$SHARD")
           read -ra selectors <<<"$selectors"
           cargo test --locked --workspace "${selectors[@]}"
-      # DOC_SHARD in scripts/check_ci_test_shards.py.
+      - name: Run this shard's workspace library tests
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          filters=$(python3 scripts/check_ci_test_shards.py libtest-args "$SHARD")
+          read -ra filters <<<"$filters"
+          cargo test --locked --workspace --lib -- "${filters[@]}"
       - run: cargo test --locked --workspace --doc
         if: matrix.shard == 2
       - run: cargo test --locked -p rustbgpd-wire --features tokio-codec
@@ -560,6 +564,15 @@ jobs:
       - name: Install receipt-tool dependencies
         run: |
           .github/scripts/apt-install.sh --command rg ripgrep
+      - name: Check full limited-client route-work matrix
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_name='manager::tests::first_group_build::authoritative_reload::grouped_limit_work::limited_moves_match_ordinary_one_client_work_in_both_directions'
+          # Keep test-profile assertions and optimize just the RIB for the large fixtures.
+          cargo test --locked -p rustbgpd-rib --lib --config 'profile.test.package.rustbgpd-rib.opt-level=1' \
+            "$test_name" -- --ignored --exact --nocapture | tee "$RUNNER_TEMP/limited-route-work.log"
+          grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/limited-route-work.log"
       - name: Check scale harnesses and receipt classifiers
         run: |
           set -euo pipefail

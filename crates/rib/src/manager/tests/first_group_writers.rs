@@ -100,6 +100,7 @@ fn abandoned_forward_and_authoritative_compensation_keep_their_reply_contracts()
     manager.handle_update(test_peer_up(peer, 1, out));
     let gid = manager.grouped_member_of(peer).unwrap();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer,
         export_policy: Some(deny_default_prefix_chain()),
         reply: oneshot::channel().0,
@@ -107,6 +108,7 @@ fn abandoned_forward_and_authoritative_compensation_keep_their_reply_contracts()
     assert_ne!(manager.grouped_member_of(peer), Some(gid));
     let replacements = || {
         vec![crate::update::PeerExportPolicyReplacement {
+            original_registration: None,
             peer,
             export_policy: None,
         }]

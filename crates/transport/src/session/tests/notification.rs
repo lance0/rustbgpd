@@ -89,7 +89,8 @@ impl tracing::Subscriber for SessionLogCapture {
 }
 
 fn session_log_metadata(metadata: &tracing::Metadata<'_>) -> bool {
-    notification_log_metadata(metadata)
+    metadata.target() == "authoritative_batch_phase"
+        || notification_log_metadata(metadata)
         || connect_failure_log_metadata(metadata)
         || writer_failure_log_metadata(metadata)
         || malformed_attribute_warn_metadata(metadata)
@@ -146,7 +147,7 @@ fn writer_failure_log_metadata(metadata: &tracing::Metadata<'_>) -> bool {
     *metadata.level() == tracing::Level::WARN && metadata.fields().field("error_kind").is_some()
 }
 
-fn capture_session_logs(action: impl FnOnce()) -> Vec<SessionLogFields> {
+pub(super) fn capture_session_logs(action: impl FnOnce()) -> Vec<SessionLogFields> {
     let capture = session_log_capture();
     let thread_id = std::thread::current().id();
     assert!(

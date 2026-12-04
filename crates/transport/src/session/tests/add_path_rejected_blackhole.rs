@@ -119,7 +119,7 @@ async fn setup_then(
             orr_vantage: None,
             per_client_best: false,
             interpret_rfc1997: true,
-            add_path_send_families: vec![(Afi::Ipv4, Safi::Unicast)],
+            add_path_send_families: vec![((Afi::Ipv4, Safi::Unicast), 2)],
             add_path_send_max: 2,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],

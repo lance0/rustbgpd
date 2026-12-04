@@ -130,6 +130,7 @@ fn packed_source_frames(
             &mut cache,
             &update.announce,
             &update.next_hop_override,
+            &[],
             indices,
         )
         .expect("authoritative shared payload must encode");
@@ -190,6 +191,7 @@ async fn authoritative_probe_work(
     let replacements = members
         .iter()
         .map(|&(peer, _, _)| PeerExportPolicyReplacement {
+            original_registration: None,
             peer,
             export_policy: Some(work_policy(NEW)),
         })

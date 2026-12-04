@@ -270,6 +270,7 @@ fn up_session(
             .iter()
             .copied()
             .filter(|(_, safi)| *safi == Safi::Unicast)
+            .map(|family| (family, add_path))
             .collect()
     };
     manager.handle_update(RibUpdate::PeerUp {
@@ -1814,6 +1815,7 @@ fn peers_that_become_private_are_held_to_the_fleet_credit() {
     assert!(manager.grouped_member_of(slow).is_some());
     let (reply, mut result) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
         peer: moved,
         export_policy: Some(super::update_groups_oracle::peer_context_permit_chain()),
         reply,

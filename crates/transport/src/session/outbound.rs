@@ -407,6 +407,8 @@ impl RetiringRest {
         let OutboundRouteUpdate {
             exact_export_snapshot: _,
             announce_source_exclusion: _,
+            announce_rules,
+            announce_rule_exclusion: _,
             // Retired through `own_if_last`, or moved out at admission.
             announce: _,
             evpn_announce: _,
@@ -435,6 +437,7 @@ impl RetiringRest {
             credit: _,
             latch: _,
         } = update;
+        freed_in_one_step(announce_rules.as_slice());
         freed_in_one_step(shared_withdraw.as_slice());
         freed_in_one_step(withdraw);
         freed_in_one_step(end_of_rib);
@@ -592,6 +595,15 @@ fn resumed_log_names(phase: OutboundPhase, afi: Afi, safi: Safi) -> (&'static st
             | P::RtcWithdraw
     );
     (family, withdrawal)
+}
+
+/// Rows `start..end` of an announce-aligned side column. A column may be
+/// shorter than the announcements (empty means none for every row).
+fn aligned_slice<T: Clone>(column: &[T], start: usize, end: usize) -> Arc<Vec<T>> {
+    match column.get(start..end.min(column.len())) {
+        Some(rows) if !rows.is_empty() => Arc::new(rows.to_vec()),
+        _ => Arc::default(),
+    }
 }
 
 impl PendingOutbound {
@@ -829,6 +841,7 @@ impl PendingOutbound {
             let mut slice = OutboundRouteUpdate {
                 exact_export_snapshot: self.update.exact_export_snapshot.clone(),
                 announce_source_exclusion: self.update.announce_source_exclusion,
+                announce_rule_exclusion: self.update.announce_rule_exclusion.clone(),
                 ..OutboundRouteUpdate::default()
             };
             macro_rules! payload {
@@ -891,13 +904,10 @@ impl PendingOutbound {
                         (self.offset + budget).min(self.update.announce.len())
                     };
                     slice.announce = self.update.announce[self.offset..end].to_vec().into();
-                    let overrides_end = end.min(self.update.next_hop_override.len());
-                    if self.offset < overrides_end {
-                        slice.next_hop_override = self.update.next_hop_override
-                            [self.offset..overrides_end]
-                            .to_vec()
-                            .into();
-                    }
+                    slice.next_hop_override =
+                        aligned_slice(&self.update.next_hop_override, self.offset, end);
+                    slice.announce_rules =
+                        aligned_slice(&self.update.announce_rules, self.offset, end);
                     end
                 }
                 OutboundPhase::FlowspecWithdraw => payload!(flowspec_withdraw),
@@ -2055,7 +2065,9 @@ impl PeerSession {
             // route learned from this target back to it. Ordinary RIB paths
             // already exclude these routes, making this branch a cheap
             // defense-in-depth no-op outside the shared transition seam.
-            if update.announce_source_exclusion == Some(route.peer) {
+            // The same envelope also names the RFC 7947 control rules the
+            // RIB excluded for this member; transport only reads the ids.
+            if !update.announces(i) {
                 continue;
             }
             if !self.is_family_negotiated(&route.prefix) {
@@ -4839,6 +4851,7 @@ mod packing_tests {
                     &mut PreparedAttrCache::default(),
                     &routes,
                     &vec![None; rows],
+                    &[],
                     &(0..rows).collect::<Vec<_>>(),
                 )
                 .expect("one same-attribute source encodes");

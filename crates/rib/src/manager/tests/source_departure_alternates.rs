@@ -76,7 +76,7 @@ fn receiver(
     };
     if add_path {
         *add_path_send_max = 2;
-        *add_path_send_families = ipv4_sendable();
+        *add_path_send_families = add_path_limits(ipv4_sendable(), 2);
     } else {
         *per_client_best = true;
     }

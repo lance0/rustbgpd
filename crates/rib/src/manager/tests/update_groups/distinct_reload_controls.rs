@@ -109,7 +109,10 @@ fn distinct_reload_restore_restamps_the_forward_denial_history() {
     });
     assert_eq!(
         restored.try_recv().unwrap().unwrap(),
-        [crate::update::PeerExportPolicyRestoreReceipt::Restored { peer }]
+        [crate::update::PeerExportPolicyRestoreReceipt::Restored {
+            original_matched: false,
+            peer
+        }]
     );
     assert_eq!(
         manager
@@ -232,7 +235,10 @@ fn distinct_reload_restores_shared_wire_state_after_a_later_replacement_fails() 
     });
     assert_eq!(
         restored.try_recv().unwrap().unwrap(),
-        [crate::update::PeerExportPolicyRestoreReceipt::Restored { peer }]
+        [crate::update::PeerExportPolicyRestoreReceipt::Restored {
+            original_matched: false,
+            peer
+        }]
     );
     assert_eq!(distinct_reload_visits(), (0, 0, 0));
     let undo = receivers[0].try_recv().map(delivered).unwrap();

@@ -3705,8 +3705,8 @@ impl RibManager {
 
     /// The most rows one key of `families` can stage toward `peer`: a
     /// withdrawal and an announcement per path, at the largest effective
-    /// Add-Path cap among the families (the scalar send limit is the
-    /// smallest). `None` for send-all, whose paths per key are unbounded.
+    /// Add-Path cap among the families. Families without an exact limit
+    /// use the registration scalar. `None` for send-all, whose paths per key are unbounded.
     pub(super) fn owing_rows_per_key(
         &self,
         peer: PeerId,

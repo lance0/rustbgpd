@@ -69,7 +69,9 @@ impl RibManager {
             for replacement in replacements {
                 manager.replacement_checkpoint(false);
                 let peer = replacement.peer;
-                if !manager.outbound_peers.contains_key(&peer) {
+                if !manager.outbound_peers.contains_key(&peer)
+                    || manager.set_aside_limited_mover(peer, clean)
+                {
                     continue;
                 }
                 let source_policy = (manager.grouped_member_of(peer), &replacement.export_policy);
@@ -155,9 +157,12 @@ impl RibManager {
         update: &RibUpdate,
         gid: usize,
     ) -> bool {
-        let targets = |replacements: &[crate::update::PeerExportPolicyReplacement]| {
+        let targets = |replacements: &[crate::update::PeerExportPolicyReplacement],
+                       clean: Option<bool>| {
             replacements.iter().any(|replacement| {
                 replacement.export_policy.is_none()
+                    && !clean
+                        .is_some_and(|clean| self.set_aside_limited_mover(replacement.peer, clean))
                     && self.changed_membership_matches(
                         replacement.peer,
                         gid,
@@ -177,15 +182,21 @@ impl RibManager {
             RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
                 replacements,
                 reply,
-            } => !reply.is_closed() && targets(replacements),
+            } => !reply.is_closed() && targets(replacements, Some(false)),
             RibUpdate::ApplyPacedExportPolicies {
                 replacements,
                 reply,
                 ..
-            } => !reply.is_closed() && targets(replacements),
-            RibUpdate::ReplacePeerExportPolicies { replacements, .. }
-            | RibUpdate::RestorePeerExportPoliciesAuthoritatively { replacements, .. }
-            | RibUpdate::RestorePacedExportPolicies { replacements, .. } => targets(replacements),
+            } => !reply.is_closed() && targets(replacements, None),
+            RibUpdate::ReplacePeerExportPolicies { replacements, .. } => {
+                targets(replacements, Some(true))
+            }
+            RibUpdate::RestorePeerExportPoliciesAuthoritatively { replacements, .. } => {
+                targets(replacements, Some(false))
+            }
+            RibUpdate::RestorePacedExportPolicies { replacements, .. } => {
+                targets(replacements, None)
+            }
             RibUpdate::PeerSlowState {
                 peer,
                 session_id,

@@ -6613,6 +6613,220 @@ fn per_client_best_pending_diagnostic_does_not_invent_withdrawal() {
     );
 }
 
+/// A denied prefix has no advertised slot to put in the mutation log. Change
+/// a verdict using its ordinary writer after the prestage walk has completed.
+#[test]
+fn stable_denial_rechecks_live_identity_and_label_after_prestaging() {
+    let base = (prefix(1), OTHER1, 0, "old");
+    for changed in [
+        (prefix(2), OTHER1, 0, "old"),
+        (prefix(1), MEMBER, 0, "old"),
+        (prefix(1), OTHER1, 7, "old"),
+        (prefix(1), OTHER1, 0, "new"),
+    ] {
+        let mut manager = staging_manager();
+        let write = |group: &mut GroupRibOut, (p, source, path_id, label): (_, _, _, &str)| {
+            let key = PolicyFilteredRouteKey {
+                prefix: p,
+                source_peer: source,
+                path_id,
+                target_peer: GROUP_FILTERED_PLACEHOLDER,
+            };
+            group.record_policy_filtered(
+                &HashSet::from([base.0, p]),
+                &[(key, Some(Arc::from(label)))],
+                &mut || {},
+            );
+        };
+        for gid in [1, 2] {
+            let mut group = empty_group();
+            write(&mut group, base);
+            manager.group_ribs.insert(gid, group);
+        }
+        manager.begin_prestaged_transition_inventory(1, 2);
+        assert!(manager.prestaged_inventory.is_some());
+        while !manager.extend_prestaged_transition_inventory() {}
+        write(manager.group_ribs.get_mut(&2).unwrap(), changed);
+        assert!(matches!(
+            manager.take_prestaged_transition_inventory(1, 2, &[]),
+            PrestagedInventoryOutcome::Degraded(
+                rustbgpd_telemetry::reason_labels::PacedFallbackCause::InventoryRejected
+            )
+        ));
+        assert!(
+            manager
+                .begin_clean_policy_transition_inventory(1, 2)
+                .is_none()
+        );
+    }
+}
+
+/// Comparing both denial sets needs every term: the counts, one identity per
+/// prefix on both sides, and a bounded walk of each identity map. Live staging
+/// always writes one identity into a fresh map, so write the others directly.
+#[test]
+fn stable_denial_proof_needs_equal_counts_and_single_bounded_identities() {
+    let build = |rows: &[(Prefix, &[PeerId])]| {
+        let mut group = empty_group();
+        for &(prefix, sources) in rows {
+            let keys: Vec<_> = sources
+                .iter()
+                .map(|&source_peer| {
+                    let key = PolicyFilteredRouteKey {
+                        prefix,
+                        path_id: 0,
+                        source_peer,
+                        target_peer: GROUP_FILTERED_PLACEHOLDER,
+                    };
+                    (key, None)
+                })
+                .collect();
+            group.record_policy_filtered(&HashSet::from([prefix]), &keys, &mut || {});
+        }
+        group
+    };
+    let admitted = |old, new| {
+        let mut manager = staging_manager();
+        manager.group_ribs.extend([(1, old), (2, new)]);
+        manager
+            .begin_clean_policy_transition_inventory(1, 2)
+            .is_some()
+    };
+    let one = || build(&[(prefix(1), &[OTHER1])]);
+    let mut roomy = [one(), one()];
+    assert!(admitted(one(), one()));
+    // Equal sizes walk the old set, so try every pair in both directions. A
+    // two-identity map can yield either identity first, so try each.
+    for other in [
+        build(&[(prefix(1), &[OTHER1]), (prefix(2), &[OTHER1])]),
+        build(&[(prefix(1), &[OTHER1, OTHER2])]),
+        build(&[(prefix(1), &[OTHER2, OTHER1])]),
+    ] {
+        let copy = |group: &GroupRibOut| {
+            let mut copy = empty_group();
+            for (prefix, paths) in group.policy_filtered.iter() {
+                copy.policy_filtered.insert(*prefix, paths.clone());
+            }
+            copy
+        };
+        for source in [OTHER1, OTHER2] {
+            assert!(!admitted(copy(&other), build(&[(prefix(1), &[source])])));
+            assert!(!admitted(build(&[(prefix(1), &[source])]), copy(&other)));
+        }
+    }
+    for group in &mut roomy {
+        group
+            .policy_filtered
+            .get_mut(&prefix(1))
+            .unwrap()
+            .reserve(64);
+    }
+    let [old, new] = roomy;
+    assert!(!admitted(old, new));
+}
+
+/// Equal denials must not admit a group that the clean path refuses.
+#[test]
+fn stable_denials_do_not_admit_unsupported_group_state() {
+    type Edit<'a> = &'a dyn Fn(&mut GroupRibOut);
+
+    let key = PolicyFilteredRouteKey {
+        prefix: prefix(1),
+        path_id: 0,
+        source_peer: OTHER1,
+        target_peer: GROUP_FILTERED_PLACEHOLDER,
+    };
+    let blocked = route(prefix(2), OTHER1);
+    let edits: [(&str, Edit); 4] = [
+        ("plain", &|_| {}),
+        ("dirty member", &|group| {
+            group.dirty_members.insert(MEMBER);
+        }),
+        ("tombstone", &|group| {
+            group.tombstones.insert((prefix(2), 0));
+        }),
+        ("OTC-blocked route", &|group| {
+            let prefixes = HashSet::from([prefix(2)]);
+            group.record_otc_blocked(&prefixes, std::slice::from_ref(&blocked), &mut || {});
+        }),
+    ];
+    for (case, edit) in edits {
+        for edited in [1, 2] {
+            let mut manager = staging_manager();
+            for gid in [1, 2] {
+                let mut group = empty_group();
+                group.record_policy_filtered(
+                    &HashSet::from([prefix(1)]),
+                    &[(key, None)],
+                    &mut || {},
+                );
+                if gid == edited {
+                    edit(&mut group);
+                }
+                manager.group_ribs.insert(gid, group);
+            }
+            let admitted = manager
+                .begin_clean_policy_transition_inventory(1, 2)
+                .is_some();
+            assert_eq!(admitted, case == "plain", "{case} on side {edited}");
+        }
+    }
+}
+
+/// Probing a large sparse source is cheap when the destination's walk is
+/// small. If both retain the allocation, a single live row still cannot
+/// authorize an unbounded bucket scan under the fence.
+#[test]
+fn stable_denial_proof_bounds_physical_buckets_on_the_walked_side() {
+    let mut manager = staging_manager();
+    for (gid, sparse) in [(1, true), (2, false), (3, true)] {
+        let mut group = empty_group();
+        for index in 0..if sparse { 128 } else { 1 } {
+            let p = growth_prefix(index);
+            let key = PolicyFilteredRouteKey {
+                prefix: p,
+                path_id: 0,
+                source_peer: OTHER1,
+                target_peer: GROUP_FILTERED_PLACEHOLDER,
+            };
+            group.record_policy_filtered(&HashSet::from([p]), &[(key, None)], &mut || {});
+        }
+        if sparse {
+            let retired = (1..128).map(growth_prefix).collect::<HashSet<_>>();
+            group.record_policy_filtered(&retired, &[], &mut || {});
+        }
+        manager.group_ribs.insert(gid, group);
+    }
+    assert!(
+        manager
+            .begin_clean_policy_transition_inventory(1, 2)
+            .is_some()
+    );
+    assert!(
+        manager
+            .begin_clean_policy_transition_inventory(2, 1)
+            .is_some()
+    );
+    assert!(
+        manager
+            .begin_clean_policy_transition_inventory(1, 3)
+            .is_none()
+    );
+    // With no denial left there is nothing to walk, whatever is allocated.
+    for gid in [1, 3] {
+        manager
+            .group_ribs
+            .get_mut(&gid)
+            .unwrap()
+            .record_policy_filtered(&HashSet::from([growth_prefix(0)]), &[], &mut || {});
+    }
+    assert!(
+        manager
+            .begin_clean_policy_transition_inventory(1, 3)
+            .is_some()
+    );
+}
+
 /// ADR-0105 exclusion (ADR-0126 Decision 8): a per-client-best
 /// group on EITHER side rejects the clean-transition inventory
 /// even when every other clean term holds; plain groups with the
@@ -6784,7 +6998,11 @@ const CLEAN_DESTINATION: usize = 2;
 
 /// Run one inventory chunk over `keys` against the manager's current
 /// group tables.
-fn extend_inventory(m: &RibManager, keys: &[(Prefix, u32)], rs_asns: &[u32]) -> Option<()> {
+fn extend_inventory(
+    m: &RibManager,
+    keys: &[(Prefix, u32)],
+    rs_asns: &[u32],
+) -> Result<(), rustbgpd_telemetry::reason_labels::PacedFallbackCause> {
     let mut inventory = CleanPolicyTransitionInventoryBuilder::default();
     m.extend_clean_policy_transition_inventory(
         CLEAN_SOURCE,
@@ -6805,9 +7023,10 @@ fn inventory_manager(source: GroupRibOut, destination: GroupRibOut) -> RibManage
 /// Degradation paths of the clean-transition inventory walk, each of
 /// which hands the whole cohort back to the authoritative per-peer
 /// machinery: a source flip under the snapshot, and an RFC 7947
-/// control-form community in the delta. Both are asserted against the
-/// accepting shape so the `None` is attributable to the tested term
-/// and not to the wire-form change that carries it.
+/// control set that differs between the generations. Both are asserted
+/// against the accepting shape so the `Err` is attributable to the tested
+/// term and not to the wire-form change that carries it. A control set
+/// equal on both sides rides the shared delta under its rule.
 #[test]
 fn clean_transition_inventory_degrades_on_source_flip_and_control_tag() {
     // Control-space for RS_ASN: administrator 0 (`0:TARGET_ASN`, the
@@ -6825,24 +7044,51 @@ fn clean_transition_inventory_degrades_on_source_flip_and_control_tag() {
 
     let m = inventory_manager(staged(OTHER1, None), staged(OTHER2, None));
     assert!(
-        extend_inventory(&m, &keys, &[]).is_none(),
+        extend_inventory(&m, &keys, &[]).is_err(),
         "a source flip under the snapshot degrades the cohort"
     );
 
     let m = inventory_manager(staged(OTHER1, None), staged(OTHER1, Some(PLAIN_COMM)));
     assert!(
-        extend_inventory(&m, &keys, &[RS_ASN]).is_some(),
+        extend_inventory(&m, &keys, &[RS_ASN]).is_ok(),
         "the same-source wire-form change alone stays on the shared path"
     );
 
     let m = inventory_manager(staged(OTHER1, None), staged(OTHER1, Some(TAGGED_COMM)));
-    assert!(
-        extend_inventory(&m, &keys, &[RS_ASN]).is_none(),
-        "a control-form community in the delta degrades the cohort"
+    assert_eq!(
+        extend_inventory(&m, &keys, &[RS_ASN]),
+        Err(rustbgpd_telemetry::reason_labels::PacedFallbackCause::RsControlChanged),
+        "a control set changed between the generations degrades the cohort"
     );
     assert!(
-        extend_inventory(&m, &keys, &[]).is_some(),
+        extend_inventory(&m, &keys, &[]).is_ok(),
         "with no rs-control ASN in the cohort the same delta stays shared"
+    );
+
+    // The same control set on both sides with a changed attribute rides.
+    let tagged = |local_pref| {
+        let mut route = route_with_comm(prefix(1), OTHER1, TAGGED_COMM);
+        let mut attrs = route.attributes.to_vec();
+        attrs.push(PathAttribute::LocalPref(local_pref));
+        route.attributes = crate::attr_set::AttrSet::new(attrs);
+        group_with(&[announce_route_delta(route)])
+    };
+    let m = inventory_manager(tagged(100), tagged(200));
+    let mut inventory = CleanPolicyTransitionInventoryBuilder::default();
+    assert_eq!(
+        m.extend_clean_policy_transition_inventory(
+            CLEAN_SOURCE,
+            CLEAN_DESTINATION,
+            &keys,
+            &[RS_ASN],
+            &mut inventory,
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        inventory.rules,
+        [1],
+        "the tagged row carries its interned rule"
     );
 }
 
@@ -6902,10 +7148,10 @@ fn clean_transition_source_flip_emits_one_structured_info_event() {
         // Sibling tests may register this process-wide callsite without a
         // subscriber. Warm it inside this scope, then refresh its cached
         // interest before measuring the real degradation.
-        assert!(extend_inventory(&manager, &[key], &[]).is_none());
+        assert!(extend_inventory(&manager, &[key], &[]).is_err());
         tracing::callsite::rebuild_interest_cache();
         captured.lock().unwrap().clear();
-        assert!(extend_inventory(&manager, &[key], &[]).is_none());
+        assert!(extend_inventory(&manager, &[key], &[]).is_err());
     });
 
     let events = captured.lock().unwrap();
@@ -6937,19 +7183,19 @@ fn clean_transition_inventory_degrades_on_table_drift() {
 
     let m = inventory_manager(staged(), group_with(&[]));
     assert!(
-        extend_inventory(&m, &keys, &[]).is_none(),
+        extend_inventory(&m, &keys, &[]).is_err(),
         "the destination no longer stages the snapshot key"
     );
 
     let m = inventory_manager(group_with(&[]), staged());
     assert!(
-        extend_inventory(&m, &keys, &[]).is_none(),
+        extend_inventory(&m, &keys, &[]).is_err(),
         "the source no longer stages the snapshot key"
     );
 
     let m = inventory_manager(staged(), staged());
     assert!(
-        extend_inventory(&m, &keys, &[]).is_some(),
+        extend_inventory(&m, &keys, &[]).is_ok(),
         "an undrifted pair completes the chunk"
     );
 }

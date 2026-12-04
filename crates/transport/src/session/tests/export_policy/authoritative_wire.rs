@@ -39,8 +39,13 @@ struct Delta {
 
 impl Member {
     async fn register(primary: &mpsc::Sender<RibUpdate>, last: u8) -> Self {
+        Self::register_with_role(primary, last, false).await
+    }
+
+    async fn register_with_role(primary: &mpsc::Sender<RibUpdate>, last: u8, rs: bool) -> Self {
         let (mut session, _) = make_test_session_with_rib(65001, 65002);
         session.rib_tx = primary.clone();
+        session.config.route_server_client = rs;
         session.peer_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, last));
         let (client, socket) = connected_stream_pair().await;
         session.test_install_stream(client);
@@ -179,6 +184,7 @@ async fn reload_and_restore(filler: u32) -> (Vec<[Delta; 2]>, Vec<usize>) {
         assert_eq!(group(&primary, peers[1]).await.unwrap(), source);
         let replacements = peers
             .map(|peer| PeerExportPolicyReplacement {
+                original_registration: None,
                 peer,
                 export_policy: Some(policy(target)),
             })
@@ -203,7 +209,10 @@ async fn reload_and_restore(filler: u32) -> (Vec<[Delta; 2]>, Vec<usize>) {
         } else {
             assert_eq!(
                 restored.await.unwrap().unwrap(),
-                [peers[1], peers[0]].map(|peer| PeerExportPolicyRestoreReceipt::Restored { peer })
+                [peers[1], peers[0]].map(|peer| PeerExportPolicyRestoreReceipt::Restored {
+                    original_matched: false,
+                    peer
+                })
             );
         }
         pages.push(rustbgpd_rib::authoritative_reload_build_pages() - before);
@@ -238,5 +247,9 @@ async fn authoritative_reload_and_restore_match_synchronous_receiver_updates() {
 }
 
 mod exact_probe_work;
+mod rs_control_rules;
+mod stable_denial;
 
 mod dirty_prestage;
+
+mod refusal_recovery;

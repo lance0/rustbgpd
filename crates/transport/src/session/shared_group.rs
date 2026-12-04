@@ -156,6 +156,8 @@ fn source_grouped_indices(peers: impl Iterator<Item = PeerId>) -> Vec<usize> {
 #[derive(Clone)]
 pub(super) struct SharedAnnounceChunk {
     pub(super) source: PeerId,
+    /// The RFC 7947 control rule of every route in the chunk (`0` for none).
+    pub(super) rule: u32,
     pub(super) afi: Afi,
     pub(super) safi: Safi,
     pub(super) bytes: Bytes,
@@ -194,7 +196,10 @@ struct ProgressiveStateInner {
 /// allocation address, so a freed and reused address cannot match, without
 /// retaining the routes.
 enum SharedPayload {
-    Unicast(Weak<Vec<Route>>),
+    /// The announce rows and their control rule column: chunks carry rule
+    /// ids, so a member must read the same column the encoder grouped by.
+    /// An empty column is not pinned: every envelope owns its own default.
+    Unicast(Weak<Vec<Route>>, Option<Weak<Vec<u32>>>),
     Vpn(Weak<Vec<rustbgpd_rib::VpnRibRoute>>),
     Evpn(Weak<Vec<rustbgpd_rib::EvpnRibRoute>>),
 }
@@ -207,13 +212,24 @@ impl SharedPayload {
         } else if !update.vpn_announce.is_empty() {
             Self::Vpn(Arc::downgrade(&update.vpn_announce))
         } else {
-            Self::Unicast(Arc::downgrade(&update.announce))
+            Self::Unicast(
+                Arc::downgrade(&update.announce),
+                (!update.announce_rules.is_empty()).then(|| Arc::downgrade(&update.announce_rules)),
+            )
         }
     }
 
     fn matches(&self, update: &OutboundRouteUpdate) -> bool {
         match self {
-            Self::Unicast(payload) => std::ptr::eq(payload.as_ptr(), Arc::as_ptr(&update.announce)),
+            Self::Unicast(payload, rules) => {
+                std::ptr::eq(payload.as_ptr(), Arc::as_ptr(&update.announce))
+                    && match rules {
+                        None => update.announce_rules.is_empty(),
+                        Some(rules) => {
+                            std::ptr::eq(rules.as_ptr(), Arc::as_ptr(&update.announce_rules))
+                        }
+                    }
+            }
             Self::Vpn(payload) => std::ptr::eq(payload.as_ptr(), Arc::as_ptr(&update.vpn_announce)),
             Self::Evpn(payload) => {
                 std::ptr::eq(payload.as_ptr(), Arc::as_ptr(&update.evpn_announce))
@@ -423,6 +439,7 @@ fn encode_chunks<E>(
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct SharedGroupKey {
     source: PeerId,
+    rule: u32,
     attrs_ptr: usize,
     next_hop: Option<IpAddr>,
     link_local_next_hop: Option<Ipv6Addr>,
@@ -445,6 +462,7 @@ enum SharedGroupBody {
 
 struct SharedGroup {
     source: PeerId,
+    rule: u32,
     body: SharedGroupBody,
 }
 
@@ -464,6 +482,7 @@ pub(super) fn encode_shared_unicast_slice<'r>(
     cache: &mut PreparedAttrCache<'r>,
     announce: &'r [Route],
     next_hop_override: &[Option<rustbgpd_policy::NextHopAction>],
+    rules: &[u32],
     indices: &[usize],
 ) -> Option<Vec<SharedAnnounceChunk>> {
     let max_len = usize::from(rustbgpd_wire::MAX_MESSAGE_LEN);
@@ -479,6 +498,7 @@ pub(super) fn encode_shared_unicast_slice<'r>(
             return None;
         }
         let nh_override = next_hop_override.get(i).and_then(Option::as_ref);
+        let rule = rules.get(i).copied().unwrap_or(0);
         let attrs =
             export.prepared_unicast_attributes_cached(cache, route, local_ipv4, nh_override);
         // `finish_unicast_candidate` picks IPv4-body vs MP_REACH from the
@@ -492,6 +512,7 @@ pub(super) fn encode_shared_unicast_slice<'r>(
                 (
                     SharedGroupKey {
                         source: route.peer,
+                        rule,
                         attrs_ptr: Arc::as_ptr(&attrs) as usize,
                         next_hop: None,
                         link_local_next_hop: None,
@@ -512,6 +533,7 @@ pub(super) fn encode_shared_unicast_slice<'r>(
             }) => (
                 SharedGroupKey {
                     source: route.peer,
+                    rule,
                     attrs_ptr: Arc::as_ptr(&attrs) as usize,
                     next_hop: Some(next_hop),
                     link_local_next_hop,
@@ -555,6 +577,7 @@ pub(super) fn encode_shared_unicast_slice<'r>(
             index.insert(key, groups.len());
             groups.push(SharedGroup {
                 source: route.peer,
+                rule,
                 body: body_seed,
             });
         }
@@ -602,6 +625,7 @@ pub(super) fn encode_shared_unicast_slice<'r>(
         };
         chunks.extend(encoded?.into_iter().map(|bytes| SharedAnnounceChunk {
             source: group.source,
+            rule: group.rule,
             afi,
             safi: Safi::Unicast,
             bytes,
@@ -666,6 +690,7 @@ pub(super) fn encode_shared_vpn_slice(
             )?;
             chunks.extend(encoded.into_iter().map(|bytes| SharedAnnounceChunk {
                 source,
+                rule: 0,
                 afi,
                 safi,
                 bytes,
@@ -725,6 +750,7 @@ pub(super) fn encode_shared_evpn_slice(
             )?;
             chunks.extend(encoded.into_iter().map(|bytes| SharedAnnounceChunk {
                 source,
+                rule: 0,
                 afi,
                 safi,
                 bytes,
@@ -932,6 +958,7 @@ impl PeerSession {
                     &mut cache,
                     &update.announce,
                     &update.next_hop_override,
+                    &update.announce_rules,
                     &order[idx..end],
                 )
             }?;
@@ -975,13 +1002,18 @@ impl PeerSession {
         Some(next)
     }
 
-    /// Split horizon (own-source exclusion) plus negotiated-family filter.
+    /// Split horizon (own-source exclusion), the RFC 7947 control rules the
+    /// RIB excluded for this member, plus negotiated-family filter.
     pub(super) fn wants_shared_chunk(
         &self,
         update: &OutboundRouteUpdate,
         chunk: &SharedAnnounceChunk,
     ) -> bool {
         update.announce_source_exclusion != Some(chunk.source)
+            && update
+                .announce_rule_exclusion
+                .as_deref()
+                .is_none_or(|exclusion| !exclusion.excludes(chunk.rule))
             && self
                 .negotiated_families()
                 .contains(&(chunk.afi, chunk.safi))

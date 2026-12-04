@@ -603,6 +603,104 @@ the whole cohort. The normal probe budget and its reserved dirty-row
 headroom still apply. A successful proof still computes its current maximum
 when installed in the cache.
 
+**Amended:** 2026-12-01 — a single-best unicast cohort can keep a small,
+unchanged set of export denials across a reload. The source and destination
+must agree on each denied prefix, source peer, path ID and policy label. A
+denied prefix has no advertised row, so the write log above does not record
+a denial. The RIB therefore compares the live denials themselves, before
+preparation and again under the fence, and does so on the full fenced walk
+too. It walks the cheaper denial index and probes the other by key. Before
+reserving each member's writer slot, it also checks that the member's
+history holds exactly the group's denials, stamped with that member and
+without its own routes. No route, policy or session change runs between
+these fenced checks and the commit. The timers that can run between polls
+cannot change routes, denials or what a receiver is sent.
+
+A commit keeps that history and adds the destination's denials to the
+member's counters by policy label, leaving out its own routes. It publishes
+no denial events, as the authoritative batch publishes none for an unchanged
+denial. Renaming the policy changes the counter label, so that reload still
+takes authoritative apply. The retired source's denials share its existing
+page budget. Any other difference hands the cohort off before anything is
+sent, as `clean_transition/inventory_rejected`, and a debug line gives the
+reason. Groups with OTC-blocked routes are refused under the same cause.
+Members of VPN and per-client-best groups are still refused earlier, as
+`ineligible_shape` (ADR-0126 Decision 8 covers per-client best).
+
+The shared proof runs in one actor poll. Its walk covers at most **64 ordered
+entries or physical hash buckets**, and each checked prefix must hold a single
+identity in a map of bounded size. The bucket limit is the tighter one for
+ordinary groups: 57 denials grow a hash table to 128 buckets, so two such
+groups share a reload only up to 56. A table that a paged build published
+uses an ordered index, and a pair reaches 64 when either side has one. A
+clean commit moves its members to an ordinary table, so with 57 to 64 denials
+the next reload hands off. Counting only live entries would let a sparse
+hash table scan far more buckets. The limit also caps each member's history
+check. These checks add up across members, within the existing poll budget.
+The value 64 is a deliberate work limit. It is not a latency bound, and the
+cost at the limit has not been timed.
+
+In operator terms: a group in a normal table keeps at most 56 stable denials
+on this path. Larger sets take the authoritative path. Denial tables don't
+shrink when denials are removed, but the walk takes the cheaper side, so a
+reload hands off for size only when both the current group's and the
+destination group's denial tables once held more than 56. A freshly prepared
+destination with 56 or fewer denials passes whatever the current table's
+size.
+
+A dataset's contents can change without a table write. The staged verdicts
+then change only when the separate re-evaluation restages them, and this
+proof compares only staged verdicts. A reload generation publishes its
+datasets after the policy phase has settled every prepared destination, and
+its re-evaluation then restages the groups that its members joined.
+
+Larger unchanged denial sets still take the authoritative handoff. Sharing
+them would need a paged proof of both the group sets and each member's
+history, with entries for denied-only changes in the change log, and a
+recovery that also completes in pages under sustained churn.
+
+**Amended:** 2026-12-04 — a changed key that carries an RFC 7947 control
+community for one of the cohort's RS ASNs no longer sends the whole cohort to
+the authoritative path. Such a key's verdicts toward each member depend only on
+its SOURCE control communities, the RS ASN and the member's ASN, and an export
+policy reload does not change the source route. The inventory walk, the
+prestaged walk and the fenced re-check of logged keys therefore intern each
+distinct control set, projected onto the cohort's RS ASNs, as a rule. Each
+announcement row carries its rule id (`0` for no control community). A key
+whose two generations hold different control sets hands the cohort off as
+`clean_transition/rs_control_changed` before anything is sent. Both groups stage
+from the same Loc-RIB route, so this is a defensive check.
+
+After the inventory, one paced phase takes every rule's verdict toward members
+that the rule does not name, once per RS ASN. It also indexes the ASNs each
+rule names and rewrites the tagged rows into one copy per RS ASN, with control
+communities scrubbed and the shared prepend applied. Both steps run in
+1,024-item slices under the poll budget. Each rs-control member then takes
+three envelopes: the raw
+rows minus every tagged row, its RS ASN's copy minus the rules that suppress
+it, and a private envelope for rules naming it with their own prepend count.
+Members that no rule names share one exclusion `Arc`. A named member gets its
+own copy. Members with control off take the raw rows. Transport reads only
+the rule id of each row and the member's exclusion. The RIB remains the only
+evaluator. The shared encoder groups rows by source and rule and skips chunks
+of excluded rules.
+
+The verdict pass costs O(rules × RS ASNs + named pairs), the copies cost
+O(tagged rows × RS ASNs), and each named member's private rows cost what its
+rules cover; those rows are rewritten one slice per probe stride, as is
+the plan of which rules name the member. Each rule's verdicts toward the
+targets it names come from one pass over its communities. The rule index
+reserves its row bound before the walk, and each RS ASN's target index
+reserves the rules' total control-community count, so neither rehashes
+inside a stride. A fallback after the copies exist releases them and any
+private rows a route per checkpoint. None of
+these grows with members that no rule names. Member install still visits
+every announce-to-none key once per rs-control member to seed its count
+correction. The commit stride charges each member that visit, so a stride
+holds whole members up to one route slice of work, but the total remains
+O(rs-control members × announce-to-none keys). The authoritative batch still
+refuses a tagged cohort.
+
 ## Context
 
 A live policy reload can move hundreds of route-reflector or route-server
@@ -677,9 +775,8 @@ the ordinary exact-probe path rather than growing retained state.
 
 The fast RIB path accepts only clean, grouped-to-grouped, plain single-best
 unicast members moving across one source/destination group pair. Clean
-requires zero policy-filtered routes in both the source and destination
-groups, so the fast path covers only permit-set-preserving (attribute-only)
-policy changes; a policy that filters even one route always falls back. Dirty
+requires an unchanged permit set. Existing denials must pass the bounded
+single-best identity, label and member-history checks described above. Dirty
 or forced members, Add-Path, per-client-best, ORF, RTC, VPN or other private
 family state, selection gates, stale generations, closed or saturated writer
 channels, and exact-export rejection cause a fail-closed handoff before the
@@ -756,6 +853,14 @@ rollback restores the captured priors; a failed rollback returns an error and
 leaves retry intent where the existing per-peer path can preserve it. A later
 persistence failure replays the successful transaction's returned prior token
 through the same transaction owner.
+
+During forward cohort setup, a timeout or dropped reply does not say which
+export chain the session installed. If that member's import chain did not
+change, rollback starts with that member, even if the timeout was spent
+waiting for mailbox space. The ordinary restore reinstalls its prior session
+chain and accounts for the RIB registration. A definite session refusal or
+closed mailbox does not add the member to the RIB restore. Failure during
+rollback never puts the candidate back.
 
 Rollback session and bookkeeping restoration remains newest first and may do
 O(peers) bounded session work. PeerManager supplies the captured RIB priors in
@@ -945,3 +1050,46 @@ semantics for both newly created and already-maintained destinations.
 - The measured completion win is retained together with its measured delivery-
   gap regression. Neither the ADR nor the microbenchmark receipts turn that
   regression into a success claim.
+
+### Exact-export refusals on reserved announcements
+
+A prepared member of a batched unicast transition clears an existing exact-export
+refusal immediately before moving groups when its reserved envelopes announce
+that key. The shared announcement excludes its source. A changed per-client
+lane has its own member-specific announcement. Degraded members retain their
+refusals for recovery. The ordinary refusal writer updates the source slot, and
+the destination join recounts the remaining refusals. Selection and clears can
+both grow with the number of members times the number of changed rows in a
+single actor turn.
+
+### 2026-12-01 amendment — limited clients in batched policy moves
+
+On apply and restore, the shared batch keeps eligible unlimited movers together.
+Each mover with an active outbound prefix limit takes the ordinary per-client
+resync, which enforces that client's admission limit. If every mover for a
+destination has a limit and no prepared destination table is usable, the first
+mover can build the table in one actor turn. An unlimited member can still be
+in the original group. If the last mover empties that group, releasing its table
+can also take one actor turn. Either operation can delay updates to unrelated
+groups on the same daemon.
+
+The size of a destination build, the rows and clones in a client resync, and
+the size of the old table released are separate costs. Regroup also updates
+membership and residue gauges, reclaims unused policy records and may publish
+and sort a new export roster. Recounting registered peers for each mover can
+make total peer visits grow quadratically when the fleet and mover counts
+grow together. Qualification must cover unrelated update waits during these
+operations in both directions, total move time and memory.
+
+When a startup gate exists, capturing summaries for Q clients can inspect
+every waiter in every affected family for each client. Repeating a capture
+over K commands can therefore take K × Q × W visits when those counts stay
+fixed, where W is the total number of waiters examined for one client.
+Measure startup holds and partially released holds with probes during
+capture. Include all of these visits in the whole-move comparison.
+
+A paced apply or restore moves at most one client with an active outbound
+prefix limit. Each limited move requires a full-table resync on large tables
+and can hold up the entire RIB actor. Unlimited movers still follow the
+usual time budget. When a second limited mover would enter the command,
+it and the remaining clients stay in caller order for the next command.

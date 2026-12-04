@@ -711,6 +711,9 @@ reloadstall <n_peers> <total_prefixes> <daemon_port> <daemon_pid> \
   departure closes only the first producer, checks the inventory at all
   699 survivors and requires a positive source-departure input page counter
   on both legs. Grade this pair with `--first-source-rows 200000`.
+  Each window also reports `departure_private_pages`, the pages that released
+  a departed peer's detached outbound tables. Grouped clients can report
+  zero, so the grader does not require a positive count.
 
   Each reload requires all members' new export inventories, one successfully
   applied SIGHUP and one IPv4 refresh reply per member, including the receive-only
@@ -1065,6 +1068,57 @@ and `PROBE_PREFIXES` (a 50 ms `rbgp health` loop plus a 250 ms
 `rbgp rib --prefix` loop over the listed prefixes, logged per call). The
 pinned dual-stack shape lives in
 [`docs/perf/artifacts/ixp-dualstack-2026-09/README.md`](../../../docs/perf/artifacts/ixp-dualstack-2026-09/README.md).
+
+### Route-server control-community share (env vars, all additive)
+
+Absent or `0`, no route carries a control community and the announcements
+are byte-for-byte the historical ones.
+
+- `RELOADSTALL_RS_CONTROL_TAG_SHARE=F` (0.0..=1.0) tags about `F` of the IPv4
+  base routes with RFC 7947 route-server control communities. Each tagged
+  route names one to three target member ASNs (never its own), drawn
+  Zipf-weighted (exponent 1.5) over a seeded member ranking, so the five
+  heaviest members collect most targets. About 5% of tagged routes say
+  "announce only to" (`RS:0:0` plus `RS:1:<asn>` per target). The rest say
+  "do not announce to", half as standard `0:<asn>` and half as large
+  `RS:0:<asn>`. `RS` is the generator's daemon ASN, 4200000000. Each packing
+  chunk is split into one UPDATE per control set, so a tagged run sends more,
+  smaller UPDATEs. Route Refresh replays send the same attributes. The
+  generated route-server neighbors keep `rs_control_communities` at its
+  default, which is on for route-server clients, so the generator needs no
+  extra knob.
+- `RELOADSTALL_RS_CONTROL_TAG_SEED=N` (default 1) seeds both the per-route
+  choices and the member ranking.
+
+A withheld route is excluded from that observer's initial-convergence and
+reload-completion targets. An observer with nothing left to receive
+completes at the trigger. After each reload,
+`reloadstall_rs_control_leaks,reload,count` counts withheld routes that
+reached a changed observer. A nonzero count fails the run. A delivery
+during initial convergence or after that row stays latched. The check
+before the next reload or after the final teardown then fails the run. The run prints one
+`rs_control_tags_summary {...}` JSON line before the sessions start. It
+records `share`, `seed`, `routes`, `tagged`, `tagged_share`,
+`distinct_control_sets`, `announce_only`, `standard`, `large`, `zipf_s`,
+`heavy_target_asns` (the five heaviest) and `suppressed_pairs` (route and
+observer pairs the daemon must withhold). Requires the native SIGHUP IPv4
+reload mode: no flapstorm, dual-stack, iBGP-RR, overlap, received-view,
+filtering, trips, pacing windows, or `--convergence-only`.
+
+Every native SIGHUP reload, tagged or not, also prints
+`reloadstall_policy_transition,reload,{"outcome":count,...}`. It is the
+increase in `bgp_rib_policy_transition_total` by outcome, from a scrape before
+staging to one after receiver completion. `committed` is the clean shared
+transition. `fallback_handoff` means the cohort went to the per-peer apply.
+The value is `absent` when the daemon does not export the family.
+
+Smoke shape (small and untimed; the CI settlement test uses the same shape):
+
+```text
+python3 gen-scenario.py 12 <scenario-dir> <port> 12
+RELOADSTALL_RS_CONTROL_TAG_SHARE=0.7 RELOADSTALL_CYCLE_QUIESCE_SECS=1 \
+  reloadstall 12 12000 <port> <daemon_pid> <live.rpol> <gen-a.rpol> <gen-b.rpol> 2 1 12
+```
 
 ### Heterogeneous export shape and actor-turn record (all additive)
 
