@@ -1474,6 +1474,7 @@ fn route_chunk_and_its_coalesced_flush_are_observed_as_separate_work_units() {
             ("attribute_gc".to_owned(), 0),
             ("flowspec_validation".to_owned(), 0),
             ("source_departure_input".to_owned(), 0),
+            ("source_departure_private".to_owned(), 0),
         ]),
         "one announce batch is one chunk plus one drained-batch tail"
     );

@@ -52,6 +52,7 @@ use crate::PeerId;
 use crate::fast_hash::ShardedMap;
 use peer_lifecycle::{PeerUpRegistration, SessionTeardownDisposition};
 use pending_session::PendingSessionMap;
+mod private_departure;
 mod route_refresh;
 mod selection_deferral;
 mod service_opportunity;
@@ -3174,9 +3175,7 @@ impl RibManager {
         }
         self.attr_intern_gc_displaced = self.attr_intern_gc_displaced.saturating_add(displaced);
         let now = tokio::time::Instant::now();
-        let deadline = *self
-            .attr_intern_gc_deadline
-            .get_or_insert(now + ATTR_INTERN_GC_INTERVAL);
+        let deadline = self.arm_attr_gc();
         if self.attr_intern.capacity() <= ATTR_INTERN_GC_DISPLACED_LIMIT
             || self.attr_intern_gc_displaced >= ATTR_INTERN_GC_DISPLACED_LIMIT
             || now >= deadline
@@ -3186,6 +3185,13 @@ impl RibManager {
             // single large-table sweep exceeds the actor work budget.
             self.gc_attr_intern();
         }
+    }
+
+    /// Schedule a sweep without running one. An earlier deadline stands.
+    fn arm_attr_gc(&mut self) -> tokio::time::Instant {
+        *self
+            .attr_intern_gc_deadline
+            .get_or_insert_with(|| tokio::time::Instant::now() + ATTR_INTERN_GC_INTERVAL)
     }
 
     /// EVPN export staging interns policy output, so a committed row that
@@ -5997,7 +6003,11 @@ impl RibManager {
                     }
                     SessionTeardownDisposition::NoRegistration
                     | SessionTeardownDisposition::TeardownActive => {
-                        if self.source_departure.is_none() {
+                        if self
+                            .source_departure
+                            .as_ref()
+                            .is_none_or(|job| job.private_only)
+                        {
                             self.prune_exact_export_rejections();
                         }
                         self.ensure_all_route_pages_advanced(page_versions);
@@ -8703,7 +8713,8 @@ impl RibManager {
                 let mut first = true;
                 loop {
                     let unit = source_departure::quiet_clock();
-                    let input_page = self.departure_input_page_due();
+                    let retirement_page =
+                        self.departure_input_page_due() || self.departure_private_page_due();
                     let departed = self.poll_source_departure_unit(std::mem::take(&mut first));
                     #[cfg(test)]
                     {
@@ -8717,7 +8728,7 @@ impl RibManager {
                         longest_departure_unit = longest_departure_unit.max(now - unit);
                     }
                     if !departed
-                        || input_page
+                        || retirement_page
                         || self.source_departure.is_none()
                         || self.dampening_history.notice_failed()
                         || !self.source_departure_quiet()

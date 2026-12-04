@@ -1132,9 +1132,49 @@ prefix index identifies conflicting UPDATEs until delivery completes, then
 retires in pages as well. Ordinary route reads, session changes, and End-of-RIB
 stay ordered behind the departure.
 
-After an ordinary teardown retires the source’s Adj-RIB-In, the actor writes
-an INFO event, `physical source departure setup poll`, with `phase="finish"`
-once synchronous cleanup or the final paged cleanup has completed. The `peer` identifies the retired source.
+Ordinary teardown also detaches the departing receiver’s private advertised routes,
+its pending regroup baseline and its export-policy denial history. These rows
+become inaccessible immediately. Small teardowns can finish in the same
+poll. Across all departing sessions, the actor releases at most 1,024 entries
+per poll from those tables, including individual denied Add-Path keys. The
+existing departure job carries any remaining tables into later polls, after it
+has delivered the peer's routes. An empty table adds no page unless its
+retained storage outlasts the current poll's allowance. Each page in the job
+adds one `source_departure_private` observation to the actor work histogram.
+Cleanup in the teardown poll adds none. An unrelated unicast update can pass
+between pages. Sparse standard hash tables can still require a long scan of
+empty buckets or a large backing allocation to be freed in one poll.
+
+**What a live departure job holds.** The rules are the same whether the job
+delivers routes, frees private tables or does both.
+
+| Work | While the job is live |
+|------|-----------------------|
+| Readiness queries | Answered between polls and at checkpoints |
+| Unicast-only UPDATE from another peer | Can pass between pages if it shares no prefix with the job. A job that owes no unicast prefix checks no rows |
+| Installed export-chain reads | Can be served between pages |
+| Best-path lookups and explanations that name no receiver | Can be served between pages unless the job holds the prefix's family. A job that only frees private tables holds no family |
+| Other operator reads and summaries | Wait |
+| Graceful-restart, LLGR, refresh-window and selection-deferral timers | Wait, and keep their original deadlines. The attribute-GC timer also waits, but a sweep during an admitted UPDATE, or at the end of a job that does more than free private tables, clears its deadline |
+| End-of-RIB hold and conditional-advertisement timers | Run only if their expiry sends nothing |
+| Dirty resync, owed rows, initial replays and first-group builds | Wait |
+| End-of-RIB for the job's families | If the job delivers routes, waits until it ends, including any private pages after the last withdrawal. A job that only frees private tables holds no family, but marker retries still wait |
+| Session changes, commands and other primary messages | Stay in queue order behind the job |
+
+This hold has no fixed time limit, but the job cannot starve. Its detached
+tables cannot grow, and each private page except the last spends all 1,024
+units. At a seam between pages, the job admits at most one independent UPDATE
+from the head of the queue and applies all of its route chunks. If the job
+has unicast keys, it first checks that UPDATE at 16 rows per poll. One small
+UPDATE can also pass a held head for every 16,384 units of completed work.
+The total hold therefore depends on the peer's input and receivers, the size
+of its detached storage and the UPDATEs admitted between pages.
+
+For a peer that had an Adj-RIB-In, the actor writes an INFO event,
+`physical source departure setup poll`, with `phase="finish"` once all of
+its synchronous or paged cleanup has completed, including the private tables.
+A peer with no Adj-RIB-In writes no event, whatever the size of its outbound
+tables. The `peer` identifies the retired source.
 `end_epoch_us` timestamps the end of the owning actor poll in Unix
 microseconds. `elapsed_ns` measures the entire poll. `remaining_rows`
 is zero and `multiple` reports whether several sources completed in that
