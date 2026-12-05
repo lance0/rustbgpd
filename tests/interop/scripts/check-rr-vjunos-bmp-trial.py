@@ -18,6 +18,8 @@ import tempfile
 SPEC = importlib.util.spec_from_file_location(
     "rr_upgrade", Path(__file__).with_name("check-rr-upgrade-bmp-trial.py")
 )
+if SPEC is None or SPEC.loader is None:
+    raise ImportError("cannot load check-rr-upgrade-bmp-trial.py")
 RR = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(RR)
 
