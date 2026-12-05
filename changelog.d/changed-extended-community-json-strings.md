@@ -2,8 +2,8 @@
 
 - `rbgp` JSON output prints extended communities as strings instead of raw
   64-bit integers, which JavaScript, Go generic decoding and jq before 1.7
-  round above 2^53. One lossless form covers every output: `OV_VALID`,
-  `OV_NOT_FOUND` and `OV_INVALID`; `RT:`/`RO:` with an ASN or IPv4 address
+  round above 2^53. Every output `rbgp` formats itself uses one lossless
+  form: `OV_VALID`, `OV_NOT_FOUND` and `OV_INVALID`; `RT:`/`RO:` with an ASN or IPv4 address
   for the transitive route target and route origin encodings a policy `set`
   of the same text produces; otherwise `0x` and 16 hex digits, as in
   `0x030c000000000008` for VXLAN encapsulation. It applies to unicast, BGP-LS,
@@ -11,5 +11,6 @@
   policy and advertised-route explain modifications, `rbgp watch` events and
   `rbgp-ribdiff/1` reports. `rbgp diff snapshot` now writes
   `rbgp-ribsnap/2`, which carries the same strings; `rbgp diff` still reads
-  `rbgp-ribsnap/1`. See
+  `rbgp-ribsnap/1`. VPN and labeled-unicast rows still print the daemon's
+  own strings, which can be ambiguous. See
   [Extended communities in JSON](../crates/cli/README.md#extended-communities-in-json).

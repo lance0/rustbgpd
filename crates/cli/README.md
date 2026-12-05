@@ -862,10 +862,19 @@ inventory is:
 
 Every `rbgp` JSON output prints RFC 4360 extended communities as strings, never
 as JSON numbers: most values exceed 2^53, which JavaScript, Go generic decoding
-and jq before 1.7 cannot represent exactly. That covers unicast, BGP-LS, EVPN and
-FlowSpec route rows, `rbgp-rib` records, policy and advertised-route explain
-modifications, `watch` events, `rbgp-ribdiff/1` reports and `rbgp-ribsnap/2`
-snapshots. One form is used everywhere, and it is lossless:
+and jq before 1.7 cannot represent exactly. Where `rbgp` formats the value itself,
+it uses one lossless form: unicast, BGP-LS, EVPN and FlowSpec route rows,
+`rbgp-rib` records, policy and advertised-route explain modifications, `watch`
+events, `rbgp-ribdiff/1` reports and `rbgp-ribsnap/2` snapshots.
+
+VPN (`rbgp rib vpn`) and labeled-unicast (`rbgp rib labeled`) rows are the
+exception: the daemon sends those strings already formatted, and `rbgp` prints
+them unchanged. That text is not guaranteed to be lossless; for example, a
+four-octet-AS route target `0x02020000fde90009` prints as `RT:65001:9`, the same
+text as the two-octet-AS encoding. The gRPC VPN and labeled-unicast entries carry
+the same text. Bringing these rows onto the form below is tracked separately.
+
+The lossless form:
 
 | Value | String |
 | --- | --- |
