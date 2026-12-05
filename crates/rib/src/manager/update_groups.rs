@@ -2806,25 +2806,23 @@ impl RibManager {
         self.capture_group_admitted_keys_inner(peer, false)
     }
 
-    /// Give a dirty private peer that has admitted nothing an empty proof as
-    /// it joins a group, as `seed_fresh_registration_proof` gives a
-    /// fresh grouped session. A private Adj-RIB-Out commits only after its
-    /// send succeeds, so an empty one proves the session admitted no row,
-    /// such as one whose initial table met a full writer. Without the proof
-    /// the new member falls back, and inside a selection hold a fallback
-    /// member's resync is refused while a withdrawal it cannot prove stays
-    /// frozen, so its RTBH rows wait for the release. A peer carrying
-    /// candidate withdrawals or a baseline from an earlier regroup may hold
-    /// rows the table does not name, so it keeps the fallback.
+    /// Capture a dirty private peer's admitted OLD as it joins a group, as a
+    /// clean private joiner's capture does. A private Adj-RIB-Out commits
+    /// only after its send succeeds (the commit reserves the writer before it
+    /// changes the table), so while the peer is dirty its table, or its
+    /// regroup baseline where one is held, still names exactly the unicast and
+    /// VPN rows the peer was sent. A dirty member's group view, by contrast,
+    /// advances before its send, which is why
+    /// [`Self::capture_group_admitted_keys`] skips dirty peers. Without this
+    /// proof the new member falls back, and inside a selection hold a
+    /// fallback member's resync is refused while a withdrawal it cannot prove
+    /// stays frozen, so its RTBH rows wait for the release. Candidate
+    /// withdrawals an earlier dirty leave carried are on the wire but in
+    /// neither record, so a peer holding them keeps the fallback.
     pub(in crate::manager) fn seed_dirty_private_join_proof(&mut self, peer: PeerId) {
         if self.grouped_member_of(peer).is_some()
             || !self.dirty_peers.contains(&peer)
-            || self
-                .adj_ribs_out
-                .get(&peer)
-                .is_some_and(|rib| !rib.is_empty() || rib.vpn_len() != 0)
             || self.pending_extra_withdraws.contains_key(&peer)
-            || self.pending_regroup_baseline.contains_key(&peer)
             || self.pending_group_admitted.contains_record(peer)
             || self.group_recovery_fallback(peer).is_some()
             || self.outbound_channel_gone(peer)
