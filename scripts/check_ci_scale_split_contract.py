@@ -15,6 +15,7 @@ ROSTER = {
     "bench_smoke",
     "core_tests",
     "scale_receipts",
+    "scale_route_work",
     "check",
     "msrv",
     "evpn_bum_filter_kernel",
@@ -36,7 +37,7 @@ RECOVERY_MEMORY_CONCURRENCY = (
     "inputs.recovery_memory_receipt == true && "
     "format('recovery-memory-{0}', github.run_id) || github.ref }}"
 )
-RESULTS = ("CORE", "BENCH_SMOKE", "CORE_TESTS", "SCALE_RECEIPTS")
+RESULTS = ("CORE", "BENCH_SMOKE", "CORE_TESTS", "SCALE_RECEIPTS", "SCALE_ROUTE_WORK")
 RETIRED_PRIVILEGED_WORKFLOW = ".github/workflows/privileged-interop.yml"
 WORKFLOWS = tuple(
     f".github/workflows/{name}.yml"
@@ -58,9 +59,13 @@ MIN_ROOT_COMMANDS = {
     (WORKFLOWS[5], None): Counter(test=3),
     (WORKFLOWS[6], None): Counter(test=1),
 }
-SCALE_COMMANDS = (
+# The route-work matrix runs in its own job beside scale_receipts; neither
+# job may lose its Cargo commands to the other.
+SCALE_ROUTE_WORK_COMMANDS = (
     "cargo test --locked -p rustbgpd-rib --lib --config 'profile.test.package.rustbgpd-rib.opt-level=1' "
     '"$test_name" -- --ignored --exact --nocapture',
+)
+SCALE_COMMANDS = (
     "cargo test --locked -p enhanced-route-refresh-receipt -p reloadstall -p rrharness -p rrtransport",
     "cargo clippy --locked -p rrtransport --all-targets -- -D warnings",
     "cargo run --locked -p rrtransport -- smoke",
@@ -427,10 +432,12 @@ def check(root: Path) -> list[str]:
 
     _check_mass_dirty(jobs.get("recovery_mass_dirty_receipt", ""), errors)
 
-    scale_commands = Counter(command for _, command in _cargo_commands(jobs.get("scale_receipts", "")))
-    for command in SCALE_COMMANDS:
-        if scale_commands[command] != 1:
-            errors.append(f"scale receipt Cargo command missing or duplicated: {command}")
+    scale_jobs = {"scale_receipts": SCALE_COMMANDS, "scale_route_work": SCALE_ROUTE_WORK_COMMANDS}
+    per_job = {job: Counter(command for _, command in _cargo_commands(jobs.get(job, ""))) for job in scale_jobs}
+    for job, pinned in scale_jobs.items():
+        for command in pinned:
+            if per_job[job][command] != 1 or sum(counts[command] for counts in per_job.values()) != 1:
+                errors.append(f"scale receipt Cargo command missing or duplicated in {job}: {command}")
 
     core_commands = Counter(command for _, command in _cargo_commands(jobs.get("core", "")))
     rib_clippy = "cargo clippy --locked -p rustbgpd-rib --all-targets -- -D warnings"
@@ -484,7 +491,7 @@ def check(root: Path) -> list[str]:
     aggregate = jobs.get("check", "")
     if "if: ${{ always() }}" not in aggregate:
         errors.append("aggregate check must run with always()")
-    needs = "needs: [core, bench_smoke, core_tests, scale_receipts]"
+    needs = "needs: [core, bench_smoke, core_tests, scale_receipts, scale_route_work]"
     if needs not in aggregate:
         errors.append("aggregate check needs drifted")
     for name in RESULTS:
