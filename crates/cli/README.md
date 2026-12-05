@@ -457,7 +457,8 @@ normal output from a current server.
 `policy explain` and `policy stats` require `--direction`; neither has a
 default. `policy stats --allow-partial` applies only to fleet `import`/`both`
 reads (it conflicts with `--neighbor`): rows from sessions that exit during the
-read are dropped and their addresses listed in `incomplete_peer_addresses`.
+read are dropped and their addresses listed in `incomplete_peer_addresses`,
+scoped (`fe80::1%eth0`) for a link-local neighbor.
 Without it, such a request fails whole. `policy explain --direction import` requires the daemon's
 import-decision cache, which is opt-in: set `[policy.explain] enabled = true` in the daemon config. On a
 stock daemon the command exits nonzero with that hint. `--direction export`
@@ -606,9 +607,10 @@ the flag and always includes the raw `received_at_epoch_seconds` field.
 |------|---------|
 | 0 | Clean: compiles, every test passes, and no requested gate failed |
 | 1 | Compile diagnostics, an unreadable file, or a failed output write |
-| 2 | A failing test, or no `test` block at all under `--fail-on-empty`; also any argument error, which exits before the file loads |
+| 2 | A failing test, or no `test` block at all under `--fail-on-empty` |
 | 3 | Coverage below `--coverage-min` or `--coverage-matched-min` |
 | 4 | A lint selected by `--deny-lints` |
+| 64 | An argument error, which exits before the file loads |
 
 Every check computes the static lints. Their stable names are `unused-set`,
 `unused-dataset`, `unused-fn`, `unreachable-term`, `unreachable-branch`,
@@ -834,6 +836,9 @@ A neighbor the daemon holds down keeps `state` `Idle` and adds `admin_state`
 session-crash latch, and the detail view adds `Admin State` and labels the
 retained error `Error Before Disable` outside a latch, since disabling a
 session does not replace it.
+`remote_asn` is a number only when `remote_asn_mode` is `numeric`; for
+`external` or `internal` it is 0, and the ASN the peer actually sent is
+`negotiated_session.remote_asn`. Read `remote_asn_mode` before `remote_asn`.
 
 RPC-backed JSON views use exhaustive generated-message fixtures and complete
 serialized expectations. A new protobuf field requires an explicit projection

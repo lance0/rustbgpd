@@ -415,7 +415,9 @@ for label in ("early", "late"):
         raise SystemExit(f"{label}: unexpected CLI status {status}")
     if (answer.get("peer_address") != "127.1.0.1"
             or answer.get("prefix") != prefixes[label]
-            or answer.get("afi_safi") != "ipv4-unicast"):
+            # Current rbgp prints the canonical ipv4_unicast; builds from
+            # before that print ipv4-unicast.
+            or answer.get("afi_safi") not in ("ipv4_unicast", "ipv4-unicast")):
         raise SystemExit(f"{label}: wrong peer, prefix or family")
     matches = answer.get("matches")
     if (not isinstance(matches, list) or len(matches) != 1

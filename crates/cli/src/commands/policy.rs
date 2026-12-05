@@ -1682,8 +1682,22 @@ fn stats_to_json(
     JsonPolicyStatsDoc {
         chains,
         datasets,
-        incomplete_peer_addresses: resp.incomplete_peer_addresses.clone(),
+        incomplete_peer_addresses: incomplete_peer_labels(resp),
     }
+}
+
+/// The neighbors a partial read skipped, as operator labels: a scoped
+/// neighbor reads `fe80::1%eth0`, so neighbors that share a link-local
+/// address on different interfaces stay distinct.
+fn incomplete_peer_labels(resp: &crate::proto::GetPolicyStatsResponse) -> Vec<String> {
+    resp.incomplete_peers
+        .iter()
+        .map(|peer| {
+            let mut label = peer.peer_address.clone();
+            scope_address(&mut label, &peer.peer_interface);
+            label
+        })
+        .collect()
 }
 
 /// One chain's heading line. Import chains carry their install generation
@@ -1735,16 +1749,16 @@ pub async fn stats(
         return Ok(());
     }
 
-    if !resp.incomplete_peer_addresses.is_empty() {
+    if !resp.incomplete_peers.is_empty() {
         outln!(
             "Partial import stats — sessions exited: {}",
-            resp.incomplete_peer_addresses.join(", ")
+            incomplete_peer_labels(&resp).join(", ")
         )?;
     }
     if resp.chains.is_empty() {
         outln!(
             "{}",
-            if resp.incomplete_peer_addresses.is_empty() {
+            if resp.incomplete_peers.is_empty() {
                 "No installed policy chains"
             } else {
                 "No policy chain counters collected"
@@ -1933,14 +1947,16 @@ pub async fn delete(connection: Connection, name: &str, json: bool) -> Result<()
     )
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 struct JsonImportExplainMatch {
     outcome: String,
     path_id: u32,
     matched_policy: Option<String>,
     rpki_validation: Option<String>,
     aspa_validation: Option<String>,
-    modifications: Option<JsonImportExplainModifications>,
+    // The export explain shape, so import and export encode modifications
+    // alike.
+    modifications: Option<output::JsonExplainModifications>,
     evaluated_at_unix_ns: Option<i64>,
     policy_generation: Option<u64>,
     // Unconditional key (run-stable): empty for outcomes that carry no
@@ -1967,22 +1983,7 @@ struct JsonImportExplainStatement {
     term_traces: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
-struct JsonImportExplainModifications {
-    set_local_pref: Option<u32>,
-    set_med: Option<u32>,
-    set_next_hop: Option<String>,
-    communities_add: Vec<u32>,
-    communities_remove: Vec<u32>,
-    extended_communities_add: Vec<u64>,
-    extended_communities_remove: Vec<u64>,
-    large_communities_add: Vec<String>,
-    large_communities_remove: Vec<String>,
-    /// Prepended ASNs, leftmost first.
-    as_path_prepend: Vec<u32>,
-}
-
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 struct JsonImportExplain {
     peer_address: String,
     prefix: String,
@@ -2229,7 +2230,7 @@ fn import_explain_to_json(
     JsonImportExplain {
         peer_address: operator_peer_address(Some(neighbor), &resp.peer_address).to_string(),
         prefix: format!("{}/{}", resp.prefix, resp.prefix_length),
-        afi_safi: address_family_label(resp.afi_safi).to_string(),
+        afi_safi: output::format_family(resp.afi_safi).to_string(),
         current_policy_generation: resp.current_policy_generation,
         cache_size: resp.cache_size,
         evictions_since_reset: resp.evictions_since_reset,
@@ -2343,7 +2344,9 @@ fn match_to_json(m: &proto::ImportExplainMatch) -> JsonImportExplainMatch {
             .then(|| non_empty(&m.aspa_validation))
             .flatten(),
         modifications: if has_decision {
-            m.modifications.as_ref().map(modifications_to_json)
+            m.modifications
+                .as_ref()
+                .map(|mods| super::rib::modifications_to_json(Some(mods)))
         } else {
             None
         },
@@ -2364,29 +2367,6 @@ fn statement_to_json(s: &proto::ImportExplainStatementStep) -> JsonImportExplain
         modifications: s.modifications.clone(),
         term: (!s.term.is_empty()).then(|| s.term.clone()),
         term_traces: s.term_traces.clone(),
-    }
-}
-
-fn address_family_label(afi_safi: i32) -> &'static str {
-    match proto::AddressFamily::try_from(afi_safi) {
-        Ok(proto::AddressFamily::Ipv4Unicast) => "ipv4-unicast",
-        Ok(proto::AddressFamily::Ipv6Unicast) => "ipv6-unicast",
-        _ => "unspecified",
-    }
-}
-
-fn modifications_to_json(m: &proto::ExplainModifications) -> JsonImportExplainModifications {
-    JsonImportExplainModifications {
-        set_local_pref: m.set_local_pref,
-        set_med: m.set_med,
-        set_next_hop: Some(m.set_next_hop.clone()).filter(|s| !s.is_empty()),
-        communities_add: m.communities_add.clone(),
-        communities_remove: m.communities_remove.clone(),
-        extended_communities_add: m.extended_communities_add.clone(),
-        extended_communities_remove: m.extended_communities_remove.clone(),
-        large_communities_add: m.large_communities_add.clone(),
-        large_communities_remove: m.large_communities_remove.clone(),
-        as_path_prepend: m.as_path_prepend.clone(),
     }
 }
 
@@ -3041,7 +3021,7 @@ mod tests {
             "evaluated_at_unix_ns": i64::MAX, "policy_generation": u64::MAX - 1,
             "modifications": {
                 "set_local_pref": u32::MAX, "set_med": 0, "set_next_hop": "2001:db8::2",
-                "communities_add": [u32::MAX, 0], "communities_remove": [7],
+                "communities_add": ["65535:65535", "0:0"], "communities_remove": ["0:7"],
                 "extended_communities_add": [u64::MAX, 0], "extended_communities_remove": [9],
                 "large_communities_add": ["65001:1:2"], "large_communities_remove": ["65002:3:4"],
                 "as_path_prepend": [u32::MAX - 1, u32::MAX - 1, u32::MAX - 1]
@@ -3055,7 +3035,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(import_explain_to_json(&response, "fe80::9%eth0")).unwrap(),
             serde_json::json!({"peer_address": "fe80::9%eth0", "prefix": "2001:db8::/48",
-                "afi_safi": "ipv6-unicast", "current_policy_generation": u64::MAX,
+                "afi_safi": "ipv6_unicast", "current_policy_generation": u64::MAX,
                 "cache_size": u64::MAX, "evictions_since_reset": u64::MAX,
                 "matches": [expected_match.clone()]})
         );
@@ -3119,7 +3099,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(import_explain_to_json(&response, "fe80::10%eth1")).unwrap(),
             serde_json::json!({"peer_address": "fe80::9", "prefix": "2001:db8::/48",
-                "afi_safi": "unspecified", "current_policy_generation": u64::MAX,
+                "afi_safi": "unknown", "current_policy_generation": u64::MAX,
                 "cache_size": null, "evictions_since_reset": null, "matches": []})
         );
 
@@ -3153,12 +3133,19 @@ mod tests {
             large_communities_remove: vec![],
             as_path_prepend: vec![],
         };
+        // Import uses the export explain encoding: unset values are omitted,
+        // not null, exactly as `rib advertised --explain` prints them.
+        response.matches = vec![proto::ImportExplainMatch {
+            outcome: proto::ImportExplainOutcome::Permit as i32,
+            modifications: Some(empty_modifications),
+            ..Default::default()
+        }];
+        let import = serde_json::to_value(import_explain_to_json(&response, "fe80::9")).unwrap();
         assert_eq!(
-            serde_json::to_value(modifications_to_json(&empty_modifications)).unwrap(),
-            serde_json::json!({"set_local_pref": null, "set_med": null, "set_next_hop": null,
-                "communities_add": [], "communities_remove": [], "extended_communities_add": [],
-                "extended_communities_remove": [], "large_communities_add": [], "large_communities_remove": [],
-                "as_path_prepend": []})
+            import["matches"][0]["modifications"],
+            serde_json::json!({"communities_add": [], "communities_remove": [],
+                "extended_communities_add": [], "extended_communities_remove": [],
+                "large_communities_add": [], "large_communities_remove": []})
         );
     }
 
@@ -4316,7 +4303,7 @@ mod tests {
         // Keep every generated response and nested message exhaustive so a
         // new API field requires an explicit JSON projection decision.
         let mut response = proto::GetPolicyStatsResponse {
-            incomplete_peer_addresses: Vec::new(),
+            incomplete_peers: Vec::new(),
             chains: vec![proto::PolicyChainStats {
                 peer_address: "fe80::2".into(),
                 peer_interface: String::new(),
@@ -4495,13 +4482,25 @@ mod tests {
             .unwrap();
         assert!(request.allow_partial);
         assert!(request.peer_address.is_empty());
+        let incomplete = |address: &str, interface: &str| proto::PolicyStatsIncompletePeer {
+            peer_address: address.into(),
+            peer_interface: interface.into(),
+        };
         let response = proto::GetPolicyStatsResponse {
-            incomplete_peer_addresses: vec!["192.0.2.1".into()],
+            incomplete_peers: vec![
+                incomplete("192.0.2.1", ""),
+                incomplete("fe80::1", "eth0"),
+                incomplete("fe80::1", "eth1"),
+            ],
             ..Default::default()
         };
+        // Load-bearing: the scope keeps two link-local neighbors apart.
         assert_eq!(
             serde_json::to_value(stats_to_json(&response, None)).unwrap(),
-            serde_json::json!({"chains": [], "incomplete_peer_addresses": ["192.0.2.1"]})
+            serde_json::json!({
+                "chains": [],
+                "incomplete_peer_addresses": ["192.0.2.1", "fe80::1%eth0", "fe80::1%eth1"]
+            })
         );
     }
 
