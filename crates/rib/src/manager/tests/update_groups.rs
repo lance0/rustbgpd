@@ -21938,6 +21938,7 @@ mod distinct_reload_scope_receipt;
 mod distinct_reload_work;
 mod optional_eviction_writer;
 mod prestaged_control_index;
+mod reload_joiner;
 mod retained_probe_work;
 mod stable_denial;
 mod withdraw_source_exclusion;

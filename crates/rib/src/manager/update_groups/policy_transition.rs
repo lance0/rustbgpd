@@ -1301,6 +1301,14 @@ impl RibManager {
         if self.is_initial_member_replay(peer) {
             return false;
         }
+        self.shared_policy_transition_ready_but_replay(peer)
+    }
+
+    /// [`Self::shared_policy_transition_member_ready`] apart from a live replay.
+    pub(in crate::manager) fn shared_policy_transition_ready_but_replay(
+        &self,
+        peer: PeerId,
+    ) -> bool {
         let only_unicast = self
             .peer_sendable_families
             .get(&peer)
