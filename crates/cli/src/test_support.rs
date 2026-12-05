@@ -336,6 +336,9 @@ pub(crate) struct MockState {
     pub(crate) list_flowspec_continuations:
         Mutex<HashMap<String, server_proto::ListFlowSpecResponse>>,
     pub(crate) list_flowspec_requests: Mutex<Vec<server_proto::ListFlowSpecRequest>>,
+    // Continuation requests still to answer with ABORTED, as a rule change
+    // between pages does.
+    pub(crate) list_flowspec_aborts: Mutex<usize>,
     pub(crate) add_flowspec_response: Mutex<server_proto::AddFlowSpecResponse>,
     pub(crate) add_path_response: Mutex<server_proto::AddPathResponse>,
     // Whether the next DeletePath finds no local route; a miss follows the
@@ -2898,7 +2901,14 @@ impl rustbgpd_api::proto::rib_service_server::RibService for MockRibService {
             .lock()
             .await
             .push(request.clone());
+        let continues = !request.page_token.is_empty();
         *self.state.last_list_flowspec.lock().await = Some(request);
+        let mut aborts = self.state.list_flowspec_aborts.lock().await;
+        if continues && *aborts > 0 {
+            *aborts -= 1;
+            return Err(Status::aborted("FlowSpec rules changed since the page"));
+        }
+        drop(aborts);
         Ok(Response::new(match continuation {
             Some(page) => page,
             None => self.state.list_flowspec_response.lock().await.clone(),

@@ -2609,9 +2609,13 @@ the selected and received views share a FlowSpec table version, which a rule
 added, withdrawn or reselected anywhere advances, and advertised views share
 a FlowSpec export version. Session and policy events that can change every
 family (peer up or down, graceful restart, route refresh, export-policy
-changes) advance both. Unicast route churn does not end a FlowSpec walk, and
-FlowSpec churn does not end a unicast or family walk. Restart with an empty
-token. A walk that completes without `ABORTED` saw one consistent table.
+changes) advance both. Unicast route churn does not end a FlowSpec walk
+unless `rfc9117` validation re-checks a rule whose destination the change
+covers; that re-check advances the FlowSpec table version even when the
+verdict and selection stay the same. FlowSpec churn does not end a unicast or
+family walk. Restart with an empty token. A walk that completes without
+`ABORTED` saw one consistent table, except a received row's `pending` flag:
+it is a live validation status, not part of the versioned snapshot.
 Each page scans the view inside the RIB task but clones only the rows it
 returns.
 
@@ -2622,7 +2626,9 @@ paging client also works against it. A reply with `total_count` 0 and no
 `next_page_token` therefore holds the whole set: the view is empty, the
 request was unpaged, or the daemon predates paging. Page a large rule set: the whole view of tens of thousands
 of rules can exceed a client's default 4 MiB gRPC message limit.
-`rbgp flowspec` fetches every page.
+`rbgp flowspec` fetches every page. When a rule change aborts its walk, it
+restarts from the first page, at most three walks in all, and then fails with
+the `ABORTED` error; it never prints a partial set.
 
 ```bash
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \

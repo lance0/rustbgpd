@@ -4879,8 +4879,9 @@ message ListFlowSpecRequest {
   // and process-local: it binds the view, peer and afi_safi (a different
   // one returns INVALID_ARGUMENT) and the view's FlowSpec version, so a rule
   // change in the same version class returns ABORTED; restart with an empty
-  // token. Unicast and other-family churn does not advance it. page_size may
-  // change between pages.
+  // token. Unicast and other-family churn does not advance it, unless
+  // rfc9117 validation re-checks a rule whose destination the change covers.
+  // page_size may change between pages.
   string page_token = 5;
 }
 
@@ -4902,6 +4903,7 @@ message ReceivedFlowSpecRouteEntry {
   // Stable snake-case infeasibility reason; empty when no check has failed.
   string reason = 5;
   // The last completed result above can coexist with pending revalidation.
+  // A live status: a paged walk's page_version does not fence it.
   bool pending = 6;
 }
 

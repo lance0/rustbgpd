@@ -162,6 +162,9 @@ fn print_route(route: &crate::proto::FlowSpecRouteEntry) -> Result<(), CliError>
     Ok(())
 }
 
+/// Walks of `rbgp flowspec` tried before an ABORTED page fails the command.
+const FLOWSPEC_WALK_ATTEMPTS: usize = 3;
+
 pub async fn list(
     connection: Connection,
     family: Option<i32>,
@@ -179,17 +182,33 @@ pub async fn list(
         page_size: ROUTE_PAGE_SIZE,
         ..Default::default()
     };
+    // Walk every page. A rule change between pages (ABORTED), common while
+    // a mitigation controller is active, restarts the whole walk, at most
+    // FLOWSPEC_WALK_ATTEMPTS times in all; any other failed page stops it
+    // without retrying its token. A partial set is never printed. A daemon
+    // that predates paging answers whole with no token.
+    let mut attempt = 1;
     let mut resp = ListFlowSpecResponse::default();
     let mut seen_tokens = HashSet::new();
-    // Walk every page; a failed page stops the walk without retrying its
-    // token. A daemon that predates paging answers whole with no token.
     loop {
-        let page = read_rpc(
+        let page = match read_rpc(
             "ListFlowSpecRoutes",
             client.list_flow_spec_routes(request.clone()),
         )
-        .await?
-        .into_inner();
+        .await
+        {
+            Ok(page) => page.into_inner(),
+            Err(status)
+                if status.code() == tonic::Code::Aborted && attempt < FLOWSPEC_WALK_ATTEMPTS =>
+            {
+                attempt += 1;
+                resp = ListFlowSpecResponse::default();
+                seen_tokens.clear();
+                request.page_token.clear();
+                continue;
+            }
+            Err(status) => return Err(status.into()),
+        };
         check_page_token(&mut seen_tokens, &page.next_page_token)?;
         resp.routes.extend(page.routes);
         resp.received_routes.extend(page.received_routes);

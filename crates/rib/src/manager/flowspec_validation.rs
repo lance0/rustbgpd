@@ -2061,4 +2061,86 @@ mod tests {
         drop(tx);
         task.await.unwrap();
     }
+
+    /// Unicast churn leaves an open `FlowSpec` walk valid unless `rfc9117`
+    /// validation re-checks a rule whose destination the change covers. The
+    /// re-check advances `FlowSpec`'s table version even when the verdict
+    /// and selection stay the same, so the walk must restart.
+    ///
+    /// Break-to-red: advancing `FlowSpec` pages on every unicast chunk fails
+    /// the uncovered half; dropping the advance from `FlowSpec` selection
+    /// fails the covered half.
+    #[test]
+    fn flowspec_walk_survives_unicast_churn_unless_rfc9117_rechecks_its_rule() {
+        use crate::update::{PageSource, RoutePageError, RouteQueryScope};
+
+        let (mut manager, _tx, flow, cover) = fixture();
+        drain(&mut manager);
+        assert!(selected(&manager, &flow));
+        let continue_walk = |manager: &mut RibManager, version| {
+            let (reply, mut rx) = tokio::sync::oneshot::channel();
+            manager.handle_update(RibUpdate::QueryFlowSpecRoutesPage {
+                scope: RouteQueryScope::Best,
+                filter: None,
+                after: Some((
+                    flow.afi as u16,
+                    None,
+                    flow.rule.clone(),
+                    PageSource::of(flow.peer),
+                    flow.path_id,
+                )),
+                expected_version: Some(version),
+                page_size: 1,
+                reply,
+            });
+            rx.try_recv().unwrap().map(|page| page.routes.len())
+        };
+        let receive = |manager: &mut RibManager, route: Route| {
+            manager.handle_update(RibUpdate::RoutesReceived {
+                session_id: 0,
+                peer: flow.peer,
+                announced: vec![route],
+                withdrawn: vec![],
+                flowspec_announced: vec![],
+                flowspec_withdrawn: vec![],
+                evpn_announced: vec![],
+                evpn_withdrawn: vec![],
+                validated_with: None,
+            });
+            while manager.process_next_route_chunk() {}
+            drain(manager);
+        };
+        let (reply, mut rx) = tokio::sync::oneshot::channel();
+        manager.handle_update(RibUpdate::QueryFlowSpecRoutesPage {
+            scope: RouteQueryScope::Best,
+            filter: None,
+            after: None,
+            expected_version: None,
+            page_size: 1,
+            reply,
+        });
+        let version = rx.try_recv().unwrap().unwrap().version;
+
+        let mut elsewhere = cover.clone();
+        elsewhere.prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24));
+        receive(&mut manager, elsewhere);
+        assert_eq!(
+            continue_walk(&mut manager, version),
+            Ok(0),
+            "a change no rule's destination covers keeps the walk"
+        );
+
+        // A same-AS more-specific inside the destination: re-checked, still
+        // feasible and selected, yet the walk is fenced.
+        receive(&mut manager, child(&cover, 0, 65001));
+        assert!(selected(&manager, &flow));
+        let rows = manager
+            .collect_received_flowspec(flow.peer, None, || false)
+            .unwrap();
+        assert_eq!(rows[0].reason, None);
+        assert_eq!(
+            continue_walk(&mut manager, version),
+            Err(RoutePageError::Invalidated)
+        );
+    }
 }
