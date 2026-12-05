@@ -634,8 +634,8 @@ impl DeferredRefreshGrants {
     /// Take one grant if the current window still has one. The first check
     /// opens the first window; a later check at or past this window's end
     /// opens exactly one new window, so missed intervals never accumulate.
-    /// This is a fixed-window cap, not a sliding rate: grants near adjacent
-    /// window boundaries can be less than one service interval apart.
+    /// This is a fixed window: up to twice `width` can start within one
+    /// 25 ms span straddling two windows, but at most `width` are outstanding.
     fn take(&mut self, now: tokio::time::Instant, width: usize) -> bool {
         let started = *self.window_started.get_or_insert(now);
         if now.saturating_duration_since(started) >= rustbgpd_rib::FLUSH_POLL_BUDGET {
@@ -805,26 +805,34 @@ impl DeferredRefreshOutcome {
     }
 }
 
-/// The original session is gone: clean convergence fails closed; otherwise
-/// cancel without crediting a replacement.
-fn deferred_refresh_epoch_lost(
+/// A fresh primary starts with the managed import chain. A pending inbound
+/// candidate may have copied OLD at spawn, but must acknowledge the managed
+/// chain before it can be claimed and allowed to read peer input. Its
+/// initial replay uses that chain without the old session's request. Absence
+/// after a refresh has been planned is not proof of such a handoff.
+fn original_refresh_target<'a>(
+    peer: Option<&'a super::peer_table::ManagedPeer>,
     member: &DeferredRefreshMember<'_>,
     batch: &mut DeferredRefreshOutcome,
     require_clean_convergence: bool,
-) {
+) -> Option<&'a super::peer_table::ManagedPeer> {
+    if let Some(peer) = peer {
+        return (peer.session_id() == member.session_id).then_some(peer);
+    }
     if require_clean_convergence {
         batch.fail(
             member.caller_index,
             PolicyApplyFailure {
                 code: RuntimeConfigPolicyFailureCode::StateSessionGone,
                 message: format!(
-                    "Route Refresh target session for {} was replaced before its request was issued",
+                    "Route Refresh target {} disappeared before its request was issued",
                     member.peer_key.address
                 ),
                 refresh_delivery_began: false,
             },
         );
     }
+    None
 }
 
 /// One peer's policy apply, stopped after its session legs and before its RIB
@@ -3684,16 +3692,14 @@ impl PeerManager {
                         ready.pop_front();
                         continue;
                     }
-                    if self
-                        .peers
-                        .get(member.peer_key)
-                        .is_none_or(|m| m.session_id() != member.session_id)
+                    if original_refresh_target(
+                        self.peers.get(member.peer_key),
+                        member,
+                        &mut outcome,
+                        require_clean_convergence,
+                    )
+                    .is_none()
                     {
-                        deferred_refresh_epoch_lost(
-                            member,
-                            &mut outcome,
-                            require_clean_convergence,
-                        );
                         ready.pop_front();
                         continue;
                     }
@@ -3837,31 +3843,27 @@ impl PeerManager {
         ) {
             return None;
         }
-        let commands = match self.peers.get(member.peer_key) {
-            Some(managed) if managed.session_id() == member.session_id => {
-                managed.handle().commands_sender()
-            }
-            Some(_) => {
-                deferred_refresh_epoch_lost(member, batch, require_clean_convergence);
-                return None;
-            }
-            None => return None,
-        };
+        let commands = self
+            .peers
+            .get(member.peer_key)
+            .filter(|managed| managed.session_id() == member.session_id)?
+            .handle()
+            .commands_sender();
         let state = self
             .query_deferred_refresh_state(commands, context, require_clean_convergence)
             .await;
         self.drain_readiness_queries().await;
+        // Recheck before interpreting even a failed probe. Only the original
+        // session's result can create a refresh obligation for this request.
+        original_refresh_target(
+            self.peers.get(member.peer_key),
+            member,
+            batch,
+            require_clean_convergence,
+        )?;
         let session_gone = matches!(&state, StateQueryOutcome::SessionGone);
         match state {
             StateQueryOutcome::State(state) if state.fsm_state == SessionState::Established => {
-                if self
-                    .peers
-                    .get(member.peer_key)
-                    .is_none_or(|managed| managed.session_id() != member.session_id)
-                {
-                    deferred_refresh_epoch_lost(member, batch, require_clean_convergence);
-                    return None;
-                }
                 let mut plan = self
                     .soft_reset_target(member.peer_key)
                     .ok()?

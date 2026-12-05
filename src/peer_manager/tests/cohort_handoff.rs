@@ -28,6 +28,10 @@ struct CohortSessionCounters {
     export_installs: AtomicUsize,
     refreshes: AtomicUsize,
     live_import: Mutex<Option<rustbgpd_policy::PolicyChain>>,
+    /// The chain this session holds when it accepts a collision promotion.
+    /// The manager syncs it before the claim, so this is the actual
+    /// pre-activation install rather than the manager's bookkeeping.
+    promotion_import: Mutex<Option<rustbgpd_policy::PolicyChain>>,
     loses_route_refresh: bool,
     resets: Mutex<Vec<usize>>,
 }
@@ -62,6 +66,14 @@ fn import_tolerant_cohort_test_session_with_states(
                     *counters.live_import.lock().unwrap() = policy.map(|policy| *policy);
                     let _ = reply.send(Ok(()));
                 }
+                PeerCommand::ClaimCollisionPromotion { reply } => {
+                    counters
+                        .promotion_import
+                        .lock()
+                        .unwrap()
+                        .clone_from(&counters.live_import.lock().unwrap());
+                    let _ = reply.send(true);
+                }
                 PeerCommand::UpdateExportPolicy { reply, .. } => {
                     let attempt = counters.export_installs.fetch_add(1, Ordering::SeqCst) + 1;
                     let result = if fail_export_on_attempt == Some(attempt) {
@@ -72,6 +84,12 @@ fn import_tolerant_cohort_test_session_with_states(
                         Ok(())
                     };
                     let _ = reply.send(result);
+                }
+                PeerCommand::UpdateGracefulShutdown { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
+                PeerCommand::UpdateRuntimeConfig { reply, .. } => {
+                    let _ = reply.send(Ok(false));
                 }
                 PeerCommand::SendRouteRefresh { reply, .. } => {
                     counters.refreshes.fetch_add(1, Ordering::SeqCst);
@@ -88,6 +106,9 @@ fn import_tolerant_cohort_test_session_with_states(
                 PeerCommand::AdministrativeReset { .. } => {
                     let installed = counters.import_installs.load(Ordering::SeqCst);
                     counters.resets.lock().unwrap().push(installed);
+                }
+                PeerCommand::ActivateMaxPrefixMetrics { reply, .. } => {
+                    let _ = reply.send(());
                 }
                 PeerCommand::QueryState { reply } => {
                     state_queries += 1;
@@ -4375,6 +4396,7 @@ fn replaceable_primary_session(
     addr: IpAddr,
     refreshes: RefreshLog,
     established: Arc<AtomicBool>,
+    dispatch_probe: (RefreshLog, Arc<Notify>),
 ) -> PeerHandle {
     use rustbgpd_transport::PeerCommand;
 
@@ -4397,6 +4419,10 @@ fn replaceable_primary_session(
                         SessionState::Idle
                     };
                     let _ = reply.send(policy_test_peer_state(addr, state));
+                    // Only dispatch probes come after the first peer's refresh.
+                    if !dispatch_probe.0.lock().unwrap().is_empty() {
+                        dispatch_probe.1.notify_one();
+                    }
                 }
                 PeerCommand::SendRouteRefresh { afi, reply, .. } => {
                     refreshes
@@ -4425,22 +4451,13 @@ fn replaceable_primary_session(
     PeerHandle::from_parts(session_tx, task)
 }
 
-struct EpochReplacementOutcome {
-    manager: PeerManager,
-    replaced: IpAddr,
-    candidate_session_id: u64,
-    primary_refreshes: usize,
-    candidate_refreshes: usize,
-    result: Result<
-        Vec<rustbgpd_api::peer_types::ResolvedPeerPolicy>,
-        super::super::policy::PolicySnapshotFailure,
-    >,
+enum ReplaceAt {
+    BeforeProbe,
+    BeforeGrant,
 }
 
-/// Apply a two-peer import change, then replace the second peer's captured
-/// primary session before its deferred issue. The first peer's reply is held
-/// so the replacement lands while the second member still waits for a grant.
-async fn epoch_replacement_before_issue(require_clean: bool) -> EpochReplacementOutcome {
+/// W=1 lets the first member hold the only slot or spend the only grant.
+async fn epoch_replacement_before_issue(require_clean: bool, at: ReplaceAt) {
     let holder = IpAddr::V4(Ipv4Addr::new(10, 49, 0, 1));
     let replaced = IpAddr::V4(Ipv4Addr::new(10, 49, 0, 2));
     let candidate_session_id = 9_001;
@@ -4448,13 +4465,14 @@ async fn epoch_replacement_before_issue(require_clean: bool) -> EpochReplacement
     let holder_refreshes = RefreshLog::default();
     let primary_refreshes = RefreshLog::default();
     let established = Arc::new(AtomicBool::new(true));
-    let candidate_counters = Arc::new(FakePeerCounters::default());
+    let candidate_counters = Arc::new(CohortSessionCounters::default());
+    let probed = Arc::new(Notify::new());
 
     let mut manager = test_peer_manager();
     manager.set_deferred_refresh_issue_width(1);
     let (tx, rx) = mpsc::channel(16);
     manager.rib_tx = tx;
-    let _rib = spawn_restore_rib_stub(rx, true);
+    let rib = spawn_restore_rib_stub(rx, true);
 
     let (held_tx, held_rx) = oneshot::channel();
     let holder_handle = deferred_dispatch_test_session(
@@ -4473,6 +4491,7 @@ async fn epoch_replacement_before_issue(require_clean: bool) -> EpochReplacement
             replaced,
             Arc::clone(&primary_refreshes),
             Arc::clone(&established),
+            (holder_refreshes, Arc::clone(&probed)),
         ),
         false,
     );
@@ -4480,25 +4499,27 @@ async fn epoch_replacement_before_issue(require_clean: bool) -> EpochReplacement
     attach_test_pending_inbound(
         &mut manager,
         replaced,
-        super::fake_peer_handle(
-            replaced,
-            SessionState::Established,
-            Some(Ipv4Addr::new(10, 0, 0, 2)),
-            Arc::clone(&candidate_counters),
-        ),
+        import_tolerant_cohort_test_session(replaced, Arc::clone(&candidate_counters), None),
         candidate_session_id,
     );
 
     let notify_tx = manager.session_notify_tx.clone();
     let targets = import_and_export_targets(&[holder, replaced]);
+    let target_import = targets[1]
+        .import_policy
+        .clone()
+        .expect("changed import chain");
     let apply = manager.apply_resolved_policy_snapshot_classified(targets, require_clean);
     let drive = async {
-        // The first member's deferred refresh proves the apply captured both
-        // sessions and reached the paced dispatch.
-        let holder_reply = tokio::time::timeout(Duration::from_secs(30), held_rx)
-            .await
-            .expect("the apply reached the paced dispatch")
-            .expect("the first member's deferred refresh was issued");
+        let holder_reply = held_rx.await.unwrap();
+        let outstanding = match at {
+            ReplaceAt::BeforeProbe => Some(holder_reply),
+            ReplaceAt::BeforeGrant => {
+                holder_reply.send(Ok(())).unwrap();
+                probed.notified().await;
+                None
+            }
+        };
         established.store(false, Ordering::SeqCst);
         notify_tx
             .send(rustbgpd_transport::SessionNotification::BackToIdle {
@@ -4507,110 +4528,58 @@ async fn epoch_replacement_before_issue(require_clean: bool) -> EpochReplacement
                 peer_addr: replaced,
             })
             .expect("the session notification lane is open");
-        // Settling the outstanding reply crosses the walk's event seam, where
-        // the notification promotes the candidate over the captured primary.
-        holder_reply
-            .send(Ok(()))
-            .expect("the manager still awaits the first member's reply");
+        if let Some(reply) = outstanding {
+            reply.send(Ok(())).unwrap();
+        }
     };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::join!(apply, drive)
     })
     .await
     .expect("the apply settles after the session notification");
-    EpochReplacementOutcome {
-        primary_refreshes: primary_refreshes.lock().unwrap().len(),
-        candidate_refreshes: usize::try_from(
-            candidate_counters.route_refresh.load(Ordering::SeqCst),
-        )
-        .expect("route refresh count fits in usize"),
-        manager,
-        replaced,
-        candidate_session_id,
-        result,
-    }
+    let applied = result.expect("replacement before issue must not roll back the walk");
+    assert!(applied.iter().any(|p| p.address == replaced));
+    let promoted = &manager.peers[&key(replaced)];
+    assert_eq!(promoted.session_id(), candidate_session_id);
+    assert_eq!(promoted.import_policy.as_ref(), Some(&target_import));
+    assert!(!promoted.pending_refresh && !promoted.pending_export_apply);
+    assert!(primary_refreshes.lock().unwrap().is_empty());
+    assert_eq!(candidate_counters.refreshes.load(Ordering::SeqCst), 0);
+    assert_eq!(rib.rollback_restores.load(Ordering::SeqCst), 0);
+    let sync = candidate_counters.promotion_import.lock().unwrap();
+    assert_eq!(
+        sync.as_ref(),
+        Some(&target_import),
+        "import chain the candidate held at promotion"
+    );
 }
 
 /// Under clean convergence the captured primary is replaced before its
-/// deferred issue. The apply must fail closed rather than refresh
-/// the replacement under the candidate chain.
+/// deferred issue. The promoted candidate already holds the committed chain,
+/// so its replay converges the peer: the apply commits without a refresh and
+/// without rolling back the peers that already applied.
 #[tokio::test(start_paused = true)]
-async fn clean_epoch_replacement_before_issue_fails_closed() {
-    let outcome = Box::pin(epoch_replacement_before_issue(true)).await;
-    let replaced = outcome.replaced;
-    assert_eq!(
-        outcome.manager.peers[&key(replaced)].session_id(),
-        outcome.candidate_session_id,
-        "the scenario must actually replace the captured primary session"
-    );
-    let failure = outcome
-        .result
-        .expect_err("clean convergence must fail closed when the named session is gone");
-    assert!(
-        failure
-            .message()
-            .contains("was replaced before its request was issued"),
-        "the forward failure must name the epoch loss: {}",
-        failure.message()
-    );
-    assert!(
-        failure.message().contains(&replaced.to_string()),
-        "the failure must name the peer whose session was replaced: {}",
-        failure.message()
-    );
-    assert_eq!(
-        failure.kind,
-        super::super::policy::PolicySnapshotFailureKind::CompensationAmbiguous,
-        "restoration cannot prove the original primary was reinstated"
-    );
-    assert_eq!(
-        outcome.primary_refreshes, 0,
-        "the retired primary must not receive a post-replacement refresh"
-    );
-    assert_eq!(
-        outcome.candidate_refreshes, 0,
-        "clean convergence must not refresh the replacement"
-    );
+async fn clean_epoch_replacement_before_issue_commits_on_the_promoted_chain() {
+    Box::pin(epoch_replacement_before_issue(true, ReplaceAt::BeforeProbe)).await;
 }
 
 /// Under non-clean convergence the replaced member is skipped with no
 /// pending refresh armed and no refresh or debt transferred to the
-/// replacement, while the snapshot still commits.
+/// replacement, while the snapshot still commits on the promoted chain.
 #[tokio::test(start_paused = true)]
 async fn non_clean_epoch_replacement_skips_without_transferring_debt() {
-    let outcome = Box::pin(epoch_replacement_before_issue(false)).await;
-    let replaced = outcome.replaced;
-    let applied = outcome
-        .result
-        .expect("non-clean convergence skips the replaced member and commits");
-    assert!(
-        applied.iter().any(|prior| prior.address == replaced),
-        "the snapshot still reports the replaced member's committed chain"
-    );
-    assert_eq!(
-        outcome.primary_refreshes, 0,
-        "no refresh may go to the session captured before replacement"
-    );
-    assert_eq!(
-        outcome.candidate_refreshes, 0,
-        "no refresh may be transferred to the replacement"
-    );
-    let managed = &outcome.manager.peers[&key(replaced)];
-    assert_eq!(
-        managed.session_id(),
-        outcome.candidate_session_id,
-        "the replacement owns the neighbor after the skip"
-    );
-    assert!(
-        !managed.pending_refresh,
-        "the skip must not arm refresh debt on the replacement"
-    );
-    assert!(
-        !managed.pending_export_apply,
-        "the skip must not transfer export debt to the replacement"
-    );
-    assert!(
-        managed.import_policy.is_some(),
-        "the committed snapshot's import chain stays installed"
-    );
+    Box::pin(epoch_replacement_before_issue(
+        false,
+        ReplaceAt::BeforeProbe,
+    ))
+    .await;
+}
+
+/// The replacement lands after the member's dispatch probe answered
+/// Established but before its grant. The captured plan must be dropped, not
+/// issued against either session: the promoted session already holds the
+/// committed chain.
+#[tokio::test(start_paused = true)]
+async fn clean_epoch_replacement_after_probe_before_grant_drops_the_plan() {
+    Box::pin(epoch_replacement_before_issue(true, ReplaceAt::BeforeGrant)).await;
 }
