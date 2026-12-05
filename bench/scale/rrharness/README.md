@@ -446,8 +446,8 @@ initial IPv4 winner, enters GR and never reconnects. The RIB's expiry handler
 starts the measured window and queues the unrelated UPDATE; neither stale
 marking nor the restart timeout is charged to expiry. Receivers use the
 private-unicast export policy. Smoke uses 8 × 2,048 to cross a page; standard
-uses 150 × 37,000 and large uses 700 × 400,400. The default non-GR matrix is
-unchanged.
+uses 150 × 37,000 and large uses 700 × 400,000, the same shapes as the
+departure cells. The default non-GR matrix is unchanged.
 
 The actor-side observer dates the probe when the Loc-RIB selects it from the
 expected source. Comparing that timestamp with publication of the last

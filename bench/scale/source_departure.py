@@ -71,8 +71,6 @@ def available_memory(scope, root, meminfo):
 def dimensions(shape, mode):
     if shape == "smoke" and mode == GR_EXPIRY:
         return 8, 2_048  # Cross the 1,024-prefix expiry page.
-    if shape == "large" and mode == GR_EXPIRY:
-        return 700, 400_400
     return SHAPES[shape]
 
 
