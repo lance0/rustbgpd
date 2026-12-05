@@ -3362,6 +3362,7 @@ impl PeerSession {
                 ..
             } = self;
 
+            let writer_deadline_armed = outbound_admission_timer.is_some();
             tokio::select! {
                 // RFC 9324: one bounded chunk of queued local re-evaluation.
                 () = std::future::ready(()), if revalidating => {
@@ -3415,13 +3416,24 @@ impl PeerSession {
                 // gate and resumes the input behind it.
                 () = inbound::ingest_budget_resumed(ingest_budget.as_deref()), if ingest_gated => {}
 
-                () = async {
+                handoff = async {
                     match pending_outbound.as_mut() {
-                        Some(pending) => pending.ready(writer_bulk_tx.as_ref()).await,
-                        None => std::future::pending().await,
+                        Some(pending) => {
+                            pending
+                                .ready_step(writer_bulk_tx.as_ref(), writer_deadline_armed)
+                                .await
+                        }
+                        None => std::future::pending::<bool>().await,
                     }
                 } => {
-                    self.advance_pending_outbound();
+                    if handoff {
+                        // Readiness now waits only for another member's
+                        // grant; the writer-admission deadline bounds writer
+                        // room, not a peer's window hold.
+                        self.leave_writer_admission();
+                    } else {
+                        self.advance_pending_outbound();
+                    }
                     // Yield after bounded work, not inside the select future:
                     // ready commands must not repeatedly cancel the yield and
                     // starve a pending envelope under continuous polling.

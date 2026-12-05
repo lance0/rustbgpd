@@ -4074,6 +4074,268 @@ async fn stalled_clean_tail_without_send_hold_expires_admission() {
     actor.await.unwrap().unwrap();
 }
 
+/// The handoff from writer readiness to grant acquisition drops the
+/// writer-admission deadline at that point, not one interval later: while
+/// only another member's grant is missing, no deadline is armed at all.
+#[tokio::test(start_paused = true)]
+async fn grant_handoff_disarms_the_writer_admission_deadline() {
+    let window = Arc::new(tokio::sync::Semaphore::new(1));
+    let (mut session, _wire) = shared_group_member(65001).await;
+    let (mut frames, completed) = hand_writer_with(&mut session, 1);
+    session
+        .handle_outbound_route_update(clean_pacing_update(
+            &session,
+            pacing_routes(3, true),
+            &window,
+            false,
+        ))
+        .await;
+    let frame = frames.try_recv().expect("first frame admitted");
+    assert!(session.outbound_admission_timer.is_some());
+
+    // Another member takes the freed grant, then the writer drains.
+    let held = Arc::clone(&window).try_acquire_owned().unwrap();
+    completed.send_replace(frame.len() as u64);
+    assert!(
+        session
+            .pending_outbound
+            .as_mut()
+            .unwrap()
+            .ready_step(session.writer_bulk_tx.as_ref(), true)
+            .await,
+        "readiness moves from the writer to the grant"
+    );
+    session.leave_writer_admission();
+    assert!(
+        session.outbound_admission_timer.is_none(),
+        "a grant-only wait keeps no writer deadline"
+    );
+    assert!(session.admission_progress.is_none());
+    // With no deadline left, the same wait parks on the retained grant
+    // acquisition instead of returning another handoff.
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(1),
+            session.pending_outbound.as_mut().unwrap().ready_step(
+                session.writer_bulk_tx.as_ref(),
+                session.outbound_admission_timer.is_some(),
+            ),
+        )
+        .await
+        .is_err(),
+        "the grant wait parks without a writer deadline"
+    );
+    drop(held);
+}
+
+/// The expiry/wake race stays safe: a deadline that expires in the same turn
+/// as the writer's final completion re-arms instead of failing the peer, and
+/// the grant handoff that follows then drops it.
+#[tokio::test(start_paused = true)]
+async fn grant_handoff_survives_the_expiry_race() {
+    let window = Arc::new(tokio::sync::Semaphore::new(1));
+    let (mut session, _commands, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    session.timers.hold = None;
+    let (mut frames, completed) = hand_writer_with(&mut session, 1);
+    session
+        .handle_outbound_route_update(clean_pacing_update(
+            &session,
+            pacing_routes(3, true),
+            &window,
+            false,
+        ))
+        .await;
+    let frame = frames.try_recv().expect("first frame admitted");
+    let held = Arc::clone(&window).try_acquire_owned().unwrap();
+    completed.send_replace(frame.len() as u64);
+
+    // Expiry wins the race against the completion wake: the re-arm guard
+    // keeps the peer up, and the handoff below is what drops the deadline.
+    session.expire_outbound_admission();
+    assert_eq!(session.fsm.state(), SessionState::Established);
+    assert!(session.outbound_admission_timer.is_some());
+    assert!(
+        session
+            .pending_outbound
+            .as_mut()
+            .unwrap()
+            .ready_step(session.writer_bulk_tx.as_ref(), true)
+            .await
+    );
+    session.leave_writer_admission();
+    assert!(session.outbound_admission_timer.is_none());
+    drop(held);
+}
+
+/// A canceled grant wait keeps its semaphore queue position: the first
+/// parked cursor owns the next released grant, even when a later cursor is
+/// polled first.
+#[tokio::test(start_paused = true)]
+async fn canceled_grant_waits_keep_their_queue_order() {
+    let window = Arc::new(tokio::sync::Semaphore::new(1));
+    let held = Arc::clone(&window).try_acquire_owned().unwrap();
+    let (mut first, _first_wire) = shared_group_member(65001).await;
+    let (mut first_frames, _first_completed) = hand_writer(&mut first);
+    let (mut second, _second_wire) = shared_group_member(65001).await;
+    let (mut second_frames, _second_completed) = hand_writer(&mut second);
+    for session in [&mut first, &mut second] {
+        session
+            .handle_outbound_route_update(clean_pacing_update(
+                session,
+                pacing_routes(2, true),
+                &window,
+                false,
+            ))
+            .await;
+    }
+
+    // Park both in FIFO order, then cancel each wait as a select turn or a
+    // session command would.
+    for session in [&mut first, &mut second] {
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(1),
+                session
+                    .pending_outbound
+                    .as_mut()
+                    .unwrap()
+                    .ready_step(session.writer_bulk_tx.as_ref(), false,),
+            )
+            .await
+            .is_err(),
+            "both waits park on the unavailable grant"
+        );
+    }
+
+    // The release is assigned to the first queued waiter, not left available
+    // for whichever cursor polls next.
+    drop(held);
+    assert_eq!(
+        window.available_permits(),
+        0,
+        "the first parked waiter owns the release"
+    );
+
+    // The second cursor polls first and must still wait behind the first.
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(1),
+            second
+                .pending_outbound
+                .as_mut()
+                .unwrap()
+                .ready_step(second.writer_bulk_tx.as_ref(), false,),
+        )
+        .await
+        .is_err(),
+        "the second waiter cannot overtake the first"
+    );
+
+    assert!(
+        !first
+            .pending_outbound
+            .as_mut()
+            .unwrap()
+            .ready_step(first.writer_bulk_tx.as_ref(), false)
+            .await,
+        "the first waiter takes the grant"
+    );
+    first.advance_pending_outbound();
+    assert!(first_frames.try_recv().is_ok(), "the first waiter delivers");
+    assert!(
+        second_frames.try_recv().is_err(),
+        "the second waiter still holds no grant"
+    );
+}
+
+/// A clean cursor that returned its grant when the writer was full must not
+/// trip the writer-admission deadline once the writer drains: the only wait
+/// left is another member's window hold. A real second member holds that
+/// grant with its tail write outstanding, past the writer deadline; the
+/// first peer stays up and delivers its next frame when the grant returns.
+#[tokio::test(start_paused = true)]
+async fn writer_drain_then_grant_wait_does_not_expire_admission() {
+    let window = Arc::new(tokio::sync::Semaphore::new(1));
+    let (mut session, commands, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    session.timers.hold = None;
+    session.config.peer.send_hold_time = 0;
+    // One frame slot, so the first admitted frame saturates the writer and
+    // the clean cursor returns its grant.
+    let (mut frames, completed) = hand_writer_with(&mut session, 1);
+    let (priority, mut notifications) = mpsc::unbounded_channel();
+    session.writer_priority_tx = Some(priority);
+
+    session
+        .handle_outbound_route_update(clean_pacing_update(
+            &session,
+            pacing_routes(3, true),
+            &window,
+            false,
+        ))
+        .await;
+    let frame = frames.try_recv().expect("first frame admitted");
+    assert_eq!(
+        window.available_permits(),
+        1,
+        "a writer-saturated cursor does not park holding the grant"
+    );
+    assert!(session.outbound_admission_timer.is_some());
+
+    // A real second member takes the freed grant and keeps it with its own
+    // tail write outstanding.
+    let (mut holder, _holder_wire) = shared_group_member(65001).await;
+    let (mut holder_frames, holder_completed) = hand_writer(&mut holder);
+    holder
+        .handle_outbound_route_update(clean_pacing_update(
+            &holder,
+            pacing_routes(1, true),
+            &window,
+            true,
+        ))
+        .await;
+    assert!(drive_clean_pending(&mut holder));
+    assert_eq!(window.available_permits(), 0, "the holder owns the grant");
+    assert!(holder_frames.try_recv().is_ok(), "the holder sent its tail");
+
+    // The writer drains; only the holder's grant now delays this cursor.
+    completed.send_replace(frame.len() as u64);
+    let interval = session.admission_deadline();
+    let actor = tokio::spawn(async move { session.run().await });
+    // Let the run loop take the handoff before the deadline can expire.
+    tokio::task::yield_now().await;
+    assert_eq!(settle(&commands).await, SessionState::Established);
+    tokio::time::advance(interval + Duration::from_millis(1)).await;
+    assert_eq!(settle(&commands).await, SessionState::Established);
+    assert!(
+        notifications.try_recv().is_err(),
+        "a grant wait with writer room is not outbound saturation"
+    );
+
+    // The holder completes its tail and returns the grant: the waiting
+    // cursor resumes and delivers its next frame.
+    holder_completed.send_replace(holder.writer_bulk_admitted);
+    holder
+        .pending_outbound
+        .as_mut()
+        .unwrap()
+        .ready(holder.writer_bulk_tx.as_ref())
+        .await;
+    drain_completed_tail(&mut holder);
+    let delivered = tokio::time::timeout(Duration::from_secs(1), frames.recv())
+        .await
+        .expect("the cursor resumes on the freed grant")
+        .expect("the writer stays open");
+    assert!(!delivered.is_empty());
+    commands.send(PeerCommand::Shutdown).await.unwrap();
+    actor.await.unwrap().unwrap();
+}
+
 /// A follower waits for the producer without holding a grant, and the
 /// producer's publication still wakes it under a width of one.
 #[tokio::test]

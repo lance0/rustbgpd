@@ -4583,3 +4583,201 @@ async fn non_clean_epoch_replacement_skips_without_transferring_debt() {
 async fn clean_epoch_replacement_after_probe_before_grant_drops_the_plan() {
     Box::pin(epoch_replacement_before_issue(true, ReplaceAt::BeforeGrant)).await;
 }
+
+/// The primary's third state query is the deferred dispatch probe: it reports
+/// Idle so the non-clean probe arms the session's pending refresh without
+/// issuing a request. Later queries are the retirement handshake, which this
+/// session always concedes. Every refresh is refused by ending the session,
+/// so a rearmed obligation would be visible as debt.
+fn probe_idle_primary_session(addr: IpAddr, refreshes: RefreshLog) -> PeerHandle {
+    use rustbgpd_transport::PeerCommand;
+
+    let (session_tx, mut session_rx) = mpsc::channel::<PeerCommand>(16);
+    let task = tokio::spawn(async move {
+        let mut queries = 0usize;
+        while let Some(command) = session_rx.recv().await {
+            match command {
+                PeerCommand::QueryState { reply } => {
+                    queries += 1;
+                    let state = if queries >= 3 {
+                        SessionState::Idle
+                    } else {
+                        SessionState::Established
+                    };
+                    let _ = reply.send(policy_test_peer_state(addr, state));
+                }
+                PeerCommand::UpdateImportPolicy { reply, .. }
+                | PeerCommand::UpdateExportPolicy { reply, .. }
+                | PeerCommand::UpdateGracefulShutdown { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
+                PeerCommand::UpdateRuntimeConfig { reply, .. } => {
+                    let _ = reply.send(Ok(false));
+                }
+                PeerCommand::SendRouteRefresh { afi, reply, .. } => {
+                    refreshes
+                        .lock()
+                        .unwrap()
+                        .push((addr, afi, tokio::time::Instant::now()));
+                    let _ = reply.send(Err(rustbgpd_transport::PeerCommandError::SessionExited));
+                }
+                PeerCommand::ShutdownUnlessEstablished { reply, ticket }
+                | PeerCommand::ShutdownUnlessConnected { reply, ticket } => {
+                    if !ticket.claim() {
+                        continue;
+                    }
+                    let _ = reply.send(Ok(true));
+                    break;
+                }
+                PeerCommand::Shutdown | PeerCommand::Stop { .. } | PeerCommand::CollisionDump => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    });
+    PeerHandle::from_parts(session_tx, task)
+}
+
+/// The promotion candidate: it acknowledges the sync and the claim, then
+/// refuses the rollback refresh by reporting it is not Established.
+fn refresh_unavailable_candidate_session(addr: IpAddr, refreshes: Arc<AtomicUsize>) -> PeerHandle {
+    use rustbgpd_transport::PeerCommand;
+
+    let (session_tx, mut session_rx) = mpsc::channel::<PeerCommand>(16);
+    let task = tokio::spawn(async move {
+        while let Some(command) = session_rx.recv().await {
+            match command {
+                PeerCommand::QueryState { reply } => {
+                    let _ = reply.send(policy_test_peer_state(addr, SessionState::Established));
+                }
+                PeerCommand::UpdateImportPolicy { reply, .. }
+                | PeerCommand::UpdateExportPolicy { reply, .. }
+                | PeerCommand::UpdateGracefulShutdown { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
+                PeerCommand::UpdateRuntimeConfig { reply, .. } => {
+                    let _ = reply.send(Ok(false));
+                }
+                PeerCommand::ClaimCollisionPromotion { reply } => {
+                    let _ = reply.send(true);
+                }
+                PeerCommand::SendRouteRefresh { reply, .. } => {
+                    refreshes.fetch_add(1, Ordering::SeqCst);
+                    let _ = reply.send(Err(rustbgpd_transport::PeerCommandError::NotEstablished));
+                }
+                PeerCommand::ShutdownUnlessEstablished { reply, ticket }
+                | PeerCommand::ShutdownUnlessConnected { reply, ticket } => {
+                    if !ticket.claim() {
+                        continue;
+                    }
+                    let _ = reply.send(Ok(true));
+                    break;
+                }
+                PeerCommand::Shutdown | PeerCommand::Stop { .. } | PeerCommand::CollisionDump => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    });
+    PeerHandle::from_parts(session_tx, task)
+}
+
+/// A non-clean probe can arm the original session's retry, and a replacement
+/// can be promoted before the rollback reaches that member. The replacement
+/// never inherits the original epoch's intent: restoring its prior chain is
+/// enough, so a rollback refresh that reports `NotEstablished` must leave it
+/// with no pending debt.
+#[tokio::test]
+async fn probe_armed_obligation_is_not_transferred_to_a_promoted_replacement() {
+    use rustbgpd_api::peer_types::PolicySnapshotApplyError;
+
+    let armed = IpAddr::V4(Ipv4Addr::new(10, 49, 2, 1));
+    let rejected = IpAddr::V4(Ipv4Addr::new(10, 49, 2, 2));
+    let candidate_session_id = 9_777;
+    let armed_refreshes = RefreshLog::default();
+    let rejected_refreshes = RefreshLog::default();
+    let candidate_refreshes = Arc::new(AtomicUsize::new(0));
+
+    let mut manager = test_peer_manager();
+    manager.set_deferred_refresh_issue_width(1);
+    let (tx, rx) = mpsc::channel(16);
+    manager.rib_tx = tx;
+    let rib = spawn_restore_rib_stub(rx, true);
+    insert_test_managed_peer(
+        &mut manager,
+        armed,
+        probe_idle_primary_session(armed, Arc::clone(&armed_refreshes)),
+        false,
+    );
+    let primary_session_id = manager.peers[&key(armed)].session_id();
+    attach_test_pending_inbound(
+        &mut manager,
+        armed,
+        refresh_unavailable_candidate_session(armed, Arc::clone(&candidate_refreshes)),
+        candidate_session_id,
+    );
+    let (held_tx, held_rx) = oneshot::channel();
+    insert_test_managed_peer(
+        &mut manager,
+        rejected,
+        deferred_dispatch_test_session(
+            rejected,
+            Arc::clone(&rejected_refreshes),
+            None,
+            FirstRefresh::Hold(held_tx),
+            None,
+        ),
+        false,
+    );
+    let notify_tx = manager.session_notify_tx.clone();
+    let apply = manager
+        .apply_policy_impact_snapshot(import_and_export_targets(&[armed, rejected]), Vec::new());
+    let drive = async {
+        // The rejected member's held request proves the dispatch already
+        // probed and armed the first member.
+        let held = held_rx
+            .await
+            .expect("the rejected member's refresh request");
+        notify_tx
+            .send(rustbgpd_transport::SessionNotification::BackToIdle {
+                session_id: primary_session_id,
+                role: rustbgpd_transport::SessionRole::Primary,
+                peer_addr: armed,
+            })
+            .expect("the session notification lane is open");
+        held.send(Err(rustbgpd_transport::PeerCommandError::NotEstablished))
+            .expect("the held refresh is still awaiting release");
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(apply, drive)
+    })
+    .await
+    .expect("the apply settles after the replacement and rejection");
+    let failure = result.expect_err("the rejected refresh must fail the snapshot");
+    assert!(
+        matches!(failure, PolicySnapshotApplyError::NoEffect(_)),
+        "the rollback fully compensated: {failure}"
+    );
+    let promoted = &manager.peers[&key(armed)];
+    assert_eq!(
+        promoted.session_id(),
+        candidate_session_id,
+        "the armed member's primary must be replaced before its rollback turn"
+    );
+    assert!(
+        !promoted.pending_refresh,
+        "the original epoch's armed retry must not transfer to the promoted replacement"
+    );
+    assert!(promoted.import_policy.is_none() && promoted.export_policy.is_none());
+    assert!(
+        candidate_refreshes.load(Ordering::SeqCst) >= 1,
+        "the rollback must ask the replacement, so the guard decides its pending state"
+    );
+    assert!(armed_refreshes.lock().unwrap().is_empty());
+    assert_eq!(rib.rollback_restores.load(Ordering::SeqCst), 1);
+    drop(manager);
+}

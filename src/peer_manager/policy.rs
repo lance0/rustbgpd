@@ -397,6 +397,10 @@ struct CapturedResolvedPolicy {
     /// an apply are the carried `PeerUp` intent, not
     /// convergence debt, and it owes no Route Refresh to this transaction.
     known_down: bool,
+    /// A dispatch probe armed the original session's pending refresh without
+    /// issuing a request. Only a rollback that still owns that session may
+    /// credit it; a promoted replacement never inherits the epoch's intent.
+    probe_armed_refresh: bool,
 }
 
 /// Why a forward policy apply failed, plus the one fact the rollback cannot
@@ -770,13 +774,22 @@ struct DeferredRefreshOutcome {
     /// Caller indices whose session may already have begun re-sending under
     /// the candidate chain: an accepted family or an ambiguous reply.
     delivered: Vec<usize>,
+    /// Caller indices whose probe armed the original session's pending
+    /// refresh without issuing a request. This is an owed retry, not a
+    /// delivery: the session may be Established and accepting routes under
+    /// the candidate chain even though its state could not be proved, so a
+    /// partial failure must preserve it. A replacement never inherits it.
+    probe_armed: Vec<usize>,
     failure: Option<(usize, PolicyApplyFailure)>,
 }
 
 impl DeferredRefreshOutcome {
     /// A successful import leg carries its refresh obligation even if the
-    /// peer was down at dispatch. On a partial failure only issued requests
-    /// with accepted or ambiguous replies are evidence of delivery.
+    /// peer was down at dispatch. On a partial failure, issued requests with
+    /// accepted or ambiguous replies are deliveries, and a probe that armed
+    /// the original session's retry recorded its own obligation without one.
+    /// The two stay separate: only the probe-armed debt is scoped to the
+    /// session that armed it.
     fn record_for_rollback(
         &self,
         members: &[DeferredRefreshMember<'_>],
@@ -785,6 +798,9 @@ impl DeferredRefreshOutcome {
         if self.failure.is_some() {
             for &index in &self.delivered {
                 captured[index].adj_rib_in_may_have_moved = true;
+            }
+            for &index in &self.probe_armed {
+                captured[index].probe_armed_refresh = true;
             }
         } else {
             for member in members {
@@ -2741,6 +2757,7 @@ impl PeerManager {
                             && !self.owned_walk_holds_task_exit(&peer_key))
                         .then(|| ChangedImport::capture(managed, &peer_key)),
                         known_down: managed.policy_known_down,
+                        probe_armed_refresh: false,
                     }
                 };
                 applied.push(prior);
@@ -3134,6 +3151,7 @@ impl PeerManager {
                     // compensation does not treat a positively down member as
                     // convergence debt.
                     known_down: managed.policy_known_down,
+                    probe_armed_refresh: false,
                 }
             };
             // LAN-462: hot-apply a changed import chain through the same
@@ -3899,7 +3917,9 @@ impl PeerManager {
                 );
             }
             _ => {
-                self.arm_deferred_refresh_pending(member.peer_key, member.session_id);
+                if self.arm_deferred_refresh_pending(member.peer_key, member.session_id) {
+                    batch.probe_armed.push(member.caller_index);
+                }
             }
         }
         None
@@ -3933,16 +3953,15 @@ impl PeerManager {
     }
 
     /// Arm the unfired-refresh intent only on the session that owes it; a
-    /// replacement never inherits the original epoch's intent.
-    fn arm_deferred_refresh_pending(&mut self, peer_key: &PeerKey, session_id: u64) {
-        if self
-            .peers
-            .get(peer_key)
-            .is_some_and(|m| m.session_id() == session_id)
-            && let Some(managed) = self.peers.get_mut(peer_key)
-        {
-            managed.pending_refresh = true;
-        }
+    /// replacement never inherits the original epoch's intent. Returns whether
+    /// this armed the captured session, so a partial failure can preserve that
+    /// obligation without crediting a replacement.
+    fn arm_deferred_refresh_pending(&mut self, peer_key: &PeerKey, session_id: u64) -> bool {
+        let Some(managed) = self.peers.get_mut_for_session(peer_key, session_id) else {
+            return false;
+        };
+        managed.pending_refresh = true;
+        true
     }
 
     /// A restored import chain whose Route Refresh the session answered
@@ -4925,7 +4944,14 @@ impl PeerManager {
                 ));
                 continue;
             };
-            let refresh_failure = if prior.adj_rib_in_may_have_moved {
+            // A probe-armed obligation belongs to the session that armed it.
+            // A promoted replacement never inherits it: the rollback still
+            // restores the prior chain on the replacement, and its own
+            // refresh outcome settles whatever intent that session carries.
+            // Delivered refreshes keep their existing handling.
+            let refresh_failure = if prior.adj_rib_in_may_have_moved
+                || (prior.probe_armed_refresh && managed.session_id() == prior.session_id)
+            {
                 RefreshFailureHandling::BestEffortRearm
             } else {
                 RefreshFailureHandling::BestEffortRestorePrior {

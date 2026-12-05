@@ -893,18 +893,36 @@ impl PendingOutbound {
     /// Readiness is checked before acquiring: a member that must wait on the
     /// producer or on writer room never parks holding a grant. A tail waits
     /// for its completed write with a grant only while the writer progresses.
-    pub(super) async fn ready(&mut self, writer: Option<&tokio::sync::mpsc::Sender<bytes::Bytes>>) {
+    ///
+    /// Returns `true` when this poll moves from writer readiness to grant
+    /// acquisition: the caller drops the writer-admission deadline and polls
+    /// again to await the grant. The caller passes whether that deadline is
+    /// armed; with none, this waits for the grant in the same poll.
+    ///
+    /// The acquisition future is awaited through its stored slot, never moved
+    /// out, so a select turn or command cancellation keeps its fair queue
+    /// position.
+    pub(super) async fn ready_step(
+        &mut self,
+        writer: Option<&tokio::sync::mpsc::Sender<bytes::Bytes>>,
+        writer_deadline_armed: bool,
+    ) -> bool {
         if let Some(clean) = &mut self.clean
             && let Some(tail) = &mut clean.tail_target
         {
             tail.wait(&mut clean.permit).await;
-            return;
+            return false;
         }
         // Writer progress and publication do not require a consumer permit.
         self.wait_readiness(writer).await;
         if let Some(clean) = &mut self.clean
             && clean.permit.is_none()
         {
+            if writer_deadline_armed {
+                // The caller drops the writer deadline first; the next poll
+                // awaits the grant with its acquisition future retained.
+                return true;
+            }
             let acquire = clean
                 .acquire
                 .get_or_insert_with(|| Box::pin(Arc::clone(&clean.window).acquire_owned()));
@@ -915,6 +933,12 @@ impl PendingOutbound {
             );
             clean.acquire = None;
         }
+        false
+    }
+
+    /// Await readiness including the sequence grant.
+    pub(super) async fn ready(&mut self, writer: Option<&tokio::sync::mpsc::Sender<bytes::Bytes>>) {
+        let _ = self.ready_step(writer, false).await;
     }
 
     /// Lets the envelope park in the run-loop select without a grant.
@@ -1733,6 +1757,15 @@ impl PeerSession {
 }
 
 impl PeerSession {
+    /// Readiness has left the writer behind: only another member's sequence
+    /// grant can delay this cursor. The writer-admission deadline bounds
+    /// writer room, not a peer's window hold, so drop it at the handoff
+    /// instead of letting it run while the grant is unavailable.
+    pub(super) fn leave_writer_admission(&mut self) {
+        self.outbound_admission_timer = None;
+        self.admission_progress = None;
+    }
+
     fn arm_outbound_admission_deadline(&mut self) {
         if self.outbound_admission_timer.is_none() {
             self.outbound_admission_timer =
