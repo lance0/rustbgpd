@@ -344,6 +344,49 @@ type CleanAcquire = Pin<
     Box<dyn Future<Output = Result<OwnedSemaphorePermit, tokio::sync::AcquireError>> + Send + Sync>,
 >;
 
+/// Once admitted, a tail keeps its FIFO position until the writer reaches
+/// `target`, independently of whether it still holds a fleet grant.
+struct CleanTail {
+    completed: tokio::sync::watch::Receiver<u64>,
+    target: u64,
+    /// Absolute so other arms of the session select cannot restart the wait.
+    yield_at: tokio::time::Instant,
+}
+
+impl CleanTail {
+    fn new(mut completed: tokio::sync::watch::Receiver<u64>, target: u64) -> Self {
+        completed.borrow_and_update();
+        Self {
+            completed,
+            target,
+            yield_at: tokio::time::Instant::now() + rustbgpd_rib::FLUSH_POLL_BUDGET,
+        }
+    }
+
+    fn reached(&self) -> bool {
+        self.completed.has_changed().is_err() || *self.completed.borrow() >= self.target
+    }
+
+    async fn wait(&mut self, grant: &mut Option<OwnedSemaphorePermit>) {
+        while grant.is_some() && !self.reached() {
+            match tokio::time::timeout_at(self.yield_at, self.completed.changed()).await {
+                Ok(Ok(())) => {
+                    self.yield_at = tokio::time::Instant::now() + rustbgpd_rib::FLUSH_POLL_BUDGET;
+                }
+                Ok(Err(_)) => return,
+                Err(_) => *grant = None,
+            }
+        }
+        if grant.is_none() {
+            // Never reacquire merely to observe the final write.
+            let _ = self
+                .completed
+                .wait_for(|written| *written >= self.target)
+                .await;
+        }
+    }
+}
+
 /// Admission state for one member sequence of a clean export-policy
 /// transition. The sequence owns at most one grant until its final envelope
 /// has been written; a wait releases the grant but keeps this state so the
@@ -361,7 +404,7 @@ pub(super) struct CleanPending {
     /// Set once the tail envelope's last frame is admitted: the writer
     /// completion watermark that delivers the generation, and the source it
     /// is measured against.
-    tail_target: Option<(tokio::sync::watch::Receiver<u64>, u64)>,
+    tail_target: Option<CleanTail>,
 }
 
 impl CleanPending {
@@ -380,11 +423,7 @@ impl CleanPending {
     }
 
     fn tail_reached(&self) -> bool {
-        self.tail_target
-            .as_ref()
-            .is_some_and(|(completed, target)| {
-                completed.has_changed().is_err() || *completed.borrow() >= *target
-            })
+        self.tail_target.as_ref().is_some_and(CleanTail::reached)
     }
 
     /// One non-blocking grant attempt. Returns whether the cursor may take a
@@ -852,13 +891,13 @@ impl PendingOutbound {
     /// The acquisition future lives in this envelope, so a select turn or a
     /// command that cancels the wait does not lose its fair queue position.
     /// Readiness is checked before acquiring: a member that must wait on the
-    /// producer or on writer room never parks holding a grant. `last`
-    /// envelopes wait for the writer completion watermark that delivers the
-    /// admitted generation before the permit returns.
+    /// producer or on writer room never parks holding a grant. A tail waits
+    /// for its completed write with a grant only while the writer progresses.
     pub(super) async fn ready(&mut self, writer: Option<&tokio::sync::mpsc::Sender<bytes::Bytes>>) {
-        if let Some((completed, target)) = self.clean.as_mut().and_then(|c| c.tail_target.as_mut())
+        if let Some(clean) = &mut self.clean
+            && let Some(tail) = &mut clean.tail_target
         {
-            let _ = completed.wait_for(|written| *written >= *target).await;
+            tail.wait(&mut clean.permit).await;
             return;
         }
         // Writer progress and publication do not require a consumer permit.
@@ -1416,10 +1455,11 @@ impl PeerSession {
                 // The final admitted bytes are on the wire: the sequence is
                 // delivered, so the grant returns before inventory release.
                 pending.clean = None;
+                self.outbound_admission_timer = None;
             } else {
                 // Nothing is runnable until the writer completes the tail.
-                // Keep the envelope (and its grant) for `ready`, releasing at
-                // most one bounded inventory batch meanwhile.
+                // Keep the watermark after a grant handoff. Inventory
+                // retirement remains bounded independently of the writer.
                 if pending.retiring() {
                     pending.retire_step();
                 }
@@ -1646,15 +1686,10 @@ impl PeerSession {
                 clean.release_for_wait();
             }
             self.pending_outbound = Some(pending);
-            if !deadline {
+            if deadline {
+                self.arm_outbound_admission_deadline();
+            } else {
                 self.outbound_admission_timer = None;
-            } else if self.outbound_admission_timer.is_none() {
-                self.outbound_admission_timer =
-                    Some(Box::pin(tokio::time::sleep(self.admission_deadline())));
-                self.admission_progress = self.writer_completed.clone();
-                if let Some(progress) = &mut self.admission_progress {
-                    progress.borrow_and_update();
-                }
             }
         } else {
             // Finished, or the writer closed: either way only release remains.
@@ -1662,9 +1697,11 @@ impl PeerSession {
             match pending.clean.take() {
                 Some(mut clean) if finished && clean.tail => {
                     if let Some(completed) = self.writer_completed.as_ref() {
-                        // The grant follows the member sequence to its final
-                        // admitted byte, not merely to admission.
-                        clean.tail_target = Some((completed.clone(), self.writer_bulk_admitted));
+                        let tail = CleanTail::new(completed.clone(), self.writer_bulk_admitted);
+                        if self.config.peer.send_hold_time == 0 && !tail.reached() {
+                            self.arm_outbound_admission_deadline();
+                        }
+                        clean.tail_target = Some(tail);
                         // A tail whose final frame filled the writer or ate
                         // the byte allowance is not runnable here: return its
                         // slot at once. The tail cursor and watermark stay,
@@ -1696,6 +1733,17 @@ impl PeerSession {
 }
 
 impl PeerSession {
+    fn arm_outbound_admission_deadline(&mut self) {
+        if self.outbound_admission_timer.is_none() {
+            self.outbound_admission_timer =
+                Some(Box::pin(tokio::time::sleep(self.admission_deadline())));
+            self.admission_progress = self.writer_completed.clone();
+            if let Some(progress) = &mut self.admission_progress {
+                progress.borrow_and_update();
+            }
+        }
+    }
+
     /// How long admission may wait for writer room with no completed write
     /// before the session ends with Cease/Out-of-Resources: the send hold
     /// time, or its default when send hold is disabled.

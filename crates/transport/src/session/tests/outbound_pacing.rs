@@ -3876,10 +3876,10 @@ fn drain_completed_tail(session: &mut PeerSession) {
     panic!("tail retirement did not settle");
 }
 
-/// One grant covers common, variant and private; the tail keeps it until the
-/// writer completes every admitted byte of that member sequence.
-#[tokio::test]
-async fn clean_sequence_holds_one_grant_until_the_tail_write() {
+/// A progressing writer retains the generation grant, even across several
+/// select turns and a total wait longer than one service interval.
+#[tokio::test(start_paused = true)]
+async fn clean_sequence_holds_one_grant_while_tail_writes_progress() {
     use tokio::sync::Semaphore;
 
     let window = Arc::new(Semaphore::new(1));
@@ -3938,6 +3938,19 @@ async fn clean_sequence_holds_one_grant_until_the_tail_write() {
 
     let admitted = session.writer_bulk_admitted;
     let mut written = 0_u64;
+    let step = rustbgpd_rib::FLUSH_POLL_BUDGET * 2 / 3;
+    for _ in 0..3 {
+        let pending = session.pending_outbound.as_mut().unwrap();
+        // A session command can cancel and recreate this select arm.
+        assert!(
+            tokio::time::timeout(step, pending.ready(session.writer_bulk_tx.as_ref()))
+                .await
+                .is_err()
+        );
+        assert_eq!(window.available_permits(), 0, "writes still progress");
+        written += frames.try_recv().unwrap().len() as u64;
+        completed.send_replace(written);
+    }
     while let Ok(frame) = frames.try_recv() {
         written += frame.len() as u64;
     }
@@ -3959,6 +3972,106 @@ async fn clean_sequence_holds_one_grant_until_the_tail_write() {
         1,
         "the tail write returns the grant exactly once"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_clean_tail_with_spare_room_hands_off_to_waiter() {
+    let window = Arc::new(tokio::sync::Semaphore::new(1));
+    let (mut a, _wire_a) = shared_group_member(65001).await;
+    let (mut b, _wire_b) = shared_group_member(65001).await;
+    let (_frames_a, completed_a) = hand_writer(&mut a);
+    let (mut frames_b, _completed_b) = hand_writer(&mut b);
+    a.handle_outbound_route_update(clean_pacing_update(
+        &a,
+        pacing_routes(1, true),
+        &window,
+        true,
+    ))
+    .await;
+    assert!(drive_clean_pending(&mut a));
+    assert!(a.writer_bulk_tx.as_ref().unwrap().capacity() > 0);
+    b.handle_outbound_route_update(clean_pacing_update(
+        &b,
+        pacing_routes(1, true),
+        &window,
+        false,
+    ))
+    .await;
+    assert!(frames_b.try_recv().is_err(), "B starts queued behind A");
+
+    let interval = rustbgpd_rib::FLUSH_POLL_BUDGET;
+    let drive_a = async {
+        loop {
+            let tail = a
+                .pending_outbound
+                .as_mut()
+                .expect("A still owes the tail write");
+            // Cancel readiness more often than the service interval, as a
+            // stream of session commands would. It must not buy more time.
+            if tokio::time::timeout(interval / 3, tail.ready(a.writer_bulk_tx.as_ref()))
+                .await
+                .is_ok()
+            {
+                a.advance_pending_outbound();
+            }
+        }
+    };
+    let drive_b = async {
+        b.pending_outbound
+            .as_mut()
+            .unwrap()
+            .ready(b.writer_bulk_tx.as_ref())
+            .await;
+        b.advance_pending_outbound();
+        frames_b.try_recv().expect("B admitted its first frame");
+    };
+    tokio::time::timeout(interval + Duration::from_millis(2), async {
+        tokio::select! { () = drive_a => unreachable!(), () = drive_b => {} }
+    })
+    .await
+    .expect("one stalled tail must not pin the only grant");
+    assert!(a.pending_outbound.as_ref().unwrap().clean_tail_waiting());
+    completed_a.send_replace(a.writer_bulk_admitted);
+    drain_completed_tail(&mut a);
+    assert_eq!(window.available_permits(), 0, "B still owns its grant");
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_clean_tail_without_send_hold_expires_admission() {
+    let (mut session, commands, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+    let (client, _wire) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    session.timers.hold = None;
+    session.config.peer.send_hold_time = 0;
+    let (_frames, _completed) = hand_writer(&mut session);
+    let (priority, mut notifications) = mpsc::unbounded_channel();
+    session.writer_priority_tx = Some(priority);
+    let window = Arc::new(tokio::sync::Semaphore::new(1));
+    session
+        .handle_outbound_route_update(clean_pacing_update(
+            &session,
+            pacing_routes(1, true),
+            &window,
+            true,
+        ))
+        .await;
+    assert!(drive_clean_pending(&mut session));
+    assert!(session.writer_bulk_tx.as_ref().unwrap().capacity() > 0);
+    let bound = session.admission_deadline();
+    let started = tokio::time::Instant::now();
+    let actor = tokio::spawn(async move { session.run().await });
+    let notification = tokio::time::timeout(bound + Duration::from_millis(2), notifications.recv())
+        .await
+        .expect("stuck tail must reach the existing admission deadline")
+        .unwrap();
+    assert!(
+        started.elapsed() >= bound,
+        "yielding the grant is not a session failure"
+    );
+    assert_cease_out_of_resources(notification);
+    commands.send(PeerCommand::Shutdown).await.unwrap();
+    actor.await.unwrap().unwrap();
 }
 
 /// A follower waits for the producer without holding a grant, and the

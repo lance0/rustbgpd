@@ -8,6 +8,8 @@
   imports its initial routes under the installed policy without forcing
   a fleet rollback.
 - After a clean export-policy commit, up to eight peer sessions at a time
-  feed changed exports to their writers. A session whose writer has no room
-  gives another peer a turn. The commit still acknowledges installation,
-  not wire delivery.
+  feed changed exports to their writers. A full writer gives another peer
+  a turn immediately. If the last write stalls with room still available,
+  the session yields its slot after 25 ms without a completed write.
+  With send hold disabled, the existing admission deadline still ends a
+  stalled session. The commit acknowledges installation, not wire delivery.
