@@ -864,17 +864,12 @@ inventory is:
 
 Every `rbgp` JSON output prints RFC 4360 extended communities as strings, never
 as JSON numbers: most values exceed 2^53, which JavaScript, Go generic decoding
-and jq before 1.7 cannot represent exactly. Where `rbgp` formats the value itself,
-it uses one lossless form: unicast, BGP-LS, EVPN and FlowSpec route rows,
-`rbgp-rib` records, policy and advertised-route explain modifications, `watch`
-events, `rbgp-ribdiff/1` reports and `rbgp-ribsnap/2` snapshots.
-
-VPN (`rbgp rib vpn`) and labeled-unicast (`rbgp rib labeled`) rows are the
-exception: the daemon sends those strings already formatted, and `rbgp` prints
-them unchanged. That text is not guaranteed to be lossless; for example, a
-four-octet-AS route target `0x02020000fde90009` prints as `RT:65001:9`, the same
-text as the two-octet-AS encoding. The gRPC VPN and labeled-unicast entries carry
-the same text. Bringing these rows onto the form below is tracked separately.
+and jq before 1.7 cannot represent exactly. They all use one lossless form:
+unicast, BGP-LS, EVPN, FlowSpec, VPN and labeled-unicast route rows, `rbgp-rib`
+records, policy and advertised-route explain modifications, `watch` events,
+`rbgp-ribdiff/1` reports and `rbgp-ribsnap/2` snapshots. The daemon formats
+VPN and labeled-unicast rows itself, in the same form, and the gRPC entries
+carry the same strings.
 
 The lossless form:
 
@@ -889,7 +884,10 @@ The lossless form:
 The short `RT:`/`RO:` text is the one a policy `set` of the same text encodes,
 so it parses back to the same value. A route target the short text would not
 reproduce exactly, such as a four-octet-AS encoding of an ASN up to 65535 or a
-non-transitive type, prints in hex. The gRPC API keeps raw `uint64` values.
+non-transitive type, prints in hex. Apart from the VPN and labeled-unicast
+entries, the gRPC API keeps raw `uint64` values. VPN FlowSpec `route_targets`
+are a separate field with their own grammar, which writes a four-octet-AS
+route target with a small ASN as `0.65000:777`.
 
 These are curated views, not protobuf JSON. List summaries intentionally count
 or select detail fields. Neighbor detail reports configured `role`, effective

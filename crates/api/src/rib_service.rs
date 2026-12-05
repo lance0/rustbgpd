@@ -5043,7 +5043,11 @@ pub(crate) fn vpn_route_to_proto(route: &VpnRibRoute) -> proto::VpnRouteEntry {
             continue;
         }
         if let Some(values) = attr.extended_communities() {
-            extended_communities.extend(values.iter().map(ToString::to_string));
+            extended_communities.extend(
+                values
+                    .iter()
+                    .map(|ec| rustbgpd_policy::extcomm::format(ec.as_u64())),
+            );
             continue;
         }
         if let PathAttribute::AsPath(path) = attr {
@@ -5099,7 +5103,11 @@ pub(crate) fn labeled_route_to_proto(route: &LabeledRibRoute) -> proto::LabeledR
             continue;
         }
         if let Some(values) = attr.extended_communities() {
-            extended_communities.extend(values.iter().map(ToString::to_string));
+            extended_communities.extend(
+                values
+                    .iter()
+                    .map(|ec| rustbgpd_policy::extcomm::format(ec.as_u64())),
+            );
             continue;
         }
         if let PathAttribute::AsPath(path) = attr {
@@ -5149,7 +5157,7 @@ pub(crate) fn rtc_route_to_proto(route: &RtcRibRoute) -> proto::RtcRouteEntry {
     let route_target = if route.nlri.is_default() {
         String::new()
     } else {
-        rustbgpd_wire::ExtendedCommunity::new(route.nlri.route_target_bits).to_string()
+        rustbgpd_policy::extcomm::format(route.nlri.route_target_bits)
     };
 
     proto::RtcRouteEntry {
@@ -8323,6 +8331,121 @@ mod tests {
         assert_eq!(entry.path_id, 0);
     }
 
+    /// Extended communities whose short `RT:`/`RO:` text would parse back
+    /// to a different value, one per ambiguous encoding, plus the
+    /// unambiguous forms that keep their short text.
+    const EXTCOMM_ROUND_TRIP_CASES: [(u64, &str); 10] = [
+        // Two-octet-AS route target.
+        (0x0002_fde8_0000_0001, "RT:65000:1"),
+        // Four-octet-AS route target above 65535.
+        (0x0202_fa56_ea00_0009, "RT:4200000000:9"),
+        // Four-octet-AS route target with an ASN that fits two octets.
+        (0x0202_0000_fde9_0009, "0x02020000fde90009"),
+        // IPv4-address-specific route target.
+        (0x0102_c000_0201_0064, "RT:192.0.2.1:100"),
+        // Two-octet-AS route origin.
+        (0x0003_fde9_0000_000a, "RO:65001:10"),
+        // Non-transitive route targets, types 0x40 to 0x42.
+        (0x4002_fde9_0000_0009, "0x4002fde900000009"),
+        (0x4102_c000_0201_0064, "0x4102c00002010064"),
+        (0x4202_fa56_ea00_0009, "0x4202fa56ea000009"),
+        // RFC 8097 origin validation.
+        (0x4300_0000_0000_0002, "OV_INVALID"),
+        // Unknown type.
+        (0x8899_aabb_ccdd_eeff, "0x8899aabbccddeeff"),
+    ];
+
+    fn assert_extcomm_round_trip(rendered: &[String]) {
+        let expected: Vec<&str> = EXTCOMM_ROUND_TRIP_CASES.iter().map(|(_, s)| *s).collect();
+        assert_eq!(rendered, expected);
+        for ((raw, _), text) in EXTCOMM_ROUND_TRIP_CASES.iter().zip(rendered) {
+            assert_eq!(
+                rustbgpd_policy::extcomm::parse(text),
+                Some(*raw),
+                "{text} must parse back to 0x{raw:016x}"
+            );
+        }
+    }
+
+    fn extcomm_round_trip_attributes() -> Arc<AttrSet> {
+        AttrSet::new(vec![PathAttribute::ExtendedCommunities(
+            EXTCOMM_ROUND_TRIP_CASES
+                .iter()
+                .map(|(raw, _)| rustbgpd_wire::ExtendedCommunity::new(*raw))
+                .collect(),
+        )])
+    }
+
+    #[test]
+    fn vpn_and_labeled_extended_communities_round_trip() {
+        use rustbgpd_wire::{LabeledNlri, MplsLabelEntry, VpnNlri, VpnPrefix};
+
+        let label = MplsLabelEntry::try_new(16_000, 0, true).unwrap();
+        let vpn = VpnRibRoute {
+            nlri: VpnNlri {
+                labels: vec![label],
+                route_distinguisher: rustbgpd_wire::RouteDistinguisher([
+                    0, 0, 0xFD, 0xE8, 0, 0, 0, 1,
+                ]),
+                prefix: VpnPrefix::v4(Ipv4Addr::new(10, 1, 0, 0), 24).unwrap(),
+            },
+            next_hop: Ipv4Addr::new(192, 0, 2, 1).into(),
+            link_local_next_hop: None,
+            next_hop_scope: None,
+            peer: PeerId::from_addr(Ipv4Addr::new(192, 0, 2, 2).into()),
+            attributes: extcomm_round_trip_attributes(),
+            received_at: Instant::now(),
+            origin_type: rustbgpd_rib::RouteOrigin::Ibgp,
+            peer_router_id: Ipv4Addr::new(192, 0, 2, 2),
+            is_stale: false,
+            is_llgr_stale: false,
+            path_id: 0,
+        };
+        assert_extcomm_round_trip(&vpn_route_to_proto(&vpn).extended_communities);
+
+        let labeled = LabeledRibRoute {
+            nlri: LabeledNlri {
+                labels: vec![label],
+                prefix: Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 2, 0, 0), 24)),
+            },
+            next_hop: Ipv4Addr::new(192, 0, 2, 1).into(),
+            link_local_next_hop: None,
+            next_hop_scope: None,
+            peer: PeerId::from_addr(Ipv4Addr::new(192, 0, 2, 2).into()),
+            attributes: extcomm_round_trip_attributes(),
+            received_at: Instant::now(),
+            origin_type: rustbgpd_rib::RouteOrigin::Ibgp,
+            peer_router_id: Ipv4Addr::new(192, 0, 2, 2),
+            is_stale: false,
+            is_llgr_stale: false,
+            path_id: 0,
+        };
+        assert_extcomm_round_trip(&labeled_route_to_proto(&labeled).extended_communities);
+    }
+
+    /// The VPN flow-rule scope route targets keep their own asdot grammar,
+    /// which external tooling parses; a four-octet-AS value with a small ASN prints
+    /// as `0.<asn>:<n>`, never through the shared extended-community form.
+    #[test]
+    fn flowspec_scope_route_target_strings_are_unchanged() {
+        use rustbgpd_wire::ExtendedCommunity;
+
+        for (raw, text) in [
+            (0x0002_fde8_0000_0001, Some("65000:1")),
+            (0x0102_c000_0201_0064, Some("192.0.2.1:100")),
+            (0x0202_0000_fde8_0309, Some("0.65000:777")),
+            (0x0202_fa56_ea00_0009, Some("4200000000:9")),
+            (0x0003_fde9_0000_000a, None),
+            (0x4002_fde9_0000_0009, None),
+        ] {
+            assert_eq!(
+                flowspec_scope_rt_to_proto(ExtendedCommunity::new(raw)).as_deref(),
+                text,
+                "0x{raw:016x}"
+            );
+        }
+    }
+
     /// LAN-347: the unicast conversion dropped the GR stale flags, so
     /// A page that left the RIB still renders its neighbor's address, and
     /// still builds its cursor from it, after that neighbor is deleted and
@@ -8436,6 +8559,19 @@ mod tests {
         assert_eq!(entry.communities, ["1:2"]);
         assert!(entry.stale);
         assert!(!entry.llgr_stale);
+
+        // A four-octet-AS route target with a small ASN prints in hex, and
+        // that text selects the same route through route_target_filter.
+        let ambiguous = RtcRibRoute {
+            nlri: rustbgpd_wire::RtcNlri::new(65001, 0x0202_0000_FDE9_0009, 96).unwrap(),
+            ..full
+        };
+        let entry = rtc_route_to_proto(&ambiguous);
+        assert_eq!(entry.route_target, "0x02020000fde90009");
+        assert_eq!(
+            parse_family_route_target(&entry.route_target).unwrap(),
+            Some(0x0202_0000_FDE9_0009)
+        );
 
         let default = RtcRibRoute {
             nlri: rustbgpd_wire::RtcNlri::DEFAULT,

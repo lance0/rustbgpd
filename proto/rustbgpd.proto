@@ -5299,7 +5299,9 @@ message VpnRouteEntry {
   repeated uint32 as_path = 8;
   // Standard communities as "high:low" strings.
   repeated string communities = 9;
-  // Extended communities; Route Targets render as "RT:65000:1".
+  // Extended communities in the lossless text form: "RT:65000:1",
+  // "OV_VALID", or "0x" plus 16 hex digits when the short text would not
+  // parse back to the same value.
   repeated string extended_communities = 10;
   bool stale = 11;
   bool llgr_stale = 12;
@@ -5335,7 +5337,9 @@ message LabeledRouteEntry {
   repeated uint32 as_path = 6;
   // Standard communities as "high:low" strings.
   repeated string communities = 7;
-  // Extended communities; Route Targets render as "RT:65000:1".
+  // Extended communities in the lossless text form: "RT:65000:1",
+  // "OV_VALID", or "0x" plus 16 hex digits when the short text would not
+  // parse back to the same value.
   repeated string extended_communities = 8;
   bool stale = 9;
   bool llgr_stale = 10;
@@ -5362,8 +5366,8 @@ message RtcRouteEntry {
   bool is_default = 1;
   // Origin AS field of the NLRI (zero for the default NLRI).
   uint32 origin_as = 2;
-  // Route Target rendered for display, e.g. "RT:65001:100" (empty for the
-  // default NLRI).
+  // Route Target in the lossless extended-community text form, e.g.
+  // "RT:65001:100" or "0x02020000fde90009" (empty for the default NLRI).
   string route_target = 3;
   // Prefix length in bits: 0 (default) or 32..=96.
   uint32 prefix_len = 4;
