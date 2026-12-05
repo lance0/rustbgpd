@@ -4417,6 +4417,198 @@ async fn follower_waits_without_grant_until_the_producer_publishes() {
     assert_eq!(window.available_permits(), 1);
 }
 
+async fn clean_shared_follower(
+    window: Arc<tokio::sync::Semaphore>,
+    route_count: u32,
+) -> (
+    PeerSession,
+    mpsc::Receiver<Bytes>,
+    Arc<super::shared_group::ProgressiveGroupEncode>,
+    Vec<super::shared_group::SharedAnnounceChunk>,
+    OutboundRouteUpdate,
+) {
+    let (mut member, _wire) = shared_group_member(65001).await;
+    let (frames, _completed) = hand_writer(&mut member);
+    let routes = Arc::new(pacing_routes(route_count, false));
+    let shared = Arc::new(rustbgpd_rib::SharedGroupEncode::default());
+    let mut update =
+        shared_group_envelope(&member, &shared, Ipv4Addr::new(10, 43, 0, 254), &routes);
+    update.clean_delivery = Some(rustbgpd_rib::CleanDelivery { window, last: true });
+    let profile = (*member.publish_export_profile()).clone();
+    let typed = Arc::new(super::shared_group::ProgressiveGroupEncode::test_new(
+        profile.clone(),
+        &update,
+    ));
+    assert!(
+        shared
+            .cell
+            .set(Arc::clone(&typed) as Arc<dyn std::any::Any + Send + Sync>)
+            .is_ok(),
+        "the pre-elected cell is empty"
+    );
+    let chunks = super::shared_group::encode_shared_unicast_slice(
+        &profile,
+        &mut super::export::PreparedAttrCache::default(),
+        &routes,
+        &vec![None; routes.len()],
+        &[],
+        &(0..routes.len()).collect::<Vec<_>>(),
+    )
+    .expect("control inventory encodes");
+    (member, frames, typed, chunks, update)
+}
+
+/// A ready frame without the producer's terminal is not admission: a clean
+/// follower stays out of the grant window and the writer, while an
+/// independent member proceeds.
+#[tokio::test]
+async fn partial_publication_keeps_a_clean_follower_out_of_grants_and_frames() {
+    for width in [1usize, 2] {
+        let window = Arc::new(tokio::sync::Semaphore::new(width));
+        let (mut member, mut frames, typed, chunks, update) =
+            clean_shared_follower(Arc::clone(&window), 4).await;
+        typed.test_publish(chunks.first().cloned().into_iter().collect());
+        member.handle_outbound_route_update(update).await;
+        let mut ready = Box::pin(
+            member
+                .pending_outbound
+                .as_mut()
+                .unwrap()
+                .ready(member.writer_bulk_tx.as_ref()),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(2), ready.as_mut())
+                .await
+                .is_err(),
+            "width {width}: a partial stream must not become ready"
+        );
+        assert!(
+            frames.try_recv().is_err(),
+            "width {width}: no frame before the terminal"
+        );
+        assert_eq!(
+            window.available_permits(),
+            width,
+            "width {width}: no grant before the terminal"
+        );
+
+        // Another clean member without a shared stream is independent and
+        // proceeds while this follower waits.
+        let independent_window = Arc::new(tokio::sync::Semaphore::new(1));
+        let (mut independent, _wire) = shared_group_member(65001).await;
+        let (mut independent_frames, _completed) = hand_writer(&mut independent);
+        let mut independent_update = pacing_update(&independent, pacing_routes(1, false));
+        independent_update.clean_delivery = Some(rustbgpd_rib::CleanDelivery {
+            window: independent_window,
+            last: true,
+        });
+        independent
+            .handle_outbound_route_update(independent_update)
+            .await;
+        let mut independent_sent = independent_frames.try_recv().is_ok();
+        for _ in 0..1_000 {
+            if independent_sent || independent.pending_outbound.is_none() {
+                break;
+            }
+            independent.advance_pending_outbound();
+            independent_sent = independent_frames.try_recv().is_ok();
+        }
+        assert!(
+            independent_sent,
+            "width {width}: an independent member proceeds"
+        );
+
+        if let Some(rest) = chunks.get(1..) {
+            typed.test_publish(rest.to_vec());
+        }
+        typed.test_finish(super::shared_group::StreamTerminal::Complete);
+        let _ = tokio::time::timeout(Duration::from_millis(100), ready.as_mut()).await;
+        drop(ready);
+        member.advance_pending_outbound();
+        assert!(
+            frames.try_recv().is_ok(),
+            "width {width}: the follower is admitted after the terminal"
+        );
+    }
+}
+
+/// A follower with one ready frame must not join the grant queue while the
+/// producer is still running: releasing the only grant leaves it unclaimed.
+#[tokio::test]
+async fn partial_publication_does_not_queue_a_clean_follower_for_the_grant() {
+    let window = Arc::new(tokio::sync::Semaphore::new(1));
+    let holder = Arc::clone(&window).acquire_owned().await.unwrap();
+    let (mut member, mut frames, typed, chunks, update) =
+        clean_shared_follower(Arc::clone(&window), 4).await;
+    typed.test_publish(chunks.first().cloned().into_iter().collect());
+    member.handle_outbound_route_update(update).await;
+    let mut ready = Box::pin(
+        member
+            .pending_outbound
+            .as_mut()
+            .unwrap()
+            .ready(member.writer_bulk_tx.as_ref()),
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(2), ready.as_mut())
+            .await
+            .is_err(),
+        "the partial follower parks"
+    );
+    drop(holder);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(2), ready.as_mut())
+            .await
+            .is_err(),
+        "the follower must not take the released grant before the terminal"
+    );
+    assert_eq!(window.available_permits(), 1, "no queued acquisition");
+    assert!(frames.try_recv().is_err());
+
+    if let Some(rest) = chunks.get(1..) {
+        typed.test_publish(rest.to_vec());
+    }
+    typed.test_finish(super::shared_group::StreamTerminal::Complete);
+    let _ = tokio::time::timeout(Duration::from_millis(100), ready.as_mut()).await;
+    drop(ready);
+    member.advance_pending_outbound();
+    assert!(frames.try_recv().is_ok());
+}
+
+/// A failed stream still wakes the follower, which falls back to its own
+/// encode instead of parking on the absent producer.
+#[tokio::test]
+async fn failed_partial_stream_releases_the_follower_to_its_own_encoding() {
+    let window = Arc::new(tokio::sync::Semaphore::new(1));
+    let (mut member, mut frames, typed, chunks, update) =
+        clean_shared_follower(Arc::clone(&window), 4).await;
+    typed.test_publish(chunks.first().cloned().into_iter().collect());
+    member.handle_outbound_route_update(update).await;
+    assert!(frames.try_recv().is_err());
+    typed.test_finish(super::shared_group::StreamTerminal::Failed);
+    member
+        .pending_outbound
+        .as_mut()
+        .unwrap()
+        .ready(member.writer_bulk_tx.as_ref())
+        .await;
+    let mut sent = false;
+    for _ in 0..10_000 {
+        if frames.try_recv().is_ok() {
+            sent = true;
+            break;
+        }
+        if member.pending_outbound.is_none() {
+            break;
+        }
+        member.advance_pending_outbound();
+    }
+    assert!(
+        sent,
+        "the failed stream falls back to the member's own encode"
+    );
+}
+
 /// A stalled writer releases the active slot, another member progresses, and
 /// the stalled member rejoins on its own writer's progress.
 #[tokio::test]

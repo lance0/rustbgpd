@@ -247,6 +247,10 @@ pub(super) struct ProgressiveGroupEncode {
     payload: SharedPayload,
     state: Mutex<ProgressiveStateInner>,
     progress: tokio::sync::Notify,
+    /// Wakes followers only when the stream reaches `Complete` or `Failed`,
+    /// so a clean follower never joins the grant queue on a partial
+    /// publication.
+    terminal_progress: tokio::sync::Notify,
 }
 
 impl ProgressiveGroupEncode {
@@ -256,6 +260,7 @@ impl ProgressiveGroupEncode {
             payload: SharedPayload::of(update),
             state: Mutex::new(ProgressiveStateInner::default()),
             progress: tokio::sync::Notify::new(),
+            terminal_progress: tokio::sync::Notify::new(),
         }
     }
 
@@ -283,6 +288,31 @@ impl ProgressiveGroupEncode {
             }
         }
         self.progress.notify_waiters();
+        self.terminal_progress.notify_waiters();
+    }
+
+    /// Whether the producer has published its terminal (`Complete` or
+    /// `Failed`). A clean follower must not take a grant before this.
+    pub(super) fn is_terminal(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .terminal
+            .is_some()
+    }
+
+    /// Wait until the producer publishes its terminal. Enable before the
+    /// check so a terminal between them is not lost; cancellation is safe.
+    pub(super) async fn wait_terminal(&self) {
+        loop {
+            let notified = self.terminal_progress.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_terminal() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Chunks published since `from`, plus the terminal state. Bytes are

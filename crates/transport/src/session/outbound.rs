@@ -913,6 +913,17 @@ impl PendingOutbound {
             tail.wait(&mut clean.permit).await;
             return false;
         }
+        // A clean follower never acquires — or keeps — the sequence grant
+        // before the producer's terminal. Waiting here also keeps the grant
+        // out of the fair queue, so a later release cannot hand it to this
+        // member ahead of the producer finishing.
+        if self.clean.is_some()
+            && let Some((shared, _)) = &self.shared
+            && !shared.is_terminal()
+        {
+            let shared = Arc::clone(shared);
+            shared.wait_terminal().await;
+        }
         // Writer progress and publication do not require a consumer permit.
         self.wait_readiness(writer).await;
         if let Some(clean) = &mut self.clean
@@ -1271,15 +1282,24 @@ impl PeerSession {
                 self.record_otc_egress_block(&route);
             }
         }
+        // A clean follower is admitted only after the producer's terminal:
+        // a partial publication may show ready frames, but it must not put
+        // the follower in the grant window (or keep an inherited grant).
+        let stream_terminal = shared
+            .as_ref()
+            .is_none_or(|(encode, _)| encode.is_terminal());
         let mut clean = clean_delivery.map(|delivery| {
             let permit = self
                 .clean_permit
                 .take()
                 .filter(|p| Arc::ptr_eq(p.semaphore(), &delivery.window));
+            let permit = if stream_terminal { permit } else { None };
             CleanPending::new(delivery.window, permit, delivery.last)
         });
         // A busy window parks this member without suspending the session.
-        let runnable = clean.as_mut().is_none_or(CleanPending::try_grant);
+        let runnable = clean
+            .as_mut()
+            .is_none_or(|clean| stream_terminal && clean.try_grant());
         self.pending_outbound = Some(PendingOutbound::new(update, shared, requests, clean));
         if runnable {
             self.advance_pending_outbound();
