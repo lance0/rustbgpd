@@ -86,8 +86,14 @@ impl PeerManager {
         let mut code = None;
         let mut expected_refresh = false;
         assert_eq!(
-            self.finish_policy_rollback_refresh(&plan, &mut expected_refresh, None, &mut context)
-                .await,
+            self.finish_policy_rollback_refresh(
+                &plan,
+                &mut expected_refresh,
+                None,
+                None,
+                &mut context
+            )
+            .await,
             !exact
         );
         let mut expected_export = false;

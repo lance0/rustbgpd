@@ -4613,6 +4613,7 @@ impl PeerManager {
         &mut self,
         plan: &PolicyRollbackPeerPlan,
         expected_refresh: &mut bool,
+        probe_armed_session: Option<u64>,
         batch: Option<&RegisteredPolicyRollbackRib>,
         context: &mut PolicySnapshotContext,
     ) -> bool {
@@ -4644,10 +4645,6 @@ impl PeerManager {
             }
             return false;
         }
-        let unrefreshed_pending = match refresh_failure {
-            RefreshFailureHandling::Fatal | RefreshFailureHandling::BestEffortRearm => true,
-            RefreshFailureHandling::BestEffortRestorePrior { pending_refresh } => pending_refresh,
-        };
         // Only a session the probe positively saw down is skipped: its
         // `PeerDown` takes what it accepted. An ambiguous probe (timed out, or
         // the session task gone) is answered by the refresh itself.
@@ -4656,13 +4653,13 @@ impl PeerManager {
             .get(&plan.peer_key)
             .is_some_and(|managed| managed.policy_known_down);
         let mut failed = false;
-        let pending_after = if !plan.is_established && known_down {
+        let unrefreshed = if !plan.is_established && known_down {
             if let Some(import) = &plan.changed_import {
                 return !self
                     .finish_ended_import(&plan.peer_key, import, batch, context)
                     .await;
             }
-            unrefreshed_pending
+            true
         } else {
             let session_started = tokio::time::Instant::now();
             let mut refreshed = self
@@ -4696,10 +4693,24 @@ impl PeerManager {
                             .await;
                     }
                     failed = failure.session == super::lifecycle::SoftResetSession::Live;
-                    unrefreshed_pending
+                    true
                 }
             }
         };
+        // A promoted primary can own the acknowledged restore without owning
+        // the original session's probe. Resolve that debt at the flag write.
+        let pending_after = unrefreshed
+            && match refresh_failure {
+                RefreshFailureHandling::Fatal | RefreshFailureHandling::BestEffortRearm => true,
+                RefreshFailureHandling::BestEffortRestorePrior { pending_refresh } => {
+                    pending_refresh
+                        || probe_armed_session.is_some_and(|id| {
+                            self.peers
+                                .get(&plan.peer_key)
+                                .is_some_and(|peer| peer.session_id() == id)
+                        })
+                }
+            };
         if let Some(managed) = self.peers.get_mut(&plan.peer_key) {
             managed.pending_refresh = pending_after;
         }
@@ -4871,11 +4882,13 @@ impl PeerManager {
         for plan in plans {
             let next_proof = context.settled_imports.len();
             let refreshable = plan.export_restore.replacement().is_none() || batch.is_some();
+            let prior = &mut priors[plan.prior_index];
             if refreshable
                 && self
                     .finish_policy_rollback_refresh(
                         plan,
-                        &mut priors[plan.prior_index].work.import.pending,
+                        &mut prior.work.import.pending,
+                        prior.probe_armed_refresh.then_some(prior.session_id),
                         batch,
                         context,
                     )
@@ -4944,14 +4957,7 @@ impl PeerManager {
                 ));
                 continue;
             };
-            // A probe-armed obligation belongs to the session that armed it.
-            // A promoted replacement never inherits it: the rollback still
-            // restores the prior chain on the replacement, and its own
-            // refresh outcome settles whatever intent that session carries.
-            // Delivered refreshes keep their existing handling.
-            let refresh_failure = if prior.adj_rib_in_may_have_moved
-                || (prior.probe_armed_refresh && managed.session_id() == prior.session_id)
-            {
+            let refresh_failure = if prior.adj_rib_in_may_have_moved {
                 RefreshFailureHandling::BestEffortRearm
             } else {
                 RefreshFailureHandling::BestEffortRestorePrior {

@@ -4589,12 +4589,25 @@ async fn clean_epoch_replacement_after_probe_before_grant_drops_the_plan() {
 /// issuing a request. Later queries are the retirement handshake, which this
 /// session always concedes. Every refresh is refused by ending the session,
 /// so a rearmed obligation would be visible as debt.
-fn probe_idle_primary_session(addr: IpAddr, refreshes: RefreshLog) -> PeerHandle {
+///
+/// With `replace_on_restore`, the session models a primary that drops while
+/// the rollback's restore lands: its second import install reports
+/// `BackToIdle` for itself, so the replacement is promoted after the rollback
+/// planned this member but before the rollback reaches its refresh.
+fn probe_idle_primary_session(
+    addr: IpAddr,
+    refreshes: RefreshLog,
+    replace_on_restore: Option<(
+        rustbgpd_transport::SessionNotificationSender,
+        Arc<std::sync::atomic::AtomicU64>,
+    )>,
+) -> PeerHandle {
     use rustbgpd_transport::PeerCommand;
 
     let (session_tx, mut session_rx) = mpsc::channel::<PeerCommand>(16);
     let task = tokio::spawn(async move {
         let mut queries = 0usize;
+        let mut imports = 0usize;
         while let Some(command) = session_rx.recv().await {
             match command {
                 PeerCommand::QueryState { reply } => {
@@ -4606,8 +4619,20 @@ fn probe_idle_primary_session(addr: IpAddr, refreshes: RefreshLog) -> PeerHandle
                     };
                     let _ = reply.send(policy_test_peer_state(addr, state));
                 }
-                PeerCommand::UpdateImportPolicy { reply, .. }
-                | PeerCommand::UpdateExportPolicy { reply, .. }
+                PeerCommand::UpdateImportPolicy { reply, .. } => {
+                    imports += 1;
+                    if imports == 2
+                        && let Some((notify, own_id)) = &replace_on_restore
+                    {
+                        let _ = notify.send(rustbgpd_transport::SessionNotification::BackToIdle {
+                            session_id: own_id.load(Ordering::SeqCst),
+                            role: rustbgpd_transport::SessionRole::Primary,
+                            peer_addr: addr,
+                        });
+                    }
+                    let _ = reply.send(Ok(()));
+                }
+                PeerCommand::UpdateExportPolicy { reply, .. }
                 | PeerCommand::UpdateGracefulShutdown { reply, .. } => {
                     let _ = reply.send(Ok(()));
                 }
@@ -4710,7 +4735,7 @@ async fn probe_armed_obligation_is_not_transferred_to_a_promoted_replacement() {
     insert_test_managed_peer(
         &mut manager,
         armed,
-        probe_idle_primary_session(armed, Arc::clone(&armed_refreshes)),
+        probe_idle_primary_session(armed, Arc::clone(&armed_refreshes), None),
         false,
     );
     let primary_session_id = manager.peers[&key(armed)].session_id();
@@ -4776,6 +4801,97 @@ async fn probe_armed_obligation_is_not_transferred_to_a_promoted_replacement() {
     assert!(
         candidate_refreshes.load(Ordering::SeqCst) >= 1,
         "the rollback must ask the replacement, so the guard decides its pending state"
+    );
+    assert!(armed_refreshes.lock().unwrap().is_empty());
+    assert_eq!(rib.rollback_restores.load(Ordering::SeqCst), 1);
+    drop(manager);
+}
+
+/// A primary that drops while the rollback's restore lands is promoted after
+/// the rollback planned its member but before the rollback reaches its
+/// refresh. The rollback saw the member go down, so it skips the refresh for
+/// the replacement; the probe-armed retry, however, belongs to the replaced
+/// session and must not become the replacement's pending debt.
+#[tokio::test]
+async fn late_promotion_during_rollback_does_not_inherit_probe_armed_refresh() {
+    use rustbgpd_api::peer_types::PolicySnapshotApplyError;
+
+    let armed = IpAddr::V4(Ipv4Addr::new(10, 49, 3, 1));
+    let rejected = IpAddr::V4(Ipv4Addr::new(10, 49, 3, 2));
+    let candidate_session_id = 9_778;
+    let armed_refreshes = RefreshLog::default();
+    let rejected_refreshes = RefreshLog::default();
+    let candidate_refreshes = Arc::new(AtomicUsize::new(0));
+
+    let mut manager = test_peer_manager();
+    manager.set_deferred_refresh_issue_width(1);
+    let (tx, rx) = mpsc::channel(16);
+    manager.rib_tx = tx;
+    let rib = spawn_restore_rib_stub(rx, true);
+    let own_id = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let notify_for_primary = manager.session_notify_tx.clone();
+    insert_test_managed_peer(
+        &mut manager,
+        armed,
+        probe_idle_primary_session(
+            armed,
+            Arc::clone(&armed_refreshes),
+            Some((notify_for_primary, Arc::clone(&own_id))),
+        ),
+        false,
+    );
+    own_id.store(manager.peers[&key(armed)].session_id(), Ordering::SeqCst);
+    attach_test_pending_inbound(
+        &mut manager,
+        armed,
+        refresh_unavailable_candidate_session(armed, Arc::clone(&candidate_refreshes)),
+        candidate_session_id,
+    );
+    let (held_tx, held_rx) = oneshot::channel();
+    insert_test_managed_peer(
+        &mut manager,
+        rejected,
+        deferred_dispatch_test_session(
+            rejected,
+            Arc::clone(&rejected_refreshes),
+            None,
+            FirstRefresh::Hold(held_tx),
+            None,
+        ),
+        false,
+    );
+    let apply = manager
+        .apply_policy_impact_snapshot(import_and_export_targets(&[armed, rejected]), Vec::new());
+    let drive = async {
+        let held = held_rx
+            .await
+            .expect("the rejected member's refresh request");
+        held.send(Err(rustbgpd_transport::PeerCommandError::NotEstablished))
+            .expect("the held refresh is still awaiting release");
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(apply, drive)
+    })
+    .await
+    .expect("the apply settles after the late promotion and rejection");
+    let failure = result.expect_err("the rejected refresh must fail the snapshot");
+    assert!(
+        matches!(failure, PolicySnapshotApplyError::NoEffect(_)),
+        "the rollback must leave no effects behind: {failure}"
+    );
+    let promoted = &manager.peers[&key(armed)];
+    assert_eq!(
+        promoted.session_id(),
+        candidate_session_id,
+        "the dropped primary must be replaced during the rollback"
+    );
+    assert!(
+        !promoted.pending_refresh,
+        "the replaced session's probe-armed retry must not transfer to its replacement"
+    );
+    assert!(
+        candidate_refreshes.load(Ordering::SeqCst) == 0,
+        "the rollback skips the refresh for a member it saw drop; debt alone is the bug"
     );
     assert!(armed_refreshes.lock().unwrap().is_empty());
     assert_eq!(rib.rollback_restores.load(Ordering::SeqCst), 1);

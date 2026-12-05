@@ -4780,3 +4780,72 @@ async fn elected_producer_publishes_with_the_whole_window_held() {
     drain_completed_tail(&mut producer);
     assert_eq!(window.available_permits(), 1);
 }
+
+/// Admit a clean sequence into a hand writer that never reports progress, or
+/// reports one frame and then stalls, and check the session ends with
+/// Cease/Out-of-Resources at the admission deadline. `send_hold` selects
+/// between the configured send hold and the RFC 9687 default.
+async fn stalled_clean_sequence_reaches_admission_deadline(send_hold: u32, drain_first: bool) {
+    let window = Arc::new(tokio::sync::Semaphore::new(1));
+    let (mut session, commands, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+    let (client, _wire) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    session.timers.hold = None;
+    session.config.peer.send_hold_time = send_hold;
+    let (mut frames, completed) = hand_writer_with(&mut session, 1);
+    let (priority, mut notifications) = mpsc::unbounded_channel();
+    session.writer_priority_tx = Some(priority);
+    session
+        .handle_outbound_route_update(clean_pacing_update(
+            &session,
+            pacing_routes(3, true),
+            &window,
+            false,
+        ))
+        .await;
+    assert!(session.outbound_admission_timer.is_some());
+    assert_eq!(window.available_permits(), 1);
+    if drain_first {
+        let frame = frames.try_recv().expect("first frame admitted");
+        completed.send_replace(frame.len() as u64);
+    }
+    let bound = session.admission_deadline();
+    let started = tokio::time::Instant::now();
+    let actor = tokio::spawn(async move { session.run().await });
+    let notification = tokio::time::timeout(bound * 3, notifications.recv())
+        .await
+        .expect("a writer that stops must still reach the admission deadline")
+        .unwrap();
+    assert!(
+        started.elapsed() >= bound,
+        "admission must not expire before the send-hold bound"
+    );
+    assert!(
+        started.elapsed() <= bound + Duration::from_millis(50),
+        "admission must expire at the send-hold bound"
+    );
+    assert_cease_out_of_resources(notification);
+    let _ = commands.send(PeerCommand::Shutdown).await;
+    let _ = actor.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn clean_sequence_without_progress_expires_admission_without_send_hold() {
+    stalled_clean_sequence_reaches_admission_deadline(0, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn clean_sequence_without_progress_expires_admission_with_send_hold() {
+    stalled_clean_sequence_reaches_admission_deadline(90, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn clean_sequence_stalled_after_one_frame_expires_admission_without_send_hold() {
+    stalled_clean_sequence_reaches_admission_deadline(0, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn clean_sequence_stalled_after_one_frame_expires_admission_with_send_hold() {
+    stalled_clean_sequence_reaches_admission_deadline(90, true).await;
+}
