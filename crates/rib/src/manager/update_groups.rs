@@ -2806,6 +2806,39 @@ impl RibManager {
         self.capture_group_admitted_keys_inner(peer, false)
     }
 
+    /// Give a dirty private peer that has admitted nothing an empty proof as
+    /// it joins a group, as `seed_fresh_registration_proof` gives a
+    /// fresh grouped session. A private Adj-RIB-Out commits only after its
+    /// send succeeds, so an empty one proves the session admitted no row,
+    /// such as one whose initial table met a full writer. Without the proof
+    /// the new member falls back, and inside a selection hold a fallback
+    /// member's resync is refused while a withdrawal it cannot prove stays
+    /// frozen, so its RTBH rows wait for the release. A peer carrying
+    /// candidate withdrawals or a baseline from an earlier regroup may hold
+    /// rows the table does not name, so it keeps the fallback.
+    pub(in crate::manager) fn seed_dirty_private_join_proof(&mut self, peer: PeerId) {
+        if self.grouped_member_of(peer).is_some()
+            || !self.dirty_peers.contains(&peer)
+            || self
+                .adj_ribs_out
+                .get(&peer)
+                .is_some_and(|rib| !rib.is_empty() || rib.vpn_len() != 0)
+            || self.pending_extra_withdraws.contains_key(&peer)
+            || self.pending_regroup_baseline.contains_key(&peer)
+            || self.pending_group_admitted.contains_record(peer)
+            || self.group_recovery_fallback(peer).is_some()
+            || self.outbound_channel_gone(peer)
+            || self.private_common_admission_incomplete(peer)
+        {
+            return;
+        }
+        super::with_executor_handoff(|| {
+            self.with_replacement_readiness(|manager| {
+                manager.capture_group_admitted_keys_with_readiness(peer, true)
+            })
+        });
+    }
+
     /// No proof, fallback or dirt yet, and a live channel: a capture owns
     /// this member's next episode.
     fn group_capture_fresh(&self, peer: PeerId) -> bool {

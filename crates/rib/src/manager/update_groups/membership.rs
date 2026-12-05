@@ -303,6 +303,9 @@ impl RibManager {
         };
         if previous.is_some() && (prev_gid.is_some() || new_gid.is_some()) {
             self.capture_group_admitted_keys(peer);
+            if prev_gid.is_none() {
+                self.seed_dirty_private_join_proof(peer);
+            }
         }
         self.update_groups.members.insert(peer, membership);
         // A regroup is an already-registered peer whose membership
