@@ -129,11 +129,12 @@ The recipes intentionally expose their direct commands:
   `msrv` CI job does, in a separate `msrv-<version>` target subdirectory. It
   exits with an install hint when that toolchain is missing
   (`rustup toolchain install <version> --profile minimal`).
-- `just gate-ci-steps [job...]` runs every named script step of the `core`
-  and `scale_receipts` CI jobs in workflow order, read directly from
-  `ci.yml`: the workflow and installer contracts, the SRv6 receipt replays,
-  the committed performance-receipt verifiers, and the scale-harness and
-  receipt-classifier checks. `scripts/run_ci_steps.py` lists the steps it
+- `just gate-ci-steps [job...]` runs every named script step of the `core`,
+  `scale_receipts` and `scale_route_work` CI jobs in workflow order, read
+  directly from `ci.yml`: the workflow and installer contracts, the SRv6
+  receipt replays, the committed performance-receipt verifiers, the
+  scale-harness and receipt-classifier checks, and the limited-client
+  route-work matrix. `scripts/run_ci_steps.py` lists the steps it
   skips and why, and fails when a listed step no longer exists or a new step
   needs hosted-only context. The steps need `shellcheck` and `ripgrep`, and
   the scale step starts a local daemon. `just gate-ci-steps --dry-run` prints

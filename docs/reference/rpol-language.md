@@ -2543,7 +2543,8 @@ $ rbgp policy stats --neighbor 10.0.0.2 --direction both
 - Fleet `--direction import` or `both` reads may use `--allow-partial` to
   keep usable rows when selected sessions exit. Text marks the response
   `Partial import stats`; JSON adds sorted unique
-  `incomplete_peer_addresses` when partial. An all-gone fleet may return no
+  `incomplete_peer_addresses` when partial, scoped (`fe80::1%eth0`) for a
+  link-local neighbor. An all-gone fleet may return no
   import rows and a nonempty incomplete list. This flag cannot be used with
   `--neighbor` or `--direction export`. Counter unavailability, stopped
   roster owners, export/dataset errors and deadlines still fail the whole

@@ -268,7 +268,7 @@ full gate ladder.
   deadline, and returns `DEADLINE_EXCEEDED` with no partial rows when that
   deadline expires. A fleet import read can opt into `allow_partial`, which
   skips closed import-session publications and lists them in
-  `incomplete_peer_addresses` instead of failing; see
+  `incomplete_peers` instead of failing; see
   [`GetPolicyStats`](api.md#policyservice).
 
 ## Operational proof

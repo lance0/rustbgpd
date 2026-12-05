@@ -2193,7 +2193,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         // "both" reports export chains first, then import chains, each
         // block sorted by peer address (deterministic output).
         let mut out = Vec::new();
-        let mut incomplete_peer_addresses = Vec::new();
+        let mut incomplete_peers = Vec::new();
         if let Some(export_cell) = export_cell {
             // The RIB's published export roster, held across the awaits below.
             let export_roster = export_cell.load();
@@ -2256,10 +2256,13 @@ impl proto::policy_service_server::PolicyService for PolicyService {
                 append_import_progress(audit, &progress);
             }
             let capture = chains?;
-            incomplete_peer_addresses = capture
-                .incomplete_peer_addresses
+            incomplete_peers = capture
+                .incomplete_peers
                 .into_iter()
-                .map(|peer| peer.to_string())
+                .map(|peer| proto::PolicyStatsIncompletePeer {
+                    peer_address: peer.address.to_string(),
+                    peer_interface: peer.interface.unwrap_or_default(),
+                })
                 .collect();
             out.extend(
                 capture
@@ -2315,7 +2318,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         }
 
         Ok(Response::new(proto::GetPolicyStatsResponse {
-            incomplete_peer_addresses,
+            incomplete_peers,
             chains: out,
             datasets,
         }))
@@ -6954,7 +6957,13 @@ policy client-x {
                     let result = read.await;
                     if allow_partial {
                         let response = result.unwrap().into_inner();
-                        assert_eq!(response.incomplete_peer_addresses, ["10.0.0.2"]);
+                        assert_eq!(
+                            response.incomplete_peers,
+                            [proto::PolicyStatsIncompletePeer {
+                                peer_address: "10.0.0.2".into(),
+                                peer_interface: String::new(),
+                            }]
+                        );
                         let rows: Vec<_> = response
                             .chains
                             .iter()
@@ -7002,20 +7011,39 @@ policy client-x {
     #[tokio::test]
     async fn get_policy_stats_partial_all_gone_is_sorted_unique_and_empty_fleet_is_complete() {
         let (tx, rx) = tokio::sync::watch::channel(None);
-        let mut scoped = roster_support::peer("192.0.2.2", rx.clone());
-        scoped.key.interface = Some("eth0".into());
+        let scoped = |interface: &str| {
+            let mut peer = roster_support::peer("fe80::1", rx.clone());
+            peer.key.interface = Some(interface.into());
+            peer
+        };
         let mut roster = roster_support::publisher(
             vec![
-                scoped,
+                scoped("eth1"),
+                scoped("eth0"),
                 roster_support::peer("192.0.2.2", rx.clone()),
-                roster_support::peer("192.0.2.1", rx),
+                roster_support::peer("192.0.2.1", rx.clone()),
+                roster_support::peer("192.0.2.1", rx.clone()),
             ],
             Vec::new(),
         );
         drop(tx);
         let svc = PolicyService::new(AuthTier::SensitiveRead, mpsc::channel(1).0, None, None)
             .with_import_roster(roster.reader());
-        for expected in [vec!["192.0.2.1", "192.0.2.2"], Vec::new()] {
+        let incomplete = |address: &str, interface: &str| proto::PolicyStatsIncompletePeer {
+            peer_address: address.into(),
+            peer_interface: interface.into(),
+        };
+        // Load-bearing: one link-local address on two interfaces names two
+        // neighbors, so both stay listed.
+        for expected in [
+            vec![
+                incomplete("192.0.2.1", ""),
+                incomplete("192.0.2.2", ""),
+                incomplete("fe80::1", "eth0"),
+                incomplete("fe80::1", "eth1"),
+            ],
+            Vec::new(),
+        ] {
             let request = proto::GetPolicyStatsRequest {
                 allow_partial: true,
                 ..policy_stats_rpc_request("", "import")
@@ -7025,7 +7053,7 @@ policy client-x {
                 .unwrap()
                 .into_inner();
             assert_eq!(response.chains, [] as [proto::PolicyChainStats; 0]);
-            assert_eq!(response.incomplete_peer_addresses, expected);
+            assert_eq!(response.incomplete_peers, expected);
             roster.publish(Vec::new(), Vec::new().into());
         }
     }

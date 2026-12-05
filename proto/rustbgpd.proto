@@ -1469,7 +1469,7 @@ service PolicyService {
   // admission; the budget is not reset between stages. A backend reply observed
   // at or after that deadline fails, and errors return no partial rows.
   // Fleet import/both requests may opt in with allow_partial to skipping only
-  // exited selected sessions, identified in incomplete_peer_addresses.
+  // exited selected sessions, identified in incomplete_peers.
   //
   // Side-effect free read; does not reset any counter. Explain queries
   // and TestPolicy dry runs never move these counters either — only
@@ -2345,10 +2345,22 @@ message GetPolicyStatsResponse {
   // dataset declared in the loaded rpol files; empty when the config
   // declares none.
   repeated PolicyDatasetStatus datasets = 2;
-  // Sorted unique IP addresses of selected import sessions that exited.
-  // Nonempty means partial; emitted only for allow_partial fleet requests.
-  // An all-gone fleet may succeed with no import rows and this list populated.
-  repeated string incomplete_peer_addresses = 3;
+  reserved 3;
+  reserved "incomplete_peer_addresses";
+  // Selected import sessions that exited, sorted by address then interface,
+  // without duplicates. Nonempty means partial; emitted only for allow_partial
+  // fleet requests. An all-gone fleet may succeed with no import rows and this
+  // list populated.
+  repeated PolicyStatsIncompletePeer incomplete_peers = 4;
+}
+
+// A neighbor whose import counters a partial GetPolicyStats did not collect.
+message PolicyStatsIncompletePeer {
+  // Bare IP literal of the neighbor.
+  string peer_address = 1;
+  // Interface of a scoped (IPv6 link-local) neighbor; empty for a numbered
+  // neighbor. The pair (peer_address, peer_interface) identifies the neighbor.
+  string peer_interface = 2;
 }
 
 message ListConditionalAdvertisementsRequest {}
@@ -2984,7 +2996,8 @@ message ExplainAdvertisedRouteResponse {
   repeated ExportGateStep gates = 13;
   // Update group the peer's export is staged under, when grouped
   // (shared staging + per-member source-flip emit). Absent = per-peer
-  // export path.
+  // export path. Diagnostic and explicitly unstable: the ID is a
+  // process-local identifier, and grouping may change how it is assigned.
   optional uint64 update_group_id = 14;
   // True when the decision is ADVERTISE but an identical route already
   // sits in the advertised state (Adj-RIB-Out / group table), so the

@@ -31,6 +31,9 @@ LOCAL_SKIPS = {
     "scale_receipts": {
         "Install receipt-tool dependencies": INSTALLS_TOOLS,
     },
+    "scale_route_work": {
+        "Install receipt-tool dependencies": INSTALLS_TOOLS,
+    },
 }
 KEY = re.compile(r"^ {8}([\w-]+):[ \t]*(.*)$")
 

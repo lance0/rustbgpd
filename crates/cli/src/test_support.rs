@@ -3503,8 +3503,11 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
             }
         };
         Ok(Response::new(server_proto::GetPolicyStatsResponse {
-            incomplete_peer_addresses: if req.allow_partial {
-                vec!["192.0.2.1".into()]
+            incomplete_peers: if req.allow_partial {
+                vec![server_proto::PolicyStatsIncompletePeer {
+                    peer_address: "192.0.2.1".into(),
+                    peer_interface: String::new(),
+                }]
             } else {
                 Vec::new()
             },

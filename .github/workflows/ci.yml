@@ -564,15 +564,6 @@ jobs:
       - name: Install receipt-tool dependencies
         run: |
           .github/scripts/apt-install.sh --command rg ripgrep
-      - name: Check full limited-client route-work matrix
-        shell: bash
-        run: |
-          set -euo pipefail
-          test_name='manager::tests::first_group_build::authoritative_reload::grouped_limit_work::limited_moves_match_ordinary_one_client_work_in_both_directions'
-          # Keep test-profile assertions and optimize just the RIB for the large fixtures.
-          cargo test --locked -p rustbgpd-rib --lib --config 'profile.test.package.rustbgpd-rib.opt-level=1' \
-            "$test_name" -- --ignored --exact --nocapture | tee "$RUNNER_TEMP/limited-route-work.log"
-          grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/limited-route-work.log"
       - name: Check scale harnesses and receipt classifiers
         run: |
           set -euo pipefail
@@ -686,6 +677,48 @@ jobs:
           bash bench/tests/test-rib-memory-comparator.sh
           bash bench/tests/test-route-paging-driver.sh
           bash bench/tests/test-netns-calibration-vm.sh
+      - name: Upload reload settlement regression logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: reloadstall-settlement
+          path: ${{ runner.temp }}/reloadstall-settlement
+
+  # Runs beside scale_receipts so neither job nears its timeout. None of the
+  # tests here use the harness builds; their cargo calls are fixtures.
+  scale_route_work:
+    name: scale / route work and receipt tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # test-rrharness-driver resolves a retained pin commit and creates a
+          # detached worktree at that exact revision.
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (stable)
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # Restore the dependencies scale_receipts caches; that job saves them.
+          shared-key: scale_receipts
+          save-if: false
+      - name: Install receipt-tool dependencies
+        run: |
+          .github/scripts/apt-install.sh --command rg ripgrep
+      - name: Check full limited-client route-work matrix
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_name='manager::tests::first_group_build::authoritative_reload::grouped_limit_work::limited_moves_match_ordinary_one_client_work_in_both_directions'
+          # Keep test-profile assertions and optimize just the RIB for the large fixtures.
+          cargo test --locked -p rustbgpd-rib --lib --config 'profile.test.package.rustbgpd-rib.opt-level=1' \
+            "$test_name" -- --ignored --exact --nocapture | tee "$RUNNER_TEMP/limited-route-work.log"
+          grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/limited-route-work.log"
+      - name: Check receipt classifier and soak analyzer tests
+        run: |
+          set -euo pipefail
           python3 bench/tests/test_verify_mrt_attribute_scratch_campaign.py
           bash -n bench/scale/compare-rrharness.sh
           bash bench/tests/test-rrharness-driver.sh
@@ -731,24 +764,19 @@ jobs:
           python3 bench/scale/rebaseline/test_parse_rrharness.py
           python3 bench/scale/rebaseline/test_validate_lan395_criterion.py
           python3 bench/tests/test_verify_mrt_growth_campaign.py
-      - name: Upload reload settlement regression logs
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: reloadstall-settlement
-          path: ${{ runner.temp }}/reloadstall-settlement
   check:
     name: check
     runs-on: ubuntu-latest
     timeout-minutes: 5
     if: ${{ always() }}
-    needs: [core, bench_smoke, core_tests, scale_receipts]
+    needs: [core, bench_smoke, core_tests, scale_receipts, scale_route_work]
     # A matrix job's result is `success` only when every shard succeeded.
     env:
       CORE_RESULT: ${{ needs.core.result }}
       BENCH_SMOKE_RESULT: ${{ needs.bench_smoke.result }}
       CORE_TESTS_RESULT: ${{ needs.core_tests.result }}
       SCALE_RECEIPTS_RESULT: ${{ needs.scale_receipts.result }}
+      SCALE_ROUTE_WORK_RESULT: ${{ needs.scale_route_work.result }}
     steps:
       - name: Aggregate required CI result
         run: |
@@ -757,7 +785,8 @@ jobs:
           printf 'bench_smoke=%s\n' "$BENCH_SMOKE_RESULT"
           printf 'core_tests=%s\n' "$CORE_TESTS_RESULT"
           printf 'scale_receipts=%s\n' "$SCALE_RECEIPTS_RESULT"
-          if [[ "$CORE_RESULT" != "success" || "$BENCH_SMOKE_RESULT" != "success" || "$CORE_TESTS_RESULT" != "success" || "$SCALE_RECEIPTS_RESULT" != "success" ]]; then
+          printf 'scale_route_work=%s\n' "$SCALE_ROUTE_WORK_RESULT"
+          if [[ "$CORE_RESULT" != "success" || "$BENCH_SMOKE_RESULT" != "success" || "$CORE_TESTS_RESULT" != "success" || "$SCALE_RECEIPTS_RESULT" != "success" || "$SCALE_ROUTE_WORK_RESULT" != "success" ]]; then
             exit 1
           fi
 

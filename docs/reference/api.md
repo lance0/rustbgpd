@@ -1677,15 +1677,19 @@ For fleet reads during peer churn, set `allow_partial=true` with an empty
 `peer_address` and `direction=import` or `both` (CLI:
 `rbgp policy stats --direction both --allow-partial`). Only a selected import
 session's closed publication may be skipped. The response's
-`incomplete_peer_addresses` lists those addresses, sorted and unique; a
-nonempty list means partial, including when every selected session exited.
+`incomplete_peers` lists those neighbors as `peer_address` and
+`peer_interface` pairs, sorted by address then interface and unique. The
+interface keeps link-local neighbors that share an address on different
+interfaces apart. A nonempty list means partial, including when every selected
+session exited.
 New or replacement sessions published after selection are not substituted.
 Live chainless sessions add neither a row nor an incomplete address. Closed
-selected publications are reported in `incomplete_peer_addresses` regardless
+selected publications are reported in `incomplete_peers` regardless
 of whether their last installed policy had a chain. In `both` mode, complete
 export rows precede the retained import rows. The CLI prints
-`Partial import stats` and the missing addresses; JSON includes
-`incomplete_peer_addresses` only when nonempty.
+`Partial import stats` and the missing neighbors; its JSON includes
+`incomplete_peer_addresses`, scoped (`fe80::1%eth0`) for a link-local
+neighbor, only when nonempty.
 
 Using `allow_partial` with a peer filter or the export direction (including
 the empty default direction) returns `INVALID_ARGUMENT` before backend work.
