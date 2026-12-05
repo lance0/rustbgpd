@@ -165,13 +165,14 @@ impl RibManager {
     /// when such a group exists; winner-equality and lane suppression
     /// make the widened pass a no-op wherever neither slot moved.
     ///
-    /// With `targets`, groups with no member in it are skipped.
+    /// With `targets`, groups with no member in it are skipped; see
+    /// [`Self::pass_stages_group`] for the memberless flag.
     pub(in crate::manager) fn stage_update_groups(
         &mut self,
         best_changed: &HashSet<Prefix>,
         all_affected: &HashSet<Prefix>,
         memo: &mut crate::manager::distribution::ExportMemo,
-        targets: Option<&HashSet<PeerId>>,
+        targets: Option<(&HashSet<PeerId>, bool)>,
     ) -> HashMap<usize, GroupStageOutput> {
         let mut staged = HashMap::new();
         if self.group_ribs.is_empty() || (best_changed.is_empty() && all_affected.is_empty()) {
@@ -196,14 +197,7 @@ impl RibManager {
         let gids: Vec<usize> = self
             .group_ribs
             .iter()
-            .filter(|(_, group)| {
-                targets.is_none_or(|targets| {
-                    group.members.iter().any(|member| {
-                        self.replacement_checkpoint(false);
-                        targets.contains(member)
-                    })
-                })
-            })
+            .filter(|(gid, group)| self.pass_stages_group(**gid, group, targets))
             .map(|(gid, _)| {
                 self.replacement_checkpoint(false);
                 *gid
@@ -229,6 +223,35 @@ impl RibManager {
         drop(widened);
         self.replacement_checkpoint(true);
         staged
+    }
+
+    /// Whether a pass restricted to `targets` stages group `gid`: it has a
+    /// member there, or the flag is set, it has no member at all and it is
+    /// not one of a pending sealed clean transition's two groups. The flag
+    /// keeps a memberless table (a founder's published table waiting for a
+    /// replay slot, a kept destination) current through an ingest pass
+    /// targeted around or at a clean transition's pair, while the pair's
+    /// own tables stay at the sealed inventory until the pair's pass.
+    pub(in crate::manager) fn pass_stages_group(
+        &self,
+        gid: usize,
+        group: &GroupRibOut,
+        targets: Option<(&HashSet<PeerId>, bool)>,
+    ) -> bool {
+        targets.is_none_or(|(targets, memberless)| {
+            group.members.iter().any(|member| {
+                self.replacement_checkpoint(false);
+                targets.contains(member)
+            }) || (memberless
+                && group.members.is_empty()
+                && self
+                    .pending_clean_policy_transition
+                    .as_ref()
+                    .and_then(
+                        crate::manager::distribution::PendingCleanPolicyTransition::sealed_pair,
+                    )
+                    .is_none_or(|(source, destination)| gid != source && gid != destination))
+        })
     }
 
     /// Commit one group's bounded prefix batch and build the common member payload.
