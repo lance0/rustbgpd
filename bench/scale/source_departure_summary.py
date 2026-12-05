@@ -22,6 +22,9 @@ Each cell (one mode at the campaign's shape) is PASS, FAIL or INVALID:
 - FAIL when end-to-end convergence or cgroup peak exceeds max(1.02, A/A + 0.01)
   in both ABBA and confirmation. Ratios are candidate mean over parent mean
   within one stage, over every run and repetition.
+The opt-in GR expiry cell reports timing and memory ratios without grading
+them. Its gates are exact withdrawals and UPDATE delivery, valid clocks, and
+zero swap; neither arm is required to apply the UPDATE before the last withdrawal.
 
 Exit status: 0 every cell PASS, 1 any FAIL, 2 otherwise.
 """
@@ -33,7 +36,7 @@ import statistics
 import sys
 
 from recovery_memory import InvalidReceipt, read_object, require, uint, write_json
-from source_departure import SHAPES
+from source_departure import GR_EXPIRY, SHAPES, dimensions, witness
 
 STAGES = ("aa", "abba", "confirmation")
 ORDER = {
@@ -103,6 +106,12 @@ def hard_failure(stage, index, slot, receipt, trial):
         row["receivers"], "receivers"
     ) * uint(row["rows"], "rows"):
         return f"{where}: inexact receiver inventory"
+    if trial["mode"] == GR_EXPIRY:
+        verdict, reason = witness(row, {"mode": GR_EXPIRY, "rows": row["rows"],
+                                       "receivers": row["receivers"], "arm": receipt["arm"]})
+        if verdict != "PASS":
+            return f"{where}: {reason}"
+        return None
     candidate = receipt["arm"] == "candidate"
     if row.get("update_applied_before_departure_complete") is not candidate:
         return f"{where}: Loc-RIB application order does not match the {receipt['arm']} arm"
@@ -123,7 +132,7 @@ def ratio(samples, stage, measure):
 
 def grade(mode, loaded, shape):
     """(verdict, one-line reason, ratios) for one mode."""
-    receivers, rows = SHAPES[shape]
+    receivers, rows = dimensions(shape, mode)
     samples = {(stage, slot): [] for stage in STAGES for slot in ("parent", "candidate")}
     unqualified = []
     for stage, index, slot, receipt in loaded:
@@ -148,6 +157,20 @@ def grade(mode, loaded, shape):
                 unqualified.append(f"{stage}-{index}: {trial['verdict']} {trial.get('reason')}")
     if unqualified:
         return "INVALID", unqualified[0], {}
+    if mode == GR_EXPIRY:
+        measures = {
+            "worst_actor_slice": lambda t: t["observation"]["max_rib_poll_ns"],
+            "expiry_completion": lambda t: t["observation"]["receiver_last_withdrawal_ns"]
+            - t["observation"]["expiry_fired_ns"],
+            "update_to_applied": lambda t: t["observation"]["update_to_applied_ns"],
+            "update_to_wire": lambda t: t["observation"]["receiver_last_probe_ns"]
+            - t["observation"]["update_queued_ns"],
+            "cgroup_peak": COSTS["cgroup_peak"],
+        }
+        return "PASS", "exact GR expiry; timing and memory ratios are report-only", {
+            name: {stage: ratio(samples, stage, measure) for stage in STAGES}
+            for name, measure in measures.items()
+        }
     ratios = {
         "delay": {
             stage: ratio(

@@ -578,6 +578,8 @@ jobs:
           set -euo pipefail
           cargo fmt --all -- --check
           cargo test --locked -p enhanced-route-refresh-receipt -p reloadstall -p rrharness -p rrtransport
+          cargo build --locked -p rrharness
+          timeout 90s target/debug/rrharness source-departure gr-expiry 8 2048
           # The manual memory receipt builds this harness against fixed controls.
           bash bench/scale/compare-recovery-memory.sh --check-controls
           cargo clippy --locked -p rrtransport --all-targets -- -D warnings

@@ -441,6 +441,14 @@ over TCP loopback. Registration and ingress use RIB session messages directly.
 | Standard | 150 | 37,000 | All three modes |
 | Large | 700 | 400,000 | Neighbor-set-private unicast, subject to memory preflight |
 
+For graceful-restart expiry, pass `--mode gr-expiry`. Source zero owns every
+initial IPv4 winner, enters GR and never reconnects. The RIB's expiry handler
+starts the measured window and queues the unrelated UPDATE; neither stale
+marking nor the restart timeout is charged to expiry. Receivers use the
+private-unicast export policy. Smoke uses 8 × 2,048 to cross a page; standard
+uses 150 × 37,000 and large uses 700 × 400,400. The default non-GR matrix is
+unchanged.
+
 The actor-side observer dates the probe when the Loc-RIB selects it from the
 expected source. Comparing that timestamp with publication of the last
 withdrawal establishes order independently of when the loopback readers run.
@@ -480,9 +488,10 @@ check. Each such trial is recorded as `CONTROL`, and the run exits 4, distinct
 from a real `FAIL` (1); any other control outcome is `INVALID` (2).
 
 For a large trial, pass `--shape large --reference <standard-receipt.json>`.
-The preflight scales the same binary's highest passing standard private-unicast
-cgroup peak by the receiver-row ratio and adds 25%. It compares that estimate
-with the scope and ancestor limits and host available memory less 4 GiB.
+The preflight scales the same binary and arm's highest passing standard
+cgroup peak for the requested mode by the receiver-row ratio and adds 25%.
+It compares that estimate with the scope and ancestor limits and host available
+memory less 4 GiB.
 The default scope limit is 64 GiB and swap is disabled. A missing reference
 or insufficient headroom records a skip before starting the binary. Each
 repetition has its own scope and receipt. The caller controls the host lock,
@@ -505,6 +514,16 @@ Means span every run and repetition in a stage. Any failed trial, swap use, wron
 application order, inexact inventory or a candidate poll publishing more than
 256 rows is a FAIL. A skipped or invalid trial, a missing mode, a misordered
 schedule or identical arm binaries make the cell or campaign INVALID.
+
+For `gr-expiry`, `PASS` means the wire inventory and clocks are valid and no
+swap was used. Performance is report-only. Per-trial clocks are nanoseconds:
+expiry completion is `receiver_last_withdrawal_ns - expiry_fired_ns`; the
+unrelated UPDATE has both `update_to_applied_ns` and a send-to-wire wait of
+`receiver_last_probe_ns - update_queued_ns`. `max_rib_poll_ns` reports the
+longest physical actor poll from timer fire through publication of the last
+expected withdrawal, including both boundary polls. `cgroup_peak_bytes`
+covers the whole trial, including seed. The campaign summary reports these
+ratios without applying the non-GR early-UPDATE or work-per-poll gates.
 
 ## Cold join with churn
 

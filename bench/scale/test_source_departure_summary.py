@@ -81,6 +81,36 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(ratios["delay"], {"abba": 0.25, "confirmation": 0.25})
         self.assertEqual(ratios["convergence"]["threshold"], 1.02)
 
+    def test_gr_expiry_late_update_is_report_only_but_missing_fire_is_invalid(self):
+        def expiry(stage, index, arm, receipt):
+            t = receipt["trials"][1]
+            t["mode"] = "gr-expiry"
+            t["observation"].update(
+                mode="gr-expiry", departure_queued_ns=1, expiry_fired_ns=10, update_queued_ns=11,
+                detach_started_ns=12, selection_finished_ns=18, source_detach_selection_ns=6,
+                rib_last_withdrawal_ns=19, receiver_last_withdrawal_ns=24, loc_rib_applied_ns=25,
+                receiver_last_probe_ns=30, update_to_applied_ns=14, convergence_ns=20,
+                max_rib_poll_ns=55_000_000, max_withdrawals_per_poll=5_550_000,
+                update_applied_before_departure_complete=False,
+                post_departure_recovery={**dict.fromkeys(("commit_refusals", "route_drops",
+                    "dirty_resync_ticks", "owing_fallbacks", "owing_flips", "owed_drain_steps"), 0),
+                    "commit_refusals_by_reason": {}},
+            )
+            if arm == "candidate":
+                t["cgroup_peak_bytes"] *= 2
+
+        cell = self.campaign(expiry)["standard/gr-expiry"]
+        self.assertEqual(cell["verdict"], "PASS")
+        self.assertEqual(cell["ratios"]["cgroup_peak"]["abba"], 2)
+        self.assertEqual(cell["ratios"]["expiry_completion"]["abba"], 1)
+        self.reset()
+
+        def missing_fire(stage, index, arm, receipt):
+            expiry(stage, index, arm, receipt)
+            del receipt["trials"][1]["observation"]["expiry_fired_ns"]
+
+        self.assertEqual(self.campaign(missing_fire)["standard/gr-expiry"]["verdict"], "INVALID")
+
     def test_candidate_delay_above_half_of_parent_fails(self):
         def slow(stage, index, arm, receipt):
             if arm == "candidate" and stage == "confirmation":
