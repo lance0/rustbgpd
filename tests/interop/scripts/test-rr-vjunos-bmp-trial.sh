@@ -143,8 +143,6 @@ except (OSError, ValueError):
     sys.exit(1)
 ' "$1" "$2"
 }
-# vrnetlab logs this once the VM has booted and accepted its configuration.
-vjunos_booted() { docker logs "$VJ" 2>&1 | grep -q 'Startup complete'; }
 peer_state() {
     local node=$1 peer=$2 expected=$3 status=0
     local output="$ARTIFACT_DIR/peer-$node-$peer"
@@ -187,8 +185,11 @@ docker exec -d "$SINK" sh -c 'exec python3 /usr/local/bin/bmp-raw-sink.py >/tmp/
 wait_until 10 1 sink_ready
 start_main
 wait_until 30 1 collector_ready 11020 0
-log "Waiting up to 20 minutes for the vJunos VM to boot"
-wait_until 1200 1 vjunos_booted || { echo 'vJunos VM did not report Startup complete' >&2; exit 1; }
+# vJunos's BMP Initiation shows Junos booted, loaded the startup config and
+# reached the data bridge. vrnetlab's own "Startup complete" line is not a
+# reliable signal: its console login can wait indefinitely for a prompt.
+log "Waiting up to 20 minutes for the vJunos VM to boot and open BMP"
+wait_until 1200 1 collector_ready 11019 0 || { echo 'vJunos sent no BMP Initiation on 11019' >&2; exit 1; }
 date -u +%FT%TZ > "$ARTIFACT_DIR/vjunos-booted.utc"
 for node in "$SOURCE" "$OBSERVER"; do
     docker exec -d "$node" sh -c 'exec gobgpd -f /tmp/config.toml >/tmp/daemon.log 2>&1'
@@ -197,7 +198,6 @@ for node in "$SOURCE" "$OBSERVER"; do
     wait_until 600 1 peer_ready "$node" "$VJ_IP" || { echo "$node: no vJunos session" >&2; exit 1; }
     wait_until 60 1 peer_ready "$node" "$MAIN_IP"
 done
-wait_until 120 1 collector_ready 11019 0 || { echo 'vJunos sent no BMP Initiation on 11019' >&2; exit 1; }
 date -u +%FT%TZ > "$ARTIFACT_DIR/sessions-established.utc"
 docker exec "$SOURCE" gobgp global rib add "$PREFIX" nexthop "$SOURCE_IP"
 
