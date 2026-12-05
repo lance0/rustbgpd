@@ -720,9 +720,11 @@ class OracleTests(unittest.TestCase):
         for row in rows:
             row["extended_communities"] = ["RT:65001:122", "0x030c000000000008"]
         oracle.check_rr(rows, [1])
-        rows[0]["extended_communities"] = ["RT:65001:123", "0x030c000000000008"]
-        with self.assertRaises(ValueError):
-            oracle.check_rr(rows, [1])
+        for wrong in ("RT:65001:123", "RT:65000:4294967418"):
+            # The second spills its local administrator into the ASN field.
+            rows[0]["extended_communities"] = [wrong, "0x030c000000000008"]
+            with self.assertRaises(ValueError):
+                oracle.check_rr(rows, [1])
 
     def test_missing_per_route_stale_fields_are_not_read(self):
         rows = rr_fixture()

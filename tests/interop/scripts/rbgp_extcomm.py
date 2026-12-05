@@ -27,11 +27,18 @@ def value(community):
     subtype = {"RT": 0x02, "RO": 0x03}[kind]
     local = int(local)
     if "." in admin:
-        return 0x01 << 56 | subtype << 48 | int(ipaddress.IPv4Address(admin)) << 16 | local
-    asn = int(admin)
+        return 0x01 << 56 | subtype << 48 | int(ipaddress.IPv4Address(admin)) << 16 | field(local, 16)
+    asn = field(int(admin), 32)
     if asn <= 0xFFFF:
-        return subtype << 48 | asn << 32 | local
-    return 0x02 << 56 | subtype << 48 | asn << 16 | local
+        return subtype << 48 | asn << 32 | field(local, 32)
+    return 0x02 << 56 | subtype << 48 | asn << 16 | field(local, 16)
+
+
+def field(number, bits):
+    """Refuse a value that would spill into a neighboring wire field."""
+    if not 0 <= number < 1 << bits:
+        raise ValueError(f"{number} does not fit {bits} bits")
+    return number
 
 
 def values(communities):
@@ -51,4 +58,11 @@ if __name__ == "__main__":
         (842122827661412, 842122827661412),
     ]:
         assert value(text) == raw, (text, hex(value(text)), hex(raw))
+    for text in ["RT:65000:4294967418", "RT:4200000000:65536", "RT:192.0.2.1:65536",
+                 "RT:4294967296:1", "RO:65001:-1"]:
+        try:
+            value(text)
+        except ValueError:
+            continue
+        raise AssertionError(f"{text} decoded")
     print("ok")

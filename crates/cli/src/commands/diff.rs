@@ -865,12 +865,27 @@ fn parse_snapshot(
             ));
         };
         route_records += 1;
+        // A schema type rule, checked for every record as deserialization
+        // would, before the peer filter skips unselected peers.
+        if integer_ext_communities
+            && let Some(CommunityIn::Str(s)) = route
+                .extended_communities
+                .iter()
+                .find(|community| matches!(community, CommunityIn::Str(_)))
+        {
+            return Err(malformed(
+                line_no,
+                format!(
+                    "extended community {s:?} is a string; {SNAPSHOT_SCHEMA_V1} takes integers \
+                     (strings need an {SNAPSHOT_SCHEMA} header)"
+                ),
+            ));
+        }
         if !peer_filter.is_empty() && !peer_filter.contains(&route.peer) {
             continue;
         }
         let (family, nlri, peer, asn, mut route_path) =
-            convert_snapshot_route(route, integer_ext_communities)
-                .map_err(|msg| malformed(line_no, msg))?;
+            convert_snapshot_route(route).map_err(|msg| malformed(line_no, msg))?;
         // The bucket is created even when the family filter drops the
         // record, so a snapshot peer stays a requested peer (its
         // availability is still checked) rather than silently vanishing.
@@ -946,10 +961,7 @@ fn decode_record<T: serde::de::DeserializeOwned>(
 
 type SnapshotRoute = (FamilyId, Nlri, IpAddr, u32, RoutePath);
 
-fn convert_snapshot_route(
-    route: RouteRecord,
-    integer_ext_communities: bool,
-) -> Result<SnapshotRoute, String> {
+fn convert_snapshot_route(route: RouteRecord) -> Result<SnapshotRoute, String> {
     let (addr, len, family) = parse_prefix(&route.prefix)?;
     if let Some(origin) = route.origin
         && origin > 2
@@ -967,12 +979,6 @@ fn convert_snapshot_route(
     for community in route.extended_communities {
         extended_communities.push(match community {
             CommunityIn::Num(value) => value,
-            CommunityIn::Str(s) if integer_ext_communities => {
-                return Err(format!(
-                    "extended community {s:?} is a string; {SNAPSHOT_SCHEMA_V1} takes integers \
-                     (strings need an {SNAPSHOT_SCHEMA} header)"
-                ));
-            }
             CommunityIn::Str(s) => rustbgpctl::extcomm::parse(&s)
                 .ok_or_else(|| format!("invalid extended community {s:?}"))?,
         });
@@ -1706,6 +1712,28 @@ mod tests {
             raw
         );
         let err = parsed_ext_communities(SNAPSHOT_SCHEMA_V1, r#"["RT:65001:9"]"#).unwrap_err();
+        assert!(err.to_string().contains("takes integers"), "{err}");
+        // ...even on a record the peer filter skips.
+        let lines = [
+            header_line().replace(SNAPSHOT_SCHEMA, SNAPSHOT_SCHEMA_V1),
+            format!(
+                r#"{{"record":"route","peer":"{PEER}","peer_asn":{PEER_ASN},"prefix":"10.0.0.0/24","extended_communities":["RT:65001:9"]}}"#
+            ),
+            trailer_line(1),
+        ]
+        .join("\n");
+        let other_peer: IpAddr = "192.0.2.200".parse().unwrap();
+        let Err(err) = parse_snapshot(
+            lines.as_bytes(),
+            Path::new("snapshot.ndjson"),
+            10,
+            1 << 20,
+            &[],
+            &BTreeSet::from([other_peer]),
+            &[],
+        ) else {
+            panic!("a filtered-out v1 record with a string extended community parsed");
+        };
         assert!(err.to_string().contains("takes integers"), "{err}");
         // Text outside the form is refused, not compared as absent.
         for bad in [
