@@ -20,7 +20,7 @@
 #   GoBGP 4.11.0 — no first-AS enforcement exists; nothing to disable
 #
 # Assertions:
-#    1  RTR: both VRPs loaded from StayRTR (bgp_rpki_vrp_count == 2)
+#    1  RTR: both VRPs loaded from StayRTR (bgp_rpki_vrps == 2)
 #    2  BIRD member session Established
 #    3  GoBGP member session Established
 #    4  FRR member session Established
@@ -1061,14 +1061,14 @@ test_rtr_vrps() {
     log "Assertion 1: StayRTR VRPs loaded over RTR"
     local count=""
     for _ in $(seq 1 30); do
-        count=$(prom_value "$RUSTBGPD" 'bgp_rpki_vrp_count{afi="ipv4"}')
+        count=$(prom_value "$RUSTBGPD" 'bgp_rpki_vrps{afi="ipv4"}')
         [ "${count:-0}" = "2" ] && break
         sleep 2
     done
     if [ "${count:-0}" = "2" ]; then
-        ok "bgp_rpki_vrp_count = 2 (both VRPs delivered)"
+        ok "bgp_rpki_vrps = 2 (both VRPs delivered)"
     else
-        fail "bgp_rpki_vrp_count = '${count:-}' (want 2)"
+        fail "bgp_rpki_vrps = '${count:-}' (want 2)"
     fi
 }
 

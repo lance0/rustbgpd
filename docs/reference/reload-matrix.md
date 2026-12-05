@@ -854,9 +854,9 @@ rbgp config last-reload
 rbgp config diff /etc/rustbgpd/config.toml
 ```
 
-The two diff commands use different exit codes. `rustbgpd --diff` exits 0
-for no actionable changes, 1 for actionable changes and 2 for a load error.
-`rbgp config diff` exits 0 for no changes, 2 for changes and 1 for an error.
+Both diff commands follow `diff`(1). `rustbgpd --diff` exits 0 for no
+actionable changes, 1 for actionable changes and 2 for a load error.
+`rbgp config diff` exits 0 for no changes, 1 for changes and 2 for an error.
 
 A SIGHUP that arrives while a reload is running is coalesced into one
 follow-up reload that re-reads the file after the running reload settles; see

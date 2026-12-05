@@ -755,8 +755,9 @@ mod unix {
             return RuntimeDiff::Unknown;
         };
         match output.status.code() {
+            // `config diff` follows diff(1): 1 = changes present, 2 = error.
             Some(0) => RuntimeDiff::Equal,
-            Some(2) => RuntimeDiff::Different,
+            Some(1) => RuntimeDiff::Different,
             _ => RuntimeDiff::Unknown,
         }
     }

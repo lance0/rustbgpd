@@ -1292,9 +1292,8 @@ mod tests {
     #[tokio::test]
     async fn rpki_vrp_count_uses_the_exported_family() {
         let server = spawn_mock_server(None).await;
-        *server.state.metrics_text.lock().await = Some(
-            "bgp_rpki_vrp_count{afi=\"ipv4\"} 12\nbgp_rpki_vrp_count{afi=\"ipv6\"} 3\n".to_string(),
-        );
+        *server.state.metrics_text.lock().await =
+            Some("bgp_rpki_vrps{afi=\"ipv4\"} 12\nbgp_rpki_vrps{afi=\"ipv6\"} 3\n".to_string());
         let connection = connect(&server.addr, None).await.unwrap();
         let mut state = FetcherState::new();
         assert_eq!(
@@ -1489,9 +1488,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn metrics_failure_retains_last_good_vrp_count() {
         let server = spawn_mock_server(None).await;
-        *server.state.metrics_text.lock().await = Some(
-            "bgp_rpki_vrp_count{afi=\"ipv4\"} 12\nbgp_rpki_vrp_count{afi=\"ipv6\"} 3\n".to_string(),
-        );
+        *server.state.metrics_text.lock().await =
+            Some("bgp_rpki_vrps{afi=\"ipv4\"} 12\nbgp_rpki_vrps{afi=\"ipv6\"} 3\n".to_string());
         let connection = connect(&server.addr, None).await.unwrap();
         let mut state = FetcherState::new();
 
@@ -1515,9 +1513,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn successful_metrics_without_rpki_family_clears_last_good_count() {
         let server = spawn_mock_server(None).await;
-        *server.state.metrics_text.lock().await = Some(
-            "bgp_rpki_vrp_count{afi=\"ipv4\"} 12\nbgp_rpki_vrp_count{afi=\"ipv6\"} 3\n".to_string(),
-        );
+        *server.state.metrics_text.lock().await =
+            Some("bgp_rpki_vrps{afi=\"ipv4\"} 12\nbgp_rpki_vrps{afi=\"ipv6\"} 3\n".to_string());
         let connection = connect(&server.addr, None).await.unwrap();
         let mut state = FetcherState::new();
 

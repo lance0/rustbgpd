@@ -12,6 +12,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from m105_capture_oracle import capabilities, messages, need, reassemble, update
+import rbgp_extcomm
 
 SOURCE = "2001:db8:112:10::2"
 RR_SOURCE = "2001:db8:112:10::1"
@@ -289,7 +290,7 @@ def observer(snapshot: list[dict], phase: str) -> dict:
 def rr_route(row: dict, *, require_typed: bool, semantic_invalid: bool = False) -> bool:
     need(row.get("route_type") == 2 and row.get("rd") == RD
          and row.get("ip", "") == "" and row.get("next_hop") == SOURCE
-         and row.get("peer") == SOURCE and row.get("label") == 48
+         and rbgp_extcomm.peer_address(row) == SOURCE and row.get("label") == 48
          and row.get("label2") == 0 and row.get("tunnel_type") == 0
          and row.get("ethernet_tag") == "0" and row.get("esi") == bytes(10).hex(":"),
          "RR route fields differ")

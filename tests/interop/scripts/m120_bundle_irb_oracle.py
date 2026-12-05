@@ -54,8 +54,10 @@ def daemon_l3(rows, remote_mac, mode="full"):
             row = matches[0]
             wanted = {"ethernet_tag": "0", "esi": ZERO_ESI, "gateway": "0.0.0.0",
                       "label": 50120, "label2": 0, "tunnel_type": 8, "next_hop": vtep,
-                      "peer": "0.0.0.0" if local else "10.0.119.2", "mac": "", "ip": ""}
-            require(all(row.get(k) == v for k, v in wanted.items()), f"Type 5 {rd} {prefix} fields differ")
+                      "mac": "", "ip": ""}
+            require(all(row.get(k) == v for k, v in wanted.items())
+                    and rbgp_extcomm.peer_address(row) == ("0.0.0.0" if local else "10.0.119.2"),
+                    f"Type 5 {rd} {prefix} fields differ")
             communities = rbgp_extcomm.values(row["extended_communities"])
             require([c for c in communities if c >> 48 in (2, 258, 514)] == [RT],
                     f"Type 5 {rd} {prefix} RT differs")
@@ -152,8 +154,9 @@ def daemon_l2(rows, instances, irb_macs, *, local_host_ips=None):
             wanted = {"route_type": 2, "rd": f"{REMOTE_VTEP}:{100 + (tag == 20)}",
                       "ethernet_tag": str(tag), "mac": mac, "ip": ip,
                       "esi": ZERO_ESI, "label": 10000 + tag, "label2": 0,
-                      "next_hop": REMOTE_VTEP, "peer": "10.0.119.2", "tunnel_type": 8}
-            matches = [r for r in subset if all(r.get(k) == v for k, v in wanted.items())]
+                      "next_hop": REMOTE_VTEP, "tunnel_type": 8}
+            matches = [r for r in subset if all(r.get(k) == v for k, v in wanted.items())
+                       and rbgp_extcomm.peer_address(r) == "10.0.119.2"]
             require(len(matches) == 1, f"daemon IRB Type 2 differs: {wanted}")
             communities = rbgp_extcomm.values(matches[0]["extended_communities"])
             require([c for c in communities if c >> 48 in (2, 258, 514)] == [842122827661412]

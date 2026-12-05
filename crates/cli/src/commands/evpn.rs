@@ -129,7 +129,7 @@ fn routes_to_json(routes: &[crate::proto::EvpnRouteEntry]) -> Vec<serde_json::Va
                 "label2": r.label2,
                 "tunnel_type": r.tunnel_type,
                 "next_hop": r.next_hop,
-                "peer": r.peer_address,
+                "peer_address": r.peer_address,
                 "as_path": r.as_path,
                 "communities": r
                     .communities
@@ -2907,8 +2907,7 @@ mod tests {
                 "label": 100,
                 "label2": 200,
                 "next_hop": "198.51.100.1",
-                // The CLI intentionally calls the API's peer_address field peer.
-                "peer": "198.51.100.2",
+                "peer_address": "198.51.100.2",
                 "as_path": [65001, 65002],
                 "communities": ["65000:100", "NO_EXPORT"],
                 "extended_communities": ["RT:65000:100", "0xffffffffffffffff"],

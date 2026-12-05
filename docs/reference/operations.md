@@ -712,8 +712,10 @@ effective-impact view:
 
 Exit codes: `rustbgpd --diff` returns 0 = no actionable changes,
 1 = actionable changes found, 2 = error (bad config, missing file).
-`rbgp config diff <candidate>` uses 0 = no changes, 2 = changes present, 1 = error.
-`rbgp config plan` and `rbgp config diff --history N` use 0 = noop,
+`rbgp config diff <candidate>` follows the same `diff`(1) convention:
+0 = no changes, 1 = changes present, 2 = error.
+`rbgp config diff --history N` uses 0 = noop, 1 = committable, 2 = error,
+3 = rejected. `rbgp config plan` keeps terraform-style codes: 0 = noop,
 2 = committable, 3 = rejected, 1 = error.
 `rbgp config apply` and `rbgp config rollback` use 0 = committed or noop,
 3 = rejected, 1 = error. A rejected transaction still prints its full receipt,
@@ -3610,8 +3612,8 @@ details stay in the structured daemon log and RPC status.
 
 | Metric | What it tells you |
 |--------|-------------------|
-| `bgp_rpki_vrp_count{afi="ipv4"}` | IPv4 VRP entries loaded |
-| `bgp_rpki_vrp_count{afi="ipv6"}` | IPv6 VRP entries loaded |
+| `bgp_rpki_vrps{afi="ipv4"}` | IPv4 VRP entries loaded |
+| `bgp_rpki_vrps{afi="ipv6"}` | IPv6 VRP entries loaded |
 | `bgp_rpki_cache_effective_expire_seconds{cache}` | Effective RTR expire per cache (`IP:port`): the cache-advertised expire after the RFC 8210 two-day maximum and the configured `max_expire_interval` ceiling. Set at client start and after every End of Data |
 | `bgp_rpki_cache_end_of_data_ready{cache}` | Per-cache retained End-of-Data readiness: `0` at startup and after flush/expiry; `1` after validated End of Data, including an empty table, and through reconnect/resync |
 | `bgp_rpki_cache_connected{cache}` | Per-cache RTR session state: `1` while a session to that configured cache is established, `0` at startup and whenever it is down, whether or not a contribution is still retained (compare `bgp_rpki_cache_end_of_data_ready`) |
@@ -4049,7 +4051,7 @@ First-deploy checks (network probes are bounded to a 2s timeout; all are read-on
 | Check | What it probes | Red/yellow advice |
 |-------|----------------|-------------------|
 | `bgp.listener` | Daemon up: TCP connect to the configured BGP addresses and listen port. Daemon down: test-bind the port and release it | A failed local explicit-address probe is red; remote CLI reachability failures are yellow. `CAP_NET_BIND_SERVICE` is needed for ports below 1024; port-in-use on a test-bind is yellow |
-| `rpki.vrp_table` | With configured caches and a reachable daemon, requires a nonzero complete IPv4 + IPv6 `bgp_rpki_vrp_count` snapshot and retained accepted complete End-of-Data readiness for every configured cache | yellow when the merged table is zero/missing/malformed/unavailable or a configured cache is not ready/missing from the readiness snapshot; this is retained readiness, not current RTR connectivity |
+| `rpki.vrp_table` | With configured caches and a reachable daemon, requires a nonzero complete IPv4 + IPv6 `bgp_rpki_vrps` snapshot and retained accepted complete End-of-Data readiness for every configured cache | yellow when the merged table is zero/missing/malformed/unavailable or a configured cache is not ready/missing from the readiness snapshot; this is retained readiness, not current RTR connectivity |
 | `rpki.cache.<addr>.session` | With configured caches and a reachable daemon, the daemon's `ListCaches` row for each `[rpki] cache_servers` entry | yellow when the RTR session is down (the detail says whether a contribution is still retained and its age), when the cache has no inventory row, or when `ListCaches` fails, for example because the token cannot read RPKI cache state |
 | `rpki.cache.<addr>.reachable_from_cli` | TCP connect from the `rbgp` process to each `[rpki] cache_servers` entry | yellow on failure because this is CLI-network-vantage evidence, not daemon-side connectivity; use `rpki.cache.<addr>.session` and `rpki.vrp_table` for the daemon's state |
 | `evpn.es.<interface>.auto_esi` | With a reachable daemon, the `evpn_es_auto_esi_state` series at 1 for each `esi = "auto-lacp"` segment in the effective config | yellow when the segment is not ready (the detail names the reason, such as `no_partner` or `down`), when no readiness is reported for it yet, or when the metrics snapshot is unavailable; a not-ready segment originates nothing and is absent from `rbgp evpn es list` |

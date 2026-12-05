@@ -96,7 +96,7 @@ Read them together:
 |---|---|---|
 | `healthy` | `yes` | **Live and equal**: the reload landed; the helper only ran out of settle budget, or the receipt write failed afterwards. |
 | `healthy` | `no` | **Live but still on the previous generation**: the activation command ran and failed without reloading (a sudoers denial, a wrong unit name) or the daemon rejected the reload. The daemon log has no `config reload complete` line for the attempt. |
-| `healthy` | `unknown` | **Comparison inconclusive**: staging failed, or `config diff` could not start, timed out, exited 1, or returned another unexpected status. Do not infer equal or different, or that the diff completed. |
+| `healthy` | `unknown` | **Comparison inconclusive**: staging failed, or `config diff` could not start, timed out, exited 2, or returned another unexpected status. Do not infer equal or different, or that the diff completed. |
 | `unreachable` | `unknown` | **Down**: a restart took the old process out and the new one never came up. The helper did not run `config diff`. |
 | `unhealthy`, or `invalid` | `unknown` | **Live and broken or an invalid health response**: the helper did not run `config diff`; treat it as the down case and prefer the previous generation. |
 
@@ -390,7 +390,7 @@ Reload-applied changes:
 SIGHUP reload route: generation (one owned runtime generation; a late failure restores the prior generation)
 
 Plan: 1 to change · no session resets expected
-rc=2
+rc=1
 ```
 
 Confirm by diffing the previous generation from the receipt the same way
@@ -403,7 +403,7 @@ compared` notice printed) means the daemon runs the previous generation.
 ```text
 Error: cannot reach rustbgpd at unix:///var/lib/rustbgpd/rs1-ipv4/grpc.sock (socket does not exist)
   hint: is the daemon running? if it uses a different endpoint, pass -s or set RUSTBGPD_ADDR
-rc=1
+rc=2
 ```
 
 `healthy: false` from `rbgp --json health` (`daemon: unhealthy`), or a diff

@@ -209,7 +209,7 @@ main() {
         >"$ARTIFACT_DIR/identity.json"
     git diff HEAD -- tests/interop >"$ARTIFACT_DIR/harness.diff"
     git status --porcelain -- tests/interop >"$ARTIFACT_DIR/harness-status.txt"
-    sha256sum tests/interop/scripts/{m112_raw_peer,m112_capture_oracle,m105_capture_oracle,m94_as4_oracle,evpn_peer_sync_oracle}.py \
+    sha256sum tests/interop/scripts/{m112_raw_peer,m112_capture_oracle,m105_capture_oracle,m94_as4_oracle,evpn_peer_sync_oracle,rbgp_extcomm}.py \
         tests/interop/scripts/{test-m112-srv6-l2-reflection,test-lib,start-rustbgpd}.sh \
         tests/interop/configs/{gobgp-m112-listpath.proto,gobgp-m112-srv6-sink.toml,rustbgpd-m112-srv6-rr.toml} \
         tests/interop/m112-srv6-l2-reflection.clab.yml >"$ARTIFACT_DIR/harness-sha256.txt"

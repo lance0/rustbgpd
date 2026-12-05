@@ -1003,11 +1003,11 @@ tests:
   # ── RpkiVrpTableEmpty ─────────────────────────────────────────
   - interval: 1m
     input_series:
-      - series: 'bgp_rpki_vrp_count{afi="ipv4", instance="edge1:9179", job="rustbgpd"}'
+      - series: 'bgp_rpki_vrps{afi="ipv4", instance="edge1:9179", job="rustbgpd"}'
         values: "0x40"
-      - series: 'bgp_rpki_vrp_count{afi="ipv6", instance="edge1:9179", job="rustbgpd"}'
+      - series: 'bgp_rpki_vrps{afi="ipv6", instance="edge1:9179", job="rustbgpd"}'
         values: "0x40"
-      - series: 'bgp_rpki_vrp_count{afi="ipv4", instance="edge2:9179", job="rustbgpd"}'
+      - series: 'bgp_rpki_vrps{afi="ipv4", instance="edge2:9179", job="rustbgpd"}'
         values: "250000x40"
     alert_rule_test:
       # Pending, not yet firing (for: 30m).

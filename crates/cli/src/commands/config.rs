@@ -61,19 +61,23 @@ pub struct RollbackOptions<'a> {
     pub confirm_timeout_seconds: Option<u32>,
 }
 
-/// Detailed exit code for `config diff` / `config plan`: 0 when the
-/// candidate matches the runtime config, 2 when changes are present
-/// (errors exit 1 through the generic CLI error path).
-pub fn change_status_exit_code(has_changes: bool) -> i32 {
-    if has_changes { 2 } else { 0 }
+/// Exit code for `config diff`, following diff(1) like `rbgp diff
+/// advertised`: 0 when the candidate matches the runtime config, 1 when
+/// changes are present. Its errors exit 2 (`error_exit_code` in `main.rs`).
+pub fn diff_exit_code(has_changes: bool) -> i32 {
+    i32::from(has_changes)
 }
+
+/// `config plan` keeps terraform's detailed code for a committable plan.
+const PLAN_EXIT_CHANGES: i32 = 2;
 
 /// Detailed exit code for a `config plan`, `apply`, or `rollback` receipt
 /// the daemon rejected. The receipt is still printed in full.
 const EXIT_REJECTED: i32 = 3;
 
 /// Maps a transaction receipt status to its detailed exit code: 0 noop,
-/// `committable` for a committable plan (2) or committed apply/rollback (0),
+/// `committable` for a committable plan (2), a committable `config diff
+/// --history` preview (1) or a committed apply/rollback (0),
 /// and [`EXIT_REJECTED`] rejected. An unrecognized status fails closed.
 fn transaction_exit_code(status: i32, committable: i32) -> Result<i32, CliError> {
     match ConfigTransactionPlanStatus::try_from(status) {
@@ -87,7 +91,7 @@ fn transaction_exit_code(status: i32, committable: i32) -> Result<i32, CliError>
 }
 
 /// Returns whether the candidate differs from the runtime config, for the
-/// 0 (no changes) / 2 (changes present) exit-code contract.
+/// 0 (no changes) / 1 (changes present) exit-code contract.
 pub async fn diff(connection: Connection, from_file: &str, json: bool) -> Result<bool, CliError> {
     let candidate_toml = read_candidate_toml(from_file)?;
     let request = DiffRuntimeConfigRequest { candidate_toml };
@@ -131,7 +135,7 @@ pub async fn preview_rollback(
     } else {
         print_plan_human(&response)?;
     }
-    transaction_exit_code(response.status, 2)
+    transaction_exit_code(response.status, diff_exit_code(true))
 }
 
 /// Returns the plan's exit code: 0 noop, 2 committable, 3 rejected.
@@ -191,7 +195,7 @@ pub async fn plan(
             outln!("{line}")?;
         }
     }
-    transaction_exit_code(resp.status, change_status_exit_code(true))
+    transaction_exit_code(resp.status, PLAN_EXIT_CHANGES)
 }
 
 fn plan_token_human_line(plan_token: Option<&str>) -> Option<String> {
@@ -2035,7 +2039,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(has_changes, "mock serves a changed diff → exit code 2");
+        assert!(has_changes, "mock serves a changed diff → exit code 1");
         assert_eq!(server.state.config_diff_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             server.state.last_config_diff.lock().await.as_deref(),
@@ -2115,7 +2119,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn diff_rpc_error_maps_to_cli_error_for_exit_code_1() {
+    async fn diff_rpc_error_maps_to_cli_error_for_exit_code_2() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("candidate.toml");
         std::fs::write(&path, "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\n").unwrap();
@@ -2128,13 +2132,13 @@ mod tests {
 
         let result = diff(connection, path.to_str().unwrap(), true).await;
 
-        assert!(result.is_err(), "daemon error must take the exit-1 path");
+        assert!(result.is_err(), "daemon error must take the error path");
     }
 
     #[test]
-    fn change_status_exit_codes_are_terraform_style() {
-        assert_eq!(change_status_exit_code(false), 0);
-        assert_eq!(change_status_exit_code(true), 2);
+    fn diff_exit_codes_follow_diff1() {
+        assert_eq!(diff_exit_code(false), 0);
+        assert_eq!(diff_exit_code(true), 1);
     }
 
     #[test]

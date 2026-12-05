@@ -191,7 +191,8 @@ def verify_modulo_fallback(segment, rust_routes, frr_es_detail, vni):
     expected = ('df', 'allow') if assigned == RUST else ('nondf', 'suppress')
     assert (members[0].get('df_role'), members[0].get('bum_forwarding_action')) == expected, members
     # FRR's Type 4 carries the RFC 8584 DF Election EC with algorithm 2 (preference).
-    es = [route for route in rust_routes if route.get('route_type') == 4 and route.get('peer') == FRR]
+    es = [route for route in rust_routes
+          if route.get('route_type') == 4 and rbgp_extcomm.peer_address(route) == FRR]
     assert len(es) == 1, es
     elections = [ec for ec in rbgp_extcomm.values(es[0].get('extended_communities', []))
                  if ec >> 48 == 0x0606]
@@ -358,7 +359,7 @@ def verify_local_originated(rbgp_routes, mac, vni):
     proxy = int.from_bytes(bytes.fromhex('0608040000000000'), 'big')
     seen = []
     for route in matches:
-        peer = route.get('peer')
+        peer = rbgp_extcomm.peer_address(route)
         assert peer in ('0.0.0.0', FRR), route
         original = peer == '0.0.0.0'
         expected = dict(rd=f'{RUST}:{vni}' if original else f'{FRR}:2', label=vni, label2=0,

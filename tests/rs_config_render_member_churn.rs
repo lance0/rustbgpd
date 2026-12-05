@@ -737,7 +737,7 @@ fi
         );
     }
 
-    // Before activation, rbgp config diff against the candidate reports changes (exit code 2)
+    // Before activation, rbgp config diff against the candidate reports changes (exit code 1)
     let pre_diff = rbgp(
         &rbgp_addr,
         &[
@@ -749,8 +749,8 @@ fi
     );
     assert_eq!(
         pre_diff.status.code(),
-        Some(2),
-        "pre-activation diff must exit 2 indicating pending candidate changes"
+        Some(1),
+        "pre-activation diff must exit 1 indicating pending candidate changes"
     );
     let pre_diff_json: serde_json::Value =
         serde_json::from_slice(&pre_diff.stdout).expect("parse pre-activation diff JSON");

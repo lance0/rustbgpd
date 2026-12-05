@@ -456,7 +456,7 @@ groups:
         # empty merged VRP table afterwards means every configured
         # cache is down or expired — origin validation is effectively
         # off (routes fall back to not_found).
-        expr: sum by (instance, job) (bgp_rpki_vrp_count) == 0
+        expr: sum by (instance, job) (bgp_rpki_vrps) == 0
         for: 30m
         labels:
           severity: warning

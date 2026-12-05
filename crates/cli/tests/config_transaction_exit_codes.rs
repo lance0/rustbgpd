@@ -95,10 +95,10 @@ fn assert_preview_did_not_mutate(server: &test_support::MockServerHandle) {
 }
 
 #[tokio::test]
-async fn history_preview_prints_redacted_plan_and_exits_zero_two_or_three() {
+async fn history_preview_prints_redacted_plan_and_exits_zero_one_or_three() {
     for (status, code, label) in [
         (Status::Noop, 0, "noop"),
-        (Status::Committable, 2, "committable"),
+        (Status::Committable, 1, "committable"),
         (Status::Rejected, 3, "rejected"),
     ] {
         let server = test_support::spawn_mock_server(None).await;
@@ -157,6 +157,66 @@ async fn history_preview_prints_redacted_plan_and_exits_zero_two_or_three() {
     }
 }
 
+/// `config diff` follows diff(1), like `rbgp diff advertised`: 0 no changes,
+/// 1 changes, and 2 for every error, so an error never reads as "changes".
+#[tokio::test]
+async fn candidate_diff_exit_codes_follow_diff1() {
+    let (_dir, path) = candidate();
+    for (no_changes, code) in [(true, 0), (false, 1)] {
+        let server = test_support::spawn_mock_server(None).await;
+        server
+            .state
+            .config_diff_no_changes
+            .store(no_changes, Ordering::SeqCst);
+        for args in [
+            vec!["config", "diff", &path],
+            vec!["--json", "config", "diff", &path],
+        ] {
+            let output = run(&server.addr, &args).await;
+            assert_eq!(output.status.code(), Some(code), "{args:?}: {output:?}");
+            assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+        }
+    }
+
+    let server = test_support::spawn_mock_server(None).await;
+    *server.state.config_diff_error.lock().await = Some((
+        tonic::Code::InvalidArgument,
+        "candidate config invalid".into(),
+    ));
+    let output = run(&server.addr, &["config", "diff", &path]).await;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("candidate config invalid"));
+
+    let directory = tempfile::tempdir().unwrap();
+    let absent = format!("unix://{}/absent.sock", directory.path().display());
+    for args in [
+        vec!["config", "diff", path.as_str()],
+        vec!["config", "diff", "/nonexistent/candidate.toml"],
+        vec![
+            "diff",
+            "advertised",
+            "--against",
+            "/nonexistent/snapshot.ndjson",
+        ],
+        // Argument validation before dispatch is an error too.
+        vec!["--json-lines", "config", "diff", path.as_str()],
+        vec![
+            "--json-lines",
+            "diff",
+            "advertised",
+            "--against",
+            "x.ndjson",
+        ],
+    ] {
+        let output = run(&absent, &args).await;
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+    }
+    // Other commands keep exit 1 for the same failures.
+    let output = run(&absent, &["config", "plan", &path]).await;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+}
+
 #[tokio::test]
 async fn history_preview_errors_never_fall_back_to_mutation() {
     for (code, message, prefix) in [
@@ -193,7 +253,7 @@ async fn history_preview_errors_never_fall_back_to_mutation() {
             vec!["--json", "config", "diff", "--history", "2"],
         ] {
             let output = run(&server.addr, &args).await;
-            assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+            assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
             assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
             let stderr = String::from_utf8(output.stderr).unwrap();
             assert!(stderr.contains(prefix), "{stderr}");
@@ -228,7 +288,7 @@ async fn history_preview_unknown_status_fails_closed() {
             &["--json", "config", "diff", "--history", "1"],
         )
         .await;
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("invalid config transaction status")
         );

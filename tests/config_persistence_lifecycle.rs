@@ -827,9 +827,9 @@ impl Rbgp {
         }
     }
 
-    /// Exit status plus both streams. `config plan` and `config diff` use
-    /// terraform-style exits (2 = changes present), so a nonzero status is not
-    /// automatically a failure.
+    /// Exit status plus both streams. `config plan` uses terraform-style exits
+    /// (2 = changes present) and `config diff` follows diff(1) (1 = changes
+    /// present), so a nonzero status is not automatically a failure.
     async fn try_run(&self, args: &[&str]) -> Result<(i32, String, String), String> {
         let out = tokio::process::Command::new(&self.bin)
             .arg("--addr")

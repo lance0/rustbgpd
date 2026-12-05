@@ -173,8 +173,8 @@ grep -F "\"$current/policy/ixp-hygiene.rpol\"" "$candidate" >/dev/null || exit 8
 printf 'ABSOLUTE_CURRENT_OK\n' >> "$root/rbgp.log"
 cp "$candidate" "$root/last-diff"
 # A daemon that kept (or partially left) its runtime equals only that document.
-if [ -f "$root/runtime-toml" ]; then cmp -s "$candidate" "$root/runtime-toml" && exit 0; exit 2; fi
-if [ -f "$root/reject" ] && [ "$target" = "$(cat "$root/reject")" ]; then exit 2; fi
+if [ -f "$root/runtime-toml" ]; then cmp -s "$candidate" "$root/runtime-toml" && exit 0; exit 1; fi
+if [ -f "$root/reject" ] && [ "$target" = "$(cat "$root/reject")" ]; then exit 1; fi
 exit 0
 "#,
         );

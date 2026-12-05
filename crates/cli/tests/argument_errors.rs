@@ -143,6 +143,14 @@ fn usage_errors_never_exit_with_a_detailed_code() {
         vec!["config", "confirm"],
         vec!["config", "abort", "--bogus", "deploy-1"],
         vec!["config", "abort"],
+        vec![
+            "diff",
+            "advertised",
+            "--bogus",
+            "--against",
+            "snapshot.ndjson",
+        ],
+        vec!["diff", "advertised"],
         vec!["doctor", "--bogus"],
         vec!["doctor", "--output"],
     ] {

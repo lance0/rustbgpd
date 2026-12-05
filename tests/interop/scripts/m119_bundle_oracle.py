@@ -147,14 +147,15 @@ def daemon_rib(rows, local_tags=(10, 20), remote_tags=(10, 20), *, local_host_ip
         for kind in (2, 3):
             for tag in ((10, 20) if local and kind == 3 else tags):
                 wanted = {"route_type": kind, "rd": f"{vtep}:{tag if local else 100 + (tag == 20)}",
-                          "ethernet_tag": str(tag), "next_hop": vtep,
-                          "peer": "0.0.0.0" if local else "10.0.119.2", "tunnel_type": 8,
+                          "ethernet_tag": str(tag), "next_hop": vtep, "tunnel_type": 8,
                           "mac": (LOCAL_MAC if local else REMOTE_MAC) if kind == 2 else "",
                           "ip": ((local_host_ips[tag] if local and local_host_ips is not None else "")
                                  if kind == 2 else vtep), "label": 10000 + tag if kind == 2 else 0,
                           "label2": 0, "esi": "00:00:00:00:00:00:00:00:00:00" if kind == 2 else ""}
-                matches = [r for r in rows if all(r.get(k) == v for k, v in wanted.items())]
-                require(len(matches) == 1, f"daemon route differs: {wanted}")
+                source = "0.0.0.0" if local else "10.0.119.2"
+                matches = [r for r in rows if all(r.get(k) == v for k, v in wanted.items())
+                           and rbgp_extcomm.peer_address(r) == source]
+                require(len(matches) == 1, f"daemon route differs: {wanted} from {source}")
                 communities = rbgp_extcomm.values(matches[0]["extended_communities"])
                 require([c for c in communities if (c >> 48) in (2, 258, 514)] == [842122827661412]
                         and communities.count(219550481834311688) == 1, "daemon RT or encapsulation differs")

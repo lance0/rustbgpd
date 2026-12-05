@@ -220,9 +220,9 @@ case "$*" in
     exit 0
     ;;
 esac
-[ "$(cat "$root/diff-mode")" = error ] && exit 1
+[ "$(cat "$root/diff-mode")" = error ] && exit 2
 [ "$(cat "$root/runtime" 2>/dev/null)" = "$(readlink "$root/{HANDLE}/activation/current")" ] && exit 0
-exit 2
+exit 1
 "#
             ),
         );

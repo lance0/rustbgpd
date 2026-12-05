@@ -230,7 +230,7 @@ const EXIT_CODES_HELP: &str = "Exit codes:\n  \
     Detailed contracts after parsing (also in each subcommand's --help):\n  \
     diff advertised      0 no differences / 1 differences / 2 non-comparable input or error\n  \
     diff snapshot ...    0 snapshot emitted / 2 refused or malformed input\n  \
-    config diff          0 no changes / 1 error / 2 changes present / 3 rejected\n  \
+    config diff          0 no changes / 1 changes present / 2 error / 3 rejected\n  \
     config plan          0 no changes / 1 error / 2 changes present / 3 rejected\n  \
     config apply         0 committed or noop / 1 error / 3 rejected\n  \
     config confirm       0 confirmed / 1 error\n  \
@@ -730,15 +730,15 @@ enum ConfigAction {
     /// Changed neighbor / peer-group fields are annotated with their
     /// live-impact class ([hot-applied], [session reset: ...], [restart
     /// required]) and the diff ends with a plan summary line. Exit codes
-    /// are terraform-style detailed codes (`rbgp diff`, the route diff,
-    /// has its own separate 0/1/2 contract). With --history, prints the
-    /// same redacted plan text or JSON as `config plan`, including plan
-    /// status and rejection reasons. The preview does not reserve the row
-    /// index for a later rollback.
+    /// follow diff(1), like `rbgp diff advertised`: 0 no changes, 1 changes,
+    /// 2 or higher an error. With --history, prints the same redacted plan
+    /// text or JSON as `config plan`, including plan status and rejection
+    /// reasons. The preview does not reserve the row index for a later
+    /// rollback.
     #[command(after_help = "Exit codes:\n  \
         0  candidate matches the runtime config (no changes)\n  \
-        1  error (unreadable candidate, invalid config, connection or daemon failure)\n  \
-        2  changes present\n  \
+        1  changes present\n  \
+        2  error (unreadable candidate, invalid config, connection or daemon failure)\n  \
         3  history rollback plan rejected (receipt printed)")]
     Diff {
         /// Candidate TOML file to validate and compare
@@ -752,8 +752,8 @@ enum ConfigAction {
 
     /// Validate and classify a candidate transaction without mutation
     ///
-    /// Exit codes are terraform-style detailed codes (`rbgp diff`, the
-    /// route diff, has its own separate 0/1/2 contract).
+    /// Exit codes are terraform-style detailed codes; `config diff` and
+    /// `rbgp diff` follow diff(1) instead.
     #[command(after_help = "Exit codes:\n  \
         0  no changes (plan is a noop)\n  \
         1  error (unreadable candidate, invalid config, connection or daemon failure)\n  \
@@ -3290,13 +3290,27 @@ async fn async_main() {
         owo_colors::set_override(false);
     }
 
+    let error_exit = error_exit_code(&cli.command);
     if let Err(error) = run(cli, binary_name).await {
         if let Some(diagnostic) = main_error_diagnostic(&error) {
             // Not `eprintln!`: it panics (exit 101) when the terminal has hung up.
             use std::io::Write as _;
             let _ = writeln!(std::io::stderr(), "{diagnostic}");
         }
-        std::process::exit(1);
+        std::process::exit(error_exit);
+    }
+}
+
+/// Exit status for an error that ends `run`. The diff commands follow
+/// `diff`(1), where 1 means "differences found", so they report an error
+/// as 2; every other command reports it as 1.
+fn error_exit_code(command: &Command) -> i32 {
+    match command {
+        Command::Diff { .. }
+        | Command::Config {
+            action: ConfigAction::Diff { .. },
+        } => commands::diff::EXIT_INCOMPARABLE,
+        _ => 1,
     }
 }
 
@@ -4807,7 +4821,7 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
                         CliError::Argument("config diff requires a candidate or --history".into())
                     })?;
                     let has_changes = commands::config::diff(connection, &candidate, json).await?;
-                    commands::config::change_status_exit_code(has_changes)
+                    commands::config::diff_exit_code(has_changes)
                 };
                 std::process::exit(flush_stdout_result(&mut std::io::stdout(), Ok(code))?);
             }
@@ -6930,7 +6944,12 @@ mod tests {
         let config = command
             .find_subcommand_mut("config")
             .expect("config subcommand exists");
-        for name in ["diff", "plan"] {
+        // `config diff` follows diff(1); `config plan` keeps terraform's
+        // detailed codes.
+        for (name, changes, error) in [
+            ("diff", "1  changes present", "2  error"),
+            ("plan", "2  changes present", "1  error"),
+        ] {
             let help = config
                 .find_subcommand_mut(name)
                 .unwrap_or_else(|| panic!("config {name} subcommand exists"))
@@ -6941,12 +6960,12 @@ mod tests {
                 "config {name} --help must document exit codes: {help}"
             );
             assert!(
-                help.contains("2  changes present"),
-                "config {name} --help must document exit code 2: {help}"
+                help.contains(changes),
+                "config {name} --help must document {changes:?}: {help}"
             );
             assert!(
-                help.contains("1  error"),
-                "config {name} --help must document exit code 1: {help}"
+                help.contains(error),
+                "config {name} --help must document {error:?}: {help}"
             );
         }
     }

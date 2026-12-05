@@ -64,7 +64,7 @@ async fn peer_evpn_output_and_rpc_errors() {
         let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(value["view"], view);
         assert_eq!(value["neighbor"], neighbor);
-        assert_eq!(value["routes"][0]["peer"], source);
+        assert_eq!(value["routes"][0]["peer_address"], source);
         assert_eq!(
             value["routes"][0]["communities"],
             serde_json::json!(["65000:100", "NO_EXPORT"])

@@ -455,8 +455,8 @@ def learn(node, mac):
 def peer_only_ready():
     from evpn_frr_peer_sync import verify_peer_rows
     routes = ctl('evpn')
-    assert any(r.get('mac') == PEER_MAC and r.get('peer') == IPS['a'] and r.get('esi') == ESI for r in routes)
-    assert not any(r.get('mac') == PEER_MAC and r.get('peer') == '0.0.0.0' for r in routes)
+    assert any(r.get('mac') == PEER_MAC and r.get('peer_address') == IPS['a'] and r.get('esi') == ESI for r in routes)
+    assert not any(r.get('mac') == PEER_MAC and r.get('peer_address') == '0.0.0.0' for r in routes)
     verify_peer_rows([r for r in json.loads(ns('b', 'bridge', '-j', 'fdb', 'show')) if r.get('mac') == PEER_MAC])
     return True
 
@@ -523,7 +523,7 @@ def bidirectional(vni):
     ]:
         if direction == 'ce-to-remote':
             def remote_known():
-                return any(row.get('mac') == REMOTE_MAC and row.get('peer') == IPS['r'] for row in ctl('evpn'))
+                return any(row.get('mac') == REMOTE_MAC and row.get('peer_address') == IPS['r'] for row in ctl('evpn'))
             wait(remote_known, 'remote host Type2 before return traffic')
         discovery = capture(phase + '-discover', candidates, count=1, direction=direction,
                             destination=destination, source=source)
@@ -809,7 +809,7 @@ def core_isolation(vni):
     send('hr', 'eth0', [1], destination=PEER_MAC, source=REMOTE_MAC)
 
     def remote_known():
-        assert any(r.get('mac') == REMOTE_MAC and r.get('peer') == IPS['r'] for r in ctl('evpn'))
+        assert any(r.get('mac') == REMOTE_MAC and r.get('peer_address') == IPS['r'] for r in ctl('evpn'))
         rows = json.loads(ns('a', 'bridge', '-j', 'fdb', 'show', 'dev', 'vx100'))
         assert any(r.get('mac') == REMOTE_MAC and r.get('dst') == IPS['r'] for r in rows), rows
         return True

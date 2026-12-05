@@ -44,7 +44,7 @@ fn add_request(
         rule: Some(rule),
         lease: Some(lease("ctl", 60)),
         window: Some(window),
-        revision,
+        admission_revision: revision,
     }
 }
 
@@ -57,7 +57,7 @@ fn delete_request(
         components: rule.components.clone(),
         rd: rule.rd.clone(),
         owner: "ctl".into(),
-        revision,
+        admission_revision: revision,
     }
 }
 
@@ -413,7 +413,7 @@ async fn owned_add(
                 rule: Some(rule),
                 lease: Some(lease(owner, seconds)),
                 window: Some(window),
-                revision: 1,
+                admission_revision: 1,
             }))
             .await
             .unwrap()

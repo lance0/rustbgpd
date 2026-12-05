@@ -184,8 +184,8 @@ class ManagementPlaneLoadContracts(unittest.TestCase):
                 "next_page_token": "", "page_version": None,
             }).encode()
 
-        own = [{"route_type": 2, "peer": peer}, {"route_type": 5, "peer": peer}]
-        other = [{"route_type": 5, "peer": "127.1.0.2"}]
+        own = [{"route_type": 2, "peer_address": peer}, {"route_type": 5, "peer_address": peer}]
+        other = [{"route_type": 5, "peer_address": "127.1.0.2"}]
         self.assertEqual(
             load.validate_cli_json("evpn_received", page("received", own, 900), 1, peer),
             "ok",
@@ -197,7 +197,7 @@ class ManagementPlaneLoadContracts(unittest.TestCase):
         cases = {
             ("evpn_received", page("received", other)): "route",
             ("evpn_received", page("received", [])): "route",
-            ("evpn_received", page("received", [{"route_type": 3, "peer": peer}])): "route",
+            ("evpn_received", page("received", [{"route_type": 3, "peer_address": peer}])): "route",
             ("evpn_received", page("received", own, total=1)): "route",
             ("evpn_advertised", page("advertised", own)): "route",
             ("evpn_received", page("advertised", own)): "schema",

@@ -91,7 +91,7 @@ metric() {
 wait_for_sync() {
     for _ in $(seq 1 40); do
         if [[ "$(metric 'bgp_rpki_cache_end_of_data_ready')" == "1" ]] \
-            && [[ "$(metric 'bgp_rpki_vrp_count')" =~ ^[1-9] ]]; then
+            && [[ "$(metric 'bgp_rpki_vrps')" =~ ^[1-9] ]]; then
             return 0
         fi
         sleep 0.5
@@ -107,7 +107,7 @@ assert_down() { # waits past the 10 s handshake bound for the logged diagnostic
     grep -q 'RTR connection failed' "$WORK/daemon.log" || fail "no 'RTR connection failed' diagnostic"
     grep -q 'TCP MD5 / TCP-AO key' "$WORK/daemon.log" || fail "diagnostic lacks the key-mismatch hint"
     [[ "$(metric 'bgp_rpki_cache_end_of_data_ready')" == "0" ]] || fail "cache reported ready"
-    [[ "$(metric 'bgp_rpki_vrp_count')" == "0" ]] || fail "VRPs loaded without the key"
+    [[ "$(metric 'bgp_rpki_vrps')" == "0" ]] || fail "VRPs loaded without the key"
 }
 
 echo "case 1: matching key syncs"

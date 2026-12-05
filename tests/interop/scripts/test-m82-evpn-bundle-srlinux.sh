@@ -195,9 +195,9 @@ test_sessions() {
 
 test_rr_imet_tags() {
     log "Test 2: RR holds SR Linux IMET routes with non-zero tags $TAG_A and $TAG_B"
-    wait_rr_evpn 3 ".ethernet_tag == \"$TAG_A\" and .rd == \"$RD_A\" and .peer == \"$SRL_ADDR\"" \
+    wait_rr_evpn 3 ".ethernet_tag == \"$TAG_A\" and .rd == \"$RD_A\" and .peer_address == \"$SRL_ADDR\"" \
         "IMET tag $TAG_A (rd $RD_A)"
-    wait_rr_evpn 3 ".ethernet_tag == \"$TAG_B\" and .rd == \"$RD_B\" and .peer == \"$SRL_ADDR\"" \
+    wait_rr_evpn 3 ".ethernet_tag == \"$TAG_B\" and .rd == \"$RD_B\" and .peer_address == \"$SRL_ADDR\"" \
         "IMET tag $TAG_B (rd $RD_B)"
 }
 

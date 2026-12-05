@@ -89,7 +89,7 @@ def observer_snapshot(macs):
 
 def rr_snapshot(macs):
     return [{"route_type": 2, "rd": oracle.RD, "mac": mac, "ip": "", "next_hop": oracle.SOURCE,
-             "peer": oracle.SOURCE, "label": 48, "label2": 0, "tunnel_type": 0,
+             "peer_address": oracle.SOURCE, "label": 48, "label2": 0, "tunnel_type": 0,
              "ethernet_tag": "0", "esi": bytes(10).hex(":"),
              "prefix_sid": {"raw_value": source.prefix_sid().hex(), "flags": 0xC0,
                             "services": [{"tlv_type": 6, "sids": [{"sid_value": oracle.SID,
@@ -185,6 +185,10 @@ class M112OracleTests(unittest.TestCase):
             oracle.received(semantic_received(phase), phase)
             oracle.explain(semantic_explain(phase), phase)
             oracle.rr(rr_snapshot(oracle.EXPECTED[phase]), phase, require_typed=True)
+            # Receipts captured before the rename call the source column peer.
+            legacy = [{**{k: v for k, v in row.items() if k != "peer_address"}, "peer": oracle.SOURCE}
+                      for row in rr_snapshot(oracle.EXPECTED[phase])]
+            oracle.rr(legacy, phase, require_typed=True)
             oracle.observer(observer_snapshot(oracle.EXPECTED[phase]), phase)
         for check, snapshot in ((oracle.rr, rr_snapshot), (oracle.observer, observer_snapshot)):
             with self.assertRaises(ValueError):

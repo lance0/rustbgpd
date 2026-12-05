@@ -54,11 +54,13 @@ how one is configured. The `interface` selector on every `NeighborService` and
 `PeerGroupService` request that names a neighbor is stable, including
 `DeleteNeighbor` and `GetNeighborState`; with an empty address it selects the
 interface-only neighbor on that interface. `NeighborState.learned_peer_address`,
-`NeighborState.discovery_state`, `NeighborConfig.remote_asn_mode` and
-`NegotiatedSessionState.remote_asn` are stable reads. Configuring an
-interface-only neighbor (`Neighbor.interface` in TOML, `NeighborConfig.interface`
-through the API) and the Router Advertisement discovery and binding lifecycle
-remain alpha.
+`NeighborState.discovery_state`, `NeighborConfig.remote_asn_mode`,
+`NeighborConfig.interface` and `NegotiatedSessionState.remote_asn` are stable
+reads: a listed or fetched neighbor reports its interface in
+`NeighborState.config.interface`, empty for an address-only neighbor.
+Configuring an interface-only neighbor (`Neighbor.interface` in TOML, or
+`NeighborConfig.interface` in an `AddNeighbor` request) and the Router
+Advertisement discovery and binding lifecycle remain alpha.
 
 ### FlowSpec controller boundary
 
@@ -255,7 +257,8 @@ The guarded mutation contract of
 [ADR-0144](../adr/0144-guarded-flowspec-mutations.md) is inventoried in the
 stable `InjectionService` set: `IssueMutationWindow`, `AddGuardedFlowSpec`,
 `DeleteGuardedFlowSpec` and `RenewGuardedLease`, the `admission_revision`
-read-back on `FlowSpecRouteEntry` and `LeasedKey`, and the guarded owner name
+that the guarded add and delete requests carry and that `FlowSpecRouteEntry`
+and `LeasedKey` read back under the same name, and the guarded owner name
 `guarded:<owner>` that read-back reports and `ListLeasedKeys` accepts. Like
 the [FlowSpec controller boundary](#flowspec-controller-boundary), this pins
 the API shape only. The following semantics are part of the promise:
@@ -271,8 +274,9 @@ the API shape only. The following semantics are part of the promise:
 | A server without the guarded methods answers `UNIMPLEMENTED` and changes nothing. | `an_older_daemon_refuses_every_guarded_method_and_changes_nothing` |
 
 Any other outcome, such as `DEADLINE_EXCEEDED`, `UNAVAILABLE` or a dropped
-connection, is unknown: the controller reads the revision back or retries
-with the same revision under a live window, never through the legacy methods.
+connection, is unknown: the controller reads the `admission_revision` back or
+retries with the same one under a live window, never through the legacy
+methods.
 The [dated qualification](../artifacts/interop/guarded-flowspec-qualification-20261030/README.md)
 supplies rollback, delay, controller-loss and refusal evidence against FRR
 10.7.1 and the 0.80.1 release. It is evidence, not a timing promise. Local
@@ -452,8 +456,10 @@ covers only its command path and command name. Flags, positional arguments,
 defaults, exit behavior, and human-readable output remain outside v1 unless a
 separate inventory entry explicitly pins them. The exit-code entry pins the exit codes of
 `config diff`, `config plan`, `config apply`, `config confirm`, `config abort`,
-and `doctor`, and reserves 64 for parser and usage errors on every command, so
-a usage error never reads as "changes present" or "red checks". The versioned machine formats
+`diff advertised` and `doctor`, and reserves 64 for parser and usage errors on
+every command, so a usage error never reads as "changes present" or "red
+checks". `config diff` and `diff advertised` follow `diff`(1): 0 no
+differences, 1 differences, 2 an error. The versioned machine formats
 currently include `rbgp-json/1.5` (explicit `-j --json-version 1` documents),
 `rbgp-rib/1.1` (explicit `--json-lines` accepted-unicast
 listings), `rbgp-ribdiff/1`, and `rbgp-ribsnap/2`. The RIB JSON-lines header

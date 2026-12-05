@@ -240,7 +240,7 @@ enforcement = "tier"
                     "afiSafi": global_family,
                     "components": guarded["components"],
                     "owner": guard_owner,
-                    "revision": "1",
+                    "admissionRevision": "1",
                 }
                 cases.extend(
                     [
@@ -258,7 +258,7 @@ enforcement = "tier"
                                 "rule": guarded,
                                 "lease": {"owner": guard_owner, "leaseSeconds": 120},
                                 "window": window,
-                                "revision": "1",
+                                "admissionRevision": "1",
                             },
                             "CREATED",
                         ),

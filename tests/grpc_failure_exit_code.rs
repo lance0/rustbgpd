@@ -1368,7 +1368,7 @@ fn rpki_manager_update_panic_keeps_bgp_up_and_the_tables_in_use() {
         f.cache_row("bgp_rpki_cache_resync_pending", 0, 0),
         f.cache_row("bgp_rpki_cache_resync_pending", 1, 0),
         f.cache_row("bgp_rpki_cache_end_of_data_ready", 1, 1),
-        "bgp_rpki_vrp_count{afi=\"ipv4\"} 1".to_string(),
+        "bgp_rpki_vrps{afi=\"ipv4\"} 1".to_string(),
         "bgp_rpki_task_restarts_total{task=\"vrp_forwarder\"} 0".to_string(),
         "bgp_rpki_task_restarts_total{task=\"aspa_forwarder\"} 0".to_string(),
     ] {
@@ -1398,7 +1398,7 @@ fn rpki_forwarder_panic_keeps_bgp_up_and_forwards_the_table_again() {
 
     // The second table the forwarder handles panics it.
     let mut f = RpkiFaultDaemon::start("vrp_forwarder_panic", 1);
-    f.wait_for_metric("bgp_rpki_vrp_count{afi=\"ipv4\"} 1");
+    f.wait_for_metric("bgp_rpki_vrps{afi=\"ipv4\"} 1");
     let mut frame = Vec::new();
     RtrPdu::SerialNotify {
         session_id: 7,
@@ -1436,7 +1436,7 @@ fn rpki_forwarder_panic_keeps_bgp_up_and_forwards_the_table_again() {
     }
     f.rtr[0].write_all(&frame).expect("write RTR delta");
 
-    f.wait_for_metric("bgp_rpki_vrp_count{afi=\"ipv4\"} 2");
+    f.wait_for_metric("bgp_rpki_vrps{afi=\"ipv4\"} 2");
     let after = f.wait_for_metric("bgp_rpki_task_restarts_total{task=\"vrp_forwarder\"} 1");
     for expected in [
         f.cache_row("bgp_rpki_cache_resync_pending", 0, 0),
@@ -1486,7 +1486,7 @@ fn sigterm_while_a_cache_is_resync_pending_exits_zero() {
         f.cache_row("bgp_rpki_cache_resync_pending", 0, 1),
         f.cache_row("bgp_rpki_cache_resync_pending", 1, 0),
         f.cache_row("bgp_rpki_cache_end_of_data_ready", 0, 1),
-        "bgp_rpki_vrp_count{afi=\"ipv4\"} 1".to_string(),
+        "bgp_rpki_vrps{afi=\"ipv4\"} 1".to_string(),
     ] {
         assert!(after.contains(&expected), "missing {expected}\n{after}");
     }

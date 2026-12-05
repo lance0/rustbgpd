@@ -88,7 +88,7 @@ def check_rr(rows, sets, llgr=False):
     need(got == want and len(rows) == len(want), f"RR identities differ: {got ^ want}")
     for row in rows:
         t, s = row["route_type"], int(row["rd"][-1])
-        need(row["peer"] == SOURCE and row["next_hop"] == SOURCE, "RR source/next-hop differs")
+        need(rbgp_extcomm.peer_address(row) == SOURCE and row["next_hop"] == SOURCE, "RR source/next-hop differs")
         need(row["tunnel_type"] == 8, "RR VXLAN encapsulation differs")
         need(sorted(rbgp_extcomm.values(row["extended_communities"])) == sorted([RT, VXLAN]),
              "RR extended communities differ")

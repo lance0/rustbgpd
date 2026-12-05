@@ -39,8 +39,8 @@ async fn evpn_history_command_preserves_current_and_previous_interfaces() {
     let event: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(event["peer_address"], "fe80::1%eth1");
     assert_eq!(event["previous_peer_address"], "fe80::1%eth0");
-    assert_eq!(event["route"]["peer"], "fe80::1%eth1");
-    assert_eq!(event["previous_route"]["peer"], "fe80::1%eth0");
+    assert_eq!(event["route"]["peer_address"], "fe80::1%eth1");
+    assert_eq!(event["previous_route"]["peer_address"], "fe80::1%eth0");
 }
 
 fn run(addr: &str, args: &[&str]) -> std::process::Output {
@@ -269,12 +269,12 @@ async fn explain_distinguishes_fresh_selection_retained_source_and_committed_exp
             65535
         );
     }
-    assert_eq!(value["best"]["peer"], "192.0.2.1");
-    assert_eq!(value["selection_best"]["peer"], "192.0.2.2");
+    assert_eq!(value["best"]["peer_address"], "192.0.2.1");
+    assert_eq!(value["selection_best"]["peer_address"], "192.0.2.2");
     assert!(value["received"].is_null());
     assert_eq!(value["export"]["decision"], "deny");
     assert!(value["export"]["staged"].is_null());
-    assert_eq!(value["export"]["advertised"]["peer"], "192.0.2.1");
+    assert_eq!(value["export"]["advertised"]["peer_address"], "192.0.2.1");
     assert_eq!(value["export"]["outbound_dirty"], true);
     assert_eq!(value["export"]["modifications"]["set_med"], 0);
     assert_eq!(value["export"]["gates"][0]["code"], "policy_denied");
@@ -413,7 +413,7 @@ async fn argument_pair_preserves_candidate_status_and_snapshot_provenance() {
             u32::MAX
         );
         assert_eq!(
-            argument["companion"]["peer"],
+            argument["companion"]["peer_address"],
             if scope == "received" { peer } else { source }
         );
         assert_eq!(argument["companion"]["prefix_sid"]["raw_value"], "deadbeef");

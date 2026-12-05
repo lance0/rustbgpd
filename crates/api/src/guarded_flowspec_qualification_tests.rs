@@ -115,7 +115,7 @@ fn guarded_add(
         rule: Some(rule(destination)),
         lease: Some(lease(owner, lease_seconds)),
         window: Some(window),
-        revision,
+        admission_revision: revision,
     }
 }
 
@@ -139,7 +139,7 @@ fn guarded_delete(
         afi_safi: proto::AddressFamily::Ipv4Flowspec as i32,
         components: rule(destination).components,
         owner: owner.into(),
-        revision,
+        admission_revision: revision,
         ..Default::default()
     }
 }

@@ -4122,8 +4122,8 @@ service InjectionService {
   // one window's expiry is not a rule's withdrawal deadline: read the
   // deadline back instead of inferring it.
   //
-  // Every guarded add carries a nonzero client-chosen revision, stored with
-  // the rule. A present rule held at another revision, or at the same
+  // Every guarded add carries a nonzero client-chosen admission_revision,
+  // stored with the rule and read back under the same name. A present rule held at another revision, or at the same
   // revision with a different payload, is FAILED_PRECONDITION with reason
   // REVISION_MISMATCH. The same revision with the same payload is UNCHANGED.
   // DeleteGuardedFlowSpec removes the rule only at its revision: an absent
@@ -4137,7 +4137,7 @@ service InjectionService {
   // RESOURCE_EXHAUSTED, INVALID_ARGUMENT, UNIMPLEMENTED and
   // PERMISSION_DENIED. Any other outcome, such as DEADLINE_EXCEEDED,
   // UNAVAILABLE or a dropped connection, is unknown: the add may have
-  // committed. Resolve it by reading the rule's revision back, or by
+  // committed. Resolve it by reading the rule's admission_revision back, or by
   // retrying with the same revision under a live window. A daemon without
   // these methods answers UNIMPLEMENTED (or PERMISSION_DENIED to a
   // non-operator credential) and changes nothing; never retry a guarded
@@ -4772,9 +4772,10 @@ message AddGuardedFlowSpecRequest {
   InjectionLease lease = 2;
   // Required: a window issued to this owner.
   MutationWindow window = 3;
-  // Required, nonzero. Never reuse a revision for a different admission of
-  // the same key.
-  uint64 revision = 4;
+  // Required, nonzero. Never reuse an admission revision for a different
+  // admission of the same key. Read back as
+  // FlowSpecRouteEntry.admission_revision and LeasedKey.admission_revision.
+  uint64 admission_revision = 4;
 }
 
 message AddGuardedFlowSpecResponse {
@@ -4789,8 +4790,8 @@ message DeleteGuardedFlowSpecRequest {
   repeated FlowSpecComponent components = 2;
   // Required, without the "guarded:" prefix.
   string owner = 3;
-  // Required, nonzero: the revision the rule was added with.
-  uint64 revision = 4;
+  // Required, nonzero: the admission revision the rule was added with.
+  uint64 admission_revision = 4;
   // Required for VPN FlowSpec (IPv4 or IPv6); empty for global FlowSpec.
   string rd = 5;
 }

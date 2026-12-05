@@ -198,7 +198,7 @@ class BundleOracleTests(unittest.TestCase):
              "label": 10500, "prefix": "203.0.118.0/24"},
         ]
         for row in routes:
-            row["peer"] = oracle.PEER
+            row["peer_address"] = oracle.PEER
         oracle.retained(routes)
         for index, row in enumerate(routes):
             for field in row:

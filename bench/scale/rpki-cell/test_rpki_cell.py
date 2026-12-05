@@ -24,10 +24,10 @@ CHUNK = 'bgp_rib_actor_work_duration_seconds_{}{{work_unit="route_chunk"}} {}'
 
 
 def metrics(chunk_sum: float, chunk_count: int, vrps: int | None) -> str:
-    lines = ["# HELP bgp_rpki_vrp_count Number of RPKI VRP entries by address family",
+    lines = ["# HELP bgp_rpki_vrps Number of RPKI VRP entries by address family",
              CHUNK.format("sum", chunk_sum), CHUNK.format("count", chunk_count)]
     if vrps is not None:
-        lines += [f'bgp_rpki_vrp_count{{afi="ipv4"}} {vrps}', 'bgp_rpki_vrp_count{afi="ipv6"} 0']
+        lines += [f'bgp_rpki_vrps{{afi="ipv4"}} {vrps}', 'bgp_rpki_vrps{afi="ipv6"} 0']
     return "\n".join(lines) + "\n"
 
 
@@ -284,6 +284,11 @@ class VrpGate(unittest.TestCase):
         result = self.gate(self.serve(metrics(0, 0, 500)), 500)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("vrps_loaded=500", result.stdout)
+
+    def test_pre_rename_series_counts_for_an_older_base_arm(self):
+        old = metrics(0, 0, 500).replace("bgp_rpki_vrps", "bgp_rpki_vrp_count")
+        self.assertEqual(rpki_cell.vrp_total(old), 500)
+        self.assertIsNone(rpki_cell.vrp_total(old.replace("_count{", "_counts{")))
 
     def test_partial_table_fails(self):
         result = self.gate(self.serve(metrics(0, 0, 499)), 500)

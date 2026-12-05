@@ -303,14 +303,14 @@ class PeerSyncOracleTests(unittest.TestCase):
                  "next_page_token": "", "total_count": 0}
         import json
         self.assertEqual(parse(json.dumps(empty)), [])
-        route = {"rd": SOURCE_RD, "peer": SOURCE, "route_type": 2, "mac": MAC, "ip": ""}
+        route = {"rd": SOURCE_RD, "peer_address": SOURCE, "route_type": 2, "mac": MAC, "ip": ""}
         positive = {**empty, "routes": [route], "total_count": 1}
         self.assertEqual(parse(json.dumps(positive)), [route])
         malformed = [[], None, {}, {**empty, "view": "advertised"},
                      {**empty, "neighbor": DUT}, {**empty, "next_page_token": "more"},
                      {**empty, "total_count": 1}, {**empty, "total_count": False},
                      {**positive, "routes": [{}]}, {**positive, "routes": [None]},
-                     {**positive, "routes": [{**route, "peer": DUT}]}]
+                     {**positive, "routes": [{**route, "peer_address": DUT}]}]
         for value in malformed:
             with self.subTest(value=value), self.assertRaises(ValueError):
                 parse(json.dumps(value))
