@@ -158,11 +158,14 @@ pub enum PacedJob {
     PolicyInventory,
     /// A receiver draining its shared owed-row cursor.
     OwedRows,
+    /// A shared cohort of an authoritative export-policy batch, refused
+    /// before any membership moved.
+    AuthoritativeCohort,
 }
 
 impl PacedJob {
     /// Every job label.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::FirstGroupBuild,
         Self::PerClientBestBuild,
         Self::ReloadBuild,
@@ -176,6 +179,7 @@ impl PacedJob {
         Self::DestinationPrestage,
         Self::PolicyInventory,
         Self::OwedRows,
+        Self::AuthoritativeCohort,
     ];
 
     /// Canonical job label shared by metrics and diagnostics.
@@ -195,6 +199,7 @@ impl PacedJob {
             Self::DestinationPrestage => "destination_prestage",
             Self::PolicyInventory => "policy_inventory",
             Self::OwedRows => "owed_rows",
+            Self::AuthoritativeCohort => "authoritative_cohort",
         }
     }
 }
@@ -231,13 +236,13 @@ pub enum PacedFallbackCause {
     ForcedResync,
     /// A family selection release, or a partial one, was pending.
     SelectionRelease,
-    /// The registration's shape cannot take a paced job.
+    /// A registration's or cohort's shape cannot take a paced job.
     IneligibleShape,
     /// The member has no update group.
     Ungrouped,
     /// Every paced replay slot was taken.
     ReplayCap,
-    /// The member's group table was not published yet.
+    /// The member's group table, or a cohort's source table, was not published yet.
     UnpublishedTable,
     /// The member has an outbound prefix limit.
     PrefixLimit,
@@ -266,7 +271,7 @@ pub enum PacedFallbackCause {
     InventoryMissing,
     /// The prepared inventory was incomplete or no longer covered the cohort.
     InventoryIncomplete,
-    /// The fenced inventory failed its route or group checks.
+    /// The fenced or shared inventory failed its route or group checks.
     InventoryRejected,
     /// A changed key's source RFC 7947 control communities differ between
     /// the current and destination groups.

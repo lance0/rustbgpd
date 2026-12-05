@@ -1384,9 +1384,12 @@ impl AuthoritativeSourceBatch {
 }
 
 /// One actor-owned, pre-emission clean policy transition. The RIB run loop
-/// advances exactly one bounded phase step and yields before polling it again;
-/// ordinary mutation traffic remains queued until the terminal
-/// `CommitMembers` batch completes.
+/// advances exactly one bounded phase step and yields before polling it again.
+/// Ordinary mutation traffic remains queued until the terminal
+/// `CommitMembers` batch completes, except unicast UPDATEs admitted at a
+/// sealed seam ([`RibManager::admit_clean_transition_seam`]): those reach
+/// Loc-RIB and every receiver outside the pair's two groups at once, and the
+/// pair at commit, or before the reply on fallback, from [`OwedPairKeys`].
 pub(super) struct PendingCleanPolicyTransition {
     pub(super) preparation: Option<std::num::NonZeroU64>,
     pub(super) source_batch: Option<u64>,
@@ -1401,6 +1404,45 @@ pub(super) struct PendingCleanPolicyTransition {
     slow_warning_emitted: bool,
     phase: Option<CleanPolicyTransitionPhase>,
     created_destination: Option<usize>,
+    /// The keys admitted at sealed seams that the pair still owes. Written
+    /// by [`RibManager::admit_clean_transition_seam`] (closure) and the seam
+    /// window's settlement (`flush_pending_distribute`); emptied by
+    /// [`RibManager::deliver_owed_pair_keys`] at the terminal commit poll or
+    /// in [`Self::discard_uncommitted_transition`]. Boxed so the actor's
+    /// inline size, which every future holding a manager carries, grows by
+    /// one pointer.
+    owed: Box<OwedPairKeys>,
+}
+
+/// Prefixes admitted at the sealed seams of a clean transition. The pair's
+/// source and destination group tables, and every member's Adj-RIB-Out
+/// there, stay frozen at the sealed inventory; only receivers outside both
+/// groups got the admitted change. The pair's members get one ingest pass
+/// over these keys: the old group and the movers after the last member's
+/// commit envelopes, or the old group before the fallback's reply.
+///
+/// Bounded at [`super::ROUTES_RECEIVED_CHUNK_SIZE`] affected prefixes, the
+/// distribution window's own affected-prefix bound, so the owed pass is no
+/// larger than one ordinary window. A head that does not fit closes intake
+/// for the rest of the transition, counted once as `scan_repair_limit`.
+#[derive(Default)]
+struct OwedPairKeys {
+    /// Prefixes whose Loc-RIB best changed: a seam window's best-changed set.
+    changed: HashSet<Prefix>,
+    /// Prefixes any of whose candidates changed, a superset of `changed`.
+    affected: HashSet<Prefix>,
+    /// Seams that admitted a message, for the transition's debug line.
+    admitted: usize,
+    /// Why the last seam that found a queued head refused it: `barrier`,
+    /// `guard` or `overflow`. An overflow closes intake: no later seam of
+    /// this transition admits.
+    stop: Option<&'static str>,
+}
+
+impl OwedPairKeys {
+    fn closed(&self) -> bool {
+        self.stop == Some("overflow")
+    }
 }
 
 /// The deliberately narrow six-phase transition contract approved for the
@@ -1742,7 +1784,58 @@ impl PendingCleanPolicyTransition {
                 transition: None,
             }),
             created_destination: None,
+            owed: Box::default(),
         }
+    }
+
+    /// The pair once the inventory is sealed: the only phases with a seam
+    /// that may admit UPDATEs.
+    pub(super) fn sealed_pair(&self) -> Option<(usize, usize)> {
+        match self.phase.as_ref()? {
+            CleanPolicyTransitionPhase::BuildRuleVariants {
+                source,
+                destination,
+                ..
+            }
+            | CleanPolicyTransitionPhase::ProbeAndPrepare {
+                source,
+                destination,
+                ..
+            }
+            | CleanPolicyTransitionPhase::Validate {
+                source,
+                destination,
+                ..
+            }
+            | CleanPolicyTransitionPhase::CommitMembers {
+                source,
+                destination,
+                ..
+            } => Some((*source, *destination)),
+            CleanPolicyTransitionPhase::Classify { .. }
+            | CleanPolicyTransitionPhase::StageDestination { .. }
+            | CleanPolicyTransitionPhase::BuildInventory { .. } => None,
+        }
+    }
+
+    /// At a sealed seam, owe the pair a settled window's keys and return the
+    /// pair, whose members the window's pass must skip.
+    fn owe_pair_keys(
+        &mut self,
+        changed: &HashSet<Prefix>,
+        affected: &HashSet<Prefix>,
+    ) -> Option<(usize, usize)> {
+        let pair = self.sealed_pair()?;
+        self.owed.changed.extend(changed);
+        self.owed.affected.extend(affected);
+        debug_assert!(self.owed.affected.len() <= super::ROUTES_RECEIVED_CHUNK_SIZE);
+        Some(pair)
+    }
+
+    /// Prefixes the pair still owes, and whether intake has closed.
+    #[cfg(test)]
+    pub(in crate::manager) fn owed_pair_keys(&self) -> (usize, bool) {
+        (self.owed.affected.len(), self.owed.closed())
     }
 
     pub(super) fn elapsed(&self) -> std::time::Duration {
@@ -1885,6 +1978,7 @@ impl PendingCleanPolicyTransition {
         &mut self,
         manager: &mut RibManager,
     ) -> Result<(), String> {
+        let pair = self.sealed_pair();
         manager.with_replacement_readiness_age(self.elapsed(), |manager| {
         if let Some(mut phase) = self.phase.take() {
             phase.retire_rule_rows(&mut || {
@@ -1905,6 +1999,12 @@ impl PendingCleanPolicyTransition {
             Ok(())
         };
         manager.reclaim_unused_update_group_policies();
+        // Nothing moved: the old group, and a maintained destination's own
+        // members, get the keys admitted at seams under their installed
+        // policy before the caller hears of the fallback.
+        if let Some(pair) = pair {
+            manager.deliver_owed_pair_keys(&mut self.owed, pair);
+        }
         self.retire_inputs(manager);
         result
         })
@@ -3835,9 +3935,10 @@ impl RibManager {
                 cursor,
                 shared_encode,
             } => {
-                // Validation happened once, in `Validate`; the actor fence
-                // admits only the read-only readiness lane between these
-                // batches, so no mutation can invalidate the prepared state.
+                // Validation happened once, in `Validate`; between these
+                // batches the actor fence admits the read-only readiness lane
+                // and seam UPDATEs whose pass skips both groups, so no
+                // mutation can invalidate the prepared state.
                 // Never fall back from here — an envelope may already be on
                 // a member's wire (see the phase-level invariant comment).
                 // Flush stride-sized batches until the poll's wall-clock
@@ -3954,8 +4055,9 @@ impl RibManager {
                     manager.record_policy_source_disposition(id, source, destination, pending.replacements.len());
                 }
                 // The clean readiness check admits no member with dirty, forced
-                // or owed work, and the actor fence admits only reads until this
-                // commit, so no mover can owe a resync here. The pass below still
+                // or owed work, and the actor fence admits only reads and seam
+                // UPDATEs whose pass skips the pair until this commit, so no
+                // mover can owe a resync here. The pass below still
                 // settles End-of-RIB and helper-stale withdrawals for the movers.
                 debug_assert!(
                     pending.replacements.iter().all(|replacement| {
@@ -3969,6 +4071,12 @@ impl RibManager {
                     HashMap::new(),
                     false,
                 );
+                // Every member is committed: the pair takes the keys admitted
+                // at seams, after its commit envelopes and before the reply,
+                // as the UPDATEs would have reached it once the fence lifted.
+                // The source group may be detached by now; the targets come
+                // from membership, never `group_ribs[&source]`.
+                manager.deliver_owed_pair_keys(&mut pending.owed, (source, destination));
                 debug!(
                     source_group = source,
                     destination_group = destination,
@@ -8248,30 +8356,29 @@ impl RibManager {
             sources.sort_unstable();
             for source in sources {
                 self.replacement_checkpoint(false);
-                match by_source.remove(&source).flatten() {
-                    Some((destination, members)) => {
-                        cohorts.push((source, destination, members));
-                    }
-                    None => {
-                        // Mixed destinations under one source group: every
-                        // one of its batched movers takes the per-member
-                        // path.
-                        for (index, replacement) in present
-                            .iter()
-                            .inspect(|_| self.replacement_checkpoint(false))
-                            .enumerate()
-                        {
-                            self.replacement_checkpoint(false);
-                            if previous[index] == Some(source)
-                                && (matches!(mode, ResidualMode::Paced { .. })
-                                    || !self.outbound_prefix_limits.contains_key(&replacement.peer))
-                                && destinations[index]
-                                    .group_id()
-                                    .is_some_and(|destination| Some(destination) != previous[index])
-                            {
-                                residual.push(replacement.peer);
-                            }
-                        }
+                if let Some((destination, members)) = by_source.remove(&source).flatten() {
+                    cohorts.push((source, destination, members));
+                    continue;
+                }
+                // A split source cannot move together. A paced command already
+                // owns its per-member walk and did not attempt a shared move.
+                if !matches!(mode, ResidualMode::Paced { .. }) {
+                    self.note_authoritative_cohort_refusal(PacedFallbackCause::IneligibleShape);
+                }
+                for (index, replacement) in present
+                    .iter()
+                    .inspect(|_| self.replacement_checkpoint(false))
+                    .enumerate()
+                {
+                    self.replacement_checkpoint(false);
+                    if previous[index] == Some(source)
+                        && (matches!(mode, ResidualMode::Paced { .. })
+                            || !self.outbound_prefix_limits.contains_key(&replacement.peer))
+                        && destinations[index]
+                            .group_id()
+                            .is_some_and(|destination| Some(destination) != previous[index])
+                    {
+                        residual.push(replacement.peer);
                     }
                 }
             }
@@ -8299,6 +8406,11 @@ impl RibManager {
                 .partition(|&peer| self.shared_policy_transition_member_ready(peer));
             residual.extend(mixed);
             if members.is_empty() {
+                // No member of the cohort can take the shared delta: count
+                // the refused cohort once, not once per member. A partially
+                // ready cohort proceeds above; if its shared move is refused,
+                // the decision counts that refusal itself.
+                self.note_authoritative_cohort_refusal(PacedFallbackCause::IneligibleShape);
                 continue;
             }
             if self.apply_batched_group_transition(source, destination, &members, receipt) {
@@ -8618,6 +8730,12 @@ impl RibManager {
         self.replacement_checkpoint(true);
     }
 
+    /// Count one refused authoritative cohort; the decision names no peer,
+    /// and a committed cohort counts zero.
+    fn note_authoritative_cohort_refusal(&self, cause: PacedFallbackCause) {
+        self.note_paced_fallback(PacedJob::AuthoritativeCohort, cause, None);
+    }
+
     /// Commit one qualifying cohort through the shared batched
     /// transition: reuse or build the destination table, derive the shared
     /// old→new delta plus ADR-0126 per-member exceptions once, move the
@@ -8644,6 +8762,7 @@ impl RibManager {
         // authoritative per-member path as the complete fallback for
         // everything else.
         if !self.batched_transition_keys_qualify(source, destination) {
+            self.note_authoritative_cohort_refusal(PacedFallbackCause::IneligibleShape);
             receipt.cohort_precheck_us = receipt
                 .cohort_precheck_us
                 .saturating_add(u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX));
@@ -8664,6 +8783,7 @@ impl RibManager {
         // to the ordinary deferred residual walk if another table owns the
         // build slot. No policy or membership for these movers has committed.
         if !destination_owned && self.policy_build_slot_occupied(destination) {
+            self.note_authoritative_cohort_refusal(PacedFallbackCause::SlotBusy);
             return false;
         }
         // Dataset handles keep their identity when content is restored.
@@ -8683,6 +8803,7 @@ impl RibManager {
                     })
                 })
         {
+            self.note_authoritative_cohort_refusal(PacedFallbackCause::IneligibleShape);
             receipt.cohort_precheck_us = receipt
                 .cohort_precheck_us
                 .saturating_add(u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX));
@@ -8694,7 +8815,10 @@ impl RibManager {
         let destination_existed = self.group_ribs.contains_key(&destination);
         let speculative = !destination_existed
             && !self.cold_batched_inventory_can_commit(source, destination, members);
-        if speculative && !self.can_own_uncertain_policy_destination(source) {
+        if speculative && let Some(cause) = self.uncertain_policy_destination_refusal(source) {
+            // One cause per guarded input: slot contention is not the same
+            // refusal as an absent, per-client-best or OTC-bearing source.
+            self.note_authoritative_cohort_refusal(cause);
             receipt.cohort_precheck_us = receipt
                 .cohort_precheck_us
                 .saturating_add(u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX));
@@ -8706,6 +8830,7 @@ impl RibManager {
             let _ = self.discard_uncommitted_policy_transition_group(prepared);
         }
         let Some(&exemplar) = members.first() else {
+            self.note_authoritative_cohort_refusal(PacedFallbackCause::IneligibleShape);
             receipt.cohort_precheck_us = receipt
                 .cohort_precheck_us
                 .saturating_add(u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX));
@@ -8748,6 +8873,7 @@ impl RibManager {
         let mut filtered_scope = HashSet::new();
         let mut inventory = {
             let Some(source_group) = self.group_ribs.get(&source) else {
+                self.note_authoritative_cohort_refusal(PacedFallbackCause::UnpublishedTable);
                 if speculative {
                     self.retire_refused_authoritative_destination(destination, None);
                 }
@@ -8794,6 +8920,7 @@ impl RibManager {
             ) {
                 Ok(inventory) => inventory,
                 Err(scratch) => {
+                    self.note_authoritative_cohort_refusal(PacedFallbackCause::InventoryRejected);
                     if speculative {
                         self.retire_refused_authoritative_destination(destination, scratch);
                     }
@@ -10447,10 +10574,10 @@ impl RibManager {
                 .is_some_and(|started| started.elapsed() >= limits.elapsed);
         self.parked.peek(&mut self.rx);
         if !self.first_group_allows_lookahead()
-            || !self
-                .parked
-                .classified_head()
-                .is_some_and(|(op, shape)| DistributionWindow::admits(op, Some(shape)))
+            || !self.parked.classified_head().is_some_and(|(op, shape)| {
+                DistributionWindow::admits(op, Some(shape))
+                    && self.clean_seam_room(op.unmetered().route_rows().unwrap_or(0))
+            })
         {
             return false;
         }
@@ -10519,7 +10646,14 @@ impl RibManager {
         // Measure the whole coalesced pass, which also services readiness at
         // peer boundaries. Its total duration is not an uninterrupted stall.
         let started = std::time::Instant::now();
-        self.distribute_ingest_changes(&changed, &affected);
+        // A window admitted at a sealed clean-transition seam reaches only
+        // receivers outside the pair; the transition owes the pair its keys.
+        let outside = self
+            .pending_clean_policy_transition
+            .as_mut()
+            .and_then(|pending| pending.owe_pair_keys(&changed, &affected))
+            .map(|pair| self.clean_pair_targets(pair, false));
+        self.distribute_ingest_changes(&changed, &affected, outside.as_ref());
         self.metrics
             .observe_rib_actor_work("distribute_flush", started.elapsed());
     }
@@ -11213,6 +11347,7 @@ impl RibManager {
         &mut self,
         best_changed: &HashSet<Prefix>,
         all_affected: &HashSet<Prefix>,
+        targets: Option<&HashSet<PeerId>>,
     ) {
         self.distribute_changes_inner(
             best_changed,
@@ -11220,9 +11355,147 @@ impl RibManager {
             DistributionPass::Ingest,
             false,
             HashMap::new(),
-            None,
+            targets,
         );
-        self.flush_helper_stale_exempt(all_affected);
+        self.flush_helper_stale_exempt_to(all_affected, targets);
+    }
+
+    /// One sealed seam of a clean transition: admit the primary FIFO head
+    /// when it is a unicast-only route batch (the distribution window's own
+    /// test) that fits the owed log, and finish it with whatever already
+    /// queued messages its window coalesces. The window distributes to every
+    /// receiver outside the pair at once and owes the pair its keys
+    /// ([`OwedPairKeys`]). Returns whether a message was admitted.
+    ///
+    /// Every other head waits for the transition's end, and so does
+    /// everything queued behind it: a session end, `PeerUp`, a route refresh,
+    /// End-of-RIB, another policy or prefix-limit command. A unicast head
+    /// that does not fit closes intake for the rest of the transition,
+    /// counted once as `clean_transition/scan_repair_limit`; there is no
+    /// per-member repair. Intake also stays closed while admission could
+    /// change what a pair member is owed beyond its keys: a conditional
+    /// advertisement is defined (it can mark receivers dirty), `FlowSpec`
+    /// validation is enabled or a selection deferral may hold (unicast keys
+    /// then gate other rules or families), a pair member already has dirty or
+    /// exact-export-refusal state that a pass could settle, or a pair member
+    /// has an outbound prefix limit (its capped slots fill in arrival order,
+    /// which the merged owed pass does not keep). A grouped member is never
+    /// forced without also being dirty past the turn that forced it: the
+    /// force's setter runs its pass at once.
+    pub(super) fn admit_clean_transition_seam(&mut self) -> bool {
+        let Some(pending) = self.pending_clean_policy_transition.as_ref() else {
+            return false;
+        };
+        let Some((source, destination)) = pending.sealed_pair() else {
+            return false;
+        };
+        if pending.owed.closed() {
+            return false;
+        }
+        let in_pair = |peer: &PeerId| {
+            self.grouped_member_of(*peer)
+                .is_some_and(|gid| gid == source || gid == destination)
+        };
+        // The overtake lane's coupling test, with its outbound-limit term
+        // narrowed to the pair: outside receivers get one pass per seam
+        // window, in arrival order, but the pair's owed pass merges every
+        // seam's keys, so a capped member could admit a later prefix in
+        // place of an earlier one.
+        let guarded = self.unicast_changes_couple_other_work()
+            || self
+                .dirty_peers
+                .iter()
+                .chain(self.peer_unexportable.keys())
+                .chain(self.outbound_prefix_limits.keys())
+                .any(in_pair);
+        self.parked.peek(&mut self.rx);
+        let Some((head, shape)) = self.parked.classified_head() else {
+            return false;
+        };
+        let rows = DistributionWindow::admits(head, Some(shape))
+            .then(|| head.unmetered().route_rows().unwrap_or(0));
+        let stop = match rows {
+            _ if guarded => Some("guard"),
+            None => Some("barrier"),
+            Some(rows) if !self.clean_seam_room(rows) => Some("overflow"),
+            Some(_) => None,
+        };
+        let pending = self
+            .pending_clean_policy_transition
+            .as_mut()
+            .expect("checked above");
+        pending.owed.stop = stop;
+        if stop.is_some() {
+            if stop == Some("overflow") {
+                self.note_paced_fallback(
+                    PacedJob::CleanTransition,
+                    PacedFallbackCause::ScanRepairLimit,
+                    None,
+                );
+            }
+            return false;
+        }
+        pending.owed.admitted += 1;
+        let Some(update) = self.try_recv_primary() else {
+            return false;
+        };
+        self.handle_update(update);
+        while self.process_next_route_chunk() {}
+        true
+    }
+
+    /// Whether a pending clean transition's owed log takes `rows` more keys
+    /// on top of the open window's. Always true with no transition pending.
+    ///
+    /// A deliberate over-count: `rows` is the head's route rows, not the
+    /// distinct prefixes it adds, because a queued head may still be
+    /// undecoded wire. A head that repeats keys already owed or in the
+    /// window (1,023 announcements, then withdrawals of two of them) can
+    /// close intake early; outside receivers then get the rest after the
+    /// reply, in separate windows, and end with the same advertised set.
+    fn clean_seam_room(&self, rows: usize) -> bool {
+        self.pending_clean_policy_transition
+            .as_ref()
+            .is_none_or(|pending| {
+                pending.owed.affected.len() + self.pending_distribute_affected.len() + rows
+                    <= super::ROUTES_RECEIVED_CHUNK_SIZE
+            })
+    }
+
+    /// Registered receivers in a clean transition's pair (`pair`), members of
+    /// its source or destination group, or every other receiver (`!pair`).
+    fn clean_pair_targets(
+        &self,
+        (source, destination): (usize, usize),
+        pair: bool,
+    ) -> HashSet<PeerId> {
+        self.outbound_peers
+            .keys()
+            .filter(|peer| {
+                self.grouped_member_of(**peer)
+                    .is_some_and(|gid| gid == source || gid == destination)
+                    == pair
+            })
+            .copied()
+            .collect()
+    }
+
+    /// Give the pair's members one ingest pass over the keys admitted at
+    /// seams: at the terminal commit poll, or in the fallback's cleanup.
+    fn deliver_owed_pair_keys(&mut self, owed: &mut OwedPairKeys, pair: (usize, usize)) {
+        debug!(
+            admitted = owed.admitted,
+            owed = owed.affected.len(),
+            stop = owed.stop.unwrap_or("none"),
+            "clean transition seam intake"
+        );
+        if owed.affected.is_empty() {
+            return;
+        }
+        let changed = std::mem::take(&mut owed.changed);
+        let affected = std::mem::take(&mut owed.affected);
+        let targets = self.clean_pair_targets(pair, true);
+        self.distribute_ingest_changes(&changed, &affected, Some(&targets));
     }
 
     /// [`Self::distribute_changes`] for the resync tick's sliced pass, which
@@ -11438,8 +11711,11 @@ impl RibManager {
         // incremental fanout keeps its synchronous fast path.
         let built = if self.dirty_peers.is_empty()
             && self.force_outbound_peers.is_empty()
-            && !self.shared_rejection_work(best_changed, all_affected, targets)
-        {
+            && !self.shared_rejection_work(
+                best_changed,
+                all_affected,
+                targets.map(|targets| (targets, pass_kind == DistributionPass::Ingest)),
+            ) {
             pass(self, false)
         } else {
             super::with_executor_handoff(|| pass(self, true))
@@ -11456,14 +11732,12 @@ impl RibManager {
         &self,
         best_changed: &HashSet<Prefix>,
         all_affected: &HashSet<Prefix>,
-        targets: Option<&HashSet<PeerId>>,
+        targets: Option<(&HashSet<PeerId>, bool)>,
     ) -> bool {
         (!best_changed.is_empty() || !all_affected.is_empty())
-            && self.group_ribs.values().any(|group| {
+            && self.group_ribs.iter().any(|(gid, group)| {
                 group.per_client_best
-                    && targets.is_none_or(|targets| {
-                        group.members.iter().any(|member| targets.contains(member))
-                    })
+                    && self.pass_stages_group(*gid, group, targets)
                     && (group.export_chain.is_some()
                         || group.has_policy_filtered_in(best_changed)
                         || group.has_policy_filtered_in(all_affected))
@@ -11693,7 +11967,14 @@ impl RibManager {
         let mut staged_here = if draining || RELEASING {
             HashMap::new()
         } else {
-            self.stage_update_groups(best_changed, all_affected, &mut export_memo, targets)
+            // An ingest pass targeted at or around a clean transition's
+            // pair also keeps memberless tables current.
+            self.stage_update_groups(
+                best_changed,
+                all_affected,
+                &mut export_memo,
+                targets.map(|targets| (targets, pass_kind == DistributionPass::Ingest)),
+            )
         };
         let group_stage = release.as_ref().map_or(&staged_here, |page| page.stage);
         let mut shared_unicast_probe_cache = SharedUnicastProbeCache::default();
@@ -14615,5 +14896,23 @@ impl RibManager {
             );
         }
         resync_built
+    }
+}
+
+#[cfg(test)]
+impl RibManager {
+    /// Call the private shared-cohort transition exactly as the batch
+    /// entrypoint does, so tests can pin each guarded precheck and its
+    /// attributed cause without widening production visibility.
+    pub(in crate::manager) fn apply_batched_group_transition_for_test(
+        &mut self,
+        source: usize,
+        destination: usize,
+        members: &[PeerId],
+    ) -> (bool, usize) {
+        let mut receipt = AuthoritativeTransitionReceipt::default();
+        let applied =
+            self.apply_batched_group_transition(source, destination, members, &mut receipt);
+        (applied, receipt.destination_ensures)
     }
 }

@@ -1,5 +1,7 @@
-//! Measure one non-GR source loss through the production RIB actor. Each
-//! receiver checks its BGP stream on a separate loopback connection.
+//! Measure one source loss through the production RIB actor. The non-GR modes
+//! send `PeerDown`; `gr-expiry` enters graceful restart and measures the stale
+//! timer's actual expiry. Each receiver checks its BGP stream on a separate
+//! loopback connection.
 
 use super::source_departure_receivers::ReceiverGroup;
 use super::{
@@ -24,12 +26,25 @@ use tokio::runtime::{Builder, Handle};
 use tokio::sync::{mpsc, oneshot};
 
 const SESSION: u64 = 1;
+/// A short GR restart time: the measured window opens at its expiry, and the
+/// source never reconnects.
+const GR_RESTART_TIME_SECS: u16 = 1;
+/// Our configured stale-routes time. Only a returning session would read it.
+const GR_STALE_ROUTES_TIME_SECS: u64 = 360;
+/// Upper bound for the actor to process the GR request and fire its stale
+/// timer. Entry marks and re-stages the whole retained table before the timer
+/// is armed, so this bound covers entry at the largest shape; a miss is an
+/// instrument defect, not slow expiry, and fails closed instead of hanging.
+const GR_FIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Grouped,
     Private,
     FlowSpec,
+    /// Source zero enters graceful restart with IPv4 unicast and never
+    /// returns; the measured window starts when the stale timer fires.
+    GrExpiry,
 }
 
 fn parse_mode(name: &str) -> io::Result<Mode> {
@@ -37,6 +52,7 @@ fn parse_mode(name: &str) -> io::Result<Mode> {
         "grouped-unicast" => Ok(Mode::Grouped),
         "private-unicast" => Ok(Mode::Private),
         "private-flowspec" => Ok(Mode::FlowSpec),
+        "gr-expiry" => Ok(Mode::GrExpiry),
         _ => Err(invalid_stat(format!(
             "unknown source-departure mode {name:?}"
         ))),
@@ -59,7 +75,7 @@ pub(super) fn main(args: &[String]) {
 fn run(args: &[String]) -> io::Result<()> {
     let [name, clients, rows] = args else {
         return Err(invalid_stat(
-            "usage: rrharness source-departure <grouped-unicast|private-unicast|private-flowspec> <receivers> <rows>",
+            "usage: rrharness source-departure <grouped-unicast|private-unicast|private-flowspec|gr-expiry> <receivers> <rows>",
         ));
     };
     let mode = parse_mode(name)?;
@@ -109,7 +125,7 @@ fn peer_up(
         peer_asn: 64512,
         peer_router_id,
         outbound_tx,
-        export_policy: (mode == Some(Mode::Private))
+        export_policy: matches!(mode, Some(Mode::Private | Mode::GrExpiry))
             .then(SourceDepartureProbe::private_export_policy),
         sendable_families,
         is_ebgp: false,
@@ -217,7 +233,7 @@ async fn verify_peers(
                     shared = Some(label);
                 }
             }
-            Mode::Private if label == "policy_peer_context" => {}
+            Mode::Private | Mode::GrExpiry if label == "policy_peer_context" => {}
             // FlowSpec export always stages against the receiver-local table,
             // including peers that share their separate unicast sentinel.
             Mode::FlowSpec if !label.is_empty() => {}
@@ -357,6 +373,29 @@ async fn enqueue(
         .map_err(io::Error::other)?
 }
 
+/// Enqueue graceful restart for source zero. The unrelated UPDATE is prebuilt
+/// on the probe and submitted from the actual stale-timer fire, inside the
+/// actor poll and before any detach.
+fn enqueue_gr_expiry(
+    tx: &mpsc::Sender<RibUpdate>,
+    probe: &SourceDepartureProbe,
+) -> io::Result<u64> {
+    let started = probe.arm();
+    tx.try_send(RibUpdate::PeerGracefulRestart {
+        peer: source(0),
+        session_id: SESSION,
+        restart_time: GR_RESTART_TIME_SECS,
+        stale_routes_time: GR_STALE_ROUTES_TIME_SECS,
+        gr_families: vec![(Afi::Ipv4, Safi::Unicast)],
+        peer_notification_gr: false,
+        peer_llgr_capable: false,
+        peer_llgr_families: Vec::new(),
+        llgr_stale_time: 0,
+    })
+    .map_err(|_| invalid_stat("could not queue graceful restart"))?;
+    Ok(started)
+}
+
 /// No decoded or published row for this long, with no outbound debt, ends
 /// the producer stream.
 const STREAM_QUIET: std::time::Duration = std::time::Duration::from_secs(10);
@@ -409,6 +448,13 @@ async fn trial(name: &str, mode: Mode, clients: u32, rows: usize) -> io::Result<
         expected,
     );
     let (tx, rx) = mpsc::channel(1024);
+    // Install the one-shot UPDATE submitter before the actor starts. The timer
+    // hook enqueues it into this real primary FIFO, then wakes the driver.
+    let expiry_fire = (mode == Mode::GrExpiry).then(|| {
+        let marker = received(source(1), vec![route(sentinel(), source_addr(1), 100)]);
+        let update_tx = tx.clone();
+        probe.install_gr_expiry_update(move || update_tx.try_send(marker).is_ok())
+    });
     let (qtx, qrx) = mpsc::channel(1);
     let (ready, handle) = oneshot::channel();
     let metrics = BgpMetrics::new();
@@ -464,7 +510,20 @@ async fn trial(name: &str, mode: Mode, clients: u32, rows: usize) -> io::Result<
     receivers.wait_seeded().await?;
     verify_peers(&tx, mode, &peers).await?;
     RecoveryCounts::read(&metrics).verify_initial()?;
-    let (started, queued) = enqueue(&runtime, tx.clone(), Arc::clone(&probe)).await?;
+    let (started, non_gr_queued) = if mode == Mode::GrExpiry {
+        let started = enqueue_gr_expiry(&tx, &probe)?;
+        // Wait for the actor's actual stale-timer fire, not the request or a
+        // sleep. The hook has already enqueued the unrelated UPDATE.
+        let fire = expiry_fire.ok_or_else(|| invalid_stat("missing GR expiry hook"))?;
+        tokio::time::timeout(GR_FIRE_TIMEOUT, fire)
+            .await
+            .map_err(|_| invalid_stat("GR stale timer did not fire before the timeout"))?
+            .map_err(|_| invalid_stat("GR stale timer did not fire"))?;
+        (started, None)
+    } else {
+        let (started, queued) = enqueue(&runtime, tx.clone(), Arc::clone(&probe)).await?;
+        (started, Some(queued))
+    };
     // Selection is certified separately at the exact Loc-RIB write by the probe.
     wait_for_stream(&tx, &receivers, &probe).await?;
     // A last decoded withdrawal can precede the retry tick which retires
@@ -545,24 +604,63 @@ async fn trial(name: &str, mode: Mode, clients: u32, rows: usize) -> io::Result<
         last_wire = last_wire.max(probe.timestamp_ns(output.last_withdrawal_at));
         last_marker = last_marker.max(probe.timestamp_ns(output.probe_at));
     }
-    if !(started <= queued
-        && queued <= detach
-        && detach <= selected
-        && detach <= applied
-        && applied != last_published
-        && observation.max_rib_poll_ns > 0
-        && last_marker >= applied
-        && last_wire >= started)
-    {
+    // GR expiry starts its measured window at the actual stale-timer fire, not
+    // at the request that armed it. Both the paged head and the synchronous
+    // baseline record the same boundaries; neither path is privileged here.
+    let window_start = if mode == Mode::GrExpiry {
+        let fired = observation
+            .expiry_fired_ns
+            .ok_or_else(|| invalid_stat("missing GR stale-timer fire witness"))?;
+        if observation.gr_expiry_update_failed {
+            return Err(invalid_stat("GR expiry UPDATE enqueue failed"));
+        }
+        fired
+    } else {
+        started
+    };
+    let queued = if mode == Mode::GrExpiry {
+        observation
+            .update_queued_ns
+            .ok_or_else(|| invalid_stat("missing GR expiry UPDATE enqueue"))?
+    } else {
+        non_gr_queued.expect("non-GR enqueue returned its UPDATE timestamp")
+    };
+    let consistent = if mode == Mode::GrExpiry {
+        started < window_start
+            && window_start <= queued
+            && queued <= last_published
+            && queued <= detach
+            && detach <= selected
+            && detach <= applied
+            && applied != last_published
+            && observation.max_rib_poll_ns > 0
+            && last_marker >= applied
+            && last_wire >= window_start
+    } else {
+        started <= queued
+            && queued <= detach
+            && detach <= selected
+            && detach <= applied
+            && applied != last_published
+            && observation.max_rib_poll_ns > 0
+            && last_marker >= applied
+            && last_wire >= started
+    };
+    if !consistent {
         return Err(invalid_stat("inconsistent source-departure timestamps"));
     }
-    // `name` is one of the three validated mode names.
+    let expiry_field = if mode == Mode::GrExpiry {
+        format!("\"expiry_fired_ns\":{window_start},")
+    } else {
+        String::new()
+    };
+    // `name` is one of the four validated mode names.
     println!(
-        "{{\"mode\":\"{name}\",\"receivers\":{clients},\"rows\":{rows},\"exact\":true,\"post_departure_recovery\":{},\"departure_queued_ns\":{started},\"update_queued_ns\":{queued},\"detach_started_ns\":{detach},\"selection_finished_ns\":{selected},\"loc_rib_applied_ns\":{applied},\"rib_last_withdrawal_ns\":{last_published},\"rib_withdrawal_rows\":{},\"receiver_last_withdrawal_ns\":{last_wire},\"receiver_last_probe_ns\":{last_marker},\"update_to_applied_ns\":{},\"convergence_ns\":{},\"source_detach_selection_ns\":{},\"max_rib_poll_ns\":{},\"max_withdrawals_per_poll\":{},\"update_applied_before_departure_complete\":{}}}",
+        "{{\"mode\":\"{name}\",\"receivers\":{clients},\"rows\":{rows},\"exact\":true,\"post_departure_recovery\":{},\"departure_queued_ns\":{started},{expiry_field}\"update_queued_ns\":{queued},\"detach_started_ns\":{detach},\"selection_finished_ns\":{selected},\"loc_rib_applied_ns\":{applied},\"rib_last_withdrawal_ns\":{last_published},\"rib_withdrawal_rows\":{},\"receiver_last_withdrawal_ns\":{last_wire},\"receiver_last_probe_ns\":{last_marker},\"update_to_applied_ns\":{},\"convergence_ns\":{},\"source_detach_selection_ns\":{},\"max_rib_poll_ns\":{},\"max_withdrawals_per_poll\":{},\"update_applied_before_departure_complete\":{}}}",
         recovery.receipt(),
         observation.published_withdrawals,
         applied - queued,
-        last_wire.max(last_marker) - started,
+        last_wire.max(last_marker) - window_start,
         selected - detach,
         observation.max_rib_poll_ns,
         observation.max_withdrawals_per_poll,

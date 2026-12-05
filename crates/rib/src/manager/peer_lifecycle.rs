@@ -1651,11 +1651,25 @@ impl RibManager {
     /// a no-op. End-of-RIB is never brought forward; once it is sent it
     /// purges whatever stale rows remain.
     pub(super) fn flush_helper_stale_exempt(&mut self, changed: &HashSet<Prefix>) {
+        self.flush_helper_stale_exempt_to(changed, None);
+    }
+
+    /// [`Self::flush_helper_stale_exempt`] for the receivers of a pass
+    /// restricted to `targets`: any other receiver's carry waits for the pass
+    /// that brings it the change.
+    pub(super) fn flush_helper_stale_exempt_to(
+        &mut self,
+        changed: &HashSet<Prefix>,
+        targets: Option<&HashSet<PeerId>>,
+    ) {
         if self.helper_stale_exempt.is_empty() {
             return;
         }
         self.retire_helper_stale_exempt();
-        let ready = self.helper_stale_exempt_ready(changed);
+        let mut ready = self.helper_stale_exempt_ready(changed);
+        if let Some(targets) = targets {
+            ready.retain(|peer| targets.contains(peer));
+        }
         self.flush_ready_helper_stale_exempt(&ready, changed);
     }
 

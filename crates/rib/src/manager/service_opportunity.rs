@@ -243,6 +243,12 @@ impl RibManager {
                 self.fire_conditional_advertisement_timers(bound);
             }
             ExpiryTimer::GrStale => {
+                // The bench witness is the actual timer fire, not the request
+                // that armed it or the stale marking that preceded it.
+                #[cfg(feature = "bench-internals")]
+                if let Some(probe) = &self.departure_probe {
+                    probe.gr_expiry_fired();
+                }
                 self.stale_expiry = Some(super::graceful_restart::StaleExpiry::Gr(bound));
             }
             ExpiryTimer::LlgrStale => {

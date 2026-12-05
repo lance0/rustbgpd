@@ -19,6 +19,13 @@ use rustbgpd_wire::Prefix;
 pub struct SourceDepartureSnapshot {
     /// Time the driver started the measured interval.
     pub armed_ns: Option<u64>,
+    /// The actual GR stale-timer fire. The expiry window starts here, not at
+    /// the graceful-restart request that armed the timer.
+    pub expiry_fired_ns: Option<u64>,
+    /// Enqueue time of the unrelated UPDATE the fire hook submitted.
+    pub update_queued_ns: Option<u64>,
+    /// The fire hook could not enqueue the unrelated UPDATE; fail closed.
+    pub gr_expiry_update_failed: bool,
     /// The departing source starts leaving the input indexes.
     pub detach_started_ns: Option<u64>,
     /// The measured family's changed best paths have been selected.
@@ -36,6 +43,29 @@ pub struct SourceDepartureSnapshot {
     pub max_withdrawals_per_poll: u64,
 }
 
+/// A prebuilt unrelated UPDATE plus the wakeup for the trial driver. The timer
+/// hook submits the UPDATE synchronously into the real primary FIFO and only
+/// then wakes the driver; nothing waits on a task.
+struct GrExpiryHook {
+    update: Box<dyn FnOnce() -> bool + Send>,
+    fired: tokio::sync::oneshot::Sender<()>,
+}
+
+/// Whether one physical poll belongs to the GR expiry window.
+///
+/// The window opens with the poll that contains the actual timer fire and
+/// closes with the poll that enqueues the final expected withdrawal. Polls
+/// before the fire (stale marking, restart-time wait) and later cleanup polls
+/// therefore cannot inflate the reported actor slice.
+fn poll_in_gr_expiry_window(
+    start_ns: u64,
+    end_ns: u64,
+    fired_ns: u64,
+    last_published_ns: Option<u64>,
+) -> bool {
+    end_ns >= fired_ns && last_published_ns.is_none_or(|finished_ns| start_ns <= finished_ns)
+}
+
 /// An opt-in observer for one trial. The harness supplies the source, independent
 /// winner and receiver roster before starting the actor.
 pub struct SourceDepartureProbe {
@@ -49,6 +79,7 @@ pub struct SourceDepartureProbe {
     counting_withdrawals: AtomicBool,
     published_withdrawals: AtomicU64,
     observations: Mutex<SourceDepartureSnapshot>,
+    gr_expiry_hook: Mutex<Option<GrExpiryHook>>,
 }
 
 impl SourceDepartureProbe {
@@ -73,7 +104,37 @@ impl SourceDepartureProbe {
             counting_withdrawals: AtomicBool::new(false),
             published_withdrawals: AtomicU64::new(0),
             observations: Mutex::default(),
+            gr_expiry_hook: Mutex::default(),
         })
+    }
+
+    /// Install the one-shot GR-expiry hook before the actor starts.
+    ///
+    /// `update` is called inside the actual stale-timer fire, before any
+    /// detach in the same actor poll. It must enqueue the unrelated UPDATE
+    /// through the real primary sender and report whether that succeeded.
+    /// The returned receiver wakes the driver only after the UPDATE is in the
+    /// FIFO, so the driver can wait for the fire without blocking the actor.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a second installation or if another observer poisoned the
+    /// mutex.
+    pub fn install_gr_expiry_update(
+        &self,
+        update: impl FnOnce() -> bool + Send + 'static,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let (fired, fired_rx) = tokio::sync::oneshot::channel();
+        let mut hook = self.gr_expiry_hook.lock().unwrap();
+        assert!(
+            hook.replace(GrExpiryHook {
+                update: Box::new(update),
+                fired,
+            })
+            .is_none(),
+            "GR expiry update already installed"
+        );
+        fired_rx
     }
 
     /// Convert an instant from the driver or receiver to this trial's clock.
@@ -127,10 +188,23 @@ impl SourceDepartureProbe {
             let result = actor.as_mut().poll(context);
             let end = Instant::now();
             let rows = self.published_withdrawals.load(Ordering::Relaxed) - published;
+            // The hook is present until the fire and the fire timestamp
+            // remains afterwards, so either identifies a GR-expiry trial.
+            let gr_pending = self.gr_expiry_hook.lock().unwrap().is_some();
             let mut state = self.observations.lock().unwrap();
+            let gr_expiry = gr_pending || state.expiry_fired_ns.is_some();
             if state
                 .armed_ns
                 .is_some_and(|armed| armed <= self.timestamp_ns(start))
+                && (!gr_expiry
+                    || state.expiry_fired_ns.is_some_and(|fired| {
+                        poll_in_gr_expiry_window(
+                            self.timestamp_ns(start),
+                            self.timestamp_ns(end),
+                            fired,
+                            state.last_withdraw_published_ns,
+                        )
+                    }))
             {
                 let elapsed = u64::try_from((end - start).as_nanos()).unwrap_or(u64::MAX);
                 state.max_rib_poll_ns = state.max_rib_poll_ns.max(elapsed);
@@ -139,6 +213,51 @@ impl SourceDepartureProbe {
             result
         })
         .await
+    }
+
+    /// Record the actor's actual GR stale-timer fire and submit the unrelated
+    /// UPDATE inside the same actor poll.
+    ///
+    /// The prebuilt UPDATE goes straight into the real primary FIFO with no
+    /// task handoff and no wait, so `fire <= update enqueue < detach` holds
+    /// even when one poll runs the whole expiry. The driver is woken only
+    /// after the UPDATE is enqueued; only one GR peer has a timer, so a
+    /// duplicate fire cannot consume a second UPDATE. Stale marking and the
+    /// restart-time wait emit no observation of their own.
+    ///
+    /// # Panics
+    ///
+    /// Panics if another observer poisoned the mutex.
+    pub(super) fn gr_expiry_fired(&self) {
+        // Only the installed GR-expiry hook admits a fire observation.
+        if self.gr_expiry_hook.lock().unwrap().is_none() {
+            return;
+        }
+        {
+            let mut state = self.observations.lock().unwrap();
+            if state.armed_ns.is_none() || state.expiry_fired_ns.is_some() {
+                return;
+            }
+            state.expiry_fired_ns = Some(self.now_ns());
+            // The synchronous fallback publishes withdrawals before the
+            // teardown hook runs, so count from the fire, not from detach.
+            self.counting_withdrawals.store(true, Ordering::Relaxed);
+        }
+        let hook = self.gr_expiry_hook.lock().unwrap().take();
+        let Some(GrExpiryHook { update, fired }) = hook else {
+            return;
+        };
+        let queued = self.now_ns();
+        let sent = update();
+        let mut state = self.observations.lock().unwrap();
+        if sent {
+            state.update_queued_ns = Some(queued);
+        } else {
+            state.gr_expiry_update_failed = true;
+        }
+        drop(state);
+        // Wake the driver after the enqueue and before any detach in this poll.
+        let _ = fired.send(());
     }
 
     pub(super) fn source_detaching(&self, peer: PeerId) {
@@ -375,5 +494,75 @@ mod tests {
         let state = probe.snapshot();
         assert_eq!(state.published_withdrawals, 6);
         assert_eq!(state.last_withdraw_published_ns, None);
+    }
+
+    #[test]
+    fn gr_expiry_counts_withdrawals_only_from_the_timer_fire() {
+        let address = Ipv4Addr::new(192, 0, 2, 1);
+        let peer = peer_v4(address);
+        let prefix = Prefix::V4(Ipv4Prefix::new(address, 32));
+        let probe = SourceDepartureProbe::new(peer, prefix, peer, vec![peer], false, 2);
+        let _fire = probe.install_gr_expiry_update(|| true);
+        probe.arm();
+        // Stale marking and the restart-time wait publish no withdrawal; a
+        // withdrawal seen before the fire is not part of the expiry window.
+        probe.withdrawals_published(1);
+        assert_eq!(probe.snapshot().published_withdrawals, 0);
+        assert_eq!(probe.snapshot().expiry_fired_ns, None);
+        probe.gr_expiry_fired();
+        let fired = probe.snapshot().expiry_fired_ns.unwrap();
+        probe.gr_expiry_fired();
+        assert_eq!(probe.snapshot().expiry_fired_ns, Some(fired));
+        probe.withdrawals_published(2);
+        let state = probe.snapshot();
+        assert_eq!(state.published_withdrawals, 2);
+        assert!(state.last_withdraw_published_ns.is_some());
+    }
+
+    #[test]
+    fn gr_expiry_hook_enqueues_the_update_inside_the_fire() {
+        let address = Ipv4Addr::new(192, 0, 2, 1);
+        let peer = peer_v4(address);
+        let prefix = Prefix::V4(Ipv4Prefix::new(address, 32));
+        let probe = SourceDepartureProbe::new(peer, prefix, peer, vec![], false, 0);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let mut fired = probe.install_gr_expiry_update(move || tx.try_send(7).is_ok());
+        probe.arm();
+        probe.gr_expiry_fired();
+        let state = probe.snapshot();
+        assert!(state.expiry_fired_ns.is_some());
+        assert!(state.expiry_fired_ns.unwrap() <= state.update_queued_ns.unwrap());
+        assert!(!state.gr_expiry_update_failed);
+        assert_eq!(rx.try_recv().unwrap(), 7);
+        // The one-shot hook and its wakeup are consumed exactly once.
+        assert!(fired.try_recv().is_ok());
+        probe.gr_expiry_fired();
+        assert!(fired.try_recv().is_err());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn gr_expiry_hook_fails_closed_when_the_update_cannot_be_enqueued() {
+        let address = Ipv4Addr::new(192, 0, 2, 1);
+        let peer = peer_v4(address);
+        let prefix = Prefix::V4(Ipv4Prefix::new(address, 32));
+        let probe = SourceDepartureProbe::new(peer, prefix, peer, vec![], false, 0);
+        let mut fired = probe.install_gr_expiry_update(|| false);
+        probe.arm();
+        probe.gr_expiry_fired();
+        assert!(probe.snapshot().gr_expiry_update_failed);
+        assert!(fired.try_recv().is_ok());
+    }
+
+    #[test]
+    fn gr_expiry_poll_window_opens_at_fire_and_closes_at_completion() {
+        // Before the fire, including the stale-marking poll.
+        assert!(!poll_in_gr_expiry_window(10, 20, 30, None));
+        // The poll containing the fire, which may have started before it.
+        assert!(poll_in_gr_expiry_window(25, 40, 30, None));
+        // The poll that publishes the final expected withdrawal.
+        assert!(poll_in_gr_expiry_window(40, 60, 30, Some(50)));
+        // A later cleanup poll that starts after completion.
+        assert!(!poll_in_gr_expiry_window(60, 70, 30, Some(50)));
     }
 }

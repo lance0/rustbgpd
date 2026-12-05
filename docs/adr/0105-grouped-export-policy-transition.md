@@ -701,6 +701,66 @@ holds whole members up to one route slice of work, but the total remains
 O(rs-control members × announce-to-none keys). The authoritative batch still
 refuses a tagged cohort.
 
+**Amended:** 2026-12-04 — once the inventory is sealed, unrelated unicast
+UPDATEs no longer wait for the whole transition. The seam after each poll
+that continues, in the rule-variants, probe, validate and commit phases,
+runs in an actor turn of its own. It admits the primary FIFO head when the
+distribution window would take it (a unicast-only route batch) and finishes
+it with whatever already-queued UPDATEs that window coalesces, so UPDATEs
+queued together still share one pass. Loc-RIB, reads and every receiver
+outside the transition's source and destination groups get the change at
+that seam. So does every group table outside the pair, including one with
+no members, such as a founder's published table that waits for a replay
+slot. The pair's group tables, member state and wire stay at the sealed
+inventory: the pass skips their members and tables, and the admitted keys
+go into a log the transition owes the pair. The pair's members get one ingest
+pass over those keys after the last member's commit envelopes and before
+the reply. On fallback, the old group, a maintained destination's own
+members and a kept destination with no members get it during cleanup,
+before the reply. The terminal commit poll and the fallback cleanup
+therefore carry up to 1,024 owed keys to every member of the pair, work
+that used to run in the first turn after the reply. So every member of the
+two groups sees the order it saw before: its commit envelopes, then the
+UPDATEs. Members that are not targeted reach the commit with no new
+dirty, forced or owed state, and the inventory, probes, permits and denial
+history need no recheck.
+
+Any other head is a barrier and holds the seam until the transition ends,
+together with everything behind it: a session end, `PeerUp`, a route
+refresh, End-of-RIB, another policy command and a prefix-limit change. The
+owed log holds at most 1,024 affected prefixes, the window's own
+affected-prefix bound. A head that does not fit closes intake for the rest
+of the transition and counts once as
+`bgp_rib_paced_fallback_total{job="clean_transition",cause="scan_repair_limit"}`;
+the transition continues, and nothing is repaired per member. Intake also
+stays closed while a conditional advertisement is defined, `FlowSpec`
+validation is enabled, a selection deferral may hold, or a member of either
+group already has dirty or exact-export-refusal state or an outbound
+prefix limit. The first three are the overtake lane's own closures; its
+outbound-prefix-limit closure is narrowed to the pair, because outside
+receivers get one pass per seam window in arrival order while the pair's
+owed pass merges every seam's keys, and a capped member could then admit a
+later prefix in place of an earlier one. The owed-log bound counts the
+head's route rows, not the distinct prefixes it adds, since a queued head
+may still be undecoded wire; a head that repeats owed keys can therefore
+close intake early. Outside receivers then get the rest after the reply,
+possibly as an announcement and a later withdrawal rather than one
+coalesced envelope, but each ends with the same advertised set. The helper-stale flush
+after a seam pass covers only its receivers. One debug line per sealed
+transition reports the seams that admitted, the owed keys at delivery, and
+the last refusal: barrier, guard or overflow.
+
+This supersedes, for sealed seams, Section 1's "route mutations and batches
+... remain queued until commit" and Section 3's "the actor fence admits only
+the read-only readiness lane between batches". The pre-commit read seam
+above now observes admitted UPDATEs in Loc-RIB and outside receivers.
+Limits: the two groups still get UPDATEs at commit. When the admitted
+UPDATEs would have filled more than one window behind the fence, the pair
+gets them as one pass, not one envelope per window; the content each member
+ends with is the same. An outside receiver gets UPDATEs admitted at
+different seams in separate envelopes, as it would with no transition
+pending.
+
 ## Context
 
 A live policy reload can move hundreds of route-reflector or route-server

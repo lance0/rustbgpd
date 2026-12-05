@@ -4731,7 +4731,7 @@ async fn clean_policy_transition_fence_returns_exhausted_fleet_rows_without_new_
     let budget = crate::ingest_budget::IngestBudget::new();
     for block in 0..2_u32 {
         let mut update = routes(vec![], fleet_withdrawals(block, per_message)).metered(&budget);
-        let rows = fleet.rows_needed(&update, usize::MAX);
+        let rows = fleet.rows_needed(&update);
         assert!(fleet.admit_or_queue(&mut update, rows).is_none());
         tx.send(update).await.unwrap();
     }
@@ -18415,6 +18415,7 @@ fn batched_authoritative_pcb_cohort_commits_in_one_shared_transition() {
             reply,
         });
     assert_eq!(response.try_recv().unwrap(), Ok(vec![]));
+    super::assert_paced_fallbacks(&fleet.manager.metrics, &[]);
 
     // One batch, every member on the shared transition, no fallback —
     // and ZERO distribution passes: the wire delta was derived and
@@ -19249,6 +19250,10 @@ fn batched_authoritative_occupied_dataset_transition_keeps_fallback() {
                 .batched_authoritative_fallback_members
                 - fallback_before,
             3
+        );
+        assert_eq!(
+            authoritative_cohort::refusal_count(&fleet.manager, "ineligible_shape"),
+            1.0
         );
         assert!(
             fleet.receivers[3].try_recv().map(delivered).is_err(),
@@ -21920,8 +21925,10 @@ async fn discarding_a_paced_preparation_retires_its_hold_withdrawals() {
     assert!(manager.first_group_slot_available());
 }
 
+mod authoritative_cohort;
 mod cancelled_prestage;
 mod clean_destination_discovery;
+mod cohort_caller_refusals;
 mod cohort_mover_retry;
 mod commit_source_retirement;
 mod competing_policy_destination;

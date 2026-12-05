@@ -3,6 +3,7 @@
 //! and a read of the witness session's output before the next poll.
 use super::*;
 use receiver::Witness;
+use rustbgpd_rib::ingest_budget::FLEET_FREE_ENVELOPES;
 use rustbgpd_rib::{RibManager, RouteEventType};
 use sources::{Sources, prefix};
 use std::collections::BTreeSet;
@@ -96,12 +97,20 @@ async fn finish_registration(
 }
 
 async fn run_cell(rows: u8) -> usize {
-    tokio::time::timeout(Duration::from_secs(30), measure(rows))
+    run_probes(rows, 1).await
+}
+
+/// Measure with the quiet source sending `probes` one-row changes in all.
+/// After the first, it sends the next while its previous change is still
+/// unfinished and the fleet lacks a paid envelope's units, as a source
+/// sending every 20 ms does while busy sources keep the fleet saturated.
+async fn run_probes(rows: u8, probes: u8) -> usize {
+    tokio::time::timeout(Duration::from_secs(30), measure(rows, probes))
         .await
         .expect("wire witness or session registration did not settle")
 }
 
-async fn measure(rows: u8) -> usize {
+async fn measure(rows: u8, probes: u8) -> usize {
     // Channel capacity is deliberately not the admission bound in either cell.
     let (tx, rx) = mpsc::channel(4096);
     let (queries, query_rx) = mpsc::channel(8);
@@ -133,7 +142,7 @@ async fn measure(rows: u8) -> usize {
         "each busy source must have an admitted update"
     );
     let free_at_admission = fleet.available().unwrap();
-    sources.offer_quiet();
+    sources.offer_quiet(0);
     assert_eq!(
         tx.max_capacity() - tx.capacity(),
         rank + 1,
@@ -143,14 +152,23 @@ async fn measure(rows: u8) -> usize {
     let quiet = prefix(BUSY + 1, 0);
     let expected: BTreeSet<_> = (1..=BUSY)
         .flat_map(|source| (0..rows).map(move |row| prefix(source, row)))
-        .chain([quiet])
+        .chain((0..probes).map(|row| prefix(BUSY + 1, row)))
         .collect();
+    let (mut sent, mut overlapped) = (1, 0);
     let mut installed = BTreeSet::new();
     let mut older_applied = 0;
     let mut install_poll = None;
     let mut witness_poll = None;
     for poll in 1.. {
         assert!(poll < 4096, "sources did not drain; {installed:?}");
+        if sent < probes
+            && sources.quiet_unfinished() <= 1
+            && fleet.available().unwrap() < FLEET_BYPASS_ROWS
+        {
+            overlapped += usize::from(sources.quiet_unfinished() > 0);
+            sources.offer_quiet(sent);
+            sent += 1;
+        }
         poll_once(actor.as_mut()).await;
         for event in std::iter::from_fn(|| next_install(&mut events)) {
             assert!(expected.contains(&event) && installed.insert(event));
@@ -169,11 +187,21 @@ async fn measure(rows: u8) -> usize {
             break;
         }
     }
+    // Most later probes, not all: two can finish in one poll.
+    let later = usize::from(sent) - 1;
+    assert!(
+        later == 0 || 2 * overlapped > later,
+        "{overlapped} of {later} later probes were sent while the previous one was unfinished"
+    );
+    assert_eq!(
+        sent, probes,
+        "every probe was sent while the fleet was saturated"
+    );
     assert_eq!(fleet.available(), Some(FLEET));
     let (install, wire) = (install_poll.unwrap(), witness_poll.unwrap());
     let changed = installed.len();
     eprintln!(
-        "distinct_best_changes={changed} busy_sources={BUSY} offered_per_source={rows} rank={rank} older_by_source={older_by_source:?} older_applied={older_applied} install_poll={install} witness_poll={wire} free_fleet_units_at_admission={free_at_admission}"
+        "distinct_best_changes={changed} busy_sources={BUSY} offered_per_source={rows} rank={rank} older_by_source={older_by_source:?} older_applied={older_applied} install_poll={install} witness_poll={wire} free_fleet_units_at_admission={free_at_admission} probes={sent} overlapped={overlapped}"
     );
     rank
 }
@@ -188,19 +216,25 @@ async fn distinct_rows_reach_loc_rib_and_wire_and_return_their_credits() {
 async fn assert_bounded_rank(rows: u8) {
     let rank = run_cell(rows).await;
     assert!(
-        rank <= usize::from(BUSY) + 4,
-        "{rows} rows/source: quiet rank {rank} exceeds 8 sources + 4 bulk envelopes"
+        rank <= FLEET_FREE_ENVELOPES * usize::from(BUSY) + FLEET / FLEET_BYPASS_ROWS,
+        "{rows} rows/source: quiet rank {rank} exceeds 8 sources x 2 free + 4 paid envelopes"
     );
 }
 
 #[tokio::test]
-#[ignore = "requires envelope admission shaping; main bounds rows, not envelopes"]
 async fn quiet_rank_after_eight_rows_per_source() {
     assert_bounded_rank(8).await;
 }
 
 #[tokio::test]
-#[ignore = "requires envelope admission shaping; main bounds rows, not envelopes"]
 async fn quiet_rank_after_thirty_two_rows_per_source() {
     assert_bounded_rank(32).await;
+}
+
+/// A one-row source whose previous change is still queued keeps a free
+/// envelope while busy sources hold every fleet unit: its session is never
+/// held, so it never stops reading its socket.
+#[tokio::test]
+async fn a_quiet_source_is_never_held_while_its_last_change_is_queued() {
+    run_probes(32, 6).await;
 }

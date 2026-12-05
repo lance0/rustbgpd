@@ -55,6 +55,25 @@ class SourceDepartureTests(unittest.TestCase):
         self.assertEqual(runner.witness(late, self.spec)[0], "FAIL")
         self.assertEqual(runner.witness(self.row, dict(self.spec, arm="parent"))[0], "FAIL")
 
+    def test_gr_wait_starts_at_expiry_and_does_not_require_early_admission(self):
+        spec = dict(self.spec, mode="gr-expiry")
+        row = dict(self.row, mode="gr-expiry", expiry_fired_ns=4, convergence_ns=20,
+                   rib_last_withdrawal_ns=14, update_applied_before_departure_complete=False)
+        self.assertEqual(runner.witness(row, spec)[0], "PASS")
+        for mutation in (
+            {"expiry_fired_ns": None},
+            {"expiry_fired_ns": 3},  # GR submission is not expiry.
+            {"expiry_fired_ns": 6},  # Probe was enqueued before expiry.
+            {"convergence_ns": 21},  # Includes stale retention.
+        ):
+            with self.subTest(mutation=mutation), self.assertRaises(runner.InvalidReceipt):
+                runner.witness({**row, **mutation}, spec)
+
+    def test_gr_large_matches_departure_large_and_smoke_crosses_a_page(self):
+        self.assertEqual(runner.dimensions("large", runner.GR_EXPIRY), (700, 400_000))
+        self.assertEqual(runner.dimensions("large", runner.GR_EXPIRY), runner.SHAPES["large"])
+        self.assertEqual(runner.dimensions("smoke", runner.GR_EXPIRY), (8, 2_048))
+
     def test_receiver_can_decode_while_actor_is_preempted_after_its_send(self):
         received_early = dict(self.row, receiver_last_withdrawal_ns=19, receiver_last_probe_ns=24)
         self.assertEqual(runner.witness(received_early, self.spec)[0], "PASS")
@@ -207,6 +226,12 @@ class SourceDepartureTests(unittest.TestCase):
         estimate = runner.projected_budget(path, "abc", "candidate")
         self.assertEqual(estimate["standard_peak_bytes"], 28_000)
         self.assertEqual(estimate["bytes"], 1_765_766)
+        with self.assertRaises(runner.InvalidReceipt):
+            runner.projected_budget(path, "abc", "candidate", "gr-expiry")
+        ref["trials"].append({"mode": "gr-expiry", "verdict": "PASS", "cgroup_peak_bytes": 55_500})
+        path.write_text(json.dumps(ref))
+        self.assertEqual(runner.projected_budget(path, "abc", "candidate", "gr-expiry")["bytes"],
+                         3_500_000)
         with self.assertRaises(runner.InvalidReceipt):
             runner.projected_budget(path, "changed", "candidate")
         ref["trials"][0]["verdict"] = "INVALID"

@@ -388,7 +388,7 @@ async fn run(scenario: Scenario, order: Order, two_paths: bool) -> (Vec<String>,
         let others = fleet.acquire(64).await.unwrap();
         (fleet, Some(others))
     };
-    receiver.session.set_fleet_ingest(fleet);
+    let _free = paid_fleet_ingest(&mut receiver.session, fleet);
     let session = &mut receiver.session;
     let peer = session.rib_peer();
     let session_id = session.session_identity.id;
@@ -461,6 +461,17 @@ async fn run(scenario: Scenario, order: Order, two_paths: bool) -> (Vec<String>,
     drop(rib_tx);
     actor.abort();
     (before, after)
+}
+
+/// Share `fleet` and take the epoch's free small envelopes, so a split
+/// message's short tail chunk pays and waits like the rest.
+fn paid_fleet_ingest(
+    session: &mut PeerSession,
+    fleet: FleetIngest,
+) -> [rustbgpd_rib::ingest_budget::IngestPermit; 2] {
+    session.set_fleet_ingest(fleet);
+    let budget = session.ingest_budget.as_ref().unwrap();
+    [budget.charge(1), budget.charge(1)]
 }
 
 /// The session's held message: the fillers, then its own path for `prefix`,

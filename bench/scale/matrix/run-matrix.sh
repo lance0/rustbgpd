@@ -799,7 +799,12 @@ run_cell() {
     if [ "${RELOADSTALL_PACING_WINDOWS:-0}" = 1 ] || [[ -v RELOADSTALL_CHANGED_ROW ]]; then
         settlement_env+=("RELOADSTALL_DAEMON_LOG=$cdir/daemon.log")
     fi
-    env "${settlement_env[@]}" "$HARNESS" "${hargs[@]}" >"$cdir/reloadstall.log" 2>&1 &
+    # Harness only (the daemon keeps its own allocator settings): jemalloc purges
+    # dirty pages inline on whichever runtime worker allocates, and a purge of
+    # the post-convergence heap delayed churn writes enough to trip the
+    # control-window churn-gap check. The harness is outside the memory scope.
+    env "${settlement_env[@]}" _RJEM_MALLOC_CONF=dirty_decay_ms:-1,muzzy_decay_ms:-1 \
+        "$HARNESS" "${hargs[@]}" >"$cdir/reloadstall.log" 2>&1 &
     local hpid=$!
     local rc=""
     while kill -0 "$hpid" 2>/dev/null; do

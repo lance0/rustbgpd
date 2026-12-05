@@ -1,34 +1,38 @@
 //! The wire order each receiver sees when UPDATEs arrive while a clean
 //! shared export-policy transition is pending.
 //!
-//! Today the run loop receives nothing from the primary channel while the
-//! transition is pending: between polls only the readiness lane and a
-//! bounded query budget get in. An UPDATE queued in any phase is therefore
-//! received after the terminal commit, or after the fallback handoff and
-//! ahead of the peer manager's authoritative apply. These tests drive the
-//! transition one poll at a time, as the run loop does, queue the UPDATEs
-//! on the manager's real primary channel, and then receive them through
+//! Once the transition's inventory is sealed (the rule-variants, probe,
+//! validate and commit phases), the seam after each poll that continues
+//! admits the primary FIFO head when it is a unicast route batch that fits
+//! the owed log (`admit_clean_transition_seam`). Its distribution window
+//! reaches Loc-RIB and every receiver outside the transition's two groups
+//! at once. The pair's members get one pass over the owed keys: when the
+//! transition commits, after their commit envelopes, or before the reply
+//! when it falls back. Any other head is a barrier: it and everything
+//! behind it wait out the transition.
+//!
+//! These tests drive the transition one poll at a time, as the run loop
+//! does, queue the UPDATEs on the manager's real primary channel, run the
+//! seam between polls, and receive what is left after the reply through
 //! the run loop's synchronous intake (receive, route chunks, and the
-//! distribution window's lookahead), pinning each receiver's sequence.
+//! distribution window's lookahead), pinning each receiver's sequence. The
+//! control runs skip the seams, the order before seam admission: everything
+//! waits out the transition.
 //!
 //! The distribution window coalesces UPDATEs already queued behind one
 //! another: a change and the withdrawal of the same key, queued together,
 //! distribute in one pass, so the change never reaches the wire. Apart,
 //! with the withdrawal arriving after the change's window has settled,
-//! each goes out in its own envelope. Both orders are pinned.
+//! each goes out in its own envelope. Both orders are pinned, with and
+//! without seams.
 //!
-//! What a later change may alter. Deferred pair delivery admits these
-//! UPDATEs mid-transition, in place of the queue wait here. It may change
-//! only the receiver outside both transition groups: that receiver may get
-//! the same envelopes earlier, marked `pending:`, with the same content and
-//! order. Every other receiver must keep its pinned sequence exactly: the
-//! mover already sent, the movers still pending, the sender, the member
-//! without control, and the old group's member outside the cohort. A cohort
-//! member gets the UPDATE when the transition commits, or before the reply
-//! when it falls back, never while it is pending. Seam admission must keep
-//! the same coalescing for those receivers: UPDATEs that would share one
-//! window behind the fence must reach them as one pass, or their wire
-//! gains the intermediate announcement.
+//! What seam admission changes: only the receiver outside both transition
+//! groups, which gets the same envelopes earlier, marked `pending:`, with
+//! the same content and order. Every other receiver keeps its control
+//! sequence exactly: the mover already sent, the movers still pending, the
+//! sender, the member without control, and the old group's member outside
+//! the cohort. UPDATEs queued together share one window at the seam too, so
+//! no receiver gains the intermediate announcement.
 use super::rs_control_reload::{Tags, control, large};
 use super::*;
 use crate::manager::distribution::CleanPolicyTransitionAdvance;
@@ -246,18 +250,178 @@ struct Run {
     wires: Vec<Wire>,
     /// Receivers holding envelopes when the commit seam enqueued.
     sent_before_seam: Vec<usize>,
+    /// Transition polls from the enqueue until the outside receiver held an
+    /// envelope; `None` when it got none before the reply.
+    polls_to_outside: Option<usize>,
+    /// Whether Loc-RIB held the added key right after the enqueue's seam.
+    installed_at_seam: bool,
+    /// Each receiver's envelope count when the reply was sent.
+    at_reply: Vec<usize>,
+    /// Queued primary messages when the reply was sent.
+    backlog: usize,
+    /// The owed log's prefixes and closure before the last poll.
+    owed: (usize, bool),
+    metrics: BgpMetrics,
+    /// With [`Extra::memberless`], whether its table holds each of the
+    /// sender's three keys at the end.
+    memberless: Vec<bool>,
+    /// Whether the old group's table was still in `group_ribs` at the end.
+    source_kept: bool,
+}
+
+/// Optional variations of [`run`].
+#[derive(Default)]
+struct Extra {
+    /// Applied at the enqueue, once the inventory is sealed, to a pending
+    /// mover.
+    guard: Option<Guard>,
+    /// The cohort is every member of the old group, so at commit the old
+    /// group's table leaves `group_ribs`.
+    whole_group: bool,
+    /// Before the transition, publish a memberless copy of the outside
+    /// group's table under [`MEMBERLESS`], as a founder that waits for a
+    /// replay slot leaves its published table.
+    memberless: bool,
+    /// Applied to a pending mover just before each seam, and undone just
+    /// after it, for a guard whose state the commit must not see.
+    around_seam: Option<(Guard, Guard)>,
+    /// More UPDATEs, queued at a later seam than the first ones. With
+    /// `fallback`, the ownership budget runs out at this enqueue instead.
+    second: Option<(Seam, Vec<RibUpdate>)>,
+}
+
+/// A state change that keeps seam intake closed, applied to a pending mover.
+type Guard = fn(&mut RibManager, PeerId);
+
+/// Give `peer` an outbound prefix limit entry, as a configured limit does.
+fn limit_outbound(manager: &mut RibManager, peer: PeerId) {
+    manager.outbound_prefix_limits.insert(
+        peer,
+        crate::manager::outbound_prefix_limits::OutboundPrefixLimits::default(),
+    );
+}
+
+/// Undo [`limit_outbound`].
+fn unlimit_outbound(manager: &mut RibManager, peer: PeerId) {
+    manager.outbound_prefix_limits.remove(&peer);
+}
+
+/// The memberless table's group id, far above any the fixture allocates.
+const MEMBERLESS: usize = 1 << 20;
+
+/// A barrier: a primary message seam admission never takes, for an
+/// unregistered peer so that applying it after the transition changes no
+/// receiver's wire.
+#[derive(Clone, Copy, Debug)]
+enum Barrier {
+    Departure,
+    Flap,
+    Refresh,
+    SecondReload,
+    PrefixLimit,
+    EndOfRib,
+}
+
+impl Barrier {
+    const ALL: [Self; 6] = [
+        Self::Departure,
+        Self::Flap,
+        Self::Refresh,
+        Self::SecondReload,
+        Self::PrefixLimit,
+        Self::EndOfRib,
+    ];
+
+    fn message(self) -> RibUpdate {
+        let peer = crate::test_support::peer_v4(Ipv4Addr::new(203, 0, 113, 9));
+        match self {
+            Self::Departure => RibUpdate::PeerDown {
+                peer,
+                session_id: 1,
+            },
+            Self::Flap => super::super::lifecycle::test_peer_up(peer, 1, mpsc::channel(64).0),
+            Self::Refresh => RibUpdate::RouteRefreshRequest {
+                peer,
+                session_id: 1,
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+                queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            },
+            Self::SecondReload => RibUpdate::ReplacePeerExportPolicies {
+                preparation: None,
+                replacements: vec![PeerExportPolicyReplacement {
+                    original_registration: None,
+                    peer,
+                    export_policy: None,
+                }],
+                reply: oneshot::channel().0,
+            },
+            Self::PrefixLimit => RibUpdate::ApplyOutboundPrefixLimits {
+                txn: 1,
+                activate: false,
+                reply: oneshot::channel().0,
+            },
+            Self::EndOfRib => RibUpdate::EndOfRib {
+                peer,
+                session_id: 1,
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+            },
+        }
+    }
+}
+
+/// The one paced fallback of every run here: with no prestaged inventory,
+/// the transition walks the destination table itself.
+const INVENTORY_WALK: (&str, &str, f64) = ("policy_inventory", "inventory_missing", 1.0);
+
+/// `count` routes from the external source in its own prefix block: with
+/// the held change's three keys, one more than the owed log takes.
+fn wide(count: usize) -> RibUpdate {
+    routes_from(external(), 0, 20, count)
 }
 
 /// Reload the cohort's export policy from OLD to NEW through the clean
-/// transition, queueing [`held_updates`] on the primary channel at `seam`.
+/// transition, queueing `queue` on the primary channel at `seam`; with
+/// [`Arrival::Apart`] its last message arrives only after the reply. With
+/// `admit` the run loop's seam runs ahead of every poll after the first.
 /// With `fallback` the transition then exceeds its pre-commit ownership
 /// budget and hands the cohort to the peer manager's authoritative apply
 /// and paced walk.
+async fn run(
+    size: usize,
+    seam: Seam,
+    fallback: bool,
+    arrival: Arrival,
+    admit: bool,
+    queue: Vec<RibUpdate>,
+) -> Run {
+    Box::pin(run_with(
+        size,
+        seam,
+        fallback,
+        arrival,
+        admit,
+        queue,
+        Extra::default(),
+    ))
+    .await
+}
+
+/// [`run`] with [`Extra`] variations.
 #[expect(
     clippy::too_many_lines,
-    reason = "one fixture drives setup, the transition's polls, primary intake and the fallback walk in run-loop order"
+    reason = "one fixture drives setup, the transition's polls and seams, primary intake and the fallback walk in run-loop order"
 )]
-async fn run(size: usize, seam: Seam, fallback: bool, arrival: Arrival) -> Run {
+async fn run_with(
+    size: usize,
+    seam: Seam,
+    fallback: bool,
+    arrival: Arrival,
+    admit: bool,
+    queue: Vec<RibUpdate>,
+    extra: Extra,
+) -> Run {
     let (tx, mut manager) = manager();
     manager.paced_elapsed_for_test = Some(Duration::ZERO);
     let old = super::super::update_groups::community_chain(OLD);
@@ -319,8 +483,17 @@ async fn run(size: usize, seam: Seam, fallback: bool, arrival: Arrival) -> Run {
         "size {size}: one old group and one outside group: {groups:?}"
     );
 
+    if extra.memberless {
+        manager.ensure_group_table(MEMBERLESS, member(outside(size)));
+    }
+    let source = groups[0].expect("checked above");
     manager.flush_poll_budget = Duration::ZERO;
-    let cohort: Vec<PeerId> = (0..=control_off(size)).map(member).collect();
+    let last = if extra.whole_group {
+        non_mover(size)
+    } else {
+        control_off(size)
+    };
+    let cohort: Vec<PeerId> = (0..=last).map(member).collect();
     let replacements = |peers: &[PeerId]| {
         peers
             .iter()
@@ -337,44 +510,94 @@ async fn run(size: usize, seam: Seam, fallback: bool, arrival: Arrival) -> Run {
         replacements: replacements(&cohort),
         reply,
     });
-    // The run loop receives nothing from the primary channel while the
-    // transition is pending; the UPDATEs wait there.
-    let mut queued = 0;
+    let mut queue = Some(queue);
+    let mut second = extra.second;
     let mut late = None;
     let mut phases = Vec::new();
     let mut commit_polls = 0;
     let mut sent_before_seam = Vec::new();
     let mut fallback_cause = None;
-    while let Some(pending) = manager.pending_clean_policy_transition.take() {
-        let phase = pending.phase_name();
+    let mut polls_since_enqueue = None;
+    let mut polls_to_outside = None;
+    let mut installed_at_seam = false;
+    let mut at_reply = Vec::new();
+    let mut owed = (0, false);
+    let added = Prefix::V4(prefix(SENT, 2));
+    while let Some(phase) = manager
+        .pending_clean_policy_transition
+        .as_ref()
+        .map(crate::manager::distribution::PendingCleanPolicyTransition::phase_name)
+    {
         if phases.last() != Some(&phase) {
             phases.push(phase);
         }
-        let at_seam = match seam {
+        let at = |seam: Seam| match seam {
             Seam::Variants => phase == "variants",
             Seam::Probe => phase == "probe",
             Seam::Commit => phase == "commit" && commit_polls == 1,
         };
-        if at_seam && queued == 0 {
-            for update in held_updates() {
-                if arrival == Arrival::Apart && queued == 1 {
-                    late = Some(update);
-                } else {
-                    tx.try_send(update).expect("the primary channel has room");
-                    queued += 1;
-                }
+        let enqueue = at(seam) && queue.is_some();
+        let enqueue_second =
+            !enqueue && queue.is_none() && second.as_ref().is_some_and(|(seam, _)| at(*seam));
+        let advance = fallback
+            && if second.is_some() {
+                enqueue_second
+            } else {
+                enqueue
+            };
+        if enqueue {
+            let mut queue = queue.take().expect("checked above");
+            if arrival == Arrival::Apart {
+                late = queue.pop();
+            }
+            for update in queue {
+                tx.try_send(update).expect("the primary channel has room");
             }
             sent_before_seam = (0..wires.len())
                 .filter(|&index| !wires[index].sequence.is_empty())
                 .collect();
-            if fallback {
-                tokio::time::advance(
-                    super::super::super::MAX_PRECOMMIT_POLICY_TRANSITION_OWNERSHIP,
-                )
-                .await;
+            polls_since_enqueue = Some(0);
+            if let Some(guard) = extra.guard {
+                guard(&mut manager, member(2));
             }
         }
+        if enqueue_second {
+            let (_, updates) = second.take().expect("checked above");
+            for update in updates {
+                tx.try_send(update).expect("the primary channel has room");
+            }
+        }
+        // The seam after the previous poll: a no-op before the inventory
+        // is sealed.
+        if admit {
+            if let Some((set, _)) = extra.around_seam {
+                set(&mut manager, member(2));
+            }
+            manager.admit_clean_transition_seam();
+            if let Some((_, clear)) = extra.around_seam {
+                clear(&mut manager, member(2));
+            }
+            record_all(&mut wires, &mut receivers, true);
+        }
+        if enqueue {
+            installed_at_seam = manager.loc_rib.get(&added).is_some();
+        }
+        if advance {
+            tokio::time::advance(super::super::super::MAX_PRECOMMIT_POLICY_TRANSITION_OWNERSHIP)
+                .await;
+        }
+        if polls_to_outside.is_none() && !wires[outside(size)].sequence.is_empty() {
+            polls_to_outside = polls_since_enqueue;
+        }
+        let pending = manager
+            .pending_clean_policy_transition
+            .take()
+            .expect("checked above");
+        owed = pending.owed_pair_keys();
         commit_polls += usize::from(phase == "commit");
+        if let Some(polls) = &mut polls_since_enqueue {
+            *polls += 1;
+        }
         let still_pending = match manager.advance_clean_policy_transition(pending) {
             CleanPolicyTransitionAdvance::Continue(next) => {
                 manager.pending_clean_policy_transition = Some(next);
@@ -384,6 +607,8 @@ async fn run(size: usize, seam: Seam, fallback: bool, arrival: Arrival) -> Run {
                 manager.with_replacement_readiness_age(done.elapsed(), |manager| {
                     done.retire_inputs(manager);
                 });
+                record_all(&mut wires, &mut receivers, false);
+                at_reply = wires.iter().map(|wire| wire.sequence.len()).collect();
                 if let Some(reply) = done.take_reply() {
                     let _ = reply.send(Ok(ExportPolicyCohortOutcome::Committed));
                 }
@@ -394,6 +619,8 @@ async fn run(size: usize, seam: Seam, fallback: bool, arrival: Arrival) -> Run {
                 failed
                     .discard_uncommitted_transition(&mut manager)
                     .expect("fallback cleanup succeeds");
+                record_all(&mut wires, &mut receivers, false);
+                at_reply = wires.iter().map(|wire| wire.sequence.len()).collect();
                 if let Some(reply) = failed.take_reply() {
                     let _ = reply.send(Ok(
                         ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
@@ -405,14 +632,10 @@ async fn run(size: usize, seam: Seam, fallback: bool, arrival: Arrival) -> Run {
         record_all(&mut wires, &mut receivers, still_pending);
     }
     assert!(
-        phases.contains(&"variants") && queued > 0,
+        phases.contains(&"variants") && queue.is_none() && second.is_none(),
         "size {size} {seam:?}: the UPDATEs were enqueued; phases {phases:?}"
     );
-    assert_eq!(
-        manager.primary_backlog(),
-        queued,
-        "size {size} {seam:?}: the UPDATEs waited out the transition"
-    );
+    let backlog = manager.primary_backlog();
     let outcome = response.try_recv().unwrap().unwrap();
     // The fence lifts: the run loop's primary intake receives the queued
     // UPDATEs ahead of anything the peer manager sends after the reply.
@@ -446,12 +669,34 @@ async fn run(size: usize, seam: Seam, fallback: bool, arrival: Arrival) -> Run {
         manager.dirty_peers.is_empty(),
         "size {size}: members left dirty"
     );
+    let memberless = manager
+        .group_ribs
+        .get(&MEMBERLESS)
+        .map(|group| {
+            (0..3)
+                .map(|index| {
+                    group
+                        .table
+                        .get(&Prefix::V4(prefix(SENT, index)), 0)
+                        .is_some()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     Run {
+        source_kept: manager.group_ribs.contains_key(&source),
+        memberless,
         outcome,
         fallback: fallback_cause,
         phases,
         wires,
         sent_before_seam,
+        polls_to_outside,
+        installed_at_seam,
+        at_reply,
+        backlog,
+        owed,
+        metrics: manager.metrics.clone(),
     }
 }
 
@@ -647,9 +892,14 @@ impl Role {
         vec![row.to_string()]
     }
 
-    /// The receiver's whole pinned sequence for one run shape.
-    fn sequence(self, arrival: Arrival, fell_back: bool) -> Vec<String> {
-        let held = self.held(arrival, self.chain(fell_back));
+    /// The receiver's whole pinned sequence for one run shape. With
+    /// `admitted` seams, the outside receiver's first held envelope goes out
+    /// while the transition is pending; nothing else changes.
+    fn sequence(self, arrival: Arrival, fell_back: bool, admitted: bool) -> Vec<String> {
+        let mut held = self.held(arrival, self.chain(fell_back));
+        if admitted && matches!(self, Self::Outside) {
+            held[0] = format!("pending: {}", held[0]);
+        }
         if fell_back {
             [held, self.walk()].concat()
         } else {
@@ -677,8 +927,16 @@ fn unmark_commits(role: Role, fell_back: bool, sequence: &[String]) -> Vec<Strin
 }
 
 /// Every pinned receiver's sequence, and every receiver's sequence equal
-/// across the runs.
-fn assert_sequences(size: usize, arrival: Arrival, fell_back: bool, runs: &[(Seam, Run)]) {
+/// across the runs. With `admitted` seams, each receiver also already held,
+/// when the reply was sent, everything up to and including its first held
+/// envelope: the owed keys reach the pair before the reply.
+fn assert_sequences(
+    size: usize,
+    arrival: Arrival,
+    fell_back: bool,
+    admitted: bool,
+    runs: &[(Seam, Run)],
+) {
     let (_, first) = &runs[0];
     for (seam, run) in runs {
         for (index, wire) in run.wires.iter().enumerate() {
@@ -688,22 +946,66 @@ fn assert_sequences(size: usize, arrival: Arrival, fell_back: bool, runs: &[(Sea
             );
         }
         for role in ROLES {
+            let expected = role.sequence(arrival, fell_back, admitted);
+            let index = role.index(size);
             assert_eq!(
-                unmark_commits(role, fell_back, &run.wires[role.index(size)].sequence),
-                role.sequence(arrival, fell_back),
-                "size {size} {arrival:?} {seam:?} fell_back={fell_back}: {role:?}"
+                unmark_commits(role, fell_back, &run.wires[index].sequence),
+                expected,
+                "size {size} {arrival:?} {seam:?} fell_back={fell_back} admitted={admitted}: \
+                 {role:?}"
+            );
+            let before = if fell_back { 0 } else { role.commit().len() };
+            let owed = if !admitted || matches!(role, Role::Sender) {
+                before
+            } else {
+                before + 1
+            };
+            assert_eq!(
+                run.at_reply[index], owed,
+                "size {size} {arrival:?} {seam:?} fell_back={fell_back} admitted={admitted}: \
+                 {role:?} envelopes at the reply"
             );
         }
+        let queued = match arrival {
+            Arrival::Together => 2,
+            Arrival::Apart => 1,
+        };
+        assert_eq!(
+            run.backlog,
+            if admitted { 0 } else { queued },
+            "size {size} {arrival:?} {seam:?}: UPDATEs still queued at the reply"
+        );
+    }
+}
+
+/// Every receiver but the outside one has the control run's sequence; the
+/// outside one has the same envelopes, some of them while the transition
+/// was pending.
+fn assert_only_outside_earlier(size: usize, label: &str, control: &Run, run: &Run) {
+    for (index, (wire, expected)) in run.wires.iter().zip(&control.wires).enumerate() {
+        let sequence: Vec<&str> = if index == outside(size) {
+            wire.sequence
+                .iter()
+                .map(|envelope| envelope.strip_prefix("pending: ").unwrap_or(envelope))
+                .collect()
+        } else {
+            wire.sequence.iter().map(String::as_str).collect()
+        };
+        assert_eq!(
+            sequence, expected.sequence,
+            "size {size} {label} receiver {index}"
+        );
     }
 }
 
 /// UPDATEs queued while a clean transition is pending reach every receiver
-/// only after it commits, whether they arrive while the rule variants are
-/// built, while members are probed, or between member commit batches. Each
-/// mover gets its commit envelopes, then the held UPDATEs under NEW; the old
-/// group's member outside the cohort and the third group get them under
-/// their own chains, also after commit. Queued together, the change and the
-/// withdrawal share one distribution window; apart, each has its own.
+/// in the transition's two groups only after it commits, whether they
+/// arrive while the rule variants are built, while members are probed, or
+/// between member commit batches. Each mover gets its commit envelopes,
+/// then the held UPDATEs under NEW; the old group's member outside the
+/// cohort gets them under OLD, also after the last commit envelope. Queued
+/// together, the change and the withdrawal share one distribution window;
+/// apart, each has its own.
 ///
 /// Rows within an envelope are sorted; everything else is wire order.
 /// `pending:` marks an envelope sent while the transition was still
@@ -713,42 +1015,49 @@ fn assert_sequences(size: usize, arrival: Arrival, fell_back: bool, runs: &[(Sea
 /// follows the commit page's charges and is not pinned; a held UPDATE is
 /// never marked `pending:` and always follows the receiver's own commit.
 ///
-/// Under deferred pair delivery only the outside receiver's sequence may
-/// change, and only by gaining `pending:` on the same envelopes.
+/// With seams (the run loop's order), the third group's member gets the
+/// UPDATEs at the seam, marked `pending:`, and every member of the two
+/// groups gets the owed keys before the reply; without them (the control),
+/// everything waits out the transition. The control's sequences are those
+/// pinned before seam admission.
 #[tokio::test(start_paused = true)]
 async fn an_update_during_a_clean_transition_reaches_the_cohort_after_commit() {
     for size in [SMALL, LARGE] {
         for arrival in [Arrival::Together, Arrival::Apart] {
-            let mut runs = Vec::new();
-            for seam in [Seam::Variants, Seam::Probe, Seam::Commit] {
-                let run = Box::pin(run(size, seam, false, arrival)).await;
-                assert_eq!(run.outcome, ExportPolicyCohortOutcome::Committed);
-                assert_eq!(run.fallback, None);
-                assert_eq!(
-                    run.phases,
-                    [
-                        "classify",
-                        "stage",
-                        "inventory",
-                        "variants",
-                        "probe",
-                        "validate",
-                        "commit"
-                    ],
-                    "size {size} {seam:?}: the tagged rows take the variants phase"
-                );
-                let sent = if seam == Seam::Commit {
-                    vec![0]
-                } else {
-                    vec![]
-                };
-                assert_eq!(
-                    run.sent_before_seam, sent,
-                    "size {size} {seam:?}: receivers sent before the UPDATEs"
-                );
-                runs.push((seam, run));
+            for admit in [false, true] {
+                let mut runs = Vec::new();
+                for seam in [Seam::Variants, Seam::Probe, Seam::Commit] {
+                    let run =
+                        Box::pin(run(size, seam, false, arrival, admit, held_updates())).await;
+                    assert_eq!(run.outcome, ExportPolicyCohortOutcome::Committed);
+                    assert_eq!(run.fallback, None);
+                    assert_eq!(
+                        run.phases,
+                        [
+                            "classify",
+                            "stage",
+                            "inventory",
+                            "variants",
+                            "probe",
+                            "validate",
+                            "commit"
+                        ],
+                        "size {size} {seam:?}: the tagged rows take the variants phase"
+                    );
+                    let sent = if seam == Seam::Commit {
+                        vec![0]
+                    } else {
+                        vec![]
+                    };
+                    assert_eq!(
+                        run.sent_before_seam, sent,
+                        "size {size} {seam:?}: receivers sent before the UPDATEs"
+                    );
+                    crate::manager::tests::assert_paced_fallbacks(&run.metrics, &[INVENTORY_WALK]);
+                    runs.push((seam, run));
+                }
+                assert_sequences(size, arrival, false, admit, &runs);
             }
-            assert_sequences(size, arrival, false, &runs);
         }
     }
 }
@@ -757,34 +1066,548 @@ async fn an_update_during_a_clean_transition_reaches_the_cohort_after_commit() {
 /// pre-commit ownership budget runs out in the variants or the probe phase)
 /// reach the old group under OLD before the peer manager's authoritative
 /// apply, which then moves every member to NEW. Each receiver ends holding
-/// exactly what it holds after a clean commit.
+/// exactly what it holds after a clean commit. With seams the old group
+/// gets the owed keys in the fallback's cleanup, before the reply; without
+/// them, from the queue right after it.
 #[tokio::test(start_paused = true)]
 async fn an_update_before_a_clean_transition_falls_back_reaches_the_old_group_first() {
     for size in [SMALL, LARGE] {
         for arrival in [Arrival::Together, Arrival::Apart] {
-            let committed = Box::pin(run(size, Seam::Variants, false, arrival)).await;
-            let mut runs = Vec::new();
-            for (seam, phase) in [(Seam::Variants, "variants"), (Seam::Probe, "probe")] {
-                let run = Box::pin(run(size, seam, true, arrival)).await;
-                assert_eq!(
-                    run.outcome,
-                    ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
-                );
-                assert_eq!(run.fallback, Some(PacedFallbackCause::Lag));
-                assert_eq!(
-                    run.phases.last(),
-                    Some(&phase),
-                    "size {size}: fell back in {phase}"
-                );
-                for (index, wire) in run.wires.iter().enumerate() {
+            for admit in [false, true] {
+                let committed = Box::pin(run(
+                    size,
+                    Seam::Variants,
+                    false,
+                    arrival,
+                    admit,
+                    held_updates(),
+                ))
+                .await;
+                let mut runs = Vec::new();
+                for (seam, phase) in [(Seam::Variants, "variants"), (Seam::Probe, "probe")] {
+                    let run = Box::pin(run(size, seam, true, arrival, admit, held_updates())).await;
                     assert_eq!(
-                        wire.held, committed.wires[index].held,
-                        "size {size} {arrival:?} {seam:?} receiver {index}: final Adj-RIB-Out"
+                        run.outcome,
+                        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+                    );
+                    assert_eq!(run.fallback, Some(PacedFallbackCause::Lag));
+                    assert_eq!(
+                        run.phases.last(),
+                        Some(&phase),
+                        "size {size}: fell back in {phase}"
+                    );
+                    for (index, wire) in run.wires.iter().enumerate() {
+                        assert_eq!(
+                            wire.held, committed.wires[index].held,
+                            "size {size} {arrival:?} {seam:?} receiver {index}: final Adj-RIB-Out"
+                        );
+                    }
+                    runs.push((seam, run));
+                }
+                assert_sequences(size, arrival, true, admit, &runs);
+            }
+        }
+    }
+}
+
+/// Work count: an UPDATE queued while the transition builds its variants,
+/// probes members or commits them installs in Loc-RIB and reaches the
+/// receiver outside both groups at the next seam, before the transition
+/// polls again: zero polls at 8 and at 32 members, where the control waits
+/// for the reply. Every other receiver's sequence equals the control's.
+#[tokio::test(start_paused = true)]
+async fn an_update_at_a_sealed_seam_reaches_the_outside_receiver_before_the_next_poll() {
+    let mut polls = Vec::new();
+    for size in [SMALL, LARGE] {
+        for seam in [Seam::Variants, Seam::Probe, Seam::Commit] {
+            let control = Box::pin(run(
+                size,
+                seam,
+                false,
+                Arrival::Together,
+                false,
+                held_updates(),
+            ))
+            .await;
+            assert_eq!(
+                control.polls_to_outside, None,
+                "size {size} {seam:?}: control"
+            );
+            assert!(!control.installed_at_seam, "size {size} {seam:?}: control");
+            let run = Box::pin(run(
+                size,
+                seam,
+                false,
+                Arrival::Together,
+                true,
+                held_updates(),
+            ))
+            .await;
+            assert!(
+                run.installed_at_seam,
+                "size {size} {seam:?}: Loc-RIB at the seam"
+            );
+            assert_eq!(run.owed, (3, false), "size {size} {seam:?}: owed keys");
+            polls.push(run.polls_to_outside);
+            assert_only_outside_earlier(size, &format!("{seam:?}"), &control, &run);
+        }
+    }
+    assert_eq!(
+        polls,
+        [Some(0); 6],
+        "polls to the outside receiver, 8 then 32 members"
+    );
+}
+
+/// A barrier at the FIFO head, or behind an admitted UPDATE, stops seam
+/// admission there for the rest of the transition: a departure, a flap, a
+/// route refresh, a second reload, a prefix-limit change and End-of-RIB.
+/// What waits behind it reaches every receiver after the reply, in FIFO
+/// order, and the transition still commits; every receiver but the outside
+/// one keeps the control's sequence.
+#[tokio::test(start_paused = true)]
+async fn a_barrier_stops_seam_admission_until_the_transition_ends() {
+    for size in [SMALL, LARGE] {
+        for barrier in Barrier::ALL {
+            for ahead in [true, false] {
+                let queue = || {
+                    let [change, withdrawal] = <[RibUpdate; 2]>::try_from(held_updates())
+                        .unwrap_or_else(|_| unreachable!());
+                    if ahead {
+                        vec![barrier.message(), change, withdrawal]
+                    } else {
+                        vec![change, barrier.message(), withdrawal]
+                    }
+                };
+                let label = format!("{barrier:?} ahead={ahead}");
+                let control = Box::pin(run(
+                    size,
+                    Seam::Probe,
+                    false,
+                    Arrival::Together,
+                    false,
+                    queue(),
+                ))
+                .await;
+                let run = Box::pin(run(
+                    size,
+                    Seam::Probe,
+                    false,
+                    Arrival::Together,
+                    true,
+                    queue(),
+                ))
+                .await;
+                assert_eq!(run.outcome, ExportPolicyCohortOutcome::Committed, "{label}");
+                assert_eq!(run.fallback, None, "{label}");
+                assert_eq!(
+                    run.backlog,
+                    if ahead { 3 } else { 2 },
+                    "size {size} {label}"
+                );
+                assert_eq!(
+                    run.polls_to_outside,
+                    (!ahead).then_some(0),
+                    "size {size} {label}"
+                );
+                assert_eq!(
+                    run.owed,
+                    (if ahead { 0 } else { 3 }, false),
+                    "size {size} {label}"
+                );
+                crate::manager::tests::assert_paced_fallbacks(&run.metrics, &[INVENTORY_WALK]);
+                assert_only_outside_earlier(size, &label, &control, &run);
+            }
+        }
+    }
+}
+
+/// The owed log holds one window's affected prefixes. A head that does not
+/// fit closes intake for the rest of the transition, counted once as
+/// `clean_transition/scan_repair_limit` however many seams follow, with no
+/// per-member repair: the closing head and everything behind it wait for
+/// the reply, the transition still commits, and every receiver ends with
+/// the control's Adj-RIB-Out. The window that admitted the first UPDATE also
+/// stopped at the head that would not fit, without counting it.
+#[tokio::test(start_paused = true)]
+async fn an_update_past_the_owed_log_closes_seam_intake_once() {
+    let limit = super::super::super::ROUTES_RECEIVED_CHUNK_SIZE;
+    for size in [SMALL, LARGE] {
+        for (first, wide_rows) in [(false, limit + 1), (true, limit - 2)] {
+            let queue = || {
+                let [change, withdrawal] =
+                    <[RibUpdate; 2]>::try_from(held_updates()).unwrap_or_else(|_| unreachable!());
+                if first {
+                    vec![change, wide(wide_rows), withdrawal]
+                } else {
+                    vec![wide(wide_rows), change, withdrawal]
+                }
+            };
+            let label = format!("change first={first}, {wide_rows} wide rows");
+            let control = Box::pin(run(
+                size,
+                Seam::Variants,
+                false,
+                Arrival::Together,
+                false,
+                queue(),
+            ))
+            .await;
+            let run = Box::pin(run(
+                size,
+                Seam::Variants,
+                false,
+                Arrival::Together,
+                true,
+                queue(),
+            ))
+            .await;
+            assert_eq!(run.outcome, ExportPolicyCohortOutcome::Committed, "{label}");
+            assert_eq!(run.fallback, None, "{label}");
+            assert_eq!(
+                run.backlog,
+                if first { 2 } else { 3 },
+                "size {size} {label}"
+            );
+            assert_eq!(
+                run.owed,
+                (if first { 3 } else { 0 }, true),
+                "size {size} {label}"
+            );
+            crate::manager::tests::assert_paced_fallbacks(
+                &run.metrics,
+                &[
+                    INVENTORY_WALK,
+                    ("clean_transition", "scan_repair_limit", 1.0),
+                ],
+            );
+            for (index, wire) in run.wires.iter().enumerate() {
+                assert_eq!(
+                    wire.held, control.wires[index].held,
+                    "size {size} {label} receiver {index}: final Adj-RIB-Out"
+                );
+            }
+        }
+    }
+}
+
+/// A table with no member outside the pair stays current through a seam: a
+/// founder's published table that waits for a replay slot, or any kept
+/// memberless table, ends with the sender's keys exactly as without seams,
+/// so the founder's later replay walks the change.
+#[tokio::test(start_paused = true)]
+async fn a_memberless_table_takes_the_seam_change() {
+    for size in [SMALL, LARGE] {
+        for seam in [Seam::Variants, Seam::Probe, Seam::Commit] {
+            let extra = || Extra {
+                memberless: true,
+                ..Extra::default()
+            };
+            let control = Box::pin(run_with(
+                size,
+                seam,
+                false,
+                Arrival::Together,
+                false,
+                held_updates(),
+                extra(),
+            ))
+            .await;
+            let run = Box::pin(run_with(
+                size,
+                seam,
+                false,
+                Arrival::Together,
+                true,
+                held_updates(),
+                extra(),
+            ))
+            .await;
+            assert_eq!(
+                control.memberless,
+                [false, false, true],
+                "size {size} {seam:?}"
+            );
+            assert_eq!(run.polls_to_outside, Some(0), "size {size} {seam:?}");
+            assert_eq!(
+                run.memberless, control.memberless,
+                "size {size} {seam:?}: the memberless table"
+            );
+            assert_only_outside_earlier(size, &format!("{seam:?}"), &control, &run);
+        }
+    }
+}
+
+/// When the cohort is the whole old group, its table leaves `group_ribs`
+/// at commit; the owed pass still reaches every mover after its commit
+/// envelopes, from membership, and each receiver ends with the control's
+/// Adj-RIB-Out.
+#[tokio::test(start_paused = true)]
+async fn owed_keys_reach_the_movers_when_the_old_table_leaves() {
+    for size in [SMALL, LARGE] {
+        for seam in [Seam::Variants, Seam::Commit] {
+            let extra = || Extra {
+                whole_group: true,
+                ..Extra::default()
+            };
+            let control = Box::pin(run_with(
+                size,
+                seam,
+                false,
+                Arrival::Together,
+                false,
+                held_updates(),
+                extra(),
+            ))
+            .await;
+            let run = Box::pin(run_with(
+                size,
+                seam,
+                false,
+                Arrival::Together,
+                true,
+                held_updates(),
+                extra(),
+            ))
+            .await;
+            assert_eq!(run.outcome, ExportPolicyCohortOutcome::Committed);
+            assert!(
+                !run.source_kept,
+                "size {size} {seam:?}: the old table stayed"
+            );
+            assert_eq!(run.polls_to_outside, Some(0), "size {size} {seam:?}");
+            assert_eq!(run.owed, (3, false), "size {size} {seam:?}");
+            for (index, wire) in run.wires.iter().enumerate() {
+                assert_eq!(
+                    wire.held, control.wires[index].held,
+                    "size {size} {seam:?} receiver {index}: final Adj-RIB-Out"
+                );
+            }
+            assert_only_outside_earlier(size, &format!("{seam:?}"), &control, &run);
+        }
+    }
+}
+
+/// Seam intake stays closed while a guard holds, whatever the head: a
+/// pending mover with dirty or exact-export-refusal state or an outbound
+/// prefix limit, a defined conditional advertisement, `FlowSpec`
+/// validation, or a selection deferral that may hold. Nothing is owed,
+/// nothing reaches the outside receiver before the reply, and the UPDATEs
+/// stay queued.
+#[tokio::test(start_paused = true)]
+async fn a_guard_keeps_seam_intake_closed() {
+    let guards: [(&str, Guard); 5] = [
+        ("dirty", |manager, peer| {
+            manager.dirty_peers.insert(peer);
+        }),
+        ("unexportable", |manager, peer| {
+            manager.peer_unexportable.entry(peer).or_default();
+        }),
+        ("conditional", |manager, _| {
+            let mut donor = manager_with_conditional_advertisement();
+            manager.conditional_advertisements =
+                std::mem::take(&mut donor.conditional_advertisements);
+            assert!(manager.conditional_advertisements.any_defined());
+        }),
+        ("flowspec", |manager, _| {
+            let mut donor = super::manager().1.with_flowspec_validation(65_000);
+            manager.flowspec_validation = std::mem::take(&mut donor.flowspec_validation);
+            assert!(manager.flowspec_validation_enabled());
+        }),
+        ("deferral", |manager, _| {
+            manager.selection_deferral = deferred_unicast_manager().1.selection_deferral.take();
+            assert!(
+                manager
+                    .selection_deferral
+                    .as_ref()
+                    .is_some_and(crate::manager::selection_deferral::SelectionDeferral::may_hold)
+            );
+        }),
+    ];
+    let cases = guards
+        .into_iter()
+        .map(|(name, guard)| {
+            (
+                name,
+                Extra {
+                    guard: Some(guard),
+                    ..Extra::default()
+                },
+            )
+        })
+        .chain([(
+            "outbound limit",
+            Extra {
+                around_seam: Some((limit_outbound as Guard, unlimit_outbound as Guard)),
+                ..Extra::default()
+            },
+        )]);
+    for (name, extra) in cases {
+        let run = Box::pin(run_with(
+            SMALL,
+            Seam::Variants,
+            false,
+            Arrival::Together,
+            true,
+            held_updates(),
+            extra,
+        ))
+        .await;
+        assert_eq!(run.owed, (0, false), "{name}: owed");
+        assert_eq!(run.backlog, 2, "{name}: queued at the reply");
+        assert_eq!(
+            run.polls_to_outside, None,
+            "{name}: outside before the reply"
+        );
+    }
+}
+
+/// A manager with one conditional advertisement defined and attached to a
+/// neighbor the fixture never registers.
+fn manager_with_conditional_advertisement() -> RibManager {
+    let name: Arc<str> = Arc::from("guard");
+    let definition = crate::ConditionalAdvertisement {
+        name: name.clone(),
+        advertise_policy: super::super::update_groups::community_chain(OTHER),
+        advertise_if: crate::ConditionalAdvertiseIf::Present,
+        condition_prefixes: vec![rustbgpd_policy::sets::PrefixSetEntry::exact(Prefix::V4(
+            Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24),
+        ))],
+        condition_policy: None,
+        settle_time: Duration::from_secs(5),
+        retiring: false,
+    };
+    let peer: std::net::IpAddr = Ipv4Addr::new(203, 0, 113, 77).into();
+    super::manager()
+        .1
+        .with_conditional_advertisements(crate::ConditionalAdvertisementSet {
+            definitions: vec![definition],
+            attachments: [(peer.into(), vec![name])].into_iter().collect(),
+        })
+}
+
+/// Two UPDATEs for keys A and B, admitted at two different seams.
+#[derive(Clone, Copy, Debug)]
+enum TwoSeams {
+    /// A is announced at the first seam and withdrawn at the second.
+    AnnounceThenWithdraw,
+    /// A is announced at the first seam and B at the second.
+    AnnounceTwo,
+}
+
+/// The sender's block index of key A, and of key B.
+const KEY_A: usize = 5;
+const KEY_B: usize = 6;
+
+/// Whether an envelope announces `key` of the sender's block.
+fn announces(envelope: &str, key: usize) -> bool {
+    let row = format!("+{}{{", Prefix::V4(prefix(SENT, key)));
+    envelope.contains(&row)
+}
+
+/// UPDATEs admitted at two seams merge in the pair's owed pass, while the
+/// outside receiver gets one envelope per seam, in order, before the reply.
+/// An announcement withdrawn at a later seam nets out: no pair member is
+/// ever sent it, and the owed log holds the one key. Two announcements
+/// reach each pair member exactly once before the reply. Both on commit,
+/// and on fallback before the old group's reply.
+#[tokio::test(start_paused = true)]
+async fn updates_from_two_seams_merge_in_the_owed_pass() {
+    for size in [SMALL, LARGE] {
+        for shape in [TwoSeams::AnnounceThenWithdraw, TwoSeams::AnnounceTwo] {
+            for (first, later, fallback) in [
+                (Seam::Variants, Seam::Probe, false),
+                (Seam::Probe, Seam::Commit, false),
+                (Seam::Variants, Seam::Probe, true),
+            ] {
+                let second = match shape {
+                    TwoSeams::AnnounceThenWithdraw => from_sender(vec![], &[KEY_A]),
+                    TwoSeams::AnnounceTwo => from_sender(vec![(KEY_B, vec![])], &[]),
+                };
+                let label =
+                    format!("size {size} {shape:?} {first:?}+{later:?} fallback={fallback}");
+                let run = Box::pin(run_with(
+                    size,
+                    first,
+                    fallback,
+                    Arrival::Together,
+                    true,
+                    vec![from_sender(vec![(KEY_A, vec![])], &[])],
+                    Extra {
+                        second: Some((later, vec![second])),
+                        ..Extra::default()
+                    },
+                ))
+                .await;
+                assert_eq!(
+                    run.owed,
+                    (
+                        1 + usize::from(matches!(shape, TwoSeams::AnnounceTwo)),
+                        false
+                    ),
+                    "{label}: owed"
+                );
+                assert_eq!(run.backlog, 0, "{label}: queued at the reply");
+                let seen = &run.wires[outside(size)].sequence;
+                let at_reply = run.at_reply[outside(size)];
+                let a_row = Prefix::V4(prefix(SENT, KEY_A)).to_string();
+                let expected = match shape {
+                    TwoSeams::AnnounceThenWithdraw => {
+                        vec![format!("pending: +{a_row}"), format!("pending: -{a_row}")]
+                    }
+                    TwoSeams::AnnounceTwo => vec![
+                        format!("pending: +{a_row}"),
+                        format!("pending: +{}", Prefix::V4(prefix(SENT, KEY_B))),
+                    ],
+                };
+                assert_eq!(seen.len(), 2, "{label}: outside {seen:?}");
+                assert_eq!(at_reply, 2, "{label}: outside before the reply");
+                for (envelope, start) in seen.iter().zip(&expected) {
+                    assert!(
+                        envelope.starts_with(start.as_str()),
+                        "{label}: outside {seen:?}"
                     );
                 }
-                runs.push((seam, run));
+                for role in ROLES {
+                    if matches!(role, Role::Sender | Role::Outside) {
+                        continue;
+                    }
+                    let index = role.index(size);
+                    let sequence = &run.wires[index].sequence;
+                    let before = &sequence[..run.at_reply[index]];
+                    let count = |key: usize, envelopes: &[String]| {
+                        envelopes
+                            .iter()
+                            .filter(|envelope| announces(envelope, key))
+                            .count()
+                    };
+                    match shape {
+                        TwoSeams::AnnounceThenWithdraw => {
+                            assert_eq!(count(KEY_A, sequence), 0, "{label} {role:?}: {sequence:?}");
+                            assert!(
+                                !run.wires[index].held.contains_key(&a_row),
+                                "{label} {role:?}: A held"
+                            );
+                        }
+                        TwoSeams::AnnounceTwo => {
+                            for key in [KEY_A, KEY_B] {
+                                assert_eq!(
+                                    count(key, before),
+                                    1,
+                                    "{label} {role:?} key {key}: {sequence:?}"
+                                );
+                                if !fallback {
+                                    assert_eq!(
+                                        count(key, sequence),
+                                        1,
+                                        "{label} {role:?} key {key}: {sequence:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            assert_sequences(size, arrival, true, &runs);
         }
     }
 }

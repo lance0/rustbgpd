@@ -1450,33 +1450,23 @@ impl PeerSession {
         }
     }
 
-    /// Routes this session has sent toward the RIB and the RIB has not
-    /// finished, held messages included.
-    fn session_unfinished_routes(&self) -> usize {
-        self.ingest_budget
-            .as_ref()
-            .map_or(0, |budget| budget.unfinished())
-    }
-
     /// Give `update` the fleet rows it needs before it may be sent, without
     /// waiting. `false` means it must wait: the caller holds it at the head
     /// of `rib_backlog`, and the acquisition is armed in arrival order for
     /// the run loop.
     fn take_fleet_rows(&mut self, update: &mut RibUpdate) -> bool {
-        let rows = self
-            .fleet_ingest
-            .rows_needed(update, self.session_unfinished_routes());
+        let rows = self.fleet_ingest.rows_needed(update);
         if rows == 0 {
-            // An acquisition armed for this message, before the session's
-            // budget was replaced or its earlier routes finished, belongs to
-            // no other message: drop it rather than let a later, larger one
-            // reuse its count.
+            // A message that needs no rows never waits. Any acquisition
+            // armed for this position belongs to no other message: drop it
+            // rather than let a later, larger one reuse its count.
             self.fleet_acquire = None;
             return true;
         }
         if self.fleet_acquire.is_some() {
-            // Armed for this same head: a message needing rows keeps the
-            // same count (`min(rows, share)`) whatever its budget.
+            // Armed for this same head. The permit's charge was fixed when
+            // its session budget created it, so the armed count still
+            // belongs to this message whatever has happened since.
             return false;
         }
         match self.fleet_ingest.admit_or_queue(update, rows) {
@@ -1510,9 +1500,7 @@ impl PeerSession {
         let Some((head, _)) = self.rib_backlog.front() else {
             return;
         };
-        let rows = self
-            .fleet_ingest
-            .rows_needed(head, self.session_unfinished_routes());
+        let rows = self.fleet_ingest.rows_needed(head);
         if rows == 0 {
             self.fleet_acquire = None;
             return;
@@ -1654,12 +1642,10 @@ impl PeerSession {
         let fleet = self.fleet_ingest.clone();
         // Armed for the first held message only; no later one reuses it.
         let mut armed = self.fleet_acquire.take();
-        let budget = self.ingest_budget.clone();
         tokio::spawn(async move {
             for (update, _) in backlog {
                 let mut update = late_session_end(update);
-                let unfinished = budget.as_ref().map_or(0, |budget| budget.unfinished());
-                let rows = fleet.rows_needed(&update, unfinished);
+                let rows = fleet.rows_needed(&update);
                 let own = armed.take();
                 if rows > 0 {
                     let acquire = own.unwrap_or_else(|| fleet.acquire(rows));

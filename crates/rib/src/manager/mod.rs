@@ -4746,9 +4746,11 @@ impl RibManager {
     /// Serve one bounded general-query budget between two polls of an owned
     /// clean policy transition. Every pre-commit poll leaves committed
     /// membership, installed policy, counters, and wire state untouched, so
-    /// the primary state at this seam is exactly the pre-commit generation
+    /// the policy state at this seam is exactly the pre-commit generation
     /// and a read answered here is what the same read would have returned
-    /// just before the transition was accepted. A mutation sent on the public
+    /// just before the transition was accepted, plus any UPDATE admitted at
+    /// a sealed seam: Loc-RIB and the receivers outside the transition's two
+    /// groups already hold it, the pair's tables do not. A mutation sent on the public
     /// general channel waits at its head until the transition settles.
     /// The commit phase keeps the fence: membership and counters
     /// move per batch there, and its terminal poll advances the advertised
@@ -5577,6 +5579,20 @@ impl RibManager {
         !self.outbound_prefix_limits.is_empty() || self.outbound_limit_control.configured()
     }
 
+    /// Whether a unicast change can alter more than its own keys' export:
+    /// a conditional advertisement is defined, RFC 9117 `FlowSpec`
+    /// validation is enabled, or a restart's selection deferral may still
+    /// hold a family. The overtake lane and a clean transition's seam
+    /// ([`Self::admit_clean_transition_seam`]) both stay closed then.
+    fn unicast_changes_couple_other_work(&self) -> bool {
+        self.conditional_advertisements.any_defined()
+            || self.flowspec_validation_enabled()
+            || self
+                .selection_deferral
+                .as_ref()
+                .is_some_and(selection_deferral::SelectionDeferral::may_hold)
+    }
+
     /// The overtake lane: at an intake seam, remove the first parked small
     /// unicast UPDATE that may pass everything queued ahead of it
     /// ([`parked_primaries`] has the rules).
@@ -5603,6 +5619,8 @@ impl RibManager {
     ///   exact-prefix disjointness does not see;
     /// - a restart's selection deferral may still hold a family: a queued
     ///   `PeerUp` can arm the hold for every prefix of that family.
+    ///
+    /// All but the prefix limit are [`Self::unicast_changes_couple_other_work`].
     fn take_overtake(&mut self, seam: RibInboundOvertakeSeam) -> Overtake {
         #[cfg(test)]
         if self.parked.strict_fifo {
@@ -5624,13 +5642,8 @@ impl RibManager {
             || self.orr_rebuild_owed_updates > 0
             || self.test_ingest_stall.is_some()
             || !self.pending_route_batches.is_empty()
-            || self.conditional_advertisements.any_defined()
+            || self.unicast_changes_couple_other_work()
             || self.outbound_limit_configured()
-            || self.flowspec_validation_enabled()
-            || self
-                .selection_deferral
-                .as_ref()
-                .is_some_and(selection_deferral::SelectionDeferral::may_hold)
         {
             return Overtake::Keep;
         }
@@ -8633,6 +8646,9 @@ impl RibManager {
         // Whether the previous iteration ran a departure turn, and the longest
         // unit the live departure has run so far.
         let mut departure_turn = false;
+        // A clean transition's last poll continued: its seam may admit
+        // primary UPDATEs in a turn of its own before the next poll.
+        let mut transition_seam_due = false;
         let mut longest_departure_unit = std::time::Duration::ZERO;
         // Start of the primary work admitted since the last prestage slice.
         let mut prestage_primary_since: Option<std::time::Instant> = None;
@@ -8814,6 +8830,16 @@ impl RibManager {
             self.sample_outbound_dirty_gauges();
             self.sample_outbound_registration_wait_if_due();
 
+            if std::mem::take(&mut transition_seam_due) && self.admit_clean_transition_seam() {
+                let elapsed = self
+                    .pending_clean_policy_transition
+                    .as_ref()
+                    .map(distribution::PendingCleanPolicyTransition::elapsed);
+                self.drain_readiness_queries(elapsed);
+                self.drain_general_queries_between_transition_polls();
+                tokio::task::yield_now().await;
+                continue;
+            }
             if let Some(mut pending) = self.pending_clean_policy_transition.take() {
                 // A newly owned transition supersedes any trace still armed
                 // from the previous commit.
@@ -8821,9 +8847,11 @@ impl RibManager {
                 // The type-narrow readiness lane interleaves at every poll,
                 // and a bounded general-query budget between pre-commit
                 // polls (see `drain_general_queries_between_transition_polls`).
-                // Primary updates, route chunks, timers, and resync work
-                // remain queued until terminal commit or the fail-closed
-                // fallback handoff.
+                // Once the inventory is sealed, the seam after each poll
+                // that continues admits queued unicast UPDATEs in a turn of
+                // its own (`admit_clean_transition_seam`). Other primary
+                // updates, timers, and resync work remain queued until
+                // terminal commit or the fail-closed fallback handoff.
                 let member_count = pending.member_count();
                 Self::warn_if_policy_transition_slow(&mut pending, member_count);
                 self.drain_readiness_queries(Some(pending.elapsed()));
@@ -8926,6 +8954,7 @@ impl RibManager {
                         self.settle_prepared_clean_batch(batch);
                     }
                 }
+                transition_seam_due = policy_transition_elapsed.is_some();
                 self.drain_readiness_queries(policy_transition_elapsed);
                 self.drain_general_queries_between_transition_polls();
                 tokio::task::yield_now().await;

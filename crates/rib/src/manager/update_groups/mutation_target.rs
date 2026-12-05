@@ -7,6 +7,7 @@ use std::sync::Arc;
 use rustbgpd_wire::{Afi, Safi};
 
 use super::RibManager;
+use crate::manager::initial_member_replay::PacedFallbackCause;
 use crate::update::RibUpdate;
 use crate::{PeerEndpoint, PeerId};
 
@@ -25,15 +26,22 @@ enum SlotTarget {
 }
 
 impl RibManager {
-    /// A fresh authoritative table with a route-dependent inventory may
-    /// occupy a free slot if its actual table and sidecars support paged
-    /// retirement. Existing source OTC residue already decides the refusal.
-    pub(in crate::manager) fn can_own_uncertain_policy_destination(&self, source: usize) -> bool {
-        self.first_group_slot_available()
-            && self
-                .group_ribs
-                .get(&source)
-                .is_some_and(|group| !group.per_client_best && group.otc_blocked.is_empty())
+    /// Why a route-dependent speculative destination cannot take a slot, or
+    /// `None` when it can. Checks keep the predicate's short-circuit order.
+    pub(in crate::manager) fn uncertain_policy_destination_refusal(
+        &self,
+        source: usize,
+    ) -> Option<PacedFallbackCause> {
+        if !self.first_group_slot_available() {
+            return Some(PacedFallbackCause::SlotBusy);
+        }
+        let Some(group) = self.group_ribs.get(&source) else {
+            return Some(PacedFallbackCause::UnpublishedTable);
+        };
+        if group.per_client_best {
+            return Some(PacedFallbackCause::IneligibleShape);
+        }
+        (!group.otc_blocked.is_empty()).then_some(PacedFallbackCause::InventoryRejected)
     }
 
     /// A clean transition and the shared authoritative cohort kernel can leave

@@ -23,6 +23,7 @@ from recovery_memory import InvalidReceipt, read_object, require, snapshot_scope
 
 
 MODES = ("private-unicast", "grouped-unicast", "private-flowspec")
+GR_EXPIRY = "gr-expiry"  # Opt-in: this is not part of the non-GR departure matrix.
 SHAPES = {"smoke": (8, 1_024), "standard": (150, 37_000), "large": (700, 400_000)}
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 GIB = 1024**3
@@ -67,7 +68,13 @@ def available_memory(scope, root, meminfo):
     }
 
 
-def projected_budget(reference, digest, arm):
+def dimensions(shape, mode):
+    if shape == "smoke" and mode == GR_EXPIRY:
+        return 8, 2_048  # Cross the 1,024-prefix expiry page.
+    return SHAPES[shape]
+
+
+def projected_budget(reference, digest, arm, mode="private-unicast"):
     receipt = read_object(reference)
     require(
         receipt["binary_sha256"] == digest
@@ -75,16 +82,16 @@ def projected_budget(reference, digest, arm):
         and receipt["shape"] == "standard",
         "large projection requires same-binary, same-arm standard receipt",
     )
-    trials = [r for r in receipt["trials"] if r["mode"] == "private-unicast"]
+    trials = [r for r in receipt["trials"] if r["mode"] == mode]
     require(
         trials and all(r["verdict"] == "PASS" for r in trials),
-        "large projection requires passing standard private-unicast trials",
+        f"large projection requires passing standard {mode} trials",
     )
     peak = max(uint(r["cgroup_peak_bytes"], "standard peak") for r in trials)
     require(peak > 0, "zero standard peak")
     # Scale the *whole* scope peak by receiver-rows, round up, then add 25%.
     # Fixed process and shared costs are therefore scaled too.
-    scaled_peak = peak * math.prod(SHAPES["large"]) * 5
+    scaled_peak = peak * math.prod(dimensions("large", mode)) * 5
     divisor = math.prod(SHAPES["standard"]) * 4
     budget = (scaled_peak + divisor - 1) // divisor
     return {"bytes": budget, "source": str(reference), "standard_peak_bytes": peak}
@@ -125,6 +132,10 @@ def witness(row, spec):
             "rib_last_withdrawal_ns",
         )
     )
+    if spec["mode"] == GR_EXPIRY:
+        fired = uint(row.get("expiry_fired_ns"), "GR expiry fired")
+        require(started < fired <= queued, "GR request, expiry and UPDATE out of order")
+        started = fired
     require(
         started <= queued <= detach <= min(selected, applied), "invalid source-departure chronology"
     )
@@ -177,6 +188,8 @@ def witness(row, spec):
     )
     if not row["exact"] or values["rib_withdrawal_rows"] != spec["receivers"] * spec["rows"]:
         return "FAIL", "departure rows or final receiver inventory differ"
+    if spec["mode"] == GR_EXPIRY:
+        return "PASS", "exact GR expiry withdrawals and unrelated UPDATE witnessed"
     if early != (spec["arm"] == "candidate"):
         return (
             "FAIL",
@@ -276,7 +289,7 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--arm", choices=("parent", "candidate"), required=True)
     parser.add_argument("--shape", choices=SHAPES, default="smoke")
-    parser.add_argument("--mode", choices=MODES)
+    parser.add_argument("--mode", choices=(*MODES, GR_EXPIRY))
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--repetitions", type=int, help="default: two for smoke, one otherwise")
     parser.add_argument(
@@ -295,8 +308,8 @@ def main():
     )
     if min(repetitions, args.memory_max_bytes, args.timeout) <= 0:
         parser.error("repetitions, scope limit and timeout must be positive")
-    if args.shape == "large" and args.mode not in (None, "private-unicast"):
-        parser.error("large is a private-unicast cell")
+    if args.shape == "large" and args.mode not in (None, "private-unicast", GR_EXPIRY):
+        parser.error("large requires private-unicast or gr-expiry")
     if args.break_witness and args.shape != "smoke":
         parser.error("break-witness is a smoke-only control")
     if args.shape != "large" and args.reference:
@@ -310,7 +323,9 @@ def main():
     }
     if args.reference:
         try:
-            large_budget = projected_budget(args.reference, digest, args.arm)
+            large_budget = projected_budget(
+                args.reference, digest, args.arm, args.mode or "private-unicast"
+            )
         except (KeyError, OSError, ValueError) as err:
             large_budget = {
                 "bytes": None,
@@ -331,8 +346,8 @@ def main():
         "break_witness": args.break_witness,
         "trials": [],
     }
-    receivers, rows = SHAPES[args.shape]
     for mode in modes:
+        receivers, rows = dimensions(args.shape, mode)
         for rep in range(1, repetitions + 1):
             directory = out / f"{mode}-{rep}"
             directory.mkdir()
