@@ -956,7 +956,13 @@ class ChangedRowCampaign(unittest.TestCase):
         source = RUNNER.read_text()
         start = source.index("check_changed_row_leg() {")
         check = source[start:source.index("\n}\n", start)]
-        self.assertEqual(source.count("_RJEM_MALLOC_CONF"), check.count("_RJEM_MALLOC_CONF"))
+        # The one allowed setting outside the guard applies to the harness process
+        # alone (the daemon never inherits it); any other mention could reach the daemon.
+        harness = ('    env "${settlement_env[@]}" _RJEM_MALLOC_CONF=dirty_decay_ms:-1,muzzy_decay_ms:-1 \\\n'
+                   '        "$HARNESS" "${hargs[@]}" >"$cdir/reloadstall.log" 2>&1 &\n')
+        self.assertEqual(source.count(harness), 1)
+        rest = source.replace(harness, "")
+        self.assertEqual(rest.count("_RJEM_MALLOC_CONF"), check.count("_RJEM_MALLOC_CONF"))
         self.assertEqual(check.count("_RJEM_MALLOC_CONF"), 1)
         # Only the self-test and the changed-row guard call it. The next test covers the guard.
         calls = [line.strip() for line in source.splitlines() if "check_changed_row_leg " in line]
