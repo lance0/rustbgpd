@@ -59,6 +59,69 @@ def capture(source, connection, observer, destination):
     return {"connection": int(connection), "messages": len(rows), "observer_updates": selected}
 
 
+def eor_family(pdu):
+    """Family name of an End-of-RIB UPDATE, or None for any other UPDATE."""
+    withdrawn = M81.u16(pdu, 19)
+    attrs = pdu[23 + withdrawn:]
+    if withdrawn == 0 and M81.u16(pdu, 21) == 0 and len(pdu) == 23:
+        return "ipv4-unicast"
+    # RFC 4724: an UPDATE carrying only an MP_UNREACH_NLRI with AFI/SAFI.
+    if withdrawn == 0 and len(attrs) == 6 and attrs[1] == 15 and attrs[2] == 3:
+        return f"afi-{M81.u16(attrs, 3)}-safi-{attrs[5]}"
+    if withdrawn == 0 and len(attrs) == 7 and attrs[0] & 0x10 and attrs[1] == 15 and M81.u16(attrs, 2) == 3:
+        return f"afi-{M81.u16(attrs, 4)}-safi-{attrs[6]}"
+    return None
+
+
+def count_opens(raw):
+    """BGP OPENs in a Peer Up body after the local address and ports."""
+    offset, opens = 6 + M81.PER_PEER_LEN + 20, 0
+    while offset + 19 <= len(raw) and raw[offset:offset + 16] == b"\xff" * 16:
+        opens += raw[offset + 18] == 1
+        offset += M81.u16(raw, offset + 16)
+    return opens
+
+
+def summary(source, observer_address, connection, destination):
+    """Report BMP message shapes per connection and peer; never a verdict.
+
+    Writes one connection's original bytes to destination for from-bmp.
+    """
+    names = {M81.RM: "route_monitoring", M81.STATS: "statistics", M81.PEER_DOWN: "peer_down",
+             M81.PEER_UP: "peer_up", M81.INIT: "initiation", M81.TERM: "termination"}
+    rows = M81.load(source)
+    report = {"observer": observer_address, "written_connection": int(connection), "connections": {}}
+    for conn in sorted({row["conn"] for row in rows}):
+        selected = [row for row in rows if row["conn"] == conn]
+        types, peers = {}, {}
+        for row in selected:
+            name = names.get(row["type"], f"type_{row['type']}")
+            types[name] = types.get(name, 0) + 1
+            if row["type"] not in (M81.RM, M81.PEER_UP, M81.PEER_DOWN):
+                continue
+            kind, flags, address = M81.peer_hdr(row)
+            peer = peers.setdefault(address, {
+                "peer_type": kind, "peer_up_opens": [], "peer_down": 0,
+                "route_monitoring": {}, "end_of_rib": {},
+            })
+            if row["type"] == M81.PEER_UP:
+                peer["peer_up_opens"].append(count_opens(row["raw"]))
+            elif row["type"] == M81.PEER_DOWN:
+                peer["peer_down"] += 1
+            else:
+                view = f"flags=0x{flags:02x} O={flags >> 4 & 1} L={flags >> 6 & 1}"
+                pdu = M81.rm_pdu(row)
+                family = eor_family(pdu)
+                key = f"{view} {M81.pdu_kind(pdu)}"
+                peer["route_monitoring"][key] = peer["route_monitoring"].get(key, 0) + 1
+                if family:
+                    key = f"{view} {family}"
+                    peer["end_of_rib"][key] = peer["end_of_rib"].get(key, 0) + 1
+        report["connections"][str(conn)] = {"messages": len(selected), "types": types, "peers": peers}
+    Path(destination).write_bytes(b"".join(row["raw"] for row in rows if row["conn"] == int(connection)))
+    return report
+
+
 def observer(data, next_hop, cluster):
     require(isinstance(data, dict) and set(data) == {PREFIX}, "observer prefix inventory differs")
     paths = data[PREFIX]
@@ -189,6 +252,17 @@ def self_test():
         source.write_text("".join(json.dumps(row) + "\n" for row in rows))
         capture(source, 0, peer, destination)
         require(destination.read_bytes() == b"".join(messages), "capture reconstruction changed original bytes")
+        shapes = summary(source, peer, 0, destination)
+        require(destination.read_bytes() == b"".join(messages), "summary changed original bytes")
+        seen = shapes["connections"]["0"]["peers"][peer]
+        require(seen["peer_up_opens"] == [2], "summary missed the two Peer Up OPENs")
+        require(seen["route_monitoring"] == {"flags=0x50 O=1 L=1 announce": 1, "flags=0x50 O=1 L=1 eor": 1}, "summary misread route monitoring")
+        require(seen["end_of_rib"] == {"flags=0x50 O=1 L=1 ipv4-unicast": 1}, "summary missed IPv4 End-of-RIB")
+        mp_eor = bgp(2, bytes.fromhex("00000006800f03000201"))
+        require(eor_family(mp_eor) == "afi-2-safi-1", "summary missed MP End-of-RIB")
+        require(eor_family(announce[48:]) is None, "announcement read as End-of-RIB")
+        one_open = bmp(M81.PEER_UP, bytes(header[:1]) + b"\0" + bytes(header[2:]) + bytes(20) + opens[:29] + bgp(4, b""))
+        require(count_opens(one_open) == 1, "Peer Up KEEPALIVE counted as an OPEN")
         wrong_view = json.loads(json.dumps(rows))
         raw = bytes.fromhex(wrong_view[2]["hex"])
         wrong_view[2]["hex"] = (raw[:7] + b"\x40" + raw[8:]).hex()
@@ -231,12 +305,14 @@ if __name__ == "__main__":
             result = observer(json.loads(Path(args[0]).read_text()), *args[1:])
         elif command == "snapshot":
             result = snapshot(*args)
+        elif command == "summary":
+            result = summary(*args)
         elif command == "report":
             result = report(json.loads(Path(args[0]).read_text()), args[1] == "divergent")
         elif command == "--self-test":
             result = self_test()
         else:
-            raise ValueError("expected capture, observer, snapshot, report, or --self-test")
+            raise ValueError("expected capture, summary, observer, snapshot, report, or --self-test")
         print(json.dumps(result, indent=2))
     except (ValueError, KeyError, IndexError, TypeError, OSError) as error:
         sys.exit(f"FAIL: {error}")
