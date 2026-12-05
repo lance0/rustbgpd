@@ -1201,6 +1201,23 @@ pub enum ExportPolicyCohortOutcome {
     RequiresAuthoritativePerPeerApply,
 }
 
+/// Reply of [`RibUpdate::RestorePeerExportPolicies`]: a rollback restore run
+/// as the clean transition.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExportPolicyRestoreOutcome {
+    /// The transition committed. One receipt per input member, in rollback
+    /// execution order: `Restored`, `NotFound` for a member that was not
+    /// registered when the command was accepted, or `Deferred` for a member
+    /// the transition handed back for individual admission, which still holds
+    /// the chain being rolled back.
+    Committed(Vec<PeerExportPolicyRestoreReceipt>),
+    /// The transition handed the whole batch back before its commit, as
+    /// [`ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply`] does:
+    /// no member moved, so the caller follows it with
+    /// [`RibUpdate::RestorePeerExportPoliciesAuthoritatively`] once.
+    RequiresAuthoritativeRestore,
+}
+
 /// Once-per-update-group cell through which the first consuming session task
 /// (the elected encoder) publishes its progressively encoded wire chunks so
 /// every other member of the group can stream the bytes instead of
@@ -4139,8 +4156,25 @@ pub enum RibUpdate {
         /// Response channel: what was applied and what remains.
         reply: oneshot::Sender<Result<PacedApplyOutcome, RibCommandError>>,
     },
-    /// Restore prior export policies: the first command of an exact
-    /// rollback.
+    /// Restore prior export policies through the clean transition: the
+    /// first command of an exact rollback of two or more members.
+    ///
+    /// Replacements execute in reverse supplied order, as
+    /// [`RibUpdate::RestorePeerExportPoliciesAuthoritatively`] executes them,
+    /// in the bounded phases of [`RibUpdate::ReplacePeerExportPolicies`]. A
+    /// member not registered at acceptance is acknowledged `NotFound`. The
+    /// transition runs to its commit or handoff whether or not its caller
+    /// still holds the reply. On a handoff the caller sends the
+    /// authoritative restore.
+    RestorePeerExportPolicies {
+        /// Prior policies in original forward-application order.
+        replacements: Vec<PeerExportPolicyReplacement>,
+        /// Response channel: the commit's receipts, the handoff, or failure.
+        reply: oneshot::Sender<Result<ExportPolicyRestoreOutcome, String>>,
+    },
+    /// Restore prior export policies: the authoritative command of
+    /// an exact rollback, sent first for a single member and after a
+    /// zero-move handoff of [`RibUpdate::RestorePeerExportPolicies`].
     ///
     /// Duplicate peer identities reject the complete batch before mutation.
     /// Otherwise replacements execute in reverse supplied order and return one
@@ -5042,6 +5076,7 @@ impl RibUpdate {
             | Self::ReplacePeerExportPolicies { .. }
             | Self::ReplacePeerExportPoliciesAuthoritatively { .. }
             | Self::ApplyPacedExportPolicies { .. }
+            | Self::RestorePeerExportPolicies { .. }
             | Self::RestorePeerExportPoliciesAuthoritatively { .. }
             | Self::RestorePacedExportPolicies { .. }
             | Self::PrepareExportPolicyDestination { .. }

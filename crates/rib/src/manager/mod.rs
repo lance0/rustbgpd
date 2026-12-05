@@ -4448,6 +4448,7 @@ impl RibManager {
             // the switch.
             RibUpdate::ReplacePeerExportPolicy { .. }
             | RibUpdate::ReplacePeerExportPolicies { .. }
+            | RibUpdate::RestorePeerExportPolicies { .. }
             | RibUpdate::ReplacePeerExportPoliciesAuthoritatively { .. }
             | RibUpdate::ApplyPacedExportPolicies { .. }
             | RibUpdate::RestorePeerExportPoliciesAuthoritatively { .. }
@@ -6708,6 +6709,10 @@ impl RibManager {
                 replacements,
                 reply,
             } => self.handle_replace_peer_export_policies(preparation, replacements, reply),
+            RibUpdate::RestorePeerExportPolicies {
+                replacements,
+                reply,
+            } => self.handle_restore_peer_export_policies(replacements, reply),
             RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
                 replacements,
                 reply,
@@ -8864,6 +8869,7 @@ impl RibManager {
                 let kind = pending.poll_kind();
                 let started = std::time::Instant::now();
                 let mut terminal_reply = None;
+                let mut restore_reply = None;
                 let policy_transition_elapsed = self.with_replacement_readiness_age(pending.elapsed(), |manager| { match manager.advance_clean_policy_transition(pending)
                 {
                     distribution::CleanPolicyTransitionAdvance::Continue(mut next) => {
@@ -8895,6 +8901,7 @@ impl RibManager {
                                 && manager.completed_memberless_optional().is_some());
                             crate::update::ExportPolicyCohortOutcome::CommittedExcept { peers: deferred, prepared_batch }
                         };
+                        restore_reply = done.take_restore_commit(manager);
                         done.retire_inputs(manager);
                         let reply = done.take_reply();
                         drop(done);
@@ -8939,6 +8946,7 @@ impl RibManager {
                             Self::record_policy_source_batch(batch_id, 0, if cleanup.is_ok() { "handoff" } else { "failed" });
                         }
                         let reply = failed.take_reply();
+                        restore_reply = failed.take_restore_handoff(&cleanup);
                         drop(failed);
                         manager.replacement_checkpoint(true);
                         if let Some(reply) = reply {
@@ -8950,6 +8958,10 @@ impl RibManager {
                         None
                     }
                 } });
+                if let Some((reply, result)) = restore_reply {
+                    self.publish_export_roster();
+                    let _ = reply.send(result);
+                }
                 if let Some((reply, result)) = terminal_reply {
                     self.publish_export_roster();
                     if let Err(Ok(crate::update::ExportPolicyCohortOutcome::CommittedExcept {

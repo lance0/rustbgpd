@@ -150,6 +150,20 @@ async fn skip_destination_prestage(rib_rx: &mut mpsc::Receiver<RibUpdate>) {
     let _ = reply.send(Err("test: prestage skipped".to_string()));
 }
 
+/// The next RIB command, after handing back a rollback's clean restore
+/// ([`RibUpdate::RestorePeerExportPolicies`]) with no member moved: for a
+/// mock written against the authoritative restore that then follows.
+async fn recv_after_clean_restore(rib_rx: &mut mpsc::Receiver<RibUpdate>) -> Option<RibUpdate> {
+    let update = rib_rx.recv().await?;
+    if let RibUpdate::RestorePeerExportPolicies { reply, .. } = update {
+        let _ = reply.send(Ok(
+            rustbgpd_rib::ExportPolicyRestoreOutcome::RequiresAuthoritativeRestore,
+        ));
+        return rib_rx.recv().await;
+    }
+    Some(update)
+}
+
 async fn wait_for_session_event(
     rx: &mut broadcast::Receiver<Arc<SessionEvent>>,
     event_type: SessionLifecycleEventType,

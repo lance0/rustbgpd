@@ -168,7 +168,7 @@ async fn content_equal_policy_fanout_skips_unaffected_peers() {
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(64);
     let (replaces_a, replaces_b) = (rib_replaces_a.clone(), rib_replaces_b.clone());
     let rib_drainer = tokio::spawn(async move {
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 // The scoped re-apply: the one changed peer is alone in its
                 // export pair and goes to the RIB as a batch of one.
@@ -301,7 +301,7 @@ async fn export_only_snapshot_uses_one_batched_rib_commit_and_preserves_priors()
     let batch_count = Arc::clone(&batches);
     let single_count = Arc::clone(&singles);
     let rib_task = tokio::spawn(async move {
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::ReplacePeerExportPolicies {
                     replacements,
@@ -453,7 +453,7 @@ async fn export_only_snapshot_selects_largest_local_policy_pair() {
         let mut batches = Vec::new();
         let mut authoritative = Vec::new();
         let mut singles = Vec::new();
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::ReplacePeerExportPolicies {
                     replacements,
@@ -688,7 +688,7 @@ async fn export_only_snapshot_partitions_first_eligible_cohort_and_stable_remain
     let rib_task = tokio::spawn(async move {
         let mut batches = Vec::new();
         let mut singles = Vec::new();
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::ReplacePeerExportPolicies {
                     replacements,
@@ -870,7 +870,7 @@ async fn export_only_snapshot_duplicate_key_disables_partitioning_wholesale() {
     let rib_task = tokio::spawn(async move {
         let mut batches = 0usize;
         let mut singles = Vec::new();
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::ReplacePeerExportPolicies { reply, .. } => {
                     batches += 1;
@@ -949,7 +949,7 @@ async fn export_only_snapshot_cohort_failure_leaves_remainder_untouched() {
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(16);
     let rib_task = tokio::spawn(async move {
         let mut singles = Vec::new();
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::ReplacePeerExportPolicies { reply, .. } => {
                     let _ = reply.send(Err("injected cohort failure".to_string()));
@@ -1076,7 +1076,7 @@ async fn export_only_snapshot_remainder_failure_restores_remainder_then_cohort()
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(32);
     let rib_task = tokio::spawn(async move {
         let mut singles = Vec::new();
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::ReplacePeerExportPolicies { reply, .. } => {
                     let _ = reply.send(Ok(rustbgpd_rib::ExportPolicyCohortOutcome::Committed));
@@ -1267,7 +1267,8 @@ async fn policy_rollback_rib_wait_has_one_cross_partition_deadline() {
     );
     let drive_rib = async {
         skip_destination_prestage(&mut rib_rx).await;
-        let RibUpdate::ReplacePeerExportPolicies { reply, .. } = rib_rx.recv().await.unwrap()
+        let RibUpdate::ReplacePeerExportPolicies { reply, .. } =
+            recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected cohort commit");
         };
@@ -1278,7 +1279,7 @@ async fn policy_rollback_rib_wait_has_one_cross_partition_deadline() {
         let RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
             replacements,
             reply,
-        } = rib_rx.recv().await.unwrap()
+        } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected the remainder pair's forward batch");
         };
@@ -1305,7 +1306,7 @@ async fn policy_rollback_rib_wait_has_one_cross_partition_deadline() {
         let RibUpdate::RestorePeerExportPoliciesAuthoritatively {
             replacements,
             reply,
-        } = rib_rx.recv().await.unwrap()
+        } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected remainder rollback batch");
         };
@@ -1352,7 +1353,7 @@ async fn policy_rollback_rib_wait_has_one_cross_partition_deadline() {
         let RibUpdate::RestorePeerExportPoliciesAuthoritatively {
             replacements,
             reply,
-        } = rib_rx.recv().await.unwrap()
+        } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected cohort rollback batch");
         };
@@ -1462,7 +1463,7 @@ async fn policy_rollback_rib_deadline_starts_after_session_restores() {
         let RibUpdate::RestorePeerExportPoliciesAuthoritatively {
             replacements,
             reply,
-        } = rib_rx.recv().await.unwrap()
+        } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected exact rollback RIB batch");
         };
@@ -1562,7 +1563,7 @@ async fn timed_out_policy_rollback_rearms_import_and_export_retry_intent() {
             let RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
                 replacements,
                 reply,
-            } = rib_rx.recv().await.unwrap()
+            } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
             else {
                 panic!("expected forward RIB command");
             };
@@ -1583,7 +1584,7 @@ async fn timed_out_policy_rollback_rearms_import_and_export_retry_intent() {
         let RibUpdate::RestorePeerExportPoliciesAuthoritatively {
             replacements,
             reply,
-        } = rib_rx.recv().await.unwrap()
+        } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected exact rollback RIB batch");
         };
@@ -1674,7 +1675,7 @@ async fn policy_rollback_skips_refresh_when_rib_restore_cannot_register() {
         let RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
             replacements,
             reply,
-        } = rib_rx.recv().await.unwrap()
+        } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected first forward RIB command");
         };
@@ -1687,7 +1688,7 @@ async fn policy_rollback_skips_refresh_when_rib_restore_cannot_register() {
         let RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
             replacements,
             reply,
-        } = rib_rx.recv().await.unwrap()
+        } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected second forward RIB command");
         };
@@ -1742,7 +1743,7 @@ async fn export_only_snapshot_reasserts_prior_import_after_remainder_ack_loss() 
     let rib_task = tokio::spawn(async move {
         let mut batches = Vec::new();
         let mut singles = Vec::new();
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::ReplacePeerExportPolicies {
                     replacements,
@@ -1908,7 +1909,7 @@ async fn authoritative_remainder_batches_each_shared_export_pair() {
                 .map(|replacement| replacement.peer.addr())
                 .collect::<Vec<_>>()
         };
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::ReplacePeerExportPolicies {
                     replacements,
@@ -2055,7 +2056,7 @@ async fn batched_remainder_pair_defers_route_refresh_past_its_rib_batch() {
     let refreshes_at_batch = refreshes.clone();
     let rib_task = tokio::spawn(async move {
         let mut seen = Vec::new();
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::ReplacePeerExportPolicies { reply, .. } => {
                     let _ = reply.send(Ok(rustbgpd_rib::ExportPolicyCohortOutcome::Committed));
@@ -2190,7 +2191,7 @@ async fn second_remainder_pair_failure_restores_both_pairs_after_first_pair_refr
                 .map(|replacement| replacement.peer.addr())
                 .collect::<Vec<_>>()
         };
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::ReplacePeerExportPolicies { reply, .. } => {
                     let _ = reply.send(Ok(rustbgpd_rib::ExportPolicyCohortOutcome::Committed));
@@ -2353,7 +2354,7 @@ async fn paced_policy_rollback(stall_at: Option<usize>, distinct_priors: bool) -
                 .map(|replacement| replacement.peer.addr())
                 .collect::<Vec<_>>()
         };
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::ReplacePeerExportPolicy { reply, .. } => {
                     let _ = reply.send(Ok(()));
@@ -2656,7 +2657,7 @@ async fn timed_remainder_pair_batches(
         let started = tokio::time::Instant::now();
         let mut commands: Vec<(&'static str, Vec<IpAddr>, u64)> = Vec::new();
         let (mut batches, mut held) = (0, Vec::new());
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             let at = started.elapsed().as_secs();
             match update {
                 RibUpdate::ReplacePeerExportPolicies {
@@ -2842,7 +2843,7 @@ async fn run_remainder_pair_with_deferred_members(
     let rib_task = tokio::spawn(async move {
         let mut seen = Vec::new();
         let mut paced_commands = 0;
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::ReplacePeerExportPolicies { reply, .. } => {
                     let _ = reply.send(Ok(rustbgpd_rib::ExportPolicyCohortOutcome::Committed));
@@ -3063,7 +3064,7 @@ async fn remainder_pair_deferred_refresh_failure_rolls_the_walk_back() {
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(32);
     let rib_task = tokio::spawn(async move {
         let mut seen: RecordedRibCommands = Vec::new();
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::ReplacePeerExportPolicies { reply, .. } => {
                     let _ = reply.send(Ok(rustbgpd_rib::ExportPolicyCohortOutcome::Committed));
@@ -3235,7 +3236,7 @@ async fn run_large_remainder_pair(layout: LargePairLayout) -> LargePairRun {
         async move {
             let mut seen: RecordedRibCommands = Vec::new();
             let mut refreshes_at_batch = Vec::new();
-            while let Some(update) = rib_rx.recv().await {
+            while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
                 match update {
                     RibUpdate::ReplacePeerExportPolicies { reply, .. } => {
                         let _ = reply.send(Ok(rustbgpd_rib::ExportPolicyCohortOutcome::Committed));
@@ -3580,7 +3581,7 @@ async fn restored_rollback_partition_renews_the_budget_for_the_next_partition() 
     let rib_task = tokio::spawn(async move {
         let started = tokio::time::Instant::now();
         let mut seen: Vec<(&'static str, Vec<IpAddr>, u64)> = Vec::new();
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             let at = started.elapsed().as_secs();
             match update {
                 RibUpdate::ReplacePeerExportPolicies { reply, .. } => {
@@ -3731,7 +3732,7 @@ async fn run_three_single_member_pairs(
     let installed_at_command = installed.clone();
     let rib_task = tokio::spawn(async move {
         let mut commands: Vec<InterleavedRibCommand> = Vec::new();
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
                     replacements,
@@ -3912,7 +3913,7 @@ async fn unit_route_refreshes_do_not_spend_the_next_units_stall_timeout() {
     let rib_task = tokio::spawn(async move {
         let started = tokio::time::Instant::now();
         let mut commands: Vec<(&'static str, usize, u64)> = Vec::new();
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             let at = started.elapsed().as_secs();
             match update {
                 RibUpdate::ReplacePeerExportPolicies {
@@ -4077,7 +4078,7 @@ fn fail_export_unit(
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(32);
     let rib_task = tokio::spawn(async move {
         let mut seen: RecordedRibCommands = Vec::new();
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
                     replacements,
@@ -4241,7 +4242,7 @@ async fn non_clean_probe_armed_obligation_survives_same_dispatch_failure() {
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(16);
     let rib_task = tokio::spawn(async move {
         let mut seen: RecordedRibCommands = Vec::new();
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
                     let _ = reply.send(Ok(()));

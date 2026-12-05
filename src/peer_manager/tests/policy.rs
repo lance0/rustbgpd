@@ -1625,7 +1625,7 @@ async fn owned_policy_failure_diagnostic_never_carries_rib_secret_text() {
             .send(Err(rustbgpd_rib::RibCommandError::internal(SECRET)))
             .unwrap();
         let RibUpdate::RestorePeerExportPoliciesAuthoritatively { reply, .. } =
-            rib_rx.recv().await.unwrap()
+            recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected exact rollback RIB batch");
         };
