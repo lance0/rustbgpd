@@ -2507,7 +2507,7 @@ pub(in crate::manager) const COMMIT_MEMBERS_PER_POLL: usize = 8;
 /// the 200 ms readiness deadline) while decoupling paced throughput from
 /// fleet size — a fixed 8-item poll at ~10 ms of interleaved actor work per
 /// poll seam cost ~0.88 s of staggered emission at 700 members.
-const FLUSH_POLL_BUDGET: std::time::Duration = std::time::Duration::from_millis(25);
+pub const FLUSH_POLL_BUDGET: std::time::Duration = std::time::Duration::from_millis(25);
 
 /// The flush budget a new manager starts with. Unit tests can force it with
 /// `RUSTBGPD_TEST_FLUSH_BUDGET_US` so every update paces, which makes a test

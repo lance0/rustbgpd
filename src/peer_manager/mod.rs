@@ -1218,6 +1218,9 @@ pub struct PeerManager {
     /// Hold an inbound replacement before the old task ends.
     #[cfg(test)]
     test_retirement_hold: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    /// Family requests allowed per RIB service interval and in flight at once.
+    /// Fixed in production; the paused-clock tests scale this down.
+    deferred_refresh_issue_width: usize,
 }
 
 impl PeerManager {
@@ -1373,6 +1376,12 @@ impl PeerManager {
             ),
             "published datasets are the live config's bindings"
         );
+    }
+
+    #[cfg(test)]
+    fn set_deferred_refresh_issue_width(&mut self, width: usize) {
+        assert!(width > 0);
+        self.deferred_refresh_issue_width = width;
     }
 
     /// Replace the live configuration, republishing its dataset bindings in
@@ -2363,6 +2372,7 @@ impl PeerManager {
             test_command_hook: None,
             #[cfg(test)]
             test_retirement_hold: None,
+            deferred_refresh_issue_width: OWNED_WALK_EVENT_BUDGET,
         }
     }
 

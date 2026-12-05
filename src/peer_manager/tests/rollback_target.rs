@@ -1,17 +1,10 @@
 use super::*;
 
 fn context() -> PolicySnapshotContext {
-    PolicySnapshotContext {
-        forward: LazyRibBudget::default(),
-        rollback: LazyRibBudget::default(),
-        clean_state_window: CleanStateQueryWindow::default(),
-        down_imports: BTreeMap::new(),
-        settled_imports: Vec::new(),
-        carried_exports: Vec::new(),
-        operator_reads: OperatorReadAdmission::Served,
-        install: rustbgpd_transport::ImportPolicyInstall::Change,
-        reset_sessions: Vec::new(),
-    }
+    PolicySnapshotContext::new(
+        OperatorReadAdmission::Served,
+        rustbgpd_transport::ImportPolicyInstall::Change,
+    )
 }
 
 impl PeerManager {

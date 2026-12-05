@@ -76,7 +76,6 @@ pub use event::{EvpnRouteEvent, RouteEvent, RouteEventType};
 /// Shared with transport's address-keyed outbound maps.
 pub use fast_hash::AddrHasher;
 pub use loc_rib::LocRib;
-pub use manager::RibManager;
 pub use manager::{
     ConditionEntryStatus, ConditionalAdvertiseIf, ConditionalAdvertisement,
     ConditionalAdvertisementCapture, ConditionalAdvertisementSet, ConditionalAdvertisementStatus,
@@ -92,6 +91,7 @@ pub use manager::{
     EorGraceConfig, EorGracePeerConfig, EorGraceTarget, ReplayComplete, SelectionDeferralConfig,
     SelectionDeferralWaiterConfig,
 };
+pub use manager::{FLUSH_POLL_BUDGET, RibManager};
 #[cfg(feature = "bench-internals")]
 pub use manager::{SourceDepartureProbe, SourceDepartureSnapshot};
 #[cfg(feature = "bench-internals")]

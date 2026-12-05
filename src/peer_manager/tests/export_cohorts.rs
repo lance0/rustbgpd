@@ -3948,6 +3948,9 @@ async fn unit_route_refreshes_do_not_spend_the_next_units_stall_timeout() {
     });
     let mut manager = test_peer_manager();
     manager.rib_tx = rib_tx;
+    // Keep the 300 independent refresh waits on the critical path: the
+    // following RIB command must still succeed after >120 s of session work.
+    manager.set_deferred_refresh_issue_width(1);
     let installs = Arc::new(AtomicUsize::new(0));
     for &address in cohort.iter().chain([&retrying]) {
         insert_test_managed_peer(

@@ -461,8 +461,8 @@ const WAIT_SITES: &[WaitSite] = &[
         completion: Completion::ExportRestored,
     },
     WaitSite {
-        site: "policy.rs::dispatch_deferred_refresh",
-        awaits: "PeerCommand::QueryState before the deferred Route Refresh (non-clean reload)",
+        site: "policy.rs::await_deferred_refresh",
+        awaits: "post-commit dispatch probe, outstanding family replies, or next issue grant",
         drive: Drive::ForwardCohort {
             import_delta: true,
             cohort_reply: CohortReply::Committed,
@@ -2840,7 +2840,11 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
         1,
         "not a session: starts the detached outbound refresher",
     ),
-    ("lifecycle.rs::send", 1, PREDATES_SESSION_INVENTORY),
+    (
+        "lifecycle.rs::send_family",
+        1,
+        "returns an owned command future; deferred issuance drives it independently of the actor",
+    ),
     ("mod.rs::dispatch_command", 3, PREDATES_SESSION_INVENTORY),
     (
         "notifications.rs::wait",
@@ -2853,6 +2857,11 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
         1,
         "no command wait: aborts the session task and joins the cancellation, which \
          completes at the task's next suspension point",
+    ),
+    (
+        "policy.rs::query_deferred_refresh_state",
+        1,
+        "the non-clean probe runs under await_deferred_refresh, which serves reads and readiness",
     ),
     (
         "policy.rs::try_apply_export_only_policy_cohort",

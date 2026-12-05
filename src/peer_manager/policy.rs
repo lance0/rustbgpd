@@ -622,6 +622,52 @@ impl LazyRibBudget {
     }
 }
 
+/// Shared across partitions of the same settlement; acknowledgements release
+/// capacity but never replenish grants.
+#[derive(Default)]
+struct DeferredRefreshGrants {
+    window_started: Option<tokio::time::Instant>,
+    granted: usize,
+}
+
+impl DeferredRefreshGrants {
+    /// Take one grant if the current window still has one. The first check
+    /// opens the first window; a later check at or past this window's end
+    /// opens exactly one new window, so missed intervals never accumulate.
+    fn take(&mut self, now: tokio::time::Instant, width: usize) -> bool {
+        let started = *self.window_started.get_or_insert(now);
+        if now.saturating_duration_since(started) >= rustbgpd_rib::FLUSH_POLL_BUDGET {
+            self.window_started = Some(now);
+            self.granted = 0;
+        }
+        if self.granted < width {
+            self.granted += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Wake for a local reply, the next refused grant, or the walk's service
+    /// interval if we're just draining outstanding requests.
+    async fn wait<F: Future>(
+        &self,
+        flights: &mut futures::stream::FuturesUnordered<F>,
+        waiting_for_grant: bool,
+    ) -> Option<F::Output> {
+        use futures::StreamExt as _;
+        let start = if waiting_for_grant {
+            self.window_started.expect("a grant was refused")
+        } else {
+            tokio::time::Instant::now()
+        };
+        tokio::select! {
+            reply = flights.next(), if !flights.is_empty() => reply,
+            () = tokio::time::sleep_until(start + rustbgpd_rib::FLUSH_POLL_BUDGET) => None,
+        }
+    }
+}
+
 /// Per-transaction state of one resolved policy snapshot: the RIB budgets its
 /// walks share, the clean-convergence retry window, and the operator-read
 /// admission its owner decided at entry.
@@ -654,6 +700,110 @@ struct PolicySnapshotContext {
     /// not be refreshed ([`PeerManager::reset_unrefreshable_restore`]), in
     /// the order they were reset.
     reset_sessions: Vec<PeerKey>,
+    /// Deferred Route Refresh issuance ledger, shared by every partition of
+    /// this transaction so a cohort-to-remainder handoff does not reset it.
+    refresh_grants: DeferredRefreshGrants,
+}
+
+impl PolicySnapshotContext {
+    fn new(
+        operator_reads: OperatorReadAdmission,
+        install: rustbgpd_transport::ImportPolicyInstall,
+    ) -> Self {
+        Self {
+            forward: LazyRibBudget::default(),
+            rollback: LazyRibBudget::default(),
+            clean_state_window: CleanStateQueryWindow::default(),
+            down_imports: BTreeMap::new(),
+            settled_imports: Vec::new(),
+            carried_exports: Vec::new(),
+            operator_reads,
+            install,
+            reset_sessions: Vec::new(),
+            refresh_grants: DeferredRefreshGrants::default(),
+        }
+    }
+}
+
+/// One peer whose post-commit Route Refresh a partition owns, in caller order.
+struct DeferredRefreshMember<'a> {
+    /// Index into the caller's captured/applied vectors.
+    caller_index: usize,
+    peer_key: &'a PeerKey,
+    /// Session the owning apply captured; its replacement never receives this.
+    session_id: u64,
+    import_policy: Option<&'a PolicyChain>,
+    export_policy: Option<&'a PolicyChain>,
+}
+
+/// A session with another negotiated-or-configured family to consider.
+struct DeferredRefreshActive {
+    member: usize,
+    plan: super::lifecycle::SoftResetPlan,
+    family: (rustbgpd_wire::Afi, rustbgpd_wire::Safi),
+    delivered: bool,
+}
+
+impl DeferredRefreshActive {
+    fn issue(
+        self,
+    ) -> impl Future<Output = (Self, Result<(), rustbgpd_transport::PeerCommandError>)> {
+        let request = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+            self.plan.send_family(self.family),
+        ));
+        // Keep the member outside the task: even a lost task result means
+        // possible delivery for this exact original session.
+        async move {
+            let reply = request
+                .await
+                .unwrap_or(Err(rustbgpd_transport::PeerCommandError::ReplyDropped));
+            (self, reply)
+        }
+    }
+}
+
+/// The phase's exact completed deliveries and the failure that stopped it.
+#[derive(Default)]
+struct DeferredRefreshOutcome {
+    /// Caller indices whose session may already have begun re-sending under
+    /// the candidate chain: an accepted family or an ambiguous reply.
+    delivered: Vec<usize>,
+    failure: Option<(usize, PolicyApplyFailure)>,
+}
+
+impl DeferredRefreshOutcome {
+    /// Record the earliest caller-order failure and stop issuing.
+    fn fail(&mut self, caller_index: usize, failure: PolicyApplyFailure) {
+        if self
+            .failure
+            .as_ref()
+            .is_none_or(|(reported, _)| caller_index < *reported)
+        {
+            self.failure = Some((caller_index, failure));
+        }
+    }
+}
+
+/// The original session is gone: clean convergence fails closed; otherwise
+/// cancel without crediting a replacement.
+fn deferred_refresh_epoch_lost(
+    member: &DeferredRefreshMember<'_>,
+    batch: &mut DeferredRefreshOutcome,
+    require_clean_convergence: bool,
+) {
+    if require_clean_convergence {
+        batch.fail(
+            member.caller_index,
+            PolicyApplyFailure {
+                code: RuntimeConfigPolicyFailureCode::StateSessionGone,
+                message: format!(
+                    "Route Refresh target session for {} was replaced before its request was issued",
+                    member.peer_key.address
+                ),
+                refresh_delivery_began: false,
+            },
+        );
+    }
 }
 
 /// One peer's policy apply, stopped after its session legs and before its RIB
@@ -1867,17 +2017,7 @@ impl PeerManager {
         let owns_actor = self.begin_owned_walk();
         // The forward RIB budget is anchored by the walk itself (see the
         // preflight below); the rollback budget by the first compensation.
-        let mut context = PolicySnapshotContext {
-            forward: LazyRibBudget::default(),
-            rollback: LazyRibBudget::default(),
-            clean_state_window: CleanStateQueryWindow::default(),
-            down_imports: BTreeMap::new(),
-            settled_imports: Vec::new(),
-            carried_exports: Vec::new(),
-            operator_reads,
-            install,
-            reset_sessions: Vec::new(),
-        };
+        let mut context = PolicySnapshotContext::new(operator_reads, install);
         let mut outcome = self
             .apply_resolved_policy_snapshot_classified_inner(
                 targets,
@@ -2689,37 +2829,40 @@ impl PeerManager {
                 // event as one between two pairs: the routes it re-admits reach
                 // a member still awaiting its batch under the old export chain,
                 // and that member's batch then moves it on the delta.
+                let mut refresh_members: Vec<DeferredRefreshMember<'_>> = Vec::new();
                 for (target, plan) in &planned {
-                    if plan.refresh_failure.is_some()
-                        && !self.adopt_policies_of_held_task_exit(
-                            &plan.peer_key,
-                            target.import_policy.as_ref(),
-                            target.export_policy.as_ref(),
-                        )
-                        && let Err(apply_error) = self
-                            .dispatch_deferred_refresh(
-                                &plan.peer_key,
-                                context,
-                                require_clean_convergence,
-                                refresh_count,
-                            )
-                            .await
-                    {
-                        applied[plan.prior_index].adj_rib_in_may_have_moved =
-                            apply_error.refresh_delivery_began;
-                        let address = plan.peer_key.address;
-                        return Err(self
-                            .fail_authoritative_walk(
-                                applied,
-                                context,
-                                require_clean_convergence,
-                                address,
-                                &apply_error,
-                            )
-                            .await);
+                    if plan.refresh_failure.is_some() {
+                        refresh_members.push(DeferredRefreshMember {
+                            caller_index: plan.prior_index,
+                            peer_key: &plan.peer_key,
+                            session_id: plan.session_id,
+                            import_policy: target.import_policy.as_ref(),
+                            export_policy: target.export_policy.as_ref(),
+                        });
                     }
-                    applied[plan.prior_index].adj_rib_in_may_have_moved =
-                        plan.refresh_failure.is_some();
+                }
+                let outcome = self
+                    .dispatch_deferred_refreshes(
+                        &refresh_members,
+                        context,
+                        require_clean_convergence,
+                        refresh_count,
+                    )
+                    .await;
+                for &caller_index in &outcome.delivered {
+                    applied[caller_index].adj_rib_in_may_have_moved = true;
+                }
+                if let Some((caller_index, apply_error)) = outcome.failure {
+                    let address = applied[caller_index].policy.address;
+                    return Err(self
+                        .fail_authoritative_walk(
+                            applied,
+                            context,
+                            require_clean_convergence,
+                            address,
+                            &apply_error,
+                        )
+                        .await);
                 }
                 // The refreshes are session round trips, not RIB work: the
                 // stall budget must not charge the next unit's RIB step for
@@ -3420,86 +3563,338 @@ impl PeerManager {
         // whose task ended during it is held here, before the first refresh
         // probes its session.
         self.serve_walk_events(&mut context.forward).await;
+        let mut refresh_members: Vec<DeferredRefreshMember<'_>> = Vec::new();
         for (index, (target, peer_key)) in targets.iter().zip(&peer_keys).enumerate() {
-            if import_deltas[index]
-                && !self.adopt_policies_of_held_task_exit(
+            if import_deltas[index] {
+                refresh_members.push(DeferredRefreshMember {
+                    caller_index: index,
                     peer_key,
-                    target.import_policy.as_ref(),
-                    target.export_policy.as_ref(),
-                )
-                && let Err(failure) = self
-                    .dispatch_deferred_refresh(
-                        peer_key,
-                        context,
-                        require_clean_convergence,
-                        &mut phase_timings.refresh_count,
-                    )
-                    .await
-            {
-                // This member's own refresh failed at the refresh step, so an
-                // earlier family may already have been requested under the
-                // candidate chain and its rollback owes a refresh back. Later
-                // members keep the flag false: no refresh was ever fired for
-                // them. Their sessions have been running the new import chain
-                // since the setup hot-apply, so the restore reasserts the
-                // prior chain and its Route Refresh must succeed for the
-                // rollback to be exact.
-                captured[index].adj_rib_in_may_have_moved = failure.refresh_delivery_began;
-                let rollback = self
-                    .restore_resolved_policies(captured, context, require_clean_convergence)
-                    .await;
-                return Some(Err(match rollback {
-                    Ok(()) => PolicySnapshotFailure::compensated_code(
-                        failure.code,
-                        format!(
-                            "failed to apply resolved policy to {}: {failure}; already-applied peers restored",
-                            target.address
-                        ),
-                    ),
-                    Err(restore_error) => PolicySnapshotFailure::ambiguous_code(
-                        restore_error.code,
-                        format!(
-                            "failed to apply resolved policy to {}: {failure}; restoring already-applied peers also failed: {restore_error}",
-                            target.address
-                        ),
-                    ),
-                }));
+                    session_id: captured[index].session_id,
+                    import_policy: target.import_policy.as_ref(),
+                    export_policy: target.export_policy.as_ref(),
+                });
             }
-            captured[index].adj_rib_in_may_have_moved = import_deltas[index];
-            self.serve_walk_events(&mut context.forward).await;
+        }
+        let outcome = self
+            .dispatch_deferred_refreshes(
+                &refresh_members,
+                context,
+                require_clean_convergence,
+                &mut phase_timings.refresh_count,
+            )
+            .await;
+        for &caller_index in &outcome.delivered {
+            captured[caller_index].adj_rib_in_may_have_moved = true;
+        }
+        if let Some((caller_index, failure)) = outcome.failure {
+            let failed_target = &targets[caller_index];
+            let rollback = self
+                .restore_resolved_policies(captured, context, require_clean_convergence)
+                .await;
+            return Some(Err(match rollback {
+                Ok(()) => PolicySnapshotFailure::compensated_code(
+                    failure.code,
+                    format!(
+                        "failed to apply resolved policy to {}: {failure}; already-applied peers restored",
+                        failed_target.address
+                    ),
+                ),
+                Err(restore_error) => PolicySnapshotFailure::ambiguous_code(
+                    restore_error.code,
+                    format!(
+                        "failed to apply resolved policy to {}: {failure}; restoring already-applied peers also failed: {restore_error}",
+                        failed_target.address
+                    ),
+                ),
+            }));
         }
         phase_timings.deferred_refresh_dispatch_us = elapsed_us(deferred_refresh_started);
         Some(Ok(captured))
     }
 
-    /// Fire one peer's Route Refresh after the RIB step it was deferred past
-    /// has committed. The session is probed again first, since the RIB step
-    /// may have taken a long time.
+    /// Pace the post-commit Route Refreshes of one resolved policy partition.
     ///
-    /// A failed refresh arms `pending_refresh` and is fatal, exactly as on
-    /// the per-peer path; a restore resets a session that cannot be
-    /// refreshed instead ([`Self::reset_unrefreshable_restore`]). A
-    /// positively known-down peer owes nothing: its
-    /// `AdjRibIn` is empty until `PeerUp` installs the accepted session
-    /// chain. Under `require_clean_convergence` an ambiguous observation
-    /// (`SessionGone` / `TimedOut`) fails closed, as it cannot prove the
-    /// session kept the edit; otherwise a peer that is not Established arms
-    /// `pending_refresh` for the retry pipeline.
-    async fn dispatch_deferred_refresh(
+    /// Each member is probed on the session its owning apply captured. A
+    /// bounded working set (retained plans plus owned request tasks, together
+    /// at most `deferred_refresh_issue_width`) issues one family per grant, so
+    /// a held reply blocks only its own next family. Grants are checked
+    /// immediately before each issue: at most the width per
+    /// [`rustbgpd_rib::FLUSH_POLL_BUDGET`], the same number outstanding, and
+    /// unused grants do not accumulate.
+    ///
+    /// Completed requests are settled before every refill and after every
+    /// probe or wait. A definitive failure stops probes and issues; owned
+    /// requests still settle and keep their own outcomes. On a `Restore`
+    /// install a same-epoch `Unsupported` is recovered by the existing reset.
+    async fn dispatch_deferred_refreshes(
         &mut self,
-        peer_key: &PeerKey,
+        members: &[DeferredRefreshMember<'_>],
         context: &mut PolicySnapshotContext,
         require_clean_convergence: bool,
         refresh_count: &mut usize,
-    ) -> Result<(), PolicyApplyFailure> {
-        let Some(commands) = self
-            .peers
-            .get(peer_key)
-            .map(|managed| managed.handle().commands_sender())
-        else {
-            return Ok(());
+    ) -> DeferredRefreshOutcome {
+        use futures::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
+
+        let width = self.deferred_refresh_issue_width;
+        let mut outcome = DeferredRefreshOutcome::default();
+        let mut members_left = members.iter().enumerate();
+        let mut ready = std::collections::VecDeque::<DeferredRefreshActive>::new();
+        let mut flights = FuturesUnordered::new();
+        loop {
+            // Settle ready replies before granting further work. On a rejection
+            // drain every issued request; unissued families owe no new refresh.
+            let done = flights.next().now_or_never().flatten();
+            if let Some((active, reply)) = done {
+                self.settle_deferred_refresh(
+                    active,
+                    reply,
+                    members,
+                    context,
+                    &mut outcome,
+                    &mut ready,
+                )
+                .await;
+                continue;
+            }
+            if outcome.failure.is_none() {
+                if let Some(active) = ready.front() {
+                    let member = &members[active.member];
+                    if self.adopt_policies_of_held_task_exit(
+                        member.peer_key,
+                        member.import_policy,
+                        member.export_policy,
+                    ) {
+                        ready.pop_front();
+                        continue;
+                    }
+                    if self
+                        .peers
+                        .get(member.peer_key)
+                        .is_none_or(|m| m.session_id() != member.session_id)
+                    {
+                        deferred_refresh_epoch_lost(
+                            member,
+                            &mut outcome,
+                            require_clean_convergence,
+                        );
+                        ready.pop_front();
+                        continue;
+                    }
+                    if context
+                        .refresh_grants
+                        .take(tokio::time::Instant::now(), width)
+                    {
+                        let active = ready.pop_front().expect("front was present");
+                        flights.push(active.issue());
+                        continue;
+                    }
+                } else if flights.len() < width
+                    && let Some((i, member)) = members_left.next()
+                {
+                    if let Some(active) = self
+                        .probe_deferred_refresh(
+                            member,
+                            i,
+                            &mut outcome,
+                            context,
+                            require_clean_convergence,
+                            refresh_count,
+                        )
+                        .await
+                    {
+                        ready.push_back(active);
+                    }
+                    self.serve_walk_events(&mut context.forward).await;
+                    continue;
+                }
+            }
+            if flights.is_empty() && (ready.is_empty() || outcome.failure.is_some()) {
+                break;
+            }
+            let wait = context
+                .refresh_grants
+                .wait(&mut flights, outcome.failure.is_none() && !ready.is_empty());
+            if let Some((active, reply)) = self
+                .await_deferred_refresh(wait, context.operator_reads)
+                .await
+            {
+                self.settle_deferred_refresh(
+                    active,
+                    reply,
+                    members,
+                    context,
+                    &mut outcome,
+                    &mut ready,
+                )
+                .await;
+            }
+            self.serve_walk_events(&mut context.forward).await;
+        }
+        outcome
+    }
+
+    /// Drive one deferred-refresh step while serving readiness and reads.
+    async fn await_deferred_refresh<F>(
+        &mut self,
+        future: F,
+        operator_reads: OperatorReadAdmission,
+    ) -> F::Output
+    where
+        F: Future,
+    {
+        self.await_with_readiness(future, operator_reads).await
+    }
+
+    async fn settle_deferred_refresh(
+        &mut self,
+        mut active: DeferredRefreshActive,
+        reply: Result<(), rustbgpd_transport::PeerCommandError>,
+        members: &[DeferredRefreshMember<'_>],
+        context: &mut PolicySnapshotContext,
+        outcome: &mut DeferredRefreshOutcome,
+        ready: &mut std::collections::VecDeque<DeferredRefreshActive>,
+    ) {
+        let member = &members[active.member];
+        let result = active.plan.settle(active.family, reply);
+        // Record the first accepted (or ambiguous) family immediately. Its
+        // next family may still be waiting for a grant when another peer fails.
+        if !active.delivered
+            && result
+                .as_ref()
+                .map_or_else(|e| e.delivery_began, |sent| *sent)
+        {
+            active.delivered = true;
+            outcome.delivered.push(member.caller_index);
+        }
+        if let Err(err) = result {
+            let mut failure = Err(err);
+            if context.install == rustbgpd_transport::ImportPolicyInstall::Restore
+                && self
+                    .peers
+                    .get(member.peer_key)
+                    .is_some_and(|m| m.session_id() == member.session_id)
+            {
+                failure = self
+                    .reset_unrefreshable_restore(
+                        member.peer_key,
+                        failure,
+                        &mut context.reset_sessions,
+                    )
+                    .await;
+            }
+            if let Err(err) = failure {
+                self.arm_deferred_refresh_pending(member.peer_key, member.session_id);
+                outcome.fail(
+                    member.caller_index,
+                    PolicyApplyFailure {
+                        code: RuntimeConfigPolicyFailureCode::RouteRefreshRejected,
+                        message: format!("route refresh: {}", err.error),
+                        refresh_delivery_began: err.delivery_began,
+                    },
+                );
+            }
+        } else if let Some(next) = active.plan.next_family() {
+            active.family = next;
+            if outcome.failure.is_none() {
+                ready.push_back(active);
+            }
+        } else {
+            active.plan.log_requested();
+        }
+    }
+
+    /// Probe one member on the session its owning apply captured.
+    async fn probe_deferred_refresh(
+        &mut self,
+        member: &DeferredRefreshMember<'_>,
+        index: usize,
+        batch: &mut DeferredRefreshOutcome,
+        context: &mut PolicySnapshotContext,
+        require_clean_convergence: bool,
+        refresh_count: &mut usize,
+    ) -> Option<DeferredRefreshActive> {
+        if self.adopt_policies_of_held_task_exit(
+            member.peer_key,
+            member.import_policy,
+            member.export_policy,
+        ) {
+            return None;
+        }
+        let commands = match self.peers.get(member.peer_key) {
+            Some(managed) if managed.session_id() == member.session_id => {
+                managed.handle().commands_sender()
+            }
+            Some(_) => {
+                deferred_refresh_epoch_lost(member, batch, require_clean_convergence);
+                return None;
+            }
+            None => return None,
         };
-        let state = if require_clean_convergence {
+        let state = self
+            .query_deferred_refresh_state(commands, context, require_clean_convergence)
+            .await;
+        self.drain_readiness_queries().await;
+        let session_gone = matches!(&state, StateQueryOutcome::SessionGone);
+        match state {
+            StateQueryOutcome::State(state) if state.fsm_state == SessionState::Established => {
+                if self
+                    .peers
+                    .get(member.peer_key)
+                    .is_none_or(|managed| managed.session_id() != member.session_id)
+                {
+                    deferred_refresh_epoch_lost(member, batch, require_clean_convergence);
+                    return None;
+                }
+                let mut plan = self
+                    .soft_reset_target(member.peer_key)
+                    .ok()?
+                    .plan(Vec::new());
+                *refresh_count += 1;
+                if let Some(family) = plan.next_family() {
+                    return Some(DeferredRefreshActive {
+                        member: index,
+                        plan,
+                        family,
+                        delivered: false,
+                    });
+                }
+                plan.log_requested();
+            }
+            StateQueryOutcome::State(_) if require_clean_convergence => {}
+            StateQueryOutcome::SessionGone | StateQueryOutcome::TimedOut
+                if require_clean_convergence =>
+            {
+                self.arm_deferred_refresh_pending(member.peer_key, member.session_id);
+                batch.fail(
+                    member.caller_index,
+                    PolicyApplyFailure {
+                        code: if session_gone {
+                            RuntimeConfigPolicyFailureCode::StateSessionGone
+                        } else {
+                            RuntimeConfigPolicyFailureCode::StateRetryExhausted
+                        },
+                        message: "Route Refresh target state was not provably Established"
+                            .to_string(),
+                        refresh_delivery_began: false,
+                    },
+                );
+            }
+            _ => {
+                self.arm_deferred_refresh_pending(member.peer_key, member.session_id);
+            }
+        }
+        None
+    }
+
+    /// Probe one original session, retrying clean-convergence timeouts in the
+    /// transaction's shared window.
+    async fn query_deferred_refresh_state(
+        &mut self,
+        commands: tokio::sync::mpsc::Sender<rustbgpd_transport::PeerCommand>,
+        context: &mut PolicySnapshotContext,
+        require_clean_convergence: bool,
+    ) -> StateQueryOutcome {
+        if require_clean_convergence {
             self.query_clean_session_state(
                 commands,
                 &mut context.clean_state_window,
@@ -3507,7 +3902,7 @@ impl PeerManager {
             )
             .await
         } else {
-            self.await_with_readiness(
+            self.await_deferred_refresh(
                 rustbgpd_transport::PeerHandle::query_state_outcome_with(
                     commands,
                     PEER_QUERY_TIMEOUT,
@@ -3515,57 +3910,19 @@ impl PeerManager {
                 context.operator_reads,
             )
             .await
-        };
-        self.drain_readiness_queries().await;
-        let arm_pending_refresh = |manager: &mut Self| {
-            if let Some(managed) = manager.peers.get_mut(peer_key) {
-                managed.pending_refresh = true;
-            }
-        };
-        match state {
-            StateQueryOutcome::State(state) if state.fsm_state == SessionState::Established => {
-                *refresh_count += 1;
-                let mut refreshed = self
-                    .soft_reset_in_reporting_delivery(peer_key.clone(), Vec::new())
-                    .await;
-                if context.install == rustbgpd_transport::ImportPolicyInstall::Restore {
-                    refreshed = self
-                        .reset_unrefreshable_restore(
-                            peer_key,
-                            refreshed,
-                            &mut context.reset_sessions,
-                        )
-                        .await;
-                }
-                let Err(failure) = refreshed else {
-                    return Ok(());
-                };
-                arm_pending_refresh(self);
-                Err(PolicyApplyFailure {
-                    code: RuntimeConfigPolicyFailureCode::RouteRefreshRejected,
-                    message: format!("route refresh: {}", failure.error),
-                    refresh_delivery_began: failure.delivery_began,
-                })
-            }
-            StateQueryOutcome::State(_) if require_clean_convergence => Ok(()),
-            StateQueryOutcome::SessionGone | StateQueryOutcome::TimedOut
-                if require_clean_convergence =>
-            {
-                arm_pending_refresh(self);
-                Err(PolicyApplyFailure {
-                    code: if matches!(state, StateQueryOutcome::SessionGone) {
-                        RuntimeConfigPolicyFailureCode::StateSessionGone
-                    } else {
-                        RuntimeConfigPolicyFailureCode::StateRetryExhausted
-                    },
-                    message: "Route Refresh target state was not provably Established".to_string(),
-                    refresh_delivery_began: false,
-                })
-            }
-            _ => {
-                arm_pending_refresh(self);
-                Ok(())
-            }
+        }
+    }
+
+    /// Arm the unfired-refresh intent only on the session that owes it; a
+    /// replacement never inherits the original epoch's intent.
+    fn arm_deferred_refresh_pending(&mut self, peer_key: &PeerKey, session_id: u64) {
+        if self
+            .peers
+            .get(peer_key)
+            .is_some_and(|m| m.session_id() == session_id)
+            && let Some(managed) = self.peers.get_mut(peer_key)
+        {
+            managed.pending_refresh = true;
         }
     }
 
