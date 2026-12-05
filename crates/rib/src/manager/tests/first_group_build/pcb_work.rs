@@ -265,12 +265,12 @@ async fn check_growth(small: (u16, u32), large: (u16, u32)) {
 
 #[tokio::test]
 async fn pcb_cold_build_bounds_broad_table_work_per_poll() {
-    check_growth((8_192, 2), (32_768, 2)).await;
+    Box::pin(check_growth((8_192, 2), (32_768, 2))).await;
 }
 
 #[tokio::test]
 async fn pcb_cold_build_bounds_crowded_prefix_work_per_poll() {
-    check_growth((1, 8_192), (1, 32_768)).await;
+    Box::pin(check_growth((1, 8_192), (1, 32_768))).await;
 }
 
 // Crowded prefixes resolve the member's slot through hundreds of fallback

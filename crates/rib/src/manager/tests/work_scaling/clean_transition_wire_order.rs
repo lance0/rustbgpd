@@ -282,10 +282,26 @@ struct Extra {
     /// group's table under [`MEMBERLESS`], as a founder that waits for a
     /// replay slot leaves its published table.
     memberless: bool,
+    /// Applied to a pending mover just before each seam, and undone just
+    /// after it, for a guard whose state the commit must not see.
+    around_seam: Option<(Guard, Guard)>,
 }
 
 /// A state change that keeps seam intake closed, applied to a pending mover.
 type Guard = fn(&mut RibManager, PeerId);
+
+/// Give `peer` an outbound prefix limit entry, as a configured limit does.
+fn limit_outbound(manager: &mut RibManager, peer: PeerId) {
+    manager.outbound_prefix_limits.insert(
+        peer,
+        crate::manager::outbound_prefix_limits::OutboundPrefixLimits::default(),
+    );
+}
+
+/// Undo [`limit_outbound`].
+fn unlimit_outbound(manager: &mut RibManager, peer: PeerId) {
+    manager.outbound_prefix_limits.remove(&peer);
+}
 
 /// The memberless table's group id, far above any the fixture allocates.
 const MEMBERLESS: usize = 1 << 20;
@@ -536,7 +552,13 @@ async fn run_with(
         // The seam after the previous poll: a no-op before the inventory
         // is sealed.
         if admit {
+            if let Some((set, _)) = extra.around_seam {
+                set(&mut manager, member(2));
+            }
             manager.admit_clean_transition_seam();
+            if let Some((_, clear)) = extra.around_seam {
+                clear(&mut manager, member(2));
+            }
             record_all(&mut wires, &mut receivers, true);
         }
         if enqueue {
@@ -1329,10 +1351,11 @@ async fn owed_keys_reach_the_movers_when_the_old_table_leaves() {
 }
 
 /// Seam intake stays closed while a guard holds, whatever the head: a
-/// pending mover with dirty or exact-export-refusal state, a
-/// defined conditional advertisement, `FlowSpec` validation, or a selection
-/// deferral that may hold. Nothing is owed, nothing reaches the outside
-/// receiver before the reply, and the UPDATEs stay queued.
+/// pending mover with dirty or exact-export-refusal state or an outbound
+/// prefix limit, a defined conditional advertisement, `FlowSpec`
+/// validation, or a selection deferral that may hold. Nothing is owed,
+/// nothing reaches the outside receiver before the reply, and the UPDATEs
+/// stay queued.
 #[tokio::test(start_paused = true)]
 async fn a_guard_keeps_seam_intake_closed() {
     let guards: [(&str, Guard); 5] = [
@@ -1363,7 +1386,25 @@ async fn a_guard_keeps_seam_intake_closed() {
             );
         }),
     ];
-    for (name, guard) in guards {
+    let cases = guards
+        .into_iter()
+        .map(|(name, guard)| {
+            (
+                name,
+                Extra {
+                    guard: Some(guard),
+                    ..Extra::default()
+                },
+            )
+        })
+        .chain([(
+            "outbound limit",
+            Extra {
+                around_seam: Some((limit_outbound as Guard, unlimit_outbound as Guard)),
+                ..Extra::default()
+            },
+        )]);
+    for (name, extra) in cases {
         let run = Box::pin(run_with(
             SMALL,
             Seam::Variants,
@@ -1371,10 +1412,7 @@ async fn a_guard_keeps_seam_intake_closed() {
             Arrival::Together,
             true,
             held_updates(),
-            Extra {
-                guard: Some(guard),
-                ..Extra::default()
-            },
+            extra,
         ))
         .await;
         assert_eq!(run.owed, (0, false), "{name}: owed");

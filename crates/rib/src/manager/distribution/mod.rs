@@ -1408,8 +1408,10 @@ pub(super) struct PendingCleanPolicyTransition {
     /// by [`RibManager::admit_clean_transition_seam`] (closure) and the seam
     /// window's settlement (`flush_pending_distribute`); emptied by
     /// [`RibManager::deliver_owed_pair_keys`] at the terminal commit poll or
-    /// in [`Self::discard_uncommitted_transition`].
-    owed: OwedPairKeys,
+    /// in [`Self::discard_uncommitted_transition`]. Boxed so the actor's
+    /// inline size, which every future holding a manager carries, grows by
+    /// one pointer.
+    owed: Box<OwedPairKeys>,
 }
 
 /// Prefixes admitted at the sealed seams of a clean transition. The pair's
@@ -1782,7 +1784,7 @@ impl PendingCleanPolicyTransition {
                 transition: None,
             }),
             created_destination: None,
-            owed: OwedPairKeys::default(),
+            owed: Box::default(),
         }
     }
 
@@ -11355,10 +11357,12 @@ impl RibManager {
     /// change what a pair member is owed beyond its keys: a conditional
     /// advertisement is defined (it can mark receivers dirty), `FlowSpec`
     /// validation is enabled or a selection deferral may hold (unicast keys
-    /// then gate other rules or families), or a pair member already has
-    /// dirty or exact-export-refusal state that a pass could settle. A
-    /// grouped member is never forced without also being dirty past the
-    /// turn that forced it: the force's setter runs its pass at once.
+    /// then gate other rules or families), a pair member already has dirty or
+    /// exact-export-refusal state that a pass could settle, or a pair member
+    /// has an outbound prefix limit (its capped slots fill in arrival order,
+    /// which the merged owed pass does not keep). A grouped member is never
+    /// forced without also being dirty past the turn that forced it: the
+    /// force's setter runs its pass at once.
     pub(super) fn admit_clean_transition_seam(&mut self) -> bool {
         let Some(pending) = self.pending_clean_policy_transition.as_ref() else {
             return false;
@@ -11373,14 +11377,17 @@ impl RibManager {
             self.grouped_member_of(*peer)
                 .is_some_and(|gid| gid == source || gid == destination)
         };
-        // The overtake lane's coupling test without its outbound-limit term:
-        // a seam takes the FIFO head and nothing behind it, so capped slots
-        // still fill in arrival order.
+        // The overtake lane's coupling test, with its outbound-limit term
+        // narrowed to the pair: outside receivers get one pass per seam
+        // window, in arrival order, but the pair's owed pass merges every
+        // seam's keys, so a capped member could admit a later prefix in
+        // place of an earlier one.
         let guarded = self.unicast_changes_couple_other_work()
             || self
                 .dirty_peers
                 .iter()
                 .chain(self.peer_unexportable.keys())
+                .chain(self.outbound_prefix_limits.keys())
                 .any(in_pair);
         self.parked.peek(&mut self.rx);
         let Some((head, shape)) = self.parked.classified_head() else {
@@ -11420,6 +11427,13 @@ impl RibManager {
 
     /// Whether a pending clean transition's owed log takes `rows` more keys
     /// on top of the open window's. Always true with no transition pending.
+    ///
+    /// A deliberate over-count: `rows` is the head's route rows, not the
+    /// distinct prefixes it adds, because a queued head may still be
+    /// undecoded wire. A head that repeats keys already owed or in the
+    /// window (1,023 announcements, then withdrawals of two of them) can
+    /// close intake early; outside receivers then get the rest after the
+    /// reply, in separate windows, and end with the same advertised set.
     fn clean_seam_room(&self, rows: usize) -> bool {
         self.pending_clean_policy_transition
             .as_ref()

@@ -735,9 +735,17 @@ of the transition and counts once as
 the transition continues, and nothing is repaired per member. Intake also
 stays closed while a conditional advertisement is defined, `FlowSpec`
 validation is enabled, a selection deferral may hold, or a member of either
-group already has dirty or exact-export-refusal state. The first three are
-the overtake lane's own closures; its outbound-prefix-limit closure is not
-needed because a seam takes only the FIFO head. The helper-stale flush
+group already has dirty or exact-export-refusal state or an outbound
+prefix limit. The first three are the overtake lane's own closures; its
+outbound-prefix-limit closure is narrowed to the pair, because outside
+receivers get one pass per seam window in arrival order while the pair's
+owed pass merges every seam's keys, and a capped member could then admit a
+later prefix in place of an earlier one. The owed-log bound counts the
+head's route rows, not the distinct prefixes it adds, since a queued head
+may still be undecoded wire; a head that repeats owed keys can therefore
+close intake early. Outside receivers then get the rest after the reply,
+possibly as an announcement and a later withdrawal rather than one
+coalesced envelope, but each ends with the same advertised set. The helper-stale flush
 after a seam pass covers only its receivers. One debug line per sealed
 transition reports the seams that admitted, the owed keys at delivery, and
 the last refusal: barrier, guard or overflow.
