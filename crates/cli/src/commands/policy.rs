@@ -3022,7 +3022,8 @@ mod tests {
             "modifications": {
                 "set_local_pref": u32::MAX, "set_med": 0, "set_next_hop": "2001:db8::2",
                 "communities_add": ["65535:65535", "0:0"], "communities_remove": ["0:7"],
-                "extended_communities_add": [u64::MAX, 0], "extended_communities_remove": [9],
+                "extended_communities_add": ["0xffffffffffffffff", "0x0000000000000000"],
+                "extended_communities_remove": ["0x0000000000000009"],
                 "large_communities_add": ["65001:1:2"], "large_communities_remove": ["65002:3:4"],
                 "as_path_prepend": [u32::MAX - 1, u32::MAX - 1, u32::MAX - 1]
             },
@@ -3032,6 +3033,12 @@ mod tests {
                 "modifications": ["med 100 -> 0"], "term": "accept-customer",
                 "term_traces": ["condition matched", "action permit"]}]
         });
+        assert_eq!(
+            crate::test_support::extended_community_strings(
+                &serde_json::to_value(import_explain_to_json(&response, "fe80::9%eth0")).unwrap()
+            ),
+            3
+        );
         assert_eq!(
             serde_json::to_value(import_explain_to_json(&response, "fe80::9%eth0")).unwrap(),
             serde_json::json!({"peer_address": "fe80::9%eth0", "prefix": "2001:db8::/48",
