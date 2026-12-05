@@ -511,47 +511,48 @@ impl Role {
         }
     }
 
-    /// The receiver's commit envelopes, sent while the transition is
-    /// pending except for the last member's.
+    /// The receiver's commit envelopes, unmarked: which commit poll sends
+    /// them depends on the commit page's charges, so [`unmark_commits`]
+    /// drops their `pending:` mark before comparing.
     fn commit(self) -> Vec<String> {
-        const SHARED: &str = "pending: +10.1.0.7/32{as64500,new} +10.1.0.8/32{as64500,new} \
+        const SHARED: &str = "+10.1.0.7/32{as64500,new} +10.1.0.8/32{as64500,new} \
                               +10.1.0.9/32{as64500,new} +10.9.0.0/32{as65101,new}";
         let rows: &[&str] = match self {
             Self::AlreadySent => &[
                 SHARED,
-                "pending: +10.1.0.1/32{as64500,new} +10.1.0.3/32{as64500_64500,new} \
+                "+10.1.0.1/32{as64500,new} +10.1.0.3/32{as64500_64500,new} \
                  +10.1.0.4/32{as64500_64500,new} +10.1.0.5/32{as64500,new} \
                  +10.1.0.6/32{as64500,new} +10.9.0.1/32{as65101,new}",
             ],
             Self::Sender => &[
-                "pending: +10.1.0.7/32{as64500,new} +10.1.0.8/32{as64500,new} \
+                "+10.1.0.7/32{as64500,new} +10.1.0.8/32{as64500,new} \
                  +10.1.0.9/32{as64500,new}",
-                "pending: +10.1.0.0/32{as64500,new} +10.1.0.3/32{as64500_64500,new} \
+                "+10.1.0.0/32{as64500,new} +10.1.0.3/32{as64500_64500,new} \
                  +10.1.0.4/32{as64500_64500,new} +10.1.0.5/32{as64500,new} \
                  +10.1.0.6/32{as64500,new}",
             ],
             Self::NewlyAllowed => &[
                 SHARED,
-                "pending: +10.1.0.0/32{as64500,new} +10.1.0.1/32{as64500,new} \
+                "+10.1.0.0/32{as64500,new} +10.1.0.1/32{as64500,new} \
                  +10.1.0.2/32{as64500,new} +10.1.0.3/32{as64500_64500,new} \
                  +10.1.0.4/32{as64500_64500,new} +10.1.0.5/32{as64500,new} \
                  +10.1.0.6/32{as64500,new}",
             ],
             Self::NewlySuppressed => &[
                 SHARED,
-                "pending: +10.1.0.0/32{as64500,new} +10.1.0.1/32{as64500,new} \
+                "+10.1.0.0/32{as64500,new} +10.1.0.1/32{as64500,new} \
                  +10.1.0.3/32{as64500_64500,new} +10.1.0.4/32{as64500_64500,new} \
                  +10.1.0.5/32{as64500,new} +10.1.0.6/32{as64500,new} \
                  +10.9.0.1/32{as65101,new}",
             ],
             Self::PrivateRows => &[
                 SHARED,
-                "pending: +10.1.0.0/32{as64500,new} +10.1.0.1/32{as64500,new} \
+                "+10.1.0.0/32{as64500,new} +10.1.0.1/32{as64500,new} \
                  +10.1.0.3/32{as64500_64500,new} +10.1.0.5/32{as64500,new} \
                  +10.1.0.6/32{as64500,new} +10.9.0.1/32{as65101,new}",
-                "pending: +10.1.0.4/32{as64500_64500_64500_64500,new}",
+                "+10.1.0.4/32{as64500_64500_64500_64500,new}",
             ],
-            // Every row with its control communities, in the terminal poll.
+            // Every row with its control communities.
             Self::ControlOff => &[
                 "+10.1.0.0/32{as64500,0:65100,new} +10.1.0.1/32{as64500,L0:65101,new} \
                  +10.1.0.2/32{as64500,L0:0,L1:65102,new} +10.1.0.3/32{as64500,L101:0,new} \
@@ -657,6 +658,24 @@ impl Role {
     }
 }
 
+/// `sequence` with the `pending:` mark dropped from the receiver's own
+/// commit envelopes only. A mover may commit in any commit poll; what is
+/// pinned is that its commit envelopes come first, then the held UPDATEs,
+/// each exactly once and never marked `pending:`.
+fn unmark_commits(role: Role, fell_back: bool, sequence: &[String]) -> Vec<String> {
+    let commits = if fell_back { 0 } else { role.commit().len() };
+    sequence
+        .iter()
+        .enumerate()
+        .map(
+            |(index, envelope)| match envelope.strip_prefix("pending: ") {
+                Some(unmarked) if index < commits => unmarked.to_string(),
+                _ => envelope.clone(),
+            },
+        )
+        .collect()
+}
+
 /// Every pinned receiver's sequence, and every receiver's sequence equal
 /// across the runs.
 fn assert_sequences(size: usize, arrival: Arrival, fell_back: bool, runs: &[(Seam, Run)]) {
@@ -670,7 +689,7 @@ fn assert_sequences(size: usize, arrival: Arrival, fell_back: bool, runs: &[(Sea
         }
         for role in ROLES {
             assert_eq!(
-                run.wires[role.index(size)].sequence,
+                unmark_commits(role, fell_back, &run.wires[role.index(size)].sequence),
                 role.sequence(arrival, fell_back),
                 "size {size} {arrival:?} {seam:?} fell_back={fell_back}: {role:?}"
             );
@@ -690,7 +709,9 @@ fn assert_sequences(size: usize, arrival: Arrival, fell_back: bool, runs: &[(Sea
 /// `pending:` marks an envelope sent while the transition was still
 /// pending. Member 0 commits in the first commit poll, so at the commit
 /// seam it is the mover already sent and every other mover is still
-/// pending; the member without control commits last, in the terminal poll.
+/// pending. How the remaining members spread over the later commit polls
+/// follows the commit page's charges and is not pinned; a held UPDATE is
+/// never marked `pending:` and always follows the receiver's own commit.
 ///
 /// Under deferred pair delivery only the outside receiver's sequence may
 /// change, and only by gaining `pending:` on the same envelopes.
