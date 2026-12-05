@@ -232,7 +232,7 @@ impl RibManager {
         };
         checkpoint();
         if !affected.is_empty() {
-            self.advance_table_pages();
+            self.advance_table_pages_except_flowspec();
         }
         self.record_deferred_bgpls(affected);
         // A filtered subset of `affected`, reserved under an owner.

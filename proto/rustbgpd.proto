@@ -4869,6 +4869,19 @@ message ListFlowSpecRequest {
   // peer. A full channel leaves the previous committed rows until dirty resync;
   // this view does not prove remote acceptance, installation or enforcement.
   string advertised_peer_address = 3;
+  // 0 returns the whole selected view in one response, as before paging
+  // existed; page_token must then be empty. Otherwise at most page_size rows
+  // (values above 1000 clamp), ordered by AFI, then global before RD-scoped
+  // rules by RD, then rule, source and path ID. A rule set near the client's
+  // gRPC message limit needs paging.
+  uint32 page_size = 4;
+  // next_page_token of the previous page; empty for the first page. Opaque
+  // and process-local: it binds the view, peer and afi_safi (a different
+  // one returns INVALID_ARGUMENT) and the view's FlowSpec version, so a rule
+  // change in the same version class returns ABORTED; restart with an empty
+  // token. Unicast and other-family churn does not advance it. page_size may
+  // change between pages.
+  string page_token = 5;
 }
 
 // Last completed result, with PENDING used only before a first result exists.
@@ -4903,6 +4916,21 @@ message ListFlowSpecResponse {
   // True acknowledges advertised mode, including an empty table. Clients must
   // check this: older servers ignore the selector and return Loc-RIB rows.
   bool advertised_view = 4;
+  // Opaque continuation; empty when the listing is complete, and always
+  // empty when page_size was 0. A server that predates paging ignores
+  // page_size and returns the whole view with this empty.
+  string next_page_token = 5;
+  // Rows the whole walk returns: the same view, peer and afi_safi (every RD
+  // of a VPN family), counted in the RIB turn that drew page_version, so
+  // it is the walk's size at that version, independent of the cursor. Set
+  // only when page_size > 0. A reply with 0 here and no next_page_token
+  // holds the whole set: the view is empty, page_size was 0, or the server
+  // predates paging.
+  uint64 total_count = 6;
+  // Consistency fence of this page; set only when page_size > 0. Opaque as
+  // in RoutePageVersion, but drawn from FlowSpec's own table and export
+  // versions: never compare it with a unicast or family page's version.
+  RoutePageVersion page_version = 7;
 }
 
 // ---------------------------------------------------------------------------

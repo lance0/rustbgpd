@@ -1245,3 +1245,448 @@ fn labeled_pages_walk_same_address_neighbors_once_each() {
     assert_eq!(seen, expected);
     assert!(eth0.release() && eth1.release());
 }
+
+fn flowspec_rule(source: PeerId, port: u64) -> crate::route::FlowSpecRoute {
+    let mut route = make_flowspec_route(Ipv4Addr::new(192, 0, 2, 1));
+    route.peer = source;
+    route.rule.components = vec![rustbgpd_wire::FlowSpecComponent::DestinationPort(vec![
+        rustbgpd_wire::NumericMatch {
+            end_of_list: true,
+            and_bit: false,
+            lt: false,
+            gt: false,
+            eq: true,
+            value: port,
+        },
+    ])];
+    if source == LOCAL_PEER {
+        route.origin_type = crate::route::RouteOrigin::Local;
+        route.peer_router_id = Ipv4Addr::UNSPECIFIED;
+    }
+    route
+}
+
+fn flowspec_page(
+    manager: &mut RibManager,
+    scope: RouteQueryScope,
+    after: Option<crate::update::FlowSpecRouteQueryKey>,
+    version: Option<RoutePageVersion>,
+    size: usize,
+) -> Result<RibRowsPage<crate::route::FlowSpecRoute>, RoutePageError> {
+    let (reply, mut rx) = oneshot::channel();
+    manager.handle_update(RibUpdate::QueryFlowSpecRoutesPage {
+        scope,
+        filter: None,
+        after,
+        expected_version: version,
+        page_size: size,
+        reply,
+    });
+    rx.try_recv().unwrap()
+}
+
+fn received_flowspec_page(
+    manager: &mut RibManager,
+    peer: PeerId,
+    after: Option<crate::update::FlowSpecRouteQueryKey>,
+    version: Option<RoutePageVersion>,
+    size: usize,
+) -> Result<RibRowsPage<crate::update::ReceivedFlowSpecRoute>, RoutePageError> {
+    let (reply, mut rx) = oneshot::channel();
+    manager.handle_update(RibUpdate::QueryReceivedFlowSpecRoutesPage {
+        peer,
+        filter: None,
+        after,
+        expected_version: version,
+        page_size: size,
+        reply,
+    });
+    rx.try_recv().unwrap()
+}
+
+fn flowspec_query_key(route: &crate::route::FlowSpecRoute) -> crate::update::FlowSpecRouteQueryKey {
+    (
+        route.afi as u16,
+        route.rd.map(|rd| rd.0),
+        route.rule.clone(),
+        PageSource::of(route.peer),
+        route.path_id,
+    )
+}
+
+fn receive_flowspec(
+    manager: &mut RibManager,
+    source: PeerId,
+    announced: Vec<crate::route::FlowSpecRoute>,
+    withdrawn: Vec<crate::route::FlowSpecKey>,
+) {
+    manager.handle_update(RibUpdate::RoutesReceived {
+        session_id: 0,
+        peer: source,
+        announced: vec![],
+        withdrawn: vec![],
+        flowspec_announced: announced,
+        flowspec_withdrawn: withdrawn,
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(manager);
+}
+
+fn inject_flowspec(manager: &mut RibManager, port: u64, lease: Option<&str>) {
+    let route = flowspec_rule(LOCAL_PEER, port);
+    match lease {
+        None => {
+            let (reply, mut rx) = oneshot::channel();
+            manager.handle_update(RibUpdate::InjectFlowSpec { route, reply });
+            rx.try_recv().unwrap().unwrap();
+        }
+        Some(owner) => {
+            let (reply, mut rx) = oneshot::channel();
+            manager.handle_update(RibUpdate::InjectLeasedFlowSpec {
+                route,
+                owner: owner.into(),
+                lease_seconds: 60,
+                reply,
+            });
+            rx.try_recv().unwrap().unwrap();
+        }
+    }
+}
+
+/// Register `source` and a destination that receives IPv4 `FlowSpec`.
+fn flowspec_page_fixture() -> (
+    RibManager,
+    PeerId,
+    PeerId,
+    mpsc::Receiver<OutboundRouteUpdate>,
+) {
+    let (mut manager, _) = fixture();
+    let source = peer_v4(Ipv4Addr::new(192, 0, 2, 1));
+    let destination = peer_v4(Ipv4Addr::new(192, 0, 2, 3));
+    register_test_peer(&mut manager, source, 0);
+    let (out_tx, out_rx) = mpsc::channel(256);
+    manager.handle_update(RibUpdate::PeerUp {
+        supersedes: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        session_id: 0,
+        peer: destination,
+        peer_asn: 65000,
+        peer_router_id: Ipv4Addr::UNSPECIFIED,
+        outbound_tx: out_tx,
+        export_policy: None,
+        sendable_families: ipv4_flowspec_sendable(),
+        is_ebgp: true,
+        route_reflector_client: false,
+        orr_vantage: None,
+        add_path_send_families: vec![],
+        add_path_send_max: 0,
+        negotiated_orf_recv: Vec::new(),
+        negotiated_llgr_families: Vec::new(),
+    });
+    (manager, source, destination, out_rx)
+}
+
+/// Walk `scope` in pages of `size` and return every row's identity.
+fn walk_flowspec(
+    manager: &mut RibManager,
+    scope: RouteQueryScope,
+    size: usize,
+) -> Vec<crate::update::FlowSpecRouteQueryKey> {
+    let mut walked = Vec::new();
+    let mut version = None;
+    loop {
+        let page = flowspec_page(manager, scope, walked.last().cloned(), version, size).unwrap();
+        assert!(page.routes.len() <= size);
+        walked.extend(page.routes.iter().map(flowspec_query_key));
+        if !page.has_more {
+            return walked;
+        }
+        version = Some(page.version);
+    }
+}
+
+/// Selected, received and advertised `FlowSpec` walks return every rule
+/// exactly once in identity order: IPv4 before IPv6, global before
+/// RD-scoped, then rule, source and path.
+#[test]
+fn flowspec_pages_walk_every_rule_once_in_identity_order() {
+    let (mut manager, source, destination, _out_rx) = flowspec_page_fixture();
+    let mut received: Vec<_> = (0..25)
+        .rev()
+        .map(|port| flowspec_rule(source, port))
+        .collect();
+    let mut vpn = flowspec_rule(source, 7);
+    vpn.rd = Some(rustbgpd_wire::RouteDistinguisher([
+        0, 0, 0xfd, 0xe8, 0, 0, 0, 1,
+    ]));
+    let mut v6 = flowspec_rule(source, 7);
+    v6.afi = Afi::Ipv6;
+    received.extend([vpn, v6]);
+    receive_flowspec(&mut manager, source, received, vec![]);
+    for port in 100..103 {
+        inject_flowspec(&mut manager, port, None);
+    }
+
+    let all = flowspec_page(&mut manager, RouteQueryScope::Best, None, None, usize::MAX).unwrap();
+    assert_eq!((all.routes.len(), all.total), (30, 30));
+    assert!(!all.has_more);
+    let expected: Vec<_> = all.routes.iter().map(flowspec_query_key).collect();
+    assert!(expected.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(
+        all.routes[28].rd.is_some(),
+        "RD-scoped IPv4 after global IPv4"
+    );
+    assert_eq!(all.routes[29].afi, Afi::Ipv6);
+    assert_eq!(
+        walk_flowspec(&mut manager, RouteQueryScope::Best, 4),
+        expected
+    );
+
+    let advertised = RouteQueryScope::Advertised { peer: destination };
+    let exported = flowspec_page(&mut manager, advertised, None, None, usize::MAX).unwrap();
+    assert_eq!(exported.total, 28, "global IPv4 rules only");
+    let exported: Vec<_> = exported.routes.iter().map(flowspec_query_key).collect();
+    assert_eq!(walk_flowspec(&mut manager, advertised, 5), exported);
+
+    for (peer, total) in [(source, 27), (LOCAL_PEER, 3)] {
+        let all = received_flowspec_page(&mut manager, peer, None, None, usize::MAX).unwrap();
+        assert_eq!(all.total, total);
+        let expected: Vec<_> = all
+            .routes
+            .iter()
+            .map(|row| flowspec_query_key(&row.route))
+            .collect();
+        let mut walked = Vec::new();
+        let mut version = None;
+        loop {
+            let page =
+                received_flowspec_page(&mut manager, peer, walked.last().cloned(), version, 2)
+                    .unwrap();
+            walked.extend(page.routes.iter().map(|row| flowspec_query_key(&row.route)));
+            if !page.has_more {
+                break;
+            }
+            version = Some(page.version);
+        }
+        assert_eq!(walked, expected);
+        assert!(all.routes.iter().all(|row| row.route.peer == peer));
+    }
+    let local = received_flowspec_page(&mut manager, LOCAL_PEER, None, None, 1).unwrap();
+    assert!(local.routes[0].selected, "the local rule owns its key");
+}
+
+/// A received page clamps to the shared maximum and resumes after it.
+#[test]
+fn received_flowspec_pages_clamp_to_the_shared_maximum() {
+    let (mut manager, source, _, _out_rx) = flowspec_page_fixture();
+    let rib = manager
+        .ribs
+        .entry(source)
+        .or_insert_with(|| AdjRibIn::new(source));
+    for port in 0..1005 {
+        rib.insert_flowspec(flowspec_rule(source, port));
+    }
+    let first = received_flowspec_page(&mut manager, source, None, None, usize::MAX).unwrap();
+    assert_eq!((first.routes.len(), first.total), (1000, 1005));
+    assert!(first.has_more);
+    let after = flowspec_query_key(&first.routes[999].route);
+    let rest = received_flowspec_page(&mut manager, source, Some(after), Some(first.version), 1000)
+        .unwrap();
+    assert_eq!(rest.routes.len(), 5);
+    assert!(!rest.has_more);
+}
+
+/// A received rule, a withdrawal, a local add or identical leased re-add,
+/// and an advertised commit each fence an open `FlowSpec` walk.
+#[test]
+fn flowspec_pages_invalidate_on_receive_withdraw_injection_and_export() {
+    let (mut manager, source, destination, _out_rx) = flowspec_page_fixture();
+    receive_flowspec(
+        &mut manager,
+        source,
+        (1..=3).map(|port| flowspec_rule(source, port)).collect(),
+        vec![],
+    );
+    inject_flowspec(&mut manager, 100, Some("controller"));
+    inject_flowspec(&mut manager, 101, Some("controller"));
+
+    let best = RouteQueryScope::Best;
+    let first = flowspec_page(&mut manager, best, None, None, 1).unwrap();
+    let after = Some(flowspec_query_key(&first.routes[0]));
+    receive_flowspec(&mut manager, source, vec![flowspec_rule(source, 4)], vec![]);
+    assert_eq!(
+        flowspec_page(&mut manager, best, after, Some(first.version), 1).unwrap_err(),
+        RoutePageError::Invalidated,
+        "a received rule fences the selected view"
+    );
+
+    let first = received_flowspec_page(&mut manager, source, None, None, 1).unwrap();
+    let after = Some(flowspec_query_key(&first.routes[0].route));
+    receive_flowspec(
+        &mut manager,
+        source,
+        vec![],
+        vec![flowspec_rule(source, 4).selection_key()],
+    );
+    assert_eq!(
+        received_flowspec_page(&mut manager, source, after, Some(first.version), 1).unwrap_err(),
+        RoutePageError::Invalidated,
+        "a withdrawal fences the received view"
+    );
+
+    let first = received_flowspec_page(&mut manager, LOCAL_PEER, None, None, 1).unwrap();
+    let after = Some(flowspec_query_key(&first.routes[0].route));
+    inject_flowspec(&mut manager, 102, None);
+    assert_eq!(
+        received_flowspec_page(
+            &mut manager,
+            LOCAL_PEER,
+            after.clone(),
+            Some(first.version),
+            1
+        )
+        .unwrap_err(),
+        RoutePageError::Invalidated,
+        "a local add fences the local view"
+    );
+    let first = received_flowspec_page(&mut manager, LOCAL_PEER, None, None, 1).unwrap();
+    // An identical re-add renews the lease the local view reports.
+    inject_flowspec(&mut manager, 101, Some("controller"));
+    assert_eq!(
+        received_flowspec_page(&mut manager, LOCAL_PEER, after, Some(first.version), 1)
+            .unwrap_err(),
+        RoutePageError::Invalidated,
+        "an identical leased re-add fences the local view"
+    );
+
+    let advertised = RouteQueryScope::Advertised { peer: destination };
+    let first = flowspec_page(&mut manager, advertised, None, None, 1).unwrap();
+    assert!(first.has_more);
+    let after = Some(flowspec_query_key(&first.routes[0]));
+    receive_flowspec(&mut manager, source, vec![flowspec_rule(source, 5)], vec![]);
+    assert_eq!(
+        flowspec_page(&mut manager, advertised, after, Some(first.version), 1).unwrap_err(),
+        RoutePageError::Invalidated,
+        "an advertised commit fences the advertised view"
+    );
+}
+
+fn unicast_page(
+    manager: &mut RibManager,
+    scope: RouteQueryScope,
+    after: Option<crate::update::RouteQueryKey>,
+    version: Option<RoutePageVersion>,
+) -> Result<crate::update::RoutePage, RoutePageError> {
+    let (reply, mut rx) = oneshot::channel();
+    manager.handle_update(RibUpdate::QueryRoutesPage {
+        accept_releasing: false,
+        scope,
+        filter: None,
+        after,
+        expected_version: version,
+        page_size: 1,
+        reply,
+    });
+    rx.try_recv().unwrap()
+}
+
+fn receive_unicast(manager: &mut RibManager, source: PeerId, announced: &[u8], withdrawn: &[u8]) {
+    let prefix = |octet: u8| Ipv4Prefix::new(Ipv4Addr::new(10, 0, octet, 0), 24);
+    manager.handle_update(RibUpdate::RoutesReceived {
+        session_id: 0,
+        peer: source,
+        announced: announced
+            .iter()
+            .map(|&octet| make_route(prefix(octet), Ipv4Addr::new(192, 0, 2, 1)))
+            .collect(),
+        withdrawn: withdrawn
+            .iter()
+            .map(|&octet| (Prefix::V4(prefix(octet)), 0))
+            .collect(),
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(manager);
+}
+
+/// `FlowSpec` rule churn, as a `DDoS` controller injects it, leaves open
+/// unicast walks valid, and unicast churn leaves open `FlowSpec` walks
+/// valid: each family's pages are fenced by their own versions.
+#[test]
+fn flowspec_and_unicast_page_walks_do_not_fence_each_other() {
+    let (mut manager, source, destination, _out_rx) = flowspec_page_fixture();
+    assert_eq!(source, peer_v4(Ipv4Addr::new(192, 0, 2, 1)));
+    receive_unicast(&mut manager, source, &[1, 2, 3], &[]);
+    receive_flowspec(
+        &mut manager,
+        source,
+        (1..=3).map(|port| flowspec_rule(source, port)).collect(),
+        vec![],
+    );
+    inject_flowspec(&mut manager, 100, Some("controller"));
+    inject_flowspec(&mut manager, 101, None);
+
+    let unicast_scopes = [
+        RouteQueryScope::Best,
+        RouteQueryScope::Received { peer: Some(source) },
+        RouteQueryScope::Received { peer: None },
+    ];
+    for (round, scope) in (0u64..).zip(unicast_scopes) {
+        let first = unicast_page(&mut manager, scope, None, None).unwrap();
+        assert!(first.has_more, "{scope:?}");
+        let after = first.routes.last().map(route_query_key);
+        // A local add, an identical leased re-add, a received rule and a
+        // withdrawal of both.
+        inject_flowspec(&mut manager, 200 + round, None);
+        inject_flowspec(&mut manager, 100, Some("controller"));
+        receive_flowspec(
+            &mut manager,
+            source,
+            vec![flowspec_rule(source, 300 + round)],
+            vec![],
+        );
+        receive_flowspec(
+            &mut manager,
+            source,
+            vec![],
+            vec![flowspec_rule(source, 300 + round).selection_key()],
+        );
+        let next =
+            unicast_page(&mut manager, scope, after, Some(first.version)).unwrap_or_else(|error| {
+                panic!("{scope:?}: FlowSpec churn fenced a unicast walk: {error:?}")
+            });
+        assert_eq!(next.routes.len(), 1);
+    }
+
+    let flowspec_scopes = [
+        RouteQueryScope::Best,
+        RouteQueryScope::Advertised { peer: destination },
+    ];
+    for (round, scope) in (0u8..).zip(flowspec_scopes) {
+        let first = flowspec_page(&mut manager, scope, None, None, 1).unwrap();
+        assert!(first.has_more, "{scope:?}");
+        let after = Some(flowspec_query_key(&first.routes[0]));
+        receive_unicast(&mut manager, source, &[10 + round], &[1 + round]);
+        let next = flowspec_page(&mut manager, scope, after, Some(first.version), 1)
+            .unwrap_or_else(|error| {
+                panic!("{scope:?}: unicast churn fenced a FlowSpec walk: {error:?}")
+            });
+        assert_eq!(next.routes.len(), 1);
+    }
+    for (round, peer) in (0u8..).zip([source, LOCAL_PEER]) {
+        let first = received_flowspec_page(&mut manager, peer, None, None, 1).unwrap();
+        assert!(first.has_more);
+        let after = Some(flowspec_query_key(&first.routes[0].route));
+        receive_unicast(&mut manager, source, &[20 + round], &[10 + round]);
+        assert!(
+            received_flowspec_page(&mut manager, peer, after, Some(first.version), 1).is_ok(),
+            "unicast churn fenced the received FlowSpec walk of {peer:?}"
+        );
+    }
+}

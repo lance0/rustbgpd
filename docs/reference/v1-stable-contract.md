@@ -65,6 +65,7 @@ The exact API boundary is:
 | `RibService.ListFlowSpecRoutes`, both peer selectors empty | Return selected Loc-RIB entries in `routes`; both view acknowledgements are false. |
 | `RibService.ListFlowSpecRoutes`, `received_peer_address = "0.0.0.0"`, advertised selector empty | Return all retained local intent in `received_routes`, including outselected rules, with `received_view = true` even when empty. The stable row projection is `route` and `selected`. |
 | `RibService.ListFlowSpecRoutes`, `advertised_peer_address` names a destination peer, received selector empty | Return committed post-export-policy entries in `routes`, with `advertised_view = true` even when empty. Each row retains its source `peer_address`, not the destination. |
+| `RibService.ListFlowSpecRoutes`, `page_size > 0`, any mode above | Return at most `page_size` rows of that mode (larger values clamp to 1000) ordered by AFI, RD (global rules first), rule, source and path ID, with `next_page_token`, `total_count` and `page_version`. A token binds the mode, peer, family and the mode's table version: a malformed, tampered or foreign token returns `INVALID_ARGUMENT`, and any change in the version class returns `ABORTED`. `page_size = 0` returns the whole mode in one response, as before. |
 
 The inventoried injection modes accept `IPV4_FLOWSPEC` and `IPV6_FLOWSPEC`.
 `UNSPECIFIED` listing selects only those two global SAFI-133 families in

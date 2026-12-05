@@ -575,7 +575,7 @@ impl RibManager {
                 self.release_readiness_count = Some(self.loc_rib.len());
             }
             self.set_owed_release_open(family, true);
-            self.advance_all_route_pages();
+            self.advance_all_route_pages_except_flowspec();
             self.selection_readiness_checkpoint();
             self.release_conditional_advertisement_family(family);
             Phase::Enroll(None)
@@ -705,7 +705,7 @@ impl RibManager {
             }
             self.selection_readiness_checkpoint();
             self.publish_unicast_selection_counts();
-            self.advance_all_route_pages();
+            self.advance_all_route_pages_except_flowspec();
             if job.terminal.is_none() {
                 return;
             }
@@ -785,7 +785,7 @@ impl RibManager {
             #[cfg(test)]
             tests::note_poll_steps(charged);
             if committed {
-                self.advance_all_route_pages();
+                self.advance_all_route_pages_except_flowspec();
             }
             // Inventory and selection have independent work budgets. Fill an ordinary
             // outbound envelope across polls; only prefix identities survive these seams.

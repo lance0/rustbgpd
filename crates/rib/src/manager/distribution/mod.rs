@@ -6702,8 +6702,11 @@ impl RibManager {
         let vpn_changed = !vpn_announce.is_empty() || !vpn_withdraw.is_empty();
         let labeled_changed = !labeled_announce.is_empty() || !labeled_withdraw.is_empty();
         let rtc_changed = !rtc_announce.is_empty() || !rtc_withdraw.is_empty();
+        if flowspec_changed {
+            self.advance_flowspec_advertised_pages();
+        }
         if evpn_changed || vpn_changed || labeled_changed || rtc_changed || bgpls_changed {
-            self.advance_advertised_pages();
+            self.advance_advertised_pages_except_flowspec();
         }
         let has_committed_route_payload = unicast_changed
             || flowspec_changed
@@ -10520,7 +10523,8 @@ impl RibManager {
             // peer-scoped received view, Loc-RIB best, and their advertised
             // consequences. Bump before applying the chunk so an interleaved
             // priority query can never continue across partial ingest.
-            self.advance_all_route_pages();
+            // `FlowSpec` chunks advance their own pair through selection.
+            self.advance_all_route_pages_except_flowspec();
         }
 
         match chunk {
@@ -12030,8 +12034,10 @@ impl RibManager {
         // Group-table commits and member-local exact-export overlay changes
         // happen below. Invalidate every advertised continuation up front;
         // conservative invalidation is safe even if a later send fails.
+        // `FlowSpec` rows commit through the per-peer commit, which
+        // advances `FlowSpec`'s own version.
         if !advertised_generation_already_advanced {
-            self.advance_advertised_pages();
+            self.advance_advertised_pages_except_flowspec();
         }
 
         let peers: Vec<PeerId> = match (release.as_ref(), drain.as_deref(), pass_kind, targets) {

@@ -526,64 +526,74 @@ impl RibManager {
                 {
                     return None;
                 }
-                let key = route.selection_key();
-                let state = self
-                    .flowspec_validation
-                    .candidates
-                    .get(&key)
-                    .and_then(|rows| rows.get(&(peer, route.path_id)));
-                let (validation, reason, pending) = if self.flowspec_validation.local_as.is_none() {
-                    (FlowSpecValidationStatus::Disabled, None, false)
-                } else if route.rd.is_some() {
-                    // VPN rules stay outside RFC 9117 (ADR-0146). Received
-                    // ones are discarded on input, so a stored one is local
-                    // intent and reads as a local SAFI 133 rule does.
-                    (FlowSpecValidationStatus::Local, None, false)
-                } else if let Some(state) = state {
-                    let (status, reason) = match state.completed {
-                        None => (FlowSpecValidationStatus::Pending, None),
-                        Some(Feasibility::Local) => (FlowSpecValidationStatus::Local, None),
-                        Some(Feasibility::Feasible) => (FlowSpecValidationStatus::Feasible, None),
-                        Some(Feasibility::Infeasible(reason)) => {
-                            (FlowSpecValidationStatus::Infeasible, Some(reason.as_str()))
-                        }
-                    };
-                    (
-                        status,
-                        reason,
-                        state.origin != RouteOrigin::Local
-                            && (state.pending
-                                || self.flowspec_validation.dependency.is_some()
-                                || !self.flowspec_validation.changes.is_empty()
-                                || !self.pending_route_batches.is_empty()),
-                    )
-                } else {
-                    (FlowSpecValidationStatus::Pending, None, true)
-                };
-                let selected = self.loc_rib.get_flowspec(&key).is_some_and(|selected| {
-                    selected.peer == peer && selected.path_id == route.path_id
-                });
-                let injection = (peer == super::helpers::LOCAL_PEER)
-                    .then(|| {
-                        self.injection_tag(&crate::injection_lease::InjectedKey::FlowSpec(
-                            key.clone(),
-                        ))
-                    })
-                    .flatten();
-                let row = ReceivedFlowSpecRoute {
-                    route: route.clone(),
-                    selected,
-                    validation,
-                    reason,
-                    pending,
-                    injection,
-                };
+                let row = self.received_flowspec_row(peer, route.clone());
                 if filter.is_none_or(|filter| filter(&row)) {
                     rows.push(row);
                 }
             }
         }
         (!canceled()).then_some(rows)
+    }
+
+    /// One retained candidate as the received view reports it: selection,
+    /// the last completed validation, pending revalidation and the lease tag
+    /// of a local rule, all captured in this RIB turn.
+    pub(super) fn received_flowspec_row(
+        &self,
+        peer: PeerId,
+        route: FlowSpecRoute,
+    ) -> ReceivedFlowSpecRoute {
+        let key = route.selection_key();
+        let state = self
+            .flowspec_validation
+            .candidates
+            .get(&key)
+            .and_then(|rows| rows.get(&(peer, route.path_id)));
+        let (validation, reason, pending) = if self.flowspec_validation.local_as.is_none() {
+            (FlowSpecValidationStatus::Disabled, None, false)
+        } else if route.rd.is_some() {
+            // VPN rules stay outside RFC 9117 (ADR-0146). Received
+            // ones are discarded on input, so a stored one is local
+            // intent and reads as a local SAFI 133 rule does.
+            (FlowSpecValidationStatus::Local, None, false)
+        } else if let Some(state) = state {
+            let (status, reason) = match state.completed {
+                None => (FlowSpecValidationStatus::Pending, None),
+                Some(Feasibility::Local) => (FlowSpecValidationStatus::Local, None),
+                Some(Feasibility::Feasible) => (FlowSpecValidationStatus::Feasible, None),
+                Some(Feasibility::Infeasible(reason)) => {
+                    (FlowSpecValidationStatus::Infeasible, Some(reason.as_str()))
+                }
+            };
+            (
+                status,
+                reason,
+                state.origin != RouteOrigin::Local
+                    && (state.pending
+                        || self.flowspec_validation.dependency.is_some()
+                        || !self.flowspec_validation.changes.is_empty()
+                        || !self.pending_route_batches.is_empty()),
+            )
+        } else {
+            (FlowSpecValidationStatus::Pending, None, true)
+        };
+        let selected = self
+            .loc_rib
+            .get_flowspec(&key)
+            .is_some_and(|selected| selected.peer == peer && selected.path_id == route.path_id);
+        let injection = (peer == super::helpers::LOCAL_PEER)
+            .then(|| {
+                self.injection_tag(&crate::injection_lease::InjectedKey::FlowSpec(key.clone()))
+            })
+            .flatten();
+        ReceivedFlowSpecRoute {
+            route,
+            selected,
+            validation,
+            reason,
+            pending,
+            injection,
+        }
     }
 
     /// Whether RFC 9117 receive-side validation is enabled.

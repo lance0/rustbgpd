@@ -604,6 +604,156 @@ impl RibService {
         Ok(page)
     }
 
+    /// The `ListFlowSpecRoutes` view: best, advertised to or received from
+    /// the selected peer.
+    fn flowspec_page_scope(
+        &self,
+        req: &proto::ListFlowSpecRequest,
+    ) -> Result<(RouteQueryScope, Option<PeerKey>), Status> {
+        Ok(if req.received_peer_address.is_empty() {
+            let key = crate::peer_selector::parse_neighbor(
+                "advertised_peer_address",
+                &req.advertised_peer_address,
+                "",
+                self.roster(),
+            )?;
+            let scope =
+                key.as_ref()
+                    .map_or(RouteQueryScope::Best, |key| RouteQueryScope::Advertised {
+                        peer: self.rib_peer(key),
+                    });
+            (scope, key)
+        } else {
+            let key = crate::peer_selector::require_neighbor(
+                "received_peer_address",
+                &req.received_peer_address,
+                "",
+                self.roster(),
+            )?;
+            let peer = self.rib_peer(&key);
+            (RouteQueryScope::Received { peer: Some(peer) }, Some(key))
+        })
+    }
+
+    /// Received `FlowSpec` rows as listed, each local rule annotated with
+    /// its lease.
+    fn received_flowspec_rows_to_proto(
+        &self,
+        rows: &[ReceivedFlowSpecRoute],
+    ) -> Vec<proto::ReceivedFlowSpecRouteEntry> {
+        rows.iter()
+            .map(|row| {
+                let mut out = received_flowspec_route_to_proto(row);
+                if let Some(entry) = out.route.as_mut() {
+                    self.annotate_flowspec_lease(row.injection.as_ref(), entry);
+                }
+                out
+            })
+            .collect()
+    }
+
+    /// One bounded `ListFlowSpecRoutes` page (`page_size > 0`) under the
+    /// family-page token contract.
+    async fn list_flow_spec_routes_page(
+        &self,
+        req: proto::ListFlowSpecRequest,
+    ) -> Result<Response<proto::ListFlowSpecResponse>, Status> {
+        let family = req.afi_safi;
+        let filter =
+            Some(
+                Box::new(move |route: &FlowSpecRoute| flowspec_matches_family(route, family))
+                    as RibRowFilter<FlowSpecRoute>,
+            );
+        let (scope, key) = self.flowspec_page_scope(&req)?;
+        let identity = family_query_identity("flowspec", &format!("{family}"));
+        let identity = crate::peer_selector::scoped_identity(identity, key.as_ref());
+        let (page_size, after, expected_version) = family_page_params_within(
+            req.page_size,
+            &req.page_token,
+            scope,
+            &identity,
+            FLOWSPEC_PAGE_TOKEN_MAX_LEN,
+            parse_flowspec_page_key,
+        )?;
+        let (routes, received_routes, total, has_more, version, peer_scope) =
+            if let RouteQueryScope::Received { peer: Some(peer) } = scope {
+                let page = rib_manager_read(&self.rib_tx, |reply| {
+                    RibUpdate::QueryReceivedFlowSpecRoutesPage {
+                        peer,
+                        filter,
+                        after,
+                        expected_version,
+                        page_size,
+                        reply,
+                    }
+                })
+                .await?
+                .map_err(family_page_error)?;
+                let rows = page.routes;
+                (
+                    Vec::new(),
+                    rows,
+                    page.total,
+                    page.has_more,
+                    page.version,
+                    page.peer_scope,
+                )
+            } else {
+                let page =
+                    rib_manager_read(&self.rib_tx, |reply| RibUpdate::QueryFlowSpecRoutesPage {
+                        scope,
+                        filter,
+                        after,
+                        expected_version,
+                        page_size,
+                        reply,
+                    })
+                    .await?
+                    .map_err(family_page_error)?;
+                let rows = page.routes;
+                (
+                    rows,
+                    Vec::new(),
+                    page.total,
+                    page.has_more,
+                    page.version,
+                    page.peer_scope,
+                )
+            };
+        if let Some(key) = &key {
+            self.require_known_peer_if_empty(
+                key.address,
+                routes.is_empty() && received_routes.is_empty(),
+            )
+            .await?;
+        }
+        let last = received_routes
+            .last()
+            .map(|row| &row.route)
+            .or(routes.last());
+        let next_page_token = match last {
+            Some(last) if has_more => encode_family_page_token(
+                scope,
+                &identity,
+                &encode_flowspec_page_key(last, &peer_scope)?,
+                version,
+            ),
+            _ => String::new(),
+        };
+        Ok(Response::new(proto::ListFlowSpecResponse {
+            routes: routes.iter().map(flowspec_route_to_proto).collect(),
+            received_routes: self.received_flowspec_rows_to_proto(&received_routes),
+            received_view: matches!(scope, RouteQueryScope::Received { .. }),
+            advertised_view: matches!(scope, RouteQueryScope::Advertised { .. }),
+            next_page_token,
+            total_count: total,
+            page_version: Some(proto::RoutePageVersion {
+                epoch: version.epoch,
+                generation: version.generation,
+            }),
+        }))
+    }
+
     async fn list_peer_evpn_routes(
         &self,
         req: proto::ListPeerEvpnRoutesRequest,
@@ -1860,6 +2010,82 @@ fn parse_bgpls_page_key(value: &str) -> Result<rustbgpd_rib::BgpLsRouteQueryKey,
         u16::from_str_radix(nlri_type, 16).map_err(|_| invalid())?,
         rd,
         bytes::Bytes::from(parse_hex_octets(payload).ok_or_else(invalid)?),
+        peer.parse().map_err(|_| invalid())?,
+        path.parse().map_err(|_| invalid())?,
+    ))
+}
+
+/// `FlowSpec` cursors carry the rule's NLRI bytes in hex, up to the 4095-octet
+/// rule plus its two-octet length.
+const FLOWSPEC_PAGE_TOKEN_MAX_LEN: usize =
+    FAMILY_PAGE_TOKEN_MAX_LEN + 2 * (rustbgpd_wire::flowspec::MAX_FLOWSPEC_NLRI_RULE_LEN + 2);
+
+fn flowspec_page_afi(afi: Afi) -> Result<u16, Status> {
+    match afi {
+        Afi::Ipv4 | Afi::Ipv6 => Ok(afi as u16),
+        _ => Err(Status::internal("FlowSpec rule has no IPv4 or IPv6 AFI")),
+    }
+}
+
+/// The cursor of `route`. The rule travels as NLRI bytes and must decode
+/// back to the identical typed rule, or the page order could skip a row.
+fn encode_flowspec_page_key(route: &FlowSpecRoute, peers: &PeerScope) -> Result<String, Status> {
+    let afi = flowspec_page_afi(route.afi)?;
+    let mut nlri = Vec::new();
+    rustbgpd_wire::flowspec::try_encode_flowspec_nlri(
+        std::slice::from_ref(&route.rule),
+        &mut nlri,
+        route.afi,
+    )
+    .map_err(|error| Status::internal(format!("FlowSpec page cursor: {error}")))?;
+    if rustbgpd_wire::flowspec::decode_flowspec_nlri(&nlri, route.afi)
+        .ok()
+        .as_deref()
+        != Some(std::slice::from_ref(&route.rule))
+    {
+        return Err(Status::internal(
+            "FlowSpec rule does not round-trip through its page cursor",
+        ));
+    }
+    Ok(format!(
+        "{afi:04x}~{}~{}~{}~{}",
+        route
+            .rd
+            .map_or_else(|| "-".to_string(), |rd| hex_octets(&rd.0)),
+        hex_octets(&nlri),
+        PageSource::in_scope(route.peer, peers),
+        route.path_id
+    ))
+}
+
+fn parse_flowspec_page_key(value: &str) -> Result<rustbgpd_rib::FlowSpecRouteQueryKey, Status> {
+    let invalid = || Status::invalid_argument("invalid FlowSpec page cursor");
+    let parts: Vec<_> = value.split('~').collect();
+    let [afi_code, rd, nlri, peer, path] = parts.as_slice() else {
+        return Err(invalid());
+    };
+    let afi = match *afi_code {
+        "0001" => Afi::Ipv4,
+        "0002" => Afi::Ipv6,
+        _ => return Err(invalid()),
+    };
+    let rd = match *rd {
+        "-" => None,
+        rd => Some(
+            parse_hex_octets(rd)
+                .and_then(|rd| <[u8; 8]>::try_from(rd).ok())
+                .ok_or_else(invalid)?,
+        ),
+    };
+    let nlri = parse_hex_octets(nlri).ok_or_else(invalid)?;
+    let [rule] = <[_; 1]>::try_from(
+        rustbgpd_wire::flowspec::decode_flowspec_nlri(&nlri, afi).map_err(|_| invalid())?,
+    )
+    .map_err(|_| invalid())?;
+    Ok((
+        afi as u16,
+        rd,
+        rule,
         peer.parse().map_err(|_| invalid())?,
         path.parse().map_err(|_| invalid())?,
     ))
@@ -3264,6 +3490,13 @@ impl proto::rib_service_server::RibService for RibService {
             ));
         }
 
+        if req.page_size != 0 {
+            return self.list_flow_spec_routes_page(req).await;
+        }
+        if !req.page_token.is_empty() {
+            return Err(Status::invalid_argument("page_token requires page_size"));
+        }
+
         // Family narrowing runs inside the RIB task, so a single-family
         // listing never costs a copy of the other family's rows.
         let family = req.afi_safi;
@@ -3290,18 +3523,10 @@ impl proto::rib_service_server::RibService for RibService {
                 .await?;
             return Ok(Response::new(proto::ListFlowSpecResponse {
                 routes: Vec::new(),
-                received_routes: matched
-                    .iter()
-                    .map(|row| {
-                        let mut out = received_flowspec_route_to_proto(row);
-                        if let Some(entry) = out.route.as_mut() {
-                            self.annotate_flowspec_lease(row.injection.as_ref(), entry);
-                        }
-                        out
-                    })
-                    .collect(),
+                received_routes: self.received_flowspec_rows_to_proto(&matched),
                 received_view: true,
                 advertised_view: false,
+                ..Default::default()
             }));
         }
         let filter = row_filter(true, move |route: &FlowSpecRoute| {
@@ -3336,6 +3561,7 @@ impl proto::rib_service_server::RibService for RibService {
             received_routes: Vec::new(),
             received_view: false,
             advertised_view: advertised_key.is_some(),
+            ..Default::default()
         }))
     }
 
@@ -5335,6 +5561,7 @@ mod tests {
                     afi_safi: 0,
                     received_peer_address: "192.0.2.1".into(),
                     advertised_peer_address: String::new(),
+                    ..Default::default()
                 }))
                 .await
                 .map(|_| ()),
@@ -5343,6 +5570,7 @@ mod tests {
                     afi_safi: 0,
                     advertised_peer_address: "192.0.2.1".into(),
                     received_peer_address: String::new(),
+                    ..Default::default()
                 }))
                 .await
                 .map(|_| ()),
@@ -5495,6 +5723,7 @@ mod tests {
                     afi_safi: 0,
                     received_peer_address: peer,
                     advertised_peer_address: String::new(),
+                    ..Default::default()
                 }))
                 .await
                 .map(|_| ()),
@@ -5503,6 +5732,7 @@ mod tests {
                     afi_safi: 0,
                     advertised_peer_address: peer,
                     received_peer_address: String::new(),
+                    ..Default::default()
                 }))
                 .await
                 .map(|_| ()),
@@ -9619,6 +9849,7 @@ mod tests {
                 afi_safi: 0,
                 received_peer_address: "not-an-ip".into(),
                 advertised_peer_address: String::new(),
+                ..Default::default()
             }))
             .await
             .unwrap_err();
@@ -9686,6 +9917,7 @@ mod tests {
                 afi_safi: proto::AddressFamily::Ipv4Flowspec as i32,
                 received_peer_address: "192.0.2.1".into(),
                 advertised_peer_address: String::new(),
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -9927,6 +10159,7 @@ mod tests {
                         String::new()
                     },
                     advertised_peer_address: String::new(),
+                    ..Default::default()
                 }))
                 .await
                 .unwrap()
@@ -9938,6 +10171,7 @@ mod tests {
                     received_routes: Vec::new(),
                     received_view: received,
                     advertised_view: false,
+                    ..Default::default()
                 }
             );
         }
@@ -9951,6 +10185,7 @@ mod tests {
             afi_safi: proto::AddressFamily::Ipv4Unicast as i32,
             received_peer_address: String::new(),
             advertised_peer_address: String::new(),
+            ..Default::default()
         });
         let err = svc.list_flow_spec_routes(req).await.unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);

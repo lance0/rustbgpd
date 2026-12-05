@@ -2258,8 +2258,11 @@ The unicast route-listing RPCs `ListReceivedRoutes`, `ListBestRoutes`, and
 RPCs, `page_size = 0` preserves the legacy behavior and returns the full
 filtered FIB status snapshot. The bounded family reads are described in
 [Bounded VPN, labeled, RTC, BGP-LS and EVPN best pages](#bounded-vpn-labeled-rtc-bgp-ls-and-evpn-best-pages).
-`ListBlackholeDiscards`, `ListFlowSpecRoutes`, and the deprecated
-`ListBgpLsRoutes` do not support pagination.
+`ListFlowSpecRoutes` pages like those family reads when `page_size > 0`; as
+with `ListFibRoutes`, `page_size = 0` returns the whole view (see
+[Paging FlowSpec listings](#paging-flowspec-listings)).
+`ListBlackholeDiscards` and the deprecated `ListBgpLsRoutes` do not support
+pagination.
 
 Their shared `ListRoutesRequest` also accepts optional recorded-route
 predicates: typed `rpki_validation` (`VALID`, `INVALID`, or `NOT_FOUND`), typed
@@ -2579,7 +2582,53 @@ row awaiting withdrawal. Admitted updates can still await transport encoding
 or socket writes. This is local state, not evidence that the edge accepted,
 installed, or enforced a rule. Reads filter inside the RIB task before copying
 rows and check cancellation at bounded visit intervals; they still walk the
-destination's FlowSpec table and return a unary response, without pagination.
+destination's FlowSpec table. Without `page_size` the whole view is one unary
+response.
+
+#### Paging FlowSpec listings
+
+Set `page_size` to read any of the three views in bounded pages. Each page
+holds at most `page_size` rows; values above 1000 clamp to 1000. Rows are
+ordered by AFI (IPv4 first), then RD with global rules first, then rule,
+source and path ID. `total_count` is the number of rows the whole walk
+returns: the same view, peer and family (every RD of a VPN family), counted
+in the RIB turn that drew `page_version`, independent of the cursor.
+`page_version` is the page's consistency fence
+([RoutePageVersion](#pagination)), drawn from the FlowSpec versions and never
+comparable with a unicast or family page's version. Pass `next_page_token` back verbatim
+with the same selectors and `afi_safi`; an empty token ends the listing.
+`page_size` may change between pages.
+
+The token follows the family-page contract. It is opaque, signed and
+process-local, and binds the view, peer, family and the view's table version.
+A malformed or tampered token, a token presented with another view, peer or
+family, and a token without `page_size` return `INVALID_ARGUMENT`. Any change
+in the view's version class between pages returns `ABORTED`. FlowSpec keeps
+its own pair of versions, separate from the unicast and family route pages:
+the selected and received views share a FlowSpec table version, which a rule
+added, withdrawn or reselected anywhere advances, and advertised views share
+a FlowSpec export version. Session and policy events that can change every
+family (peer up or down, graceful restart, route refresh, export-policy
+changes) advance both. Unicast route churn does not end a FlowSpec walk, and
+FlowSpec churn does not end a unicast or family walk. Restart with an empty
+token. A walk that completes without `ABORTED` saw one consistent table.
+Each page scans the view inside the RIB task but clones only the rows it
+returns.
+
+`page_size = 0` (the default) keeps the whole-view response, with an empty
+`next_page_token` and no `total_count` or `page_version`; no default page
+applies. A daemon that predates paging ignores `page_size` the same way, so a
+paging client also works against it. A reply with `total_count` 0 and no
+`next_page_token` therefore holds the whole set: the view is empty, the
+request was unpaged, or the daemon predates paging. Page a large rule set: the whole view of tens of thousands
+of rules can exceed a client's default 4 MiB gRPC message limit.
+`rbgp flowspec` fetches every page.
+
+```bash
+grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
+  -d '{"received_peer_address":"0.0.0.0","page_size":500}' \
+  localhost:50051 rustbgpd.v1.RibService/ListFlowSpecRoutes
+```
 
 Each received row contains the existing `route` projection plus `path_id`,
 `selected`, `validation`, `reason`, and `pending`. Validation is `disabled`,

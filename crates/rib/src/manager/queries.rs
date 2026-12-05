@@ -383,7 +383,7 @@ fn page_family_rows<'a, T: Clone + 'a, K: Ord>(
     filter: Option<&RibRowFilter<T>>,
     after: Option<K>,
     page_size: usize,
-    key: impl Fn(&T) -> K,
+    key: impl Fn(&'a T) -> K,
 ) -> crate::update::RibRowsPage<T> {
     struct Entry<'a, K, T>(K, &'a T);
     impl<K: Ord, T> PartialEq for Entry<'_, K, T> {
@@ -435,6 +435,29 @@ fn page_family_rows<'a, T: Clone + 'a, K: Ord>(
         total,
         version: RoutePageVersion::default(),
     }
+}
+
+type FlowSpecPageKeyRef<'a> = (
+    u16,
+    Option<[u8; 8]>,
+    &'a rustbgpd_wire::FlowSpecRule,
+    crate::update::PageSource,
+    u32,
+);
+
+/// Borrowed page identity: no rule is cloned while a page scans its scope.
+fn flowspec_page_key(route: &crate::route::FlowSpecRoute) -> FlowSpecPageKeyRef<'_> {
+    (
+        route.afi as u16,
+        route.rd.map(|rd| rd.0),
+        &route.rule,
+        crate::update::PageSource::of(route.peer),
+        route.path_id,
+    )
+}
+
+fn flowspec_page_key_ref(key: &crate::update::FlowSpecRouteQueryKey) -> FlowSpecPageKeyRef<'_> {
+    (key.0, key.1, &key.2, key.3, key.4)
 }
 
 fn page_evpn_routes<'a>(
@@ -1029,6 +1052,114 @@ impl RibManager {
             };
             page.version = version;
             Ok(page)
+        });
+        let _ = reply.send(result);
+    }
+
+    /// One `FlowSpec` Loc-RIB or advertised page under the scope's version.
+    pub(super) fn handle_query_flowspec_routes_page(
+        &self,
+        scope: RouteQueryScope,
+        filter: Option<&RibRowFilter<crate::route::FlowSpecRoute>>,
+        after: Option<&crate::update::FlowSpecRouteQueryKey>,
+        expected_version: Option<RoutePageVersion>,
+        page_size: usize,
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::update::RibRowsPage<crate::route::FlowSpecRoute>, RoutePageError>,
+        >,
+    ) {
+        if reply.is_closed() {
+            return;
+        }
+        let result = self.flowspec_page_version(scope).and_then(|version| {
+            if after.is_some() != expected_version.is_some()
+                || expected_version.is_some_and(|expected| expected != version)
+            {
+                return Err(RoutePageError::Invalidated);
+            }
+            let after = after.map(flowspec_page_key_ref);
+            let mut page = match scope {
+                RouteQueryScope::Best => page_family_rows(
+                    self.loc_rib.iter_flowspec(),
+                    filter,
+                    after,
+                    page_size,
+                    flowspec_page_key,
+                ),
+                RouteQueryScope::Advertised { peer } => page_family_rows(
+                    self.adj_ribs_out
+                        .get(&peer)
+                        .into_iter()
+                        .flat_map(AdjRibOut::iter_flowspec),
+                    filter,
+                    after,
+                    page_size,
+                    flowspec_page_key,
+                ),
+                RouteQueryScope::Received { peer } => page_family_rows(
+                    self.ribs
+                        .iter()
+                        .filter(|(source, _)| peer.is_none_or(|peer| **source == peer))
+                        .flat_map(|(_, rib)| rib.iter_flowspec()),
+                    filter,
+                    after,
+                    page_size,
+                    flowspec_page_key,
+                ),
+            };
+            page.version = version;
+            Ok(page)
+        });
+        let _ = reply.send(result);
+    }
+
+    /// One page of `peer`'s retained `FlowSpec` candidates under the shared
+    /// table version; only the page's rows are decorated and cloned.
+    pub(super) fn handle_query_received_flowspec_routes_page(
+        &self,
+        peer: PeerId,
+        filter: Option<&RibRowFilter<crate::route::FlowSpecRoute>>,
+        after: Option<&crate::update::FlowSpecRouteQueryKey>,
+        expected_version: Option<RoutePageVersion>,
+        page_size: usize,
+        reply: tokio::sync::oneshot::Sender<
+            Result<
+                crate::update::RibRowsPage<crate::update::ReceivedFlowSpecRoute>,
+                RoutePageError,
+            >,
+        >,
+    ) {
+        if reply.is_closed() {
+            return;
+        }
+        let scope = RouteQueryScope::Received { peer: Some(peer) };
+        let result = self.flowspec_page_version(scope).and_then(|version| {
+            if after.is_some() != expected_version.is_some()
+                || expected_version.is_some_and(|expected| expected != version)
+            {
+                return Err(RoutePageError::Invalidated);
+            }
+            let page = page_family_rows(
+                self.ribs
+                    .get(&peer)
+                    .into_iter()
+                    .flat_map(AdjRibIn::iter_flowspec),
+                filter,
+                after.map(flowspec_page_key_ref),
+                page_size,
+                flowspec_page_key,
+            );
+            Ok(crate::update::RibRowsPage {
+                routes: page
+                    .routes
+                    .into_iter()
+                    .map(|route| self.received_flowspec_row(peer, route))
+                    .collect(),
+                total: page.total,
+                has_more: page.has_more,
+                version,
+                peer_scope: page.peer_scope,
+            })
         });
         let _ = reply.send(result);
     }

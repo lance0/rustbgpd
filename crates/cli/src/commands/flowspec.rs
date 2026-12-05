@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+
+use crate::commands::rib::{ROUTE_PAGE_SIZE, check_page_token};
 use crate::connection::{Connection, MUTATION_RPC_TIMEOUT, mutation_rpc, read_rpc};
 use crate::error::CliError;
 use crate::output::{self, outln};
@@ -5,7 +8,7 @@ use crate::proto::injection_service_client::InjectionServiceClient;
 use crate::proto::{
     AddFlowSpecRequest, DeleteFlowSpecRequest, FlowSpecAction, FlowSpecComponent, FlowSpecRedirect,
     FlowSpecTrafficAction, FlowSpecTrafficMarking, FlowSpecTrafficRate, FlowSpecTrafficRatePackets,
-    ListFlowSpecRequest,
+    ListFlowSpecRequest, ListFlowSpecResponse,
 };
 
 fn format_component(c: &FlowSpecComponent) -> String {
@@ -169,16 +172,34 @@ pub async fn list(
     let mut client = connection.rib_listing_client();
     // Selectors go out as given: a link-local peer keeps its scope, which
     // the daemon requires.
-    let mut resp = read_rpc(
-        "ListFlowSpecRoutes",
-        client.list_flow_spec_routes(ListFlowSpecRequest {
-            afi_safi: family.unwrap_or(0),
-            advertised_peer_address: advertised_peer.clone().unwrap_or_default(),
-            received_peer_address: received_peer.clone().unwrap_or_default(),
-        }),
-    )
-    .await?
-    .into_inner();
+    let mut request = ListFlowSpecRequest {
+        afi_safi: family.unwrap_or(0),
+        advertised_peer_address: advertised_peer.clone().unwrap_or_default(),
+        received_peer_address: received_peer.clone().unwrap_or_default(),
+        page_size: ROUTE_PAGE_SIZE,
+        ..Default::default()
+    };
+    let mut resp = ListFlowSpecResponse::default();
+    let mut seen_tokens = HashSet::new();
+    // Walk every page; a failed page stops the walk without retrying its
+    // token. A daemon that predates paging answers whole with no token.
+    loop {
+        let page = read_rpc(
+            "ListFlowSpecRoutes",
+            client.list_flow_spec_routes(request.clone()),
+        )
+        .await?
+        .into_inner();
+        check_page_token(&mut seen_tokens, &page.next_page_token)?;
+        resp.routes.extend(page.routes);
+        resp.received_routes.extend(page.received_routes);
+        resp.received_view = page.received_view;
+        resp.advertised_view = page.advertised_view;
+        if page.next_page_token.is_empty() {
+            break;
+        }
+        request.page_token = page.next_page_token;
+    }
     // FlowSpec rows carry a bare source address; a received view's rows all
     // come from the scoped peer that was selected.
     for row in &mut resp.received_routes {
