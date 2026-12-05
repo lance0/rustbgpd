@@ -33,6 +33,8 @@ const CONTROL: u32 = 64_999;
 
 type Wire = BTreeMap<Prefix, (PeerId, u32, Vec<u32>)>;
 
+const JOB: &str = "authoritative_cohort";
+
 /// What the whole restore cost, split into the two units the contract names.
 #[derive(Debug, Default)]
 struct Observation {
@@ -98,11 +100,13 @@ fn replacements(
 /// command order is the member order the production shape walk would send.
 async fn restore_walk(
     tx: mpsc::Sender<RibUpdate>,
+    metrics: &BgpMetrics,
     members: &[PeerId],
     old: &rustbgpd_policy::PolicyChain,
 ) -> Observation {
     let mut run = Observation::default();
     let (reply, response) = oneshot::channel();
+    assert_paced_fallbacks_where(metrics, |job| job == JOB, &[]);
     tx.send(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
         replacements: replacements(members, old),
         reply,
@@ -115,6 +119,12 @@ async fn restore_walk(
         .expect("rollback batch reply")
         .expect("rollback batch result");
     assert_eq!(receipts.len(), members.len(), "one receipt per member");
+    // Inspect at the batch reply, before any per-member restore can count.
+    assert_paced_fallbacks_where(
+        metrics,
+        |job| job == JOB,
+        &[(JOB, "inventory_rejected", 1.0)],
+    );
     let mut pending = Vec::new();
     for receipt in receipts {
         match receipt {
@@ -204,6 +214,7 @@ async fn restore_cohort(size: usize) -> Observation {
     // real paced predicate hands every member after the first back. No wall
     // clock is read to choose the boundary.
     manager.paced_elapsed_for_test = Some(PACED_TURN_BUDGET + Duration::from_nanos(1));
+    let metrics = manager.metrics.clone();
 
     let mut actor = Box::pin(manager.run_actor());
     let mut total_polls = 0_usize;
@@ -215,7 +226,7 @@ async fn restore_cohort(size: usize) -> Observation {
         working_polls += usize::from(slice_timing::checkpoint_count() > before);
         state
     });
-    let (manager, mut run) = tokio::join!(driver, restore_walk(tx, &members, &old));
+    let (manager, mut run) = tokio::join!(driver, restore_walk(tx, &metrics, &members, &old));
     run.total_polls = total_polls;
     run.working_polls = working_polls;
 
@@ -230,6 +241,10 @@ async fn restore_cohort(size: usize) -> Observation {
     assert_eq!(
         batch.candidate_cohorts, 1,
         "size {size}: one cohort reached the batch"
+    );
+    assert_eq!(
+        batch.destination_builds, 1,
+        "size {size}: cold destination built before inventory refusal"
     );
 
     // Exact OLD policy and wire: the installed chain is the captured OLD

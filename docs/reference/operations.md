@@ -2197,7 +2197,7 @@ promotion that retains every route and cleanup of an empty peer add zero.
 | `grouped_resync` | The resync of a group member that fell behind, from 10,000 routes |
 | `source_retirement` | The old group's table, released in pages after a clean transition or a paced authoritative reload or rollback empties it |
 | `clean_transition` | A fenced policy cohort handed back for authoritative application |
-| `authoritative_cohort` | An authoritative export-policy change or rollback that could not move its members together |
+| `authoritative_cohort` | A cohort that an authoritative export-policy change or rollback could not move together, counted once per batch command |
 | `destination_prestage` | Optional preparation of a clean policy destination |
 | `policy_inventory` | A fenced rebuild after a missing or incomplete inventory, or retirement of a retained export proof |
 | `owed_rows` | A receiver's owed-row drain or gated stream handed to resync |
@@ -2263,9 +2263,12 @@ starts counts its own cause once, as an `initial_replay` does. A selection
 hold, an owed-row cap eviction and a table below the threshold are not
 counted.
 
-For `authoritative_cohort`, each refused cohort counts once; a shared move
-that succeeds adds zero. `ineligible_shape` covers incompatible group keys,
-an occupied destination with a dataset-dependent policy, a per-client-best
+For `authoritative_cohort`, a refused cohort counts once per batch command.
+If 700 members of one cohort are submitted in seven batches of 100 and each
+batch refuses the move, the counter rises by seven, not one or 700. A shared
+move that succeeds adds zero. `ineligible_shape` covers mixed destinations
+within a source group, no members ready for a shared move, incompatible group
+keys, an occupied destination with a dataset-dependent policy, a per-client-best
 source that cannot use a speculative destination, or an empty cohort.
 `slot_busy` means another job held the needed slot. `unpublished_table` means
 the source table was absent. `inventory_rejected` means the source had

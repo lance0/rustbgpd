@@ -1207,6 +1207,15 @@ pub(in crate::manager) fn assert_paced_fallbacks(
     metrics: &BgpMetrics,
     expected: &[(&str, &str, f64)],
 ) {
+    assert_paced_fallbacks_where(metrics, |_| true, expected);
+}
+
+#[track_caller]
+fn assert_paced_fallbacks_where(
+    metrics: &BgpMetrics,
+    include_job: impl Fn(&str) -> bool,
+    expected: &[(&str, &str, f64)],
+) {
     let families = metrics.registry().gather();
     let family = families
         .iter()
@@ -1231,6 +1240,7 @@ pub(in crate::manager) fn assert_paced_fallbacks(
                 metric.get_counter().get_value(),
             )
         })
+        .filter(|(job, _, _)| include_job(job))
         .collect();
     actual.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
     let mut expected: Vec<_> = expected
