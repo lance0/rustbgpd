@@ -763,9 +763,11 @@ pub struct RestoredPolicySnapshot {
 /// left on the live sessions, so the caller can settle without parsing text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PolicySnapshotApplyError {
-    /// No session effect remains: rejected before any effect, or every peer
-    /// already changed was restored.
+    /// Rejected before any session effect.
     NoEffect(String),
+    /// Peers already changed were all restored; their peers saw the change
+    /// and its reversal.
+    FullyCompensated(String),
     /// A restore of a peer already changed failed: a live session may still
     /// run the requested chains.
     CompensationAmbiguous(String),
@@ -774,7 +776,34 @@ pub enum PolicySnapshotApplyError {
 impl std::fmt::Display for PolicySnapshotApplyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NoEffect(message) | Self::CompensationAmbiguous(message) => f.write_str(message),
+            Self::NoEffect(message)
+            | Self::FullyCompensated(message)
+            | Self::CompensationAmbiguous(message) => f.write_str(message),
+        }
+    }
+}
+
+/// A failed [`PeerManagerCommand::ReconfigurePeer`] or
+/// [`PeerManagerCommand::ApplyPeerReshapeSnapshot`], classified by what it
+/// left on the live sessions, so a config transaction can settle without
+/// parsing text.
+#[derive(Debug)]
+pub enum PeerReconfigureError {
+    /// Rejected before any session was replaced.
+    NoEffect(PeerLifecycleError),
+    /// Sessions were replaced and every one was restored; their peers saw
+    /// the reset.
+    FullyCompensated(PeerLifecycleError),
+    /// A restore failed: a live session's final state is unknown.
+    CompensationAmbiguous(PeerLifecycleError),
+}
+
+impl std::fmt::Display for PeerReconfigureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoEffect(error)
+            | Self::FullyCompensated(error)
+            | Self::CompensationAmbiguous(error) => error.fmt(f),
         }
     }
 }
@@ -989,7 +1018,7 @@ pub enum PeerManagerCommand {
         /// Replacement neighbor configuration.
         config: PeerManagerNeighborConfig,
         /// Reply channel returning the previous config on success.
-        reply: oneshot::Sender<Result<PeerManagerNeighborConfig, PeerLifecycleError>>,
+        reply: oneshot::Sender<Result<PeerManagerNeighborConfig, PeerReconfigureError>>,
     },
     /// List all configured peers and their state.
     ListPeers {
@@ -1149,9 +1178,10 @@ pub enum PeerManagerCommand {
     /// Each expanded target's prior chains are captured before the new ones
     /// are hot-applied through the same per-peer path SIGHUP uses. On the
     /// first per-peer apply failure the command attempts to restore the peers
-    /// it already changed (reverse order). A successful restore leaves nothing
-    /// mutated; a compound rollback failure is included in the returned `Err`
-    /// and may leave per-peer retry intent armed. On success it returns the
+    /// it already changed (reverse order). A successful restore replies
+    /// [`PolicySnapshotApplyError::FullyCompensated`]; a compound rollback
+    /// failure is included in the returned `Err` and may leave per-peer retry
+    /// intent armed. On success it returns the
     /// captured priors, which a later rollback hands to
     /// [`PeerManagerCommand::RestoreResolvedPolicySnapshot`]. Targets not
     /// currently live (e.g. a dynamic peer that disconnected) are skipped and
@@ -1197,7 +1227,8 @@ pub enum PeerManagerCommand {
     /// same delete/re-add semantics as [`PeerManagerCommand::ReconfigurePeer`],
     /// including disabled-state and graceful-shutdown preservation. On the first
     /// per-peer failure, peers already changed by this command are restored in
-    /// reverse order and the command returns `Err`. On success, replaying the
+    /// reverse order and the command returns `Err`, classified by whether the
+    /// restore completed. On success, replaying the
     /// returned prior configs through this same command rolls back a later
     /// persistence failure. Never mutates `current_config`; snapshot staging
     /// owns the config-token advance.
@@ -1207,7 +1238,7 @@ pub enum PeerManagerCommand {
         /// Reply returns captured prior configs (the rollback token), in the
         /// same order as `targets` — replaying them as a fresh
         /// `ApplyPeerReshapeSnapshot` restores the pre-apply state.
-        reply: oneshot::Sender<Result<Vec<PeerManagerNeighborConfig>, PeerLifecycleError>>,
+        reply: oneshot::Sender<Result<Vec<PeerManagerNeighborConfig>, PeerReconfigureError>>,
     },
     /// Atomically validate a candidate `[[fib_tables]]` set against the live
     /// runtime config (peer-group references, reserved/duplicate table ids,
@@ -2220,6 +2251,12 @@ pub struct PeerManagerNeighborConfig {
     /// this state instead of applying the `admin_down` change rule, so a
     /// compensated reload leaves the runtime enable/disable toggle as it was.
     pub restore_admin_enabled: Option<bool>,
+    /// Set only on a captured rollback prior: whether the peer was
+    /// advertising the graceful-shutdown community (RFC 8326) when the prior
+    /// was captured. Replaying the prior through an add starts the session
+    /// with that intent, so a compensated delete leaves a drained peer
+    /// drained.
+    pub restore_graceful_shutdown: bool,
     /// Override hold time (None = use default).
     pub hold_time: Option<u16>,
     /// Minimum hold time accepted from the peer.

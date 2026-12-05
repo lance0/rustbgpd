@@ -380,6 +380,50 @@ async fn reconfigure_peer_preserves_graceful_shutdown_intent() {
     assert!(managed.advertise_graceful_shutdown);
 }
 
+/// A config transaction rolls a static-neighbor delete back by re-adding
+/// the prior the delete returned. A drained peer must come back drained, or
+/// the compensated transaction would silently end its graceful shutdown.
+#[tokio::test]
+async fn delete_rollback_prior_restores_graceful_shutdown_intent() {
+    let (_tx, rx) = mpsc::channel(16);
+    let (rib_tx, mut rib_rx) = mpsc::channel(64);
+    tokio::spawn(async move {
+        while let Some(update) = rib_rx.recv().await {
+            if let RibUpdate::RefreshPeerOutbound { reply, .. } = update {
+                let _ = reply.send(Ok(()));
+            }
+        }
+    });
+    let mut mgr = PeerManager::new(
+        rx,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx,
+        None,
+    );
+    let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    mgr.add_peer(make_config(addr, 65002), false).await.unwrap();
+    mgr.peers
+        .get_mut(&key(addr))
+        .expect("managed peer")
+        .advertise_graceful_shutdown = true;
+
+    let prior = mgr.delete_peer_runtime(key(addr), false).await.unwrap();
+    assert!(prior.restore_graceful_shutdown);
+    mgr.add_peer(prior, false).await.unwrap();
+
+    assert!(
+        mgr.peers
+            .get(&key(addr))
+            .expect("re-added peer")
+            .advertise_graceful_shutdown,
+        "the re-added peer keeps its graceful-shutdown intent"
+    );
+}
+
 // ── LAN-341: hot-applicable-only edits apply in place ─────────────────
 
 #[tokio::test]
@@ -1512,7 +1556,9 @@ async fn reconfigure_and_reshape_reject_tcp_mss_delta_without_mutation() {
     };
     assert!(matches!(
         error,
-        rustbgpd_api::peer_types::PeerLifecycleError::RestartRequired(_)
+        rustbgpd_api::peer_types::PeerReconfigureError::NoEffect(
+            rustbgpd_api::peer_types::PeerLifecycleError::RestartRequired(_)
+        )
     ));
     let managed = mgr.peers.get(&key(addr)).expect("unchanged peer");
     assert_eq!(managed.hold_time, Some(90));
@@ -1526,7 +1572,9 @@ async fn reconfigure_and_reshape_reject_tcp_mss_delta_without_mutation() {
     };
     assert!(matches!(
         error,
-        rustbgpd_api::peer_types::PeerLifecycleError::RestartRequired(_)
+        rustbgpd_api::peer_types::PeerReconfigureError::NoEffect(
+            rustbgpd_api::peer_types::PeerLifecycleError::RestartRequired(_)
+        )
     ));
     let managed = mgr.peers.get(&key(addr)).expect("unchanged peer");
     assert_eq!(managed.hold_time, Some(90));
@@ -1561,6 +1609,13 @@ async fn apply_peer_reshape_snapshot_rolls_back_prior_peers_on_later_failure() {
         panic!("later invalid target must fail and roll back earlier peers");
     };
 
+    assert!(
+        matches!(
+            &error,
+            rustbgpd_api::peer_types::PeerReconfigureError::FullyCompensated(_)
+        ),
+        "{error:?}"
+    );
     assert!(
         error.to_string().contains("prior peers restored"),
         "{error}"

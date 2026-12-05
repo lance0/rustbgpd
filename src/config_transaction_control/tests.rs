@@ -1396,6 +1396,32 @@ fn gnmi_protocol_pe() -> rustbgpd_api::gnmi::PathElem {
     }
 }
 
+/// A session reconfigure or reshape reply keeps the actor's classification:
+/// restored sessions mark the error, and a failed restore fences instead of
+/// settling as a clean failure.
+#[test]
+fn peer_reconfigure_errors_keep_their_settlement_class() {
+    let invalid = || PeerLifecycleError::Invalid("bad target".to_string());
+    assert!(matches!(
+        peer_reconfigure_error_to_apply_error(PeerReconfigureError::NoEffect(invalid())),
+        ConfigTransactionApplyError::InvalidArgument(_)
+    ));
+    assert!(matches!(
+        peer_reconfigure_error_to_apply_error(PeerReconfigureError::FullyCompensated(invalid())),
+        ConfigTransactionApplyError::FullyCompensated(inner)
+            if matches!(*inner, ConfigTransactionApplyError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        peer_reconfigure_error_to_apply_error(PeerReconfigureError::CompensationAmbiguous(
+            PeerLifecycleError::Internal("restore failed".to_string())
+        )),
+        ConfigTransactionApplyError::RecoveryRequired {
+            reason: RuntimeConfigFenceReason::KnownDivergence,
+            ref message,
+        } if message == "restore failed"
+    ));
+}
+
 #[test]
 fn resolve_static_neighbors_resolves_only_touched_neighbors() {
     let candidate = Config::load_toml_with_diagnostics(
@@ -2066,7 +2092,10 @@ async fn fake_snapshot_peer_manager_recording_bounces_and_purges(
             }
             PeerManagerCommand::ReconfigurePeer { config, reply } => {
                 let mut peers = peers.lock().await;
-                let _ = reply.send(fake_replace_peer_config(&mut peers, config));
+                let _ = reply.send(
+                    fake_replace_peer_config(&mut peers, config)
+                        .map_err(PeerReconfigureError::NoEffect),
+                );
             }
             PeerManagerCommand::ApplyPeerReshapeSnapshot { targets, reply } => {
                 reshape_calls.lock().await.push(targets.clone());
@@ -2109,13 +2138,13 @@ fn fake_replace_peer_config(
 fn fake_apply_peer_reshape_snapshot(
     peers: &mut [PeerManagerNeighborConfig],
     targets: Vec<PeerManagerNeighborConfig>,
-) -> Result<Vec<PeerManagerNeighborConfig>, PeerLifecycleError> {
+) -> Result<Vec<PeerManagerNeighborConfig>, PeerReconfigureError> {
     let mut seen = BTreeSet::new();
     for target in &targets {
         let key = PeerKey::new(target.address, target.interface.clone());
         if !seen.insert(key.clone()) {
-            return Err(PeerLifecycleError::Invalid(format!(
-                "peer reshape target {key} appears more than once"
+            return Err(PeerReconfigureError::NoEffect(PeerLifecycleError::Invalid(
+                format!("peer reshape target {key} appears more than once"),
             )));
         }
     }
@@ -2123,11 +2152,12 @@ fn fake_apply_peer_reshape_snapshot(
     for target in targets {
         match fake_replace_peer_config(peers, target) {
             Ok(prior) => priors.push(prior),
+            Err(error) if priors.is_empty() => return Err(PeerReconfigureError::NoEffect(error)),
             Err(error) => {
                 for prior in priors.into_iter().rev() {
                     let _ = fake_replace_peer_config(peers, prior);
                 }
-                return Err(error);
+                return Err(PeerReconfigureError::FullyCompensated(error));
             }
         }
     }
@@ -6325,7 +6355,7 @@ async fn publication_rollback_resets_a_session_that_lost_route_refresh() {
         "one reset, after the prior chain was installed: {err:?}"
     );
     assert!(
-        matches!(&err, ConfigTransactionApplyError::Internal(message)
+        matches!(compensated(&err), ConfigTransactionApplyError::Internal(message)
             if message.contains("persist rejected by test")
                 && message.contains("10.0.0.2")
                 && message.contains("did not negotiate Route Refresh")),
@@ -7369,14 +7399,16 @@ async fn live_policy_impact_apply_with_an_ambiguous_restore_fences() {
 
 /// Every peer the command changed was restored: the apply rolls the staged
 /// snapshot back and settles as a clean failure, admitting the next mutation.
+/// The changed peers saw their routes re-evaluated twice, so the failure
+/// carries the fully-compensated marker.
 #[tokio::test]
 async fn live_policy_impact_apply_with_a_compensated_restore_is_clean() {
     let (controller, error, snapshot, locator) = confirmed_live_policy_apply_failing_with(
-        PolicySnapshotApplyError::NoEffect("peer apply rejected".to_string()),
+        PolicySnapshotApplyError::FullyCompensated("peer apply rejected".to_string()),
     )
     .await;
     assert!(
-        matches!(&error, ConfigTransactionApplyError::Internal(message) if message.contains("peer apply rejected")),
+        matches!(compensated(&error), ConfigTransactionApplyError::Internal(message) if message.contains("peer apply rejected")),
         "{error:?}"
     );
     assert!(!locator, "a clean failure releases the revert authority");
@@ -8011,7 +8043,7 @@ async fn peer_session_reshape_persistence_failure_rolls_back_live_and_snapshot()
     .unwrap_err();
 
     assert!(
-        matches!(err, ConfigTransactionApplyError::FailedPrecondition(ref m) if m == "persist failed"),
+        matches!(compensated(&err), ConfigTransactionApplyError::FailedPrecondition(m) if m == "persist failed"),
         "{err:?}"
     );
     assert_snapshot_matches_config(&snapshot_toml.lock().await, &previous_toml);
@@ -8227,7 +8259,7 @@ async fn peer_session_reshape_pre_rename_commit_failure_compensates_runtime() {
     )
     .await;
     assert!(
-        matches!(run.err, ConfigTransactionApplyError::FailedPrecondition(ref m)
+        matches!(compensated(&run.err), ConfigTransactionApplyError::FailedPrecondition(m)
             if m == "rename refused"),
         "{:?}",
         run.err
@@ -8609,7 +8641,7 @@ async fn live_policy_impact_persistence_failure_rolls_back_live_and_snapshot() {
     .unwrap_err();
 
     assert!(
-        matches!(err, ConfigTransactionApplyError::FailedPrecondition(ref m) if m == "persist failed"),
+        matches!(compensated(&err), ConfigTransactionApplyError::FailedPrecondition(m) if m == "persist failed"),
         "{err:?}"
     );
     assert_snapshot_matches_config(&snapshot_toml.lock().await, &previous_toml);
@@ -9836,7 +9868,7 @@ async fn static_neighbor_modify_persistence_failure_rolls_back_peer_and_snapshot
     .unwrap_err();
 
     assert!(
-        matches!(err, ConfigTransactionApplyError::FailedPrecondition(ref message) if message == "persist failed"),
+        matches!(compensated(&err), ConfigTransactionApplyError::FailedPrecondition(message) if message == "persist failed"),
         "{err:?}"
     );
     assert_snapshot_matches_config(&snapshot_toml.lock().await, &previous_toml);
@@ -9846,28 +9878,138 @@ async fn static_neighbor_modify_persistence_failure_rolls_back_peer_and_snapshot
     assert_eq!(peers[0].hold_time, previous_peer.hold_time);
 }
 
-#[tokio::test]
-async fn static_neighbor_mid_batch_add_failure_rolls_back_prior_add_and_snapshot() {
-    let previous_toml = base_toml("");
-    let candidate_toml = base_toml(
+/// The error a transaction reported under the fully-compensated marker.
+/// Panics when the error is unmarked: the failure followed a runtime change
+/// a peer or the kernel saw, which a bare code would hide from the caller.
+fn compensated(err: &ConfigTransactionApplyError) -> &ConfigTransactionApplyError {
+    match err {
+        ConfigTransactionApplyError::FullyCompensated(inner) => inner,
+        other => panic!("expected a fully-compensated error, got {other:?}"),
+    }
+}
+
+/// Run a `[[neighbors]] delete` of 10.0.0.3 whose publication fails after
+/// the runtime delete. Returns the error and the fake peer table.
+async fn run_static_neighbor_delete_publish_failure() -> (
+    ConfigTransactionApplyError,
+    String,
+    String,
+    Vec<PeerManagerNeighborConfig>,
+) {
+    let previous_toml = base_toml(
         r#"
 [[neighbors]]
 address = "10.0.0.3"
 remote_asn = 65003
+"#,
+    );
+    let candidate_toml = base_toml("");
+    let delete_plan = || {
+        plan(
+            RuntimeConfigTransactionStatus::Committable,
+            vec!["[[neighbors]] delete".to_string()],
+        )
+    };
+    let snapshot_toml = Arc::new(Mutex::new(previous_toml.clone()));
+    let internal_tx = spawn_typed_transaction_manager(snapshot_toml.clone(), delete_plan());
+    let peers = Arc::new(Mutex::new(vec![
+        peer_config_from_toml(&previous_toml, "10.0.0.2"),
+        peer_config_from_toml(&previous_toml, "10.0.0.3"),
+    ]));
+    let (peer_tx, peer_rx) = mpsc::channel(8);
+    tokio::spawn(fake_snapshot_peer_manager(
+        peer_rx,
+        delete_plan(),
+        snapshot_toml.clone(),
+        peers.clone(),
+    ));
+    let (config_tx, mut config_rx) = mpsc::channel(8);
+    tokio::spawn(async move {
+        if let Some(ConfigEvent::ConfigTransactionCommitted { ack: Some(ack), .. }) =
+            config_rx.recv().await
+        {
+            fail_publish(ack, "rename refused").await;
+        }
+    });
 
+    let err = apply_config_transaction_with_internal(
+        deps(None, peer_tx, Some(config_tx), Vec::new()),
+        proto::ApplyConfigTransactionRequest {
+            candidate_toml,
+            expected_runtime_snapshot_token: "kv1:old:1".to_string(),
+            client_request_id: String::new(),
+            comment: String::new(),
+            confirm_id: String::new(),
+            confirm_timeout_seconds: 0,
+        },
+        internal_tx,
+    )
+    .await
+    .unwrap_err();
+    let snapshot = snapshot_toml.lock().await.clone();
+    let peers = peers.lock().await.clone();
+    (err, snapshot, previous_toml, peers)
+}
+
+/// The delete stopped 10.0.0.3's session (a Cease to the peer) before the
+/// rename failed; the executor re-added it. The final state is the prior
+/// one, but the peer saw the teardown, so the status must not read as a
+/// clean no-effect `FAILED_PRECONDITION`: it carries the shared
+/// fully-compensated marker that neighbor CRUD uses.
+#[tokio::test]
+async fn static_neighbor_delete_publish_failure_reports_fully_compensated() {
+    let (err, snapshot, previous_toml, peers) = run_static_neighbor_delete_publish_failure().await;
+
+    assert!(
+        matches!(&err, ConfigTransactionApplyError::FullyCompensated(inner)
+            if matches!(**inner, ConfigTransactionApplyError::FailedPrecondition(ref m)
+                if m == "rename refused")),
+        "{err:?}"
+    );
+    let status = err.into_status();
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        status.message(),
+        "runtime effects were fully compensated; retry may repeat transient runtime changes: rename refused"
+    );
+    assert_eq!(
+        status
+            .metadata()
+            .get("rustbgpd-runtime-config-outcome")
+            .expect("compensated transaction carries the outcome trailer"),
+        "fully-compensated"
+    );
+    assert_snapshot_matches_config(&snapshot, &previous_toml);
+    let addresses: Vec<String> = peers.iter().map(|peer| peer.address.to_string()).collect();
+    assert_eq!(
+        addresses,
+        ["10.0.0.2", "10.0.0.3"],
+        "the deleted peer is re-added"
+    );
+}
+
+/// A static-neighbor failure before any peer changed stays a bare refusal:
+/// the staged snapshot is restored, no session was touched, and a retry is
+/// safe.
+#[tokio::test]
+async fn static_neighbor_failure_before_any_peer_change_has_no_marker() {
+    let previous_toml = base_toml("");
+    let candidate_toml = base_toml(
+        r#"
 [[neighbors]]
 address = "10.0.0.4"
 remote_asn = 65004
 "#,
     );
-    let snapshot_toml = Arc::new(Mutex::new(previous_toml.clone()));
-    let internal_tx = spawn_typed_transaction_manager(
-        snapshot_toml.clone(),
+    let add_plan = || {
         plan(
             RuntimeConfigTransactionStatus::Committable,
             vec!["[[neighbors]] add".to_string()],
-        ),
-    );
+        )
+    };
+    let snapshot_toml = Arc::new(Mutex::new(previous_toml.clone()));
+    let internal_tx = spawn_typed_transaction_manager(snapshot_toml.clone(), add_plan());
+    // The fake already holds 10.0.0.4, so the first add is refused.
     let peers = Arc::new(Mutex::new(vec![peer_config_from_toml(
         &candidate_toml,
         "10.0.0.4",
@@ -9875,10 +10017,7 @@ remote_asn = 65004
     let (peer_tx, peer_rx) = mpsc::channel(8);
     tokio::spawn(fake_snapshot_peer_manager(
         peer_rx,
-        plan(
-            RuntimeConfigTransactionStatus::Committable,
-            vec!["[[neighbors]] add".to_string()],
-        ),
+        add_plan(),
         snapshot_toml.clone(),
         peers.clone(),
     ));
@@ -9908,15 +10047,101 @@ remote_asn = 65004
 
     assert!(
         matches!(err, ConfigTransactionApplyError::FailedPrecondition(ref message)
-            if message.contains("10.0.0.4") && message.contains("already exists")),
+            if message.contains("already exists")),
+        "{err:?}"
+    );
+    let status = err.into_status();
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        status
+            .metadata()
+            .get("rustbgpd-runtime-config-outcome")
+            .is_none()
+    );
+    assert_snapshot_matches_config(&snapshot_toml.lock().await, &previous_toml);
+    bridge.await.unwrap();
+    assert_eq!(
+        *observed.lock().await,
+        Some(StagedBridgeObservation::Discarded)
+    );
+}
+
+/// The executor runs every add before any delete, so a delete that fails
+/// always follows the add: the add's session started, the rollback removes
+/// it again, and the error is marked as fully compensated.
+#[tokio::test]
+async fn static_neighbor_failure_after_an_add_rolls_back_the_add_and_snapshot() {
+    let previous_toml = base_toml(
+        r#"
+[[neighbors]]
+address = "10.0.0.4"
+remote_asn = 65004
+"#,
+    );
+    let candidate_toml = base_toml(
+        r#"
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65003
+"#,
+    );
+    let sections = vec![
+        "[[neighbors]] add".to_string(),
+        "[[neighbors]] delete".to_string(),
+    ];
+    let snapshot_toml = Arc::new(Mutex::new(previous_toml.clone()));
+    let internal_tx = spawn_typed_transaction_manager(
+        snapshot_toml.clone(),
+        plan(
+            RuntimeConfigTransactionStatus::Committable,
+            sections.clone(),
+        ),
+    );
+    // 10.0.0.4 is missing from the runtime, so its delete fails.
+    let peers = Arc::new(Mutex::new(Vec::new()));
+    let (peer_tx, peer_rx) = mpsc::channel(8);
+    tokio::spawn(fake_snapshot_peer_manager(
+        peer_rx,
+        plan(RuntimeConfigTransactionStatus::Committable, sections),
+        snapshot_toml.clone(),
+        peers.clone(),
+    ));
+    let observed = Arc::new(Mutex::new(None));
+    let (config_tx, config_rx) = mpsc::channel(8);
+    let bridge = tokio::spawn(staged_transaction_bridge(
+        config_rx,
+        Ok(()),
+        Some(ConfigPersistCommitOutcome::PublishedDurable),
+        observed.clone(),
+    ));
+
+    let err = apply_config_transaction_with_internal(
+        deps(None, peer_tx, Some(config_tx), Vec::new()),
+        proto::ApplyConfigTransactionRequest {
+            candidate_toml,
+            expected_runtime_snapshot_token: "kv1:old:1".to_string(),
+            client_request_id: String::new(),
+            comment: String::new(),
+            confirm_id: String::new(),
+            confirm_timeout_seconds: 0,
+        },
+        internal_tx,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        matches!(compensated(&err), ConfigTransactionApplyError::FailedPrecondition(message)
+            if message.contains("10.0.0.4") && message.contains("not found")),
         "{err:?}"
     );
     assert_snapshot_matches_config(&snapshot_toml.lock().await, &previous_toml);
-    let peers = peers.lock().await;
-    assert_eq!(peers.len(), 1);
-    assert_eq!(peers[0].address.to_string(), "10.0.0.4");
-    // The candidate was staged before the batch began; the mid-batch
-    // failure must discard that stage along with the prior add.
+    assert!(
+        peers.lock().await.is_empty(),
+        "the rollback must delete the added 10.0.0.3 again"
+    );
+    // The candidate was staged before the batch began; the failure must
+    // discard that stage along with the add.
     bridge.await.unwrap();
     assert_eq!(
         *observed.lock().await,
@@ -10068,7 +10293,7 @@ families = ["ipv4_unicast"]
     .unwrap_err();
 
     assert!(
-        matches!(err, ConfigTransactionApplyError::FailedPrecondition(ref message) if message == "persist failed"),
+        matches!(compensated(&err), ConfigTransactionApplyError::FailedPrecondition(message) if message == "persist failed"),
         "{err:?}"
     );
     assert_eq!(*fib_state.lock().await, vec![original.clone()]);

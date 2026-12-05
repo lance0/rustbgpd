@@ -27,7 +27,7 @@ use rustbgpd_api::peer_types::ConfiguredOwnerPublicationOperation;
 use rustbgpd_api::peer_types::ResolvedPeerPolicy;
 use rustbgpd_api::peer_types::{
     ConfigEvent, ConfigPersistAck, DynamicPeerBounceOutcome, DynamicRangeTarget, PeerKey,
-    PeerLifecycleError, PeerManagerCommand, PeerManagerNeighborConfig,
+    PeerLifecycleError, PeerManagerCommand, PeerManagerNeighborConfig, PeerReconfigureError,
     RuntimeConfigTransactionPlanError, RuntimeConfigTransactionStatus,
 };
 use rustbgpd_api::proto;
@@ -1199,9 +1199,9 @@ impl ConfigTransactionController {
                         // ADR-0127: a publication failure before the locator
                         // rename retains no authority and precedes every
                         // runtime mutation — a determinate clean no-effect
-                        // refusal, same as the NotPublished persistence
-                        // mapping in StagedCandidateConfig::commit, not an
-                        // internal invariant breach.
+                        // refusal, not an internal invariant breach. (A
+                        // NotPublished persistence failure follows the
+                        // runtime change; its compensation marks it.)
                         ConfigTransactionApplyError::FailedPrecondition(message)
                     });
                 }
@@ -2441,6 +2441,19 @@ impl ApplyFailure {
         }
     }
 
+    /// Mark a clean failure as following runtime effects that were all
+    /// compensated: the caller still reports its code, plus the shared
+    /// fully-compensated marker. A fenced failure is unchanged.
+    fn fully_compensated(self) -> Self {
+        if self.fence_reason.is_some() {
+            return self;
+        }
+        Self {
+            error: self.error.fully_compensated(),
+            fence_reason: None,
+        }
+    }
+
     fn into_apply_error(self) -> ConfigTransactionApplyError {
         match self.fence_reason {
             Some(reason) => ConfigTransactionApplyError::RecoveryRequired {
@@ -3309,7 +3322,9 @@ async fn rollback_fib_transaction_after_error(
     match replace_tables_for_transaction(fib_cmd_tx, previous_tables).await {
         FibTransactionReplaceOutcome::Applied => {
             match restore_preloaded_config_snapshot(peer_mgr_internal_tx, rollback).await {
-                Ok(()) => original,
+                // The candidate tables reached the kernel and were replaced
+                // back: exact, but not without effect.
+                Ok(()) => original.fully_compensated(),
                 Err(rollback) => ApplyFailure::fenced(
                     ConfigTransactionApplyError::Internal(format!(
                         "{}; config snapshot rollback failed: {rollback}",
@@ -4005,7 +4020,7 @@ async fn send_apply_peer_reshape_snapshot(
             reason: RuntimeConfigFenceReason::AcknowledgementLost,
             message: "peer manager accepted peer reshape but dropped its reply".to_string(),
         })?
-        .map_err(peer_lifecycle_error_to_apply_error)
+        .map_err(peer_reconfigure_error_to_apply_error)
 }
 
 async fn rollback_peer_reshape_and_snapshot(
@@ -4018,11 +4033,14 @@ async fn rollback_peer_reshape_and_snapshot(
     if original.fence_reason.is_some() {
         return original;
     }
+    let sessions_replaced = !priors.is_empty();
     let live_rollback = send_apply_peer_reshape_snapshot(peer_mgr_tx, priors)
         .await
         .map(|_| ());
     let snapshot_rollback = restore_preloaded_config_snapshot(peer_mgr_internal_tx, rollback).await;
     match (live_rollback, snapshot_rollback) {
+        // Each replaced session was reset twice; its peer saw both.
+        (Ok(()), Ok(())) if sessions_replaced => original.fully_compensated(),
         (Ok(()), Ok(())) => original,
         (live_result, snapshot_result) => combine_rollback_errors(
             &original.error,
@@ -4381,7 +4399,7 @@ async fn reconfigure_static_peer(
             message: "peer manager accepted static-neighbor reconfigure but dropped its reply"
                 .to_string(),
         })?
-        .map_err(peer_lifecycle_error_to_apply_error)
+        .map_err(peer_reconfigure_error_to_apply_error)
 }
 
 enum AppliedStaticOp {
@@ -4438,9 +4456,13 @@ async fn rollback_static_and_snapshot(
     if original.fence_reason.is_some() {
         return original;
     }
+    // An applied add, delete or modify started, stopped (with a Cease) or
+    // replaced a session, which its peer saw even though it was undone.
+    let peers_touched = !applied.is_empty();
     let static_rollback = rollback_static_ops(peer_mgr_tx, applied).await;
     let snapshot_rollback = restore_preloaded_config_snapshot(peer_mgr_internal_tx, rollback).await;
     match (static_rollback, snapshot_rollback) {
+        (Ok(()), Ok(())) if peers_touched => original.fully_compensated(),
         (Ok(()), Ok(())) => original,
         (static_result, snapshot_result) => combine_rollback_errors(
             &original.error,
@@ -4538,6 +4560,9 @@ fn apply_error_to_gnmi_set_error(error: ConfigTransactionApplyError) -> GnmiSetE
         ConfigTransactionApplyError::RecoveryRequired { message, .. } => {
             GnmiSetError::Internal(message)
         }
+        ConfigTransactionApplyError::FullyCompensated(error) => {
+            GnmiSetError::FullyCompensated(Box::new(apply_error_to_gnmi_set_error(*error)))
+        }
     }
 }
 
@@ -4598,6 +4623,26 @@ fn peer_lifecycle_error_to_apply_error(error: PeerLifecycleError) -> ConfigTrans
     }
 }
 
+/// A forward reconfigure or reshape that restored every session it replaced
+/// is a compensated failure; one whose restore failed fences, since a live
+/// session's final state is unknown.
+fn peer_reconfigure_error_to_apply_error(
+    error: PeerReconfigureError,
+) -> ConfigTransactionApplyError {
+    match error {
+        PeerReconfigureError::NoEffect(error) => peer_lifecycle_error_to_apply_error(error),
+        PeerReconfigureError::FullyCompensated(error) => {
+            peer_lifecycle_error_to_apply_error(error).fully_compensated()
+        }
+        PeerReconfigureError::CompensationAmbiguous(error) => {
+            ConfigTransactionApplyError::RecoveryRequired {
+                reason: RuntimeConfigFenceReason::KnownDivergence,
+                message: error.to_string(),
+            }
+        }
+    }
+}
+
 /// The outcome of a completed commit-confirm rollback, naming the sessions
 /// it reset. A reset session is part of a successful rollback: the prior
 /// config is live, and the peer resends its routes under it.
@@ -4643,6 +4688,9 @@ fn confirm_abort_rollback_error(
                 reason: *reason,
                 message,
             }
+        }
+        ConfigTransactionApplyError::FullyCompensated(inner) => {
+            confirm_abort_rollback_error(confirm_id, inner).fully_compensated()
         }
     }
 }

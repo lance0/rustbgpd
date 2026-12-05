@@ -288,6 +288,9 @@ fn snapshot_apply_error(error: PolicySnapshotApplyError) -> ConfigTransactionApp
         PolicySnapshotApplyError::NoEffect(message) => {
             ConfigTransactionApplyError::Internal(message)
         }
+        PolicySnapshotApplyError::FullyCompensated(message) => {
+            ConfigTransactionApplyError::Internal(message).fully_compensated()
+        }
         PolicySnapshotApplyError::CompensationAmbiguous(message) => {
             ConfigTransactionApplyError::RecoveryRequired {
                 reason: RuntimeConfigFenceReason::KnownDivergence,
@@ -307,6 +310,7 @@ async fn rollback_live_policy_and_snapshot(
     if original.fence_reason.is_some() {
         return original;
     }
+    let chains_changed = !priors.is_empty();
     // The live chains are restored while the candidate snapshot is still
     // staged, which refuses every dynamic accept: a reset dynamic peer that
     // reconnects before the snapshot is restored is dropped, never accepted
@@ -316,7 +320,10 @@ async fn rollback_live_policy_and_snapshot(
         .map(|restored| restored.reset_sessions);
     let snapshot_rollback = restore_preloaded_config_snapshot(peer_mgr_internal_tx, rollback).await;
     match (live_rollback, snapshot_rollback) {
-        (Ok(reset_sessions), Ok(())) if reset_sessions.is_empty() => original,
+        (Ok(reset_sessions), Ok(())) if reset_sessions.is_empty() && !chains_changed => original,
+        // The candidate chains were re-evaluated and then restored, which
+        // re-advertised routes to each changed peer.
+        (Ok(reset_sessions), Ok(())) if reset_sessions.is_empty() => original.fully_compensated(),
         // Exact, but not without effect: each reset session flapped, which
         // its peer saw, so this is not the clean no-effect refusal.
         (Ok(reset_sessions), Ok(())) => ConfigTransactionApplyError::Internal(format!(
@@ -330,6 +337,7 @@ async fn rollback_live_policy_and_snapshot(
                 .collect::<Vec<_>>()
                 .join(", ")
         ))
+        .fully_compensated()
         .into(),
         (live_result, snapshot_result) => combine_rollback_errors(
             &original.error,

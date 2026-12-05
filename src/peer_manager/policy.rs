@@ -571,9 +571,11 @@ impl PolicySnapshotFailure {
     /// keeps its classification across the actor boundary.
     pub(super) fn into_apply_error(self) -> PolicySnapshotApplyError {
         match self.kind {
-            PolicySnapshotFailureKind::RejectedNoEffect
-            | PolicySnapshotFailureKind::FullyCompensated => {
+            PolicySnapshotFailureKind::RejectedNoEffect => {
                 PolicySnapshotApplyError::NoEffect(self.message)
+            }
+            PolicySnapshotFailureKind::FullyCompensated => {
+                PolicySnapshotApplyError::FullyCompensated(self.message)
             }
             PolicySnapshotFailureKind::CompensationAmbiguous => {
                 PolicySnapshotApplyError::CompensationAmbiguous(self.message)
@@ -3062,10 +3064,22 @@ impl PeerManager {
                         managed.pending_refresh = true;
                         managed.import_install_unknown = true;
                     }
+                    let nothing_applied = captured.is_empty();
                     let prior_restore = self
                         .restore_resolved_policies(captured, context, require_clean_convergence)
                         .await;
                     return Some(Err(match prior_restore {
+                        // The first member refused before any chain changed.
+                        Ok(()) if refused && nothing_applied => {
+                            PolicySnapshotFailure::rejected_code(
+                                RuntimeConfigPolicyFailureCode::PreflightRejected,
+                                format!(
+                                    "failed to apply resolved policy to {}: import: {}",
+                                    target.address,
+                                    import_refresh_refusal(peer_key)
+                                ),
+                            )
+                        }
                         Ok(()) if refused => PolicySnapshotFailure::compensated_code(
                             RuntimeConfigPolicyFailureCode::PreflightRejected,
                             format!(
@@ -7464,6 +7478,7 @@ impl PeerManager {
             peer_group: resolved.peer_group,
             admin_down: resolved.admin_down,
             restore_admin_enabled: None,
+            restore_graceful_shutdown: false,
             hold_time: Some(tc.peer.hold_time),
             min_hold_time: tc.peer.min_hold_time,
             send_hold_time: Some(tc.peer.send_hold_time),

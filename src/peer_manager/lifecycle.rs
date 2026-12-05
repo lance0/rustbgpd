@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 
 use rustbgpd_api::peer_types::{
     ConfigEvent, DynamicPeerBounceOutcome, DynamicRangeTarget, OutboundRefreshError, PeerKey,
-    PeerLifecycleError, PeerManagerNeighborConfig, PresenceAwareNeighborCreate,
-    SessionLifecycleEventType, SetGshutError,
+    PeerLifecycleError, PeerManagerNeighborConfig, PeerReconfigureError,
+    PresenceAwareNeighborCreate, SessionLifecycleEventType, SetGshutError,
 };
 use rustbgpd_rib::{RibCommandError, RibUpdate};
 use rustbgpd_transport::{PeerCommand, PeerCommandError};
@@ -815,6 +815,7 @@ impl PeerManager {
             peer_group: managed.peer_group.clone(),
             admin_down: managed.admin_down.clone(),
             restore_admin_enabled: Some(managed.enabled),
+            restore_graceful_shutdown: managed.advertise_graceful_shutdown,
             hold_time: managed.hold_time,
             min_hold_time: tc.peer.min_hold_time,
             send_hold_time: Some(tc.peer.send_hold_time),
@@ -1239,6 +1240,9 @@ impl PeerManager {
         }
         self.admit_deferred_rib_updates_for(&peer_key).await;
         let session_id = self.allocate_session_id();
+        // A replayed rollback prior starts with the graceful-shutdown intent
+        // it was captured with; a new peer starts without it.
+        let advertise_graceful_shutdown = config.restore_graceful_shutdown;
         #[cfg(test)]
         if let Some(observations) = &mut self.dataset_generations_at_peer_construction {
             for handle in self.current_config.policy.dataset_bindings.handles() {
@@ -1264,7 +1268,7 @@ impl PeerManager {
                 self.bmp_tx.clone()
             },
             self.validation_rx.clone(),
-            false,
+            advertise_graceful_shutdown,
             SessionIdentity::primary(session_id),
             self.tcp_ao_generation,
             self.fleet_ingest.clone(),
@@ -1357,7 +1361,7 @@ impl PeerManager {
                     accepted_dynamic_range: None,
                     pending_refresh: false,
                     pending_export_apply: false,
-                    advertise_graceful_shutdown: false,
+                    advertise_graceful_shutdown,
                 },
             ),
         );
@@ -1463,20 +1467,33 @@ impl PeerManager {
     pub(super) async fn reconfigure_peer_runtime(
         &mut self,
         config: PeerManagerNeighborConfig,
-    ) -> Result<PeerManagerNeighborConfig, PeerLifecycleError> {
+    ) -> Result<PeerManagerNeighborConfig, PeerReconfigureError> {
         let peer = PeerKey::new(config.address, config.interface.clone());
         if let Some(managed) = self.peers.get(&peer)
             && (managed.transport_config.md5_password != config.md5_password
                 || managed.transport_config.ttl_security_hops != config.ttl_security_hops
                 || managed.transport_config.tcp_mss != config.tcp_mss)
         {
-            return Err(PeerLifecycleError::RestartRequired(format!(
-                "peer {peer} changes md5_password, ttl_security, or tcp_mss; runtime peer \
-                 reconfigure cannot change inbound listener enforcement — use the config file \
-                 and SIGHUP for md5_password/ttl_security, or restart for tcp_mss"
-            )));
+            return Err(PeerReconfigureError::NoEffect(
+                PeerLifecycleError::RestartRequired(format!(
+                    "peer {peer} changes md5_password, ttl_security, or tcp_mss; runtime peer \
+                     reconfigure cannot change inbound listener enforcement — use the config \
+                     file and SIGHUP for md5_password/ttl_security, or restart for tcp_mss"
+                )),
+            ));
         }
-        self.reconfigure_peer(config).await
+        let mut effect = ReconfigurePeerFailureEffect::NoEffect;
+        self.reconfigure_peer_classified(config, &mut effect, None, &mut None)
+            .await
+            .map_err(|error| match effect {
+                ReconfigurePeerFailureEffect::NoEffect => PeerReconfigureError::NoEffect(error),
+                ReconfigurePeerFailureEffect::FullyCompensated => {
+                    PeerReconfigureError::FullyCompensated(error)
+                }
+                ReconfigurePeerFailureEffect::CompensationAmbiguous => {
+                    PeerReconfigureError::CompensationAmbiguous(error)
+                }
+            })
     }
 
     pub(super) async fn reconfigure_peer(
@@ -1486,6 +1503,41 @@ impl PeerManager {
         let mut effect = ReconfigurePeerFailureEffect::NoEffect;
         self.reconfigure_peer_classified(config, &mut effect, None, &mut None)
             .await
+    }
+
+    /// Delete `peer` ahead of its re-add. A purge reset whose primary was not
+    /// admitted fails with the peer, its config and its primary session kept;
+    /// when that purge took and closed the peer's pending inbound session,
+    /// that session's peer saw the teardown, so the failure is compensated.
+    async fn delete_peer_for_reconfigure(
+        &mut self,
+        peer: PeerKey,
+        config: &PeerManagerNeighborConfig,
+        stop: Option<FinalStop>,
+        effect: &mut ReconfigurePeerFailureEffect,
+    ) -> Result<PeerManagerNeighborConfig, PeerLifecycleError> {
+        let prepared = self
+            .prepare_delete(
+                peer,
+                false,
+                config.tcp_ao.as_ref(),
+                Some(&config.discard_path_attributes),
+            )
+            .await?;
+        if prepared.purge_reset
+            && let Err((error, closed_candidate)) = self.purge_one_for_delete(&prepared.peer).await
+        {
+            if closed_candidate {
+                *effect = ReconfigurePeerFailureEffect::FullyCompensated;
+            }
+            return Err(error);
+        }
+        let detached = self.detach_prepared(prepared, false, stop)?;
+        Ok(self
+            .delete_detached_peers(vec![detached])
+            .await
+            .pop()
+            .expect("one detached peer settles one delete"))
     }
 
     async fn reconfigure_peer_classified(
@@ -1525,13 +1577,11 @@ impl PeerManager {
             .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
 
         let previous = self
-            .delete_peer_checked(
+            .delete_peer_for_reconfigure(
                 peer.clone(),
-                false,
-                config.tcp_ao.as_ref(),
-                false,
-                Some(&config.discard_path_attributes),
+                &config,
                 replacement_stop(was_enabled, enabled, &config),
+                effect,
             )
             .await?;
         if let Err(add_error) = self.add_peer_with_admin_state(config, false, enabled).await {
@@ -1950,15 +2000,21 @@ impl PeerManager {
     pub(super) async fn apply_peer_reshape_snapshot(
         &mut self,
         targets: Vec<PeerManagerNeighborConfig>,
-    ) -> Result<Vec<PeerManagerNeighborConfig>, PeerLifecycleError> {
+    ) -> Result<Vec<PeerManagerNeighborConfig>, PeerReconfigureError> {
         match self
             .apply_peer_reshape_snapshot_classified(targets, None, &mut None)
             .await
         {
             PeerReshapeSnapshotOutcome::Success(priors) => Ok(priors),
-            PeerReshapeSnapshotOutcome::RejectedNoEffect(error)
-            | PeerReshapeSnapshotOutcome::FullyCompensated(error)
-            | PeerReshapeSnapshotOutcome::CompensationAmbiguous(error) => Err(error),
+            PeerReshapeSnapshotOutcome::RejectedNoEffect(error) => {
+                Err(PeerReconfigureError::NoEffect(error))
+            }
+            PeerReshapeSnapshotOutcome::FullyCompensated(error) => {
+                Err(PeerReconfigureError::FullyCompensated(error))
+            }
+            PeerReshapeSnapshotOutcome::CompensationAmbiguous(error) => {
+                Err(PeerReconfigureError::CompensationAmbiguous(error))
+            }
         }
     }
 
@@ -2413,17 +2469,32 @@ impl PeerManager {
             )
             .await?;
         if prepared.purge_reset {
-            let PurgeOutcome {
-                mut results,
-                retiring,
-            } = self
-                .purge_reset_for_delete(std::slice::from_ref(&prepared.peer))
-                .await;
-            // No other peer was purged, so nothing else is mid-reconfiguration.
-            self.retire_purged_candidates(retiring).await;
-            results.pop().expect("one purge per prepared peer")?;
+            self.purge_one_for_delete(&prepared.peer)
+                .await
+                .map_err(|(error, _)| error)?;
         }
         self.detach_prepared(prepared, reap_metric_series, stop)
+    }
+
+    /// Purge-reset one prepared peer. A failure also says whether the purge
+    /// took and closed the peer's pending inbound session.
+    async fn purge_one_for_delete(
+        &mut self,
+        peer: &PeerKey,
+    ) -> Result<(), (PeerLifecycleError, bool)> {
+        let PurgeOutcome {
+            mut results,
+            retiring,
+        } = self
+            .purge_reset_for_delete(std::slice::from_ref(peer))
+            .await;
+        let closed_candidate = retiring.iter().any(|candidate| candidate.pending.is_some());
+        // No other peer was purged, so nothing else is mid-reconfiguration.
+        self.retire_purged_candidates(retiring).await;
+        results
+            .pop()
+            .expect("one purge per prepared peer")
+            .map_err(|error| (error, closed_candidate))
     }
 
     /// Validate a delete and build its next snapshot, with no effect on the
@@ -2589,13 +2660,18 @@ impl PeerManager {
                         .peers
                         .get_mut(peer)
                         .and_then(|managed| managed.pending_inbound.take());
+                    let closed = if pending.is_some() {
+                        "; its pending inbound session was closed"
+                    } else {
+                        ""
+                    };
                     retiring.push(PurgedCandidate {
                         peer: peer.clone(),
                         primary_session_id,
                         pending,
                     });
                     Err(PeerLifecycleError::Internal(format!(
-                        "failed to purge-reset primary session for {peer}: {error}"
+                        "failed to purge-reset primary session for {peer}: {error}{closed}"
                     )))
                 }
             });
