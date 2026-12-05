@@ -32,8 +32,6 @@ INTEROP_TEST_OPERATOR_AUTH=1
 CLEANUP=${CLEANUP:-1}
 CAPTURE_SECONDS=${CAPTURE_SECONDS:-120}
 export INTEROP_TEST_OPERATOR_AUTH
-# shellcheck source=tests/interop/scripts/test-lib.sh
-source "$SCRIPT_DIR/test-lib.sh"
 
 readonly PREFIX=198.51.100.0/24
 readonly VJ_IP=10.97.0.10 MAIN_IP=10.97.0.11 SOURCE_IP=10.97.0.20 OBSERVER_IP=10.97.0.30 SINK_IP=10.97.0.40
@@ -47,7 +45,7 @@ CHECKER=$SCRIPT_DIR/check-rr-upgrade-bmp-trial.py
 mkdir -p "$ARTIFACT_DIR"
 test -z "$(ls -A "$ARTIFACT_DIR")"
 ARTIFACT_DIR=$(cd "$ARTIFACT_DIR" && pwd)
-log "Evidence directory: $ARTIFACT_DIR"
+echo "Evidence directory: $ARTIFACT_DIR"
 
 retain_logs() {
     local status=$? cleanup_status=0 node
@@ -68,7 +66,7 @@ retain_logs() {
     exit "$status"
 }
 
-log "Checking host, images and source identity before deploy"
+echo "Checking host, images and source identity before deploy"
 test "$(uname -m)" = x86_64
 test -c /dev/kvm
 tree_id=$(bash scripts/source-id.sh)
@@ -85,6 +83,11 @@ deploy_status=0
 containerlab deploy -t "$TOPO_FILE" > "$ARTIFACT_DIR/deploy.log" 2>&1 || deploy_status=$?
 printf '%s\n' "$deploy_status" > "$ARTIFACT_DIR/deploy.exit"
 test "$deploy_status" -eq 0
+# test-lib's preflight needs the deployed lab, and it installs its own EXIT
+# trap; restore this driver's evidence-retaining trap after sourcing it.
+# shellcheck source=tests/interop/scripts/test-lib.sh
+source "$SCRIPT_DIR/test-lib.sh"
+trap retain_logs EXIT
 
 test "$(docker exec "$MAIN" cat /usr/local/share/rustbgpd/source-id)" = "$tree_id"
 docker cp "$MAIN:/usr/local/bin/rbgp" "$ARTIFACT_DIR/rbgp"
