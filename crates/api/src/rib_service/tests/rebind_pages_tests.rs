@@ -113,8 +113,9 @@ async fn a_route_page_held_across_a_rebind_keeps_its_endpoint_and_cursor() {
     assert!(moving.release() && staying.release());
 }
 
-/// The family page rows and cursors (EVPN, BGP-LS, labeled; VPN and RTC
-/// format their cursors the same way) resolve through the page's scope.
+/// The family page rows and cursors (EVPN, BGP-LS, labeled, `FlowSpec`
+/// selected and received; VPN and RTC format their cursors the same way)
+/// resolve through the page's scope.
 #[test]
 fn family_page_rows_and_cursors_keep_the_endpoint_of_their_page() {
     let moving = neighbor("fe80::1", "swp1");
@@ -142,6 +143,32 @@ fn family_page_rows_and_cursors_keep_the_endpoint_of_their_page() {
         "fe80::1"
     );
     assert!(encode_bgpls_page_key(&bgpls[0], &peers).contains("~fe80::1@"));
+    let mut flowspec = flowspec_observation_route(vec![]);
+    flowspec.peer = moving;
+    assert_eq!(
+        flowspec_route_to_proto_in(&flowspec, &peers).peer_address,
+        "fe80::1"
+    );
+    let received = ReceivedFlowSpecRoute {
+        route: flowspec.clone(),
+        selected: true,
+        validation: FlowSpecValidationStatus::Disabled,
+        reason: None,
+        pending: false,
+        injection: None,
+    };
+    assert_eq!(
+        received_flowspec_route_to_proto_in(&received, &peers)
+            .route
+            .unwrap()
+            .peer_address,
+        "fe80::1"
+    );
+    assert!(
+        encode_flowspec_page_key(&flowspec, &peers)
+            .unwrap()
+            .contains("~fe80::1@")
+    );
     let version = RoutePageVersion {
         epoch: 1,
         generation: 1,

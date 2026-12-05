@@ -636,14 +636,19 @@ impl RibService {
     }
 
     /// Received `FlowSpec` rows as listed, each local rule annotated with
-    /// its lease.
+    /// its lease. A page's rows render the source address of the page's RIB
+    /// turn; a whole-view reply's rows the current one.
     fn received_flowspec_rows_to_proto(
         &self,
         rows: &[ReceivedFlowSpecRoute],
+        peers: Option<&PeerScope>,
     ) -> Vec<proto::ReceivedFlowSpecRouteEntry> {
         rows.iter()
             .map(|row| {
-                let mut out = received_flowspec_route_to_proto(row);
+                let mut out = match peers {
+                    Some(peers) => received_flowspec_route_to_proto_in(row, peers),
+                    None => received_flowspec_route_to_proto(row),
+                };
                 if let Some(entry) = out.route.as_mut() {
                     self.annotate_flowspec_lease(row.injection.as_ref(), entry);
                 }
@@ -741,8 +746,12 @@ impl RibService {
             _ => String::new(),
         };
         Ok(Response::new(proto::ListFlowSpecResponse {
-            routes: routes.iter().map(flowspec_route_to_proto).collect(),
-            received_routes: self.received_flowspec_rows_to_proto(&received_routes),
+            routes: routes
+                .iter()
+                .map(|route| flowspec_route_to_proto_in(route, &peer_scope))
+                .collect(),
+            received_routes: self
+                .received_flowspec_rows_to_proto(&received_routes, Some(&peer_scope)),
             received_view: matches!(scope, RouteQueryScope::Received { .. }),
             advertised_view: matches!(scope, RouteQueryScope::Advertised { .. }),
             next_page_token,
@@ -3523,7 +3532,7 @@ impl proto::rib_service_server::RibService for RibService {
                 .await?;
             return Ok(Response::new(proto::ListFlowSpecResponse {
                 routes: Vec::new(),
-                received_routes: self.received_flowspec_rows_to_proto(&matched),
+                received_routes: self.received_flowspec_rows_to_proto(&matched, None),
                 received_view: true,
                 advertised_view: false,
                 ..Default::default()
@@ -4993,6 +5002,26 @@ fn bgpls_route_to_proto_in(route: &BgpLsRibRoute, peers: &PeerScope) -> proto::B
     proto::BgpLsRouteEntry {
         peer_address: peers.display(route.peer),
         ..bgpls_route_to_proto(route)
+    }
+}
+
+fn flowspec_route_to_proto_in(
+    route: &FlowSpecRoute,
+    peers: &PeerScope,
+) -> proto::FlowSpecRouteEntry {
+    proto::FlowSpecRouteEntry {
+        peer_address: peers.display(route.peer),
+        ..flowspec_route_to_proto(route)
+    }
+}
+
+fn received_flowspec_route_to_proto_in(
+    row: &ReceivedFlowSpecRoute,
+    peers: &PeerScope,
+) -> proto::ReceivedFlowSpecRouteEntry {
+    proto::ReceivedFlowSpecRouteEntry {
+        route: Some(flowspec_route_to_proto_in(&row.route, peers)),
+        ..received_flowspec_route_to_proto(row)
     }
 }
 
