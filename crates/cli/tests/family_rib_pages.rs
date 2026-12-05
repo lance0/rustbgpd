@@ -1188,4 +1188,18 @@ async fn vpn_and_labeled_json_extended_communities_round_trip() {
             .collect();
         assert_eq!(parsed, RAW.map(Some), "{family}");
     }
+
+    // The text table lists every route target by wire type, including the
+    // hex forms, and leaves out the other extended communities.
+    let output = run(&server.addr, &["rib", "vpn"]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let row = stdout
+        .lines()
+        .find(|line| line.contains("10.1.0.0/24"))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(
+        row.ends_with(" RT:65000:1 0x02020000fde90009 0x4002fde900000009 RT:192.0.2.1:100"),
+        "{row}"
+    );
 }

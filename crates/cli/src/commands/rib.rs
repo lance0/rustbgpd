@@ -960,11 +960,19 @@ impl Serialize for JsonRtcRouteRef<'_> {
     }
 }
 
+/// Route targets by wire type, so the hex form of an ambiguous or
+/// non-transitive route target is listed too.
 fn vpn_route_targets(route: &VpnRouteEntry) -> Vec<&str> {
     route
         .extended_communities
         .iter()
-        .filter(|ec| ec.starts_with("RT:"))
+        .filter(|ec| {
+            rustbgpctl::extcomm::parse(ec).is_some_and(|raw| {
+                rustbgpd_wire::ExtendedCommunity::new(raw)
+                    .route_target()
+                    .is_some()
+            })
+        })
         .map(String::as_str)
         .collect()
 }
