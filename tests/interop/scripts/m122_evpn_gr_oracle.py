@@ -6,6 +6,7 @@ import struct
 from collections import defaultdict
 
 from m105_capture_oracle import capabilities, messages, need, reassemble, update
+import rbgp_extcomm
 from m122_fsm_trace import collision_witness
 
 SOURCE = "10.0.122.2"
@@ -89,7 +90,8 @@ def check_rr(rows, sets, llgr=False):
         t, s = row["route_type"], int(row["rd"][-1])
         need(row["peer"] == SOURCE and row["next_hop"] == SOURCE, "RR source/next-hop differs")
         need(row["tunnel_type"] == 8, "RR VXLAN encapsulation differs")
-        need(sorted(row["extended_communities"]) == sorted([RT, VXLAN]), "RR extended communities differ")
+        need(sorted(rbgp_extcomm.values(row["extended_communities"])) == sorted([RT, VXLAN]),
+             "RR extended communities differ")
         need(("LLGR_STALE" in row["communities"]) == llgr, "RR LLGR_STALE differs")
         if t != 4:
             need(row["ethernet_tag"] == "0", "RR tag differs")

@@ -13,6 +13,7 @@ import re
 import sys
 
 import m119_bundle_oracle as l2
+import rbgp_extcomm
 
 LOCAL_VTEP = "10.0.119.1"
 REMOTE_VTEP = "192.0.2.2"
@@ -55,7 +56,7 @@ def daemon_l3(rows, remote_mac, mode="full"):
                       "label": 50120, "label2": 0, "tunnel_type": 8, "next_hop": vtep,
                       "peer": "0.0.0.0" if local else "10.0.119.2", "mac": "", "ip": ""}
             require(all(row.get(k) == v for k, v in wanted.items()), f"Type 5 {rd} {prefix} fields differ")
-            communities = row["extended_communities"]
+            communities = rbgp_extcomm.values(row["extended_communities"])
             require([c for c in communities if c >> 48 in (2, 258, 514)] == [RT],
                     f"Type 5 {rd} {prefix} RT differs")
             require([c for c in communities if c >> 48 == 0x030C] == [VXLAN],
@@ -154,7 +155,7 @@ def daemon_l2(rows, instances, irb_macs, *, local_host_ips=None):
                       "next_hop": REMOTE_VTEP, "peer": "10.0.119.2", "tunnel_type": 8}
             matches = [r for r in subset if all(r.get(k) == v for k, v in wanted.items())]
             require(len(matches) == 1, f"daemon IRB Type 2 differs: {wanted}")
-            communities = matches[0]["extended_communities"]
+            communities = rbgp_extcomm.values(matches[0]["extended_communities"])
             require([c for c in communities if c >> 48 in (2, 258, 514)] == [842122827661412]
                     and [c for c in communities if c >> 48 == 0x030C] == [VXLAN],
                     f"daemon IRB Type 2 tag {tag} RT or encapsulation differs")

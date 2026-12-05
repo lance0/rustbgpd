@@ -1,6 +1,6 @@
 //! `rbgp diff snapshot from-bmp` — convert a captured RFC 7854 BMP byte
 //! stream carrying the RFC 8671 post-policy Adj-RIB-Out view into an
-//! `rbgp-ribsnap/1` NDJSON snapshot for `rbgp diff advertised` (adapter
+//! `rbgp-ribsnap/2` NDJSON snapshot for `rbgp diff advertised` (adapter
 //! contract `from-bmp/1`, see docs/how-to/ribdiff.md).
 //!
 //! Input is an offline file of raw, concatenated BMP version 3 messages
@@ -26,7 +26,7 @@
 //! current generation. A new Initiation (reconnect) invalidates all
 //! state; a Peer Up resets the peer; a Peer Down discards it — old and
 //! new generations are never mixed. Missing End-of-RIB at end of input
-//! refuses the conversion: `rbgp-ribsnap/1` carries no per-peer
+//! refuses the conversion: `rbgp-ribsnap/2` carries no per-peer
 //! completeness field, so an incomplete peer must not be emitted under
 //! a counted trailer that would read as complete.
 //!
@@ -415,7 +415,7 @@ impl BmpSnapshot {
     }
 }
 
-/// Family key for the state maps — the two families `rbgp-ribsnap/1`
+/// Family key for the state maps — the two families `rbgp-ribsnap/2`
 /// can express.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Fam {
@@ -474,7 +474,7 @@ struct PeerState {
     eor: BTreeSet<Fam>,
     routes: BTreeMap<RouteKey, BmpRoute>,
     /// Non-unicast NLRI carriers skipped for this peer (not expressible
-    /// in `rbgp-ribsnap/1`).
+    /// in `rbgp-ribsnap/2`).
     non_unicast_skipped: u64,
 }
 
@@ -520,7 +520,7 @@ struct Importer {
     terminated: bool,
     peers: BTreeMap<IpAddr, PeerState>,
     /// Non-global instance peers (peer type != 0 or distinguisher != 0):
-    /// VPN views `rbgp-ribsnap/1` cannot express; skipped entirely.
+    /// VPN views `rbgp-ribsnap/2` cannot express; skipped entirely.
     ignored_instance_peers: BTreeSet<IpAddr>,
     /// Total retained routes across peers (bound by `limits.routes`).
     total_routes: usize,
@@ -882,14 +882,14 @@ impl Importer {
         for addr in &self.ignored_instance_peers {
             notes.push(format!(
                 "instance peer {addr} skipped (non-global peer type or distinguisher; \
-                 rbgp-ribsnap/1 carries the global unicast view only)"
+                 rbgp-ribsnap/2 carries the global unicast view only)"
             ));
         }
         for (addr, state) in &snapshot.peers {
             if state.non_unicast_skipped > 0 {
                 notes.push(format!(
                     "peer {addr}: {} non-unicast NLRI carriers skipped \
-                     (rbgp-ribsnap/1 carries IPv4/IPv6 unicast only)",
+                     (rbgp-ribsnap/2 carries IPv4/IPv6 unicast only)",
                     state.non_unicast_skipped
                 ));
             }
@@ -1918,7 +1918,7 @@ mod tests {
         assert_eq!(route["communities"], serde_json::json!([0xFDE8_0064u32]));
         assert_eq!(
             route["extended_communities"],
-            serde_json::json!([0x0002_FDE8_0000_0064u64])
+            serde_json::json!(["RT:65000:100"])
         );
         assert_eq!(
             route["large_communities"],

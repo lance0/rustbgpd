@@ -3666,3 +3666,35 @@ pub(crate) fn mock_prefix_sid() -> server_proto::PrefixSidView {
         decode_error: String::new(),
     }
 }
+
+/// Check every `extended_communities*` array in a JSON output, at any depth,
+/// and return how many values it checked. Panics on a JSON number, which
+/// JavaScript, Go generic decoding and jq before 1.7 round to 2^53.
+pub(crate) fn extended_community_strings(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Object(object) => object
+            .iter()
+            .map(|(key, value)| {
+                if key.starts_with("extended_communities") {
+                    let values = value
+                        .as_array()
+                        .unwrap_or_else(|| panic!("{key} is not an array: {value}"));
+                    for community in values {
+                        let text = community
+                            .as_str()
+                            .unwrap_or_else(|| panic!("{key} holds a non-string {community}"));
+                        assert!(
+                            rustbgpctl::extcomm::parse(text).is_some(),
+                            "{key} holds {text:?} outside the documented form"
+                        );
+                    }
+                    values.len()
+                } else {
+                    extended_community_strings(value)
+                }
+            })
+            .sum(),
+        serde_json::Value::Array(values) => values.iter().map(extended_community_strings).sum(),
+        _ => 0,
+    }
+}

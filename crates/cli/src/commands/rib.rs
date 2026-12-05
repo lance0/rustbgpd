@@ -1152,7 +1152,10 @@ impl Serialize for JsonBgpLsRouteRef<'_> {
         map.serialize_entry("peer_address", &route.peer_address)?;
         map.serialize_entry("as_path", &route.as_path)?;
         map.serialize_entry("communities", &JsonCommunities(&route.communities))?;
-        map.serialize_entry("extended_communities", &route.extended_communities)?;
+        map.serialize_entry(
+            "extended_communities",
+            &rustbgpctl::extcomm::Strings(&route.extended_communities),
+        )?;
         map.serialize_entry("bgp_ls_attribute", &hex_lower(&route.bgp_ls_attribute))?;
         if route.path_id != 0 {
             map.serialize_entry("path_id", &route.path_id)?;
@@ -1239,7 +1242,10 @@ impl Serialize for JsonRouteRef<'_> {
         map.serialize_entry("best", &route.best)?;
         map.serialize_entry("peer_address", &route.peer_address)?;
         map.serialize_entry("communities", &JsonCommunities(&route.communities))?;
-        map.serialize_entry("extended_communities", &route.extended_communities)?;
+        map.serialize_entry(
+            "extended_communities",
+            &rustbgpctl::extcomm::Strings(&route.extended_communities),
+        )?;
         map.serialize_entry("large_communities", &route.large_communities)?;
         if route.path_id != 0 {
             map.serialize_entry("path_id", &route.path_id)?;
@@ -1583,8 +1589,10 @@ pub(super) fn modifications_to_json(
                 .iter()
                 .map(|c| output::format_community(*c))
                 .collect(),
-            extended_communities_add: mods.extended_communities_add.clone(),
-            extended_communities_remove: mods.extended_communities_remove.clone(),
+            extended_communities_add: rustbgpctl::extcomm::strings(&mods.extended_communities_add),
+            extended_communities_remove: rustbgpctl::extcomm::strings(
+                &mods.extended_communities_remove,
+            ),
             large_communities_add: mods.large_communities_add.clone(),
             large_communities_remove: mods.large_communities_remove.clone(),
             as_path_prepend: mods.as_path_prepend.clone(),
@@ -1833,7 +1841,7 @@ fn print_explain_advertised(
                 "- extended_communities_add: {}",
                 mods.extended_communities_add
                     .iter()
-                    .map(|ec| format!("0x{ec:016x}"))
+                    .map(|ec| rustbgpctl::extcomm::format(*ec))
                     .collect::<Vec<_>>()
                     .join(", ")
             )?;
@@ -1843,7 +1851,7 @@ fn print_explain_advertised(
                 "- extended_communities_remove: {}",
                 mods.extended_communities_remove
                     .iter()
-                    .map(|ec| format!("0x{ec:016x}"))
+                    .map(|ec| rustbgpctl::extcomm::format(*ec))
                     .collect::<Vec<_>>()
                     .join(", ")
             )?;
@@ -3410,7 +3418,7 @@ mod tests {
                 .iter()
                 .map(|c| output::format_community(*c))
                 .collect(),
-            extended_communities: r.extended_communities.clone(),
+            extended_communities: rustbgpctl::extcomm::strings(&r.extended_communities),
             large_communities: r.large_communities.clone(),
             path_id: r.path_id,
             validation_state: r.validation_state.clone(),
@@ -4412,6 +4420,12 @@ mod tests {
             }),
         };
         assert_eq!(
+            crate::test_support::extended_community_strings(
+                &serde_json::to_value(explain_to_json(&resp)).unwrap()
+            ),
+            2
+        );
+        assert_eq!(
             serde_json::to_value(explain_to_json(&resp)).unwrap(),
             serde_json::json!({
                 "decision": "advertise", "peer_address": "fe80::1%eth0", "prefix": "203.0.113.0/24",
@@ -4420,7 +4434,8 @@ mod tests {
                 "modifications": {
                     "set_local_pref": 0, "set_med": 32, "set_next_hop": "192.0.2.3",
                     "communities_add": ["NO_EXPORT"], "communities_remove": ["65001:9"],
-                    "extended_communities_add": [u64::MAX], "extended_communities_remove": [33],
+                    "extended_communities_add": ["0xffffffffffffffff"],
+                    "extended_communities_remove": ["0x0000000000000021"],
                     "large_communities_add": ["65001:1:2"], "large_communities_remove": ["65001:3:4"],
                     "as_path_prepend": [65002, 65002, 65002]
                 },
@@ -4566,9 +4581,15 @@ mod tests {
             "route_distinguisher": "00ff", "payload": "01ab", "descriptor": "02cd",
             "next_hop": "2001:db8::1", "peer_address": "fe80::2%eth0",
             "as_path": [65001, 65002], "communities": ["NO_EXPORT", "65001:7"],
-            "extended_communities": [u64::MAX, 5], "stale": true, "llgr_stale": true,
+            "extended_communities": ["0xffffffffffffffff", "0x0000000000000005"], "stale": true, "llgr_stale": true,
             "path_id": 17, "bgp_ls_attribute": "03ef"
         });
+        assert_eq!(
+            crate::test_support::extended_community_strings(
+                &serde_json::to_value(JsonBgpLsRouteRef(&route)).unwrap()
+            ),
+            2
+        );
         assert_eq!(
             serde_json::to_value(JsonBgpLsRouteRef(&route)).unwrap(),
             expected
@@ -5013,7 +5034,7 @@ mod tests {
             "best": true,
             "peer_address": "192.0.2.1",
             "communities": ["NO_EXPORT", "64512:100"],
-            "extended_communities": [0x0002_fc00_0000_0064_u64, 0x4004_c000_0201_0032_u64],
+            "extended_communities": ["RT:64512:100", "0x4004c00002010032"],
             "large_communities": ["64512:1:100"],
             "path_id": 7,
             "validation_state": "valid",
@@ -5024,6 +5045,12 @@ mod tests {
             "aggregator": {"asn": 65551, "router_id": "192.0.2.9"},
             "atomic_aggregate": true,
         });
+        assert_eq!(
+            crate::test_support::extended_community_strings(
+                &serde_json::to_value(JsonRouteRef(&route)).unwrap()
+            ),
+            2
+        );
         assert_eq!(
             serde_json::to_value(JsonRouteRef(&route)).unwrap(),
             expected
@@ -5133,11 +5160,18 @@ mod tests {
             serde_json::to_value(JsonRoutes(&[absent, unknown])).unwrap();
         assert_eq!(
             value[0]["extended_communities"],
-            serde_json::json!([9, 3, 7])
+            serde_json::json!([
+                "0x0000000000000009",
+                "0x0000000000000003",
+                "0x0000000000000007"
+            ])
         );
         assert!(value[0].get("aspa_state").is_none());
         assert_eq!(value[0]["received_at_epoch_seconds"], 0);
-        assert_eq!(value[1]["extended_communities"], serde_json::json!([11, 5]));
+        assert_eq!(
+            value[1]["extended_communities"],
+            serde_json::json!(["0x000000000000000b", "0x0000000000000005"])
+        );
         assert_eq!(value[1]["aspa_state"], "unknown");
         assert_eq!(value[1]["received_at_epoch_seconds"], 42);
     }

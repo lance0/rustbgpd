@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 import sys
 
+import rbgp_extcomm
+
 LOCAL_MAC = "02:aa:bb:01:19:01"
 REMOTE_MAC = "02:aa:bb:01:19:02"
 LOCAL_VTEP = "10.0.119.1"
@@ -153,7 +155,7 @@ def daemon_rib(rows, local_tags=(10, 20), remote_tags=(10, 20), *, local_host_ip
                           "label2": 0, "esi": "00:00:00:00:00:00:00:00:00:00" if kind == 2 else ""}
                 matches = [r for r in rows if all(r.get(k) == v for k, v in wanted.items())]
                 require(len(matches) == 1, f"daemon route differs: {wanted}")
-                communities = matches[0]["extended_communities"]
+                communities = rbgp_extcomm.values(matches[0]["extended_communities"])
                 require([c for c in communities if (c >> 48) in (2, 258, 514)] == [842122827661412]
                         and communities.count(219550481834311688) == 1, "daemon RT or encapsulation differs")
                 expected.extend(matches)

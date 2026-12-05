@@ -231,6 +231,7 @@ def provenance():
     need(docker(REFLECTOR, "cat", "/usr/local/share/rustbgpd/source-id").strip() == source_id, "RR image source ID differs")
     inputs = ["tests/interop/scripts/m122_evpn_gr_oracle.py", "tests/interop/scripts/run_m122_evpn_gr.py",
               "tests/interop/scripts/m105_capture_oracle.py", "tests/interop/scripts/m122_fsm_trace.py",
+              "tests/interop/scripts/rbgp_extcomm.py",
               "tests/interop/Dockerfile.gobgp-m122-trace", patch_path, "tests/interop/scripts/test-m122-evpn-gr-rr-gobgp.sh",
               "tests/interop/m122-evpn-gr-rr-gobgp.clab.yml", "tests/interop/Dockerfile.m122-tools",
               "tests/interop/configs/rustbgpd-m122-evpn-gr-rr.toml", "tests/interop/configs/gobgp-m122-source.toml",

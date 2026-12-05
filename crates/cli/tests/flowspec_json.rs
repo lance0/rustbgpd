@@ -157,7 +157,12 @@ async fn flowspec_json_covers_proto_fields() {
             "afi_safi": "ipv6_flowspec",
             "as_path": [65001],
             "communities": ["65000:100"],
-            "extended_communities": raw,
+            "extended_communities": [
+                "0x800cfde83f800000",
+                "0xffffffffffffffff",
+                "0x800cfde83f800000",
+                "0x0000000000000000"
+            ],
             "ipv6_extended_communities": raw_ipv6,
         })
     );
@@ -244,7 +249,10 @@ async fn vpn_flowspec_rows_preserve_scope_in_json_and_text() {
             serde_json::json!([{
                 "components": [], "component_details": [], "actions": [],
                 "peer_address": "0.0.0.0", "afi_safi": label,
-                "as_path": [], "communities": [], "extended_communities": raw,
+                "as_path": [], "communities": [],
+                // A four-octet-AS route target for an ASN that fits two
+                // octets has no exact short form, so it prints in hex.
+                "extended_communities": ["0x02020000fde80309", "RT:192.0.2.1:9"],
                 "rd": rd, "route_targets": route_targets,
             }])
         );
@@ -506,7 +514,7 @@ async fn received_flowspec_json_projection_covers_proto_fields_and_pending_resul
                 "route": {
                     "components": [], "component_details": [], "actions": [],
                     "peer_address": "2001:db8::1", "afi_safi": "ipv6_flowspec",
-                    "as_path": [65001], "communities": [], "extended_communities": [u64::MAX],
+                    "as_path": [65001], "communities": [], "extended_communities": ["0xffffffffffffffff"],
                 },
                 "path_id": u32::MAX,
                 "selected": *status == proto::FlowSpecValidationStatus::Feasible,

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """bird2-export/1 — convert BIRD 2/3 `birdc show route export ... all`
-output into an `rbgp-ribsnap/1` NDJSON snapshot for `rbgp diff advertised`.
+output into an `rbgp-ribsnap/2` NDJSON snapshot for `rbgp diff advertised`.
 
 `bird2-export/1` is the legacy, stable source identifier; BIRD 3 support does
 not rename it because existing snapshots and automation key on that value.
@@ -39,7 +39,7 @@ import json
 import re
 import sys
 
-SCHEMA = "rbgp-ribsnap/1"
+SCHEMA = "rbgp-ribsnap/2"
 ADAPTER = "bird2-export/1"
 
 # BIRD 2 includes a destination token; a BIRD 3 retained export table omits it.

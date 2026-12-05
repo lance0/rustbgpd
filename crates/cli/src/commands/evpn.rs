@@ -136,7 +136,7 @@ fn routes_to_json(routes: &[crate::proto::EvpnRouteEntry]) -> Vec<serde_json::Va
                     .iter()
                     .map(|c| output::format_community(*c))
                     .collect::<Vec<_>>(),
-                "extended_communities": r.extended_communities,
+                "extended_communities": rustbgpctl::extcomm::strings(&r.extended_communities),
             });
             if let Some(view) = &r.prefix_sid {
                 row["prefix_sid"] = output::prefix_sid_json(view);
@@ -2887,6 +2887,12 @@ mod tests {
         let routes = response.routes;
         let rows = super::routes_to_json(&routes);
         assert_eq!(
+            crate::test_support::extended_community_strings(&serde_json::Value::Array(
+                rows.clone()
+            )),
+            2
+        );
+        assert_eq!(
             rows[0],
             serde_json::json!({
                 "route_type": 2,
@@ -2905,7 +2911,7 @@ mod tests {
                 "peer": "198.51.100.2",
                 "as_path": [65001, 65002],
                 "communities": ["65000:100", "NO_EXPORT"],
-                "extended_communities": [0x0002_fde8_0000_0064_u64, u64::MAX],
+                "extended_communities": ["RT:65000:100", "0xffffffffffffffff"],
                 "tunnel_type": 8,
                 // Nested fields are pinned by the shared output projection test.
                 "prefix_sid": crate::output::prefix_sid_json(&prefix_sid),

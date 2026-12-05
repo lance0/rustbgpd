@@ -393,7 +393,7 @@ bgpctl show rib out neighbor <member-ip> detail
 
 Inspect this per member during the shadow trial. rustbgpd does not ship a
 `bgpctl` output adapter, so this text cannot be passed directly to `rbgp diff
-advertised` and must not be relabeled as an `rbgp-ribsnap/1` snapshot.
+advertised` and must not be relabeled as an `rbgp-ribsnap/2` snapshot.
 
 OpenBGPD's generic [`dump table-v2`][openbgpd-dump] is a dump of a named RIB,
 not proof of a per-member post-policy Adj-RIB-Out. Likewise, neighbor-scoped
@@ -467,7 +467,7 @@ live-source notes:
   - unknown attributes: path attributes outside the typed set (origin, as_path, next_hop, med, local_pref, communities, extended/large communities) are not visible over gRPC and are not compared
   - encode-time attributes: the transport finalizes each UPDATE after the advertised view is computed — the eBGP local-ASN prepend and remove-private-as, the eBGP next-hop rewrite to the local address (default for peers that are not route-server clients, or `set next-hop self`), and the GRACEFUL_SHUTDOWN community added by `rbgp gshut` — so a BMP rib_out_post capture carries them and the live side does not; a `set next-hop <ip>` is stored and visible
   - update groups: a peer sharing an update group has no stored per-peer Adj-RIB-Out; its live view is synthesized from the group table minus its own-sourced routes, exact-export rejections, and outbound prefix-limit exclusions
-  - aggregation: AGGREGATOR and ATOMIC_AGGREGATE are exposed over gRPC but rbgp-ribsnap/1 has no field for them, so the live side drops them; a from-bmp snapshot keeps them in unknown_attrs, which diverges unless --ignore-attribute unknown is passed
+  - aggregation: AGGREGATOR and ATOMIC_AGGREGATE are exposed over gRPC but rbgp-ribsnap/2 has no field for them, so the live side drops them; a from-bmp snapshot keeps them in unknown_attrs, which diverges unless --ignore-attribute unknown is passed
   - generation: the route-page epoch/generation pair is a process-local consistency fence, compared only across live pages and peers; it is not a RIB snapshot generation and is never compared with the producer-local snapshot header generation
 verdict: in_sync
 per-peer summary:
@@ -562,7 +562,7 @@ snapshots, daemon versions/configurations, and report for qualification.
    ```
 
    Then run the systematic per-member advertised-view diff: export the
-   incumbent's advertised routes to an `rbgp-ribsnap/1` NDJSON snapshot
+   incumbent's advertised routes to an `rbgp-ribsnap/2` NDJSON snapshot
    with a bundled BIRD/FRR/GoBGP adapter (below; OpenBGPD is manual unless an
    independently captured MRT/BMP source satisfies the stated boundary;
    format details in

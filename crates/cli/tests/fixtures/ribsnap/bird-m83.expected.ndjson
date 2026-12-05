@@ -1,4 +1,4 @@
-{"record":"header","schema":"rbgp-ribsnap/1","source":"bird2-export/1 view=adj-rib-out-capture m83-bird-member","generation":7}
+{"record":"header","schema":"rbgp-ribsnap/2","source":"bird2-export/1 view=adj-rib-out-capture m83-bird-member","generation":7}
 {"record":"route","peer":"10.83.1.1","peer_asn":65500,"prefix":"100.70.0.0/24"}
 {"record":"route","peer":"10.83.1.1","peer_asn":65500,"prefix":"100.65.0.0/24","communities":["65001:666"]}
 {"record":"route","peer":"10.83.1.1","peer_asn":65500,"prefix":"100.69.0.0/24"}

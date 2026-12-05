@@ -2487,7 +2487,7 @@ def check_cli_checker_selftests(inventory: dict) -> None:
     versioned = {
         contract["id"]: contract for contract in inventory["cli"]["versioned_json_contracts"]
     }
-    ribsnap = versioned["rbgp-ribsnap/1"]
+    ribsnap = versioned["rbgp-ribsnap/2"]
 
     expect_checker_failure(
         lambda: check_contract_command_paths(

@@ -296,7 +296,7 @@ rbgp rib add <prefix> --next-hop <ip> [--origin <igp|egp|incomplete>] [--local-p
 rbgp rib delete <prefix> [--path-id <n>] [--allow-missing] [--owner <name> | --override-owner]   # a leased (ADR-0141) route needs its owner, or the override
 rbgp diff snapshots <incumbent.ndjson> <rustbgpd.ndjson>   # offline BMP-to-BMP comparison, including RR attributes; exit 0/1/2
 rbgp diff advertised --against <snapshot.ndjson>   # compare live Adj-RIB-Out against an incumbent NDJSON snapshot (read-only; own 0/1/2 exit contract)
-rbgp diff snapshot from-mrt <file> --view adj-rib-out-capture --neighbor <addr> --neighbor-asn <asn>   # offline: produce an rbgp-ribsnap/1 snapshot from an incumbent MRT dump (see docs/how-to/ribdiff.md; from-bmp for BMP captures)
+rbgp diff snapshot from-mrt <file> --view adj-rib-out-capture --neighbor <addr> --neighbor-asn <asn>   # offline: produce an rbgp-ribsnap/2 snapshot from an incumbent MRT dump (see docs/how-to/ribdiff.md; from-bmp for BMP captures)
 
 rbgp policy list
 rbgp policy get <name>
@@ -329,9 +329,9 @@ rbgp fib-table set edge --table-id 1000 --metric 200 --families ipv4_unicast,ipv
 
 `rib add --nexthop` remains a compatibility alias for `--next-hop`.
 
-`rbgp --json flowspec` includes `extended_communities` as raw unsigned 64-bit
-integers in response order, including duplicates and values without a curated
-action. The field is an empty array when the route has none; `actions` retains
+`rbgp --json flowspec` includes `extended_communities` as
+[extended-community strings](#extended-communities-in-json) in response order,
+including duplicates and values without a curated action. The field is an empty array when the route has none; `actions` retains
 its formatted summaries. `components` retains its legacy formatted component summaries;
 `component_details` preserves each component's API type, prefix, value, and
 offset, including zero offsets and unknown types.
@@ -395,7 +395,7 @@ record per path (including Add-Path identities), and ends with counts:
 
 The route above is abbreviated; real records use the same curated fields
 as ordinary route JSON. This is a daemon RIB view, not a wire-complete
-`rbgp-ribsnap/1` export. `format_version` is independent of daemon and
+`rbgp-ribsnap/2` export. `format_version` is independent of daemon and
 protobuf versions: additive optional fields increment the minor version;
 incompatible field types, meaning, or removal require a major version.
 Consumers must ignore unknown fields within a supported major version.
@@ -739,8 +739,9 @@ existing best-route listing.
 
 Best, received, advertised, and exact-explain JSON route rows include
 `communities` as strings (`65000:100`, `NO_EXPORT`) and `extended_communities`
-as raw unsigned 64-bit integers, preserving route-target and other extended
-community values. Both fields are empty arrays when the route has none.
+as [extended-community strings](#extended-communities-in-json), preserving
+route-target and other extended community values. Both fields are empty arrays
+when the route has none.
 
 `evpn explain` selects one exact `mac-ip`, `imet`, `es`, `ip-prefix`,
 `ead-per-es`, `ead-per-evi`, or `smet` key. Type 6 `smet` takes `--source`,
@@ -852,10 +853,41 @@ inventory is:
 | Peer groups, neighbor sets, dynamic ranges and FIB tables | Definitions and list summaries, explicit false/zero, absent optional values and runtime availability |
 | Policy list, detail, chains, test, statistics and import explain | Nested statements/modifications, counters, decisions, scoped peer identity and conditional omissions |
 | RIB route families, pages, FIB views, rejected routes and explanations | Route payloads, page metadata, source identity, decisions and sampling metadata |
-| FlowSpec | Complete component details, curated actions and raw extended communities, including unknown values and duplicate ordering |
+| FlowSpec | Complete component details, curated actions and extended communities, including unknown values and duplicate ordering |
 | Topology and ORR | Complete node, link, vantage and input-diagnostic records |
 | EVPN routes, pages, explanations and runtime views | Route selectors, nested export decisions, instances, netdevs, nexthops, Ethernet Segments, VRFs and mutation receipts |
 | Configuration plan, apply, status, confirm, abort, history, rollback and last reload | Nested diffs, update-group impact, confirmation and history eligibility; the latest SIGHUP receipt preserves timing, outcome, route, closed failure fields, bounded applied/unapplied effects and pending restart-required fields; effective config preserves the TOML document, including unknown keys |
+
+#### Extended communities in JSON
+
+Every `rbgp` JSON output prints RFC 4360 extended communities as strings, never
+as JSON numbers: most values exceed 2^53, which JavaScript, Go generic decoding
+and jq before 1.7 cannot represent exactly. Where `rbgp` formats the value itself,
+it uses one lossless form: unicast, BGP-LS, EVPN and FlowSpec route rows,
+`rbgp-rib` records, policy and advertised-route explain modifications, `watch`
+events, `rbgp-ribdiff/1` reports and `rbgp-ribsnap/2` snapshots.
+
+VPN (`rbgp rib vpn`) and labeled-unicast (`rbgp rib labeled`) rows are the
+exception: the daemon sends those strings already formatted, and `rbgp` prints
+them unchanged. That text is not guaranteed to be lossless; for example, a
+four-octet-AS route target `0x02020000fde90009` prints as `RT:65001:9`, the same
+text as the two-octet-AS encoding. The gRPC VPN and labeled-unicast entries carry
+the same text. Bringing these rows onto the form below is tracked separately.
+
+The lossless form:
+
+| Value | String |
+| --- | --- |
+| RFC 8097 origin validation | `OV_VALID`, `OV_NOT_FOUND`, `OV_INVALID` |
+| Transitive route target or route origin, two-octet AS (type `0x00`) | `RT:65001:4000000000`, `RO:65001:10` |
+| Transitive route target or route origin, four-octet AS above 65535 (type `0x02`) | `RT:4200000000:9` |
+| Transitive route target or route origin, IPv4 address (type `0x01`) | `RT:192.0.2.1:100` |
+| Anything else, including encapsulation, EVPN, link bandwidth and unknown types | `0x` and the 8 wire octets as 16 lowercase hex digits, such as `0x030c000000000008` (VXLAN encapsulation) |
+
+The short `RT:`/`RO:` text is the one a policy `set` of the same text encodes,
+so it parses back to the same value. A route target the short text would not
+reproduce exactly, such as a four-octet-AS encoding of an ASN up to 65535 or a
+non-transitive type, prints in hex. The gRPC API keeps raw `uint64` values.
 
 These are curated views, not protobuf JSON. List summaries intentionally count
 or select detail fields. Neighbor detail reports configured `role`, effective

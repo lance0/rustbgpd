@@ -538,7 +538,10 @@ impl Serialize for JsonEvpnRouteEntry<'_> {
         map.serialize_entry("communities", &route.communities)?;
         map.serialize_entry("esi", &route.esi)?;
         map.serialize_entry("ethernet_tag", &route.ethernet_tag)?;
-        map.serialize_entry("extended_communities", &route.extended_communities)?;
+        map.serialize_entry(
+            "extended_communities",
+            &rustbgpctl::extcomm::Strings(&route.extended_communities),
+        )?;
         map.serialize_entry("gateway", &route.gateway)?;
         map.serialize_entry("ip", &route.ip)?;
         map.serialize_entry("label", &route.label)?;
@@ -1452,7 +1455,7 @@ mod tests {
             "peer": route.peer_address,
             "as_path": route.as_path,
             "communities": route.communities,
-            "extended_communities": route.extended_communities,
+            "extended_communities": rustbgpctl::extcomm::strings(&route.extended_communities),
             "tunnel_type": route.tunnel_type,
         })
     }
@@ -1923,6 +1926,10 @@ mod tests {
         for (label, event) in cases {
             let direct = serde_json::to_string(&JsonBgpEvent(&event))
                 .expect("direct serialize should succeed");
+            let checked = crate::test_support::extended_community_strings(
+                &serde_json::from_str(&direct).unwrap(),
+            );
+            assert_eq!(checked, if label == "evpn_with_routes" { 2 } else { 0 });
             // The numeric timestamp is the one field added since the
             // snapshot; everything else must still byte-match it.
             let mut legacy = legacy_json_bgp_event(&event);

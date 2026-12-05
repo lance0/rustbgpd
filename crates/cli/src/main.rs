@@ -1508,7 +1508,7 @@ enum NeighborAction {
 enum DiffAction {
     /// Compare the live Adj-RIB-Out against an incumbent NDJSON snapshot
     ///
-    /// The snapshot format (`rbgp-ribsnap/1`) is one JSON object per line:
+    /// The snapshot format (`rbgp-ribsnap/2`) is one JSON object per line:
     /// a header record, route records, and a counted completion trailer
     /// (see docs/how-to/ribdiff.md). Comparison is semantic (multiset of paths
     /// per peer/family/NLRI; RFC 7911 path IDs are never compared) and
@@ -1525,7 +1525,7 @@ enum DiffAction {
         #[arg(long = "neighbor", visible_alias = "peer", value_name = "NEIGHBOR")]
         peer: Vec<String>,
 
-        /// Path to the incumbent `rbgp-ribsnap/1` NDJSON snapshot
+        /// Path to the incumbent `rbgp-ribsnap/2` NDJSON snapshot
         #[arg(long, value_name = "PATH")]
         against: String,
 
@@ -1563,7 +1563,7 @@ enum DiffAction {
         deadline: u64,
     },
 
-    /// Compare two complete `rbgp-ribsnap/1` snapshots without a daemon
+    /// Compare two complete `rbgp-ribsnap/2` snapshots without a daemon
     ///
     /// Use from-bmp post-policy Adj-RIB-Out captures toward the same observer.
     /// Both snapshots must have the same capture-round generation. All peers
@@ -1590,7 +1590,7 @@ enum DiffAction {
         detail: usize,
     },
 
-    /// Produce an `rbgp-ribsnap/1` snapshot from an incumbent's own output
+    /// Produce an `rbgp-ribsnap/2` snapshot from an incumbent's own output
     /// (offline; no daemon connection)
     Snapshot {
         #[command(subcommand)]

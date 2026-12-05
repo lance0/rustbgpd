@@ -30,7 +30,7 @@ use rustbgpctl::ribdiff::{
     self, AsPathSegment, AsSegmentKind, DiffClass, DiffLimits, DiffReport, FamilyId, Nlri,
     PathAttrs, PeerId, RoutePath, RouteSet, SnapshotMeta, UnknownAttr, Verdict,
 };
-use rustbgpctl::ribsnap::SNAPSHOT_SCHEMA;
+use rustbgpctl::ribsnap::{SNAPSHOT_SCHEMA, SNAPSHOT_SCHEMA_V1};
 use serde::Deserialize;
 use tokio::time::Instant;
 
@@ -73,7 +73,7 @@ const LIVE_SOURCE_NOTES: &[&str] = &[
     "update groups: a peer sharing an update group has no stored per-peer Adj-RIB-Out; its \
      live view is synthesized from the group table minus its own-sourced routes, \
      exact-export rejections, and outbound prefix-limit exclusions",
-    "aggregation: AGGREGATOR and ATOMIC_AGGREGATE are exposed over gRPC but rbgp-ribsnap/1 \
+    "aggregation: AGGREGATOR and ATOMIC_AGGREGATE are exposed over gRPC but rbgp-ribsnap/2 \
      has no field for them, so the live side drops them; a from-bmp snapshot keeps them in \
      unknown_attrs, which diverges unless --ignore-attribute unknown is passed",
     "generation: the route-page epoch/generation pair is a process-local consistency fence, \
@@ -706,12 +706,13 @@ struct HeaderRecord {
     generation: u64,
 }
 
-/// A standard community as either the raw u32 or an "ASN:value" string
-/// (well-known aliases like NO_EXPORT are accepted too).
+/// A community as either the raw integer or its string form: "ASN:value"
+/// or a well-known alias like NO_EXPORT for a standard community, the
+/// [`rustbgpctl::extcomm`] form for an extended one.
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum CommunityIn {
-    Num(u32),
+enum CommunityIn<N> {
+    Num(N),
     Str(String),
 }
 
@@ -734,9 +735,9 @@ struct RouteRecord {
     #[serde(default)]
     local_pref: Option<u32>,
     #[serde(default)]
-    communities: Vec<CommunityIn>,
+    communities: Vec<CommunityIn<u32>>,
     #[serde(default)]
-    extended_communities: Vec<u64>,
+    extended_communities: Vec<CommunityIn<u64>>,
     #[serde(default)]
     large_communities: Vec<String>,
     #[serde(default)]
@@ -775,7 +776,7 @@ struct SnapshotData {
 
 /// Parse and validate one NDJSON snapshot, fail-closed:
 ///
-/// - the first line must be a `rbgp-ribsnap/1` header;
+/// - the first line must be a `rbgp-ribsnap/2` (or `/1`) header;
 /// - the last line must be a trailer whose `routes` count matches the
 ///   number of route records read (EOF without a trailer is incomplete);
 /// - unknown fields, blank lines, records after the trailer, duplicate
@@ -826,11 +827,13 @@ fn parse_snapshot(
     let header = decode_record::<HeaderRecord>(&line, "header")
         .map_err(|msg| malformed(line_no, msg))?
         .ok_or_else(|| malformed(line_no, "first record must be a header".to_string()))?;
-    if header.schema != SNAPSHOT_SCHEMA {
+    let integer_ext_communities = header.schema == SNAPSHOT_SCHEMA_V1;
+    if header.schema != SNAPSHOT_SCHEMA && !integer_ext_communities {
         return Err(malformed(
             line_no,
             format!(
-                "unsupported snapshot schema {:?} (expected {SNAPSHOT_SCHEMA:?})",
+                "unsupported snapshot schema {:?} (expected {SNAPSHOT_SCHEMA:?} or \
+                 {SNAPSHOT_SCHEMA_V1:?})",
                 header.schema
             ),
         ));
@@ -862,6 +865,22 @@ fn parse_snapshot(
             ));
         };
         route_records += 1;
+        // A schema type rule, checked for every record as deserialization
+        // would, before the peer filter skips unselected peers.
+        if integer_ext_communities
+            && let Some(CommunityIn::Str(s)) = route
+                .extended_communities
+                .iter()
+                .find(|community| matches!(community, CommunityIn::Str(_)))
+        {
+            return Err(malformed(
+                line_no,
+                format!(
+                    "extended community {s:?} is a string; {SNAPSHOT_SCHEMA_V1} takes integers \
+                     (strings need an {SNAPSHOT_SCHEMA} header)"
+                ),
+            ));
+        }
         if !peer_filter.is_empty() && !peer_filter.contains(&route.peer) {
             continue;
         }
@@ -956,6 +975,14 @@ fn convert_snapshot_route(route: RouteRecord) -> Result<SnapshotRoute, String> {
             CommunityIn::Str(s) => crate::parse_community_str(&s)?,
         });
     }
+    let mut extended_communities = Vec::with_capacity(route.extended_communities.len());
+    for community in route.extended_communities {
+        extended_communities.push(match community {
+            CommunityIn::Num(value) => value,
+            CommunityIn::Str(s) => rustbgpctl::extcomm::parse(&s)
+                .ok_or_else(|| format!("invalid extended community {s:?}"))?,
+        });
+    }
     let large_communities = route
         .large_communities
         .iter()
@@ -979,7 +1006,7 @@ fn convert_snapshot_route(route: RouteRecord) -> Result<SnapshotRoute, String> {
         med: route.med,
         local_pref: route.local_pref,
         communities,
-        extended_communities: route.extended_communities,
+        extended_communities,
         large_communities,
         unknown,
     };
@@ -1445,16 +1472,16 @@ mod tests {
         for (key, expected) in shape["required_json_types"].as_object().unwrap() {
             let field = object
                 .get(key)
-                .ok_or_else(|| format!("required rbgp-ribsnap/1 field {key:?} is absent"))?;
+                .ok_or_else(|| format!("required rbgp-ribsnap/2 field {key:?} is absent"))?;
             let allowed: Vec<&str> = match expected {
                 serde_json::Value::String(value) => vec![value.as_str()],
                 serde_json::Value::Array(values) => {
                     values.iter().map(|value| value.as_str().unwrap()).collect()
                 }
-                _ => return Err(format!("invalid rbgp-ribsnap/1 type floor for {key:?}")),
+                _ => return Err(format!("invalid rbgp-ribsnap/2 type floor for {key:?}")),
             };
             if !allowed.contains(&json_type(field)) {
-                return Err(format!("rbgp-ribsnap/1 field {key:?} changed JSON type"));
+                return Err(format!("rbgp-ribsnap/2 field {key:?} changed JSON type"));
             }
         }
         for (key, expected) in shape["optional_json_types"].as_object().unwrap() {
@@ -1464,10 +1491,10 @@ mod tests {
                     serde_json::Value::Array(values) => {
                         values.iter().map(|value| value.as_str().unwrap()).collect()
                     }
-                    _ => return Err(format!("invalid rbgp-ribsnap/1 type floor for {key:?}")),
+                    _ => return Err(format!("invalid rbgp-ribsnap/2 type floor for {key:?}")),
                 };
                 if !allowed.contains(&json_type(field)) {
-                    return Err(format!("rbgp-ribsnap/1 field {key:?} changed JSON type"));
+                    return Err(format!("rbgp-ribsnap/2 field {key:?} changed JSON type"));
                 }
             }
         }
@@ -1485,8 +1512,8 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|contract| contract["id"] == "rbgp-ribsnap/1")
-            .expect("rbgp-ribsnap/1 contract is inventoried")
+            .find(|contract| contract["id"] == "rbgp-ribsnap/2")
+            .expect("rbgp-ribsnap/2 contract is inventoried")
             .clone()
     }
 
@@ -1565,7 +1592,7 @@ mod tests {
             )
             .unwrap_or_else(|error| {
                 panic!(
-                    "pinned producer golden {} failed the rbgp-ribsnap/1 parser: {error}",
+                    "pinned producer golden {} failed the rbgp-ribsnap/2 parser: {error}",
                     golden_path.display()
                 )
             });
@@ -1622,6 +1649,102 @@ mod tests {
                 .is_err(),
                 "{} parsed after a required producer field was deleted",
                 golden_path.display()
+            );
+        }
+    }
+
+    /// Extended communities of the one route in a snapshot with `schema`
+    /// whose route carries `values` (JSON array text).
+    fn parsed_ext_communities(schema: &str, values: &str) -> Result<Vec<u64>, CliError> {
+        let route = format!(
+            r#"{{"record":"route","peer":"{PEER}","peer_asn":{PEER_ASN},"prefix":"10.0.0.0/24","extended_communities":{values}}}"#
+        );
+        let lines = [
+            header_line().replace(SNAPSHOT_SCHEMA, schema),
+            route,
+            trailer_line(1),
+        ]
+        .join("\n");
+        let snapshot = parse_snapshot(
+            lines.as_bytes(),
+            Path::new("snapshot.ndjson"),
+            10,
+            1 << 20,
+            &[],
+            &BTreeSet::new(),
+            &[],
+        )?;
+        let peer: IpAddr = PEER.parse().unwrap();
+        Ok(snapshot.peers[&peer].records[0]
+            .2
+            .attrs
+            .extended_communities
+            .clone())
+    }
+
+    #[test]
+    fn snapshot_versions_take_their_extended_community_forms() {
+        let raw = vec![0x0002_fde9_0000_0009, 0x030c_0000_0000_0008, u64::MAX];
+        // Version 2 takes the shared string form, integers, or a mix.
+        assert_eq!(
+            parsed_ext_communities(
+                SNAPSHOT_SCHEMA,
+                r#"["RT:65001:9","0x030c000000000008","0xffffffffffffffff"]"#
+            )
+            .unwrap(),
+            raw
+        );
+        assert_eq!(
+            parsed_ext_communities(
+                SNAPSHOT_SCHEMA,
+                r#"[842127122628617,"0x030c000000000008",18446744073709551615]"#
+            )
+            .unwrap(),
+            raw
+        );
+        // Version 1 keeps its integer-only contract.
+        assert_eq!(
+            parsed_ext_communities(
+                SNAPSHOT_SCHEMA_V1,
+                "[842127122628617,219550481834311688,18446744073709551615]"
+            )
+            .unwrap(),
+            raw
+        );
+        let err = parsed_ext_communities(SNAPSHOT_SCHEMA_V1, r#"["RT:65001:9"]"#).unwrap_err();
+        assert!(err.to_string().contains("takes integers"), "{err}");
+        // ...even on a record the peer filter skips.
+        let lines = [
+            header_line().replace(SNAPSHOT_SCHEMA, SNAPSHOT_SCHEMA_V1),
+            format!(
+                r#"{{"record":"route","peer":"{PEER}","peer_asn":{PEER_ASN},"prefix":"10.0.0.0/24","extended_communities":["RT:65001:9"]}}"#
+            ),
+            trailer_line(1),
+        ]
+        .join("\n");
+        let other_peer: IpAddr = "192.0.2.200".parse().unwrap();
+        let Err(err) = parse_snapshot(
+            lines.as_bytes(),
+            Path::new("snapshot.ndjson"),
+            10,
+            1 << 20,
+            &[],
+            &BTreeSet::from([other_peer]),
+            &[],
+        ) else {
+            panic!("a filtered-out v1 record with a string extended community parsed");
+        };
+        assert!(err.to_string().contains("takes integers"), "{err}");
+        // Text outside the form is refused, not compared as absent.
+        for bad in [
+            r#"["RT:65001"]"#,
+            r#"["0x30c"]"#,
+            r#"["target:65001:9"]"#,
+            "[-1]",
+        ] {
+            assert!(
+                parsed_ext_communities(SNAPSHOT_SCHEMA, bad).is_err(),
+                "{bad} parsed"
             );
         }
     }
@@ -2605,7 +2728,7 @@ mod tests {
     /// (LAN-308): each converter's output over a raw capture from a real
     /// M83 lab container must match its checked-in golden byte for byte
     /// (upstream schema drift breaks these first), parse as a valid
-    /// `rbgp-ribsnap/1` snapshot, and diff clean against a mock daemon
+    /// `rbgp-ribsnap/2` snapshot, and diff clean against a mock daemon
     /// seeded with the same capture's wire-truth values under the
     /// adapter's documented ignore set.
     ///
@@ -2817,7 +2940,7 @@ mod tests {
                 &BTreeSet::new(),
                 &[],
             )
-            .expect("golden snapshot must parse as rbgp-ribsnap/1")
+            .expect("golden snapshot must parse as rbgp-ribsnap/2")
         }
 
         /// Mock daemon advertising the wire-truth routes captured from
@@ -3071,7 +3194,7 @@ mod tests {
                 serde_json::from_str::<serde_json::Value>(v48_lines[0]).unwrap(),
                 serde_json::json!({
                     "record": "header",
-                    "schema": "rbgp-ribsnap/1",
+                    "schema": "rbgp-ribsnap/2",
                     "source": "gobgp-adjout/1 view=adj-rib-out-capture m103-gobgp-v4.8-incumbent",
                     "generation": 103
                 })

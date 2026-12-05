@@ -7,6 +7,7 @@ import re
 import struct
 
 from evpn_frr_peer_sync import checksum, frame
+import rbgp_extcomm
 
 
 ESI = '03:aa:bb:cc:dd:ee:ff:00:00:01'
@@ -192,7 +193,8 @@ def verify_modulo_fallback(segment, rust_routes, frr_es_detail, vni):
     # FRR's Type 4 carries the RFC 8584 DF Election EC with algorithm 2 (preference).
     es = [route for route in rust_routes if route.get('route_type') == 4 and route.get('peer') == FRR]
     assert len(es) == 1, es
-    elections = [ec for ec in es[0].get('extended_communities', []) if ec >> 48 == 0x0606]
+    elections = [ec for ec in rbgp_extcomm.values(es[0].get('extended_communities', []))
+                 if ec >> 48 == 0x0606]
     assert len(elections) == 1 and (elections[0] >> 40) & 0x1f == 2, es
     # FRR sees rustbgpd's non-preference algorithm and stays non-DF on every VNI.
     vteps = re.findall(r'^\s*' + re.escape(RUST) + r'\s+df_alg:\s*(\S+)', frr_es_detail, re.MULTILINE)
@@ -365,7 +367,7 @@ def verify_local_originated(rbgp_routes, mac, vni):
         for key, value in expected.items():
             assert route.get(key) == value, (key, route)
         communities = [rt, encap] + ([] if original else [proxy])
-        assert sorted(route.get('extended_communities', [])) == sorted(communities), route
+        assert sorted(rbgp_extcomm.values(route.get('extended_communities', []))) == sorted(communities), route
         seen.append(peer)
     assert sorted(seen) == sorted(['0.0.0.0', FRR]), seen
     return True
