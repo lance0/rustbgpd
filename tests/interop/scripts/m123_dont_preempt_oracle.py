@@ -17,6 +17,8 @@ from pathlib import Path
 import re
 import sys
 
+import rbgp_extcomm
+
 ESI = "00:01:23:00:00:00:00:00:00:01"
 RUST = "10.0.123.1"
 SRL = "192.0.2.2"
@@ -33,7 +35,7 @@ def df_extcomm(values):
     """RFC 8584 / RFC 9785 DF Election extcomm (0x06/0x06) as [pref, dp]."""
     found = []
     for value in values:
-        raw = int(value).to_bytes(8, "big")
+        raw = rbgp_extcomm.value(value).to_bytes(8, "big")
         if raw[:2] == b"\x06\x06":
             alg = raw[2] & 0x1F
             if alg != HIGHEST_PREFERENCE:

@@ -82,7 +82,7 @@ prerequisites for the source inspection and capture requirements.
 | Flag | Default | Meaning |
 |------|---------|---------|
 | `--neighbor <IP>` | all snapshot peers | Peer to compare; repeatable |
-| `--against <PATH>` | required | Incumbent `rbgp-ribsnap/1` NDJSON snapshot |
+| `--against <PATH>` | required | Incumbent `rbgp-ribsnap/2` NDJSON snapshot |
 | `--family <F>` | ipv4\_unicast + ipv6\_unicast | Family filter; repeatable |
 | `--ignore-attribute <A>` | none | Exclude an attribute from comparison on both sides; repeatable (`origin`, `as_path`, `next_hop`, `med`, `local_pref`, `communities`, `extended_communities`, `large_communities`, `unknown`) |
 | `--max-routes <N>` | 4,000,000 | Maximum retained routes per side; exceeding refuses the comparison |
@@ -130,14 +130,14 @@ Live-source limitations (also printed in every `diff advertised` report):
   own-sourced routes, exact-export rejections, and outbound prefix-limit
   exclusions.
 - **Aggregation**: `AGGREGATOR` and `ATOMIC_AGGREGATE` are exposed over gRPC
-  but `rbgp-ribsnap/1` has no field for them, so the live side drops them.
+  but `rbgp-ribsnap/2` has no field for them, so the live side drops them.
   A from-bmp snapshot keeps them in `unknown_attrs`, which diverges unless
   `--ignore-attribute unknown` is passed.
 - **Generation**: `ListRoutesResponse.page_version` exposes an opaque
   process-local `{epoch, generation}` consistency fence, not a numeric RIB
   snapshot generation. The adapter pins the complete pair across every live
   page and peer walk and refuses a change. It never compares or substitutes
-  `page_version.generation` with the producer-local `rbgp-ribsnap/1` header
+  `page_version.generation` with the producer-local `rbgp-ribsnap/2` header
   generation. The header value remains the report's live-side generation only
   to preserve the `rbgp-ribdiff/1` report schema; it does not validate the live
   capture. Every page must carry `page_version`; a missing value refuses the
@@ -179,14 +179,19 @@ into that peer's route set as they arrive, and each peer's data is
 released once its diff folds into the report — the two full sides are
 never held simultaneously.
 
-## Snapshot format: `rbgp-ribsnap/1`
+## Snapshot format: `rbgp-ribsnap/2`
 
 One JSON object per line (NDJSON). Three record kinds:
+
+`rbgp-ribsnap/2` differs from `rbgp-ribsnap/1` only in extended communities:
+version 2 accepts the string form and the adapters write it. A snapshot with an
+`rbgp-ribsnap/1` header is still accepted, with extended communities as
+integers only.
 
 **Header** — must be the first line:
 
 ```json
-{"record":"header","schema":"rbgp-ribsnap/1","source":"bird-rs1","generation":1}
+{"record":"header","schema":"rbgp-ribsnap/2","source":"bird-rs1","generation":1}
 ```
 
 - `source`: free-form provenance label, echoed in reports.
@@ -197,7 +202,7 @@ One JSON object per line (NDJSON). Three record kinds:
 duplicates; multiplicity is compared):
 
 ```json
-{"record":"route","peer":"192.0.2.1","peer_asn":64501,"prefix":"203.0.113.0/24","origin":0,"as_path":[64500,65010],"next_hop":"192.0.2.254","local_pref":100,"communities":["64500:100",3356622],"extended_communities":[9223372036854775808],"large_communities":["64500:1:100"],"med":5,"path_id":2}
+{"record":"route","peer":"192.0.2.1","peer_asn":64501,"prefix":"203.0.113.0/24","origin":0,"as_path":[64500,65010],"next_hop":"192.0.2.254","local_pref":100,"communities":["64500:100",3356622],"extended_communities":["RT:64500:7","0x030c000000000008"],"large_communities":["64500:1:100"],"med":5,"path_id":2}
 ```
 
 - `peer` / `peer_asn`: the member the route is advertised **to** (must
@@ -214,8 +219,12 @@ duplicates; multiplicity is compared):
   are distinct in the comparison.
 - `communities`: `"ASN:value"` strings (well-known aliases like
   `NO_EXPORT` accepted) or raw u32 values.
-- `extended_communities`: raw 8-octet values as unsigned integers
-  (big-endian wire order).
+- `extended_communities`: strings in the
+  [extended-community form](../../crates/cli/README.md#extended-communities-in-json)
+  that every `rbgp` JSON output uses (`RT:64500:7`, `OV_VALID`, or `0x` and
+  16 hex digits for other values), or the raw 8-octet value as an unsigned
+  integer (big-endian wire order). The adapters write strings, because many
+  values exceed what common JSON decoders hold exactly.
 - `large_communities`: `"global:data1:data2"` strings.
 - `unknown_attrs`: optional; attributes outside the typed set, preserved
   as `{"type_code":N,"flags":N,"value":"<hex>"}` wire triples (the
@@ -254,7 +263,7 @@ import json, sys
 def emit(obj):
     sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
 
-emit({"record": "header", "schema": "rbgp-ribsnap/1",
+emit({"record": "header", "schema": "rbgp-ribsnap/2",
       "source": "incumbent-rs1", "generation": 1})
 count = 0
 for member, routes in export_routes():          # your incumbent's export
@@ -276,7 +285,7 @@ Or with `jq`, from a JSON export shaped like
 
 ```bash
 {
-  jq -nc '{record:"header",schema:"rbgp-ribsnap/1",source:"incumbent-rs1",generation:1}'
+  jq -nc '{record:"header",schema:"rbgp-ribsnap/2",source:"incumbent-rs1",generation:1}'
   jq -c '.[] as $m | $m.routes[] | {record:"route",peer:$m.peer,peer_asn:$m.peer_asn}
          + (with_entries(select(.value != null)))' export.json
   jq -nc --argjson n "$(jq '[.[].routes | length] | add' export.json)" \
@@ -301,7 +310,7 @@ source peer, not the member it is advertised to.
 PEER=192.0.2.1; PEER_ASN=64501
 rbgp --json rib advertised "$PEER" > advertised.json
 {
-  jq -nc '{record:"header",schema:"rbgp-ribsnap/1",source:"rustbgpd-rs1",generation:1}'
+  jq -nc '{record:"header",schema:"rbgp-ribsnap/2",source:"rustbgpd-rs1",generation:1}'
   jq -c --arg peer "$PEER" --argjson peer_asn "$PEER_ASN" '
     .[] | {record:"route", peer:$peer, peer_asn:$peer_asn,
            prefix, next_hop, as_path, med, communities, extended_communities,
@@ -315,8 +324,7 @@ rbgp --json rib advertised "$PEER" > advertised.json
 
 Community strings come out as `ASN:value` or a well-known alias
 (`NO_EXPORT`, `GRACEFUL_SHUTDOWN`, ...), both accepted by the snapshot
-parser; extended communities are the raw integers the schema expects
-(jq 1.7 or later keeps 64-bit values exact). This source has the same
+parser, and extended communities are already in the snapshot's string form. This source has the same
 blind spots as the live side above — no unknown attributes, no
 encode-time attributes, no aggregation attributes — so it is a snapshot of
 what the daemon's RIB would advertise, not of what reached the wire. For a
@@ -325,7 +333,7 @@ feed and convert it with `rbgp diff snapshot from-bmp`.
 
 ## Snapshot adapters
 
-Five adapters turn an incumbent's own output into `rbgp-ribsnap/1`
+Five adapters turn an incumbent's own output into `rbgp-ribsnap/2`
 NDJSON. Each is a versioned contract: the header's `source` field is
 `<adapter>/<contract-version> view=adj-rib-out-capture [label]`, so a
 report always names which adapter (and which of its revisions) produced
@@ -441,7 +449,7 @@ interleaved with the initial dump fold correctly. A reconnect (new
 Initiation) invalidates everything; a Peer Up resets its peer; a Peer
 Down discards it. **A peer/family is complete only after its End-of-RIB
 in the current generation** — a capture cut before End-of-RIB is
-refused (exit 2, nothing emitted), because `rbgp-ribsnap/1`'s counted
+refused (exit 2, nothing emitted), because `rbgp-ribsnap/2`'s counted
 trailer would otherwise present a truncated view as complete and the
 downstream diff could assert a false "in sync". Use `--neighbor` (alias
 `--peer`) to emit a complete subset when an uninteresting peer never finished. RFC 8671

@@ -1132,21 +1132,13 @@ fn explain_lines(
         if !m.extended_communities_add.is_empty() {
             mods.push(format!(
                 "extended-communities+={}",
-                m.extended_communities_add
-                    .iter()
-                    .map(u64::to_string)
-                    .collect::<Vec<_>>()
-                    .join(",")
+                m.extended_communities_add.join(",")
             ));
         }
         if !m.extended_communities_remove.is_empty() {
             mods.push(format!(
                 "extended-communities-={}",
-                m.extended_communities_remove
-                    .iter()
-                    .map(u64::to_string)
-                    .collect::<Vec<_>>()
-                    .join(",")
+                m.extended_communities_remove.join(",")
             ));
         }
         if !m.large_communities_add.is_empty() {
@@ -2288,8 +2280,8 @@ mod tests {
             "MED=0",
             "prepend=64512 64512",
             "communities+=65000:1",
-            "extended-communities+=4294967297,4294967298",
-            "extended-communities-=8589934593",
+            "extended-communities+=0x0000000100000001,0x0000000100000002",
+            "extended-communities-=0x0000000200000001",
         ] {
             assert!(rendered.contains(text), "missing {text}");
         }

@@ -254,7 +254,9 @@ pub struct PathAttrs {
     pub local_pref: Option<u32>,
     /// RFC 1997 communities.
     pub communities: Vec<u32>,
-    /// RFC 4360 extended communities as their 8 wire octets (big-endian).
+    /// RFC 4360 extended communities as their 8 wire octets (big-endian),
+    /// serialized in the [`crate::extcomm`] string form.
+    #[serde(serialize_with = "crate::extcomm::serialize")]
     pub extended_communities: Vec<u64>,
     /// RFC 8092 large communities as (global admin, data 1, data 2).
     pub large_communities: Vec<[u32; 3]>,
@@ -785,11 +787,14 @@ fn attr_deltas(incumbent: &PathAttrs, rustbgpd: &PathAttrs) -> Vec<AttrDelta> {
     let mut deltas = Vec::new();
     macro_rules! delta {
         ($field:ident) => {
+            delta!($field, |value| value)
+        };
+        ($field:ident, $render:expr) => {
             if incumbent.$field != rustbgpd.$field {
                 deltas.push(AttrDelta {
                     attribute: stringify!($field),
-                    incumbent: json_value(&incumbent.$field),
-                    rustbgpd: json_value(&rustbgpd.$field),
+                    incumbent: json_value(&$render(&incumbent.$field)),
+                    rustbgpd: json_value(&$render(&rustbgpd.$field)),
                 });
             }
         };
@@ -800,7 +805,7 @@ fn attr_deltas(incumbent: &PathAttrs, rustbgpd: &PathAttrs) -> Vec<AttrDelta> {
     delta!(med);
     delta!(local_pref);
     delta!(communities);
-    delta!(extended_communities);
+    delta!(extended_communities, crate::extcomm::strings);
     delta!(large_communities);
     delta!(unknown);
     deltas
@@ -1109,6 +1114,36 @@ mod tests {
         assert_eq!(deltas[0].rustbgpd, serde_json::json!(20));
         assert_eq!(deltas[1].incumbent, serde_json::json!([100]));
         assert_eq!(deltas[1].rustbgpd, serde_json::json!([200]));
+    }
+
+    #[test]
+    fn report_prints_extended_communities_as_strings() {
+        let mut before = attrs("192.0.2.1", &[65001], Some(10), &[100]);
+        before.extended_communities = vec![0x030c_0000_0000_0008];
+        let mut after = before.clone();
+        after.extended_communities = vec![0x0002_fde9_0000_0009, u64::MAX];
+        let report = serde_json::to_value(diff(
+            &build(1, vec![("10.0.0.0/24", path(before))]),
+            &build(1, vec![("10.0.0.0/24", path(after))]),
+        ))
+        .unwrap();
+        let entry = &report["entries"][0];
+        assert_eq!(
+            entry["attribute_deltas"],
+            serde_json::json!([{
+                "attribute": "extended_communities",
+                "incumbent": ["0x030c000000000008"],
+                "rustbgpd": ["RT:65001:9", "0xffffffffffffffff"],
+            }])
+        );
+        assert_eq!(
+            entry["incumbent_paths"][0]["attrs"]["extended_communities"],
+            serde_json::json!(["0x030c000000000008"])
+        );
+        assert_eq!(
+            entry["rustbgpd_paths"][0]["attrs"]["extended_communities"],
+            serde_json::json!(["RT:65001:9", "0xffffffffffffffff"])
+        );
     }
 
     #[test]

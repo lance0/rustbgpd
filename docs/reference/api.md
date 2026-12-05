@@ -2304,7 +2304,7 @@ compare the complete pair across Received and Best pages in one logical
 capture; a changed value means the entire capture must be discarded. The
 values are opaque, may repeat after daemon restart, and are not a RIB snapshot
 generation. In particular, `page_version.generation` must never be compared
-with or substituted for a producer-local `rbgp-ribsnap/1` header generation.
+with or substituted for a producer-local `rbgp-ribsnap/2` header generation.
 Older daemons omit this additive message field.
 
 During startup unicast selection release, clients may set `accept_releasing`

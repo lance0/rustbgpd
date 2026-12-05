@@ -261,7 +261,7 @@ async fn explain_distinguishes_fresh_selection_retained_source_and_committed_exp
         );
         assert_eq!(
             row["extended_communities"],
-            serde_json::json!([0x0002_fde8_0000_0064_u64, u64::MAX])
+            serde_json::json!(["RT:65000:100", "0xffffffffffffffff"])
         );
         assert_eq!(row["prefix_sid"]["raw_value"], "deadbeef");
         assert_eq!(

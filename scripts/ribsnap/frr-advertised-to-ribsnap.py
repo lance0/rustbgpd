@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """frr-advertised/1 — convert FRR `show ip bgp neighbor <X>
-advertised-routes detail json` output into an `rbgp-ribsnap/1` NDJSON
+advertised-routes detail json` output into an `rbgp-ribsnap/2` NDJSON
 snapshot for `rbgp diff advertised`.
 
 Capture (on the incumbent FRR route server, one run per member):
@@ -45,7 +45,7 @@ import argparse
 import json
 import sys
 
-SCHEMA = "rbgp-ribsnap/1"
+SCHEMA = "rbgp-ribsnap/2"
 ADAPTER = "frr-advertised/1"
 ORIGIN = {"igp": 0, "egp": 1, "incomplete": 2}
 

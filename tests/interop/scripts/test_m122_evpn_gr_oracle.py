@@ -714,6 +714,16 @@ class OracleTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 oracle.check_rr(rows, [1])
 
+    def test_rr_reads_rbgp_extended_community_strings(self):
+        # rbgp prints extended communities as strings; older receipts hold integers.
+        rows = rr_fixture()
+        for row in rows:
+            row["extended_communities"] = ["RT:65001:122", "0x030c000000000008"]
+        oracle.check_rr(rows, [1])
+        rows[0]["extended_communities"] = ["RT:65001:123", "0x030c000000000008"]
+        with self.assertRaises(ValueError):
+            oracle.check_rr(rows, [1])
+
     def test_missing_per_route_stale_fields_are_not_read(self):
         rows = rr_fixture()
         self.assertTrue(all("stale" not in r and "llgr_stale" not in r for r in rows))

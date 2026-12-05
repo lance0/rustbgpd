@@ -89,7 +89,7 @@ fn route_to_json(route: &crate::proto::FlowSpecRouteEntry) -> serde_json::Value 
         "afi_safi": output::format_family(route.afi_safi),
         "as_path": route.as_path,
         "communities": route.communities.iter().map(|c| output::format_community(*c)).collect::<Vec<_>>(),
-        "extended_communities": route.extended_communities,
+        "extended_communities": rustbgpctl::extcomm::strings(&route.extended_communities),
     });
     if !route.ipv6_extended_communities.is_empty() {
         value["ipv6_extended_communities"] = serde_json::json!(route.ipv6_extended_communities);

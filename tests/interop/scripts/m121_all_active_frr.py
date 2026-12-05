@@ -33,6 +33,7 @@ HARNESS_INPUTS = (
     'tests/interop/scripts/m121_all_active_wire.py',
     'tests/interop/scripts/evpn_frr_peer_sync.py',
     'tests/interop/scripts/m105_capture_oracle.py',
+    'tests/interop/scripts/rbgp_extcomm.py',
     'tests/interop/scripts/test-m121-evpn-all-active-frr.sh',
     'tests/interop/scripts/source-id-guard.sh',
     'scripts/source-id.sh',

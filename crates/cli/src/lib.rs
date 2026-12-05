@@ -9,6 +9,7 @@
 #![deny(clippy::all)]
 #![warn(clippy::pedantic)]
 
+pub mod extcomm;
 pub mod importer;
 pub mod ribdiff;
 pub mod ribsnap;

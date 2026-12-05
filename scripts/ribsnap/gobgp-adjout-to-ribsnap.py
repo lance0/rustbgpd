@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """gobgp-adjout/1 — convert GoBGP `gobgp neighbor <X> adj-out -j` output
-into an `rbgp-ribsnap/1` NDJSON snapshot for `rbgp diff advertised`.
+into an `rbgp-ribsnap/2` NDJSON snapshot for `rbgp diff advertised`.
 
 Capture (on the incumbent GoBGP route server, one run per member):
 
@@ -31,7 +31,7 @@ import argparse
 import json
 import sys
 
-SCHEMA = "rbgp-ribsnap/1"
+SCHEMA = "rbgp-ribsnap/2"
 ADAPTER = "gobgp-adjout/1"
 
 ORIGIN_ATTR = 1

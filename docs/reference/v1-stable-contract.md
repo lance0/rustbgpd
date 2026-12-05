@@ -444,7 +444,7 @@ and `doctor`, and reserves 64 for parser and usage errors on every command, so
 a usage error never reads as "changes present" or "red checks". The versioned machine formats
 currently include `rbgp-json/1.5` (explicit `-j --json-version 1` documents),
 `rbgp-rib/1.1` (explicit `--json-lines` accepted-unicast
-listings), `rbgp-ribdiff/1`, and `rbgp-ribsnap/1`. The RIB JSON-lines header
+listings), `rbgp-ribdiff/1`, and `rbgp-ribsnap/2`. The RIB JSON-lines header
 declares `format: "rbgp-rib"` and `format_version: "1.1"`; additive optional
 fields increment the minor version, while incompatible types, meaning, or
 removal require a major version. Its header, route, and terminal count records
@@ -460,7 +460,9 @@ The ribdiff report may
 gain additive fields, but removing or reinterpreting existing fields is not
 compatible. The ribsnap parser is intentionally closed and rejects unknown
 fields; changing its record schema requires a new format version rather than an
-in-place additive change. Each format inventory names the CLI paths that expose
+in-place additive change. Version 2 writes extended communities as strings, and
+the parser still accepts version 1 snapshots, whose extended communities are
+integers. Each format inventory names the CLI paths that expose
 it. Every pinned ribsnap golden is also linked to the exact BIRD, FRR, GoBGP,
 MRT, or BMP producer test that creates it; the executable floor checks every
 record in those real goldens and then passes each complete artifact through the

@@ -1,5 +1,5 @@
 //! `rbgp diff snapshot from-mrt` — convert an RFC 6396 `TABLE_DUMP_V2`
-//! MRT dump into an `rbgp-ribsnap/1` NDJSON snapshot for `rbgp diff
+//! MRT dump into an `rbgp-ribsnap/2` NDJSON snapshot for `rbgp diff
 //! advertised` (adapter contract `from-mrt/1`, see docs/how-to/ribdiff.md).
 //!
 //! Honesty contract: `TABLE_DUMP_V2` is, by default, a *collector RIB
@@ -37,8 +37,14 @@ use rustbgpd_wire::mrt::decode_table_dump_v2_mp_reach_next_hop;
 
 /// Versioned identifier of the NDJSON snapshot schema (the `schema` field
 /// of the header record) that the adapters emit and `rbgp diff advertised`
-/// accepts.
-pub const SNAPSHOT_SCHEMA: &str = "rbgp-ribsnap/1";
+/// accepts. Version 2 writes extended communities in the [`crate::extcomm`]
+/// string form and also accepts raw integers.
+pub const SNAPSHOT_SCHEMA: &str = "rbgp-ribsnap/2";
+
+/// The previous schema, still accepted on input: identical to
+/// [`SNAPSHOT_SCHEMA`] except that extended communities must be raw
+/// integers.
+pub const SNAPSHOT_SCHEMA_V1: &str = "rbgp-ribsnap/1";
 
 /// Snapshot emitted.
 pub const EXIT_OK: i32 = 0;
@@ -75,7 +81,7 @@ pub struct FromMrtOpts<'a> {
 /// triple (flags, type code, value octets) in `unknown_attrs`.
 pub(crate) type UnknownWireAttr = (u8, u8, Vec<u8>);
 
-/// One decoded RIB entry, reduced to the `rbgp-ribsnap/1` route fields.
+/// One decoded RIB entry, reduced to the `rbgp-ribsnap/2` route fields.
 /// Absent attributes stay `None`/empty — never defaulted.
 #[derive(Default)]
 pub(crate) struct SnapRoute {
@@ -308,7 +314,7 @@ fn render_dump(
     out.write_all(trailer.as_bytes()).map_err(write_failed)
 }
 
-/// Render one `rbgp-ribsnap/1` route record (shared by the MRT and BMP
+/// Render one `rbgp-ribsnap/2` route record (shared by the MRT and BMP
 /// adapters). Absent attributes are omitted, never defaulted.
 pub(crate) fn route_record_json(
     peer: IpAddr,
@@ -368,7 +374,7 @@ pub(crate) fn route_record_json_with(
     if !route.extended_communities.is_empty() {
         object.insert(
             "extended_communities".into(),
-            route.extended_communities.clone().into(),
+            crate::extcomm::strings(&route.extended_communities).into(),
         );
     }
     if !route.large_communities.is_empty() {

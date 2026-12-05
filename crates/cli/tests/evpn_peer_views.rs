@@ -71,7 +71,7 @@ async fn peer_evpn_output_and_rpc_errors() {
         );
         assert_eq!(
             value["routes"][0]["extended_communities"],
-            serde_json::json!([0x0002_fde8_0000_0064_u64, u64::MAX])
+            serde_json::json!(["RT:65000:100", "0xffffffffffffffff"])
         );
         assert_eq!(value["total_count"], 2);
         assert_eq!(value["next_page_token"], "opaque-next-page");
