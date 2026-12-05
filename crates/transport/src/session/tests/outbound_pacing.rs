@@ -1356,8 +1356,8 @@ fn delivered(frames: Vec<Bytes>) -> Vec<Option<u32>> {
 
 /// Whether the pending envelope's wait resolves within ten minutes of the
 /// paused clock.
-async fn envelope_wakes(session: &PeerSession) -> bool {
-    let pending = session.pending_outbound.as_ref().unwrap();
+async fn envelope_wakes(session: &mut PeerSession) -> bool {
+    let pending = session.pending_outbound.as_mut().unwrap();
     tokio::time::timeout(
         Duration::from_secs(600),
         pending.ready(session.writer_bulk_tx.as_ref()),
@@ -2733,7 +2733,7 @@ async fn paused_writer_plateaus_at_byte_budget_and_resumes_in_order() {
 
     // Nothing wakes the envelope while the reader stays paused.
     assert!(
-        !envelope_wakes(&session).await,
+        !envelope_wakes(&mut session).await,
         "a paused writer leaves the envelope waiting"
     );
 
@@ -2741,7 +2741,7 @@ async fn paused_writer_plateaus_at_byte_budget_and_resumes_in_order() {
     let mut sink = vec![first];
     complete_all(&session, &mut frames, &completed, &mut sink);
     assert!(
-        envelope_wakes(&session).await,
+        envelope_wakes(&mut session).await,
         "a completed write wakes the waiting envelope"
     );
     for _ in 0..1_000 {
@@ -2792,12 +2792,12 @@ async fn byte_wait_wakes_exactly_when_the_next_frame_reservation_fits() {
     let needed = session.writer_bulk_admitted + reservation - BYTE_BUDGET;
     completed.send_replace(needed - 1);
     assert!(
-        !envelope_wakes(&session).await,
+        !envelope_wakes(&mut session).await,
         "one byte short of its reservation"
     );
     completed.send_replace(needed);
     assert!(
-        envelope_wakes(&session).await,
+        envelope_wakes(&mut session).await,
         "the complete-frame reservation now fits"
     );
 }
@@ -3825,4 +3825,586 @@ async fn parked_unicast_groups_resume_in_their_own_attribute_form() {
         resumed_per_form.iter().all(|&frames| frames > 0),
         "{resumed_per_form:?}"
     );
+}
+
+/// Stamp an ordinary envelope as one member-sequence delivery.
+fn clean_pacing_update(
+    session: &PeerSession,
+    routes: Vec<Route>,
+    window: &Arc<tokio::sync::Semaphore>,
+    last: bool,
+) -> OutboundRouteUpdate {
+    let mut update = pacing_update(session, routes);
+    update.clean_delivery = Some(rustbgpd_rib::CleanDelivery {
+        window: Arc::clone(window),
+        last,
+    });
+    update
+}
+
+/// Drive the cursor without blocking on a tail write. Returns true when the
+/// pending envelope reached its tail watermark wait.
+fn drive_clean_pending(session: &mut PeerSession) -> bool {
+    for _ in 0..10_000 {
+        let Some(pending) = session.pending_outbound.as_ref() else {
+            return false;
+        };
+        if pending.clean_tail_waiting() {
+            return true;
+        }
+        session.advance_pending_outbound();
+    }
+    panic!("clean cursor did not settle");
+}
+
+/// Release a tail whose completion watermark has been advanced, then finish
+/// its bounded retirement.
+fn drain_completed_tail(session: &mut PeerSession) {
+    for _ in 0..10_000 {
+        if session.pending_outbound.is_none() {
+            return;
+        }
+        session.advance_pending_outbound();
+        if session
+            .pending_outbound
+            .as_ref()
+            .is_some_and(|pending| pending.clean_tail_waiting())
+        {
+            panic!("tail watermark was not advanced before draining");
+        }
+    }
+    panic!("tail retirement did not settle");
+}
+
+/// One grant covers common, variant and private; the tail keeps it until the
+/// writer completes every admitted byte of that member sequence.
+#[tokio::test]
+async fn clean_sequence_holds_one_grant_until_the_tail_write() {
+    use tokio::sync::Semaphore;
+
+    let window = Arc::new(Semaphore::new(1));
+    let (mut session, _wire) = shared_group_member(65001).await;
+    let (mut frames, completed) = hand_writer(&mut session);
+
+    session
+        .handle_outbound_route_update(clean_pacing_update(
+            &session,
+            pacing_routes(4, true),
+            &window,
+            false,
+        ))
+        .await;
+    assert_eq!(
+        window.available_permits(),
+        0,
+        "the sequence takes the grant"
+    );
+    assert!(!drive_clean_pending(&mut session));
+    assert_eq!(
+        window.available_permits(),
+        0,
+        "the grant is retained between sequence envelopes"
+    );
+
+    session
+        .handle_outbound_route_update(clean_pacing_update(
+            &session,
+            pacing_routes(4, true),
+            &window,
+            false,
+        ))
+        .await;
+    assert_eq!(window.available_permits(), 0);
+    assert!(!drive_clean_pending(&mut session));
+    assert_eq!(window.available_permits(), 0);
+
+    session
+        .handle_outbound_route_update(clean_pacing_update(
+            &session,
+            pacing_routes(4, true),
+            &window,
+            true,
+        ))
+        .await;
+    assert!(
+        drive_clean_pending(&mut session),
+        "the last envelope records its write watermark"
+    );
+    assert_eq!(
+        window.available_permits(),
+        0,
+        "the grant follows the sequence past admission"
+    );
+
+    let admitted = session.writer_bulk_admitted;
+    let mut written = 0_u64;
+    while let Ok(frame) = frames.try_recv() {
+        written += frame.len() as u64;
+    }
+    assert_eq!(written, admitted, "every admitted byte was drained");
+    completed.send_replace(written);
+    session
+        .pending_outbound
+        .as_mut()
+        .unwrap()
+        .ready(session.writer_bulk_tx.as_ref())
+        .await;
+    drain_completed_tail(&mut session);
+    assert!(
+        session.pending_outbound.is_none(),
+        "retirement finishes after the write"
+    );
+    assert_eq!(
+        window.available_permits(),
+        1,
+        "the tail write returns the grant exactly once"
+    );
+}
+
+/// A follower waits for the producer without holding a grant, and the
+/// producer's publication still wakes it under a width of one.
+#[tokio::test]
+async fn follower_waits_without_grant_until_the_producer_publishes() {
+    use tokio::sync::Semaphore;
+
+    let window = Arc::new(Semaphore::new(1));
+    let (mut member, _wire) = shared_group_member(65001).await;
+    let (mut frames, completed) = hand_writer(&mut member);
+    let routes = Arc::new(pacing_routes(2, false));
+    let shared = Arc::new(rustbgpd_rib::SharedGroupEncode::default());
+    let mut update =
+        shared_group_envelope(&member, &shared, Ipv4Addr::new(10, 43, 0, 254), &routes);
+    update.clean_delivery = Some(rustbgpd_rib::CleanDelivery {
+        window: Arc::clone(&window),
+        last: true,
+    });
+    let profile = (*member.publish_export_profile()).clone();
+    let typed = Arc::new(super::shared_group::ProgressiveGroupEncode::test_new(
+        profile.clone(),
+        &update,
+    ));
+    assert!(
+        shared
+            .cell
+            .set(Arc::clone(&typed) as Arc<dyn std::any::Any + Send + Sync>)
+            .is_ok(),
+        "the pre-elected cell is empty"
+    );
+    let chunks = super::shared_group::encode_shared_unicast_slice(
+        &profile,
+        &mut super::export::PreparedAttrCache::default(),
+        &routes,
+        &vec![None; routes.len()],
+        &[],
+        &(0..routes.len()).collect::<Vec<_>>(),
+    )
+    .expect("control inventory encodes");
+
+    member.handle_outbound_route_update(update).await;
+    assert!(member.pending_outbound.is_some());
+    assert!(frames.try_recv().is_err(), "no bytes before publication");
+    assert_eq!(
+        window.available_permits(),
+        1,
+        "a follower waiting on the producer holds no grant"
+    );
+
+    typed.test_publish(chunks);
+    typed.test_finish(super::shared_group::StreamTerminal::Complete);
+    member
+        .pending_outbound
+        .as_mut()
+        .unwrap()
+        .ready(member.writer_bulk_tx.as_ref())
+        .await;
+    member.advance_pending_outbound();
+    let first_frame = frames.try_recv().expect("the published chunk is admitted");
+    assert_eq!(
+        window.available_permits(),
+        0,
+        "the admitted sequence holds the grant for its tail write"
+    );
+
+    let admitted = member.writer_bulk_admitted;
+    let mut written = first_frame.len() as u64;
+    while let Ok(frame) = frames.try_recv() {
+        written += frame.len() as u64;
+    }
+    assert_eq!(written, admitted);
+    completed.send_replace(written);
+    member
+        .pending_outbound
+        .as_mut()
+        .unwrap()
+        .ready(member.writer_bulk_tx.as_ref())
+        .await;
+    drain_completed_tail(&mut member);
+    assert_eq!(window.available_permits(), 1);
+}
+
+/// A stalled writer releases the active slot, another member progresses, and
+/// the stalled member rejoins on its own writer's progress.
+#[tokio::test]
+async fn blocked_clean_writer_hands_the_grant_to_a_progressing_member() {
+    use tokio::sync::Semaphore;
+
+    let window = Arc::new(Semaphore::new(1));
+    let (mut first, _wire) = shared_group_member(65001).await;
+    let (mut first_frames, first_completed) = hand_writer_with(&mut first, 1);
+    let (mut second, _wire) = shared_group_member(65001).await;
+    let (mut second_frames, _second_completed) = hand_writer_with(&mut second, 1);
+
+    first
+        .handle_outbound_route_update(clean_pacing_update(
+            &first,
+            pacing_routes(3, true),
+            &window,
+            false,
+        ))
+        .await;
+    let stalled_frame = first_frames.try_recv().expect("first admits one frame");
+    assert_eq!(
+        window.available_permits(),
+        1,
+        "a writer-stalled cursor does not park holding the grant"
+    );
+
+    second
+        .handle_outbound_route_update(clean_pacing_update(
+            &second,
+            pacing_routes(3, true),
+            &window,
+            false,
+        ))
+        .await;
+    assert!(
+        second_frames.try_recv().is_ok(),
+        "the second member progresses past the stalled writer"
+    );
+
+    first_completed.send_replace(stalled_frame.len() as u64);
+    first
+        .pending_outbound
+        .as_mut()
+        .unwrap()
+        .ready(first.writer_bulk_tx.as_ref())
+        .await;
+    first.advance_pending_outbound();
+    assert!(
+        first_frames.try_recv().is_ok(),
+        "the stalled member reacquires and resumes"
+    );
+}
+
+/// Flap, a tail whose write is still outstanding, and an administrative reset
+/// all return the sequence grant.
+#[tokio::test]
+async fn clean_grants_return_on_flap_and_tail_disconnect() {
+    use tokio::sync::Semaphore;
+
+    let window = Arc::new(Semaphore::new(2));
+    let (mut between, _wire) = shared_group_member(65001).await;
+    let (_between_frames, _between_completed) = hand_writer(&mut between);
+    between
+        .handle_outbound_route_update(clean_pacing_update(
+            &between,
+            pacing_routes(2, true),
+            &window,
+            false,
+        ))
+        .await;
+    assert!(!drive_clean_pending(&mut between));
+    assert_eq!(
+        window.available_permits(),
+        1,
+        "a completed non-tail envelope keeps the sequence grant"
+    );
+    between.handle_tcp_disconnect();
+    assert!(between.pending_outbound.is_none());
+    assert_eq!(
+        window.available_permits(),
+        2,
+        "a flap returns the between-envelope grant"
+    );
+
+    let (mut reset, _wire) = shared_group_member(65001).await;
+    establish_test_session(&mut reset, 65002).await;
+    let (_reset_frames, _reset_completed) = hand_writer(&mut reset);
+    reset
+        .handle_outbound_route_update(clean_pacing_update(
+            &reset,
+            pacing_routes(2, true),
+            &window,
+            false,
+        ))
+        .await;
+    assert!(!drive_clean_pending(&mut reset));
+    assert_eq!(window.available_permits(), 1);
+    // `AdministrativeReset` keeps the actor alive for its reconnect path;
+    // the FSM's CloseTcpConnection action performs the actual teardown.
+    let control = reset
+        .handle_command(PeerCommand::AdministrativeReset { reason: None })
+        .await;
+    assert_eq!(control, std::ops::ControlFlow::Continue(()));
+    assert!(reset.pending_outbound.is_none());
+    assert!(
+        reset.writer_bulk_tx.is_none(),
+        "the administrative reset closed the connection"
+    );
+    assert_ne!(reset.fsm.state(), SessionState::Established);
+    assert_eq!(
+        window.available_permits(),
+        2,
+        "an administrative reset returns the sequence grant"
+    );
+
+    let (mut tail, _wire) = shared_group_member(65001).await;
+    let (_tail_frames, _tail_completed) = hand_writer(&mut tail);
+    tail.handle_outbound_route_update(clean_pacing_update(
+        &tail,
+        pacing_routes(2, true),
+        &window,
+        true,
+    ))
+    .await;
+    assert!(
+        drive_clean_pending(&mut tail),
+        "the tail waits on its outstanding write"
+    );
+    assert_eq!(window.available_permits(), 1);
+    tail.handle_tcp_disconnect();
+    assert_eq!(
+        window.available_permits(),
+        2,
+        "disconnection while only the tail write is outstanding returns the grant"
+    );
+}
+
+/// Commands are served while a clean envelope waits for its grant and while
+/// its tail waits for the writer.
+#[tokio::test]
+async fn commands_are_served_while_clean_admission_waits() {
+    use tokio::sync::Semaphore;
+
+    let window = Arc::new(Semaphore::new(1));
+    let (mut session, commands, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    session.timers.hold = None;
+    let (mut frames, completed) = hand_writer(&mut session);
+    let held = Arc::clone(&window).acquire_owned().await.unwrap();
+    let update = clean_pacing_update(&session, pacing_routes(2, true), &window, true);
+    session.outbound_tx.try_send(update).unwrap();
+    let actor = tokio::spawn(async move { session.run().await });
+
+    let (reply, response) = oneshot::channel();
+    commands
+        .send(PeerCommand::QueryState { reply })
+        .await
+        .unwrap();
+    let state = tokio::time::timeout(Duration::from_secs(1), response)
+        .await
+        .expect("command served while the grant is unavailable")
+        .unwrap();
+    assert_eq!(state.fsm_state, SessionState::Established);
+    assert!(frames.try_recv().is_err(), "no admission before the grant");
+
+    drop(held);
+    let first_frame = loop {
+        if let Ok(frame) = frames.try_recv() {
+            break frame;
+        }
+        tokio::task::yield_now().await;
+    };
+    let (reply, response) = oneshot::channel();
+    commands
+        .send(PeerCommand::QueryState { reply })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), response)
+        .await
+        .expect("command served while the tail write is outstanding")
+        .unwrap();
+
+    let mut written = first_frame.len() as u64;
+    let mut idle = 0_u32;
+    loop {
+        match frames.try_recv() {
+            Ok(frame) => {
+                written += frame.len() as u64;
+                idle = 0;
+            }
+            Err(_) => {
+                idle += 1;
+                if idle > 100 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+    completed.send_replace(written);
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    commands.send(PeerCommand::Shutdown).await.unwrap();
+    actor.await.unwrap().unwrap();
+}
+
+/// An all-filtered clean tail opens no frames of its own; its completion
+/// target is the prior admitted watermark, so it returns immediately when
+/// nothing is outstanding.
+#[tokio::test]
+async fn empty_clean_tail_releases_on_the_prior_watermark() {
+    use tokio::sync::Semaphore;
+
+    let window = Arc::new(Semaphore::new(1));
+    let (mut session, _wire) = shared_group_member(65001).await;
+    let (mut frames, _completed) = hand_writer(&mut session);
+    let update = OutboundRouteUpdate {
+        exact_export_snapshot: Some(session.publish_export_profile()),
+        clean_delivery: Some(rustbgpd_rib::CleanDelivery {
+            window: Arc::clone(&window),
+            last: true,
+        }),
+        ..OutboundRouteUpdate::default()
+    };
+    session.handle_outbound_route_update(update).await;
+    assert_eq!(window.available_permits(), 0);
+    assert!(
+        session
+            .pending_outbound
+            .as_ref()
+            .unwrap()
+            .clean_tail_waiting()
+    );
+    assert!(frames.try_recv().is_err(), "no frame for an empty tail");
+    session
+        .pending_outbound
+        .as_mut()
+        .unwrap()
+        .ready(session.writer_bulk_tx.as_ref())
+        .await;
+    drain_completed_tail(&mut session);
+    assert!(session.pending_outbound.is_none());
+    assert_eq!(window.available_permits(), 1);
+}
+
+/// A tail whose final admitted frame filled the writer returns the slot at
+/// once, keeping its cursor and watermark: another member starts while the
+/// tail write is still outstanding, and the tail never reacquires.
+#[tokio::test]
+async fn blocked_tail_hands_the_grant_to_a_waiter_before_its_write() {
+    use tokio::sync::Semaphore;
+
+    let window = Arc::new(Semaphore::new(1));
+    let (mut tail, _wire) = shared_group_member(65001).await;
+    let (mut tail_frames, tail_completed) = hand_writer_with(&mut tail, 1);
+    let routes = Arc::new(pacing_routes(1, false));
+    let shared = Arc::new(rustbgpd_rib::SharedGroupEncode::default());
+    let mut update = shared_group_envelope(&tail, &shared, Ipv4Addr::new(10, 43, 0, 254), &routes);
+    update.clean_delivery = Some(rustbgpd_rib::CleanDelivery {
+        window: Arc::clone(&window),
+        last: true,
+    });
+    tail.handle_outbound_route_update(update).await;
+    let tail_frame = tail_frames
+        .try_recv()
+        .expect("the tail's only chunk is admitted");
+    assert!(tail.pending_outbound.as_ref().unwrap().clean_tail_waiting());
+    assert_eq!(
+        window.available_permits(),
+        1,
+        "a writer-filled tail returns its grant before the write"
+    );
+
+    let (mut waiter, _wire) = shared_group_member(65001).await;
+    let (mut waiter_frames, _waiter_completed) = hand_writer_with(&mut waiter, 16);
+    waiter
+        .handle_outbound_route_update(clean_pacing_update(
+            &waiter,
+            pacing_routes(1, true),
+            &window,
+            false,
+        ))
+        .await;
+    assert!(
+        waiter_frames.try_recv().is_ok(),
+        "a waiter starts while the blocked tail's write is outstanding"
+    );
+    assert_eq!(window.available_permits(), 0, "the waiter owns the grant");
+
+    tail_completed.send_replace(tail_frame.len() as u64);
+    tail.pending_outbound
+        .as_mut()
+        .unwrap()
+        .ready(tail.writer_bulk_tx.as_ref())
+        .await;
+    drain_completed_tail(&mut tail);
+    assert!(tail.pending_outbound.is_none());
+    assert_eq!(
+        window.available_permits(),
+        0,
+        "the delivered tail never reacquires the grant"
+    );
+}
+
+/// A real elected producer publishes its whole stream while the window is
+/// fully held; publication never waits on a consumer grant, and the member
+/// streams once a permit returns.
+#[tokio::test]
+async fn elected_producer_publishes_with_the_whole_window_held() {
+    use tokio::sync::Semaphore;
+
+    let window = Arc::new(Semaphore::new(1));
+    let held = Arc::clone(&window).acquire_owned().await.unwrap();
+    let (mut producer, _wire) = shared_group_member(65001).await;
+    let (mut frames, completed) = hand_writer(&mut producer);
+    let routes = Arc::new(pacing_routes(2, false));
+    let shared = Arc::new(rustbgpd_rib::SharedGroupEncode::default());
+    let mut update =
+        shared_group_envelope(&producer, &shared, Ipv4Addr::new(10, 43, 0, 254), &routes);
+    update.clean_delivery = Some(rustbgpd_rib::CleanDelivery {
+        window: Arc::clone(&window),
+        last: true,
+    });
+    producer.handle_outbound_route_update(update).await;
+    assert!(
+        shared.cell.get().is_some(),
+        "the first stamped envelope elects and publishes"
+    );
+    assert!(
+        frames.try_recv().is_err(),
+        "no bytes without a consumer grant"
+    );
+    assert_eq!(window.available_permits(), 0);
+
+    drop(held);
+    producer
+        .pending_outbound
+        .as_mut()
+        .unwrap()
+        .ready(producer.writer_bulk_tx.as_ref())
+        .await;
+    producer.advance_pending_outbound();
+    let first_frame = frames
+        .try_recv()
+        .expect("the published chunk is admitted after the grant returns");
+
+    let admitted = producer.writer_bulk_admitted;
+    let mut written = first_frame.len() as u64;
+    while let Ok(frame) = frames.try_recv() {
+        written += frame.len() as u64;
+    }
+    assert_eq!(written, admitted);
+    completed.send_replace(written);
+    producer
+        .pending_outbound
+        .as_mut()
+        .unwrap()
+        .ready(producer.writer_bulk_tx.as_ref())
+        .await;
+    drain_completed_tail(&mut producer);
+    assert_eq!(window.available_permits(), 1);
 }

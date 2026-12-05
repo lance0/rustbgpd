@@ -1318,6 +1318,7 @@ fn empty_outbound_update() -> OutboundRouteUpdate {
         labeled_withdraw: vec![],
         rtc_withdraw: vec![],
         request_refresh_all_negotiated: false,
+        clean_delivery: None,
         shared_group_encode: None,
     }
 }

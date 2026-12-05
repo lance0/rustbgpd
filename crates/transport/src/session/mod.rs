@@ -286,6 +286,10 @@ pub(crate) struct PeerSession {
     writer_bytes: Option<Arc<writer::WriterBytes>>,
     pending_replay: Option<replay::PendingReplay>,
     pending_outbound: Option<outbound::PendingOutbound>,
+    /// Clean-transition sequence grant held between its envelopes. The
+    /// envelope cursor owns it while running; the session owns it between
+    /// envelopes. `OwnedSemaphorePermit::semaphore()` identifies its window.
+    clean_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     outbound_admission_timer: Option<Pin<Box<Sleep>>>,
     /// The writer's completion watermark while the admission deadline runs;
     /// each completed write re-arms the deadline.
@@ -2557,6 +2561,7 @@ impl PeerSession {
             writer_bulk_admitted: 0,
             pending_replay: None,
             pending_outbound: None,
+            clean_permit: None,
             outbound_admission_timer: None,
             admission_progress: None,
             replay_eor_suppressed: false,
@@ -3411,7 +3416,7 @@ impl PeerSession {
                 () = inbound::ingest_budget_resumed(ingest_budget.as_deref()), if ingest_gated => {}
 
                 () = async {
-                    match pending_outbound.as_ref() {
+                    match pending_outbound.as_mut() {
                         Some(pending) => pending.ready(writer_bulk_tx.as_ref()).await,
                         None => std::future::pending().await,
                     }

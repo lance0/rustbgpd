@@ -778,6 +778,9 @@ pub struct RibManager {
     /// coalesced family-scoped recovery intent for those limits (ADR-0113).
     outbound_limit_control: outbound_prefix_limits::OutboundLimitControl,
     outbound_peers: HashMap<PeerId, mpsc::Sender<OutboundRouteUpdate>>,
+    /// Shared consumer window, not a RIB admission gate. A later clean
+    /// generation uses the same capacity while earlier writers are draining.
+    clean_delivery_window: Arc<tokio::sync::Semaphore>,
     /// The `peer` label and per-commit metric children of every registered
     /// outbound peer, bound at registration and dropped with it
     /// ([`Self::peer_series`]).
@@ -3320,6 +3323,9 @@ impl RibManager {
             outbound_prefix_limits: HashMap::new(),
             outbound_limit_control: outbound_prefix_limits::OutboundLimitControl::default(),
             outbound_peers: HashMap::new(),
+            clean_delivery_window: Arc::new(tokio::sync::Semaphore::new(
+                POLICY_TRANSITION_MEMBER_SLICE,
+            )),
             peer_metric_series: HashMap::new(),
             outbound_credit: HashMap::new(),
             // A test-only override; production sizes the credit itself.

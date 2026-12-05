@@ -315,6 +315,17 @@ impl ProgressiveGroupEncode {
         }
     }
 
+    /// Whether a consumer at `next` has a chunk or a terminal to act on now.
+    /// The synchronous half of [`Self::ready`], used to decide whether a
+    /// member would park on the producer before taking a grant.
+    pub(super) fn published_from(&self, next: usize) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.chunks.len() > next || state.terminal.is_some()
+    }
+
     #[cfg(test)]
     pub(super) fn test_new(profile: SessionExportProfile, update: &OutboundRouteUpdate) -> Self {
         Self::new(profile, update)
@@ -930,7 +941,12 @@ impl PeerSession {
         // here: every earlier phase must precede announcements. It streams
         // from chunk 0 once the ordinary cursor has admitted those phases.
         // Requests remain excluded by shared_encode_eligible.
-        let mut own_send_healthy = update.shared_withdraw.is_empty()
+        // A stamped clean-transition producer publishes here, before it can
+        // hold a grant, so it must not enqueue its own copy outside the
+        // consumer window: its frames go through the ordinary cursor after
+        // the grant like every follower's.
+        let mut own_send_healthy = update.clean_delivery.is_none()
+            && update.shared_withdraw.is_empty()
             && update.withdraw.is_empty()
             && update.vpn_withdraw.is_empty()
             && update.evpn_withdraw.is_empty()
