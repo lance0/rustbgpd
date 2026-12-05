@@ -1,0 +1,30 @@
+# Originator or observer client of rr-vjunos-bmp-trial.clab.yml. Both
+# reflectors are configured identically; IPv6 unicast rides the IPv4 sessions.
+# The observer installs no forwarding routes and advertises no routes. The
+# driver appends an import policy to the originators that rejects every route
+# from the reflectors, so each keeps advertising its own candidates.
+[global.config]
+as = 65001
+router-id = "PEER_ID"
+
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "INCUMBENT_ADDR"
+peer-as = 65001
+[[neighbors.afi-safis]]
+[neighbors.afi-safis.config]
+afi-safi-name = "ipv4-unicast"
+[[neighbors.afi-safis]]
+[neighbors.afi-safis.config]
+afi-safi-name = "ipv6-unicast"
+
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "MAIN_ADDR"
+peer-as = 65001
+[[neighbors.afi-safis]]
+[neighbors.afi-safis.config]
+afi-safi-name = "ipv4-unicast"
+[[neighbors.afi-safis]]
+[neighbors.afi-safis.config]
+afi-safi-name = "ipv6-unicast"

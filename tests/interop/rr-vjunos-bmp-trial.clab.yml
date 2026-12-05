@@ -1,0 +1,96 @@
+# vJunos-router incumbent RR versus rustbgpd main: a local, operator-run
+# shadow trial, never in CI. See scripts/rr-vjunos-bmp-trial.md. The vJunos
+# image is not redistributed: build it locally with vrnetlab and supply its
+# tag as VJUNOS_IMAGE (AMD hosts need the boot-check edit described there).
+# RR_MAIN_IMAGE_ALIAS is an owned alias of a dev image built from this
+# checkout. scripts/test-rr-vjunos-bmp-trial.sh deploys and destroys the lab.
+#
+# Every BGP session and both BMP streams use the 10.97.0.0/24 data bridge, so
+# vJunos runs BGP on ge-0/0/0 (containerlab eth1), not on fxp0 management.
+# Both RRs see the same originator and observer addresses. Host numbers
+# repeat in 2001:db8:97::/64 for the IPv6 next hops.
+#   incumbent  10.97.0.10   main      10.97.0.11
+#   originator 10.97.0.20   originator2 10.97.0.21
+#   observer   10.97.0.30   bmpsink   10.97.0.40
+name: rr-vjunos-bmp-trial
+
+topology:
+  nodes:
+    switch:
+      kind: linux
+      image: ${RR_MAIN_IMAGE_ALIAS}
+      cmd: sleep infinity
+      exec:
+        - ip link add br0 type bridge mcast_snooping 0
+        - ip link set eth1 master br0
+        - ip link set eth2 master br0
+        - ip link set eth3 master br0
+        - ip link set eth4 master br0
+        - ip link set eth5 master br0
+        - ip link set eth6 master br0
+        - ip link set eth1 up
+        - ip link set eth2 up
+        - ip link set eth3 up
+        - ip link set eth4 up
+        - ip link set eth5 up
+        - ip link set eth6 up
+        - ip link set br0 up
+    incumbent:
+      kind: juniper_vjunosrouter
+      image: ${VJUNOS_IMAGE}
+      startup-config: ./configs/vjunos-rr-bmp.conf
+    main:
+      kind: linux
+      image: ${RR_MAIN_IMAGE_ALIAS}
+      cmd: sleep infinity
+      binds:
+        - ../fixtures/grpc-test-only-operator.token:/run/rustbgpd-fixture/grpc-test-only-operator.token:ro
+      exec:
+        # A checkout leaves the fixture world-readable and runner-owned;
+        # install a root-owned 0600 copy where the config names it.
+        - install -D -m 600 /run/rustbgpd-fixture/grpc-test-only-operator.token /run/rustbgpd/grpc-test-only-operator.token
+        - ip addr add 10.97.0.11/24 dev eth1
+        - ip addr add 2001:db8:97::11/64 dev eth1
+        - ip link set eth1 up
+    originator:
+      kind: linux
+      image: gobgp:v4.10.0-m76
+      cmd: sleep infinity
+      exec:
+        - ip addr add 10.97.0.20/24 dev eth1
+        - ip addr add 2001:db8:97::20/64 dev eth1
+        - ip link set eth1 up
+    originator2:
+      kind: linux
+      image: gobgp:v4.10.0-m76
+      cmd: sleep infinity
+      exec:
+        - ip addr add 10.97.0.21/24 dev eth1
+        - ip addr add 2001:db8:97::21/64 dev eth1
+        - ip link set eth1 up
+    observer:
+      kind: linux
+      image: gobgp:v4.10.0-m76
+      cmd: sleep infinity
+      exec:
+        - ip addr add 10.97.0.30/24 dev eth1
+        - ip addr add 2001:db8:97::30/64 dev eth1
+        - ip link set eth1 up
+    bmpsink:
+      kind: linux
+      image: bmpsink:m81
+      cmd: sleep infinity
+      binds:
+        - ./scripts/bmp-raw-sink.py:/usr/local/bin/bmp-raw-sink.py:ro
+      exec:
+        - ip addr add 10.97.0.40/24 dev eth1
+        - ip link set eth1 up
+
+  links:
+    # incumbent eth1 is ge-0/0/0 inside the vJunos VM.
+    - endpoints: ["switch:eth1", "incumbent:eth1"]
+    - endpoints: ["switch:eth2", "main:eth1"]
+    - endpoints: ["switch:eth3", "originator:eth1"]
+    - endpoints: ["switch:eth4", "observer:eth1"]
+    - endpoints: ["switch:eth5", "bmpsink:eth1"]
+    - endpoints: ["switch:eth6", "originator2:eth1"]
