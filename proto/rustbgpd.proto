@@ -4773,8 +4773,8 @@ message AddGuardedFlowSpecRequest {
   // Required: a window issued to this owner.
   MutationWindow window = 3;
   // Required, nonzero. Never reuse an admission revision for a different
-  // admission of the same key. Read back as FlowSpecRoute.admission_revision
-  // and LeasedKey.admission_revision.
+  // admission of the same key. Read back as
+  // FlowSpecRouteEntry.admission_revision and LeasedKey.admission_revision.
   uint64 admission_revision = 4;
 }
 
