@@ -2720,8 +2720,9 @@ VPN and labeled-unicast `extended_communities` strings and the RTC
 [Extended communities in JSON](../../crates/cli/README.md#extended-communities-in-json):
 `RT:`/`RO:` text only for the encoding a policy `set` of that text produces,
 otherwise `0x` plus 16 hex digits, so each string parses back to the original
-value. An RTC `route_target` string is accepted unchanged by
-`route_target_filter`.
+value. For a full `/96` membership, `route_target_filter` accepts the RTC
+`route_target` string unchanged. A partial membership's string carries its
+covered bits with the rest zero, and the full-target filter never selects it.
 
 BGP-LS accepts `ADDRESS_FAMILY_UNSPECIFIED` (0), `ADDRESS_FAMILY_BGP_LS` (6)
 or `ADDRESS_FAMILY_BGP_LS_VPN` (7), and an optional raw `nlri_type_filter`
