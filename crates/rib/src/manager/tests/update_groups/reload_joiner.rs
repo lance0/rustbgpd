@@ -67,10 +67,14 @@ enum Event {
     SourceDeparts,
     /// New VRP and ASPA tables.
     Validation,
+    /// The private member goes down. Its departure withdraws its route and
+    /// frees its private table in pages.
+    PrivateDeparts,
 }
 use Event::{
-    Burst, JoinerDeleted, JoinerFallsBack, JoinerReplaced, LimitChange, MarkerWithheld, Quiet,
-    ReadyReconciles, ReadyReplaced, ReplayEnds, ReplyClosed, Routes, SourceDeparts, Validation,
+    Burst, JoinerDeleted, JoinerFallsBack, JoinerReplaced, LimitChange, MarkerWithheld,
+    PrivateDeparts, Quiet, ReadyReconciles, ReadyReplaced, ReplayEnds, ReplyClosed, Routes,
+    SourceDeparts, Validation,
 };
 
 /// How a joiner waits, other than for its held replay page.
@@ -101,6 +105,8 @@ struct Turn {
     /// Whole-table resyncs and synchronously built rows so far.
     work: [usize; 2],
     limited: usize,
+    /// A departure job is live.
+    departing: bool,
 }
 
 thread_local! {
@@ -109,6 +115,8 @@ thread_local! {
     /// Whole-table resyncs and synchronously built rows in the turn that
     /// ended the first accepted build.
     static COMMIT: std::cell::Cell<Option<[usize; 2]>> = const { std::cell::Cell::new(None) };
+    /// A message waited behind a live departure job before any build.
+    static BEHIND_DEPARTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn watch(manager: &RibManager) {
@@ -128,7 +136,11 @@ fn watch(manager: &RibManager) {
         row: (peers.contains(&joiner(0))).then(|| manager.neighbor_rib_snapshot(joiner(0))),
         work: [manager.adj_rib_out_commit_stats.resync_builds, work()[1]],
         limited: manager.outbound_prefix_limits.len(),
+        departing: manager.source_departure.is_some(),
     };
+    if turn.departing && turn.backlog[0] > 0 && !turn.accepted {
+        BEHIND_DEPARTURE.set(true);
+    }
     TURNS.with_borrow_mut(|[latest, first, last]| {
         if let Some(previous) = latest.as_ref().filter(|t| t.accepted && !turn.accepted)
             && COMMIT.get().is_none()
@@ -183,6 +195,8 @@ struct Table {
     rows: u32,
     policies: [PolicyChain; 2],
     tagged: u32,
+    /// The last rows, which carry `LOCAL_PREF` 50 and which both policies deny.
+    denied: u32,
 }
 
 impl Table {
@@ -192,6 +206,30 @@ impl Table {
             rows,
             policies,
             tagged: rows,
+            denied: 0,
+        }
+    }
+
+    /// Both policies deny the last `denied` rows and tag every other one. The
+    /// denials are stable across the reload.
+    fn denials(rows: u32, denied: u32) -> Self {
+        let policies = [OLD, NEW].map(|tag| {
+            let mut deny = deny_statement(row(0));
+            deny.prefix = None;
+            deny.match_local_pref_le = Some(50);
+            let permit = community_chain(tag).policies.remove(0).policy.entries;
+            let entries = [vec![deny], permit].concat();
+            let default_action = PolicyAction::Deny;
+            PolicyChain::new(vec![Policy {
+                entries,
+                default_action,
+            }])
+        });
+        Self {
+            rows,
+            policies,
+            tagged: rows,
+            denied,
         }
     }
 
@@ -212,7 +250,12 @@ impl Table {
             rows,
             policies,
             tagged: 1,
+            denied: 0,
         }
+    }
+
+    fn is_denied(&self, index: u32) -> bool {
+        index >= self.rows - self.denied
     }
 
     /// What a member holds under the policy that adds `tag`.
@@ -220,7 +263,7 @@ impl Table {
         let source = peer_v4(OVERLAP_SOURCE);
         let tags = |i| if i < self.tagged { vec![tag] } else { vec![] };
         (0..self.rows)
-            .filter(|&i| rs.is_none() || i != 1)
+            .filter(|&i| (rs.is_none() || i != 1) && !self.is_denied(i))
             .map(|i| (Prefix::V4(row(i)), (source, 0, source.addr(), 100, tags(i))))
             .collect()
     }
@@ -238,6 +281,8 @@ struct Feed {
     held: Option<OutboundRouteUpdate>,
     /// This member's writer is full and reads nothing.
     full: bool,
+    /// Every prefix ever announced to this member.
+    seen: BTreeSet<Prefix>,
 }
 
 impl Feed {
@@ -250,6 +295,7 @@ impl Feed {
             at_marker: Wire::new(),
             held: None,
             full: false,
+            seen: BTreeSet::new(),
         }
     }
 
@@ -264,6 +310,7 @@ impl Feed {
                 let tags = r.communities().to_vec();
                 let value = (r.peer, r.path_id, r.next_hop, r.local_pref(), tags);
                 self.wire.insert(r.prefix, value);
+                self.seen.insert(r.prefix);
                 self.sent[0] += 1;
             }
         }
@@ -296,7 +343,8 @@ fn fleet(table: &Table, n: usize, rs: Option<u32>) -> (RibManager, Vec<Feed>) {
     for first in (0..table.rows).step_by(1024) {
         let page = first..table.rows.min(first + 1024);
         let page = page.map(|index| {
-            let mut route = make_route_with_lp(row(index), OVERLAP_SOURCE, 100);
+            let lp = if table.is_denied(index) { 50 } else { 100 };
+            let mut route = make_route_with_lp(row(index), OVERLAP_SOURCE, lp);
             if rs.is_some() && index == 1 {
                 let mut attributes: Vec<_> = route.attributes.iter().cloned().collect();
                 attributes.push(PathAttribute::Communities(vec![SUPPRESS_MEMBERS]));
@@ -348,6 +396,18 @@ fn session(peer: PeerId, id: u64, policy: &PolicyChain, rs: Option<u32>) -> (Vec
         );
     }
     (messages, Feed::new(peer, rx))
+}
+
+/// An ungrouped member with a peer-specific policy.
+fn private() -> PeerId {
+    peer_v4(Ipv4Addr::new(10, 42, 2, 1))
+}
+
+fn private_down() -> RibUpdate {
+    RibUpdate::PeerDown {
+        peer: private(),
+        session_id: 0,
+    }
 }
 
 fn joiner(n: usize) -> PeerId {
@@ -630,6 +690,7 @@ impl Run {
                     session_id: 0,
                 });
             }
+            PrivateDeparts => self.send(private_down()),
             Validation => {
                 let table = Arc::new(rustbgpd_rpki::VrpTable::new(vec![]));
                 let (delta, admission) = (None, None);
@@ -690,6 +751,10 @@ impl Run {
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent dimension of one case"
+)]
 struct Case {
     ready: usize,
     /// The joiners' places among the targets. Without one, the peer manager
@@ -705,6 +770,9 @@ struct Case {
     joiner: Joiner,
     /// RS control, with one row suppressed toward every member.
     rs: Option<u32>,
+    /// The private member goes down before the commands, and its departure
+    /// job is still freeing its private table when they arrive.
+    depart_first: bool,
     /// The batch is itself a rollback's, to a policy no group holds.
     restore: bool,
     /// Roll back after the batch replies and before its handed-back members'
@@ -722,6 +790,7 @@ fn case(ready: usize, joiners: &'static [usize], event: Event) -> Case {
         rewind: false,
         joiner: Joiner::Parked,
         rs: None,
+        depart_first: false,
         restore: false,
         rollback: event == ReplyClosed,
     }
@@ -745,6 +814,14 @@ struct Outcome {
     commit: Option<[usize; 2]>,
     /// Limited members at the build's last turn, and at the end.
     limited: [usize; 2],
+    /// A command waited behind a live departure job, and whether one was
+    /// still live when the build was accepted.
+    behind_departure: bool,
+    departing_at_entry: Option<bool>,
+    /// Pages of a departure's private tables.
+    private_pages: u64,
+    /// Each target's export-denial history entries at the end.
+    denials: Vec<usize>,
     /// Members handed back, and members moved on the shared delta.
     deferred: Vec<PeerId>,
     shared: usize,
@@ -763,6 +840,7 @@ async fn run(case: Case) -> Outcome {
         rewind,
         joiner: _,
         rs,
+        depart_first,
         restore,
         rollback,
     } = case;
@@ -772,6 +850,30 @@ async fn run(case: Case) -> Outcome {
     if event == MarkerWithheld {
         manager = manager.with_eor_grace(grace(&[joiner(0)]));
     }
+    // An ungrouped member that holds the whole table in its private
+    // Adj-RIB-Out and announces one route of its own, which its departure
+    // withdraws.
+    let departs = event == PrivateDeparts || depart_first;
+    let private_feed = departs.then(|| {
+        let (up, mut feed) = session(private(), 0, &peer_context_chain(), None);
+        for message in up {
+            manager.handle_update(message);
+        }
+        for _ in 0..1024 {
+            manager.advance_pending_initial_registration();
+            feed.read();
+        }
+        let IpAddr::V4(addr) = private().addr() else {
+            unreachable!()
+        };
+        let route = make_route_with_lp(row(table.rows + 1), addr, 100);
+        manager.handle_update(test_routes_received(private(), vec![route]));
+        while manager.process_next_route_chunk() {}
+        feeds.iter_mut().for_each(Feed::read);
+        feed
+    });
+    // An ungrouped member's registration is not paced.
+    let registered = metrics(&manager.metrics);
     // A joiner whose replay ends during the build starts near its end.
     let near = if matches!(event, ReplayEnds | MarkerWithheld) {
         table.rows as usize / 4 * 3
@@ -826,14 +928,33 @@ async fn run(case: Case) -> Outcome {
     let mut invalid = Vec::new();
     let mut check = |name, ok: bool| invalid.extend((!ok).then_some(name));
     let grouped = |&peer: &PeerId| manager.grouped_member_of(peer) == source;
-    let idle = manager.dirty_peers.is_empty() && metrics(&registry).is_empty();
+    let idle = manager.dirty_peers.is_empty() && metrics(&registry) == registered;
     check(
         "setup",
         source.is_some() && targets.iter().all(grouped) && idle,
     );
+    if departs {
+        let held = manager
+            .adj_ribs_out
+            .get(&private())
+            .map_or(0, AdjRibOut::len);
+        let own = Prefix::V4(row(table.rows + 1));
+        // A joiner's held replay has not reached it.
+        let sent = |feed: &&Feed| feed.wire.contains_key(&own);
+        let mut ready = feeds
+            .iter()
+            .filter(|feed| !(0..joiners.len()).any(|n| joiner(n) == feed.peer));
+        check(
+            "private member",
+            manager.grouped_member_of(private()).is_none()
+                && held >= table.rows as usize
+                && ready.all(|feed| sent(&feed)),
+        );
+    }
 
     TURNS.take();
     COMMIT.take();
+    BEHIND_DEPARTURE.take();
     manager.actor_turn_check = Some(watch);
     let (summaries, summary_rx) = mpsc::channel(1);
     manager = manager.with_summary_queries(summary_rx);
@@ -848,6 +969,9 @@ async fn run(case: Case) -> Outcome {
         targets,
         limits: Vec::new(),
     };
+    if depart_first {
+        run.send(private_down());
+    }
     // A rollback's batch has no clean transition before it.
     if restore || (joiners.is_empty() && reconciling.is_none()) {
         run.accept_policy(new);
@@ -891,6 +1015,7 @@ async fn run(case: Case) -> Outcome {
                 | ReplyClosed
                 | LimitChange
                 | SourceDeparts
+                | PrivateDeparts
                 | Validation
         ) {
             queued = run.tx.max_capacity() - run.tx.capacity();
@@ -951,6 +1076,7 @@ async fn run(case: Case) -> Outcome {
     let reload = reload.filter(|k| k.contains("reload_build")).collect();
     let deferred = reply.clone().unwrap_or_default();
     let [handled, entry, last] = TURNS.with_borrow(Clone::clone);
+    let departing_at_entry = entry.as_ref().map(|turn| turn.departing);
     let before_commit = last.clone().or(handled.clone()).unwrap_or_default();
     let handled = entry.clone().or(handled).unwrap_or_default();
     let replaying = joined.iter().all(|t| handled.replaying.contains(t));
@@ -1048,7 +1174,7 @@ async fn run(case: Case) -> Outcome {
         // The marker follows every route of the initial table.
         let initial = feed.at_marker.keys().eq(wire.keys());
         // The departure's withdrawals can follow the marker.
-        let departed = event == SourceDeparts;
+        let departed = matches!(event, SourceDeparts | PrivateDeparts);
         check(
             "End-of-RIB order",
             markers(peer) == 0 || initial || departed,
@@ -1064,7 +1190,26 @@ async fn run(case: Case) -> Outcome {
         if event == MarkerWithheld && joined.contains(&peer) {
             check("End-of-RIB after the delta", feed.at_marker == wire);
         }
+        let denied = (0..table.rows).filter(|&i| table.is_denied(i));
+        let mut denied = denied.map(|i| Prefix::V4(row(i)));
+        check(
+            "denied rows never sent",
+            !denied.any(|p| feed.seen.contains(&p)),
+        );
     }
+    drop(private_feed);
+    let denials = run.feeds.iter().map(|feed| {
+        let history = manager.policy_filtered_routes.get(&feed.peer);
+        let buckets = history.into_iter().flat_map(BTreeMap::values);
+        buckets.map(|bucket| bucket.iter().count()).sum()
+    });
+    let denials = denials.collect();
+    let units = crate::manager::tests::histogram_sample_counts_by_label(
+        &registry,
+        "bgp_rib_actor_work_duration_seconds",
+        "work_unit",
+    );
+    let private_pages = units.get("source_departure_private").copied();
     let last = TURNS
         .with_borrow(|turns| turns[2].clone())
         .unwrap_or_default();
@@ -1072,8 +1217,9 @@ async fn run(case: Case) -> Outcome {
     Outcome {
         case: format!(
             "ready={ready} joiners={joiners:?} {:?} reconciling={reconciling:?} rewind={rewind} \
-             rows={} tagged={} event={event:?} rs={rs:?} restore={restore} rollback={rollback}",
-            case.joiner, table.rows, table.tagged
+             rows={} tagged={} denied={} event={event:?} rs={rs:?} depart_first={depart_first} \
+             restore={restore} rollback={rollback}",
+            case.joiner, table.rows, table.tagged, table.denied
         ),
         invalid,
         pages,
@@ -1083,6 +1229,10 @@ async fn run(case: Case) -> Outcome {
         landed,
         commit: COMMIT.get(),
         limited,
+        behind_departure: BEHIND_DEPARTURE.get(),
+        departing_at_entry,
+        private_pages: private_pages.unwrap_or(0),
+        denials,
         deferred,
         shared,
         joined,
@@ -1441,6 +1591,70 @@ async fn a_rollback_restores_the_ready_members_and_the_joiner() {
         } else {
             rules.push(("split", o.split(&o.joined)));
         }
+        cases.push((o, rules));
+    }
+    judge(&cases);
+}
+
+/// The departure of an ungrouped member that holds the whole table in its
+/// private Adj-RIB-Out, with a joiner in the cohort. During the build: the
+/// departure waits for the commit, and its job then frees the private table
+/// in pages. Before the commands: they wait behind its job, and the build is
+/// accepted after the job ends. Either way the build is paged and the joiner
+/// handed back.
+#[tokio::test(start_paused = true)]
+async fn a_private_departure_does_not_cancel_the_build() {
+    let during = run(case(8, &[4], PrivateDeparts)).await;
+    let before = run(Case {
+        depart_first: true,
+        ..case(8, &[4], Quiet)
+    })
+    .await;
+    let cases: Vec<_> = [(during, false), (before, true)]
+        .into_iter()
+        .map(|(o, first)| {
+            let order = if first {
+                o.behind_departure && o.departing_at_entry == Some(false)
+            } else {
+                o.landed
+            };
+            let rules = vec![
+                ("paged", o.paged()),
+                ("commit turn", o.commit == Some([0, 0])),
+                ("split", o.split(&o.joined)),
+                ("private pages", o.private_pages >= 2),
+                ("order", order),
+            ];
+            (o, rules)
+        })
+        .collect();
+    judge(&cases);
+}
+
+/// Denials that both policies make, with a joiner in the cohort. The joiner,
+/// not the denials, refuses the clean transition. The others' build is
+/// paged, no member is ever sent a denied row, and every member keeps its
+/// denial history.
+#[tokio::test(start_paused = true)]
+async fn stable_denials_and_a_joiner() {
+    let mut cases = Vec::new();
+    for joiners in [&[0][..], &[4], &[8]] {
+        let o = run(Case {
+            table: Table::denials(ROWS, 8),
+            ..case(8, joiners, Quiet)
+        })
+        .await;
+        let refusal = o.counted("ineligible_shape/clean_transition")
+            && !o
+                .metrics
+                .contains_key("inventory_rejected/clean_transition");
+        let rules = vec![
+            ("paged", o.paged() && o.built == [0, 0]),
+            ("commit turn", o.commit == Some([0, 0])),
+            ("clean refusal", refusal),
+            ("split", o.split(&o.joined)),
+            ("denial history", o.denials.iter().all(|&n| n == 8)),
+        ];
         cases.push((o, rules));
     }
     judge(&cases);
