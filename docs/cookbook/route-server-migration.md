@@ -499,14 +499,23 @@ query runs before the transport adds the reflection attributes. The offline
 command uses the existing RPC-independent comparison engine and snapshot
 schema.
 
-**Incumbent RR qualification remains outstanding.** The pinned FRR 10.7.1
-and GoBGP 4.10.0 BMP exporters provide received-route pre/post-policy views
-and a local-RIB view, without the required RFC 8671 Adj-RIB-Out flag.
+**One vendor incumbent is recorded.** A
+[vJunos-router 25.4R1.12 receipt](../artifacts/interop/rr-vjunos-bmp-20261205T202312Z/README.md)
+compares Junos `route-monitoring rib-out post-policy` with rustbgpd 0.85.0
+on 300 IPv4 and IPv6 unicast prefixes from two reflector clients, a quarter
+of them contested. The equal run is in sync; changing only the cluster ID,
+or adding one export community, changes only that attribute on every route.
+It does not cover other Junos releases or platforms, Add-Path, non-client
+peers, VPN families, churn or scale. The
+[vJunos trial guide](../../tests/interop/scripts/rr-vjunos-bmp-trial.md)
+repeats it with an operator-supplied image.
+
+The pinned FRR 10.7.1 and GoBGP 4.10.0 BMP exporters cannot act as the
+incumbent: they provide received-route pre/post-policy views and a local-RIB
+view, without the required RFC 8671 Adj-RIB-Out flag.
 [GoBGP 4.10.0 source inspection](https://github.com/osrg/gobgp/blob/v4.10.0/pkg/server/bmp.go#L181-L199)
 confirms that the newer pin still selects received-route and best-path
-events. These feeds therefore cannot supply this comparison. The synthetic
-BMP fixtures prove conversion and comparison mechanics only; there is no
-end-to-end FRR/GoBGP or vendor-RR shadow-trial receipt for this command.
+events.
 
 A future qualified capture must meet these conditions:
 

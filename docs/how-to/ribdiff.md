@@ -62,11 +62,12 @@ Options are `--max-routes` (4,000,000 per input), `--max-input-bytes`
 (1 GiB per input), `--detail` (20 human difference rows), and `--json`.
 Both route sets are held in memory within those bounds; lower the limits for
 smaller capture hosts. The [RR comparison prerequisites](../cookbook/route-server-migration.md#route-reflector-snapshot-comparison)
-explain cluster-ID alignment and complete capture boundaries. End-to-end
-incumbent RR qualification remains outstanding: the pinned FRR 10.7.1 and
-GoBGP 4.10.0 exporters lack the required Adj-RIB-Out BMP view. The newer
-GoBGP pin does not qualify an incumbent RR capture; see the linked
-prerequisites for the source inspection and capture requirements.
+explain cluster-ID alignment and complete capture boundaries. One
+[vJunos-router 25.4R1.12 comparison](../artifacts/interop/rr-vjunos-bmp-20261205T202312Z/README.md)
+is recorded, scoped to its route set. The pinned FRR 10.7.1 and GoBGP 4.10.0
+exporters lack the required Adj-RIB-Out BMP view, so they cannot act as the
+incumbent; see the linked prerequisites for the source inspection and
+capture requirements.
 
 ## Exit codes
 
