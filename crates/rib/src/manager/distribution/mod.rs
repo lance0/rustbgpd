@@ -1849,18 +1849,12 @@ impl PendingCleanPolicyTransition {
         &mut self,
         cleanup: &Result<(), String>,
     ) -> Option<CleanRestoreReply> {
-        let CleanRestore { receipts, reply } = *self.restore.take()?;
-        let membership_moves = receipts
-            .iter()
-            .filter(|receipt| matches!(receipt, PeerExportPolicyRestoreReceipt::Restored { .. }))
-            .count();
+        let CleanRestore { reply, .. } = *self.restore.take()?;
         Some((
             reply,
-            cleanup.clone().map(|()| {
-                crate::update::ExportPolicyRestoreOutcome::RequiresAuthoritativeRestore {
-                    membership_moves,
-                }
-            }),
+            cleanup
+                .clone()
+                .map(|()| crate::update::ExportPolicyRestoreOutcome::RequiresAuthoritativeRestore),
         ))
     }
 

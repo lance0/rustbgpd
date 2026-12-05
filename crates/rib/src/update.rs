@@ -1212,12 +1212,10 @@ pub enum ExportPolicyRestoreOutcome {
     /// the chain being rolled back.
     Committed(Vec<PeerExportPolicyRestoreReceipt>),
     /// The transition handed the whole batch back before its commit, as
-    /// [`ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply`] does.
-    /// `membership_moves` counts the members it had already settled. Receipts
-    /// are settled only at the commit, so a handoff reports zero, and the
-    /// caller follows only a zero-move handoff with
-    /// [`RibUpdate::RestorePeerExportPoliciesAuthoritatively`].
-    RequiresAuthoritativeRestore { membership_moves: usize },
+    /// [`ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply`] does:
+    /// no member moved, so the caller follows it with
+    /// [`RibUpdate::RestorePeerExportPoliciesAuthoritatively`] once.
+    RequiresAuthoritativeRestore,
 }
 
 /// Once-per-update-group cell through which the first consuming session task

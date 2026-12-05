@@ -4240,7 +4240,22 @@ async fn cohort_rollback_restore_commands(
                             .collect()))
                         .unwrap();
                 }
-                RibUpdate::RestorePacedExportPolicies { .. } => seen.push("paced"),
+                RibUpdate::RestorePacedExportPolicies {
+                    replacements,
+                    reply,
+                    ..
+                } => {
+                    seen.push("paced");
+                    reply
+                        .send(Ok(rustbgpd_rib::PacedApplyOutcome {
+                            pending: Vec::new(),
+                            skipped: Vec::new(),
+                            applied: replacements.len(),
+                            restored_sessions: Vec::new(),
+                            cost: None,
+                        }))
+                        .unwrap();
+                }
                 _ => {}
             }
         }
@@ -4298,10 +4313,11 @@ fn restored_newest_first(peers: [IpAddr; 2]) -> Vec<rustbgpd_rib::PeerExportPoli
 }
 
 /// A rollback of two or more members tries the clean restore first. A
-/// commit is final: no authoritative batch follows it. Only a handoff that
-/// moved no member is followed by the authoritative batch, exactly once.
-/// A handoff that reports a move, or a failed clean restore, sends nothing
-/// more and leaves the rollback ambiguous.
+/// commit is final: no authoritative batch follows it. A handoff, which
+/// comes before any member moves, is followed by the authoritative batch,
+/// exactly once.
+/// A failed clean restore sends nothing more and leaves the rollback
+/// ambiguous.
 #[tokio::test]
 async fn cohort_rollback_tries_the_clean_restore_before_one_authoritative_batch() {
     use rustbgpd_rib::ExportPolicyRestoreOutcome;
@@ -4323,10 +4339,23 @@ async fn cohort_rollback_tries_the_clean_restore_before_one_authoritative_batch(
     assert!(restored(&result), "a clean commit restores: {result:?}");
     assert_eq!(seen, ["clean"], "a committed restore is never resent");
 
+    // A member the commit hands back goes to the paced restore, not to a
+    // resent batch.
+    let mut handed_back = restored_newest_first(peers);
+    handed_back[0] = rustbgpd_rib::PeerExportPolicyRestoreReceipt::Deferred {
+        peer: PeerId::from_addr(peers[1]),
+    };
+    let (result, seen) =
+        cohort_rollback_restore_commands(Ok(ExportPolicyRestoreOutcome::Committed(handed_back)))
+            .await;
+    assert!(
+        restored(&result),
+        "a handed-back member restores: {result:?}"
+    );
+    assert_eq!(seen, ["clean", "paced"], "the deferred member is paced");
+
     let (result, seen) = cohort_rollback_restore_commands(Ok(
-        ExportPolicyRestoreOutcome::RequiresAuthoritativeRestore {
-            membership_moves: 0,
-        },
+        ExportPolicyRestoreOutcome::RequiresAuthoritativeRestore,
     ))
     .await;
     assert!(
@@ -4338,20 +4367,6 @@ async fn cohort_rollback_tries_the_clean_restore_before_one_authoritative_batch(
         ["clean", "authoritative"],
         "the authoritative batch follows a zero-move handoff once"
     );
-
-    let (result, seen) = cohort_rollback_restore_commands(Ok(
-        ExportPolicyRestoreOutcome::RequiresAuthoritativeRestore {
-            membership_moves: 1,
-        },
-    ))
-    .await;
-    assert!(
-        result
-            .as_ref()
-            .is_err_and(|error| error.contains("restoring already-applied peers also failed")),
-        "a handoff that moved a member is ambiguous: {result:?}"
-    );
-    assert_eq!(seen, ["clean"], "no batch is resent over a partial restore");
 
     let (result, seen) =
         cohort_rollback_restore_commands(Err("fallback cleanup failed".to_string())).await;

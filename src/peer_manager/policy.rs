@@ -939,8 +939,8 @@ const RESTORE_PROGRESS_LOG_INTERVAL: std::time::Duration = std::time::Duration::
 /// batches of at most `PAIR_BATCH_MEMBERS`, as the forward walk sends them.
 /// A batch of two or more is offered first as `RestorePeerExportPolicies`,
 /// the clean transition the forward reload commits in. Its commit is final
-/// and is never resent; members it hands back come back `Deferred`. Only a
-/// handoff that moved no member is followed, once, by
+/// and is never resent; members it hands back come back `Deferred`. A
+/// handoff, which comes before any member moves, is followed, once, by
 /// `RestorePeerExportPoliciesAuthoritatively`, which a single member gets
 /// directly: it restores shared cohorts in its turn and acknowledges each
 /// residual member as `Deferred`. `Deferred` members are then restored by
@@ -1056,12 +1056,10 @@ async fn restore_export_policies_in_rib(
                 ExportPolicyRestoreOutcome::Committed(receipts) => {
                     clean = Some((receipts, tokio::time::Instant::now()));
                 }
-                // Re-sending is exact only if the handoff moved no member.
-                ExportPolicyRestoreOutcome::RequiresAuthoritativeRestore {
-                    membership_moves: 0,
-                } => completed(&settled, tokio::time::Instant::now()),
-                ExportPolicyRestoreOutcome::RequiresAuthoritativeRestore { .. } => {
-                    return Err(Code::RollbackBatchRejected);
+                // A handoff precedes the commit, so no member moved: the
+                // authoritative batch below is sent once.
+                ExportPolicyRestoreOutcome::RequiresAuthoritativeRestore => {
+                    completed(&settled, tokio::time::Instant::now());
                 }
             }
         }

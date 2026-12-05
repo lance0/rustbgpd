@@ -168,8 +168,7 @@ async fn restore_walk(
         .expect("clean restore result")
     {
         ExportPolicyRestoreOutcome::Committed(receipts) => receipts,
-        ExportPolicyRestoreOutcome::RequiresAuthoritativeRestore { membership_moves } => {
-            assert_eq!(membership_moves, 0, "a handoff moves no member");
+        ExportPolicyRestoreOutcome::RequiresAuthoritativeRestore => {
             run.handoffs += 1;
             let (reply, response) = oneshot::channel();
             tx.send(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
@@ -472,6 +471,90 @@ async fn clean_restore_receipts_name_absent_and_matched_members() {
         assert_eq!(
             manager.export_chains.get(&member(index)),
             Some(&Some(old.clone()))
+        );
+    }
+}
+
+/// A member the clean restore sets aside (an outbound prefix limit with its
+/// channel gone) is handed back `Deferred` and keeps NEW; only the others
+/// are `Restored`.
+#[tokio::test]
+async fn clean_restore_hands_back_a_set_aside_member_deferred() {
+    let (tx, mut manager) = manager();
+    let old = super::super::update_groups::community_chain(OLD);
+    let new = super::super::update_groups::community_chain(NEW);
+    let mut receivers = members(&mut manager, 3, true, Some(&new));
+    manager.handle_update(routes_from(external(), 0, 1, 16));
+    drain_route_chunks(&mut manager);
+    drop(receivers.remove(2));
+    manager.outbound_prefix_limits.insert(
+        member(2),
+        crate::manager::outbound_prefix_limits::OutboundPrefixLimits::default(),
+    );
+    let batch = replacements(&[member(0), member(1), member(2)], &old);
+    let (reply, response) = oneshot::channel();
+    tx.send(RibUpdate::RestorePeerExportPolicies {
+        replacements: batch,
+        reply,
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    let (manager, outcome) = tokio::join!(manager.run_actor(), response);
+    let outcome = outcome.unwrap().unwrap();
+    assert_eq!(
+        outcome,
+        ExportPolicyRestoreOutcome::Committed(vec![
+            PeerExportPolicyRestoreReceipt::Deferred { peer: member(2) },
+            PeerExportPolicyRestoreReceipt::Restored {
+                peer: member(1),
+                original_matched: false,
+            },
+            PeerExportPolicyRestoreReceipt::Restored {
+                peer: member(0),
+                original_matched: false,
+            },
+        ])
+    );
+    assert_eq!(
+        manager.export_chains.get(&member(2)),
+        Some(&Some(new.clone()))
+    );
+    assert_eq!(
+        manager.export_chains.get(&member(0)),
+        Some(&Some(old.clone()))
+    );
+}
+
+/// A clean restore the transition hands back (a duplicate member falls back
+/// as an ineligible shape) replies `RequiresAuthoritativeRestore` and
+/// changes no chain.
+#[tokio::test]
+async fn clean_restore_handoff_changes_no_chain() {
+    let (tx, mut manager) = manager();
+    let old = super::super::update_groups::community_chain(OLD);
+    let new = super::super::update_groups::community_chain(NEW);
+    let _receivers = members(&mut manager, 2, true, Some(&new));
+    manager.handle_update(routes_from(external(), 0, 1, 16));
+    drain_route_chunks(&mut manager);
+    let batch = replacements(&[member(0), member(1), member(0)], &old);
+    let (reply, response) = oneshot::channel();
+    tx.send(RibUpdate::RestorePeerExportPolicies {
+        replacements: batch,
+        reply,
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    let (manager, outcome) = tokio::join!(manager.run_actor(), response);
+    assert_eq!(
+        outcome.unwrap(),
+        Ok(ExportPolicyRestoreOutcome::RequiresAuthoritativeRestore)
+    );
+    for index in 0..2 {
+        assert_eq!(
+            manager.export_chains.get(&member(index)),
+            Some(&Some(new.clone()))
         );
     }
 }

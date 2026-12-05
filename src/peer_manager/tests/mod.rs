@@ -157,9 +157,7 @@ async fn recv_after_clean_restore(rib_rx: &mut mpsc::Receiver<RibUpdate>) -> Opt
     let update = rib_rx.recv().await?;
     if let RibUpdate::RestorePeerExportPolicies { reply, .. } = update {
         let _ = reply.send(Ok(
-            rustbgpd_rib::ExportPolicyRestoreOutcome::RequiresAuthoritativeRestore {
-                membership_moves: 0,
-            },
+            rustbgpd_rib::ExportPolicyRestoreOutcome::RequiresAuthoritativeRestore,
         ));
         return rib_rx.recv().await;
     }
