@@ -620,6 +620,7 @@ class ScaleSplitContractTests(unittest.TestCase):
             ("  core_tests:\n", "  renamed_core_tests:\n"),
             ("  bench_smoke:\n", "  renamed_bench_smoke:\n"),
             ("  scale_receipts:\n", "  renamed_scale:\n"),
+            ("  scale_route_work:\n", "  renamed_scale_route_work:\n"),
             ("  check:\n", "  renamed_check:\n"),
             ("  msrv:\n", "  renamed_msrv:\n"),
             ("  evpn_bum_filter_kernel:\n", "  renamed_evpn:\n"),
@@ -653,8 +654,12 @@ class ScaleSplitContractTests(unittest.TestCase):
             ('RUSTDOCFLAGS: "-D warnings"', 'RUSTDOCFLAGS: ""'),
             ("if: ${{ always() }}", "if: ${{ success() }}"),
             (
+                "needs: [core, bench_smoke, core_tests, scale_receipts, scale_route_work]",
+                "needs: [core, core_tests, scale_receipts, scale_route_work]",
+            ),
+            (
+                "needs: [core, bench_smoke, core_tests, scale_receipts, scale_route_work]",
                 "needs: [core, bench_smoke, core_tests, scale_receipts]",
-                "needs: [core, core_tests, scale_receipts]",
             ),
             ("CORE_RESULT: ${{ needs.core.result }}", "CORE_RESULT: success"),
             (
@@ -670,13 +675,45 @@ class ScaleSplitContractTests(unittest.TestCase):
                 "SCALE_RECEIPTS_RESULT: success",
             ),
             (
+                "SCALE_ROUTE_WORK_RESULT: ${{ needs.scale_route_work.result }}",
+                "SCALE_ROUTE_WORK_RESULT: success",
+            ),
+            (
                 '[[ "$CORE_RESULT" != "success" || "$BENCH_SMOKE_RESULT" != "success" || '
-                '"$CORE_TESTS_RESULT" != "success" || "$SCALE_RECEIPTS_RESULT" != "success" ]]',
+                '"$CORE_TESTS_RESULT" != "success" || "$SCALE_RECEIPTS_RESULT" != "success" || '
+                '"$SCALE_ROUTE_WORK_RESULT" != "success" ]]',
                 "[[ false ]]",
+            ),
+            (
+                ' || "$SCALE_ROUTE_WORK_RESULT" != "success" ]]',
+                " ]]",
             ),
         )
         for old, new in cases:
             with self.subTest(seam=old):
+                self.mutate(old, new)
+
+    def test_scale_route_work_step_cannot_be_dropped_or_moved(self) -> None:
+        text = (ROOT / WORKFLOW).read_text()
+        start = text.index("      - name: Check full limited-client route-work matrix\n")
+        route_work_step = text[start : text.index("      - name: ", start + 1)]
+        route_work = (
+            "cargo test --locked -p rustbgpd-rib --lib --config 'profile.test.package.rustbgpd-rib.opt-level=1' "
+            '"$test_name" -- --ignored --exact --nocapture'
+        )
+        harness_step = "      - name: Check scale harnesses and receipt classifiers\n        run: |\n          set -euo pipefail\n"
+        reloadstall_build = "          cargo build --locked -p reloadstall\n"
+        cases = (
+            # The route-work step dropped from the parallel job.
+            (route_work_step, ""),
+            # Also run in scale_receipts.
+            (harness_step, f"{harness_step}          test_name=x\n          {route_work}\n"),
+            # A harness command dropped, or also run in the route-work job.
+            (reloadstall_build, ""),
+            (route_work_step, f"{route_work_step}      - run: cargo build --locked -p reloadstall\n"),
+        )
+        for old, new in cases:
+            with self.subTest(seam=old, new=new):
                 self.mutate(old, new)
 
     def test_sharded_jobs_fail_closed(self) -> None:
@@ -715,14 +752,15 @@ class ScaleSplitContractTests(unittest.TestCase):
 
         def run(values):
             env = os.environ.copy()
-            for name in ("CORE", "BENCH_SMOKE", "CORE_TESTS", "SCALE_RECEIPTS"):
+            for name in contract.RESULTS:
                 env.pop(f"{name}_RESULT", None)
             for name, value in values.items():
                 if value is not None:
                     env[f"{name}_RESULT"] = value
             return subprocess.run(["bash", "-c", shell], env=env, capture_output=True)
 
-        names = ("CORE", "BENCH_SMOKE", "CORE_TESTS", "SCALE_RECEIPTS")
+        names = contract.RESULTS
+        self.assertIn("SCALE_ROUTE_WORK", names)
         good = {name: "success" for name in names}
         self.assertEqual(0, run(good).returncode)
         for name in good:
