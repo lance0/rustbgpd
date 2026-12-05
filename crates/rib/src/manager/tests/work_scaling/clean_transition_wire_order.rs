@@ -285,6 +285,9 @@ struct Extra {
     /// Applied to a pending mover just before each seam, and undone just
     /// after it, for a guard whose state the commit must not see.
     around_seam: Option<(Guard, Guard)>,
+    /// More UPDATEs, queued at a later seam than the first ones. With
+    /// `fallback`, the ownership budget runs out at this enqueue instead.
+    second: Option<(Seam, Vec<RibUpdate>)>,
 }
 
 /// A state change that keeps seam intake closed, applied to a pending mover.
@@ -508,6 +511,7 @@ async fn run_with(
         reply,
     });
     let mut queue = Some(queue);
+    let mut second = extra.second;
     let mut late = None;
     let mut phases = Vec::new();
     let mut commit_polls = 0;
@@ -527,12 +531,20 @@ async fn run_with(
         if phases.last() != Some(&phase) {
             phases.push(phase);
         }
-        let at_seam = match seam {
+        let at = |seam: Seam| match seam {
             Seam::Variants => phase == "variants",
             Seam::Probe => phase == "probe",
             Seam::Commit => phase == "commit" && commit_polls == 1,
         };
-        let enqueue = at_seam && queue.is_some();
+        let enqueue = at(seam) && queue.is_some();
+        let enqueue_second =
+            !enqueue && queue.is_none() && second.as_ref().is_some_and(|(seam, _)| at(*seam));
+        let advance = fallback
+            && if second.is_some() {
+                enqueue_second
+            } else {
+                enqueue
+            };
         if enqueue {
             let mut queue = queue.take().expect("checked above");
             if arrival == Arrival::Apart {
@@ -549,6 +561,12 @@ async fn run_with(
                 guard(&mut manager, member(2));
             }
         }
+        if enqueue_second {
+            let (_, updates) = second.take().expect("checked above");
+            for update in updates {
+                tx.try_send(update).expect("the primary channel has room");
+            }
+        }
         // The seam after the previous poll: a no-op before the inventory
         // is sealed.
         if admit {
@@ -563,12 +581,10 @@ async fn run_with(
         }
         if enqueue {
             installed_at_seam = manager.loc_rib.get(&added).is_some();
-            if fallback {
-                tokio::time::advance(
-                    super::super::super::MAX_PRECOMMIT_POLICY_TRANSITION_OWNERSHIP,
-                )
+        }
+        if advance {
+            tokio::time::advance(super::super::super::MAX_PRECOMMIT_POLICY_TRANSITION_OWNERSHIP)
                 .await;
-            }
         }
         if polls_to_outside.is_none() && !wires[outside(size)].sequence.is_empty() {
             polls_to_outside = polls_since_enqueue;
@@ -616,7 +632,7 @@ async fn run_with(
         record_all(&mut wires, &mut receivers, still_pending);
     }
     assert!(
-        phases.contains(&"variants") && queue.is_none(),
+        phases.contains(&"variants") && queue.is_none() && second.is_none(),
         "size {size} {seam:?}: the UPDATEs were enqueued; phases {phases:?}"
     );
     let backlog = manager.primary_backlog();
@@ -1446,4 +1462,130 @@ fn manager_with_conditional_advertisement() -> RibManager {
             definitions: vec![definition],
             attachments: [(peer.into(), vec![name])].into_iter().collect(),
         })
+}
+
+/// Two UPDATEs for keys A and B, admitted at two different seams.
+#[derive(Clone, Copy, Debug)]
+enum TwoSeams {
+    /// A is announced at the first seam and withdrawn at the second.
+    AnnounceThenWithdraw,
+    /// A is announced at the first seam and B at the second.
+    AnnounceTwo,
+}
+
+/// The sender's block index of key A, and of key B.
+const KEY_A: usize = 5;
+const KEY_B: usize = 6;
+
+/// Whether an envelope announces `key` of the sender's block.
+fn announces(envelope: &str, key: usize) -> bool {
+    let row = format!("+{}{{", Prefix::V4(prefix(SENT, key)));
+    envelope.contains(&row)
+}
+
+/// UPDATEs admitted at two seams merge in the pair's owed pass, while the
+/// outside receiver gets one envelope per seam, in order, before the reply.
+/// An announcement withdrawn at a later seam nets out: no pair member is
+/// ever sent it, and the owed log holds the one key. Two announcements
+/// reach each pair member exactly once before the reply. Both on commit,
+/// and on fallback before the old group's reply.
+#[tokio::test(start_paused = true)]
+async fn updates_from_two_seams_merge_in_the_owed_pass() {
+    for size in [SMALL, LARGE] {
+        for shape in [TwoSeams::AnnounceThenWithdraw, TwoSeams::AnnounceTwo] {
+            for (first, later, fallback) in [
+                (Seam::Variants, Seam::Probe, false),
+                (Seam::Probe, Seam::Commit, false),
+                (Seam::Variants, Seam::Probe, true),
+            ] {
+                let second = match shape {
+                    TwoSeams::AnnounceThenWithdraw => from_sender(vec![], &[KEY_A]),
+                    TwoSeams::AnnounceTwo => from_sender(vec![(KEY_B, vec![])], &[]),
+                };
+                let label =
+                    format!("size {size} {shape:?} {first:?}+{later:?} fallback={fallback}");
+                let run = Box::pin(run_with(
+                    size,
+                    first,
+                    fallback,
+                    Arrival::Together,
+                    true,
+                    vec![from_sender(vec![(KEY_A, vec![])], &[])],
+                    Extra {
+                        second: Some((later, vec![second])),
+                        ..Extra::default()
+                    },
+                ))
+                .await;
+                assert_eq!(
+                    run.owed,
+                    (
+                        1 + usize::from(matches!(shape, TwoSeams::AnnounceTwo)),
+                        false
+                    ),
+                    "{label}: owed"
+                );
+                assert_eq!(run.backlog, 0, "{label}: queued at the reply");
+                let seen = &run.wires[outside(size)].sequence;
+                let at_reply = run.at_reply[outside(size)];
+                let a_row = Prefix::V4(prefix(SENT, KEY_A)).to_string();
+                let expected = match shape {
+                    TwoSeams::AnnounceThenWithdraw => {
+                        vec![format!("pending: +{a_row}"), format!("pending: -{a_row}")]
+                    }
+                    TwoSeams::AnnounceTwo => vec![
+                        format!("pending: +{a_row}"),
+                        format!("pending: +{}", Prefix::V4(prefix(SENT, KEY_B))),
+                    ],
+                };
+                assert_eq!(seen.len(), 2, "{label}: outside {seen:?}");
+                assert_eq!(at_reply, 2, "{label}: outside before the reply");
+                for (envelope, start) in seen.iter().zip(&expected) {
+                    assert!(
+                        envelope.starts_with(start.as_str()),
+                        "{label}: outside {seen:?}"
+                    );
+                }
+                for role in ROLES {
+                    if matches!(role, Role::Sender | Role::Outside) {
+                        continue;
+                    }
+                    let index = role.index(size);
+                    let sequence = &run.wires[index].sequence;
+                    let before = &sequence[..run.at_reply[index]];
+                    let count = |key: usize, envelopes: &[String]| {
+                        envelopes
+                            .iter()
+                            .filter(|envelope| announces(envelope, key))
+                            .count()
+                    };
+                    match shape {
+                        TwoSeams::AnnounceThenWithdraw => {
+                            assert_eq!(count(KEY_A, sequence), 0, "{label} {role:?}: {sequence:?}");
+                            assert!(
+                                !run.wires[index].held.contains_key(&a_row),
+                                "{label} {role:?}: A held"
+                            );
+                        }
+                        TwoSeams::AnnounceTwo => {
+                            for key in [KEY_A, KEY_B] {
+                                assert_eq!(
+                                    count(key, before),
+                                    1,
+                                    "{label} {role:?} key {key}: {sequence:?}"
+                                );
+                                if !fallback {
+                                    assert_eq!(
+                                        count(key, sequence),
+                                        1,
+                                        "{label} {role:?} key {key}: {sequence:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
