@@ -1,8 +1,8 @@
 {
   "schema": "rr-vjunos-bmp-trial/1",
-  "full_run_started_utc": "2026-12-05T20:23:12Z",
-  "probe_run_started_utc": "20261205T201833Z",
-  "harness_commit": "b78a0be471e2d3fd1c5b1e28c36e1cfb9b97dabe",
+  "full_run_started_utc": "2026-12-05T21:07:59Z",
+  "probe_run_started_utc": "20261205T210312Z",
+  "harness_commit": "0e745e4ca95521d0a4ce2292e99af8072fde9faa",
   "rustbgpd": {
     "version": "0.85.0",
     "source_id": "e43224d38be260e8152134154024f9286089bd301287852cada36265b3c55735",
@@ -22,7 +22,8 @@
   "clients": {
     "gobgp": "4.10.0",
     "originators": 2,
-    "observer": "10.97.0.30"
+    "observer": "10.97.0.30",
+    "originator_import_policy": "reject every route from both reflectors"
   },
   "shape": {
     "families": [
@@ -51,9 +52,24 @@
       "initiation": 1,
       "peer_up": 3,
       "statistics": 3,
-      "route_monitoring": 720
+      "route_monitoring": 719
     },
     "incumbent_peers": {
+      "10.97.0.20": {
+        "peer_type": 0,
+        "peer_up_opens": [
+          2
+        ],
+        "peer_down": 0,
+        "route_monitoring": {
+          "flags=0x50 O=1 L=1 eor": 2,
+          "flags=0x50 O=1 L=1 announce": 113
+        },
+        "end_of_rib": {
+          "flags=0x50 O=1 L=1 ipv4-unicast": 1,
+          "flags=0x50 O=1 L=1 afi-2-safi-1": 1
+        }
+      },
       "10.97.0.30": {
         "peer_type": 0,
         "peer_up_opens": [
@@ -78,22 +94,7 @@
         "route_monitoring": {
           "flags=0x50 O=1 L=1 eor": 2,
           "flags=0x50 O=1 L=1 announce": 225,
-          "flags=0x50 O=1 L=1 withdraw": 38
-        },
-        "end_of_rib": {
-          "flags=0x50 O=1 L=1 ipv4-unicast": 1,
-          "flags=0x50 O=1 L=1 afi-2-safi-1": 1
-        }
-      },
-      "10.97.0.20": {
-        "peer_type": 0,
-        "peer_up_opens": [
-          2
-        ],
-        "peer_down": 0,
-        "route_monitoring": {
-          "flags=0x50 O=1 L=1 eor": 2,
-          "flags=0x50 O=1 L=1 announce": 113
+          "flags=0x50 O=1 L=1 withdraw": 37
         },
         "end_of_rib": {
           "flags=0x50 O=1 L=1 ipv4-unicast": 1,
@@ -105,7 +106,30 @@
       "incumbent-from-bmp": 0,
       "incumbent-strict-capture": 0,
       "incumbent-snapshot": 0,
-      "incumbent-observer": 0
+      "incumbent-observer": 0,
+      "candidates": 0
+    },
+    "candidates": {
+      "incumbent_from_originator_1": {
+        "originator": 1,
+        "routes": 225,
+        "contested": 75
+      },
+      "incumbent_from_originator_2": {
+        "originator": 2,
+        "routes": 150,
+        "contested": 75
+      },
+      "main_from_originator_1": {
+        "originator": 1,
+        "routes": 225,
+        "contested": 75
+      },
+      "main_from_originator_2": {
+        "originator": 2,
+        "routes": 150,
+        "contested": 75
+      }
     }
   },
   "full": {
@@ -157,20 +181,42 @@
           }
         ],
         "first_entry": null,
+        "candidates": {
+          "incumbent_from_originator_1": {
+            "originator": 1,
+            "routes": 225,
+            "contested": 75
+          },
+          "incumbent_from_originator_2": {
+            "originator": 2,
+            "routes": 150,
+            "contested": 75
+          },
+          "main_from_originator_1": {
+            "originator": 1,
+            "routes": 225,
+            "contested": 75
+          },
+          "main_from_originator_2": {
+            "originator": 2,
+            "routes": 150,
+            "contested": 75
+          }
+        },
         "incumbent_capture": {
           "connection": 0,
-          "messages": 688,
+          "messages": 727,
           "observer_updates": {
-            "announce": 325,
-            "eor": 2
+            "eor": 2,
+            "announce": 338
           }
         },
         "rustbgpd_capture": {
           "connection": 0,
-          "messages": 727,
+          "messages": 724,
           "observer_updates": {
-            "announce": 338,
-            "eor": 2
+            "eor": 2,
+            "announce": 338
           }
         },
         "incumbent_snapshot": {
@@ -287,20 +333,42 @@
             }
           ]
         },
+        "candidates": {
+          "incumbent_from_originator_1": {
+            "originator": 1,
+            "routes": 225,
+            "contested": 75
+          },
+          "incumbent_from_originator_2": {
+            "originator": 2,
+            "routes": 150,
+            "contested": 75
+          },
+          "main_from_originator_1": {
+            "originator": 1,
+            "routes": 225,
+            "contested": 75
+          },
+          "main_from_originator_2": {
+            "originator": 2,
+            "routes": 150,
+            "contested": 75
+          }
+        },
         "incumbent_capture": {
           "connection": 0,
-          "messages": 688,
+          "messages": 727,
           "observer_updates": {
-            "announce": 325,
-            "eor": 2
+            "eor": 2,
+            "announce": 338
           }
         },
         "rustbgpd_capture": {
           "connection": 1,
-          "messages": 687,
+          "messages": 689,
           "observer_updates": {
-            "announce": 337,
-            "eor": 2
+            "eor": 2,
+            "announce": 337
           }
         },
         "incumbent_snapshot": {
@@ -382,19 +450,41 @@
             }
           ]
         },
+        "candidates": {
+          "incumbent_from_originator_1": {
+            "originator": 1,
+            "routes": 225,
+            "contested": 75
+          },
+          "incumbent_from_originator_2": {
+            "originator": 2,
+            "routes": 150,
+            "contested": 75
+          },
+          "main_from_originator_1": {
+            "originator": 1,
+            "routes": 225,
+            "contested": 75
+          },
+          "main_from_originator_2": {
+            "originator": 2,
+            "routes": 150,
+            "contested": 75
+          }
+        },
         "incumbent_capture": {
           "connection": 0,
-          "messages": 688,
+          "messages": 727,
           "observer_updates": {
-            "announce": 325,
-            "eor": 2
+            "eor": 2,
+            "announce": 338
           }
         },
         "rustbgpd_capture": {
           "connection": 2,
-          "messages": 631,
+          "messages": 699,
           "observer_updates": {
-            "announce": 300,
+            "announce": 338,
             "eor": 2
           }
         },

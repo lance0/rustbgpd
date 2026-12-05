@@ -500,10 +500,11 @@ command uses the existing RPC-independent comparison engine and snapshot
 schema.
 
 **One vendor incumbent is recorded.** A
-[vJunos-router 25.4R1.12 receipt](../artifacts/interop/rr-vjunos-bmp-20261205T202312Z/README.md)
+[vJunos-router 25.4R1.12 receipt](../artifacts/interop/rr-vjunos-bmp-20261205T210759Z/README.md)
 compares Junos `route-monitoring rib-out post-policy` with rustbgpd 0.85.0
 on 300 IPv4 and IPv6 unicast prefixes from two reflector clients, a quarter
-of them contested. The equal run is in sync; changing only the cluster ID,
+of them contested, with both candidates of every contested prefix in each
+reflector's input. The equal run is in sync; changing only the cluster ID,
 or adding one export community, changes only that attribute on every route.
 It does not cover other Junos releases or platforms, Add-Path, non-client
 peers, VPN families, churn or scale. The

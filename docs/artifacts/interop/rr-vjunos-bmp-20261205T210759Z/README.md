@@ -1,6 +1,6 @@
 # vJunos-router route-reflector comparison receipt
 
-HISTORICAL — local lab run completed 2026-12-05 at 20:25:33 UTC.
+HISTORICAL — local lab run completed 2026-12-05 at 21:10:19 UTC.
 
 A vJunos-router 25.4R1.12 route reflector and rustbgpd 0.85.0 reflected the
 same iBGP routes to the same GoBGP 4.10.0 observer. Both exported post-policy
@@ -19,6 +19,12 @@ converted each capture and `rbgp diff snapshots` compared them.
 - Both reflectors used AS 65001, cluster ID 192.0.2.1, distinct router IDs,
   and no Add-Path. Every client was a reflector client. BGP and BMP ran on a
   data bridge, on vJunos `ge-0/0/0`.
+- Both originators rejected every route from the reflectors on import, so
+  each kept advertising its own paths. Before each comparison, the driver
+  confirmed that all 375 announcements, with their AS_PATH, MED and
+  LOCAL_PREF, were in each reflector's input: the originators' Adj-RIB-Out
+  toward vJunos and rustbgpd's Adj-RIB-In. Both candidates of every contested
+  prefix were present in every phase.
 - The checker required each converted snapshot to hold all 300 prefixes, each
   with the expected winner's NEXT_HOP and ORIGINATOR_ID and a one-entry
   CLUSTER_LIST.
@@ -37,19 +43,20 @@ CLUSTER_LIST. Each control changed one setting on rustbgpd only, and the
 comparison reported that attribute on every route and nothing else. The driver
 and the topology cleanup both exited 0.
 
-A probe run of the same harness at 20:18:33 UTC recorded the vJunos BMP
+A probe run of the same harness at 21:03:12 UTC recorded the vJunos BMP
 stream: one Initiation, Peer Up for each of the three clients with both OPENs,
-720 route-monitoring messages, all with peer flags `0x50` (O=1, L=1, V=0),
+719 route-monitoring messages, all with peer flags `0x50` (O=1, L=1, V=0),
 and End-of-RIB for IPv4 and IPv6 unicast toward every client. It held no
 pre-policy messages and no Peer Down. vJunos sent its End-of-RIB markers
-without graceful restart. `from-bmp` accepted the capture.
+without graceful restart. `from-bmp` accepted the capture, and the candidate
+check passed.
 
 ## Provenance
 
 The [result](result.json) records the harness commit, rustbgpd source ID,
 image and binary hashes, the vJunos BMP Initiation strings, per-family
-summaries, the first difference of each control, capture and snapshot checks,
-and the probe's message counts. Raw BMP captures, daemon logs and the vJunos
+summaries, the first difference of each control, candidate, capture and
+snapshot checks, and the probe's message counts. Raw BMP captures, daemon logs and the vJunos
 image are not stored here.
 
 The vJunos-router image was built locally with vrnetlab. The lab host has an

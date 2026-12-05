@@ -185,7 +185,7 @@ and [RR capture prerequisites](route-server-migration.md#route-reflector-snapsho
 The [runnable v0.75.0-to-pinned-main upgrade trial](../../tests/interop/scripts/rr-upgrade-bmp-trial.md#verified-upgrade-trial)
 demonstrates equality and a configured CLUSTER_LIST difference using the
 existing comparator between two rustbgpd versions. A
-[vJunos-router 25.4R1.12 comparison](../artifacts/interop/rr-vjunos-bmp-20261205T202312Z/README.md)
+[vJunos-router 25.4R1.12 comparison](../artifacts/interop/rr-vjunos-bmp-20261205T210759Z/README.md)
 runs the same workflow against a Junos incumbent on 300 IPv4 and IPv6
 unicast prefixes with contested best-path selection; its receipt states the
 scope.

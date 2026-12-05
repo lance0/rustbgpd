@@ -117,5 +117,5 @@ attributes for this route set, and that the comparison detects a one-attribute
 change on every route. It does not cover other Junos releases or platforms,
 Add-Path, ORR, VPN or EVPN families, route churn, withdrawals, scale, or
 non-client peers. The
-[2026-12-05 receipt](../../../docs/artifacts/interop/rr-vjunos-bmp-20261205T202312Z/README.md)
+[2026-12-05 receipt](../../../docs/artifacts/interop/rr-vjunos-bmp-20261205T210759Z/README.md)
 records one passing run.
