@@ -3845,3 +3845,99 @@ fn deferred_forced_resync_keeps_a_rereceived_rtbh_at_release() {
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// I5 after a regroup on and off across a full-writer reconnect inside the
+/// hold. The receiver leaves its group, its session ends cleanly toward a
+/// GR helper, and the new session registers privately behind a full writer,
+/// so it sends nothing and stays dirty. It then rejoins the group still
+/// dirty. Joining without an admission proof put it in recovery fallback,
+/// and while the hold froze the withdrawal the fallback could not prove,
+/// every resync tick refused its whole table: the new RTBH never went out
+/// and the session never caught up, so the deleted RTBH the helper kept as
+/// stale stayed on the wire until the release. The other regroup triggers,
+/// per-client best, a GR-capable new session and a reset run the same
+/// sequence; an Add-Path receiver is private and only reconnects.
+#[test]
+fn regroup_across_a_full_writer_reconnect_withdraws_a_deleted_exempt_row() {
+    let config = |grouped, add_path, per_client_best| Config {
+        grouped,
+        add_path,
+        per_client_best,
+        orf: false,
+        limit: false,
+        late: false,
+    };
+    let setup = [Op::Inject {
+        prefix: 1,
+        path: 1,
+        preference: 0,
+        blackhole: false,
+    }];
+    let reconnect = |notification, helper| Op::Reconnect {
+        notification,
+        helper,
+        gr_families: helper,
+        writer_full: true,
+    };
+    let hold = |kind, reconnect| {
+        vec![
+            Op::Regroup { kind, on: true },
+            reconnect,
+            Op::Regroup { kind, on: false },
+            Op::Inject {
+                prefix: 0,
+                path: 0,
+                preference: 0,
+                blackhole: false,
+            },
+            Op::Backpressure(false),
+            Op::Delete { prefix: 1, path: 1 },
+            Op::Drain,
+        ]
+    };
+    let conditional = RegroupKind::Conditional;
+    let cases = [
+        (
+            "conditional",
+            config(true, false, false),
+            hold(conditional, reconnect(false, false)),
+        ),
+        (
+            "peer policy",
+            config(true, false, false),
+            hold(RegroupKind::PeerPolicy, reconnect(false, false)),
+        ),
+        (
+            "slow peer",
+            config(true, false, false),
+            hold(RegroupKind::Slow, reconnect(false, false)),
+        ),
+        (
+            "per-client best",
+            config(true, false, true),
+            hold(conditional, reconnect(false, false)),
+        ),
+        (
+            "GR-capable new session",
+            config(true, false, false),
+            hold(conditional, reconnect(false, true)),
+        ),
+        (
+            "reset",
+            config(true, false, false),
+            hold(conditional, reconnect(true, false)),
+        ),
+        (
+            "Add-Path",
+            config(false, true, false),
+            hold(conditional, reconnect(false, false)),
+        ),
+    ];
+    let failed: Vec<_> = cases
+        .into_iter()
+        .filter_map(|(name, config, hold)| {
+            failure(config, &setup, &hold).map(|reason| format!("{name}: {reason}"))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
