@@ -4049,8 +4049,17 @@ impl RibManager {
                             pending.source_batch,
                         );
                         manager.commit_clean_policy_transition_verdicts(member.peer, &inventory, destination);
+                        // Only envelopes with reservations are sent. Exactly the
+                        // last one in this original session FIFO owns the tail.
+                        let delivery = |last| Some(crate::CleanDelivery {
+                            window: Arc::clone(&manager.clean_delivery_window),
+                            last,
+                        });
                         if let Some(permit) = member.permit {
                             permit.send(OutboundRouteUpdate {
+                                clean_delivery: delivery(member.rules.as_ref().is_none_or(|r| {
+                                    r.variant_permit.is_none() && r.private_permit.is_none()
+                                })),
                                 exact_export_snapshot: member.snapshot.clone(),
                                 announce_source_exclusion: Some(member.peer),
                                 announce: Arc::clone(&inventory.announce),
@@ -4070,6 +4079,7 @@ impl RibManager {
                             let variant = &inventory.variants.variants[rules.member.variant];
                             if let Some(permit) = rules.variant_permit {
                                 permit.send(OutboundRouteUpdate {
+                                    clean_delivery: delivery(rules.private_permit.is_none()),
                                     exact_export_snapshot: member.snapshot.clone(),
                                     announce_source_exclusion: Some(member.peer),
                                     announce: Arc::clone(&variant.announce),
@@ -4082,6 +4092,7 @@ impl RibManager {
                             }
                             if let Some(permit) = rules.private_permit {
                                 permit.send(OutboundRouteUpdate {
+                                    clean_delivery: delivery(true),
                                     exact_export_snapshot: member.snapshot,
                                     announce_source_exclusion: Some(member.peer),
                                     announce: rules.private_announce,
@@ -7295,6 +7306,7 @@ impl RibManager {
             }
         };
         let update = OutboundRouteUpdate {
+            clean_delivery: None,
             exact_export_snapshot,
             announce_source_exclusion,
             announce_rules: Arc::default(),

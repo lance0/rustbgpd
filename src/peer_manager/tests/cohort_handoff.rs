@@ -28,6 +28,10 @@ struct CohortSessionCounters {
     export_installs: AtomicUsize,
     refreshes: AtomicUsize,
     live_import: Mutex<Option<rustbgpd_policy::PolicyChain>>,
+    /// The chain this session holds when it accepts a collision promotion.
+    /// The manager syncs it before the claim, so this is the actual
+    /// pre-activation install rather than the manager's bookkeeping.
+    promotion_import: Mutex<Option<rustbgpd_policy::PolicyChain>>,
     loses_route_refresh: bool,
     resets: Mutex<Vec<usize>>,
 }
@@ -62,6 +66,14 @@ fn import_tolerant_cohort_test_session_with_states(
                     *counters.live_import.lock().unwrap() = policy.map(|policy| *policy);
                     let _ = reply.send(Ok(()));
                 }
+                PeerCommand::ClaimCollisionPromotion { reply } => {
+                    counters
+                        .promotion_import
+                        .lock()
+                        .unwrap()
+                        .clone_from(&counters.live_import.lock().unwrap());
+                    let _ = reply.send(true);
+                }
                 PeerCommand::UpdateExportPolicy { reply, .. } => {
                     let attempt = counters.export_installs.fetch_add(1, Ordering::SeqCst) + 1;
                     let result = if fail_export_on_attempt == Some(attempt) {
@@ -72,6 +84,12 @@ fn import_tolerant_cohort_test_session_with_states(
                         Ok(())
                     };
                     let _ = reply.send(result);
+                }
+                PeerCommand::UpdateGracefulShutdown { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
+                PeerCommand::UpdateRuntimeConfig { reply, .. } => {
+                    let _ = reply.send(Ok(false));
                 }
                 PeerCommand::SendRouteRefresh { reply, .. } => {
                     counters.refreshes.fetch_add(1, Ordering::SeqCst);
@@ -88,6 +106,9 @@ fn import_tolerant_cohort_test_session_with_states(
                 PeerCommand::AdministrativeReset { .. } => {
                     let installed = counters.import_installs.load(Ordering::SeqCst);
                     counters.resets.lock().unwrap().push(installed);
+                }
+                PeerCommand::ActivateMaxPrefixMetrics { reply, .. } => {
+                    let _ = reply.send(());
                 }
                 PeerCommand::QueryState { reply } => {
                     state_queries += 1;
@@ -2906,17 +2927,25 @@ async fn export_only_snapshot_restores_newest_first_after_rib_batch_failure() {
     );
 }
 
+type DispatchReply = oneshot::Sender<Result<(), rustbgpd_transport::PeerCommandError>>;
+type RefreshLog = Arc<Mutex<Vec<(IpAddr, Afi, tokio::time::Instant)>>>;
+
+#[derive(Default)]
+enum FirstRefresh {
+    #[default]
+    Accept,
+    Reject,
+    Hold(oneshot::Sender<DispatchReply>),
+}
+
 /// Session model for the deferred-refresh dispatch regressions: answers every
-/// command, appends each Route Refresh it receives to a log shared by all
-/// sessions (so the test sees the cross-peer order) and signals `refresh_signal`
-/// after each one, optionally rejects its first refresh, and can hold its
-/// second state query (the dispatch probe; the first is cohort admission)
-/// until released.
+/// command except the selected first refresh or dispatch probe. The shared
+/// log records forward and rollback requests in the order the sessions see them.
 fn deferred_dispatch_test_session(
     addr: IpAddr,
-    refreshes: Arc<Mutex<Vec<IpAddr>>>,
+    refreshes: RefreshLog,
     refresh_signal: Option<Arc<Notify>>,
-    reject_first_refresh: bool,
+    mut first_refresh: FirstRefresh,
     hold_dispatch_query: Option<(Arc<Notify>, Arc<Notify>)>,
 ) -> PeerHandle {
     use rustbgpd_transport::{PeerCommand, PeerCommandError};
@@ -2924,22 +2953,27 @@ fn deferred_dispatch_test_session(
     let (session_tx, mut session_rx) = mpsc::channel::<PeerCommand>(16);
     let task = tokio::spawn(async move {
         let mut queries = 0usize;
-        let mut rejected = false;
         while let Some(command) = session_rx.recv().await {
             match command {
                 PeerCommand::UpdateImportPolicy { reply, .. }
                 | PeerCommand::UpdateExportPolicy { reply, .. } => {
                     let _ = reply.send(Ok(()));
                 }
-                PeerCommand::SendRouteRefresh { reply, .. } => {
-                    refreshes.lock().unwrap().push(addr);
-                    let result = if reject_first_refresh && !rejected {
-                        rejected = true;
-                        Err(PeerCommandError::CommandFailed(
+                PeerCommand::SendRouteRefresh { afi, reply, .. } => {
+                    refreshes
+                        .lock()
+                        .unwrap()
+                        .push((addr, afi, tokio::time::Instant::now()));
+                    let result = match std::mem::take(&mut first_refresh) {
+                        FirstRefresh::Accept => Ok(()),
+                        FirstRefresh::Reject => Err(PeerCommandError::CommandFailed(
                             "injected route refresh rejection".to_string(),
-                        ))
-                    } else {
-                        Ok(())
+                        )),
+                        FirstRefresh::Hold(held) => {
+                            held.send(reply)
+                                .expect("test owns the refresh acknowledgement");
+                            continue;
+                        }
                     };
                     let _ = reply.send(result);
                     if let Some(signal) = &refresh_signal {
@@ -2982,17 +3016,15 @@ fn import_and_export_targets(
         .collect()
 }
 
-/// LAN-1996: the deferred-refresh dispatch fires Route Refreshes strictly in
-/// target order and stops at the first rejected one: a failing middle target
-/// leaves later members unrefreshed, and the rollback restores every member
-/// (chains, RIB export, refresh debt) with the compensated
-/// `RouteRefreshRejected` outcome.
-#[tokio::test]
+/// After one member rejects its refresh, keep the other issued request
+/// alive until it settles. Start no further requests, then restore every
+/// captured peer, including those that never received the forward refresh.
+#[tokio::test(start_paused = true)]
 #[expect(
     clippy::too_many_lines,
     reason = "the regression keeps the RIB model, forward order, rollback order, and restored state in one scenario"
 )]
-async fn deferred_refresh_dispatch_keeps_target_order_and_stops_at_failing_member() {
+async fn deferred_refresh_dispatch_drains_issued_replies_before_compensation() {
     let peers = [
         IpAddr::V4(Ipv4Addr::new(10, 46, 0, 1)),
         IpAddr::V4(Ipv4Addr::new(10, 46, 0, 2)),
@@ -3000,6 +3032,9 @@ async fn deferred_refresh_dispatch_keeps_target_order_and_stops_at_failing_membe
         IpAddr::V4(Ipv4Addr::new(10, 46, 0, 4)),
     ];
     let failing = peers[1];
+    let rejected = Arc::new(Notify::new());
+    let (hold, submitted) = oneshot::channel();
+    let mut hold = Some(hold);
     let refreshes = Arc::new(Mutex::new(Vec::new()));
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(16);
     let rib_log = Arc::clone(&refreshes);
@@ -3056,6 +3091,7 @@ async fn deferred_refresh_dispatch_keeps_target_order_and_stops_at_failing_membe
         rib_tx,
         None,
     );
+    manager.set_deferred_refresh_issue_width(2);
     for peer in peers {
         insert_test_managed_peer(
             &mut manager,
@@ -3063,18 +3099,52 @@ async fn deferred_refresh_dispatch_keeps_target_order_and_stops_at_failing_membe
             deferred_dispatch_test_session(
                 peer,
                 Arc::clone(&refreshes),
-                None,
-                peer == failing,
+                (peer == failing).then(|| Arc::clone(&rejected)),
+                if peer == peers[0] {
+                    FirstRefresh::Hold(hold.take().unwrap())
+                } else if peer == failing {
+                    FirstRefresh::Reject
+                } else {
+                    FirstRefresh::Accept
+                },
                 None,
             ),
             false,
         );
     }
+    // The outstanding peer has another family queued. Collect its first
+    // ACK after the rejection, but do not start the second family.
+    manager
+        .peers
+        .get_mut(&key(peers[0]))
+        .unwrap()
+        .transport_config
+        .peer
+        .families
+        .push((Afi::Ipv6, Safi::Unicast));
 
-    let failure = manager
-        .apply_resolved_policy_snapshot_classified(import_and_export_targets(&peers), true)
-        .await
-        .expect_err("a rejected deferred refresh must unwind the cohort");
+    let apply =
+        manager.apply_resolved_policy_snapshot_classified(import_and_export_targets(&peers), true);
+    let settle = async {
+        let mut reply = submitted.await.expect("first request issued");
+        rejected.notified().await;
+        // Let the manager consume the rejection and cross a grant interval
+        // with the first request still outstanding (paused time).
+        assert!(
+            tokio::time::timeout(PEER_QUERY_TIMEOUT, reply.closed())
+                .await
+                .is_err()
+        );
+        assert!(
+            restored.lock().unwrap().is_empty(),
+            "rollback started before settlement"
+        );
+        reply
+            .send(Ok(()))
+            .expect("manager must still consume the issued receipt");
+    };
+    let (result, ()) = tokio::join!(apply, settle);
+    let failure = result.expect_err("a rejected deferred refresh must unwind the cohort");
     assert_eq!(
         failure.code,
         RuntimeConfigPolicyFailureCode::RouteRefreshRejected
@@ -3086,18 +3156,26 @@ async fn deferred_refresh_dispatch_keeps_target_order_and_stops_at_failing_membe
         "compensated outcome expected: {}",
         failure.message()
     );
-    // Forward: the first member, then the rejected second; the third and
-    // fourth are never asked. Rollback then re-asks every member newest-first
-    // after reasserting its prior import chain.
-    let refreshes = refreshes.lock().unwrap().clone();
-    assert_eq!(
-        refreshes[..2],
-        [peers[0], failing],
-        "deferred refreshes must follow target order and stop at the failing member"
-    );
+    // Cross-peer receipt order within a grant is unspecified; compensation
+    // still restores in reverse order after both issued requests settle.
+    let refreshes: Vec<_> = refreshes
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|&(addr, afi, _)| (addr, afi))
+        .collect();
+    let mut issued = refreshes[..2].to_vec();
+    issued.sort_unstable_by_key(|&(addr, _)| addr);
+    assert_eq!(issued, [(peers[0], Afi::Ipv4), (failing, Afi::Ipv4)]);
     assert_eq!(
         refreshes[2..],
-        [peers[3], peers[2], peers[1], peers[0]],
+        [
+            (peers[3], Afi::Ipv4),
+            (peers[2], Afi::Ipv4),
+            (peers[1], Afi::Ipv4),
+            (peers[0], Afi::Ipv4),
+            (peers[0], Afi::Ipv6)
+        ],
         "rollback refreshes run newest-first after the forward refreshes stop"
     );
     let mut restored = restored.lock().unwrap().clone();
@@ -3157,7 +3235,7 @@ async fn deferred_refresh_dispatch_serves_readiness_while_a_probe_is_held() {
             peers[0],
             Arc::clone(&refreshes),
             Some(Arc::clone(&first_refreshed)),
-            false,
+            FirstRefresh::Accept,
             None,
         ),
         false,
@@ -3169,7 +3247,7 @@ async fn deferred_refresh_dispatch_serves_readiness_while_a_probe_is_held() {
             peers[1],
             Arc::clone(&refreshes),
             None,
-            false,
+            FirstRefresh::Accept,
             Some((Arc::clone(&entered), Arc::clone(&release))),
         ),
         false,
@@ -3200,14 +3278,75 @@ async fn deferred_refresh_dispatch_serves_readiness_while_a_probe_is_held() {
             .expect("readiness must be served while the dispatch probe is held")
             .unwrap();
         assert!(
-            !refreshes.lock().unwrap().contains(&peers[1]),
+            !refreshes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|&(addr, _, _)| addr == peers[1]),
             "the held member must not be refreshed before its probe answers"
         );
         release.notify_one();
     };
     let (result, ()) = tokio::join!(apply, drive);
     result.expect("both members answer Established, so the cohort commits");
-    assert_eq!(*refreshes.lock().unwrap(), peers.to_vec());
+    let seen: Vec<_> = refreshes
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|&(addr, _, _)| addr)
+        .collect();
+    assert_eq!(seen, peers);
+}
+
+/// A peer with two eligible families consumes two grants, not one grant
+/// for a whole soft reset. Each session still sees its configured order.
+#[tokio::test(start_paused = true)]
+async fn deferred_refresh_dispatch_charges_each_family() {
+    let peers = [IpAddr::from([10, 47, 1, 1]), IpAddr::from([10, 47, 1, 2])];
+    let seen = RefreshLog::default();
+    let mut manager = test_peer_manager();
+    manager.set_deferred_refresh_issue_width(1);
+    let (tx, rx) = mpsc::channel(16);
+    manager.rib_tx = tx;
+    let rib = spawn_restore_rib_stub(rx, true);
+    for peer in peers {
+        let handle = deferred_dispatch_test_session(
+            peer,
+            Arc::clone(&seen),
+            None,
+            FirstRefresh::Accept,
+            None,
+        );
+        insert_test_managed_peer(&mut manager, peer, handle, false);
+        manager
+            .peers
+            .get_mut(&key(peer))
+            .unwrap()
+            .transport_config
+            .peer
+            .families
+            .push((Afi::Ipv6, Safi::Unicast));
+    }
+    manager
+        .apply_resolved_policy_snapshot_classified(import_and_export_targets(&peers), true)
+        .await
+        .expect("both peers refresh both families");
+    assert_eq!(rib.cohort_transitions.load(Ordering::SeqCst), 1);
+    let log = seen.lock().unwrap();
+    for peer in peers {
+        let families: Vec<_> = log
+            .iter()
+            .filter(|&&(addr, _, _)| addr == peer)
+            .map(|&(_, afi, _)| afi)
+            .collect();
+        assert_eq!(families, [Afi::Ipv4, Afi::Ipv6]);
+    }
+    for pair in log.windows(2) {
+        assert!(
+            pair[1].2 - pair[0].2 >= Duration::from_millis(25),
+            "a second peer/family used the first request's grant: {pair:?}"
+        );
+    }
 }
 
 /// The next RIB command, or a test failure if the transaction sends none: a
@@ -4158,6 +4297,426 @@ async fn restore_cohort_resets_a_member_without_route_refresh() {
     restore.finish().await;
 }
 
+/// At width two, both replies are held across three
+/// grant windows. The outstanding cap must stop new issues; a reply then
+/// releases a slot, and the reopened window grants only its width rather than
+/// replaying the three missed intervals as a catch-up burst.
+#[tokio::test(start_paused = true)]
+async fn deferred_refresh_holds_every_reply_at_width_two() {
+    const WIDTH: usize = 2;
+    let peers: Vec<IpAddr> = (1..=6)
+        .map(|octet| IpAddr::V4(Ipv4Addr::new(10, 48, 0, octet)))
+        .collect();
+    let seen = RefreshLog::default();
+    let mut manager = test_peer_manager();
+    manager.set_deferred_refresh_issue_width(WIDTH);
+    let (tx, rx) = mpsc::channel(16);
+    manager.rib_tx = tx;
+    let _rib = spawn_restore_rib_stub(rx, true);
+
+    let (held0, held_rx0) = oneshot::channel();
+    let (held1, held_rx1) = oneshot::channel();
+    let mut held = [Some(held0), Some(held1)].into_iter();
+    for &peer in &peers {
+        let first_refresh = match held.next().flatten() {
+            Some(held) => FirstRefresh::Hold(held),
+            None => FirstRefresh::Accept,
+        };
+        let handle =
+            deferred_dispatch_test_session(peer, Arc::clone(&seen), None, first_refresh, None);
+        insert_test_managed_peer(&mut manager, peer, handle, false);
+    }
+
+    let apply =
+        manager.apply_resolved_policy_snapshot_classified(import_and_export_targets(&peers), true);
+    let observe = async {
+        let first = tokio::time::timeout(Duration::from_secs(30), held_rx0)
+            .await
+            .expect("the apply reached the paced dispatch")
+            .expect("the first grant issued its refresh");
+        let second = tokio::time::timeout(Duration::from_secs(30), held_rx1)
+            .await
+            .expect("the apply issued the second opening-window grant")
+            .expect("the second grant issued its refresh");
+        // Both opening-window grants are outstanding. Serve three further
+        // windows with both replies held: no further request may start.
+        tokio::time::advance(rustbgpd_rib::FLUSH_POLL_BUDGET * 3u32 + Duration::from_millis(1))
+            .await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            WIDTH,
+            "an outstanding reply releases a slot, not a grant, so a full flight set starts nothing"
+        );
+
+        // Immediate acks in the same instant: the reopened window issues its
+        // width once, not one width per missed interval.
+        let released = tokio::time::Instant::now();
+        first
+            .send(Ok(()))
+            .expect("the manager still awaits the first reply");
+        second
+            .send(Ok(()))
+            .expect("the manager still awaits the second reply");
+        // The paused runtime advances to this deadline only after runnable
+        // issues and immediate acknowledgements have settled.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let early = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&(_, _, started)| started >= released)
+            .filter(|&&(_, _, started)| started < released + rustbgpd_rib::FLUSH_POLL_BUDGET)
+            .count();
+        assert_eq!(
+            early, WIDTH,
+            "the reopened window must issue exactly its width, not one width per missed interval"
+        );
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(apply, observe)
+    })
+    .await
+    .expect("the paced dispatch settles every member");
+    result.expect("every peer answers its single family refresh");
+    let mut refreshed: Vec<_> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|&(peer, _, _)| peer)
+        .collect();
+    refreshed.sort_unstable();
+    let mut expected = peers.clone();
+    expected.sort_unstable();
+    assert_eq!(
+        refreshed, expected,
+        "every eligible peer is refreshed exactly once"
+    );
+}
+
+/// Session model for the replaced-primary regression: answers the policy
+/// legs and a state query that turns Idle exactly when the test says the
+/// session fell, then accepts the retirement command. Any refresh it is
+/// asked for is recorded, which is what the epoch check must prevent.
+fn replaceable_primary_session(
+    addr: IpAddr,
+    refreshes: RefreshLog,
+    established: Arc<AtomicBool>,
+    dispatch_probe: (RefreshLog, Arc<Notify>),
+) -> PeerHandle {
+    use rustbgpd_transport::PeerCommand;
+
+    let (session_tx, mut session_rx) = mpsc::channel::<PeerCommand>(16);
+    let task = tokio::spawn(async move {
+        while let Some(command) = session_rx.recv().await {
+            match command {
+                PeerCommand::UpdateImportPolicy { reply, .. }
+                | PeerCommand::UpdateExportPolicy { reply, .. }
+                | PeerCommand::UpdateGracefulShutdown { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
+                PeerCommand::UpdateRuntimeConfig { reply, .. } => {
+                    let _ = reply.send(Ok(false));
+                }
+                PeerCommand::QueryState { reply } => {
+                    let state = if established.load(Ordering::SeqCst) {
+                        SessionState::Established
+                    } else {
+                        SessionState::Idle
+                    };
+                    let _ = reply.send(policy_test_peer_state(addr, state));
+                    // Only dispatch probes come after the first peer's refresh.
+                    if !dispatch_probe.0.lock().unwrap().is_empty() {
+                        dispatch_probe.1.notify_one();
+                    }
+                }
+                PeerCommand::SendRouteRefresh { afi, reply, .. } => {
+                    refreshes
+                        .lock()
+                        .unwrap()
+                        .push((addr, afi, tokio::time::Instant::now()));
+                    let _ = reply.send(Ok(()));
+                }
+                PeerCommand::ShutdownUnlessEstablished { reply, ticket }
+                | PeerCommand::ShutdownUnlessConnected { reply, ticket } => {
+                    if !ticket.claim() {
+                        continue;
+                    }
+                    let shut_down = !established.load(Ordering::SeqCst);
+                    let _ = reply.send(Ok(shut_down));
+                    if shut_down {
+                        break;
+                    }
+                }
+                PeerCommand::Shutdown | PeerCommand::Stop { .. } => break,
+                _ => {}
+            }
+        }
+        Ok(())
+    });
+    PeerHandle::from_parts(session_tx, task)
+}
+
+enum ReplaceAt {
+    BeforeProbe,
+    BeforeGrant,
+}
+
+/// W=1 lets the first member hold the only slot or spend the only grant.
+async fn epoch_replacement_before_issue(require_clean: bool, at: ReplaceAt) {
+    let holder = IpAddr::V4(Ipv4Addr::new(10, 49, 0, 1));
+    let replaced = IpAddr::V4(Ipv4Addr::new(10, 49, 0, 2));
+    let candidate_session_id = 9_001;
+
+    let holder_refreshes = RefreshLog::default();
+    let primary_refreshes = RefreshLog::default();
+    let established = Arc::new(AtomicBool::new(true));
+    let candidate_counters = Arc::new(CohortSessionCounters::default());
+    let probed = Arc::new(Notify::new());
+
+    let mut manager = test_peer_manager();
+    manager.set_deferred_refresh_issue_width(1);
+    let (tx, rx) = mpsc::channel(16);
+    manager.rib_tx = tx;
+    let rib = spawn_restore_rib_stub(rx, true);
+
+    let (held_tx, held_rx) = oneshot::channel();
+    let holder_handle = deferred_dispatch_test_session(
+        holder,
+        Arc::clone(&holder_refreshes),
+        None,
+        FirstRefresh::Hold(held_tx),
+        None,
+    );
+    insert_test_managed_peer(&mut manager, holder, holder_handle, false);
+    insert_test_managed_peer_with_asn(
+        &mut manager,
+        replaced,
+        65002,
+        replaceable_primary_session(
+            replaced,
+            Arc::clone(&primary_refreshes),
+            Arc::clone(&established),
+            (holder_refreshes, Arc::clone(&probed)),
+        ),
+        false,
+    );
+    let primary_session_id = manager.peers[&key(replaced)].session_id();
+    attach_test_pending_inbound(
+        &mut manager,
+        replaced,
+        import_tolerant_cohort_test_session(replaced, Arc::clone(&candidate_counters), None),
+        candidate_session_id,
+    );
+
+    let notify_tx = manager.session_notify_tx.clone();
+    let targets = import_and_export_targets(&[holder, replaced]);
+    let target_import = targets[1]
+        .import_policy
+        .clone()
+        .expect("changed import chain");
+    let apply = manager.apply_resolved_policy_snapshot_classified(targets, require_clean);
+    let drive = async {
+        let holder_reply = held_rx.await.unwrap();
+        let outstanding = match at {
+            ReplaceAt::BeforeProbe => Some(holder_reply),
+            ReplaceAt::BeforeGrant => {
+                holder_reply.send(Ok(())).unwrap();
+                probed.notified().await;
+                None
+            }
+        };
+        established.store(false, Ordering::SeqCst);
+        notify_tx
+            .send(rustbgpd_transport::SessionNotification::BackToIdle {
+                session_id: primary_session_id,
+                role: rustbgpd_transport::SessionRole::Primary,
+                peer_addr: replaced,
+            })
+            .expect("the session notification lane is open");
+        if let Some(reply) = outstanding {
+            reply.send(Ok(())).unwrap();
+        }
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(apply, drive)
+    })
+    .await
+    .expect("the apply settles after the session notification");
+    let applied = result.expect("replacement before issue must not roll back the walk");
+    assert!(applied.iter().any(|p| p.address == replaced));
+    let promoted = &manager.peers[&key(replaced)];
+    assert_eq!(promoted.session_id(), candidate_session_id);
+    assert_eq!(promoted.import_policy.as_ref(), Some(&target_import));
+    assert!(!promoted.pending_refresh && !promoted.pending_export_apply);
+    assert!(primary_refreshes.lock().unwrap().is_empty());
+    assert_eq!(candidate_counters.refreshes.load(Ordering::SeqCst), 0);
+    assert_eq!(rib.rollback_restores.load(Ordering::SeqCst), 0);
+    let sync = candidate_counters.promotion_import.lock().unwrap();
+    assert_eq!(
+        sync.as_ref(),
+        Some(&target_import),
+        "import chain the candidate held at promotion"
+    );
+}
+
+/// Under clean convergence the captured primary is replaced before its
+/// deferred issue. The promoted candidate already holds the committed chain,
+/// so its replay converges the peer: the apply commits without a refresh and
+/// without rolling back the peers that already applied.
+#[tokio::test(start_paused = true)]
+async fn clean_epoch_replacement_before_issue_commits_on_the_promoted_chain() {
+    Box::pin(epoch_replacement_before_issue(true, ReplaceAt::BeforeProbe)).await;
+}
+
+/// Under non-clean convergence the replaced member is skipped with no
+/// pending refresh armed and no refresh or debt transferred to the
+/// replacement, while the snapshot still commits on the promoted chain.
+#[tokio::test(start_paused = true)]
+async fn non_clean_epoch_replacement_skips_without_transferring_debt() {
+    Box::pin(epoch_replacement_before_issue(
+        false,
+        ReplaceAt::BeforeProbe,
+    ))
+    .await;
+}
+
+/// The replacement lands after the member's dispatch probe answered
+/// Established but before its grant. The captured plan must be dropped, not
+/// issued against either session: the promoted session already holds the
+/// committed chain.
+#[tokio::test(start_paused = true)]
+async fn clean_epoch_replacement_after_probe_before_grant_drops_the_plan() {
+    Box::pin(epoch_replacement_before_issue(true, ReplaceAt::BeforeGrant)).await;
+}
+
+/// The primary's third state query is the deferred dispatch probe: it reports
+/// Idle so the non-clean probe arms the session's pending refresh without
+/// issuing a request. Later queries are the retirement handshake, which this
+/// session always concedes. Every refresh is refused by ending the session,
+/// so a rearmed obligation would be visible as debt.
+///
+/// With `replace_on_restore`, the session models a primary that drops while
+/// the rollback's restore lands: its second import install reports
+/// `BackToIdle` for itself, so the replacement is promoted after the rollback
+/// planned this member but before the rollback reaches its refresh.
+fn probe_idle_primary_session(
+    addr: IpAddr,
+    refreshes: RefreshLog,
+    replace_on_restore: Option<(
+        rustbgpd_transport::SessionNotificationSender,
+        Arc<std::sync::atomic::AtomicU64>,
+    )>,
+) -> PeerHandle {
+    use rustbgpd_transport::PeerCommand;
+
+    let (session_tx, mut session_rx) = mpsc::channel::<PeerCommand>(16);
+    let task = tokio::spawn(async move {
+        let mut queries = 0usize;
+        let mut imports = 0usize;
+        while let Some(command) = session_rx.recv().await {
+            match command {
+                PeerCommand::QueryState { reply } => {
+                    queries += 1;
+                    let state = if queries >= 3 {
+                        SessionState::Idle
+                    } else {
+                        SessionState::Established
+                    };
+                    let _ = reply.send(policy_test_peer_state(addr, state));
+                }
+                PeerCommand::UpdateImportPolicy { reply, .. } => {
+                    imports += 1;
+                    if imports == 2
+                        && let Some((notify, own_id)) = &replace_on_restore
+                    {
+                        let _ = notify.send(rustbgpd_transport::SessionNotification::BackToIdle {
+                            session_id: own_id.load(Ordering::SeqCst),
+                            role: rustbgpd_transport::SessionRole::Primary,
+                            peer_addr: addr,
+                        });
+                    }
+                    let _ = reply.send(Ok(()));
+                }
+                PeerCommand::UpdateExportPolicy { reply, .. }
+                | PeerCommand::UpdateGracefulShutdown { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
+                PeerCommand::UpdateRuntimeConfig { reply, .. } => {
+                    let _ = reply.send(Ok(false));
+                }
+                PeerCommand::SendRouteRefresh { afi, reply, .. } => {
+                    refreshes
+                        .lock()
+                        .unwrap()
+                        .push((addr, afi, tokio::time::Instant::now()));
+                    let _ = reply.send(Err(rustbgpd_transport::PeerCommandError::SessionExited));
+                }
+                PeerCommand::ShutdownUnlessEstablished { reply, ticket }
+                | PeerCommand::ShutdownUnlessConnected { reply, ticket } => {
+                    if !ticket.claim() {
+                        continue;
+                    }
+                    let _ = reply.send(Ok(true));
+                    break;
+                }
+                PeerCommand::Shutdown | PeerCommand::Stop { .. } | PeerCommand::CollisionDump => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    });
+    PeerHandle::from_parts(session_tx, task)
+}
+
+/// The promotion candidate: it acknowledges the sync and the claim, then
+/// refuses the rollback refresh by reporting it is not Established.
+fn refresh_unavailable_candidate_session(addr: IpAddr, refreshes: Arc<AtomicUsize>) -> PeerHandle {
+    use rustbgpd_transport::PeerCommand;
+
+    let (session_tx, mut session_rx) = mpsc::channel::<PeerCommand>(16);
+    let task = tokio::spawn(async move {
+        while let Some(command) = session_rx.recv().await {
+            match command {
+                PeerCommand::QueryState { reply } => {
+                    let _ = reply.send(policy_test_peer_state(addr, SessionState::Established));
+                }
+                PeerCommand::UpdateImportPolicy { reply, .. }
+                | PeerCommand::UpdateExportPolicy { reply, .. }
+                | PeerCommand::UpdateGracefulShutdown { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
+                PeerCommand::UpdateRuntimeConfig { reply, .. } => {
+                    let _ = reply.send(Ok(false));
+                }
+                PeerCommand::ClaimCollisionPromotion { reply } => {
+                    let _ = reply.send(true);
+                }
+                PeerCommand::SendRouteRefresh { reply, .. } => {
+                    refreshes.fetch_add(1, Ordering::SeqCst);
+                    let _ = reply.send(Err(rustbgpd_transport::PeerCommandError::NotEstablished));
+                }
+                PeerCommand::ShutdownUnlessEstablished { reply, ticket }
+                | PeerCommand::ShutdownUnlessConnected { reply, ticket } => {
+                    if !ticket.claim() {
+                        continue;
+                    }
+                    let _ = reply.send(Ok(true));
+                    break;
+                }
+                PeerCommand::Shutdown | PeerCommand::Stop { .. } | PeerCommand::CollisionDump => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    });
+    PeerHandle::from_parts(session_tx, task)
+}
+
 /// The RIB commands a two-member cohort rollback sends, after its forward
 /// authoritative batch fails. The mock answers the clean restore with
 /// `clean`, any authoritative restore with exact receipts, and records each
@@ -4431,6 +4990,193 @@ fn post_commit_rollback_test_session(
         Ok(())
     });
     PeerHandle::from_parts(session_tx, task)
+}
+
+/// A non-clean probe can arm the original session's retry, and a replacement
+/// can be promoted before the rollback reaches that member. The replacement
+/// never inherits the original epoch's intent: restoring its prior chain is
+/// enough, so a rollback refresh that reports `NotEstablished` must leave it
+/// with no pending debt.
+#[tokio::test]
+async fn probe_armed_obligation_is_not_transferred_to_a_promoted_replacement() {
+    use rustbgpd_api::peer_types::PolicySnapshotApplyError;
+
+    let armed = IpAddr::V4(Ipv4Addr::new(10, 49, 2, 1));
+    let rejected = IpAddr::V4(Ipv4Addr::new(10, 49, 2, 2));
+    let candidate_session_id = 9_777;
+    let armed_refreshes = RefreshLog::default();
+    let rejected_refreshes = RefreshLog::default();
+    let candidate_refreshes = Arc::new(AtomicUsize::new(0));
+
+    let mut manager = test_peer_manager();
+    manager.set_deferred_refresh_issue_width(1);
+    let (tx, rx) = mpsc::channel(16);
+    manager.rib_tx = tx;
+    let rib = spawn_restore_rib_stub(rx, true);
+    insert_test_managed_peer(
+        &mut manager,
+        armed,
+        probe_idle_primary_session(armed, Arc::clone(&armed_refreshes), None),
+        false,
+    );
+    let primary_session_id = manager.peers[&key(armed)].session_id();
+    attach_test_pending_inbound(
+        &mut manager,
+        armed,
+        refresh_unavailable_candidate_session(armed, Arc::clone(&candidate_refreshes)),
+        candidate_session_id,
+    );
+    let (held_tx, held_rx) = oneshot::channel();
+    insert_test_managed_peer(
+        &mut manager,
+        rejected,
+        deferred_dispatch_test_session(
+            rejected,
+            Arc::clone(&rejected_refreshes),
+            None,
+            FirstRefresh::Hold(held_tx),
+            None,
+        ),
+        false,
+    );
+    let notify_tx = manager.session_notify_tx.clone();
+    let apply = manager
+        .apply_policy_impact_snapshot(import_and_export_targets(&[armed, rejected]), Vec::new());
+    let drive = async {
+        // The rejected member's held request proves the dispatch already
+        // probed and armed the first member.
+        let held = held_rx
+            .await
+            .expect("the rejected member's refresh request");
+        notify_tx
+            .send(rustbgpd_transport::SessionNotification::BackToIdle {
+                session_id: primary_session_id,
+                role: rustbgpd_transport::SessionRole::Primary,
+                peer_addr: armed,
+            })
+            .expect("the session notification lane is open");
+        held.send(Err(rustbgpd_transport::PeerCommandError::NotEstablished))
+            .expect("the held refresh is still awaiting release");
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(apply, drive)
+    })
+    .await
+    .expect("the apply settles after the replacement and rejection");
+    let failure = result.expect_err("the rejected refresh must fail the snapshot");
+    assert!(
+        matches!(failure, PolicySnapshotApplyError::NoEffect(_)),
+        "the rollback fully compensated: {failure}"
+    );
+    let promoted = &manager.peers[&key(armed)];
+    assert_eq!(
+        promoted.session_id(),
+        candidate_session_id,
+        "the armed member's primary must be replaced before its rollback turn"
+    );
+    assert!(
+        !promoted.pending_refresh,
+        "the original epoch's armed retry must not transfer to the promoted replacement"
+    );
+    assert!(promoted.import_policy.is_none() && promoted.export_policy.is_none());
+    assert!(
+        candidate_refreshes.load(Ordering::SeqCst) >= 1,
+        "the rollback must ask the replacement, so the guard decides its pending state"
+    );
+    assert!(armed_refreshes.lock().unwrap().is_empty());
+    assert_eq!(rib.rollback_restores.load(Ordering::SeqCst), 1);
+    drop(manager);
+}
+
+/// A primary that drops while the rollback's restore lands is promoted after
+/// the rollback planned its member but before the rollback reaches its
+/// refresh. The rollback saw the member go down, so it skips the refresh for
+/// the replacement; the probe-armed retry, however, belongs to the replaced
+/// session and must not become the replacement's pending debt.
+#[tokio::test]
+async fn late_promotion_during_rollback_does_not_inherit_probe_armed_refresh() {
+    use rustbgpd_api::peer_types::PolicySnapshotApplyError;
+
+    let armed = IpAddr::V4(Ipv4Addr::new(10, 49, 3, 1));
+    let rejected = IpAddr::V4(Ipv4Addr::new(10, 49, 3, 2));
+    let candidate_session_id = 9_778;
+    let armed_refreshes = RefreshLog::default();
+    let rejected_refreshes = RefreshLog::default();
+    let candidate_refreshes = Arc::new(AtomicUsize::new(0));
+
+    let mut manager = test_peer_manager();
+    manager.set_deferred_refresh_issue_width(1);
+    let (tx, rx) = mpsc::channel(16);
+    manager.rib_tx = tx;
+    let rib = spawn_restore_rib_stub(rx, true);
+    let own_id = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let notify_for_primary = manager.session_notify_tx.clone();
+    insert_test_managed_peer(
+        &mut manager,
+        armed,
+        probe_idle_primary_session(
+            armed,
+            Arc::clone(&armed_refreshes),
+            Some((notify_for_primary, Arc::clone(&own_id))),
+        ),
+        false,
+    );
+    own_id.store(manager.peers[&key(armed)].session_id(), Ordering::SeqCst);
+    attach_test_pending_inbound(
+        &mut manager,
+        armed,
+        refresh_unavailable_candidate_session(armed, Arc::clone(&candidate_refreshes)),
+        candidate_session_id,
+    );
+    let (held_tx, held_rx) = oneshot::channel();
+    insert_test_managed_peer(
+        &mut manager,
+        rejected,
+        deferred_dispatch_test_session(
+            rejected,
+            Arc::clone(&rejected_refreshes),
+            None,
+            FirstRefresh::Hold(held_tx),
+            None,
+        ),
+        false,
+    );
+    let apply = manager
+        .apply_policy_impact_snapshot(import_and_export_targets(&[armed, rejected]), Vec::new());
+    let drive = async {
+        let held = held_rx
+            .await
+            .expect("the rejected member's refresh request");
+        held.send(Err(rustbgpd_transport::PeerCommandError::NotEstablished))
+            .expect("the held refresh is still awaiting release");
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(apply, drive)
+    })
+    .await
+    .expect("the apply settles after the late promotion and rejection");
+    let failure = result.expect_err("the rejected refresh must fail the snapshot");
+    assert!(
+        matches!(failure, PolicySnapshotApplyError::NoEffect(_)),
+        "the rollback must leave no effects behind: {failure}"
+    );
+    let promoted = &manager.peers[&key(armed)];
+    assert_eq!(
+        promoted.session_id(),
+        candidate_session_id,
+        "the dropped primary must be replaced during the rollback"
+    );
+    assert!(
+        !promoted.pending_refresh,
+        "the replaced session's probe-armed retry must not transfer to its replacement"
+    );
+    assert!(
+        candidate_refreshes.load(Ordering::SeqCst) == 0,
+        "the rollback skips the refresh for a member it saw drop; debt alone is the bug"
+    );
+    assert!(armed_refreshes.lock().unwrap().is_empty());
+    assert_eq!(rib.rollback_restores.load(Ordering::SeqCst), 1);
+    drop(manager);
 }
 
 /// The session-side restore chain at the two-member, 70%-tagged ordering: a

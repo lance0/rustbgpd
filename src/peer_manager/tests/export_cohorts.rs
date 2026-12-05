@@ -3949,6 +3949,9 @@ async fn unit_route_refreshes_do_not_spend_the_next_units_stall_timeout() {
     });
     let mut manager = test_peer_manager();
     manager.rib_tx = rib_tx;
+    // Keep the 300 independent refresh waits on the critical path: the
+    // following RIB command must still succeed after >120 s of session work.
+    manager.set_deferred_refresh_issue_width(1);
     let installs = Arc::new(AtomicUsize::new(0));
     for &address in cohort.iter().chain([&retrying]) {
         insert_test_managed_peer(
@@ -4012,6 +4015,364 @@ async fn unit_route_refreshes_do_not_spend_the_next_units_stall_timeout() {
             ("batch", 100, 0),
             // 100 members x 3 families x 450 ms of Route Refreshes later.
             ("single", 1, 135),
+        ]
+    );
+}
+
+/// A session whose `QueryState` answers follow `states` in order (further
+/// queries keep the last entry), acknowledging both policy installs and
+/// answering every Route Refresh with `refresh_error` when one is set.
+fn scripted_state_policy_handle(
+    peer_addr: IpAddr,
+    states: Vec<SessionState>,
+    refresh_error: Option<rustbgpd_transport::PeerCommandError>,
+    refreshes: Arc<AtomicUsize>,
+) -> PeerHandle {
+    use rustbgpd_transport::PeerCommand;
+
+    let (session_tx, mut session_rx) = mpsc::channel::<PeerCommand>(8);
+    let task = tokio::spawn(async move {
+        let mut queries = 0usize;
+        while let Some(command) = session_rx.recv().await {
+            match command {
+                PeerCommand::QueryState { reply } => {
+                    let fsm_state = states
+                        .get(queries)
+                        .copied()
+                        .or_else(|| states.last().copied())
+                        .unwrap_or(SessionState::Established);
+                    queries += 1;
+                    let mut state = policy_test_peer_state(peer_addr, fsm_state);
+                    state.negotiated_session = (fsm_state == SessionState::Established)
+                        .then(|| test_negotiated_session(true));
+                    let _ = reply.send(state);
+                }
+                PeerCommand::UpdateImportPolicy { reply, .. }
+                | PeerCommand::UpdateExportPolicy { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
+                PeerCommand::SendRouteRefresh { reply, .. } => {
+                    refreshes.fetch_add(1, Ordering::SeqCst);
+                    let _ = reply.send(match refresh_error.as_ref() {
+                        Some(error) => Err(error.clone()),
+                        None => Ok(()),
+                    });
+                }
+                PeerCommand::Shutdown | PeerCommand::Stop { .. } | PeerCommand::CollisionDump => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    });
+    PeerHandle::from_parts(session_tx, task)
+}
+
+fn fail_export_unit(
+    y: IpAddr,
+) -> (
+    mpsc::Sender<RibUpdate>,
+    tokio::task::JoinHandle<RecordedRibCommands>,
+) {
+    let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(32);
+    let rib_task = tokio::spawn(async move {
+        let mut seen: RecordedRibCommands = Vec::new();
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
+            match update {
+                RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                    replacements,
+                    reply,
+                } => {
+                    let members = replacement_addrs(&replacements);
+                    let refused = members == vec![y];
+                    seen.push(("batch", members));
+                    let _ = reply.send(if refused {
+                        Err(rustbgpd_rib::RibCommandError::internal(
+                            "second unit refused",
+                        ))
+                    } else {
+                        Ok(Vec::new())
+                    });
+                }
+                RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+                    replacements,
+                    reply,
+                } => {
+                    seen.push(("restore", replacement_addrs(&replacements)));
+                    let _ = reply.send(Ok(restored_receipts(&replacements)));
+                }
+                _ => {}
+            }
+        }
+        seen
+    });
+    (rib_tx, rib_task)
+}
+
+/// A non-clean walk arms the pending refresh of a member its deferred probe
+/// found not yet Established. That debt must survive a later unit's failure:
+/// the forward step never issued a request, so a rollback whose own refresh
+/// loses the session cannot prove Adj-RIB-In moved back. The captured prior
+/// has no pending refresh, so restoring it instead of rearming silently drops
+/// the obligation and the member keeps routes filtered under the candidate
+/// import chain after it re-establishes.
+#[tokio::test]
+async fn non_clean_deferred_refresh_keeps_pending_when_rollback_refresh_ends_session() {
+    use super::super::policy::PolicySnapshotFailureKind;
+    use rustbgpd_api::peer_types::ResolvedPeerPolicy;
+
+    let x = IpAddr::V4(Ipv4Addr::new(10, 36, 11, 1));
+    let y = IpAddr::V4(Ipv4Addr::new(10, 36, 11, 2));
+    let (rib_tx, rib_task) = fail_export_unit(y);
+    let mut manager = test_peer_manager();
+    manager.rib_tx = rib_tx;
+    let x_refreshes = Arc::new(AtomicUsize::new(0));
+    // Preflight, the forward apply, the deferred probe, then the rollback.
+    insert_test_managed_peer(
+        &mut manager,
+        x,
+        scripted_state_policy_handle(
+            x,
+            vec![
+                SessionState::Established,
+                SessionState::Established,
+                SessionState::Idle,
+                SessionState::Established,
+            ],
+            Some(rustbgpd_transport::PeerCommandError::SessionExited),
+            Arc::clone(&x_refreshes),
+        ),
+        false,
+    );
+    // Preflight, the forward apply, then the rollback; its own unit's RIB
+    // batch fails, which fails the walk.
+    insert_test_managed_peer(
+        &mut manager,
+        y,
+        scripted_state_policy_handle(
+            y,
+            vec![
+                SessionState::Established,
+                SessionState::Established,
+                SessionState::Established,
+            ],
+            None,
+            Arc::new(AtomicUsize::new(0)),
+        ),
+        false,
+    );
+    let import_next = validation_policy_chain(ImportValidationDependency::Rpki);
+    let result = manager
+        .apply_resolved_policy_snapshot_classified(
+            vec![
+                ResolvedPeerPolicy {
+                    address: x,
+                    interface: None,
+                    import_policy: Some(import_next.clone()),
+                    export_policy: Some(distinct_deny_policy_chain(1)),
+                },
+                ResolvedPeerPolicy {
+                    address: y,
+                    interface: None,
+                    import_policy: Some(import_next),
+                    export_policy: Some(distinct_deny_policy_chain(4)),
+                },
+            ],
+            false,
+        )
+        .await;
+    let failure = result.expect_err("the second unit's refused batch must fail the walk");
+    assert_eq!(failure.kind, PolicySnapshotFailureKind::FullyCompensated);
+    assert!(
+        failure.message().contains("second unit refused"),
+        "the walk must fail at the later unit's batch: {}",
+        failure.message()
+    );
+    assert_eq!(
+        x_refreshes.load(Ordering::SeqCst),
+        1,
+        "the forward step issued no refresh for the not-yet-Established member; only the rollback asked"
+    );
+    let state = manager.peers.get(&key(x)).unwrap();
+    assert!(
+        state.import_policy.is_none() && state.export_policy.is_none(),
+        "the rollback restored the original chains despite losing the refresh"
+    );
+    assert!(
+        state.pending_refresh,
+        "a rollback refresh that never reached the member must keep the forward step's pending refresh"
+    );
+    drop(manager);
+    assert_eq!(
+        rib_task.await.unwrap(),
+        vec![
+            ("batch", vec![x]),
+            ("batch", vec![y]),
+            ("restore", vec![x, y]),
+        ]
+    );
+}
+
+/// A non-clean dispatch probes its members in caller order. The first
+/// member's probe cannot prove its session is Established, so it arms that
+/// session's pending refresh without issuing a request. The next member's
+/// refresh is rejected, which fails the dispatch; the first member's
+/// obligation never reached `delivered`, but it is already armed on the
+/// original session, so the rollback must treat its Adj-RIB-In as possibly
+/// moved. A rollback refresh that then loses the session must keep the retry.
+/// A later member the failure stopped before issuing owes nothing: the fix
+/// must not blanket-mark every unissued member.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the fixture keeps the three scripted sessions, one shared RIB model, and both obligation assertions in one scenario"
+)]
+async fn non_clean_probe_armed_obligation_survives_same_dispatch_failure() {
+    use rustbgpd_api::peer_types::{PolicySnapshotApplyError, ResolvedPeerPolicy};
+
+    let [armed, rejected, unissued] = [
+        IpAddr::V4(Ipv4Addr::new(10, 36, 12, 1)),
+        IpAddr::V4(Ipv4Addr::new(10, 36, 12, 2)),
+        IpAddr::V4(Ipv4Addr::new(10, 36, 12, 3)),
+    ];
+    let armed_refreshes = Arc::new(AtomicUsize::new(0));
+    let rejected_refreshes = Arc::new(AtomicUsize::new(0));
+    let unissued_refreshes = Arc::new(AtomicUsize::new(0));
+    let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(16);
+    let rib_task = tokio::spawn(async move {
+        let mut seen: RecordedRibCommands = Vec::new();
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
+            match update {
+                RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
+                RibUpdate::ReplacePeerExportPolicies {
+                    replacements,
+                    reply,
+                    ..
+                } => {
+                    seen.push(("cohort", replacement_addrs(&replacements)));
+                    let _ = reply.send(Ok(rustbgpd_rib::ExportPolicyCohortOutcome::Committed));
+                }
+                RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+                    replacements,
+                    reply,
+                } => {
+                    seen.push(("restore", replacement_addrs(&replacements)));
+                    let _ = reply.send(Ok(restored_receipts(&replacements)));
+                }
+                _ => {}
+            }
+        }
+        seen
+    });
+    let mut manager = test_peer_manager();
+    manager.rib_tx = rib_tx;
+    // One request in flight stops the dispatch from probing past the
+    // rejected member, leaving the last member unissued.
+    manager.set_deferred_refresh_issue_width(1);
+    let established = SessionState::Established;
+    insert_test_managed_peer(
+        &mut manager,
+        armed,
+        scripted_state_policy_handle(
+            armed,
+            // preflight, cohort mask, deferred probe, rollback
+            vec![established, established, SessionState::Idle, established],
+            Some(rustbgpd_transport::PeerCommandError::SessionExited),
+            Arc::clone(&armed_refreshes),
+        ),
+        false,
+    );
+    insert_test_managed_peer(
+        &mut manager,
+        rejected,
+        scripted_state_policy_handle(
+            rejected,
+            vec![established; 4],
+            Some(rustbgpd_transport::PeerCommandError::NotEstablished),
+            Arc::clone(&rejected_refreshes),
+        ),
+        false,
+    );
+    insert_test_managed_peer(
+        &mut manager,
+        unissued,
+        scripted_state_policy_handle(
+            unissued,
+            vec![established; 4],
+            Some(rustbgpd_transport::PeerCommandError::SessionExited),
+            Arc::clone(&unissued_refreshes),
+        ),
+        false,
+    );
+    let import_next = validation_policy_chain(ImportValidationDependency::Rpki);
+    // One installed/target export pair, so all three are probed and refreshed
+    // by one dispatch, in caller order.
+    let export_next = distinct_deny_policy_chain(1);
+    // The production live-impact entry: it applies non-clean, the path whose
+    // probe can arm an obligation without a clean-state proof.
+    let result = manager
+        .apply_policy_impact_snapshot(
+            [armed, rejected, unissued]
+                .into_iter()
+                .map(|address| ResolvedPeerPolicy {
+                    address,
+                    interface: None,
+                    import_policy: Some(import_next.clone()),
+                    export_policy: Some(export_next.clone()),
+                })
+                .collect(),
+            Vec::new(),
+        )
+        .await;
+    let failure = result.expect_err("the rejected refresh must fail the snapshot");
+    let message = failure.to_string();
+    assert!(
+        matches!(failure, PolicySnapshotApplyError::NoEffect(_)),
+        "the rollback fully compensated: {message}"
+    );
+    assert!(
+        message.contains("route refresh") && message.contains("already-applied peers restored"),
+        "the walk must fail at the rejected refresh: {message}"
+    );
+    assert_eq!(
+        armed_refreshes.load(Ordering::SeqCst),
+        1,
+        "the forward dispatch issued no request for the probe-armed member; only the rollback asked"
+    );
+    assert_eq!(
+        rejected_refreshes.load(Ordering::SeqCst),
+        2,
+        "the rejected member's forward request and the rollback's retry"
+    );
+    assert_eq!(
+        unissued_refreshes.load(Ordering::SeqCst),
+        1,
+        "the failure stopped the third member before its forward request; only the rollback asked"
+    );
+    for peer in [armed, rejected, unissued] {
+        let state = manager.peers.get(&key(peer)).unwrap();
+        assert!(
+            state.import_policy.is_none() && state.export_policy.is_none(),
+            "{peer} chains must be restored despite the lost refresh"
+        );
+    }
+    assert!(
+        manager.peers[&key(armed)].pending_refresh,
+        "a probe-armed obligation must survive the partial failure and a rollback refresh that ends the session"
+    );
+    assert!(
+        !manager.peers[&key(unissued)].pending_refresh,
+        "an unissued member owes no refresh; the fix must not blanket-mark it"
+    );
+    drop(manager);
+    assert_eq!(
+        rib_task.await.unwrap(),
+        vec![
+            ("cohort", vec![armed, rejected, unissued]),
+            ("restore", vec![armed, rejected, unissued]),
         ]
     );
 }

@@ -181,6 +181,7 @@ async fn send_route_update_batches_ipv4_routes_with_identical_attributes() {
         labeled_withdraw: vec![],
         rtc_withdraw: vec![],
         request_refresh_all_negotiated: false,
+        clean_delivery: None,
         shared_group_encode: None,
     });
     let Message::Update(msg) = read_single_bgp_message(&mut server).await else {
@@ -579,6 +580,7 @@ async fn send_route_update_splits_ipv6_routes_by_next_hop() {
         labeled_withdraw: vec![],
         rtc_withdraw: vec![],
         request_refresh_all_negotiated: false,
+        clean_delivery: None,
         shared_group_encode: None,
     });
     let Message::Update(first) = read_single_bgp_message(&mut server).await else {
@@ -1777,6 +1779,7 @@ async fn send_route_update_uses_ipv6_specific_next_hop_override() {
         labeled_withdraw: vec![],
         rtc_withdraw: vec![],
         request_refresh_all_negotiated: false,
+        clean_delivery: None,
         shared_group_encode: None,
     });
     let Message::Update(msg) = read_single_bgp_message(&mut server).await else {

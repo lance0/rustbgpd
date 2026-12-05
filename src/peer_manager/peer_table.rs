@@ -115,6 +115,20 @@ impl PeerTable {
         self.peers.get_mut(key).map(|peer| &mut peer.state)
     }
 
+    /// Mutable state for `key`, only while `session_id` still owns it. One
+    /// lookup keeps a caller's session-generation check and its mutation on
+    /// the same entry.
+    pub(super) fn get_mut_for_session(
+        &mut self,
+        key: &PeerKey,
+        session_id: u64,
+    ) -> Option<&mut ManagedPeerState> {
+        self.peers
+            .get_mut(key)
+            .filter(|peer| peer.session_id == session_id)
+            .map(|peer| &mut peer.state)
+    }
+
     /// Mutable state together with the current session's handle, which
     /// stays read-only.
     pub(super) fn get_mut_with_handle(

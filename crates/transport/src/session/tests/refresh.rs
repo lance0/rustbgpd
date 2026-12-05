@@ -849,6 +849,7 @@ async fn send_route_update_emits_route_refresh_requests_for_all_negotiated_famil
         labeled_withdraw: vec![],
         rtc_withdraw: vec![],
         request_refresh_all_negotiated: true,
+        clean_delivery: None,
         shared_group_encode: None,
     });
     let mut refreshed = Vec::new();
@@ -912,6 +913,7 @@ async fn send_route_update_skips_route_refresh_request_without_capability() {
         labeled_withdraw: vec![],
         rtc_withdraw: vec![],
         request_refresh_all_negotiated: true,
+        clean_delivery: None,
         shared_group_encode: None,
     });
     // The first wire message must be the EoR UPDATE — no ROUTE-REFRESH

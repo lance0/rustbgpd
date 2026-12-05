@@ -67,6 +67,11 @@ impl Member {
         while let Ok(envelope) = self.exports.try_recv() {
             self.session.test_drain_outbound(envelope).await;
         }
+        self.capture_admitted().await
+    }
+
+    /// Read only already-submitted frames without consuming another RIB envelope.
+    async fn capture_admitted(&mut self) -> Delta {
         // Same FIFO and writer as the data. The marker makes an extra frame
         // visible and terminates even a completely empty phase.
         self.session.enqueue_bulk(&Message::Keepalive).unwrap();
@@ -246,6 +251,7 @@ async fn authoritative_reload_and_restore_match_synchronous_receiver_updates() {
     );
 }
 
+mod clean_consumer_window;
 mod exact_probe_work;
 mod rs_control_rules;
 mod stable_denial;

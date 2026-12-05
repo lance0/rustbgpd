@@ -3558,70 +3558,122 @@ impl SoftResetTarget {
     /// Ask the peer to resend `families`; empty asks for every family it
     /// can be asked for.
     pub(super) async fn send(self, families: Vec<(Afi, Safi)>) -> Result<(), SoftResetFailure> {
-        let address = self.address;
+        let mut plan = self.plan(families);
+        while let Some(family) = plan.next_family() {
+            let reply = plan.send_family(family).await;
+            plan.settle(family, reply)?;
+        }
+        plan.log_requested();
+        Ok(())
+    }
+
+    /// Resolve `families` (empty = every configured family) without issuing,
+    /// for a driver that paces several peers' families.
+    pub(super) fn plan(self, families: Vec<(Afi, Safi)>) -> SoftResetPlan {
         // An empty request means "everything this peer can be asked for".
         let refresh_all = families.is_empty();
-        let target_families = if refresh_all {
+        let families = if refresh_all {
             self.configured_families
         } else {
             families
         };
+        SoftResetPlan {
+            address: self.address,
+            commands: self.commands,
+            remaining: families.into_iter(),
+            refreshed: Vec::new(),
+            refresh_all,
+        }
+    }
+}
 
-        let mut refreshed = Vec::with_capacity(target_families.len());
-        for (afi, safi) in &target_families {
-            match PeerHandle::send_route_refresh_with(
-                self.commands.clone(),
-                *afi,
-                *safi,
-                PEER_LIFECYCLE_COMMAND_TIMEOUT,
-            )
-            .await
-            {
-                Ok(()) => refreshed.push((*afi, *safi)),
-                // ADR-0112: "everything" is bounded by the *negotiated* set,
-                // not the configured one. A configured family the peer did not
-                // negotiate has no `AdjRibIn` to re-evaluate, so refusing to
-                // ask for it is right — but failing the whole refresh over it
-                // is not, and it made every whole-peer refresh (policy edits,
-                // RPKI/ASPA cache updates, dataset swaps) fail on any session
-                // that negotiated down. An explicitly requested family still
-                // errors: the caller named it, so it deserves the answer.
-                Err(PeerCommandError::FamilyNotNegotiated { .. }) if refresh_all => {}
-                Err(e) => {
-                    warn!(peer = %address, error = %e, "failed to send route refresh");
-                    // Conservative by construction: an already-accepted family
-                    // is delivery, and so is a reply we never got. Only a
-                    // definite session-side rejection on the very first family
-                    // (no capability, not Established, the writer refused to
-                    // queue) proves nothing was asked for.
-                    let acknowledgement_lost = matches!(
-                        e,
-                        PeerCommandError::TimedOut { .. } | PeerCommandError::ReplyDropped
-                    );
-                    let delivery_began = !refreshed.is_empty() || acknowledgement_lost;
-                    return Err(SoftResetFailure {
-                        error: PeerLifecycleError::Internal(format!(
-                            "send failed: route refresh to {address}: {e}"
-                        )),
-                        delivery_began,
-                        acknowledgement_lost,
-                        session: match e {
-                            PeerCommandError::RouteRefreshUnsupported => {
-                                SoftResetSession::Unsupported
-                            }
-                            PeerCommandError::SessionExited
-                            | PeerCommandError::ReplyDropped
-                            | PeerCommandError::NotEstablished
-                            | PeerCommandError::SendFailed(_) => SoftResetSession::Ending,
-                            _ => SoftResetSession::Live,
-                        },
-                    });
-                }
+/// One peer's inbound Route Refresh resolved against its configured
+/// families, ready to issue one family at a time. A deferred refresh pins
+/// this to the session that answered its state probe.
+pub(super) struct SoftResetPlan {
+    address: std::net::IpAddr,
+    commands: tokio::sync::mpsc::Sender<PeerCommand>,
+    remaining: std::vec::IntoIter<(Afi, Safi)>,
+    refreshed: Vec<(Afi, Safi)>,
+    /// The caller asked for everything, so a configured family the peer did
+    /// not negotiate is skipped rather than failing the request (ADR-0112).
+    refresh_all: bool,
+}
+
+impl SoftResetPlan {
+    pub(super) fn next_family(&mut self) -> Option<(Afi, Safi)> {
+        self.remaining.next()
+    }
+
+    /// The command owns its original sender and deadline, not the manager.
+    pub(super) fn send_family(
+        &self,
+        (afi, safi): (Afi, Safi),
+    ) -> impl Future<Output = Result<(), PeerCommandError>> + use<> {
+        PeerHandle::send_route_refresh_with(
+            self.commands.clone(),
+            afi,
+            safi,
+            PEER_LIFECYCLE_COMMAND_TIMEOUT,
+        )
+    }
+
+    /// Return whether this family was requested. An ambiguous reply is
+    /// classified as possible delivery even on the first family.
+    pub(super) fn settle(
+        &mut self,
+        family: (Afi, Safi),
+        result: Result<(), PeerCommandError>,
+    ) -> Result<bool, SoftResetFailure> {
+        match result {
+            Ok(()) => {
+                self.refreshed.push(family);
+                Ok(true)
+            }
+            // ADR-0112: "everything" is bounded by the *negotiated* set,
+            // not the configured one. A configured family the peer did not
+            // negotiate has no `AdjRibIn` to re-evaluate, so refusing to
+            // ask for it is right — but failing the whole refresh over it
+            // is not, and it made every whole-peer refresh (policy edits,
+            // RPKI/ASPA cache updates, dataset swaps) fail on any session
+            // that negotiated down. An explicitly requested family still
+            // errors: the caller named it, so it deserves the answer.
+            Err(PeerCommandError::FamilyNotNegotiated { .. }) if self.refresh_all => Ok(false),
+            Err(e) => {
+                warn!(peer = %self.address, error = %e, "failed to send route refresh");
+                // Conservative by construction: an already-accepted family
+                // is delivery, and so is a reply we never got. Only a
+                // definite session-side rejection on the very first family
+                // (no capability, not Established, the writer refused to
+                // queue) proves nothing was asked for.
+                let acknowledgement_lost = matches!(
+                    e,
+                    PeerCommandError::TimedOut { .. } | PeerCommandError::ReplyDropped
+                );
+                let delivery_began = !self.refreshed.is_empty() || acknowledgement_lost;
+                Err(SoftResetFailure {
+                    error: PeerLifecycleError::Internal(format!(
+                        "send failed: route refresh to {}: {e}",
+                        self.address
+                    )),
+                    delivery_began,
+                    acknowledgement_lost,
+                    session: match e {
+                        PeerCommandError::RouteRefreshUnsupported => SoftResetSession::Unsupported,
+                        PeerCommandError::SessionExited
+                        | PeerCommandError::ReplyDropped
+                        | PeerCommandError::NotEstablished
+                        | PeerCommandError::SendFailed(_) => SoftResetSession::Ending,
+                        _ => SoftResetSession::Live,
+                    },
+                })
             }
         }
+    }
 
-        info!(peer = %address, families = ?refreshed, "soft reset in requested");
-        Ok(())
+    /// The one success log the whole-peer send emits after its last family.
+    pub(super) fn log_requested(&self) {
+        info!(peer = %self.address, families = ?self.refreshed, "soft reset in requested");
     }
 }
 

@@ -48,6 +48,7 @@ async fn send_route_update_emits_vpn_reach_and_unreach() {
         labeled_withdraw: vec![],
         rtc_withdraw: vec![],
         request_refresh_all_negotiated: false,
+        clean_delivery: None,
         shared_group_encode: None,
     });
     let Message::Update(msg) = read_single_bgp_message(&mut server).await else {
@@ -105,6 +106,7 @@ async fn send_route_update_emits_vpn_reach_and_unreach() {
         labeled_withdraw: vec![],
         rtc_withdraw: vec![],
         request_refresh_all_negotiated: false,
+        clean_delivery: None,
         shared_group_encode: None,
     });
     let Message::Update(msg) = read_single_bgp_message(&mut server).await else {
@@ -206,6 +208,7 @@ async fn send_route_update_emits_vpn_add_path_reach_and_unreach() {
         labeled_withdraw: vec![],
         rtc_withdraw: vec![],
         request_refresh_all_negotiated: false,
+        clean_delivery: None,
         shared_group_encode: None,
     });
     let Message::Update(msg) = read_single_bgp_message(&mut server).await else {

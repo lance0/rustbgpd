@@ -1331,9 +1331,23 @@ impl RuleExclusion {
     }
 }
 
+/// Consumer admission for one envelope of a committed export-policy change.
+/// The RIB enqueues the entire member sequence on its original FIFO without
+/// acquiring a permit. Common, variant and private are one delivery, not
+/// three independent consumers.
+pub struct CleanDelivery {
+    /// Shared across peers and overlapping generations of this RIB.
+    pub window: Arc<tokio::sync::Semaphore>,
+    /// This envelope ends the member's sequence, even if transport filters
+    /// every row. Its writer watermark marks completion.
+    pub last: bool,
+}
+
 /// Routes to be sent outbound to a peer.
 #[derive(Default)]
 pub struct OutboundRouteUpdate {
+    /// Absent on ordinary updates, replay and refresh markers.
+    pub clean_delivery: Option<CleanDelivery>,
     /// Exact session export snapshot used to preflight every announcement in
     /// this envelope. Transport rejects an envelope whose snapshot is absent
     /// or belongs to another encoder implementation.

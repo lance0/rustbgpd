@@ -286,6 +286,10 @@ pub(crate) struct PeerSession {
     writer_bytes: Option<Arc<writer::WriterBytes>>,
     pending_replay: Option<replay::PendingReplay>,
     pending_outbound: Option<outbound::PendingOutbound>,
+    /// Clean-transition sequence grant held between its envelopes. The
+    /// envelope cursor owns it while running; the session owns it between
+    /// envelopes. `OwnedSemaphorePermit::semaphore()` identifies its window.
+    clean_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     outbound_admission_timer: Option<Pin<Box<Sleep>>>,
     /// The writer's completion watermark while the admission deadline runs;
     /// each completed write re-arms the deadline.
@@ -2557,6 +2561,7 @@ impl PeerSession {
             writer_bulk_admitted: 0,
             pending_replay: None,
             pending_outbound: None,
+            clean_permit: None,
             outbound_admission_timer: None,
             admission_progress: None,
             replay_eor_suppressed: false,
@@ -3357,6 +3362,7 @@ impl PeerSession {
                 ..
             } = self;
 
+            let writer_deadline_armed = outbound_admission_timer.is_some();
             tokio::select! {
                 // RFC 9324: one bounded chunk of queued local re-evaluation.
                 () = std::future::ready(()), if revalidating => {
@@ -3410,13 +3416,24 @@ impl PeerSession {
                 // gate and resumes the input behind it.
                 () = inbound::ingest_budget_resumed(ingest_budget.as_deref()), if ingest_gated => {}
 
-                () = async {
-                    match pending_outbound.as_ref() {
-                        Some(pending) => pending.ready(writer_bulk_tx.as_ref()).await,
-                        None => std::future::pending().await,
+                handoff = async {
+                    match pending_outbound.as_mut() {
+                        Some(pending) => {
+                            pending
+                                .ready_step(writer_bulk_tx.as_ref(), writer_deadline_armed)
+                                .await
+                        }
+                        None => std::future::pending::<bool>().await,
                     }
                 } => {
-                    self.advance_pending_outbound();
+                    if handoff {
+                        // Readiness now waits only for another member's
+                        // grant; the writer-admission deadline bounds writer
+                        // room, not a peer's window hold.
+                        self.leave_writer_admission();
+                    } else {
+                        self.advance_pending_outbound();
+                    }
                     // Yield after bounded work, not inside the select future:
                     // ready commands must not repeatedly cancel the yield and
                     // starve a pending envelope under continuous polling.

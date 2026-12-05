@@ -332,6 +332,7 @@ async fn route_server_client_extended_nexthop_preserves_ipv6_next_hop() {
         labeled_withdraw: vec![],
         rtc_withdraw: vec![],
         request_refresh_all_negotiated: false,
+        clean_delivery: None,
         shared_group_encode: None,
     };
     session.send_route_update(update);
@@ -390,6 +391,7 @@ async fn unnumbered_ipv4_extended_nexthop_sends_link_local_mp_reach() {
         labeled_withdraw: vec![],
         rtc_withdraw: vec![],
         request_refresh_all_negotiated: false,
+        clean_delivery: None,
         shared_group_encode: None,
     };
     session.send_route_update(update);
@@ -454,6 +456,7 @@ async fn unnumbered_ipv4_recomputes_link_local_companion_after_next_hop_self() {
         labeled_withdraw: vec![],
         rtc_withdraw: vec![],
         request_refresh_all_negotiated: false,
+        clean_delivery: None,
         shared_group_encode: None,
     };
     session.send_route_update(update);
@@ -518,6 +521,7 @@ async fn extended_nexthop_clears_companion_when_primary_next_hop_is_rewritten() 
         labeled_withdraw: vec![],
         rtc_withdraw: vec![],
         request_refresh_all_negotiated: false,
+        clean_delivery: None,
         shared_group_encode: None,
     };
     session.send_route_update(update);
@@ -577,6 +581,7 @@ async fn unnumbered_ipv4_without_extended_nexthop_does_not_fallback_to_body_nlri
         labeled_withdraw: vec![],
         rtc_withdraw: vec![],
         request_refresh_all_negotiated: false,
+        clean_delivery: None,
         shared_group_encode: None,
     };
     session.send_route_update(update);
@@ -730,6 +735,7 @@ async fn route_server_client_ipv6_preserves_next_hop() {
         labeled_withdraw: vec![],
         rtc_withdraw: vec![],
         request_refresh_all_negotiated: false,
+        clean_delivery: None,
         shared_group_encode: None,
     };
     session.send_route_update(update);
@@ -792,6 +798,7 @@ async fn ipv6_next_hop_self_clears_stale_link_local_companion() {
         labeled_withdraw: vec![],
         rtc_withdraw: vec![],
         request_refresh_all_negotiated: false,
+        clean_delivery: None,
         shared_group_encode: None,
     };
     session.send_route_update(update);
@@ -856,6 +863,7 @@ async fn scoped_peer_does_not_send_ipv6_unicast_with_link_local_primary_next_hop
         labeled_withdraw: vec![],
         rtc_withdraw: vec![],
         request_refresh_all_negotiated: false,
+        clean_delivery: None,
         shared_group_encode: None,
     };
     session.send_route_update(update);

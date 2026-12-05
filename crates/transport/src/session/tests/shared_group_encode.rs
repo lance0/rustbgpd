@@ -72,8 +72,14 @@ impl PeerSession {
     /// by `run()`; control responsiveness is tested through the real actor.
     pub(super) async fn test_drain_outbound(&mut self, update: OutboundRouteUpdate) {
         self.handle_outbound_route_update(update).await;
-        while let Some(pending) = self.pending_outbound.as_ref() {
-            pending.ready(self.writer_bulk_tx.as_ref()).await;
+        while self.pending_outbound.is_some() {
+            {
+                let pending = self
+                    .pending_outbound
+                    .as_mut()
+                    .expect("checked immediately above");
+                pending.ready(self.writer_bulk_tx.as_ref()).await;
+            }
             self.advance_pending_outbound();
         }
     }
@@ -639,7 +645,7 @@ async fn shared_group_pending_stream_waits_without_self_waking() {
     let (typed, update, chunks) = shared_query_update(&member, &[make_route(100)]);
     member.handle_outbound_route_update(update).await;
     {
-        let pending = member.pending_outbound.as_ref().unwrap();
+        let pending = member.pending_outbound.as_mut().unwrap();
         let ready = pending.ready(member.writer_bulk_tx.as_ref());
         tokio::pin!(ready);
         let notifications = Arc::new(WakeCount(AtomicUsize::new(0)));
@@ -757,8 +763,14 @@ async fn assert_shared_group_failed_stream_keeps_mutation_before_later_query(can
         );
         typed.test_finish(super::shared_group::StreamTerminal::Failed);
     }
-    while let Some(pending) = member.pending_outbound.as_ref() {
-        pending.ready(member.writer_bulk_tx.as_ref()).await;
+    while member.pending_outbound.is_some() {
+        {
+            let pending = member
+                .pending_outbound
+                .as_mut()
+                .expect("checked immediately above");
+            pending.ready(member.writer_bulk_tx.as_ref()).await;
+        }
         member.advance_pending_outbound();
     }
     assert!(member.deferred_commands.is_empty());
@@ -859,8 +871,14 @@ async fn shared_group_encoder_and_buffered_consumer_service_queued_reads() {
             }
             assert_eq!(drained, 2048);
         }
-        while let Some(pending) = member.pending_outbound.as_ref() {
-            pending.ready(member.writer_bulk_tx.as_ref()).await;
+        while member.pending_outbound.is_some() {
+            {
+                let pending = member
+                    .pending_outbound
+                    .as_mut()
+                    .expect("checked immediately above");
+                pending.ready(member.writer_bulk_tx.as_ref()).await;
+            }
             member.advance_pending_outbound();
         }
         if let Some(held) = &mut held_writer {
@@ -1529,7 +1547,7 @@ async fn shared_group_elected_encoder_cancellation_wakes_follower_and_falls_back
     follower.advance_pending_outbound();
     assert_eq!(follower.config.neighbor_counters.updates_sent(), 4096);
     {
-        let pending = follower.pending_outbound.as_ref().unwrap();
+        let pending = follower.pending_outbound.as_mut().unwrap();
         let ready = pending.ready(follower.writer_bulk_tx.as_ref());
         tokio::pin!(ready);
         let notifications = Arc::new(WakeCount(AtomicUsize::new(0)));
@@ -2861,7 +2879,7 @@ async fn shared_group_withdrawals_do_not_wait_for_the_first_shared_chunk() {
     member.handle_outbound_route_update(update).await;
     assert_eq!(withdrawn(frames.try_recv().unwrap()), (1, 0));
     {
-        let pending = member.pending_outbound.as_ref().unwrap();
+        let pending = member.pending_outbound.as_mut().unwrap();
         let ready = pending.ready(member.writer_bulk_tx.as_ref());
         tokio::pin!(ready);
         let mut cx = Context::from_waker(Waker::noop());
@@ -2881,8 +2899,14 @@ async fn shared_group_withdrawals_do_not_wait_for_the_first_shared_chunk() {
     typed.test_publish(chunks);
     typed.test_finish(super::shared_group::StreamTerminal::Complete);
     let mut announcements = 0;
-    while let Some(pending) = member.pending_outbound.as_ref() {
-        pending.ready(member.writer_bulk_tx.as_ref()).await;
+    while member.pending_outbound.is_some() {
+        {
+            let pending = member
+                .pending_outbound
+                .as_mut()
+                .expect("checked immediately above");
+            pending.ready(member.writer_bulk_tx.as_ref()).await;
+        }
         member.advance_pending_outbound();
         while let Ok(frame) = frames.try_recv() {
             assert_eq!(withdrawn(frame), (0, 1), "then the shared announcement");
@@ -3655,7 +3679,7 @@ impl RetirementFixture {
     async fn drain(&mut self, index: usize, released: &mut Vec<usize>) {
         loop {
             let (member, _, frames) = &mut self.members[index];
-            let Some(pending) = member.pending_outbound.as_ref() else {
+            let Some(pending) = member.pending_outbound.as_mut() else {
                 return;
             };
             pending.ready(member.writer_bulk_tx.as_ref()).await;
@@ -3941,7 +3965,7 @@ async fn shared_group_disconnect_during_retirement_keeps_release_bounded() {
         // Advance until the envelope has completed and retirement has begun.
         while fixture.live() == RETIRE_TOTAL {
             let (member, _, frames) = &mut fixture.members[1];
-            let pending = member.pending_outbound.as_ref().expect("still open");
+            let pending = member.pending_outbound.as_mut().expect("still open");
             pending.ready(member.writer_bulk_tx.as_ref()).await;
             member.advance_pending_outbound();
             while frames.try_recv().is_ok() {}

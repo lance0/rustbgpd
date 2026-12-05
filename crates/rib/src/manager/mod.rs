@@ -778,6 +778,9 @@ pub struct RibManager {
     /// coalesced family-scoped recovery intent for those limits (ADR-0113).
     outbound_limit_control: outbound_prefix_limits::OutboundLimitControl,
     outbound_peers: HashMap<PeerId, mpsc::Sender<OutboundRouteUpdate>>,
+    /// Shared consumer window, not a RIB admission gate. A later clean
+    /// generation uses the same capacity while earlier writers are draining.
+    clean_delivery_window: Arc<tokio::sync::Semaphore>,
     /// The `peer` label and per-commit metric children of every registered
     /// outbound peer, bound at registration and dropped with it
     /// ([`Self::peer_series`]).
@@ -2507,7 +2510,7 @@ pub(in crate::manager) const COMMIT_MEMBERS_PER_POLL: usize = 8;
 /// the 200 ms readiness deadline) while decoupling paced throughput from
 /// fleet size — a fixed 8-item poll at ~10 ms of interleaved actor work per
 /// poll seam cost ~0.88 s of staggered emission at 700 members.
-const FLUSH_POLL_BUDGET: std::time::Duration = std::time::Duration::from_millis(25);
+pub const FLUSH_POLL_BUDGET: std::time::Duration = std::time::Duration::from_millis(25);
 
 /// The flush budget a new manager starts with. Unit tests can force it with
 /// `RUSTBGPD_TEST_FLUSH_BUDGET_US` so every update paces, which makes a test
@@ -3320,6 +3323,9 @@ impl RibManager {
             outbound_prefix_limits: HashMap::new(),
             outbound_limit_control: outbound_prefix_limits::OutboundLimitControl::default(),
             outbound_peers: HashMap::new(),
+            clean_delivery_window: Arc::new(tokio::sync::Semaphore::new(
+                POLICY_TRANSITION_MEMBER_SLICE,
+            )),
             peer_metric_series: HashMap::new(),
             outbound_credit: HashMap::new(),
             // A test-only override; production sizes the credit itself.
