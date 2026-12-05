@@ -124,6 +124,7 @@ impl ActorTurn {
                 (ribs.get(peer).map(AdjRibIn::len), None)
             }
             RibUpdate::ReplacePeerExportPolicies { replacements, .. }
+            | RibUpdate::RestorePeerExportPolicies { replacements, .. }
             | RibUpdate::ReplacePeerExportPoliciesAuthoritatively { replacements, .. }
             | RibUpdate::ApplyPacedExportPolicies { replacements, .. }
             | RibUpdate::RestorePeerExportPoliciesAuthoritatively { replacements, .. }

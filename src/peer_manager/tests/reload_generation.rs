@@ -223,7 +223,7 @@ fn spawn_generation_rib(
 ) -> (mpsc::Sender<RibUpdate>, tokio::task::JoinHandle<()>) {
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(256);
     let drainer = tokio::spawn(async move {
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             scoped_honor_work::rib_message(&update);
             match update {
                 RibUpdate::ReplacePeerExportPolicy { reply, .. } => {
@@ -6248,7 +6248,7 @@ async fn failing_conditional_reconcile_backs_off_without_stalling_the_loop() {
             acknowledge_initial_dampening_owners(&mut rib_rx).await;
             // Unresponsive: every install is held, never acknowledged.
             let mut held = Vec::new();
-            while let Some(update) = rib_rx.recv().await {
+            while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
                 if let RibUpdate::InstallConditionalAdvertisements { reply, .. } = update {
                     installs.fetch_add(1, Ordering::SeqCst);
                     held.push(reply);
@@ -6361,7 +6361,7 @@ async fn failed_policy_snapshot_restores_the_conditional_install() {
     harness.mgr.rib_tx = stub_tx;
     harness.rib.abort();
     harness.rib = tokio::spawn(async move {
-        while let Some(update) = stub_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut stub_rx).await {
             match update {
                 RibUpdate::ReplacePeerExportPolicy { reply, .. } => {
                     let _ = reply.send(Err(rustbgpd_rib::RibCommandError::internal(

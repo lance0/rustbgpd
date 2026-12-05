@@ -178,7 +178,9 @@ async fn owned_policy_cohort_failure_reports_fully_compensated() {
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(16);
     let rib_driver = tokio::spawn(async move {
         let RibUpdate::PrepareExportPolicyDestination { reply, .. } =
-            rib_rx.recv().await.expect("cohort destination preflight")
+            recv_after_clean_restore(&mut rib_rx)
+                .await
+                .expect("cohort destination preflight")
         else {
             panic!("expected destination preflight");
         };
@@ -189,7 +191,9 @@ async fn owned_policy_cohort_failure_reports_fully_compensated() {
         let RibUpdate::RestorePeerExportPoliciesAuthoritatively {
             replacements,
             reply,
-        } = rib_rx.recv().await.expect("cohort rollback RIB restore")
+        } = recv_after_clean_restore(&mut rib_rx)
+            .await
+            .expect("cohort rollback RIB restore")
         else {
             panic!("expected exact rollback RIB batch");
         };
@@ -492,7 +496,7 @@ async fn assert_non_established_rollback_rib_outcome(
         let RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
             replacements,
             reply,
-        } = rib_rx.recv().await.unwrap()
+        } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected flapping peer forward RIB replacement");
         };
@@ -504,7 +508,7 @@ async fn assert_non_established_rollback_rib_outcome(
         let RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
             replacements,
             reply,
-        } = rib_rx.recv().await.unwrap()
+        } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected failing peer forward RIB replacement");
         };
@@ -521,7 +525,7 @@ async fn assert_non_established_rollback_rib_outcome(
         let RibUpdate::RestorePeerExportPoliciesAuthoritatively {
             replacements,
             reply,
-        } = rib_rx.recv().await.unwrap()
+        } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected exact rollback RIB batch");
         };
@@ -715,7 +719,7 @@ async fn forward_apply_accepts_typed_rib_absence_for_established_peer() {
             peer: target,
             reply,
             ..
-        } = rib_rx.recv().await.unwrap()
+        } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected the per-peer forward RIB replacement");
         };
@@ -946,7 +950,7 @@ async fn ordinary_export_apply_unknown_state_requires_the_concrete_rib_outcome()
                 export_policy,
                 reply,
                 ..
-            } = rib_rx.recv().await.unwrap()
+            } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
             else {
                 panic!("the non-authoritative FSM probe must not suppress the RIB operation");
             };
@@ -1199,7 +1203,7 @@ async fn apply_resolved_policy_snapshot_restores_partially_mutated_failing_peer(
         let RibUpdate::RestorePeerExportPoliciesAuthoritatively {
             replacements,
             reply,
-        } = rib_rx.recv().await.unwrap()
+        } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("partial session mutation must restore through the exact rollback batch");
         };
@@ -1787,7 +1791,7 @@ async fn apply_resolved_policy_snapshot_rearms_refresh_on_compound_rollback_fail
     let (_cmd_tx, cmd_rx) = mpsc::channel(16);
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(64);
     let rib_drainer = tokio::spawn(async move {
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::ReplacePeerExportPolicy { reply, .. } => {
                     let _ = reply.send(Ok(()));
@@ -1961,7 +1965,7 @@ async fn back_to_back_updates_do_not_lose_pending_refresh() {
     let (_cmd_tx, cmd_rx) = mpsc::channel(16);
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(64);
     let rib_drainer = tokio::spawn(async move {
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             if let RibUpdate::ReplacePeerExportPolicy { reply, .. } = update {
                 let _ = reply.send(Ok(()));
             }

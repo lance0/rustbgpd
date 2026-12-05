@@ -55,6 +55,7 @@ impl RibManager {
     ) -> bool {
         let (replacements, clean) = match crate::manager::intake::operation(update) {
             RibUpdate::ReplacePeerExportPolicies { replacements, .. }
+            | RibUpdate::RestorePeerExportPolicies { replacements, .. }
                 if replacements.len() >= 2 =>
             {
                 (replacements, true)
@@ -196,7 +197,8 @@ impl RibManager {
                 reply,
                 ..
             } => !reply.is_closed() && targets(replacements, None),
-            RibUpdate::ReplacePeerExportPolicies { replacements, .. } => {
+            RibUpdate::ReplacePeerExportPolicies { replacements, .. }
+            | RibUpdate::RestorePeerExportPolicies { replacements, .. } => {
                 targets(replacements, Some(true))
             }
             RibUpdate::RestorePeerExportPoliciesAuthoritatively { replacements, .. } => {

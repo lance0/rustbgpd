@@ -272,7 +272,7 @@ async fn bfd_down_mid_walk_reaches_its_session_before_the_next_rib_command() {
         let rib = tokio::spawn(async move {
             let mut commands = 0;
             let mut served_before_next = None;
-            while let Some(update) = rib_rx.recv().await {
+            while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
                 if is_walk_command(&update) {
                     commands += 1;
                     match commands {
@@ -349,7 +349,7 @@ async fn due_bfd_down_retry_is_delivered_at_a_walk_seam() {
         let rib = tokio::spawn(async move {
             let mut commands = 0;
             let mut delivered = None;
-            while let Some(update) = rib_rx.recv().await {
+            while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
                 if is_walk_command(&update) {
                     commands += 1;
                     match commands {
@@ -410,7 +410,7 @@ async fn link_change_is_served_while_the_walk_waits_for_the_rib() {
     let checked = Arc::clone(&sessions[0]);
     let rib = tokio::spawn(async move {
         let mut during_wait = None;
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             if is_walk_command(&update) && during_wait.is_none() {
                 links
                     .send(Arc::new(rustbgpd_transport::LinkSnapshot::default()))
@@ -459,7 +459,7 @@ async fn dynamic_idle_mid_walk_is_held_until_the_walk_has_rolled_back() {
         let notices = mgr.session_notify_tx.clone();
         let rib = tokio::spawn(async move {
             let mut commands = 0;
-            while let Some(update) = rib_rx.recv().await {
+            while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
                 if !is_walk_command(&update) {
                     continue;
                 }
@@ -581,7 +581,7 @@ async fn dynamic_task_exit_mid_walk_owes_no_session_step() {
         let rib = tokio::spawn(async move {
             let mut commands = 0;
             let mut crash = Some(crash);
-            while let Some(update) = rib_rx.recv().await {
+            while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
                 if !is_walk_command(&update) {
                     answer(update);
                     continue;
@@ -674,7 +674,7 @@ async fn a_notification_flood_costs_one_seam_its_budget() {
     let flooded = peers[0];
     let rib = tokio::spawn(async move {
         let mut commands = 0;
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             if is_walk_command(&update) {
                 commands += 1;
                 // The last forward command. Two seams follow it: after
@@ -996,7 +996,7 @@ async fn events_do_not_renew_a_stalled_walk() {
     let rib = tokio::spawn(async move {
         let mut commands = 0;
         let mut stalled = Vec::new();
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
                     replacements,
@@ -1057,7 +1057,7 @@ async fn commands_queued_mid_walk_wait_for_it_while_events_are_served() {
     let rib = tokio::spawn(async move {
         let mut gates = Some((first_command_tx, release, second_command_tx, finish));
         let mut commands = 0;
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             if is_walk_command(&update) {
                 commands += 1;
                 if commands == 1 {
@@ -1067,7 +1067,7 @@ async fn commands_queued_mid_walk_wait_for_it_while_events_are_served() {
                     answer(update);
                     // The second command is held until the test has looked.
                     let held = loop {
-                        let update = rib_rx.recv().await.unwrap();
+                        let update = recv_after_clean_restore(&mut rib_rx).await.unwrap();
                         if is_walk_command(&update) {
                             break update;
                         }
@@ -1190,7 +1190,7 @@ async fn events_between_cohort_setup_members_keep_every_member() {
     let stopped = Arc::clone(&sessions[1]);
     let rib = tokio::spawn(async move {
         let mut served_before_transition = None;
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             if matches!(update, RibUpdate::ReplacePeerExportPolicies { .. }) {
                 served_before_transition = Some(reaches(&stopped.bfd_downs, 1).await);
             }
@@ -1273,7 +1273,7 @@ async fn dynamic_cohort_member_task_exit_owes_no_session_step() {
         };
         let rib = tokio::spawn(async move {
             let mut crash = Some(crash);
-            while let Some(update) = rib_rx.recv().await {
+            while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
                 let crash_here = match &update {
                     RibUpdate::PrepareExportPolicyDestination { .. } => !fail_later,
                     RibUpdate::ReplacePeerExportPolicies { .. } => fail_later,
@@ -1409,7 +1409,7 @@ async fn session_crash_during_the_rollback_wait_restarts_on_the_restored_chain()
     let rib = tokio::spawn(async move {
         let (mut forward, mut restores) = (0, 0);
         let mut crash = Some(crash);
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::ReplacePeerExportPoliciesAuthoritatively { reply, .. } => {
                     forward += 1;
@@ -1441,7 +1441,7 @@ async fn session_crash_during_the_rollback_wait_restarts_on_the_restored_chain()
                         let mut held = Vec::new();
                         let _ = tokio::time::timeout(Duration::from_secs(2), async {
                             loop {
-                                match rib_rx.recv().await {
+                                match recv_after_clean_restore(&mut rib_rx).await {
                                     Some(RibUpdate::PeerDown { .. }) | None => return,
                                     Some(update) => held.push(update),
                                 }
@@ -1556,7 +1556,7 @@ async fn session_crash_during_the_rollback_wait_does_not_wait_for_rib_mailbox_ro
         let mut forward = 0;
         let mut crash = Some(crash);
         let mut released = Some(released);
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::ReplacePeerExportPoliciesAuthoritatively { reply, .. } => {
                     forward += 1;
@@ -1771,7 +1771,7 @@ async fn session_crash_mid_walk_restarts_on_the_chain_the_walk_holds() {
     let (registered_tx, mut registered) = mpsc::unbounded_channel();
     let rib = tokio::spawn(async move {
         let mut batches = 0;
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 update @ RibUpdate::ReplacePeerExportPoliciesAuthoritatively { .. } => {
                     batches += 1;
@@ -1879,7 +1879,7 @@ async fn crash_replacement_of_a_bfd_held_peer_waits_for_bfd_up() {
     let (notices, seam_states) = (mgr.session_notify_tx.clone(), states.clone());
     tokio::spawn(async move {
         let mut queued = false;
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             // The first unit's batch: both events wait for the seam after it.
             if is_walk_command(&update) && !std::mem::replace(&mut queued, true) {
                 seam_states.send(down(peer));
@@ -1986,7 +1986,7 @@ async fn dynamic_pair_member_task_exit_owes_no_deferred_refresh() {
     let (crash, exited) = insert_crashing_dynamic_peer(&mut mgr, dynamic);
     let rib = tokio::spawn(async move {
         let mut crash = Some(crash);
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             // The dynamic member's batch: its session legs are done and its
             // Route Refresh is deferred past this reply.
             if is_walk_command(&update)
@@ -2036,7 +2036,7 @@ async fn dynamic_task_exit_after_its_restore_step_needs_a_teardown_receipt() {
         let mut commands = 0;
         let mut crash = Some(crash);
         let mut exited_before_restore = None;
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             if !is_walk_command(&update) {
                 answer(update);
                 continue;
@@ -2112,7 +2112,7 @@ async fn first_cohort_member_task_exit_during_the_transition_owes_no_refresh() {
     let (crash, exited) = insert_crashing_dynamic_peer(&mut mgr, dynamic);
     let rib = tokio::spawn(async move {
         let mut crash = Some(crash);
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             if matches!(update, RibUpdate::ReplacePeerExportPolicies { .. }) {
                 // The exit notice is queued before the transition's reply.
                 crash.take().unwrap().send(()).unwrap();
@@ -2169,7 +2169,7 @@ async fn dynamic_task_exit_during_its_refused_rib_command_keeps_the_rollback_exa
     let rib = tokio::spawn(async move {
         let mut commands = 0;
         let mut crash = Some(crash);
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             if !is_walk_command(&update) {
                 answer(update);
                 continue;
@@ -2231,7 +2231,7 @@ async fn held_task_exit_of_an_indebted_dynamic_peer_keeps_the_rollback_exact() {
     let rib = tokio::spawn(async move {
         let mut commands = 0;
         let mut crash = Some(crash);
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             if !is_walk_command(&update) {
                 answer(update);
                 continue;
@@ -2332,7 +2332,7 @@ async fn bfd_up_handled_before_a_held_peers_task_exit_starts_the_replacement() {
         let (notices, seam_states) = (mgr.session_notify_tx.clone(), states.clone());
         let mut notice = Some(task_exited(&mgr, peer));
         tokio::spawn(async move {
-            while let Some(update) = rib_rx.recv().await {
+            while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
                 // The only unit's batch: both events wait for the seam after it.
                 if is_walk_command(&update)
                     && let Some(notice) = notice.take()
@@ -2425,7 +2425,7 @@ async fn bfd_down_after_a_candidate_hold_outlives_the_generation() {
             .transport_config
             .remote_addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            while let Some(update) = rib_rx.recv().await {
+            while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
                 answer(update);
             }
         });
@@ -2488,7 +2488,7 @@ async fn held_bfd_peer() -> (PeerManager, IpAddr, TcpListener) {
         .remote_addr = listener.local_addr().unwrap();
     mgr.bfd_coupling.as_mut().unwrap().held_down.insert(peer);
     tokio::spawn(async move {
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             answer(update);
         }
     });
