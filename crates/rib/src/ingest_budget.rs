@@ -346,6 +346,16 @@ impl FleetIngest {
         self.rows.as_ref().map(|rows| rows.available_permits())
     }
 
+    /// Fleet units held by queued or unfinished messages, or `None` when
+    /// disabled. A producer that adds replay reads this against the intake
+    /// layer's own close and reopen marks.
+    #[must_use]
+    pub fn held_units(&self) -> Option<usize> {
+        self.rows
+            .as_ref()
+            .map(|rows| self.bound - rows.available_permits())
+    }
+
     /// Additional fleet units needed before admission. An already granted,
     /// free, empty or unmetered envelope needs none. Otherwise charge its
     /// actual rows, with a floor of [`FLEET_BYPASS_ROWS`] and a ceiling

@@ -15,6 +15,7 @@ use rustbgpd_api::peer_types::{
 use rustbgpd_api::runtime_config_settlement::RuntimeConfigPolicyFailureCode;
 use rustbgpd_fsm::SessionState;
 use rustbgpd_policy::PolicyChain;
+use rustbgpd_rib::ingest_budget::{FLEET_BYPASS_ROWS, INGEST_BUDGET_ROUTES, INGEST_RESUME_ROUTES};
 use rustbgpd_rib::{
     ExportPolicyCohortOutcome, ExportPolicyRestoreOutcome, PeerExportPolicyReplacement,
     PeerExportPolicyRestoreReceipt, RibCommandError, RibUpdate,
@@ -632,26 +633,97 @@ impl LazyRibBudget {
 struct DeferredRefreshGrants {
     window_started: Option<tokio::time::Instant>,
     granted: usize,
+    /// Intake time already spent above its close mark by this settlement,
+    /// and when the current pause began.
+    paused_total: std::time::Duration,
+    paused_since: Option<tokio::time::Instant>,
+    /// This settlement already took its one bounded fallback; it never
+    /// pauses again, so pressure cannot add a second budget.
+    fallback_taken: bool,
+}
+
+/// What one grant check decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RefreshGrant {
+    /// Start one request now.
+    start: bool,
+    /// The pause reached its bound; record this fallback once.
+    fallback: bool,
 }
 
 impl DeferredRefreshGrants {
+    /// Mark intake pressure at one eligible grant opportunity. Fleet rows
+    /// count every metered envelope's charge. Primary envelopes count what
+    /// the RIB channel still holds, including the free small envelopes the
+    /// fleet does not charge, at the least capacity one route envelope can
+    /// charge (`FLEET_BYPASS_ROWS`). Both pause at [`INGEST_BUDGET_ROUTES`]
+    /// and reopen at [`INGEST_RESUME_ROUTES`], the intake layer's own close
+    /// and reopen marks, in charged rows. A missing fleet signal is not
+    /// pressure: the fleet is disabled.
+    fn observe_intake(
+        &mut self,
+        now: tokio::time::Instant,
+        fleet_rows: Option<usize>,
+        primary_rows: usize,
+    ) {
+        let over = |value: usize| value >= INGEST_BUDGET_ROUTES;
+        let under = |value: usize| value <= INGEST_RESUME_ROUTES;
+        if fleet_rows.is_some_and(over) || over(primary_rows) {
+            self.paused_since.get_or_insert(now);
+        } else if fleet_rows.is_none_or(under) && under(primary_rows) {
+            self.finalize_pause(now);
+        }
+    }
+
+    /// Stop charging pause time: the wave has no eligible target to hold, or
+    /// the settlement is leaving this partition. Only time at a grant
+    /// opportunity counts as pressure.
+    fn finalize_pause(&mut self, now: tokio::time::Instant) {
+        if let Some(since) = self.paused_since.take() {
+            self.paused_total += now.saturating_duration_since(since);
+        }
+    }
+
     /// Take one grant if the current window still has one. The first check
     /// opens the first window; a later check at or past this window's end
     /// opens exactly one new window, so missed intervals never accumulate.
     /// This is a fixed window: up to twice `width` can start within one
     /// 25 ms span straddling two windows, but at most `width` are outstanding.
-    fn take(&mut self, now: tokio::time::Instant, width: usize) -> bool {
+    ///
+    /// A pause starts no request. The settlement may pause for
+    /// [`RIB_REPLY_TIMEOUT`] in total, the peer manager's existing budget for
+    /// proving the RIB answers; then the wave resumes at the ordinary width
+    /// and the caller records one fallback. The cap is per settlement, not
+    /// per pause, so a busy intake bounds the whole delay instead of adding
+    /// a budget for every wave.
+    fn take(&mut self, now: tokio::time::Instant, width: usize) -> RefreshGrant {
         let started = *self.window_started.get_or_insert(now);
         if now.saturating_duration_since(started) >= rustbgpd_rib::FLUSH_POLL_BUDGET {
             self.window_started = Some(now);
             self.granted = 0;
         }
-        if self.granted < width {
-            self.granted += 1;
-            true
-        } else {
-            false
+        let mut fallback = false;
+        if !self.fallback_taken
+            && let Some(paused_since) = self.paused_since
+        {
+            let paused = self
+                .paused_total
+                .saturating_add(now.saturating_duration_since(paused_since));
+            if paused >= RIB_REPLY_TIMEOUT {
+                self.fallback_taken = true;
+                fallback = true;
+            } else {
+                return RefreshGrant {
+                    start: false,
+                    fallback,
+                };
+            }
         }
+        let start = self.granted < width;
+        if start {
+            self.granted += 1;
+        }
+        RefreshGrant { start, fallback }
     }
 
     /// Wake for a local reply, the next refused grant, or the walk's service
@@ -3698,6 +3770,30 @@ impl PeerManager {
         Some(Ok(captured))
     }
 
+    /// Sample the two admission signals together, just before issuing on
+    /// the original session. Free and control envelopes also occupy primary
+    /// channel slots; charging each the floor is conservative.
+    fn take_deferred_refresh_grant(
+        &self,
+        grants: &mut DeferredRefreshGrants,
+        now: tokio::time::Instant,
+    ) -> bool {
+        let occupied = self.rib_tx.max_capacity() - self.rib_tx.capacity();
+        grants.observe_intake(
+            now,
+            self.fleet_ingest.held_units(),
+            occupied.saturating_mul(FLEET_BYPASS_ROWS),
+        );
+        let grant = grants.take(now, self.deferred_refresh_issue_width);
+        if grant.fallback {
+            self.metrics.record_rib_paced_fallback(
+                rustbgpd_telemetry::reason_labels::PacedJob::CleanTransition,
+                rustbgpd_telemetry::reason_labels::PacedFallbackCause::Lag,
+            );
+        }
+        grant.start
+    }
+
     /// Pace the post-commit Route Refreshes of one resolved policy partition.
     ///
     /// Each member is probed on the session its owning apply captured. A
@@ -3707,6 +3803,17 @@ impl PeerManager {
     /// immediately before each issue: at most the width per
     /// [`rustbgpd_rib::FLUSH_POLL_BUDGET`], the same number outstanding, and
     /// unused grants do not accumulate.
+    ///
+    /// Grant waves also pause while the shared intake is above
+    /// `INGEST_BUDGET_ROUTES` in charged rows: unfinished fleet rows, or the
+    /// primary channel's queued envelopes at their least charge. The intake's
+    /// own `INGEST_RESUME_ROUTES` reopens them. A pause starts no request and
+    /// counts only time at an eligible grant opportunity. After
+    /// [`RIB_REPLY_TIMEOUT`] of paused time in total it falls back to
+    /// the ordinary width for the rest of the settlement and counts
+    /// `clean_transition`/`lag`, so sustained pressure bounds the whole delay
+    /// instead of starving settlement. A reply proves only local admission;
+    /// the rows its replay adds are what the fleet mark measures.
     ///
     /// Completed requests are settled before every refill and after every
     /// probe or wait. A definitive failure stops probes and issues; owned
@@ -3727,6 +3834,12 @@ impl PeerManager {
         let mut ready = std::collections::VecDeque::<DeferredRefreshActive>::new();
         let mut flights = FuturesUnordered::new();
         loop {
+            // Only an eligible target's wait is a pause. Probing, settling
+            // and a previous partition are not charged as pressure.
+            let now = tokio::time::Instant::now();
+            if ready.is_empty() {
+                context.refresh_grants.finalize_pause(now);
+            }
             // Settle ready replies before granting further work. On a rejection
             // drain every issued request; unissued families owe no new refresh.
             let done = flights.next().now_or_never().flatten();
@@ -3764,10 +3877,7 @@ impl PeerManager {
                         ready.pop_front();
                         continue;
                     }
-                    if context
-                        .refresh_grants
-                        .take(tokio::time::Instant::now(), width)
-                    {
+                    if self.take_deferred_refresh_grant(&mut context.refresh_grants, now) {
                         let active = ready.pop_front().expect("front was present");
                         flights.push(active.issue());
                         continue;
@@ -3793,6 +3903,7 @@ impl PeerManager {
                 }
             }
             if flights.is_empty() && (ready.is_empty() || outcome.failure.is_some()) {
+                context.refresh_grants.finalize_pause(now);
                 break;
             }
             let wait = context
@@ -8369,5 +8480,63 @@ impl PeerManager {
         }
 
         Ok(cohort)
+    }
+}
+
+#[cfg(test)]
+mod intake_gate {
+    use super::DeferredRefreshGrants;
+    use rustbgpd_rib::ingest_budget::{INGEST_BUDGET_ROUTES, INGEST_RESUME_ROUTES};
+    use tokio::time::{Duration, Instant};
+
+    fn over() -> usize {
+        INGEST_BUDGET_ROUTES
+    }
+
+    fn under() -> usize {
+        INGEST_RESUME_ROUTES
+    }
+
+    #[test]
+    fn a_pause_starts_nothing_and_reopens_at_the_resume_mark() {
+        let mut grants = DeferredRefreshGrants::default();
+        let start = Instant::now();
+        grants.observe_intake(start, Some(over()), 0);
+        assert!(!grants.take(start, 8).start, "a pause starts no request");
+        grants.observe_intake(start, None, over());
+        assert!(
+            !grants.take(start, 8).start,
+            "either charged layer pauses the wave"
+        );
+        let clear = start + Duration::from_millis(25);
+        grants.observe_intake(clear, Some(under()), under());
+        assert!(grants.take(clear, 8).start, "the resume mark reopens");
+    }
+
+    #[test]
+    fn one_settlement_budget_bounds_every_pause_episode() {
+        let mut grants = DeferredRefreshGrants::default();
+        let start = Instant::now();
+        grants.observe_intake(start, Some(over()), 0);
+        assert!(!grants.take(start, 8).start);
+        // Four seconds of pressure, then a clear, then pressure again: the
+        // settlement has one more second, not a new five.
+        let four = start + Duration::from_secs(4);
+        grants.observe_intake(four, Some(under()), 0);
+        assert!(grants.take(four, 8).start, "the clear reopens issuance");
+        grants.observe_intake(four, Some(over()), 0);
+        let almost = four + Duration::from_secs(1) - Duration::from_millis(1);
+        assert!(!grants.take(almost, 8).start, "the total budget still runs");
+        let exhausted = four + Duration::from_secs(1);
+        let grant = grants.take(exhausted, 8);
+        assert!(grant.fallback, "one fallback at the settlement budget");
+        assert!(grant.start, "the wave resumes at its ordinary width");
+        assert!(!grants.take(exhausted, 8).fallback, "counted once");
+        // Later pressure in this settlement never pauses again.
+        grants.observe_intake(exhausted, Some(over()), 0);
+        let later = exhausted + Duration::from_secs(30);
+        let grant = grants.take(later, 8);
+        assert!(grant.start, "the fallback keeps issuance open");
+        assert!(!grant.fallback, "no second fallback");
     }
 }

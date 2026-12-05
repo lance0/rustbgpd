@@ -2076,6 +2076,7 @@ mod config_mutation;
 mod config_transaction;
 mod configured_owners;
 mod dampening_control;
+mod deferred_refresh_intake;
 mod deferred_refresh_pacing;
 mod dynamic_bfd;
 mod dynamic_ranges;
