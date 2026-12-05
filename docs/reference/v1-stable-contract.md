@@ -44,10 +44,21 @@ for affected operators and needs migration guidance.
 | **Experimental** | `paths-limit` — Paths-Limit | Draft capability; semantics and wire assignments are not stable. |
 
 FlowSpec outside the controller boundary below, BFD, gNMI, TCP-AO runtime
-lifecycle, BGP unnumbered, and other
+lifecycle, BGP unnumbered outside the API fields named below, and other
 unlisted features continue to follow the project-wide alpha posture even when
 individual slices are interoperable. In particular, “shipped” or “tested” does
 not automatically mean “v1 stable.”
+
+For BGP unnumbered, v1 covers how a client selects and reads a neighbor, not
+how one is configured. The `interface` selector on every `NeighborService` and
+`PeerGroupService` request that names a neighbor is stable, including
+`DeleteNeighbor` and `GetNeighborState`; with an empty address it selects the
+interface-only neighbor on that interface. `NeighborState.learned_peer_address`,
+`NeighborState.discovery_state`, `NeighborConfig.remote_asn_mode` and
+`NegotiatedSessionState.remote_asn` are stable reads. Configuring an
+interface-only neighbor (`Neighbor.interface` in TOML, `NeighborConfig.interface`
+through the API) and the Router Advertisement discovery and binding lifecycle
+remain alpha.
 
 ### FlowSpec controller boundary
 
@@ -425,9 +436,10 @@ are excluded the same way even though they are reachable through otherwise
 stable transaction or event envelopes. On `NeighborState`, `authentication`
 is stable, but the TCP-AO inspection and rotation fields follow the alpha
 TCP-AO lifecycle, and the update-group diagnostics (`update_group`,
-`update_group_recovery_fallback`, `prefixes_sent_pending` and the selection
-deferral `waiter_session_id`) expose process-local identifiers and reasons;
-all of them are explicitly unstable. So is
+`update_group_recovery_fallback`, `prefixes_sent_pending`, the selection
+deferral `waiter_session_id` and `ExplainAdvertisedRouteResponse.update_group_id`)
+expose process-local identifiers and reasons; all of them are explicitly
+unstable. So is
 `DiffRuntimeConfigResponse.diff_json`, an unversioned document; automation
 should read that response's boolean summary fields. A method set may also name
 `excluded_message_fields`; those explicitly unstable fields are removed before
@@ -637,7 +649,8 @@ These meanings are part of the inventoried RPC contract:
   absolute deadline; errors return no partial response and late capture
   results do not become successful reads. Opt-in `allow_partial` fleet
   import/both reads may skip only selected sessions whose publications close,
-  naming them in sorted unique `incomplete_peer_addresses`. A nonempty list
+  naming them in `incomplete_peers` as sorted unique `peer_address` and
+  `peer_interface` pairs. A nonempty list
   means partial, including an all-gone fleet; all other errors still fail
   whole. Peer-filtered and export-only partial requests are invalid.
 
