@@ -362,10 +362,27 @@ pub enum ConfigTransactionApplyError {
         reason: RuntimeConfigFenceReason,
         message: String,
     },
+    /// The wrapped error followed runtime effects a peer could observe, such
+    /// as a session reset or a replaced FIB table, and every one was
+    /// compensated. The status keeps the wrapped code and carries the shared
+    /// fully-compensated marker.
+    FullyCompensated(Box<ConfigTransactionApplyError>),
 }
 
 impl ConfigTransactionApplyError {
-    pub(crate) fn into_status(self) -> Status {
+    /// Mark this error as following fully compensated runtime effects. A
+    /// fenced error stays fenced, and marking twice wraps once.
+    #[must_use]
+    pub fn fully_compensated(self) -> Self {
+        match self {
+            Self::FullyCompensated(_) | Self::RecoveryRequired { .. } => self,
+            error => Self::FullyCompensated(Box::new(error)),
+        }
+    }
+
+    /// The gRPC status `ConfigService` returns for this error.
+    #[must_use]
+    pub fn into_status(self) -> Status {
         match self {
             Self::InvalidArgument(message) => Status::invalid_argument(message),
             Self::FailedPrecondition(message) => Status::failed_precondition(message),
@@ -373,6 +390,7 @@ impl ConfigTransactionApplyError {
             Self::DeadlineExceeded(message) => Status::deadline_exceeded(message),
             Self::Internal(message) => Status::internal(message),
             Self::RecoveryRequired { message, .. } => Status::aborted(message),
+            Self::FullyCompensated(error) => fully_compensated_status(&error.into_status()),
         }
     }
 }
@@ -386,6 +404,7 @@ impl std::fmt::Display for ConfigTransactionApplyError {
             | Self::DeadlineExceeded(message)
             | Self::Internal(message)
             | Self::RecoveryRequired { message, .. } => f.write_str(message),
+            Self::FullyCompensated(error) => error.fmt(f),
         }
     }
 }
@@ -473,6 +492,9 @@ pub enum GnmiSetError {
     Unavailable(String),
     /// Internal actor/rollback failure.
     Internal(String),
+    /// The wrapped error followed fully compensated runtime effects; see
+    /// [`ConfigTransactionApplyError::FullyCompensated`].
+    FullyCompensated(Box<GnmiSetError>),
 }
 
 impl GnmiSetError {
@@ -483,6 +505,7 @@ impl GnmiSetError {
             Self::FailedPrecondition(message) => Status::failed_precondition(message),
             Self::Unavailable(message) => Status::unavailable(message),
             Self::Internal(message) => Status::internal(message),
+            Self::FullyCompensated(error) => fully_compensated_status(&error.into_status()),
         }
     }
 }
@@ -495,6 +518,7 @@ impl std::fmt::Display for GnmiSetError {
             | Self::FailedPrecondition(message)
             | Self::Unavailable(message)
             | Self::Internal(message) => f.write_str(message),
+            Self::FullyCompensated(error) => error.fmt(f),
         }
     }
 }
@@ -3860,6 +3884,43 @@ mod tests {
                 .unwrap(),
             "fully-compensated"
         );
+    }
+
+    #[test]
+    fn compensated_transaction_errors_keep_their_code_and_add_marker() {
+        let marker = |status: &Status| {
+            status
+                .metadata()
+                .get("rustbgpd-runtime-config-outcome")
+                .map(|value| value.to_str().unwrap().to_string())
+        };
+        let error = ConfigTransactionApplyError::FailedPrecondition("rename refused".to_string())
+            .fully_compensated()
+            .fully_compensated();
+        assert_eq!(error.to_string(), "rename refused");
+        let status = error.into_status();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            status.message(),
+            "runtime effects were fully compensated; retry may repeat transient runtime changes: rename refused"
+        );
+        assert_eq!(marker(&status).as_deref(), Some("fully-compensated"));
+
+        let fenced = ConfigTransactionApplyError::RecoveryRequired {
+            reason: RuntimeConfigFenceReason::KnownDivergence,
+            message: "restore failed".to_string(),
+        }
+        .fully_compensated()
+        .into_status();
+        assert_eq!(fenced.code(), tonic::Code::Aborted);
+        assert_eq!(marker(&fenced), None);
+
+        let gnmi = GnmiSetError::FullyCompensated(Box::new(GnmiSetError::Internal(
+            "peer apply failed".to_string(),
+        )))
+        .into_status();
+        assert_eq!(gnmi.code(), tonic::Code::Internal);
+        assert_eq!(marker(&gnmi).as_deref(), Some("fully-compensated"));
     }
 
     #[test]

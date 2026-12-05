@@ -571,9 +571,11 @@ impl PolicySnapshotFailure {
     /// keeps its classification across the actor boundary.
     pub(super) fn into_apply_error(self) -> PolicySnapshotApplyError {
         match self.kind {
-            PolicySnapshotFailureKind::RejectedNoEffect
-            | PolicySnapshotFailureKind::FullyCompensated => {
+            PolicySnapshotFailureKind::RejectedNoEffect => {
                 PolicySnapshotApplyError::NoEffect(self.message)
+            }
+            PolicySnapshotFailureKind::FullyCompensated => {
+                PolicySnapshotApplyError::FullyCompensated(self.message)
             }
             PolicySnapshotFailureKind::CompensationAmbiguous => {
                 PolicySnapshotApplyError::CompensationAmbiguous(self.message)

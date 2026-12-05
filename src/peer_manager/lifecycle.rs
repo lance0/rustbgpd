@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 
 use rustbgpd_api::peer_types::{
     ConfigEvent, DynamicPeerBounceOutcome, DynamicRangeTarget, OutboundRefreshError, PeerKey,
-    PeerLifecycleError, PeerManagerNeighborConfig, PresenceAwareNeighborCreate,
-    SessionLifecycleEventType, SetGshutError,
+    PeerLifecycleError, PeerManagerNeighborConfig, PeerReconfigureError,
+    PresenceAwareNeighborCreate, SessionLifecycleEventType, SetGshutError,
 };
 use rustbgpd_rib::{RibCommandError, RibUpdate};
 use rustbgpd_transport::{PeerCommand, PeerCommandError};
@@ -1463,20 +1463,33 @@ impl PeerManager {
     pub(super) async fn reconfigure_peer_runtime(
         &mut self,
         config: PeerManagerNeighborConfig,
-    ) -> Result<PeerManagerNeighborConfig, PeerLifecycleError> {
+    ) -> Result<PeerManagerNeighborConfig, PeerReconfigureError> {
         let peer = PeerKey::new(config.address, config.interface.clone());
         if let Some(managed) = self.peers.get(&peer)
             && (managed.transport_config.md5_password != config.md5_password
                 || managed.transport_config.ttl_security_hops != config.ttl_security_hops
                 || managed.transport_config.tcp_mss != config.tcp_mss)
         {
-            return Err(PeerLifecycleError::RestartRequired(format!(
-                "peer {peer} changes md5_password, ttl_security, or tcp_mss; runtime peer \
-                 reconfigure cannot change inbound listener enforcement — use the config file \
-                 and SIGHUP for md5_password/ttl_security, or restart for tcp_mss"
-            )));
+            return Err(PeerReconfigureError::NoEffect(
+                PeerLifecycleError::RestartRequired(format!(
+                    "peer {peer} changes md5_password, ttl_security, or tcp_mss; runtime peer \
+                     reconfigure cannot change inbound listener enforcement — use the config \
+                     file and SIGHUP for md5_password/ttl_security, or restart for tcp_mss"
+                )),
+            ));
         }
-        self.reconfigure_peer(config).await
+        let mut effect = ReconfigurePeerFailureEffect::NoEffect;
+        self.reconfigure_peer_classified(config, &mut effect, None, &mut None)
+            .await
+            .map_err(|error| match effect {
+                ReconfigurePeerFailureEffect::NoEffect => PeerReconfigureError::NoEffect(error),
+                ReconfigurePeerFailureEffect::FullyCompensated => {
+                    PeerReconfigureError::FullyCompensated(error)
+                }
+                ReconfigurePeerFailureEffect::CompensationAmbiguous => {
+                    PeerReconfigureError::CompensationAmbiguous(error)
+                }
+            })
     }
 
     pub(super) async fn reconfigure_peer(
@@ -1950,15 +1963,21 @@ impl PeerManager {
     pub(super) async fn apply_peer_reshape_snapshot(
         &mut self,
         targets: Vec<PeerManagerNeighborConfig>,
-    ) -> Result<Vec<PeerManagerNeighborConfig>, PeerLifecycleError> {
+    ) -> Result<Vec<PeerManagerNeighborConfig>, PeerReconfigureError> {
         match self
             .apply_peer_reshape_snapshot_classified(targets, None, &mut None)
             .await
         {
             PeerReshapeSnapshotOutcome::Success(priors) => Ok(priors),
-            PeerReshapeSnapshotOutcome::RejectedNoEffect(error)
-            | PeerReshapeSnapshotOutcome::FullyCompensated(error)
-            | PeerReshapeSnapshotOutcome::CompensationAmbiguous(error) => Err(error),
+            PeerReshapeSnapshotOutcome::RejectedNoEffect(error) => {
+                Err(PeerReconfigureError::NoEffect(error))
+            }
+            PeerReshapeSnapshotOutcome::FullyCompensated(error) => {
+                Err(PeerReconfigureError::FullyCompensated(error))
+            }
+            PeerReshapeSnapshotOutcome::CompensationAmbiguous(error) => {
+                Err(PeerReconfigureError::CompensationAmbiguous(error))
+            }
         }
     }
 

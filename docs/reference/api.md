@@ -297,10 +297,11 @@ The API uses gRPC status codes consistently across services:
 | `UNIMPLEMENTED` | The RPC is reserved in the protobuf but runtime support has not shipped yet, the connected daemon predates the RPC, or a gNMI path or extension is outside the supported subset |
 | `INTERNAL` | An internal daemon actor, metrics encoder, or RIB boundary failed unexpectedly after the request passed validation |
 
-For neighbor, peer-group, and policy runtime-config mutations, a failure
-after transient runtime changes whose forward effects are fully compensated
-preserves the original gRPC status code and appends the original message after
-this exact prefix:
+For neighbor, peer-group, and policy runtime-config mutations, and for
+`ApplyConfigTransaction`, `RollbackConfigTransaction`,
+`AbortConfigTransaction`, and gNMI `Set`, a failure after transient runtime
+changes whose forward effects are fully compensated preserves the original
+gRPC status code and appends the original message after this exact prefix:
 `runtime effects were fully compensated; retry may repeat transient runtime changes:`.
 When an original message is present, exactly one ASCII space separates it from
 that prefix; an empty original message adds no trailing space.
@@ -309,6 +310,12 @@ Their trailing metadata also includes
 candidate is discarded, so the runtime and TOML remain at their prior state.
 The marker is a retry warning: repeating the request can repeat those transient
 runtime changes even though the reported attempt left no final-state change.
+For a config transaction, those changes are a static neighbor added, deleted
+(its peer receives a Cease) or replaced and then restored, a peer-group
+reshape whose replaced sessions were restored, live policy chains re-evaluated
+and then restored, or `[[fib_tables]]` written to the kernel and then
+replaced back. A transaction that failed before any of these, including one
+whose only runtime step was the staged config snapshot, returns the bare code.
 For `ApplyEvpnRuntime`, see its [failure status table](#applyevpnruntime-failure-status).
 
 ### Operator-read deadlines
@@ -1131,8 +1138,11 @@ only then release the coordinator lock. A stage the persister refuses — an
 unwritable or read-only config directory, a full filesystem, or a candidate
 the daemon cannot derive from its accepted config — fails the transaction with
 `FAILED_PRECONDITION` before any session, catalog, or policy state changes; a
-rename that fails after the stage is compensated, and an ambiguous publication
-or lost acknowledgement fences as described under `RecoveryRequired`. FIB
+rename that fails after the stage is compensated and carries the
+fully-compensated marker described under the
+[error taxonomy](#error-taxonomy) when the runtime change reached a peer or
+the kernel; an ambiguous publication or lost acknowledgement fences as described
+under `RecoveryRequired`. FIB
 transactions still require the FIB
 reconciler to already be running, so adding the first `[[fib_tables]]` entry to
 a daemon that started without any tables requires a restart.

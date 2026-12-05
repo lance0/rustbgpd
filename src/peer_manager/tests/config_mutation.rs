@@ -1512,7 +1512,9 @@ async fn reconfigure_and_reshape_reject_tcp_mss_delta_without_mutation() {
     };
     assert!(matches!(
         error,
-        rustbgpd_api::peer_types::PeerLifecycleError::RestartRequired(_)
+        rustbgpd_api::peer_types::PeerReconfigureError::NoEffect(
+            rustbgpd_api::peer_types::PeerLifecycleError::RestartRequired(_)
+        )
     ));
     let managed = mgr.peers.get(&key(addr)).expect("unchanged peer");
     assert_eq!(managed.hold_time, Some(90));
@@ -1526,7 +1528,9 @@ async fn reconfigure_and_reshape_reject_tcp_mss_delta_without_mutation() {
     };
     assert!(matches!(
         error,
-        rustbgpd_api::peer_types::PeerLifecycleError::RestartRequired(_)
+        rustbgpd_api::peer_types::PeerReconfigureError::NoEffect(
+            rustbgpd_api::peer_types::PeerLifecycleError::RestartRequired(_)
+        )
     ));
     let managed = mgr.peers.get(&key(addr)).expect("unchanged peer");
     assert_eq!(managed.hold_time, Some(90));
@@ -1561,6 +1565,13 @@ async fn apply_peer_reshape_snapshot_rolls_back_prior_peers_on_later_failure() {
         panic!("later invalid target must fail and roll back earlier peers");
     };
 
+    assert!(
+        matches!(
+            &error,
+            rustbgpd_api::peer_types::PeerReconfigureError::FullyCompensated(_)
+        ),
+        "{error:?}"
+    );
     assert!(
         error.to_string().contains("prior peers restored"),
         "{error}"
