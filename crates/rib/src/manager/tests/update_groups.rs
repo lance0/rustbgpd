@@ -4731,7 +4731,7 @@ async fn clean_policy_transition_fence_returns_exhausted_fleet_rows_without_new_
     let budget = crate::ingest_budget::IngestBudget::new();
     for block in 0..2_u32 {
         let mut update = routes(vec![], fleet_withdrawals(block, per_message)).metered(&budget);
-        let rows = fleet.rows_needed(&update, usize::MAX);
+        let rows = fleet.rows_needed(&update);
         assert!(fleet.admit_or_queue(&mut update, rows).is_none());
         tx.send(update).await.unwrap();
     }

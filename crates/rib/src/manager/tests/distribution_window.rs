@@ -1338,7 +1338,7 @@ impl SplitFleet {
         if let RibUpdate::SessionRoutes { permit, .. } = &mut chunk {
             permit.set_split_chunk();
         }
-        let rows = self.fleet.rows_needed(&chunk, usize::MAX);
+        let rows = self.fleet.rows_needed(&chunk);
         if self.fleet.available().unwrap() < rows as usize {
             return false;
         }
