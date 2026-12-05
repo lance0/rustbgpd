@@ -89,11 +89,13 @@ pub(super) struct AuthoritativeReload {
     pub(super) started: tokio::time::Instant,
     pub(super) summary: Option<super::replacement_summaries::SummaryProjection>,
     destination: Option<Box<FirstGroupBuild>>,
+    // Sorted. Members ready and unlimited at acceptance; both commits hand
+    // back the others, whatever their replay state at the commit.
+    sessions: Vec<(PeerId, Waiter)>,
 }
 
 struct ReloadSource {
     gid: usize,
-    sessions: Vec<(PeerId, Waiter)>,
     vrp: Option<std::sync::Weak<rustbgpd_rpki::VrpTable>>,
     aspa: Option<std::sync::Weak<rustbgpd_rpki::AspaTable>>,
 }
@@ -324,9 +326,12 @@ impl RibManager {
             && self.first_group_slot_available()
             && let Some((source, gid, exemplar)) =
                 *pair.insert(self.reload_build_pair(replacements))
-            && let Some(sessions) = replacements
+            && let Some(mut sessions) = replacements
                 .iter()
-                .filter(|r| !self.outbound_prefix_limits.contains_key(&r.peer))
+                .filter(|r| {
+                    !self.outbound_prefix_limits.contains_key(&r.peer)
+                        && !self.is_initial_member_replay(r.peer)
+                })
                 .map(|r| {
                     let sender = self.outbound_peers.get(&r.peer)?;
                     let &session_id = self.outbound_session_ids.get(&r.peer)?;
@@ -340,19 +345,20 @@ impl RibManager {
                         )
                     })
                 })
-                .collect()
+                .collect::<Option<Vec<_>>>()
         {
+            sessions.sort_unstable_by_key(|&(peer, _)| peer);
             self.authoritative_reload = Some(Box::new(AuthoritativeReload {
                 started: accepted,
                 summary: None,
                 destination: None,
+                sessions,
             }));
             self.capture_reload_summaries(replacements.iter().map(|r| r.peer), gid);
             let first = &replacements[exemplar];
             let table = self.reload_group_table(source, first.export_policy.as_ref());
             let source = Box::new(ReloadSource {
                 gid: source,
-                sessions,
                 vrp: self.vrp_table.as_ref().map(std::sync::Arc::downgrade),
                 aspa: self.aspa_table.as_ref().map(std::sync::Arc::downgrade),
             });
@@ -401,16 +407,36 @@ impl RibManager {
         self.authoritative_reload.is_some()
     }
 
+    /// Whether the accepted reload kept `peer` among its sessions. With no
+    /// reload accepted, every peer is.
+    pub(super) fn reload_session_member(&self, peer: PeerId) -> bool {
+        self.authoritative_reload.as_ref().is_none_or(|reload| {
+            reload
+                .sessions
+                .binary_search_by_key(&peer, |&(peer, _)| peer)
+                .is_ok()
+        })
+    }
+
     fn reload_source_is_current(&mut self, job: &FirstGroupBuild, source: &ReloadSource) -> bool {
+        let sessions = &self
+            .authoritative_reload
+            .as_ref()
+            .expect("accepted reload")
+            .sessions;
         same_snapshot(source.vrp.as_ref(), self.vrp_table.as_ref())
             && same_snapshot(source.aspa.as_ref(), self.aspa_table.as_ref())
-            && source.sessions.iter().all(|(peer, waiter)| {
+            && sessions.iter().all(|(peer, waiter)| {
                 self.outbound_prefix_limits.contains_key(peer)
                     || (self.outbound_session_ids.get(peer) == Some(&waiter.session_id)
                         && self.outbound_peers.get(peer).is_some_and(|sender| {
                             !sender.is_closed() && waiter.sender.same_channel(sender)
                         }))
             })
+            // A member that entered a reconcile is handed back; one must remain.
+            && sessions
+                .iter()
+                .any(|&(peer, _)| self.shared_policy_transition_member_ready(peer))
             && self
                 .reload_build_pair(authoritative_replacements(
                     job.writer.as_deref().expect("accepted reload"),

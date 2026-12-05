@@ -543,7 +543,12 @@ impl LocRib {
     #[cfg(test)]
     pub(crate) fn set_policy_discovery_rewinds(&mut self, gid: usize, count: u16) {
         let scans = self.registration_scans.as_mut().expect("active scan");
-        assert_eq!(scans.published_destination, Some(gid));
+        // A reload build's private destination is not published.
+        assert!(
+            scans
+                .published_destination
+                .is_none_or(|published| published == gid)
+        );
         scans.build.as_mut().unwrap().rewinds = count;
     }
 

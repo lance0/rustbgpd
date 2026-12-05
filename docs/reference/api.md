@@ -726,7 +726,10 @@ recorded for the current session (`peer_limit`, `daemon_limit`,
 `prefixes_sent_pending` is true while `prefixes_sent` is the update group's
 desired count for a grouped member awaiting resync rather than routes the peer
 is known to hold; `ListAdvertisedRoutes` for that peer reads its admitted
-baseline or returns `FAILED_PRECONDITION` during the same window. The two
+baseline or returns `FAILED_PRECONDITION` during the same window. While a
+paged export-policy reload is building, a member still in its initial replay
+reports the `prefixes_sent` it had when the build started, which can be lower
+than the routes already sent, with `prefixes_sent_pending` false. The two
 optional booleans are absent from an older daemon. Both
 `update_group_recovery_fallback` and `prefixes_sent_pending` are update-group
 diagnostics and explicitly unstable. See

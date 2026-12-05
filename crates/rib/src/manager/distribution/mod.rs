@@ -8522,9 +8522,13 @@ impl RibManager {
             // The shared delta re-exports unicast only; a mover with any
             // other sendable family or private-family row takes the
             // per-member path, which re-exports every family.
-            let (members, mixed): (Vec<PeerId>, Vec<PeerId>) = members
-                .into_iter()
-                .partition(|&peer| self.shared_policy_transition_member_ready(peer));
+            // An accepted reload's commit hands back every member it left
+            // out at acceptance, even one whose replay has since ended.
+            let (members, mixed): (Vec<PeerId>, Vec<PeerId>) =
+                members.into_iter().partition(|&peer| {
+                    self.shared_policy_transition_member_ready(peer)
+                        && self.reload_session_member(peer)
+                });
             residual.extend(mixed);
             if members.is_empty() {
                 // No member of the cohort can take the shared delta: count

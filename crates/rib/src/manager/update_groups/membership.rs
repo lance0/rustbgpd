@@ -979,9 +979,12 @@ impl RibManager {
     ) -> Option<(usize, usize, usize)> {
         use rustbgpd_wire::{Afi, Safi};
 
-        let exemplar = replacements
-            .iter()
-            .position(|r| !self.outbound_prefix_limits.contains_key(&r.peer))?;
+        // A member still in its replay is handed back at the commit and need
+        // not keep the others from a paged build; one ready member must use it.
+        let exemplar = replacements.iter().position(|r| {
+            !self.outbound_prefix_limits.contains_key(&r.peer)
+                && !self.is_initial_member_replay(r.peer)
+        })?;
         let first = &replacements[exemplar];
         let policy = first.export_policy.as_ref();
         let source = self.grouped_member_of(first.peer)?;
@@ -1010,7 +1013,7 @@ impl RibManager {
             }
             let families = self.peer_sendable_families.get(&peer)?;
             if self.grouped_member_of(peer) != Some(source)
-                || !self.shared_policy_transition_member_ready(peer)
+                || !self.shared_policy_transition_ready_but_replay(peer)
                 || families.len() != 1
                 || !families.iter().all(|&family| {
                     matches!(family, (Afi::Ipv4 | Afi::Ipv6, Safi::Unicast))

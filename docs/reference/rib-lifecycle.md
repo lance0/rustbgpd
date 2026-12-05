@@ -954,12 +954,27 @@ changed sessions to the RIB, which moves them by one of three paths.
   at most one policy with up to two terms. A term can test an inline prefix,
   local preference, MED or RPKI state, or match unconditionally. It can deny
   the route or permit it with up to two literal standard-community additions.
+  A member still in its initial replay or a paced reconcile, or one with an
+  outbound prefix limit, does not keep the others from this path if at least
+  one accepted member without an outbound prefix limit is still ready. The
+  paged commit and its fallback both hand
+  every such member back to the remaining-members path below, even one whose
+  replay ended during the build. If none of the members that were ready at
+  the start is still ready at the commit, the build is abandoned
+  (`reload_build/source_changed`)
+  (`a_joiner_does_not_make_the_build_synchronous` and
+  `fallback_commits_hand_the_joiner_back` in
+  [`reload_joiner.rs`](../../crates/rib/src/manager/tests/update_groups/reload_joiner.rs)
+  and its `direct` module).
   Each construction page visits at most 1,024 Loc-RIB buckets and repair
   keys combined. Other peers' UPDATEs can install under the old policy
   between pages. A retained session end still precedes later UPDATEs from
   that peer. Retained policy and family changes also keep their place ahead
   of later UPDATEs. Affected neighbor summaries retain their command-entry
-  values while unrelated neighbor summaries stay live. General RIB reads
+  values while unrelated neighbor summaries stay live. A member still in its
+  initial replay or a paced reconcile therefore reports the route count it had when the build
+  started, which can be lower than the routes it has since been sent, and
+  `prefixes_sent_pending` does not flag it. General RIB reads
   wait for commit. The RIB accounts for changed winners before publishing
   the destination. Inventory comparison, membership and outbound commit
   still run together, and the batch replies after that work finishes.
@@ -971,8 +986,9 @@ changed sessions to the RIB, which moves them by one of three paths.
   (`batched_authoritative_pcb_cohort_commits_in_one_shared_transition` in
   [`tests/update_groups.rs`](../../crates/rib/src/manager/tests/update_groups.rs)).
 - **Remaining members, paced by command.** Every other changed member
-  (ungrouped, per-client best outside a shared cohort, or sending EVPN,
-  VPN, labeled unicast, FlowSpec or BGP-LS) is handed back, and the peer
+  (ungrouped, still in its initial replay or a paced reconcile, per-client
+  best outside a shared cohort, or sending EVPN, VPN, labeled unicast,
+  FlowSpec or BGP-LS) is handed back, and the peer
   manager applies them a few per command (`walk_paced_export_policies` in
   [`policy.rs`](../../src/peer_manager/policy.rs)). A command takes as
   many members as are predicted to fit 250 ms and always at least one;
