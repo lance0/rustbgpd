@@ -8248,30 +8248,29 @@ impl RibManager {
             sources.sort_unstable();
             for source in sources {
                 self.replacement_checkpoint(false);
-                match by_source.remove(&source).flatten() {
-                    Some((destination, members)) => {
-                        cohorts.push((source, destination, members));
-                    }
-                    None => {
-                        // Mixed destinations under one source group: every
-                        // one of its batched movers takes the per-member
-                        // path.
-                        for (index, replacement) in present
-                            .iter()
-                            .inspect(|_| self.replacement_checkpoint(false))
-                            .enumerate()
-                        {
-                            self.replacement_checkpoint(false);
-                            if previous[index] == Some(source)
-                                && (matches!(mode, ResidualMode::Paced { .. })
-                                    || !self.outbound_prefix_limits.contains_key(&replacement.peer))
-                                && destinations[index]
-                                    .group_id()
-                                    .is_some_and(|destination| Some(destination) != previous[index])
-                            {
-                                residual.push(replacement.peer);
-                            }
-                        }
+                if let Some((destination, members)) = by_source.remove(&source).flatten() {
+                    cohorts.push((source, destination, members));
+                    continue;
+                }
+                // A split source cannot move together. A paced command already
+                // owns its per-member walk and did not attempt a shared move.
+                if !matches!(mode, ResidualMode::Paced { .. }) {
+                    self.note_authoritative_cohort_refusal(PacedFallbackCause::IneligibleShape);
+                }
+                for (index, replacement) in present
+                    .iter()
+                    .inspect(|_| self.replacement_checkpoint(false))
+                    .enumerate()
+                {
+                    self.replacement_checkpoint(false);
+                    if previous[index] == Some(source)
+                        && (matches!(mode, ResidualMode::Paced { .. })
+                            || !self.outbound_prefix_limits.contains_key(&replacement.peer))
+                        && destinations[index]
+                            .group_id()
+                            .is_some_and(|destination| Some(destination) != previous[index])
+                    {
+                        residual.push(replacement.peer);
                     }
                 }
             }
@@ -8299,6 +8298,11 @@ impl RibManager {
                 .partition(|&peer| self.shared_policy_transition_member_ready(peer));
             residual.extend(mixed);
             if members.is_empty() {
+                // No member of the cohort can take the shared delta: count
+                // the refused cohort once, not once per member. A partially
+                // ready cohort proceeds above; if its shared move is refused,
+                // the decision counts that refusal itself.
+                self.note_authoritative_cohort_refusal(PacedFallbackCause::IneligibleShape);
                 continue;
             }
             if self.apply_batched_group_transition(source, destination, &members, receipt) {
@@ -8618,6 +8622,12 @@ impl RibManager {
         self.replacement_checkpoint(true);
     }
 
+    /// Count one refused authoritative cohort; the decision names no peer,
+    /// and a committed cohort counts zero.
+    fn note_authoritative_cohort_refusal(&self, cause: PacedFallbackCause) {
+        self.note_paced_fallback(PacedJob::AuthoritativeCohort, cause, None);
+    }
+
     /// Commit one qualifying cohort through the shared batched
     /// transition: reuse or build the destination table, derive the shared
     /// old→new delta plus ADR-0126 per-member exceptions once, move the
@@ -8644,6 +8654,7 @@ impl RibManager {
         // authoritative per-member path as the complete fallback for
         // everything else.
         if !self.batched_transition_keys_qualify(source, destination) {
+            self.note_authoritative_cohort_refusal(PacedFallbackCause::IneligibleShape);
             receipt.cohort_precheck_us = receipt
                 .cohort_precheck_us
                 .saturating_add(u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX));
@@ -8664,6 +8675,7 @@ impl RibManager {
         // to the ordinary deferred residual walk if another table owns the
         // build slot. No policy or membership for these movers has committed.
         if !destination_owned && self.policy_build_slot_occupied(destination) {
+            self.note_authoritative_cohort_refusal(PacedFallbackCause::SlotBusy);
             return false;
         }
         // Dataset handles keep their identity when content is restored.
@@ -8683,6 +8695,7 @@ impl RibManager {
                     })
                 })
         {
+            self.note_authoritative_cohort_refusal(PacedFallbackCause::IneligibleShape);
             receipt.cohort_precheck_us = receipt
                 .cohort_precheck_us
                 .saturating_add(u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX));
@@ -8694,7 +8707,10 @@ impl RibManager {
         let destination_existed = self.group_ribs.contains_key(&destination);
         let speculative = !destination_existed
             && !self.cold_batched_inventory_can_commit(source, destination, members);
-        if speculative && !self.can_own_uncertain_policy_destination(source) {
+        if speculative && let Some(cause) = self.uncertain_policy_destination_refusal(source) {
+            // One cause per guarded input: slot contention is not the same
+            // refusal as an absent, per-client-best or OTC-bearing source.
+            self.note_authoritative_cohort_refusal(cause);
             receipt.cohort_precheck_us = receipt
                 .cohort_precheck_us
                 .saturating_add(u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX));
@@ -8706,6 +8722,7 @@ impl RibManager {
             let _ = self.discard_uncommitted_policy_transition_group(prepared);
         }
         let Some(&exemplar) = members.first() else {
+            self.note_authoritative_cohort_refusal(PacedFallbackCause::IneligibleShape);
             receipt.cohort_precheck_us = receipt
                 .cohort_precheck_us
                 .saturating_add(u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX));
@@ -8748,6 +8765,7 @@ impl RibManager {
         let mut filtered_scope = HashSet::new();
         let mut inventory = {
             let Some(source_group) = self.group_ribs.get(&source) else {
+                self.note_authoritative_cohort_refusal(PacedFallbackCause::UnpublishedTable);
                 if speculative {
                     self.retire_refused_authoritative_destination(destination, None);
                 }
@@ -8794,6 +8812,7 @@ impl RibManager {
             ) {
                 Ok(inventory) => inventory,
                 Err(scratch) => {
+                    self.note_authoritative_cohort_refusal(PacedFallbackCause::InventoryRejected);
                     if speculative {
                         self.retire_refused_authoritative_destination(destination, scratch);
                     }
@@ -14615,5 +14634,23 @@ impl RibManager {
             );
         }
         resync_built
+    }
+}
+
+#[cfg(test)]
+impl RibManager {
+    /// Call the private shared-cohort transition exactly as the batch
+    /// entrypoint does, so tests can pin each guarded precheck and its
+    /// attributed cause without widening production visibility.
+    pub(in crate::manager) fn apply_batched_group_transition_for_test(
+        &mut self,
+        source: usize,
+        destination: usize,
+        members: &[PeerId],
+    ) -> (bool, usize) {
+        let mut receipt = AuthoritativeTransitionReceipt::default();
+        let applied =
+            self.apply_batched_group_transition(source, destination, members, &mut receipt);
+        (applied, receipt.destination_ensures)
     }
 }

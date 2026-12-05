@@ -64,9 +64,15 @@ fn authoritative_destination_requires_one_single_best_unicast_family() {
                 manager.advance_first_group_build();
             }
         }
-        // An unpaged reload is a one-turn replacement of the member's table.
+        // The build and the authoritative batch decide separately. The
+        // batch cannot share a delta with a receiver of a private family.
         let expected: &[_] = if paged {
             &[]
+        } else if families == evpn || families == mixed {
+            &[
+                ("reload_build", "ineligible_shape", 1.0),
+                ("authoritative_cohort", "ineligible_shape", 1.0),
+            ]
         } else {
             &[("reload_build", "ineligible_shape", 1.0)]
         };
