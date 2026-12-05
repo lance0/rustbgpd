@@ -1,14 +1,16 @@
 //! Bulk route input queued for the RIB is bounded across all sessions. A
 //! session whose message would pass the fleet-wide bound holds it in its
 //! backlog, in session order, until the RIB finishes enough queued routes; a
-//! small UPDATE from a session with little unfinished takes no fleet rows,
-//! so it never waits for other sessions' bulk input to be admitted.
+//! small UPDATE from a session with fewer than two free small UPDATEs
+//! outstanding takes no fleet units, so it never waits for other sessions'
+//! bulk input to be admitted.
 //!
 //! The tests stand in for the RIB: a message is finished when the test
 //! drops it. Every wait is a handshake on the fleet's count or the backlog.
 use super::*;
 use rustbgpd_rib::ingest_budget::{
-    FLEET_BATCH_SHARE_ROUTES, FLEET_BYPASS_ROWS, FLEET_INGEST_ROUTES, FleetIngest, IngestBudget,
+    FLEET_BATCH_SHARE_ROUTES, FLEET_BYPASS_ROWS, FLEET_FREE_ENVELOPES, FLEET_INGEST_ROUTES,
+    FleetIngest, IngestBudget,
 };
 
 /// Rows per bulk message: a member answering a Route Refresh with a full
@@ -211,9 +213,9 @@ async fn a_small_message_never_passes_its_sessions_held_bulk_message() {
     assert_eq!(order, vec![2, 3], "session order");
 }
 
-/// With an exhausted fleet, only the idle source's first envelope gets in.
+/// With an exhausted fleet, only the source's two free envelopes get in.
 #[tokio::test]
-async fn only_one_small_envelope_per_idle_epoch_bypasses_the_fleet() {
+async fn only_two_small_envelopes_per_epoch_bypass_the_fleet() {
     let fleet = FleetIngest::with_rows(BULK);
     let (rib_tx, mut rib_rx) = mpsc::channel(256);
 
@@ -231,8 +233,11 @@ async fn only_one_small_envelope_per_idle_epoch_bypasses_the_fleet() {
         .filter(|update| tag_rows(update).0 == 1)
         .map(|update| tag_rows(&update).1)
         .sum();
-    assert_eq!(queued, 1, "the rest wait for fleet units");
-    assert_eq!(streamer.rib_backlog.len(), 99);
+    assert_eq!(
+        queued, FLEET_FREE_ENVELOPES,
+        "the rest wait for fleet units"
+    );
+    assert_eq!(streamer.rib_backlog.len(), 100 - FLEET_FREE_ENVELOPES);
 }
 
 /// Progress: a held bulk message is admitted after one return of the rows
@@ -494,6 +499,14 @@ async fn an_acquisition_armed_for_one_message_is_not_reused_by_the_next() {
     let fleet = FleetIngest::with_rows(cap);
     let (rib_tx, mut rib_rx) = mpsc::channel(64);
     let mut session = fleet_session(1, &rib_tx, &fleet);
+    // Two small envelopes still queued take the session's free slots.
+    let free: Vec<_> = (0..FLEET_FREE_ENVELOPES)
+        .map(|_| {
+            let small = rows_message(&session, 5, 1);
+            session.deliver_routes_to_rib(small).unwrap();
+            rib_rx.try_recv().unwrap()
+        })
+        .collect();
     let first = rows_message(&session, 1, BULK);
     session.deliver_routes_to_rib(first).unwrap();
     let mut holder = fleet_session(2, &rib_tx, &fleet);
@@ -536,7 +549,7 @@ async fn an_acquisition_armed_for_one_message_is_not_reused_by_the_next() {
         Some(cap - BULK - FLEET_BYPASS_ROWS),
         "the old small envelope and the bulk envelope hold their own shares"
     );
-    drop(delivered);
+    drop((delivered, free));
     assert_eq!(fleet.available(), Some(cap));
     drop(holder);
 }

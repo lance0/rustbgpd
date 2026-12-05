@@ -81,11 +81,11 @@ impl Sources {
         admitted
     }
 
-    /// The quiet source's one-row change. It has no unfinished input, so it
-    /// must not be held.
-    pub(super) fn offer_quiet(&mut self) {
+    /// The quiet source's one-row change `row`. At most its previous change
+    /// is unfinished, so it must not be held.
+    pub(super) fn offer_quiet(&mut self, row: u8) {
         let session = &mut self.sessions[BUSY_SOURCES];
-        let update = announcement(session, prefix(QUIET_SOURCE, 0));
+        let update = announcement(session, prefix(QUIET_SOURCE, row));
         session
             .deliver_routes_to_rib(update)
             .expect("the RIB channel is open");
@@ -97,6 +97,14 @@ impl Sources {
             session.fleet_acquire.is_none(),
             "the quiet source's update must not wait for fleet rows"
         );
+    }
+
+    /// Rows the quiet source has sent and the RIB has not finished.
+    pub(super) fn quiet_unfinished(&self) -> usize {
+        self.sessions[BUSY_SOURCES]
+            .ingest_budget
+            .as_ref()
+            .map_or(0, |budget| budget.unfinished())
     }
 
     /// Run each source's fleet wait, deliver returned channel capacity, then

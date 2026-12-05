@@ -38,7 +38,8 @@ async fn a_canceled_fleet_wait_keeps_its_original_charge_across_reconnect() {
     session.session_identity = SessionIdentity::primary(2);
     let old = session.ingest_budget.clone().unwrap();
     send_rows(&mut session, 2, 1);
-    let first = rx.try_recv().unwrap();
+    send_rows(&mut session, 2, 1);
+    let first = [rx.try_recv().unwrap(), rx.try_recv().unwrap()];
     send_rows(&mut session, 2, 2);
     cancel_pending_flush(&mut session).await;
     session
@@ -51,13 +52,14 @@ async fn a_canceled_fleet_wait_keeps_its_original_charge_across_reconnect() {
     let new = session.ingest_budget.clone().unwrap();
     send_rows(&mut session, 3, 3);
     send_rows(&mut session, 3, 4);
+    send_rows(&mut session, 3, 5);
     drop(first);
     cancel_pending_flush(&mut session).await;
     assert!(
         rx.try_recv().is_err(),
         "neither reset nor the first permit's return frees the old paid head"
     );
-    assert_eq!((old.unfinished(), new.unfinished()), (2, 7));
+    assert_eq!((old.unfinished(), new.unfinished()), (2, 12));
 
     drop(all_units);
     tokio::time::timeout(Duration::from_secs(5), session.flush_rib_backlog())
@@ -70,15 +72,16 @@ async fn a_canceled_fleet_wait_keeps_its_original_charge_across_reconnect() {
         rx.try_recv(),
         Ok(RibUpdate::PeerDown { session_id: 2, .. })
     ));
-    let new_free = rx.try_recv().unwrap();
+    let new_free = [rx.try_recv().unwrap(), rx.try_recv().unwrap()];
     let new_paid = rx.try_recv().unwrap();
-    assert_eq!(tag_rows(&new_free), (3, 3));
-    assert!(!holds_units(&new_free));
-    assert_eq!(tag_rows(&new_paid), (3, 4));
+    assert_eq!(tag_rows(&new_free[0]), (3, 3));
+    assert_eq!(tag_rows(&new_free[1]), (3, 4));
+    assert!(!new_free.iter().any(holds_units));
+    assert_eq!(tag_rows(&new_paid), (3, 5));
     assert!(holds_units(&new_paid));
     assert_eq!(fleet.available(), Some(0));
     drop(old_paid);
-    assert_eq!((old.unfinished(), new.unfinished()), (0, 7));
+    assert_eq!((old.unfinished(), new.unfinished()), (0, 12));
     assert_eq!(fleet.available(), Some(FLEET_BYPASS_ROWS));
     drop((new_free, new_paid));
     assert_eq!((new.unfinished(), fleet.available()), (0, Some(cap)));
@@ -88,10 +91,10 @@ async fn a_canceled_fleet_wait_keeps_its_original_charge_across_reconnect() {
 async fn channel_retry_preserves_the_free_head_and_closure_returns_the_paid_tail() {
     let fleet = FleetIngest::with_rows(FLEET_BYPASS_ROWS);
     let (tx, mut rx) = mpsc::channel(1);
-    let mut other = fleet_session(1, &tx, &fleet);
-    send_rows(&mut other, 1, 1);
     let mut session = fleet_session(2, &tx, &fleet);
     let budget = session.ingest_budget.clone().unwrap();
+    // The first free envelope fills the channel; the second is the free head.
+    send_rows(&mut session, 2, 1);
     send_rows(&mut session, 2, 1);
     send_rows(&mut session, 2, 2);
     cancel_pending_flush(&mut session).await;

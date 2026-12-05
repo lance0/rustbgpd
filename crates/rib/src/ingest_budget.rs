@@ -16,9 +16,15 @@
 //! import-policy reload, a mass re-announcement), their messages queue ahead
 //! of an unrelated peer's small UPDATE for as long as the RIB takes to apply
 //! them all. [`FleetIngest`](crate::ingest_budget::FleetIngest) bounds the
-//! rows of bulk input queued across all sessions; its permit travels in the
-//! same [`IngestPermit`](crate::ingest_budget::IngestPermit), so it returns
-//! on exactly the same paths.
+//! route envelopes queued across all sessions in units: each paid envelope
+//! takes at least
+//! [`FLEET_BYPASS_ROWS`](crate::ingest_budget::FLEET_BYPASS_ROWS) units, so
+//! at most 1,024 can be queued, plus
+//! [`FLEET_FREE_ENVELOPES`](crate::ingest_budget::FLEET_FREE_ENVELOPES) free
+//! small envelopes per session epoch (2,424 envelopes at 700 epochs). Its
+//! permit travels in the same
+//! [`IngestPermit`](crate::ingest_budget::IngestPermit), so it returns on
+//! exactly the same paths.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -55,10 +61,14 @@ const _: () = assert!(
         && 2 * 1008 - 1008 <= INGEST_RESUME_ROUTES
 );
 
-/// One session's count of routes sent to the RIB and not yet finished there.
+/// One session epoch's count of routes sent to the RIB and not yet finished
+/// there, and of its free small envelopes still outstanding.
 #[derive(Debug, Default)]
 pub struct IngestBudget {
     unfinished: AtomicUsize,
+    /// Free envelopes ([`FLEET_FREE_ENVELOPES`]) charged to this epoch and
+    /// not yet returned. Only this epoch's own permits change it.
+    free_outstanding: AtomicUsize,
     resumed: tokio::sync::Notify,
 }
 
@@ -73,6 +83,12 @@ impl IngestBudget {
     #[must_use]
     pub fn unfinished(&self) -> usize {
         self.unfinished.load(Ordering::Acquire)
+    }
+
+    /// Free small envelopes charged to this epoch and not yet returned.
+    #[must_use]
+    pub fn free_outstanding(&self) -> usize {
+        self.free_outstanding.load(Ordering::Acquire)
     }
 
     /// Whether the session's input gate is closed, given whether it was
@@ -98,12 +114,22 @@ impl IngestBudget {
     }
 
     /// Charge actual rows to this epoch until the permit drops. Decide
-    /// small-envelope bypass here: neither a retry nor a replacement
-    /// session may reclassify work already metered.
+    /// small-envelope bypass here: a nonempty envelope of at most
+    /// [`FLEET_BYPASS_ROWS`] rows is free while fewer than
+    /// [`FLEET_FREE_ENVELOPES`] of this epoch's free envelopes are
+    /// outstanding. Neither a retry nor a replacement session may reclassify
+    /// work already metered.
     #[must_use]
     pub fn charge(self: &Arc<Self>, routes: usize) -> IngestPermit {
-        let unfinished = self.unfinished.fetch_add(routes, Ordering::AcqRel);
-        let free_envelope = unfinished == 0 && routes > 0 && bypass_sized(routes);
+        self.unfinished.fetch_add(routes, Ordering::AcqRel);
+        let free_envelope = routes > 0
+            && bypass_sized(routes)
+            && self
+                .free_outstanding
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |free| {
+                    (free < FLEET_FREE_ENVELOPES).then_some(free + 1)
+                })
+                .is_ok();
         IngestPermit {
             budget: Arc::clone(self),
             routes,
@@ -120,8 +146,8 @@ impl IngestBudget {
 pub struct IngestPermit {
     budget: Arc<IngestBudget>,
     routes: usize,
-    /// This message was charged while its epoch had nothing unfinished, so
-    /// it never takes fleet rows; the class never changes.
+    /// One of its epoch's [`FLEET_FREE_ENVELOPES`] free envelopes: it never
+    /// takes fleet units, and the class never changes.
     free_envelope: bool,
     fleet: Option<OwnedSemaphorePermit>,
     split_chunk: bool,
@@ -156,6 +182,10 @@ impl IngestPermit {
 
 impl Drop for IngestPermit {
     fn drop(&mut self) {
+        if self.free_envelope {
+            // Returned to the permit's own epoch, even after a replacement.
+            self.budget.free_outstanding.fetch_sub(1, Ordering::AcqRel);
+        }
         let before = self
             .budget
             .unfinished
@@ -167,8 +197,9 @@ impl Drop for IngestPermit {
     }
 }
 
-/// Rows of bulk route input that may wait in the RIB's shared input queue,
-/// across every session.
+/// Fleet units of route input that may wait in the RIB's shared input
+/// queue, across every session: a paid envelope takes its rows, at least
+/// [`FLEET_BYPASS_ROWS`].
 ///
 /// Sized from the RIB's measured ingest rate: about 1.0M rows/s applying a
 /// 700-member IXP route server's Route Refresh answers. A small UPDATE that
@@ -182,16 +213,24 @@ impl Drop for IngestPermit {
 /// 320k rows, and an unrelated UPDATE waited about 300 ms.
 pub const FLEET_INGEST_ROUTES: usize = 16_384;
 
-/// Width of a route message a session may send without fleet rows while it
-/// has nothing unfinished, and the least a nonempty metered route message
-/// charges: the width the RIB's overtake lane passes. A session can
-/// therefore queue at most this many rows outside the fleet bound at a
-/// time, and an unrelated peer's small UPDATE never waits for another
-/// session's bulk input to be admitted.
+/// Width of a route message a session epoch may send without fleet units
+/// ([`FLEET_FREE_ENVELOPES`] at a time), and the least a paid nonempty
+/// metered route message charges: the width the RIB's overtake lane passes.
+/// An epoch can therefore queue at most `FLEET_FREE_ENVELOPES` times this
+/// many rows outside the fleet bound, and an unrelated peer's small UPDATE
+/// never waits for another session's bulk input to be admitted.
 pub const FLEET_BYPASS_ROWS: usize = 16;
 
-/// Width test shared with the distribution window. For fleet admission,
-/// a nonempty message of this size can bypass only if its epoch was idle.
+/// Free small envelopes one session epoch may have outstanding. Two, not
+/// one: a quiet source's next small UPDATE often arrives while its previous
+/// one is still queued, and charging it would hold the session (and its
+/// socket reads) behind bulk input for fleet units. Each epoch therefore
+/// adds at most this many envelopes to the queue beyond the paid ones.
+pub const FLEET_FREE_ENVELOPES: usize = 2;
+
+/// Width test shared with the distribution window. For fleet admission, a
+/// nonempty message of this size is free while its epoch has fewer than
+/// [`FLEET_FREE_ENVELOPES`] free envelopes outstanding.
 #[must_use]
 pub const fn bypass_sized(rows: usize) -> bool {
     rows <= FLEET_BYPASS_ROWS
@@ -244,17 +283,19 @@ pub type FleetAcquire =
 /// and handed to every session; [`FleetIngest::disabled`] admits everything,
 /// for embedders and unit tests that do not pace input.
 ///
-/// A nonempty route-bearing message holds its fleet rows from admission to
-/// the RIB until the RIB finishes it: its actual rows raised to at least
-/// [`FLEET_BYPASS_ROWS`] and capped at the bound. Only a message of at most
-/// [`FLEET_BYPASS_ROWS`] rows charged while its session has nothing
-/// unfinished takes none. Unicast route input larger than
+/// A paid route-bearing message holds its fleet units from admission to the
+/// RIB until the RIB finishes it: its actual rows raised to at least
+/// [`FLEET_BYPASS_ROWS`] and capped at the bound. A message with no routes
+/// takes none, and neither does a message of at most [`FLEET_BYPASS_ROWS`]
+/// rows charged while its epoch has fewer than [`FLEET_FREE_ENVELOPES`] free
+/// envelopes outstanding. Unicast route input larger than
 /// [`FLEET_BATCH_SHARE_ROUTES`] is first split into chunks of about that
 /// many rows, never splitting a prefix, and each chunk is a message of its
 /// own. Waiting sessions are served in arrival order.
 ///
-/// At the production bound, at most 1,024 paid envelopes can coexist,
-/// plus one free envelope per epoch with unfinished routes. This bounds
+/// At the production bound, at most 1,024 paid envelopes can coexist, plus
+/// [`FLEET_FREE_ENVELOPES`] free envelopes per epoch: 2,424 at 700 epochs.
+/// This bounds
 /// metered envelopes, not time to delivery. An unsplittable envelope
 /// larger than the entire fleet budget consumes all its units but can
 /// contain more actual rows.
@@ -298,7 +339,7 @@ impl FleetIngest {
             .map(|_| self.bound.min(FLEET_BATCH_SHARE_ROUTES))
     }
 
-    /// Rows not held by any queued or unfinished message, or `None` when
+    /// Units not held by any queued or unfinished message, or `None` when
     /// disabled.
     #[must_use]
     pub fn available(&self) -> Option<usize> {
@@ -696,47 +737,38 @@ mod tests {
         u32::try_from(FLEET_BYPASS_ROWS).unwrap()
     }
 
-    /// Only a nonempty small message charged with nothing unfinished is
-    /// free. Once anything is unfinished the minimum applies, and the
-    /// session is idle again only when every permit has returned.
+    /// Small messages are free while fewer than two of the epoch's free
+    /// envelopes are outstanding, whatever else it has unfinished; a free
+    /// slot reopens only when a free envelope returns, not a paid one.
     #[test]
-    fn a_small_message_is_free_only_with_nothing_unfinished() {
+    fn a_small_message_is_free_while_fewer_than_two_free_are_outstanding() {
         let fleet = FleetIngest::new();
         let budget = IngestBudget::new();
-        let free = unicast(0, 1).metered(&budget);
-        assert_eq!(fleet.rows_needed(&free), 0, "nothing unfinished");
-        let paid = unicast(1, 1).metered(&budget);
-        assert_eq!(fleet.rows_needed(&paid), minimum(), "one row is unfinished");
-        drop(free);
+        let first = unicast(0, 1).metered(&budget);
+        assert_eq!(fleet.rows_needed(&first), 0, "nothing outstanding");
+        let second = unicast(1, 1).metered(&budget);
+        assert_eq!(fleet.rows_needed(&second), 0, "one free outstanding");
+        let third = unicast(2, 1).metered(&budget);
+        assert_eq!(fleet.rows_needed(&third), minimum(), "two free outstanding");
+        assert_eq!(budget.free_outstanding(), FLEET_FREE_ENVELOPES);
+        drop(third);
+        let fourth = unicast(3, 1).metered(&budget);
         assert_eq!(
-            fleet.rows_needed(&paid),
+            fleet.rows_needed(&fourth),
             minimum(),
-            "a paid message stays paid after the free one returns"
+            "a paid return does not free a slot"
         );
-        let behind = unicast(0, 1).metered(&budget);
-        assert_eq!(
-            fleet.rows_needed(&behind),
-            minimum(),
-            "a paid message remains unfinished"
-        );
-        drop(paid);
-        let behind_paid = unicast(0, 1).metered(&budget);
-        assert_eq!(
-            fleet.rows_needed(&behind_paid),
-            minimum(),
-            "still one message unfinished"
-        );
-        drop(behind);
-        drop(behind_paid);
-        let idle = unicast(0, 1).metered(&budget);
-        assert_eq!(fleet.rows_needed(&idle), 0, "idle again after every return");
+        drop(first);
+        let fifth = unicast(4, 1).metered(&budget);
+        assert_eq!(fleet.rows_needed(&fifth), 0, "a free return does");
+        drop((second, fourth, fifth));
+        assert_eq!((budget.free_outstanding(), budget.unfinished()), (0, 0));
     }
 
-    /// A large message is charged and keeps the session busy: a small
-    /// message behind it pays the minimum, and only a return to nothing
-    /// unfinished makes the next small message free again.
+    /// A large message is always charged, and does not take a free slot: a
+    /// small message behind it is still free.
     #[test]
-    fn a_large_message_keeps_the_session_busy_until_it_returns() {
+    fn a_large_message_is_paid_and_leaves_the_free_slots() {
         let fleet = FleetIngest::new();
         let budget = IngestBudget::new();
         let large_rows = FLEET_BYPASS_ROWS + 1;
@@ -745,36 +777,27 @@ mod tests {
             fleet.rows_needed(&large),
             u32::try_from(large_rows).unwrap()
         );
+        assert_eq!(budget.free_outstanding(), 0);
         let small = unicast(0, 1).metered(&budget);
-        assert_eq!(
-            fleet.rows_needed(&small),
-            minimum(),
-            "the large message is unfinished"
-        );
-        drop(large);
-        let next = unicast(0, 1).metered(&budget);
-        assert_eq!(
-            fleet.rows_needed(&next),
-            minimum(),
-            "the small message is still unfinished"
-        );
-        drop(small);
-        drop(next);
-        let idle = unicast(0, 1).metered(&budget);
-        assert_eq!(fleet.rows_needed(&idle), 0, "nothing unfinished");
+        assert_eq!(fleet.rows_needed(&small), 0, "no free envelope outstanding");
+        drop((large, small));
+        assert_eq!(budget.free_outstanding(), 0);
     }
 
     /// A charged message stays charged after older messages return: the
     /// class is fixed when the envelope is created, never re-derived when
-    /// the session looks idle again.
+    /// the epoch has free slots again.
     #[test]
     fn a_charge_does_not_shrink_when_older_messages_return() {
         let fleet = FleetIngest::new();
         let budget = IngestBudget::new();
-        let large = unicast(0, FLEET_BYPASS_ROWS + 1).metered(&budget);
-        let small = unicast(0, 1).metered(&budget);
+        let free = [
+            unicast(0, 1).metered(&budget),
+            unicast(1, 1).metered(&budget),
+        ];
+        let small = unicast(2, 1).metered(&budget);
         assert_eq!(fleet.rows_needed(&small), minimum());
-        drop(large);
+        drop(free);
         assert_eq!(
             fleet.rows_needed(&small),
             minimum(),
@@ -782,30 +805,48 @@ mod tests {
         );
     }
 
-    /// A replacement session's budget is a new epoch with nothing
-    /// unfinished, so its first small message is free; the old budget's
-    /// permits keep their class.
+    /// A replacement session's budget is a new epoch with its own free
+    /// slots. The old epoch's permits keep their class and return their
+    /// slots to the old epoch only, even when they drop after the
+    /// replacement: neither count leaks or goes below zero.
     #[test]
-    fn a_replacement_epoch_gets_its_own_free_message() {
+    fn old_free_envelopes_return_to_their_own_epoch_after_replacement() {
         let fleet = FleetIngest::new();
         let old = IngestBudget::new();
-        let old_free = unicast(0, 1).metered(&old);
-        assert_eq!(fleet.rows_needed(&old_free), 0);
-        let old_charged = unicast(1, 1).metered(&old);
+        let old_free = [unicast(0, 1).metered(&old), unicast(1, 1).metered(&old)];
+        let old_charged = unicast(2, 1).metered(&old);
         assert_eq!(fleet.rows_needed(&old_charged), minimum());
+        assert_eq!(old.free_outstanding(), FLEET_FREE_ENVELOPES);
 
         let replacement = IngestBudget::new();
-        let new_free = unicast(0, 1).metered(&replacement);
-        assert_eq!(fleet.rows_needed(&new_free), 0, "a new epoch is idle");
+        let new_free = [
+            unicast(0, 1).metered(&replacement),
+            unicast(1, 1).metered(&replacement),
+        ];
+        assert!(new_free.iter().all(|update| fleet.rows_needed(update) == 0));
+        drop(old_free);
+        assert_eq!(old.free_outstanding(), 0, "returned to the old epoch");
+        assert_eq!(
+            replacement.free_outstanding(),
+            FLEET_FREE_ENVELOPES,
+            "the old returns free no slot in the new epoch"
+        );
+        let new_charged = unicast(2, 1).metered(&replacement);
+        assert_eq!(fleet.rows_needed(&new_charged), minimum());
         assert_eq!(
             fleet.rows_needed(&old_charged),
             minimum(),
             "the old epoch's permit keeps its charge"
         );
+        drop((old_charged, new_free, new_charged));
+        assert_eq!((old.free_outstanding(), old.unfinished()), (0, 0));
+        assert_eq!(
+            (replacement.free_outstanding(), replacement.unfinished()),
+            (0, 0)
+        );
     }
 
-    /// Empty and unmetered messages take no fleet rows and leave the
-    /// session idle, so the next small message is still free.
+    /// Empty and unmetered messages take no fleet units and no free slot.
     #[test]
     fn empty_and_unmetered_messages_take_no_rows() {
         let fleet = FleetIngest::new();
@@ -814,8 +855,12 @@ mod tests {
         assert_eq!(fleet.rows_needed(&empty), 0, "no rows to charge");
         let unmetered = unicast(0, 1);
         assert_eq!(fleet.rows_needed(&unmetered), 0, "not metered");
-        let small = unicast(0, 1).metered(&budget);
-        assert_eq!(fleet.rows_needed(&small), 0, "nothing was unfinished");
+        assert_eq!(budget.free_outstanding(), 0, "neither takes a free slot");
+        let small = [
+            unicast(0, 1).metered(&budget),
+            unicast(1, 1).metered(&budget),
+        ];
+        assert!(small.iter().all(|update| fleet.rows_needed(update) == 0));
     }
 
     /// The minimum charge and the cap both follow the fleet's own bound, so
@@ -824,10 +869,13 @@ mod tests {
     fn the_charge_is_raised_to_the_minimum_and_capped_at_the_bound() {
         let fleet = FleetIngest::with_rows(4);
         let budget = IngestBudget::new();
-        let free = unicast(0, 1).metered(&budget);
-        assert_eq!(fleet.rows_needed(&free), 0);
-        let small = unicast(1, 1).metered(&budget);
-        assert_eq!(fleet.rows_needed(&small), 4, "min(bound, max(2, 16))");
+        let free = [
+            unicast(0, 1).metered(&budget),
+            unicast(1, 1).metered(&budget),
+        ];
+        assert!(free.iter().all(|update| fleet.rows_needed(update) == 0));
+        let small = unicast(2, 1).metered(&budget);
+        assert_eq!(fleet.rows_needed(&small), 4, "min(bound, max(1, 16))");
         let large = unicast(0, 10).metered(&budget);
         assert_eq!(fleet.rows_needed(&large), 4, "min(bound, max(10, 16))");
     }
@@ -838,9 +886,12 @@ mod tests {
     fn a_granted_message_needs_no_more_rows() {
         let fleet = FleetIngest::with_rows(64);
         let budget = IngestBudget::new();
-        let free = unicast(0, 1).metered(&budget);
-        assert_eq!(fleet.rows_needed(&free), 0);
-        let mut charged = unicast(1, 1).metered(&budget);
+        let free = [
+            unicast(0, 1).metered(&budget),
+            unicast(1, 1).metered(&budget),
+        ];
+        assert!(free.iter().all(|update| fleet.rows_needed(update) == 0));
+        let mut charged = unicast(2, 1).metered(&budget);
         let rows = fleet.rows_needed(&charged);
         assert_eq!(rows, minimum());
         assert!(fleet.admit_or_queue(&mut charged, rows).is_none());

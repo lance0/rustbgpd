@@ -571,8 +571,9 @@ async fn fleet_rows_return_from_every_reachable_holder_without_new_input() {
     let source = Ipv4Addr::new(10, 0, 3, 1);
     register_test_peer(&mut manager, peer_v4(source), 0);
     let budget = IngestBudget::new();
-    // The next single-row EVPN envelope from this busy epoch needs a unit.
-    let _first = budget.charge(1);
+    // With both free envelopes outstanding, the next single-row EVPN
+    // envelope from this epoch needs a unit.
+    let _free = [budget.charge(1), budget.charge(1)];
     manager.handle_update(fleet_metered(
         evpn_update(source, vec![make_evpn_imet(source, 1)], vec![]),
         &budget,
