@@ -89,7 +89,10 @@ proof.
 | BIRD target config | `61fbbba70926ec33589aef64ec1a9adc374ec953bdd732a6bce41df059c77d1b` |
 | archived GoBGP 4.7 raw | `ab8d50f0f7e468837e93d85a6ff69640f2937535db71c28fe5c624ed0d794c84` |
 | M103 age-normalized GoBGP 4.8 raw oracle | `ba8ba57929ea2add127682fac599914a3baf083e44140e9165e9cd61546173db` |
-| M103 expected ribsnap | `fd30efb01c8967d0ba335c864dc38f6e6922ad93413fd2b0ef9d9755f3f6c830` |
+| M103 expected ribsnap | `d43ab13b5ba93b28b82ab7af77f1d272da8fef0b2ab5551d1930205309d26a22` |
+
+The M103 expected ribsnap hash changed when the golden header moved to
+`rbgp-ribsnap/2`; its route lines are unchanged.
 
 M92's archived rustbgpd config was
 `957f6630f1f52d1e4030523661ba653b41253ba2a2a961c09b508fcdf99c373a`.
