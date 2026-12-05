@@ -634,6 +634,8 @@ impl DeferredRefreshGrants {
     /// Take one grant if the current window still has one. The first check
     /// opens the first window; a later check at or past this window's end
     /// opens exactly one new window, so missed intervals never accumulate.
+    /// This is a fixed-window cap, not a sliding rate: grants near adjacent
+    /// window boundaries can be less than one service interval apart.
     fn take(&mut self, now: tokio::time::Instant, width: usize) -> bool {
         let started = *self.window_started.get_or_insert(now);
         if now.saturating_duration_since(started) >= rustbgpd_rib::FLUSH_POLL_BUDGET {
@@ -772,6 +774,25 @@ struct DeferredRefreshOutcome {
 }
 
 impl DeferredRefreshOutcome {
+    /// A successful import leg carries its refresh obligation even if the
+    /// peer was down at dispatch. On a partial failure only issued requests
+    /// with accepted or ambiguous replies are evidence of delivery.
+    fn record_for_rollback(
+        &self,
+        members: &[DeferredRefreshMember<'_>],
+        captured: &mut [CapturedResolvedPolicy],
+    ) {
+        if self.failure.is_some() {
+            for &index in &self.delivered {
+                captured[index].adj_rib_in_may_have_moved = true;
+            }
+        } else {
+            for member in members {
+                captured[member.caller_index].adj_rib_in_may_have_moved = true;
+            }
+        }
+    }
+
     /// Record the earliest caller-order failure and stop issuing.
     fn fail(&mut self, caller_index: usize, failure: PolicyApplyFailure) {
         if self
@@ -2849,9 +2870,7 @@ impl PeerManager {
                         refresh_count,
                     )
                     .await;
-                for &caller_index in &outcome.delivered {
-                    applied[caller_index].adj_rib_in_may_have_moved = true;
-                }
+                outcome.record_for_rollback(&refresh_members, &mut applied);
                 if let Some((caller_index, apply_error)) = outcome.failure {
                     let address = applied[caller_index].policy.address;
                     return Err(self
@@ -3583,9 +3602,7 @@ impl PeerManager {
                 &mut phase_timings.refresh_count,
             )
             .await;
-        for &caller_index in &outcome.delivered {
-            captured[caller_index].adj_rib_in_may_have_moved = true;
-        }
+        outcome.record_for_rollback(&refresh_members, &mut captured);
         if let Some((caller_index, failure)) = outcome.failure {
             let failed_target = &targets[caller_index];
             let rollback = self
