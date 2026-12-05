@@ -300,7 +300,7 @@ async fn clean_state_first_timeout_then_established_commits() {
         let RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
             replacements,
             reply,
-        } = rib_rx.recv().await.unwrap()
+        } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected forward authoritative RIB apply");
         };
@@ -324,7 +324,7 @@ async fn clean_state_session_gone_compensates_with_closed_code() {
         let RibUpdate::RestorePeerExportPoliciesAuthoritatively {
             replacements,
             reply,
-        } = rib_rx.recv().await.unwrap()
+        } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected exact rollback RIB batch");
         };
@@ -435,7 +435,8 @@ async fn clean_state_retry_survives_long_rib_leg_between_peers() {
     ];
     let apply = manager.apply_resolved_policy_snapshot_classified(targets, true);
     let rib = async {
-        let RibUpdate::ReplacePeerExportPolicy { peer, reply, .. } = rib_rx.recv().await.unwrap()
+        let RibUpdate::ReplacePeerExportPolicy { peer, reply, .. } =
+            recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected the first peer's authoritative RIB apply");
         };
@@ -481,7 +482,7 @@ async fn clean_state_retry_exhaustion_compensates_with_closed_code() {
         tokio::time::advance(PEER_QUERY_TIMEOUT + Duration::from_millis(1)).await;
         tokio::time::advance(CLEAN_STATE_QUERY_WINDOW + Duration::from_millis(1)).await;
         let RibUpdate::RestorePeerExportPoliciesAuthoritatively { reply, .. } =
-            rib_rx.recv().await.unwrap()
+            recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected exact rollback RIB batch");
         };
@@ -561,7 +562,7 @@ async fn clean_state_cohort_shares_retry_window_and_compensates_on_late_exhausti
             replacements,
             reply,
             ..
-        } = rib_rx.recv().await.unwrap()
+        } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected the three-peer cohort RIB transition");
         };
@@ -579,7 +580,7 @@ async fn clean_state_cohort_shares_retry_window_and_compensates_on_late_exhausti
         let RibUpdate::RestorePeerExportPoliciesAuthoritatively {
             replacements,
             reply,
-        } = rib_rx.recv().await.unwrap()
+        } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected exact cohort compensation after retry exhaustion");
         };
@@ -729,7 +730,7 @@ async fn import_tolerant_cohort_defers_refresh_past_committed_batch() {
             replacements,
             reply,
             ..
-        } = rib_rx.recv().await.unwrap()
+        } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected cohort RIB command");
         };
@@ -1015,7 +1016,7 @@ async fn import_tolerant_cohort_rib_failure_restores_both_chains() {
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(16);
     let rib_task = tokio::spawn(async move {
         let mut singles = Vec::new();
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::ReplacePeerExportPolicies { reply, .. } => {
                     let _ = reply.send(Err("injected cohort failure".to_string()));
@@ -1148,7 +1149,7 @@ async fn import_tolerant_cohort_export_failure_reasserts_failing_member_import()
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(16);
     let restores = Arc::clone(&rib_single_restores);
     let _rib_task = tokio::spawn(async move {
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::RestorePeerExportPoliciesAuthoritatively {
                     replacements,
@@ -1277,7 +1278,7 @@ async fn cohort_export_failure_resets_a_failing_member_that_lost_route_refresh()
     });
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(16);
     let _rib_task = tokio::spawn(async move {
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             if let RibUpdate::RestorePeerExportPoliciesAuthoritatively {
                 replacements,
                 reply,
@@ -1377,7 +1378,7 @@ async fn cohort_export_failure_repair_arms_pending_refresh_when_not_established(
     let failing_counters = Arc::new(CohortSessionCounters::default());
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(16);
     let _rib_task = tokio::spawn(async move {
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             if let RibUpdate::RestorePeerExportPoliciesAuthoritatively {
                 replacements,
                 reply,
@@ -1520,7 +1521,8 @@ async fn export_only_snapshot_handoff_batches_the_authoritative_apply() {
     );
     let drive_rib = async {
         skip_destination_prestage(&mut rib_rx).await;
-        let RibUpdate::ReplacePeerExportPolicies { reply, .. } = rib_rx.recv().await.unwrap()
+        let RibUpdate::ReplacePeerExportPolicies { reply, .. } =
+            recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected cohort RIB command");
         };
@@ -1535,7 +1537,7 @@ async fn export_only_snapshot_handoff_batches_the_authoritative_apply() {
         let RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
             replacements,
             reply,
-        } = rib_rx.recv().await.unwrap()
+        } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected batched authoritative RIB command");
         };
@@ -1638,7 +1640,8 @@ async fn export_only_snapshot_handoff_skips_missing_peer_and_continues_without_r
     );
     let drive_rib = async {
         skip_destination_prestage(&mut rib_rx).await;
-        let RibUpdate::ReplacePeerExportPolicies { reply, .. } = rib_rx.recv().await.unwrap()
+        let RibUpdate::ReplacePeerExportPolicies { reply, .. } =
+            recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected cohort RIB command");
         };
@@ -1651,7 +1654,7 @@ async fn export_only_snapshot_handoff_skips_missing_peer_and_continues_without_r
         let RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
             replacements,
             reply,
-        } = rib_rx.recv().await.unwrap()
+        } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected batched authoritative RIB command");
         };
@@ -1719,7 +1722,8 @@ async fn export_only_snapshot_handoff_failure_restores_every_peer_newest_first()
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(16);
     let rib_task = tokio::spawn(async move {
         skip_destination_prestage(&mut rib_rx).await;
-        let RibUpdate::ReplacePeerExportPolicies { reply, .. } = rib_rx.recv().await.unwrap()
+        let RibUpdate::ReplacePeerExportPolicies { reply, .. } =
+            recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected cohort RIB command");
         };
@@ -1734,7 +1738,7 @@ async fn export_only_snapshot_handoff_failure_restores_every_peer_newest_first()
         let RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
             replacements,
             reply,
-        } = rib_rx.recv().await.unwrap()
+        } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected batched authoritative RIB command");
         };
@@ -1754,7 +1758,7 @@ async fn export_only_snapshot_handoff_failure_restores_every_peer_newest_first()
         let RibUpdate::RestorePeerExportPoliciesAuthoritatively {
             replacements,
             reply,
-        } = rib_rx.recv().await.unwrap()
+        } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected exact rollback RIB batch");
         };
@@ -1883,7 +1887,8 @@ async fn export_only_snapshot_handoff_timeout_restores_after_the_owned_forward_c
     );
     let drive_rib = async {
         skip_destination_prestage(&mut rib_rx).await;
-        let RibUpdate::ReplacePeerExportPolicies { reply, .. } = rib_rx.recv().await.unwrap()
+        let RibUpdate::ReplacePeerExportPolicies { reply, .. } =
+            recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected cohort RIB command");
         };
@@ -1896,7 +1901,7 @@ async fn export_only_snapshot_handoff_timeout_restores_after_the_owned_forward_c
         let RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
             replacements,
             reply: late_forward_reply,
-        } = rib_rx.recv().await.unwrap()
+        } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected batched authoritative forward command");
         };
@@ -1928,7 +1933,7 @@ async fn export_only_snapshot_handoff_timeout_restores_after_the_owned_forward_c
         let RibUpdate::RestorePeerExportPoliciesAuthoritatively {
             replacements,
             reply,
-        } = rib_rx.recv().await.unwrap()
+        } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected exact rollback RIB batch");
         };
@@ -2038,7 +2043,7 @@ async fn policy_rollback_registers_every_rib_restore_before_refresh_and_lifecycl
             let RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
                 replacements,
                 reply,
-            } = rib_rx.recv().await.unwrap()
+            } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
             else {
                 panic!("expected forward RIB batch");
             };
@@ -2074,7 +2079,7 @@ async fn policy_rollback_registers_every_rib_restore_before_refresh_and_lifecycl
         let RibUpdate::RestorePeerExportPoliciesAuthoritatively {
             replacements,
             reply,
-        } = rib_rx.recv().await.unwrap()
+        } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected exact rollback RIB batch");
         };
@@ -2124,7 +2129,7 @@ async fn policy_rollback_registers_every_rib_restore_before_refresh_and_lifecycl
         let mut saw_second_batch = false;
         while refresh_markers < peers.len() - 1 || !saw_delete || !saw_recreate || !saw_second_batch
         {
-            match rib_rx.recv().await.unwrap() {
+            match recv_after_clean_restore(&mut rib_rx).await.unwrap() {
                 RibUpdate::RestorePeerExportPoliciesAuthoritatively {
                     replacements,
                     reply,
@@ -2225,7 +2230,7 @@ async fn policy_rollback_registered_rib_futures_survive_caller_cancellation() {
     let RibUpdate::RestorePeerExportPoliciesAuthoritatively {
         replacements,
         reply,
-    } = rib_rx.recv().await.unwrap()
+    } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
     else {
         panic!("expected detached exact rollback batch");
     };
@@ -2302,7 +2307,7 @@ async fn rollback_batch_can_complete_after_the_old_five_second_window() {
     }]);
     let rib = async {
         let RibUpdate::RestorePeerExportPoliciesAuthoritatively { reply, .. } =
-            rib_rx.recv().await.unwrap()
+            recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected exact rollback RIB batch");
         };
@@ -2365,7 +2370,7 @@ async fn rollback_batch_timeout_keeps_late_repair_owned_and_pending_armed() {
     });
     let RibUpdate::RestorePeerExportPoliciesAuthoritatively {
         reply: late_reply, ..
-    } = rib_rx.recv().await.unwrap()
+    } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
     else {
         panic!("expected exact rollback RIB batch");
     };
@@ -2449,7 +2454,7 @@ async fn export_only_snapshot_services_readiness_without_admitting_mutations() {
     skip_destination_prestage(&mut rib_rx).await;
     let RibUpdate::ReplacePeerExportPolicies {
         reply: rib_reply, ..
-    } = rib_rx.recv().await.unwrap()
+    } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
     else {
         panic!("expected cohort RIB command");
     };
@@ -2655,7 +2660,7 @@ async fn export_only_snapshot_services_readiness_during_stalled_session_apply() 
     release.notify_one();
     let RibUpdate::ReplacePeerExportPolicies {
         reply: rib_reply, ..
-    } = rib_rx.recv().await.unwrap()
+    } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
     else {
         panic!("expected cohort RIB command after the stalled session resumes");
     };
@@ -2680,7 +2685,7 @@ async fn export_only_snapshot_restores_newest_first_after_session_failure() {
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(16);
     let restores = Arc::clone(&rib_single_restores);
     let rib_task = tokio::spawn(async move {
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::RestorePeerExportPoliciesAuthoritatively {
                     replacements,
@@ -2790,7 +2795,7 @@ async fn export_only_snapshot_restores_newest_first_after_rib_batch_failure() {
     let rib_task = tokio::spawn(async move {
         let mut restore_order = Vec::new();
         let mut batch_seen_tx = Some(batch_seen_tx);
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::ReplacePeerExportPolicies { reply, .. } => {
                     if let Some(batch_seen) = batch_seen_tx.take() {
@@ -3001,7 +3006,7 @@ async fn deferred_refresh_dispatch_keeps_target_order_and_stops_at_failing_membe
     let restored = Arc::new(Mutex::new(Vec::new()));
     let rib_restored = Arc::clone(&restored);
     let _rib_task = tokio::spawn(async move {
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
                     let _ = reply.send(Err("test: prestage skipped".to_string()));
@@ -3174,7 +3179,8 @@ async fn deferred_refresh_dispatch_serves_readiness_while_a_probe_is_held() {
         manager.apply_resolved_policy_snapshot_classified(import_and_export_targets(&peers), true);
     let drive = async {
         skip_destination_prestage(&mut rib_rx).await;
-        let RibUpdate::ReplacePeerExportPolicies { reply, .. } = rib_rx.recv().await.unwrap()
+        let RibUpdate::ReplacePeerExportPolicies { reply, .. } =
+            recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected cohort RIB command");
         };
@@ -3207,7 +3213,7 @@ async fn deferred_refresh_dispatch_serves_readiness_while_a_probe_is_held() {
 /// The next RIB command, or a test failure if the transaction sends none: a
 /// mutation that stops the walk without rolling back must fail, not hang.
 async fn recv_rib(rib_rx: &mut mpsc::Receiver<RibUpdate>) -> RibUpdate {
-    tokio::time::timeout(Duration::from_secs(30), rib_rx.recv())
+    tokio::time::timeout(Duration::from_secs(30), recv_after_clean_restore(rib_rx))
         .await
         .expect("the transaction sent no further RIB command")
         .expect("RIB channel closed")
@@ -3572,7 +3578,7 @@ async fn paced_admission_rechecks_the_deadline_after_waiting_for_capacity() {
     tokio::task::yield_now().await;
     assert!(!admit.is_finished(), "waiting for capacity");
     tokio::time::advance(Duration::from_secs(20)).await;
-    rib_rx.recv().await.unwrap();
+    recv_after_clean_restore(&mut rib_rx).await.unwrap();
     assert!(admit.await.unwrap().is_err());
     assert!(
         rib_rx.try_recv().is_err(),
@@ -3911,7 +3917,7 @@ fn spawn_restore_rib_stub(
     let log = Arc::new(RestoreRibLog::default());
     let rib_log = Arc::clone(&log);
     tokio::spawn(async move {
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
                     let _ = reply.send(Err("test: prestage skipped".to_string()));
@@ -4150,4 +4156,390 @@ async fn restore_cohort_resets_a_member_without_route_refresh() {
     );
     assert!(!restore.manager.peers[&key(restore.peers[1])].pending_refresh);
     restore.finish().await;
+}
+
+/// The RIB commands a two-member cohort rollback sends, after its forward
+/// authoritative batch fails. The mock answers the clean restore with
+/// `clean`, any authoritative restore with exact receipts, and records each
+/// restore command in arrival order.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the mock RIB keeps the forward failure and every restore command of one rollback together"
+)]
+async fn cohort_rollback_restore_commands(
+    clean: Result<rustbgpd_rib::ExportPolicyRestoreOutcome, String>,
+) -> (
+    Result<Vec<rustbgpd_api::peer_types::ResolvedPeerPolicy>, String>,
+    Vec<&'static str>,
+) {
+    use rustbgpd_api::peer_types::ResolvedPeerPolicy;
+
+    let peers = [
+        IpAddr::V4(Ipv4Addr::new(10, 37, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(10, 37, 0, 2)),
+    ];
+    let installs = Arc::new(AtomicUsize::new(0));
+    let (rib_tx, mut rib_commands) = mpsc::channel::<RibUpdate>(16);
+    let rib_task = tokio::spawn(async move {
+        skip_destination_prestage(&mut rib_commands).await;
+        let RibUpdate::ReplacePeerExportPolicies { reply, .. } = rib_commands.recv().await.unwrap()
+        else {
+            panic!("expected cohort RIB command");
+        };
+        reply
+            .send(Ok(
+                rustbgpd_rib::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+            ))
+            .unwrap();
+        let RibUpdate::ReplacePeerExportPoliciesAuthoritatively { reply, .. } =
+            rib_commands.recv().await.unwrap()
+        else {
+            panic!("expected batched authoritative RIB command");
+        };
+        reply
+            .send(Err(rustbgpd_rib::RibCommandError::internal(
+                "synthetic batch failure",
+            )))
+            .unwrap();
+        let mut clean = Some(clean);
+        let mut seen = Vec::new();
+        while let Some(command) = rib_commands.recv().await {
+            match command {
+                RibUpdate::RestorePeerExportPolicies {
+                    replacements,
+                    reply,
+                } => {
+                    seen.push("clean");
+                    assert_eq!(
+                        replacements
+                            .iter()
+                            .map(|replacement| replacement.peer.addr())
+                            .collect::<Vec<_>>(),
+                        peers,
+                        "the clean restore carries the batch in forward order"
+                    );
+                    reply
+                        .send(clean.take().expect("one clean restore per batch"))
+                        .unwrap();
+                }
+                RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+                    replacements,
+                    reply,
+                } => {
+                    seen.push("authoritative");
+                    reply
+                        .send(Ok(replacements
+                            .iter()
+                            .rev()
+                            .map(|replacement| {
+                                rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                    original_matched: false,
+                                    peer: replacement.peer,
+                                }
+                            })
+                            .collect()))
+                        .unwrap();
+                }
+                RibUpdate::RestorePacedExportPolicies { .. } => seen.push("paced"),
+                _ => {}
+            }
+        }
+        seen
+    });
+
+    let (_command_tx, command_rx) = mpsc::channel(16);
+    let mut manager = PeerManager::new(
+        command_rx,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx,
+        None,
+    );
+    for peer in peers {
+        insert_test_managed_peer(
+            &mut manager,
+            peer,
+            established_export_policy_test_session(peer, Arc::clone(&installs), None),
+            false,
+        );
+    }
+    let next = deny_policy_chain();
+    let result = manager
+        .apply_resolved_policy_snapshot(
+            peers
+                .iter()
+                .map(|&address| ResolvedPeerPolicy {
+                    address,
+                    interface: None,
+                    import_policy: None,
+                    export_policy: Some(next.clone()),
+                })
+                .collect(),
+        )
+        .await;
+    drop(manager);
+    (result, rib_task.await.unwrap())
+}
+
+fn restored_newest_first(peers: [IpAddr; 2]) -> Vec<rustbgpd_rib::PeerExportPolicyRestoreReceipt> {
+    peers
+        .into_iter()
+        .rev()
+        .map(
+            |peer| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                original_matched: false,
+                peer: PeerId::from_addr(peer),
+            },
+        )
+        .collect()
+}
+
+/// A rollback of two or more members tries the clean restore first. A
+/// commit is final: no authoritative batch follows it. Only a handoff that
+/// moved no member is followed by the authoritative batch, exactly once.
+/// A handoff that reports a move, or a failed clean restore, sends nothing
+/// more and leaves the rollback ambiguous.
+#[tokio::test]
+async fn cohort_rollback_tries_the_clean_restore_before_one_authoritative_batch() {
+    use rustbgpd_rib::ExportPolicyRestoreOutcome;
+    let peers = [
+        IpAddr::V4(Ipv4Addr::new(10, 37, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(10, 37, 0, 2)),
+    ];
+    let restored = |result: &Result<_, String>| {
+        result.as_ref().is_err_and(|error| {
+            error.contains("synthetic batch failure")
+                && error.contains("already-applied peers restored")
+        })
+    };
+
+    let (result, seen) = cohort_rollback_restore_commands(Ok(
+        ExportPolicyRestoreOutcome::Committed(restored_newest_first(peers)),
+    ))
+    .await;
+    assert!(restored(&result), "a clean commit restores: {result:?}");
+    assert_eq!(seen, ["clean"], "a committed restore is never resent");
+
+    let (result, seen) = cohort_rollback_restore_commands(Ok(
+        ExportPolicyRestoreOutcome::RequiresAuthoritativeRestore {
+            membership_moves: 0,
+        },
+    ))
+    .await;
+    assert!(
+        restored(&result),
+        "a zero-move handoff restores: {result:?}"
+    );
+    assert_eq!(
+        seen,
+        ["clean", "authoritative"],
+        "the authoritative batch follows a zero-move handoff once"
+    );
+
+    let (result, seen) = cohort_rollback_restore_commands(Ok(
+        ExportPolicyRestoreOutcome::RequiresAuthoritativeRestore {
+            membership_moves: 1,
+        },
+    ))
+    .await;
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|error| error.contains("restoring already-applied peers also failed")),
+        "a handoff that moved a member is ambiguous: {result:?}"
+    );
+    assert_eq!(seen, ["clean"], "no batch is resent over a partial restore");
+
+    let (result, seen) =
+        cohort_rollback_restore_commands(Err("fallback cleanup failed".to_string())).await;
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|error| error.contains("restoring already-applied peers also failed")),
+        "a failed clean restore is ambiguous: {result:?}"
+    );
+    assert_eq!(seen, ["clean"], "a failed clean restore is not retried");
+}
+
+/// Session model for the post-commit rollback ordering: answers every
+/// command and logs each restore step (`None` export, `Restore` import). As
+/// `encoder` it holds every restore step for `encode`, the time the elected
+/// encoder of a shared group spends publishing the forward generation before
+/// it reads its next command (about 1.6 s at 70% tagged, 400,000 rows); as the
+/// other member it rejects its first Route Refresh, the post-commit failure.
+fn post_commit_rollback_test_session(
+    addr: IpAddr,
+    log: Arc<Mutex<Vec<String>>>,
+    encode: Option<Duration>,
+) -> PeerHandle {
+    use rustbgpd_transport::{ImportPolicyInstall, PeerCommand, PeerCommandError};
+
+    let (session_tx, mut session_rx) = mpsc::channel::<PeerCommand>(16);
+    let task = tokio::spawn(async move {
+        let mut rejected = false;
+        while let Some(command) = session_rx.recv().await {
+            let (restore, reply) = match command {
+                PeerCommand::UpdateImportPolicy { install, reply, .. } => {
+                    (install == ImportPolicyInstall::Restore, reply)
+                }
+                PeerCommand::UpdateExportPolicy { policy, reply } => (policy.is_none(), reply),
+                PeerCommand::SendRouteRefresh { reply, .. } => {
+                    let result = if encode.is_none() && !rejected {
+                        rejected = true;
+                        Err(PeerCommandError::CommandFailed(
+                            "injected post-commit route refresh rejection".to_string(),
+                        ))
+                    } else {
+                        Ok(())
+                    };
+                    let _ = reply.send(result);
+                    continue;
+                }
+                PeerCommand::QueryState { reply } => {
+                    let _ = reply.send(policy_test_peer_state(addr, SessionState::Established));
+                    continue;
+                }
+                PeerCommand::Shutdown => break,
+                _ => continue,
+            };
+            if restore {
+                log.lock().unwrap().push(format!("session restore {addr}"));
+                if let Some(encode) = encode {
+                    tokio::time::sleep(encode).await;
+                }
+            }
+            let _ = reply.send(Ok(()));
+        }
+        Ok(())
+    });
+    PeerHandle::from_parts(session_tx, task)
+}
+
+/// The session-side restore chain at the two-member, 70%-tagged ordering: a
+/// forward cohort commits, the non-encoder member's deferred Route Refresh
+/// fails, and the rollback restores newest first, so it reaches the elected
+/// encoder at once, while its forward encode still runs. The encoder's
+/// restore step misses the 500 ms session bound: `RollbackSessionRejected`,
+/// classified `CompensationAmbiguous`, which fences.
+///
+/// Every session restore step runs before the RIB restore's first command,
+/// and the encoder whose step failed is not in it, so a faster RIB restore
+/// neither reaches nor shortens this wait within one rollback. The RIB
+/// restore here is the single remaining member's authoritative batch; the
+/// clean restore is not offered.
+#[tokio::test(start_paused = true)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the ordering regression keeps the RIB model, both sessions and the restore order in one scenario"
+)]
+async fn post_commit_rollback_encoder_restore_wait_is_ambiguous_before_any_rib_restore() {
+    let encoder = IpAddr::V4(Ipv4Addr::new(10, 47, 0, 1));
+    let other = IpAddr::V4(Ipv4Addr::new(10, 47, 0, 2));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let (rib_tx, mut rib_commands) = mpsc::channel::<RibUpdate>(16);
+    let rib_log = Arc::clone(&log);
+    let _rib_task = tokio::spawn(async move {
+        while let Some(update) = rib_commands.recv().await {
+            match update {
+                RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
+                    let _ = reply.send(Err("test: prestage skipped".to_string()));
+                }
+                RibUpdate::ReplacePeerExportPolicies { reply, .. } => {
+                    let _ = reply.send(Ok(rustbgpd_rib::ExportPolicyCohortOutcome::Committed));
+                }
+                RibUpdate::RestorePeerExportPolicies { reply, .. } => {
+                    rib_log
+                        .lock()
+                        .unwrap()
+                        .push("rib clean restore".to_string());
+                    let _ = reply.send(Err("test: unexpected clean restore".to_string()));
+                }
+                RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+                    replacements,
+                    reply,
+                } => {
+                    rib_log.lock().unwrap().push(format!(
+                        "rib authoritative restore {:?}",
+                        replacements
+                            .iter()
+                            .map(|replacement| replacement.peer.addr())
+                            .collect::<Vec<_>>()
+                    ));
+                    let _ = reply.send(Ok(replacements
+                        .iter()
+                        .rev()
+                        .map(
+                            |replacement| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                                original_matched: false,
+                                peer: replacement.peer,
+                            },
+                        )
+                        .collect()));
+                }
+                _ => {}
+            }
+        }
+    });
+    let (_command_tx, command_rx) = mpsc::channel(16);
+    let mut manager = PeerManager::new(
+        command_rx,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx,
+        None,
+    );
+    insert_test_managed_peer(
+        &mut manager,
+        encoder,
+        post_commit_rollback_test_session(
+            encoder,
+            Arc::clone(&log),
+            Some(Duration::from_millis(1_600)),
+        ),
+        false,
+    );
+    insert_test_managed_peer(
+        &mut manager,
+        other,
+        post_commit_rollback_test_session(other, Arc::clone(&log), None),
+        false,
+    );
+
+    let failure = manager
+        .apply_resolved_policy_snapshot_classified(
+            import_and_export_targets(&[encoder, other]),
+            true,
+        )
+        .await
+        .expect_err("a post-commit refresh failure rolls the cohort back");
+    assert_eq!(
+        failure.kind,
+        super::super::policy::PolicySnapshotFailureKind::CompensationAmbiguous,
+        "{}",
+        failure.message()
+    );
+    assert_eq!(
+        failure.code,
+        RuntimeConfigPolicyFailureCode::RollbackSessionRejected,
+        "{}",
+        failure.message()
+    );
+    let mut log = log.lock().unwrap().clone();
+    // One entry per step; a member's import and export steps are one restore.
+    log.dedup();
+    assert_eq!(
+        log,
+        [
+            format!("session restore {other}"),
+            format!("session restore {encoder}"),
+            format!("rib authoritative restore {:?}", [other]),
+        ],
+        "both session restore steps precede the RIB restore, which carries only the member whose step succeeded"
+    );
 }

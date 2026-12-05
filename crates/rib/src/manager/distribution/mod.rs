@@ -1412,7 +1412,24 @@ pub(super) struct PendingCleanPolicyTransition {
     /// inline size, which every future holding a manager carries, grows by
     /// one pointer.
     owed: Box<OwedPairKeys>,
+    /// Set only when this transition restores a rollback
+    /// ([`RibUpdate::RestorePeerExportPolicies`]); `reply` is then `None`.
+    restore: Option<Box<CleanRestore>>,
 }
+
+/// A rollback restore's receipts and reply. Receipts are in execution
+/// order: `NotFound` from acceptance for an unregistered member, `Deferred`
+/// for every other member until the commit settles it. Dropped on a handoff.
+struct CleanRestore {
+    receipts: Vec<PeerExportPolicyRestoreReceipt>,
+    reply: tokio::sync::oneshot::Sender<Result<crate::update::ExportPolicyRestoreOutcome, String>>,
+}
+
+/// A terminal restore reply, sent after the transition's state is retired.
+pub(super) type CleanRestoreReply = (
+    tokio::sync::oneshot::Sender<Result<crate::update::ExportPolicyRestoreOutcome, String>>,
+    Result<crate::update::ExportPolicyRestoreOutcome, String>,
+);
 
 /// Prefixes admitted at the sealed seams of a clean transition. The pair's
 /// source and destination group tables, and every member's Adj-RIB-Out
@@ -1785,7 +1802,66 @@ impl PendingCleanPolicyTransition {
             }),
             created_destination: None,
             owed: Box::default(),
+            restore: None,
         }
+    }
+
+    /// Restore mode at the commit: each committed member is `Restored`, and
+    /// matched when its witness still names the live writer; a member
+    /// handed back keeps `Deferred` and an unregistered one `NotFound`.
+    pub(super) fn take_restore_commit(
+        &mut self,
+        manager: &RibManager,
+    ) -> Option<CleanRestoreReply> {
+        let CleanRestore {
+            mut receipts,
+            reply,
+        } = *self.restore.take()?;
+        let index: HashMap<PeerId, usize> = receipts
+            .iter()
+            .enumerate()
+            .map(|(index, receipt)| (receipt.peer(), index))
+            .collect();
+        for replacement in &self.replacements {
+            manager.replacement_checkpoint(false);
+            let peer = replacement.peer;
+            if let Some(&position) = index.get(&peer) {
+                receipts[position] = PeerExportPolicyRestoreReceipt::Restored {
+                    peer,
+                    original_matched: replacement
+                        .original_registration
+                        .as_ref()
+                        .is_some_and(|owner| manager.matches_export_registration(peer, owner)),
+                };
+            }
+        }
+        Some((
+            reply,
+            Ok(crate::update::ExportPolicyRestoreOutcome::Committed(
+                receipts,
+            )),
+        ))
+    }
+
+    /// Restore mode at a handoff: the receipts are dropped, and the reply
+    /// carries the cleanup's result.
+    pub(super) fn take_restore_handoff(
+        &mut self,
+        cleanup: &Result<(), String>,
+    ) -> Option<CleanRestoreReply> {
+        let CleanRestore { receipts, reply } = *self.restore.take()?;
+        let membership_moves = receipts
+            .iter()
+            .filter(|receipt| matches!(receipt, PeerExportPolicyRestoreReceipt::Restored { .. }))
+            .count();
+        Some((
+            reply,
+            cleanup.clone().map(|()| {
+                crate::update::ExportPolicyRestoreOutcome::RequiresAuthoritativeRestore {
+                    membership_moves,
+                }
+            }),
+        ))
     }
 
     /// The pair once the inventory is sealed: the only phases with a seam
@@ -7469,6 +7545,49 @@ impl RibManager {
             Result<crate::update::ExportPolicyCohortOutcome, String>,
         >,
     ) {
+        self.begin_clean_policy_transition(preparation, replacements, Some(reply), None);
+    }
+
+    /// A rollback restore run as the clean transition. It executes newest
+    /// first, as the authoritative restore does, and acknowledges an
+    /// unregistered member `NotFound` rather than dropping it silently.
+    pub(super) fn handle_restore_peer_export_policies(
+        &mut self,
+        replacements: Vec<PeerExportPolicyReplacement>,
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::update::ExportPolicyRestoreOutcome, String>,
+        >,
+    ) {
+        let execution: Vec<_> = replacements.into_iter().rev().collect();
+        let receipts = execution
+            .iter()
+            .map(|replacement| {
+                self.replacement_checkpoint(false);
+                let peer = replacement.peer;
+                if self.outbound_peers.contains_key(&peer) {
+                    PeerExportPolicyRestoreReceipt::Deferred { peer }
+                } else {
+                    PeerExportPolicyRestoreReceipt::NotFound { peer }
+                }
+            })
+            .collect();
+        self.begin_clean_policy_transition(
+            None,
+            execution,
+            None,
+            Some(Box::new(CleanRestore { receipts, reply })),
+        );
+    }
+
+    fn begin_clean_policy_transition(
+        &mut self,
+        preparation: Option<std::num::NonZeroU64>,
+        replacements: Vec<PeerExportPolicyReplacement>,
+        mut reply: Option<
+            tokio::sync::oneshot::Sender<Result<crate::update::ExportPolicyCohortOutcome, String>>,
+        >,
+        mut restore: Option<Box<CleanRestore>>,
+    ) {
         let batch_id = self.metrics.start_rib_policy_batch();
         let terminal = self.with_export_policy_readiness(|manager| {
             let readiness = manager.replacement_readiness.clone();
@@ -7514,7 +7633,7 @@ impl RibManager {
                 };
                 super::retire_vec(&mut replacements, &mut || checkpoint());
                 manager.replacement_checkpoint(true);
-                return Some((reply, result, discard_prepared));
+                return Some((result, discard_prepared));
             }
             if let Some(mut prestage) = manager.pending_destination_prestage.take() {
                 if prestage.reply.as_ref().is_some_and(|reply| !reply.is_closed()) {
@@ -7528,13 +7647,14 @@ impl RibManager {
                 manager.replacement_checkpoint(true);
             }
             manager.metrics.set_rib_policy_transition_in_progress(true);
-            let mut pending = PendingCleanPolicyTransition::new(replacements, Some(reply));
+            let mut pending = PendingCleanPolicyTransition::new(replacements, reply.take());
+            pending.restore = restore.take();
             pending.source_batch = Some(batch_id);
             pending.preparation = preparation;
             manager.pending_clean_policy_transition = Some(pending);
             None
         });
-        if let Some((reply, result, discard_prepared)) = terminal {
+        if let Some((result, discard_prepared)) = terminal {
             if discard_prepared {
                 if let Some(walk) = &self.pending_destination_prestage
                     && walk.reply.as_ref().is_some_and(|reply| !reply.is_closed())
@@ -7557,7 +7677,14 @@ impl RibManager {
                 0,
                 if result.is_ok() { "empty" } else { "failed" },
             );
-            let _ = reply.send(result);
+            if let Some(reply) = reply {
+                let _ = reply.send(result.clone());
+            }
+            if let Some(CleanRestore { receipts, reply }) = restore.map(|restore| *restore) {
+                let _ = reply.send(
+                    result.map(|_| crate::update::ExportPolicyRestoreOutcome::Committed(receipts)),
+                );
+            }
         }
     }
 

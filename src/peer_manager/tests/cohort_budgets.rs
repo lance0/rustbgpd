@@ -42,7 +42,7 @@ async fn cohort_prestage_wait_is_bounded_when_rib_dequeue_lags() {
     let second = IpAddr::V4(Ipv4Addr::new(10, 37, 0, 2));
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(8);
     let rib = tokio::spawn(async move {
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
                     tokio::spawn(async move {
@@ -307,7 +307,7 @@ async fn readiness_probes_are_served_during_cohort_session_hot_apply() {
     let second = IpAddr::V4(Ipv4Addr::new(10, 37, 1, 2));
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(8);
     let rib = tokio::spawn(async move {
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
                     let _ = reply.send(Err("test: prestage skipped".to_string()));
@@ -415,7 +415,7 @@ async fn per_client_best_cohort_skips_statically_dead_prestage() {
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(8);
     let rib = tokio::spawn(async move {
         let mut sequence = Vec::new();
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
                     sequence.push("prestage");
@@ -492,7 +492,7 @@ async fn cohort_hot_apply_budget_still_bounds_a_stalled_session() {
     let second = IpAddr::V4(Ipv4Addr::new(10, 37, 3, 2));
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(8);
     let rib = tokio::spawn(async move {
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             if let RibUpdate::PrepareExportPolicyDestination { reply, .. } = update {
                 let _ = reply.send(Err("test: prestage skipped".to_string()));
             }
@@ -597,7 +597,7 @@ async fn forward_walk_rib_reply_may_outlive_the_single_command_deadline() {
             peer: target,
             reply,
             ..
-        } = rib_rx.recv().await.unwrap()
+        } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
         else {
             panic!("expected the per-peer forward command");
         };
@@ -650,7 +650,7 @@ async fn timed_forward_walk(
     let stub_served = Arc::clone(&served);
     let rib_task = tokio::spawn(async move {
         let mut held = Vec::new();
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::ReplacePeerExportPolicy { reply, .. } => {
                     assert!(matches!(step, WalkStep::PerPeer), "{step:?}");
@@ -836,7 +836,9 @@ async fn forward_walk_rib_budget_starts_after_session_apply() {
         export_policy: Some(deny_policy_chain()),
     }]);
     let rib = async {
-        let RibUpdate::ReplacePeerExportPolicy { reply, .. } = rib_rx.recv().await.unwrap() else {
+        let RibUpdate::ReplacePeerExportPolicy { reply, .. } =
+            recv_after_clean_restore(&mut rib_rx).await.unwrap()
+        else {
             panic!("expected forward export replacement");
         };
         tokio::time::sleep(
@@ -915,7 +917,7 @@ async fn forward_walk_rib_budget_bounds_full_channel_admission() {
             RIB_BATCH_REPLY_TIMEOUT * if retained_proof { 1 } else { 2 }
         );
         assert!(matches!(
-            rib_rx.recv().await.unwrap(),
+            recv_after_clean_restore(&mut rib_rx).await.unwrap(),
             RibUpdate::QueryPeerRetainedStale { .. }
         ));
         if retained_proof {
@@ -927,7 +929,7 @@ async fn forward_walk_rib_budget_bounds_full_channel_admission() {
             let RibUpdate::RestorePeerExportPoliciesAuthoritatively {
                 reply,
                 replacements,
-            } = rib_rx.recv().await.unwrap()
+            } = recv_after_clean_restore(&mut rib_rx).await.unwrap()
             else {
                 panic!("only the detached exact rollback may follow the canceled admission");
             };
@@ -983,7 +985,7 @@ async fn forward_walk_rib_budget_stops_expired_retained_proofs() {
     }
     let rib = tokio::spawn(async move {
         let mut served = 0;
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             let RibUpdate::QueryPeerRetainedStale { reply, .. } = update else {
                 panic!("preflight must reject without applying policies");
             };
@@ -1068,7 +1070,7 @@ fn rib_holding_cohort_reply(
     tokio::spawn(async move {
         let mut held = Some(held);
         let mut release = Some(release);
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
                     let _ = reply.send(Ok(()));
@@ -1280,7 +1282,7 @@ fn rib_rejecting_cohort_and_holding_rollback_reply(
     tokio::spawn(async move {
         let mut held = Some(held);
         let mut release = Some(release);
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
                     let _ = reply.send(Ok(()));
@@ -1510,7 +1512,7 @@ async fn rfc8212_preflight_does_not_anchor_the_remainder_walk_budget() {
     let down = peer(4);
     let (mut manager, mut rib_rx) = rfc8212_status_manager();
     let rib_task = tokio::spawn(async move {
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::QueryPeerRetainedStale { reply, .. } => {
                     let _ = reply.send(0);

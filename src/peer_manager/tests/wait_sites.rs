@@ -1236,7 +1236,7 @@ fn spawn_rib(
             RibHold::LaterReply(_, skip) => skip,
             _ => 0,
         };
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             let matcher = match hold {
                 RibHold::None | RibHold::Capacity => None,
                 RibHold::Reply(matcher)
@@ -2511,9 +2511,9 @@ const BARE_RIB_WAIT_FNS: &[(&str, usize, &str)] = &[
     ),
     (
         "policy.rs::restore_export_policies_in_rib",
-        2,
-        "not the actor: the body of the detached rollback task, which owns the restore batch \
-         and each paced restore command to the end; the actor awaits the task under \
+        3,
+        "not the actor: the body of the detached rollback task, which owns the clean restore, \
+         the restore batch and each paced restore command to the end; the actor awaits the task under \
          await_with_readiness (restore_resolved_policies)",
     ),
     (
@@ -3721,10 +3721,12 @@ async fn inline_capacity_wait_outlives_rib_reply_timeout_and_then_dispatches() {
         "the owned step still waits for capacity"
     );
     assert!(matches!(
-        rib_rx.recv().await,
+        recv_after_clean_restore(&mut rib_rx).await,
         Some(RibUpdate::QueryPeerRetainedStale { .. })
     ));
-    let Some(RibUpdate::ReplacePeerExportPolicy { reply, .. }) = rib_rx.recv().await else {
+    let Some(RibUpdate::ReplacePeerExportPolicy { reply, .. }) =
+        recv_after_clean_restore(&mut rib_rx).await
+    else {
         panic!("the replacement dispatches once capacity returns");
     };
     reply.send(Ok(())).unwrap();
@@ -3757,7 +3759,9 @@ async fn inline_retained_stale_proof_waits_past_rib_reply_timeout() {
             .map_err(|error| error.to_string());
         (manager, result)
     });
-    let Some(RibUpdate::QueryPeerRetainedStale { reply, .. }) = rib_rx.recv().await else {
+    let Some(RibUpdate::QueryPeerRetainedStale { reply, .. }) =
+        recv_after_clean_restore(&mut rib_rx).await
+    else {
         panic!("the proof dispatches");
     };
     tokio::time::sleep(RIB_REPLY_TIMEOUT + Duration::from_millis(1)).await;
@@ -3792,7 +3796,9 @@ async fn dataset_reply_waits_for_completion_past_rib_reply_timeout() {
             .await;
         (manager, result)
     });
-    let RibUpdate::ReevaluatePeerExportPolicies { reply, .. } = rib_rx.recv().await.unwrap() else {
+    let RibUpdate::ReevaluatePeerExportPolicies { reply, .. } =
+        recv_after_clean_restore(&mut rib_rx).await.unwrap()
+    else {
         panic!("expected actual dataset reevaluation dispatch")
     };
     let infos = admit_snapshot_across_deadline(&operator_tx, peer, RIB_REPLY_TIMEOUT).await;

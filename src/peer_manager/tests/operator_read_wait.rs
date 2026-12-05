@@ -97,7 +97,7 @@ fn rib_with_cohort_outcome(
         let mut cohort = Some(cohort);
         let mut held = Some(held);
         let mut release = Some(release);
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
                     let _ = reply.send(Ok(()));
@@ -268,7 +268,9 @@ async fn unmarked_refresh_wait_preserves_the_completed_policy_seam() {
         })
         .await
         .unwrap();
-    let RibUpdate::RefreshPeerOutbound { reply: held, .. } = rib_rx.recv().await.unwrap() else {
+    let RibUpdate::RefreshPeerOutbound { reply: held, .. } =
+        recv_after_clean_restore(&mut rib_rx).await.unwrap()
+    else {
         panic!("refresh must hold its RIB acknowledgement before reads arrive");
     };
     operator_tx.send(queued).await.unwrap();
@@ -344,7 +346,9 @@ async fn rejected_preflight_read_is_labelled_prestage() {
         })
         .await
         .unwrap();
-    let RibUpdate::QueryPeerRetainedStale { reply: held, .. } = rib_rx.recv().await.unwrap() else {
+    let RibUpdate::QueryPeerRetainedStale { reply: held, .. } =
+        recv_after_clean_restore(&mut rib_rx).await.unwrap()
+    else {
         panic!("preflight must ask for retained routes before applying policy");
     };
     let (reply, response) = oneshot::channel();
@@ -564,7 +568,7 @@ async fn read_admitted_during_prestage_is_labelled_prestage() {
     let rib = tokio::spawn(async move {
         let mut held = Some(held_tx);
         let mut release = Some(release_rx);
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             match update {
                 RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
                     if let Some(held) = held.take() {
@@ -661,7 +665,7 @@ async fn read_fenced_by_the_authoritative_walk_is_timed_when_drained_after_relea
     let rib = tokio::spawn(async move {
         let mut held = Some(held_tx);
         let mut release = Some(release_rx);
-        while let Some(update) = rib_rx.recv().await {
+        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             if let RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
                 replacements,
                 reply,

@@ -16,8 +16,8 @@ use rustbgpd_api::runtime_config_settlement::RuntimeConfigPolicyFailureCode;
 use rustbgpd_fsm::SessionState;
 use rustbgpd_policy::PolicyChain;
 use rustbgpd_rib::{
-    ExportPolicyCohortOutcome, PeerExportPolicyReplacement, PeerExportPolicyRestoreReceipt,
-    RibCommandError, RibUpdate,
+    ExportPolicyCohortOutcome, ExportPolicyRestoreOutcome, PeerExportPolicyReplacement,
+    PeerExportPolicyRestoreReceipt, RibCommandError, RibUpdate,
 };
 use rustbgpd_telemetry::BgpMetrics;
 use rustbgpd_transport::StateQueryOutcome;
@@ -936,11 +936,15 @@ const RESTORE_PROGRESS_LOG_INTERVAL: std::time::Duration = std::time::Duration::
 ///
 /// `replacements` are the captured priors in forward order; the restore runs
 /// newest first. Members returning to the same prior chain go back in
-/// `RestorePeerExportPoliciesAuthoritatively` batches of at most
-/// `PAIR_BATCH_MEMBERS`, as the forward walk sends them; a batch restores
-/// shared cohorts in its turn and acknowledges each residual member as
-/// `Deferred`. Those are then restored by `RestorePacedExportPolicies`
-/// commands before the next batch. Every command is sent only after the
+/// batches of at most `PAIR_BATCH_MEMBERS`, as the forward walk sends them.
+/// A batch of two or more is offered first as `RestorePeerExportPolicies`,
+/// the clean transition the forward reload commits in. Its commit is final
+/// and is never resent; members it hands back come back `Deferred`. Only a
+/// handoff that moved no member is followed, once, by
+/// `RestorePeerExportPoliciesAuthoritatively`, which a single member gets
+/// directly: it restores shared cohorts in its turn and acknowledges each
+/// residual member as `Deferred`. `Deferred` members are then restored by
+/// `RestorePacedExportPolicies` commands before the next batch. Every command is sent only after the
 /// previous reply, so other RIB work runs between them and no turn grows
 /// with restored members x rows. `enqueued` fires once the first command is
 /// in the RIB queue; `progress` records each completed command for the
@@ -1025,26 +1029,67 @@ async fn restore_export_policies_in_rib(
             .rev()
             .map(|&index| execution[index].clone())
             .collect();
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let stamp = observation.as_ref().map(|(b, metrics)| b.begin(metrics));
-        rib_tx
-            .send(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
-                replacements: batch,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| Code::RollbackBatchUnavailable)?;
-        if let Some(enqueued) = enqueued.take() {
-            let _ = enqueued.send(());
+        let mut clean = None;
+        if shape.len() >= 2 {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let stamp = observation.as_ref().map(|(b, metrics)| b.begin(metrics));
+            rib_tx
+                .send(RibUpdate::RestorePeerExportPolicies {
+                    replacements: Vec::clone(&batch),
+                    reply: reply_tx,
+                })
+                .await
+                .map_err(|_| Code::RollbackBatchUnavailable)?;
+            if let Some(enqueued) = enqueued.take() {
+                let _ = enqueued.send(());
+            }
+            // An `Err`, including a failed handoff cleanup, leaves the
+            // restore unproven: it fences as ambiguous.
+            let outcome = reply_rx
+                .await
+                .map_err(|_| Code::RollbackBatchReplyLost)?
+                .map_err(|_| Code::RollbackBatchRejected)?;
+            if let Some(((b, metrics), stamp)) = observation.as_ref().zip(stamp) {
+                b.acknowledged(metrics, stamp, "restore");
+            }
+            match outcome {
+                ExportPolicyRestoreOutcome::Committed(receipts) => {
+                    clean = Some((receipts, tokio::time::Instant::now()));
+                }
+                // Re-sending is exact only if the handoff moved no member.
+                ExportPolicyRestoreOutcome::RequiresAuthoritativeRestore {
+                    membership_moves: 0,
+                } => completed(&settled, tokio::time::Instant::now()),
+                ExportPolicyRestoreOutcome::RequiresAuthoritativeRestore { .. } => {
+                    return Err(Code::RollbackBatchRejected);
+                }
+            }
         }
-        let receipts = reply_rx
-            .await
-            .map_err(|_| Code::RollbackBatchReplyLost)?
-            .map_err(|_| Code::RollbackBatchRejected)?;
-        let received_at = tokio::time::Instant::now();
-        if let Some(((b, metrics), stamp)) = observation.as_ref().zip(stamp) {
-            b.acknowledged(metrics, stamp, "restore");
-        }
+        let (receipts, received_at) = if let Some(clean) = clean {
+            clean
+        } else {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let stamp = observation.as_ref().map(|(b, metrics)| b.begin(metrics));
+            rib_tx
+                .send(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+                    replacements: batch,
+                    reply: reply_tx,
+                })
+                .await
+                .map_err(|_| Code::RollbackBatchUnavailable)?;
+            if let Some(enqueued) = enqueued.take() {
+                let _ = enqueued.send(());
+            }
+            let receipts = reply_rx
+                .await
+                .map_err(|_| Code::RollbackBatchReplyLost)?
+                .map_err(|_| Code::RollbackBatchRejected)?;
+            let received_at = tokio::time::Instant::now();
+            if let Some(((b, metrics), stamp)) = observation.as_ref().zip(stamp) {
+                b.acknowledged(metrics, stamp, "restore");
+            }
+            (receipts, received_at)
+        };
         if receipts.len() != shape.len() {
             return Err(Code::RollbackBatchReplyLost);
         }

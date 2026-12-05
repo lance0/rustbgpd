@@ -361,6 +361,7 @@ impl RibManager {
                 *target == peer
             }
             RibUpdate::ReplacePeerExportPolicies { replacements, .. }
+            | RibUpdate::RestorePeerExportPolicies { replacements, .. }
             | RibUpdate::ReplacePeerExportPoliciesAuthoritatively { replacements, .. }
             | RibUpdate::ApplyPacedExportPolicies { replacements, .. }
             | RibUpdate::RestorePeerExportPoliciesAuthoritatively { replacements, .. }
