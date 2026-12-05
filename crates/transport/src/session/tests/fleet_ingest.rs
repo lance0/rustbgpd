@@ -108,7 +108,7 @@ async fn pump(sessions: &mut [PeerSession]) {
     }
 }
 
-/// Rows, and messages, the RIB would apply ahead of the idle session's
+/// Rows, and messages, the RIB would apply ahead of a quiet session's
 /// one-row UPDATE when `k` sessions each deliver one message of `rows` rows
 /// first.
 fn rows_ahead_of_small_update(k: u8, rows: usize, fleet: &FleetIngest) -> (usize, usize) {

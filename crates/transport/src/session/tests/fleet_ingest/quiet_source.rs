@@ -154,7 +154,7 @@ async fn measure(rows: u8, probes: u8) -> usize {
         .flat_map(|source| (0..rows).map(move |row| prefix(source, row)))
         .chain((0..probes).map(|row| prefix(BUSY + 1, row)))
         .collect();
-    let mut sent = 1;
+    let (mut sent, mut overlapped) = (1, 0);
     let mut installed = BTreeSet::new();
     let mut older_applied = 0;
     let mut install_poll = None;
@@ -165,6 +165,7 @@ async fn measure(rows: u8, probes: u8) -> usize {
             && sources.quiet_unfinished() <= 1
             && fleet.available().unwrap() < FLEET_BYPASS_ROWS
         {
+            overlapped += usize::from(sources.quiet_unfinished() > 0);
             sources.offer_quiet(sent);
             sent += 1;
         }
@@ -186,6 +187,12 @@ async fn measure(rows: u8, probes: u8) -> usize {
             break;
         }
     }
+    // Most later probes, not all: two can finish in one poll.
+    let later = usize::from(sent) - 1;
+    assert!(
+        later == 0 || 2 * overlapped > later,
+        "{overlapped} of {later} later probes were sent while the previous one was unfinished"
+    );
     assert_eq!(
         sent, probes,
         "every probe was sent while the fleet was saturated"
@@ -194,7 +201,7 @@ async fn measure(rows: u8, probes: u8) -> usize {
     let (install, wire) = (install_poll.unwrap(), witness_poll.unwrap());
     let changed = installed.len();
     eprintln!(
-        "distinct_best_changes={changed} busy_sources={BUSY} offered_per_source={rows} rank={rank} older_by_source={older_by_source:?} older_applied={older_applied} install_poll={install} witness_poll={wire} free_fleet_units_at_admission={free_at_admission}"
+        "distinct_best_changes={changed} busy_sources={BUSY} offered_per_source={rows} rank={rank} older_by_source={older_by_source:?} older_applied={older_applied} install_poll={install} witness_poll={wire} free_fleet_units_at_admission={free_at_admission} probes={sent} overlapped={overlapped}"
     );
     rank
 }
