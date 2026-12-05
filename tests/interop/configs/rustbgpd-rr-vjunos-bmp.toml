@@ -1,0 +1,50 @@
+# rustbgpd main for rr-vjunos-bmp-trial.clab.yml. The driver fills in the
+# cluster ID and, for its negative control, appends an observer export policy,
+# so the observer neighbor must stay last.
+config_epoch = 1
+
+[global]
+asn = 65001
+ebgp_requires_policy = false
+router_id = "192.0.2.11"
+cluster_id = "CLUSTER_ID"
+listen_port = 179
+
+[global.telemetry]
+prometheus_addr = "0.0.0.0:9179"
+log_format = "json"
+
+[global.telemetry.grpc_tcp]
+address = "0.0.0.0:50051"
+token_file = "/run/rustbgpd/grpc-test-only-operator.token"
+principal = "rustbgpd://operator/test-only"
+
+[bmp]
+sys_name = "rr-vjunos-trial"
+[[bmp.collectors]]
+address = "10.97.0.40:11020"
+version = 3
+monitor = ["rib_out_post"]
+
+[security.grpc]
+enforcement = "tier"
+[security.grpc.roles]
+"rustbgpd://operator/test-only" = "operator"
+
+[[neighbors]]
+address = "10.97.0.20"
+remote_asn = 65001
+route_reflector_client = true
+families = ["ipv4_unicast", "ipv6_unicast"]
+
+[[neighbors]]
+address = "10.97.0.21"
+remote_asn = 65001
+route_reflector_client = true
+families = ["ipv4_unicast", "ipv6_unicast"]
+
+[[neighbors]]
+address = "10.97.0.30"
+remote_asn = 65001
+route_reflector_client = true
+families = ["ipv4_unicast", "ipv6_unicast"]

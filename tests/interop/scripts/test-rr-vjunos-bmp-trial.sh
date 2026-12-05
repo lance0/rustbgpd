@@ -1,20 +1,21 @@
 #!/usr/bin/env bash
 # vJunos-router incumbent RR versus rustbgpd main over post-policy
-# Adj-RIB-Out BMP. Local and operator-run; never in CI. Run from the
-# repository root on a quiet host (one KVM VM plus five containers):
+# Adj-RIB-Out BMP. Local and operator-run; never in CI. See
+# rr-vjunos-bmp-trial.md. Run from the repository root on a quiet host:
 #
-#   VJUNOS_IMAGE=vrnetlab/juniper_vjunos-router:<version> \
+#   VJUNOS_IMAGE=<local vrnetlab vJunos-router image> \
 #   RR_MAIN_IMAGE_ALIAS=rustbgpd:rr-vjunos-<short-sha> \
+#   ARTIFACT_DIR=<new empty evidence directory> \
 #   bash tests/interop/scripts/test-rr-vjunos-bmp-trial.sh probe|full
 #
-# probe: boot, wait for both RRs' sessions, capture CAPTURE_SECONDS (120) of
-#        BMP, report message shapes and run from-bmp on the vJunos capture.
-# full:  the #3052 controls. Equal cluster IDs must be InSync; changing only
-#        rustbgpd's cluster_id must give exactly one CLUSTER_LIST delta.
+# probe: boot, wait for every session, capture CAPTURE_SECONDS (120) of BMP,
+#        report message shapes and run from-bmp on the vJunos capture.
+# full:  three comparisons. Equal configuration must be InSync; changing only
+#        rustbgpd's cluster_id must change only CLUSTER_LIST on every route;
+#        an export community on rustbgpd must change only communities.
 #
-# The driver deploys the topology itself and, with CLEANUP=1 (default),
-# destroys it on exit. Evidence goes to ARTIFACT_DIR, by default a new
-# dated directory under ~/.local/share/rustbgpd-bench/.
+# The driver deploys the topology and, with CLEANUP=1 (default), destroys it
+# on exit, retaining logs, exit codes and captures in ARTIFACT_DIR.
 set -euo pipefail
 
 MODE=${1:-}
@@ -24,24 +25,24 @@ SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 TOPO_FILE=$SCRIPT_DIR/../$TOPO.clab.yml
 MAIN=clab-${TOPO}-main
 VJ=clab-${TOPO}-incumbent
-SOURCE=clab-${TOPO}-originator
 OBSERVER=clab-${TOPO}-observer
 SINK=clab-${TOPO}-bmpsink
+CLIENTS=("clab-${TOPO}-originator" "clab-${TOPO}-originator2" "$OBSERVER")
 RUSTBGPD=$MAIN
 INTEROP_TEST_OPERATOR_AUTH=1
 CLEANUP=${CLEANUP:-1}
 CAPTURE_SECONDS=${CAPTURE_SECONDS:-120}
 export INTEROP_TEST_OPERATOR_AUTH
 
-readonly PREFIX=198.51.100.0/24
-readonly VJ_IP=10.97.0.10 MAIN_IP=10.97.0.11 SOURCE_IP=10.97.0.20 OBSERVER_IP=10.97.0.30 SINK_IP=10.97.0.40
+readonly VJ_IP=10.97.0.10 MAIN_IP=10.97.0.11 OBSERVER_IP=10.97.0.30
 readonly CLUSTER=192.0.2.1
 VJUNOS_IMAGE=${VJUNOS_IMAGE:?set the locally built vrnetlab vJunos-router image}
 RR_MAIN_IMAGE_ALIAS=${RR_MAIN_IMAGE_ALIAS:?set an owned alias of a dev image built from this checkout}
 export VJUNOS_IMAGE RR_MAIN_IMAGE_ALIAS
 case "$RR_MAIN_IMAGE_ALIAS" in rustbgpd:rr-vjunos-*) ;; *) echo 'use an owned rustbgpd:rr-vjunos-* alias' >&2; exit 2 ;; esac
-ARTIFACT_DIR=${ARTIFACT_DIR:-$HOME/.local/share/rustbgpd-bench/rr-vjunos-bmp-$(date -u +%Y%m%dT%H%M%SZ)-$MODE}
-CHECKER=$SCRIPT_DIR/check-rr-upgrade-bmp-trial.py
+ARTIFACT_DIR=${ARTIFACT_DIR:?set a new, empty evidence directory}
+CAPTURE=$SCRIPT_DIR/check-rr-upgrade-bmp-trial.py
+CHECKER=$SCRIPT_DIR/check-rr-vjunos-bmp-trial.py
 mkdir -p "$ARTIFACT_DIR"
 test -z "$(ls -A "$ARTIFACT_DIR")"
 ARTIFACT_DIR=$(cd "$ARTIFACT_DIR" && pwd)
@@ -50,7 +51,7 @@ echo "Evidence directory: $ARTIFACT_DIR"
 retain_logs() {
     local status=$? cleanup_status=0 node
     trap - EXIT
-    for node in "$MAIN" "$SOURCE" "$OBSERVER"; do
+    for node in "$MAIN" "${CLIENTS[@]}"; do
         docker cp "$node:/tmp/daemon.log" "$ARTIFACT_DIR/$node.log" 2>/dev/null || true
     done
     docker logs "$VJ" > "$ARTIFACT_DIR/$VJ.console.log" 2>&1 || true
@@ -69,6 +70,7 @@ retain_logs() {
 echo "Checking host, images and source identity before deploy"
 test "$(uname -m)" = x86_64
 test -c /dev/kvm
+python3 "$CHECKER" --self-test > "$ARTIFACT_DIR/checker-self-test.json"
 tree_id=$(bash scripts/source-id.sh)
 {
     printf 'mode=%s\nhead=%s\nsource_id=%s\n' "$MODE" "$(git rev-parse HEAD)" "$tree_id"
@@ -100,7 +102,7 @@ if [ "$comparator_status" -ne 0 ]; then
     cat "$ARTIFACT_DIR/comparator-exec.log" >&2
     exit "$comparator_status"
 fi
-for node in "$SOURCE" "$OBSERVER"; do
+for node in "${CLIENTS[@]}"; do
     test "$(docker exec "$node" gobgp --version)" = 'gobgp version 4.10.0'
     test "$(docker exec "$node" gobgpd --version)" = 'gobgpd version 4.10.0'
     test "$(docker exec "$node" sha256sum /usr/local/bin/gobgp | cut -d' ' -f1)" = 55eded2e53f5c597baab409f69d18729292a6e28084fd0ce2be9b5383a406f86
@@ -110,27 +112,33 @@ done
     docker exec "$MAIN" rustbgpd --version
     docker exec "$MAIN" sha256sum /usr/local/bin/rustbgpd /usr/local/bin/rbgp
 } >> "$ARTIFACT_DIR/versions.txt"
-docker inspect "$MAIN" "$VJ" "$SOURCE" "$OBSERVER" "$SINK" > "$ARTIFACT_DIR/containers.json"
+docker inspect "$MAIN" "$VJ" "${CLIENTS[@]}" "$SINK" > "$ARTIFACT_DIR/containers.json"
 cp "$SCRIPT_DIR/../configs/vjunos-rr-bmp.conf" "$ARTIFACT_DIR/incumbent.conf"
 
-rr_config() {
-    local name=$1 cluster=$2
-    sed -e "s/RR_ID/192.0.2.11/g" -e "s/CLUSTER_ID/$cluster/g" \
-        -e "s/SINK_ADDR/$SINK_IP/g" -e "s/SINK_PORT/11020/g" \
-        -e "s/ORIGINATOR_ADDR/$SOURCE_IP/g" -e "s/OBSERVER_ADDR/$OBSERVER_IP/g" \
-        tests/interop/configs/rustbgpd-rr-upgrade-bmp.toml > "$ARTIFACT_DIR/$name.toml"
-}
-rr_config main-equal "$CLUSTER"
-rr_config main-divergent 192.0.2.2
-for role in originator observer; do
-    identity=192.0.2.20
-    if [ "$role" = observer ]; then identity=192.0.2.30; fi
+# Three rustbgpd configurations differ in exactly one setting each.
+sed "s/CLUSTER_ID/$CLUSTER/" tests/interop/configs/rustbgpd-rr-vjunos-bmp.toml > "$ARTIFACT_DIR/main-equal.toml"
+sed "s/CLUSTER_ID/192.0.2.2/" tests/interop/configs/rustbgpd-rr-vjunos-bmp.toml > "$ARTIFACT_DIR/main-cluster.toml"
+{
+    cat "$ARTIFACT_DIR/main-equal.toml"
+    for range in 0.0.0.0/0:32 ::/0:128; do
+        printf '\n[[neighbors.export_policy]]\nprefix = "%s"\nle = %s\naction = "permit"\nset_community_add = ["65000:9999"]\n' \
+            "${range%:*}" "${range##*:}"
+    done
+} > "$ARTIFACT_DIR/main-community.toml"
+for role in originator originator2 observer; do
+    case $role in originator) identity=192.0.2.20 ;; originator2) identity=192.0.2.21 ;; *) identity=192.0.2.30 ;; esac
     sed -e "s/PEER_ID/$identity/g" -e "s/INCUMBENT_ADDR/$VJ_IP/g" -e "s/MAIN_ADDR/$MAIN_IP/g" \
-        tests/interop/configs/gobgp-rr-upgrade-bmp.toml > "$ARTIFACT_DIR/$role.toml"
+        tests/interop/configs/gobgp-rr-vjunos-bmp.toml > "$ARTIFACT_DIR/$role.toml"
     docker cp "$ARTIFACT_DIR/$role.toml" "clab-${TOPO}-$role:/tmp/config.toml"
 done
+for index in 1 2; do python3 "$CHECKER" routes "$index" > "$ARTIFACT_DIR/routes-$index.sh"; done
+docker cp "$ARTIFACT_DIR/routes-1.sh" "clab-${TOPO}-originator:/tmp/routes.sh"
+docker cp "$ARTIFACT_DIR/routes-2.sh" "clab-${TOPO}-originator2:/tmp/routes.sh"
+for name in equal cluster community; do
+    docker cp "$ARTIFACT_DIR/main-$name.toml" "$MAIN:/tmp/config.toml"
+    docker exec "$MAIN" rustbgpd --check --strict /tmp/config.toml > "$ARTIFACT_DIR/main-$name-config-check.log" 2>&1
+done
 docker cp "$ARTIFACT_DIR/main-equal.toml" "$MAIN:/tmp/config.toml"
-docker exec "$MAIN" rustbgpd --check --strict /tmp/config.toml > "$ARTIFACT_DIR/main-config-check.log" 2>&1
 
 sink_ready() { docker exec "$SINK" sh -c 'grep -q "listening on :11019" /tmp/sink.log && grep -q "listening on :11020" /tmp/sink.log'; }
 collector_ready() {
@@ -168,9 +176,11 @@ peer_state() {
 peer_ready() { peer_state "$1" "$2" 6; }
 peer_down() { peer_state "$1" "$2" 1; }
 observer_ready() {
-    local peer=$1 cluster=$2 output=$3
-    docker exec "$OBSERVER" gobgp neighbor "$peer" adj-in -a ipv4 -j > "$output" &&
-        python3 "$CHECKER" observer "$output" "$SOURCE_IP" "$cluster" > "$output.check.json"
+    local peer=$1 cluster=$2 prefix=$3 family
+    for family in ipv4 ipv6; do
+        docker exec "$OBSERVER" gobgp neighbor "$peer" adj-in -a "$family" -j > "$prefix-$family.json" &&
+            python3 "$CHECKER" observer "$prefix-$family.json" "$family" "$cluster" > "$prefix-$family.check.json" || return 1
+    done
 }
 start_main() {
     resolve_grpc_addr
@@ -191,15 +201,19 @@ wait_until 30 1 collector_ready 11020 0
 log "Waiting up to 20 minutes for the vJunos VM to boot and open BMP"
 wait_until 1200 1 collector_ready 11019 0 || { echo 'vJunos sent no BMP Initiation on 11019' >&2; exit 1; }
 date -u +%FT%TZ > "$ARTIFACT_DIR/vjunos-booted.utc"
-for node in "$SOURCE" "$OBSERVER"; do
+python3 "$CHECKER" initiation <(docker exec "$SINK" cat /tmp/bmp-raw-11019.jsonl) > "$ARTIFACT_DIR/incumbent-initiation.json"
+for node in "${CLIENTS[@]}"; do
     docker exec -d "$node" sh -c 'exec gobgpd -f /tmp/config.toml >/tmp/daemon.log 2>&1'
 done
-for node in "$SOURCE" "$OBSERVER"; do
+for node in "${CLIENTS[@]}"; do
     wait_until 600 1 peer_ready "$node" "$VJ_IP" || { echo "$node: no vJunos session" >&2; exit 1; }
     wait_until 60 1 peer_ready "$node" "$MAIN_IP"
 done
 date -u +%FT%TZ > "$ARTIFACT_DIR/sessions-established.utc"
-docker exec "$SOURCE" gobgp global rib add "$PREFIX" nexthop "$SOURCE_IP"
+log "Announcing the route set from both originators"
+for node in "clab-${TOPO}-originator" "clab-${TOPO}-originator2"; do
+    docker exec "$node" sh /tmp/routes.sh > "$ARTIFACT_DIR/$node-routes.log" 2>&1
+done
 
 if [ "$MODE" = probe ]; then
     log "Capturing ${CAPTURE_SECONDS}s of BMP from both RRs"
@@ -208,11 +222,9 @@ if [ "$MODE" = probe ]; then
     out=$ARTIFACT_DIR/probe
     docker cp "$SINK:/tmp/bmp-raw-11019.jsonl" "$out/incumbent.jsonl"
     docker cp "$SINK:/tmp/bmp-raw-11020.jsonl" "$out/main.jsonl"
-    docker exec "$OBSERVER" gobgp neighbor "$VJ_IP" adj-in -a ipv4 -j > "$out/observer-incumbent.json" || true
-    docker exec "$OBSERVER" gobgp neighbor "$MAIN_IP" adj-in -a ipv4 -j > "$out/observer-main.json" || true
     conn=$(latest_connection "$out/incumbent.jsonl")
-    python3 "$CHECKER" summary "$out/incumbent.jsonl" "$OBSERVER_IP" "$conn" "$out/incumbent.bmp" > "$out/incumbent-summary.json"
-    python3 "$CHECKER" summary "$out/main.jsonl" "$OBSERVER_IP" 0 "$out/main.bmp" > "$out/main-summary.json"
+    python3 "$CAPTURE" summary "$out/incumbent.jsonl" "$OBSERVER_IP" "$conn" "$out/incumbent.bmp" > "$out/incumbent-summary.json"
+    python3 "$CAPTURE" summary "$out/main.jsonl" "$OBSERVER_IP" 0 "$out/main.bmp" > "$out/main-summary.json"
     # Each check keeps its own exit; the probe reports all of them.
     probe_status=0
     run_check() {
@@ -223,10 +235,11 @@ if [ "$MODE" = probe ]; then
         if [ "$status" -ne 0 ]; then probe_status=1; fi
     }
     run_check incumbent-from-bmp "$RBGP" diff snapshot from-bmp "$out/incumbent.bmp" --neighbor "$OBSERVER_IP" --generation 1
-    run_check incumbent-strict-capture python3 "$CHECKER" capture "$out/incumbent.jsonl" "$conn" "$OBSERVER_IP" "$out/incumbent-strict.bmp"
-    run_check incumbent-observer python3 "$CHECKER" observer "$out/observer-incumbent.json" "$SOURCE_IP" "$CLUSTER"
+    run_check incumbent-strict-capture python3 "$CAPTURE" capture "$out/incumbent.jsonl" "$conn" "$OBSERVER_IP" "$out/incumbent-strict.bmp"
+    run_check incumbent-snapshot python3 "$CHECKER" snapshot "$out/incumbent-from-bmp.out" "$OBSERVER_IP" "$CLUSTER"
+    run_check incumbent-observer observer_ready "$VJ_IP" "$CLUSTER" "$out/observer-incumbent"
     cat "$out/incumbent-summary.json"
-    for name in incumbent-from-bmp incumbent-strict-capture incumbent-observer; do
+    for name in incumbent-from-bmp incumbent-strict-capture incumbent-snapshot incumbent-observer; do
         printf '%s exit %s\n' "$name" "$(cat "$out/$name.exit")"
     done
     exit "$probe_status"
@@ -237,42 +250,45 @@ convert_phase() {
     docker cp "$SINK:/tmp/bmp-raw-11019.jsonl" "$ARTIFACT_DIR/$phase/incumbent.jsonl" &&
     docker cp "$SINK:/tmp/bmp-raw-11020.jsonl" "$ARTIFACT_DIR/$phase/main.jsonl" &&
     incumbent_conn=$(latest_connection "$ARTIFACT_DIR/$phase/incumbent.jsonl") &&
-    python3 "$CHECKER" capture "$ARTIFACT_DIR/$phase/incumbent.jsonl" "$incumbent_conn" "$OBSERVER_IP" "$ARTIFACT_DIR/$phase/incumbent.bmp" > "$ARTIFACT_DIR/$phase/incumbent-capture.json" &&
-    python3 "$CHECKER" capture "$ARTIFACT_DIR/$phase/main.jsonl" "$connection" "$OBSERVER_IP" "$ARTIFACT_DIR/$phase/main.bmp" > "$ARTIFACT_DIR/$phase/main-capture.json" &&
+    python3 "$CAPTURE" capture "$ARTIFACT_DIR/$phase/incumbent.jsonl" "$incumbent_conn" "$OBSERVER_IP" "$ARTIFACT_DIR/$phase/incumbent.bmp" > "$ARTIFACT_DIR/$phase/incumbent-capture.json" &&
+    python3 "$CAPTURE" capture "$ARTIFACT_DIR/$phase/main.jsonl" "$connection" "$OBSERVER_IP" "$ARTIFACT_DIR/$phase/main.bmp" > "$ARTIFACT_DIR/$phase/main-capture.json" &&
     "$RBGP" diff snapshot from-bmp "$ARTIFACT_DIR/$phase/incumbent.bmp" --neighbor "$OBSERVER_IP" --generation "$generation" > "$ARTIFACT_DIR/$phase/incumbent.ndjson" &&
     "$RBGP" diff snapshot from-bmp "$ARTIFACT_DIR/$phase/main.bmp" --neighbor "$OBSERVER_IP" --generation "$generation" > "$ARTIFACT_DIR/$phase/main.ndjson" &&
-    python3 "$CHECKER" snapshot "$ARTIFACT_DIR/$phase/incumbent.ndjson" "$OBSERVER_IP" "$SOURCE_IP" "$CLUSTER" > "$ARTIFACT_DIR/$phase/incumbent-snapshot.json" &&
-    python3 "$CHECKER" snapshot "$ARTIFACT_DIR/$phase/main.ndjson" "$OBSERVER_IP" "$SOURCE_IP" "$cluster" > "$ARTIFACT_DIR/$phase/main-snapshot.json"
+    python3 "$CHECKER" snapshot "$ARTIFACT_DIR/$phase/incumbent.ndjson" "$OBSERVER_IP" "$CLUSTER" > "$ARTIFACT_DIR/$phase/incumbent-snapshot.json" &&
+    python3 "$CHECKER" snapshot "$ARTIFACT_DIR/$phase/main.ndjson" "$OBSERVER_IP" "$cluster" > "$ARTIFACT_DIR/$phase/main-snapshot.json"
 }
 phase() {
     local name=$1 connection=$2 cluster=$3 generation=$4 expected=$5 status=0
     mkdir "$ARTIFACT_DIR/$name"
-    wait_until 60 1 observer_ready "$VJ_IP" "$CLUSTER" "$ARTIFACT_DIR/$name/observer-incumbent.json"
-    wait_until 60 1 observer_ready "$MAIN_IP" "$cluster" "$ARTIFACT_DIR/$name/observer-main.json"
-    docker exec "$OBSERVER" gobgp neighbor "$VJ_IP" -j > "$ARTIFACT_DIR/$name/observer-incumbent-session.json"
-    docker exec "$OBSERVER" gobgp neighbor "$MAIN_IP" -j > "$ARTIFACT_DIR/$name/observer-main-session.json"
+    wait_until 120 1 observer_ready "$VJ_IP" "$CLUSTER" "$ARTIFACT_DIR/$name/observer-incumbent"
+    wait_until 120 1 observer_ready "$MAIN_IP" "$cluster" "$ARTIFACT_DIR/$name/observer-main"
     # Observer delivery can precede BMP export or a complete sink JSONL write.
-    wait_until 30 1 convert_phase "$name" "$connection" "$cluster" "$generation"
+    wait_until 60 1 convert_phase "$name" "$connection" "$cluster" "$generation"
     "$RBGP" diff snapshots "$ARTIFACT_DIR/$name/incumbent.ndjson" "$ARTIFACT_DIR/$name/main.ndjson" --json > "$ARTIFACT_DIR/$name/diff.json" || status=$?
     printf '%s\n' "$status" > "$ARTIFACT_DIR/$name/diff.exit"
     test "$status" -eq "$expected"
     python3 "$CHECKER" report "$ARTIFACT_DIR/$name/diff.json" "$name" > "$ARTIFACT_DIR/$name/result.json"
 }
+restart_main() {
+    local config=$1 connection=$2 node
+    log "Restarting rustbgpd main with $config"
+    for node in "${CLIENTS[@]}"; do
+        docker exec "$node" gobgp neighbor "$MAIN_IP" disable
+        wait_until 30 1 peer_down "$node" "$MAIN_IP"
+    done
+    docker exec "$MAIN" sh -c 'kill -TERM "$(cat /tmp/daemon.pid)"'
+    wait_until 30 1 main_stopped
+    docker cp "$ARTIFACT_DIR/main-$config.toml" "$MAIN:/tmp/config.toml"
+    start_main
+    wait_until 30 1 collector_ready 11020 "$connection"
+    for node in "${CLIENTS[@]}"; do docker exec "$node" gobgp neighbor "$MAIN_IP" enable; done
+    for node in "${CLIENTS[@]}"; do wait_until 60 1 peer_ready "$node" "$MAIN_IP"; done
+}
+main_stopped() { ! docker exec "$MAIN" sh -c 'kill -0 "$(cat /tmp/daemon.pid)" 2>/dev/null'; }
 
 phase equal 0 "$CLUSTER" 1 0
-log "Changing only main's configured cluster ID and restarting its RR"
-for node in "$SOURCE" "$OBSERVER"; do
-    docker exec "$node" gobgp neighbor "$MAIN_IP" disable
-    wait_until 30 1 peer_down "$node" "$MAIN_IP"
-done
-docker exec "$MAIN" sh -c 'kill -TERM "$(cat /tmp/daemon.pid)"'
-main_stopped() { ! docker exec "$MAIN" sh -c 'kill -0 "$(cat /tmp/daemon.pid)" 2>/dev/null'; }
-wait_until 30 1 main_stopped
-docker cp "$ARTIFACT_DIR/main-divergent.toml" "$MAIN:/tmp/config.toml"
-start_main
-wait_until 30 1 collector_ready 11020 1
-for node in "$SOURCE" "$OBSERVER"; do docker exec "$node" gobgp neighbor "$MAIN_IP" enable; done
-wait_until 60 1 peer_ready "$SOURCE" "$MAIN_IP"
-wait_until 60 1 peer_ready "$OBSERVER" "$MAIN_IP"
-phase divergent 1 192.0.2.2 2 1
-log "PASS: vJunos and rustbgpd equal-cluster InSync and cluster-list-only divergence"
+restart_main cluster 1
+phase cluster 1 192.0.2.2 2 1
+restart_main community 2
+phase community 2 "$CLUSTER" 3 1
+log "PASS: equal InSync; cluster_id and export-community controls changed only their attribute"
