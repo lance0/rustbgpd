@@ -4536,7 +4536,7 @@ async fn epoch_replacement_before_issue(require_clean: bool) -> EpochReplacement
 /// the replacement under the candidate chain.
 #[tokio::test(start_paused = true)]
 async fn clean_epoch_replacement_before_issue_fails_closed() {
-    let outcome = epoch_replacement_before_issue(true).await;
+    let outcome = Box::pin(epoch_replacement_before_issue(true)).await;
     let replaced = outcome.replaced;
     assert_eq!(
         outcome.manager.peers[&key(replaced)].session_id(),
@@ -4578,7 +4578,7 @@ async fn clean_epoch_replacement_before_issue_fails_closed() {
 /// replacement, while the snapshot still commits.
 #[tokio::test(start_paused = true)]
 async fn non_clean_epoch_replacement_skips_without_transferring_debt() {
-    let outcome = epoch_replacement_before_issue(false).await;
+    let outcome = Box::pin(epoch_replacement_before_issue(false)).await;
     let replaced = outcome.replaced;
     let applied = outcome
         .result

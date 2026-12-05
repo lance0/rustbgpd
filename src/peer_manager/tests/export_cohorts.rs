@@ -4068,20 +4068,12 @@ fn scripted_state_policy_handle(
     PeerHandle::from_parts(session_tx, task)
 }
 
-/// A non-clean walk arms the pending refresh of a member its deferred probe
-/// found not yet Established. That debt must survive a later unit's failure:
-/// the forward step never issued a request, so a rollback whose own refresh
-/// loses the session cannot prove Adj-RIB-In moved back. The captured prior
-/// has no pending refresh, so restoring it instead of rearming silently drops
-/// the obligation and the member keeps routes filtered under the candidate
-/// import chain after it re-establishes.
-#[tokio::test]
-async fn non_clean_deferred_refresh_keeps_pending_when_rollback_refresh_ends_session() {
-    use super::super::policy::PolicySnapshotFailureKind;
-    use rustbgpd_api::peer_types::ResolvedPeerPolicy;
-
-    let x = IpAddr::V4(Ipv4Addr::new(10, 36, 11, 1));
-    let y = IpAddr::V4(Ipv4Addr::new(10, 36, 11, 2));
+fn fail_export_unit(
+    y: IpAddr,
+) -> (
+    mpsc::Sender<RibUpdate>,
+    tokio::task::JoinHandle<RecordedRibCommands>,
+) {
     let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(32);
     let rib_task = tokio::spawn(async move {
         let mut seen: RecordedRibCommands = Vec::new();
@@ -4114,6 +4106,24 @@ async fn non_clean_deferred_refresh_keeps_pending_when_rollback_refresh_ends_ses
         }
         seen
     });
+    (rib_tx, rib_task)
+}
+
+/// A non-clean walk arms the pending refresh of a member its deferred probe
+/// found not yet Established. That debt must survive a later unit's failure:
+/// the forward step never issued a request, so a rollback whose own refresh
+/// loses the session cannot prove Adj-RIB-In moved back. The captured prior
+/// has no pending refresh, so restoring it instead of rearming silently drops
+/// the obligation and the member keeps routes filtered under the candidate
+/// import chain after it re-establishes.
+#[tokio::test]
+async fn non_clean_deferred_refresh_keeps_pending_when_rollback_refresh_ends_session() {
+    use super::super::policy::PolicySnapshotFailureKind;
+    use rustbgpd_api::peer_types::ResolvedPeerPolicy;
+
+    let x = IpAddr::V4(Ipv4Addr::new(10, 36, 11, 1));
+    let y = IpAddr::V4(Ipv4Addr::new(10, 36, 11, 2));
+    let (rib_tx, rib_task) = fail_export_unit(y);
     let mut manager = test_peer_manager();
     manager.rib_tx = rib_tx;
     let x_refreshes = Arc::new(AtomicUsize::new(0));

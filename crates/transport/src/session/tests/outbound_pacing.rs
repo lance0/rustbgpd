@@ -3868,7 +3868,7 @@ fn drain_completed_tail(session: &mut PeerSession) {
         if session
             .pending_outbound
             .as_ref()
-            .is_some_and(|pending| pending.clean_tail_waiting())
+            .is_some_and(super::super::outbound::PendingOutbound::clean_tail_waiting)
         {
             panic!("tail watermark was not advanced before draining");
         }
@@ -4193,30 +4193,43 @@ async fn commands_are_served_while_clean_admission_waits() {
     establish_test_session(&mut session, 65002).await;
     session.timers.hold = None;
     let (mut frames, completed) = hand_writer(&mut session);
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.peer_route_refresh = true;
+    install_test_negotiated_session(&mut session, negotiated);
+    let (priority, mut priority_frames) = mpsc::unbounded_channel();
+    session.writer_priority_tx = Some(priority);
     let held = Arc::clone(&window).acquire_owned().await.unwrap();
     let update = clean_pacing_update(&session, pacing_routes(2, true), &window, true);
-    session.outbound_tx.try_send(update).unwrap();
+    session.handle_outbound_route_update(update).await;
     let actor = tokio::spawn(async move { session.run().await });
 
     let (reply, response) = oneshot::channel();
     commands
-        .send(PeerCommand::QueryState { reply })
+        .send(PeerCommand::SendRouteRefresh {
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+            reply,
+        })
         .await
         .unwrap();
-    let state = tokio::time::timeout(Duration::from_secs(1), response)
+    tokio::time::timeout(Duration::from_secs(1), response)
         .await
-        .expect("command served while the grant is unavailable")
+        .expect("refresh served while the grant is unavailable")
+        .unwrap()
         .unwrap();
-    assert_eq!(state.fsm_state, SessionState::Established);
+    assert!(priority_frames.try_recv().is_ok());
     assert!(frames.try_recv().is_err(), "no admission before the grant");
 
     drop(held);
-    let first_frame = loop {
-        if let Ok(frame) = frames.try_recv() {
-            break frame;
-        }
-        tokio::task::yield_now().await;
-    };
+    let mut written = 0;
+    // Two distinct MEDs and one End-of-RIB. Withhold their write receipts.
+    for _ in 0..3 {
+        let frame = tokio::time::timeout(Duration::from_secs(1), frames.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        written += frame.len() as u64;
+    }
     let (reply, response) = oneshot::channel();
     commands
         .send(PeerCommand::QueryState { reply })
@@ -4227,27 +4240,11 @@ async fn commands_are_served_while_clean_admission_waits() {
         .expect("command served while the tail write is outstanding")
         .unwrap();
 
-    let mut written = first_frame.len() as u64;
-    let mut idle = 0_u32;
-    loop {
-        match frames.try_recv() {
-            Ok(frame) => {
-                written += frame.len() as u64;
-                idle = 0;
-            }
-            Err(_) => {
-                idle += 1;
-                if idle > 100 {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        }
-    }
     completed.send_replace(written);
-    for _ in 0..100 {
-        tokio::task::yield_now().await;
-    }
+    let _returned = tokio::time::timeout(Duration::from_secs(1), window.acquire())
+        .await
+        .expect("tail completion returns the grant")
+        .unwrap();
     commands.send(PeerCommand::Shutdown).await.unwrap();
     actor.await.unwrap().unwrap();
 }
