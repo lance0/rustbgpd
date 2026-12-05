@@ -69,6 +69,11 @@ class SourceDepartureTests(unittest.TestCase):
             with self.subTest(mutation=mutation), self.assertRaises(runner.InvalidReceipt):
                 runner.witness({**row, **mutation}, spec)
 
+    def test_gr_large_matches_departure_large_and_smoke_crosses_a_page(self):
+        self.assertEqual(runner.dimensions("large", runner.GR_EXPIRY), (700, 400_000))
+        self.assertEqual(runner.dimensions("large", runner.GR_EXPIRY), runner.SHAPES["large"])
+        self.assertEqual(runner.dimensions("smoke", runner.GR_EXPIRY), (8, 2_048))
+
     def test_receiver_can_decode_while_actor_is_preempted_after_its_send(self):
         received_early = dict(self.row, receiver_last_withdrawal_ns=19, receiver_last_probe_ns=24)
         self.assertEqual(runner.witness(received_early, self.spec)[0], "PASS")
@@ -226,7 +231,7 @@ class SourceDepartureTests(unittest.TestCase):
         ref["trials"].append({"mode": "gr-expiry", "verdict": "PASS", "cgroup_peak_bytes": 55_500})
         path.write_text(json.dumps(ref))
         self.assertEqual(runner.projected_budget(path, "abc", "candidate", "gr-expiry")["bytes"],
-                         3_503_500)
+                         3_500_000)
         with self.assertRaises(runner.InvalidReceipt):
             runner.projected_budget(path, "changed", "candidate")
         ref["trials"][0]["verdict"] = "INVALID"
