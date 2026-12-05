@@ -151,7 +151,7 @@ guarded_controller() {
         printf '%s %s\n' "$issued" "$window" >"$STATE_DIR/window.tmp"
         mv "$STATE_DIR/window.tmp" "$STATE_DIR/window"
         if [ ! -s "$STATE_DIR/generation" ]; then
-            generation=$(grpc "{\"rule\": $(rule_json "$RULE"), \"lease\": {\"owner\": \"$OWNER\", \"leaseSeconds\": $LEASE}, \"window\": $window, \"revision\": \"1\"}" \
+            generation=$(grpc "{\"rule\": $(rule_json "$RULE"), \"lease\": {\"owner\": \"$OWNER\", \"leaseSeconds\": $LEASE}, \"window\": $window, \"admissionRevision\": \"1\"}" \
                 AddGuardedFlowSpec | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["generation"]))') \
                 || { event "add_failed"; sleep 1; continue; }
             printf '%s' "$generation" >"$STATE_DIR/generation"

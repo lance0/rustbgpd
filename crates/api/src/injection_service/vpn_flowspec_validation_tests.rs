@@ -46,7 +46,7 @@ async fn reject_add_modes(service: &InjectionService, request: &proto::AddFlowSp
                 incarnation: 1,
                 sequence: 1,
             }),
-            revision: 1,
+            admission_revision: 1,
         },
     )))
     .await;
@@ -69,7 +69,7 @@ async fn reject_key_modes(service: &InjectionService, request: &proto::AddFlowSp
             rd: request.rd.clone(),
             components: request.components.clone(),
             owner: "scope-check".into(),
-            revision: 1,
+            admission_revision: 1,
         },
     )))
     .await;

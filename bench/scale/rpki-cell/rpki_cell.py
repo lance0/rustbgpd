@@ -22,7 +22,7 @@ incremental RTR update. This helper does not serve RTR or prove that update.
 
 `check` validates the same shape arithmetically without building the table.
 
-`wait-vrps` polls the daemon's /metrics until the bgp_rpki_vrp_count series
+`wait-vrps` polls the daemon's /metrics until the bgp_rpki_vrps series
 sum to at least WANT, and exits 1 with a message naming the loaded count if
 that does not happen within TIMEOUT_SECS or the daemon exits first.
 
@@ -168,9 +168,13 @@ def series(text: str, name: str) -> float | None:
     return None
 
 
+# A campaign's base arm may predate the bgp_rpki_vrp_count -> bgp_rpki_vrps rename.
+VRP_SERIES = ("bgp_rpki_vrps{", "bgp_rpki_vrps ", "bgp_rpki_vrp_count{", "bgp_rpki_vrp_count ")
+
+
 def vrp_total(text: str) -> int | None:
     values = [float(line.rsplit(" ", 1)[1]) for line in text.splitlines()
-              if line.startswith(("bgp_rpki_vrp_count{", "bgp_rpki_vrp_count "))]
+              if line.startswith(VRP_SERIES)]
     return int(sum(values)) if values else None
 
 

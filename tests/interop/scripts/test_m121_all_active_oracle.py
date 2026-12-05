@@ -565,15 +565,16 @@ class FrrRouteTests(unittest.TestCase):
 
 class LocalRouteTests(unittest.TestCase):
     def setUp(self):
-        self.route = dict(route_type=2, mac=MAC, peer='0.0.0.0', rd=f'{RUST}:100',
+        self.route = dict(route_type=2, mac=MAC, peer_address='0.0.0.0', rd=f'{RUST}:100',
                           label=100, label2=0, esi=ESI, ethernet_tag='0', next_hop=RUST,
                           tunnel_type=8, ip='',
                           extended_communities=[842122827661412, 219550481834311688])
-        self.proxy = dict(self.route, peer=FRR, rd=f'{FRR}:2', next_hop=FRR,
+        self.proxy = dict(self.route, peer_address=FRR, rd=f'{FRR}:2', next_hop=FRR,
                           extended_communities=[842122827661412, 219550481834311688,
                                                 434601762087763968])
 
     def test_retained_hosted_proxy_shape(self):
+        # The retained capture predates the peer -> peer_address rename.
         fixture = json.loads((Path(__file__).resolve().parents[2] /
                               'fixtures/m121-frr-synchronized-proxy.json').read_text())
         self.assertTrue(verify_local_originated(fixture['rust_routes'], fixture['mac'], fixture['vni']))
@@ -583,7 +584,7 @@ class LocalRouteTests(unittest.TestCase):
         self.assertTrue(verify_local_originated([self.route, self.proxy], MAC, VNI))
 
     def test_proxy_exact_fields_and_flags(self):
-        for field, bad in [('label', 101), ('label2', 100), ('peer', '10.211.0.3'),
+        for field, bad in [('label', 101), ('label2', 100), ('peer_address', '10.211.0.3'),
                            ('rd', f'{FRR}:3'), ('esi', ESI[:-1]+'2'), ('ethernet_tag', '1'),
                            ('next_hop', RUST), ('ip', '192.0.2.1'), ('tunnel_type', 0)]:
             with self.subTest(field=field):
@@ -607,7 +608,7 @@ class LocalRouteTests(unittest.TestCase):
                                      self.proxy], MAC, VNI)
 
     def test_wrong_label_peer_esi_rt_or_encapsulation(self):
-        for field, bad in [('label', 101), ('label2', 100), ('peer', FRR),
+        for field, bad in [('label', 101), ('label2', 100), ('peer_address', FRR),
                            ('esi', ESI[:-1]+'2'), ('rd', f'{RUST}:101'),
                            ('next_hop', FRR), ('ethernet_tag', '1'),
                            ('tunnel_type', 0), ('extended_communities', []),

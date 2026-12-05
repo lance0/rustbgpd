@@ -149,7 +149,7 @@ def snapshot(learned=False):
         for tag, remote_rd in ((10, 100), (20, 101)):
             for kind in (2, 3):
                 rows.append({"route_type": kind, "rd": f"{vtep}:{tag if local else remote_rd}",
-                             "ethernet_tag": str(tag), "next_hop": vtep, "peer": peer,
+                             "ethernet_tag": str(tag), "next_hop": vtep, "peer_address": peer,
                              "mac": mac if kind == 2 else "",
                              "ip": ((f"198.18.{tag}.1" if local and learned else "")
                                     if kind == 2 else vtep),
@@ -168,7 +168,7 @@ def snapshot(learned=False):
             rows.append({"route_type": 5, "rd": f"{vtep}:50120", "prefix": prefix,
                          "ethernet_tag": "0", "esi": "00:00:00:00:00:00:00:00:00:00",
                          "gateway": "0.0.0.0", "label": 50120, "label2": 0, "tunnel_type": 8,
-                         "next_hop": vtep, "peer": peer, "mac": "", "ip": "",
+                         "next_hop": vtep, "peer_address": peer, "mac": "", "ip": "",
                          "extended_communities": [int("0002fde80000c3c8", 16),
                                                   int("030c000000000008", 16),
                                                   int("0603" + router_mac.replace(":", ""), 16)]})
@@ -279,7 +279,7 @@ class BundleIrbOracleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             oracle.kernel_fdb(good["fdb.txt"], alternate)
         for row in good["routes.json"]:
-            if row["route_type"] == 5 and row["peer"] == "10.0.119.2":
+            if row["route_type"] == 5 and row["peer_address"] == "10.0.119.2":
                 row["extended_communities"][2] = int("0603021122334455", 16)
         good["kernel-neighbors.json"][0]["lladdr"] = alternate
         good["fdb.txt"] = good["fdb.txt"].replace(REMOTE_MAC, alternate)
@@ -393,7 +393,7 @@ class BundleIrbOracleTests(unittest.TestCase):
         changes = {
             "daemon": (("rd", "10.0.119.1:20"), ("ethernet_tag", "20"),
                        ("mac", "02:aa:bb:01:19:ff"), ("label", 10020), ("label2", 50120),
-                       ("esi", "00:01:02:03:04:05:06:07:08:09"), ("peer", "10.0.119.2"),
+                       ("esi", "00:01:02:03:04:05:06:07:08:09"), ("peer_address", "10.0.119.2"),
                        ("next_hop", "192.0.2.2"), ("tunnel_type", 1),
                        ("extended_communities", [842122827661413, 219550481834311688]),
                        ("extended_communities", [842122827661412])),
@@ -662,7 +662,7 @@ class BundleIrbOracleTests(unittest.TestCase):
         good = snapshot()["routes.json"]
         changes = (("ethernet_tag", "10"), ("esi", "00:01:02:03:04:05:06:07:08:09"),
                    ("gateway", "198.18.10.2"), ("label", 10010), ("label2", 50120),
-                   ("tunnel_type", 10), ("next_hop", "192.0.2.99"), ("peer", "192.0.2.99"),
+                   ("tunnel_type", 10), ("next_hop", "192.0.2.99"), ("peer_address", "192.0.2.99"),
                    ("rd", "65000:100"), ("prefix", "198.19.122.0/24"))
         for index, row in enumerate(good):
             if row["route_type"] != 5:

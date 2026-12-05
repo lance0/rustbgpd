@@ -2292,7 +2292,7 @@
       "id": 33,
       "type": "timeseries",
       "title": "RPKI VRPs by address family",
-      "description": "bgp_rpki_vrp_count: validated ROA payloads currently loaded from the RTR cache.",
+      "description": "bgp_rpki_vrps: validated ROA payloads currently loaded from the RTR cache.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2332,7 +2332,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "bgp_rpki_vrp_count{instance=~\"$instance\"}",
+          "expr": "bgp_rpki_vrps{instance=~\"$instance\"}",
           "legendFormat": "{{afi}}",
           "refId": "A"
         }

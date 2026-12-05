@@ -913,7 +913,7 @@ async fn evpn_peer_pages_forward_raw_rd_and_mac_esi_vni_without_changing_json() 
         assert!(output.status.success(), "{output:?}");
         let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_page(&value, view, peer);
-        assert_eq!(value["routes"][0]["peer"], "192.0.2.1");
+        assert_eq!(value["routes"][0]["peer_address"], "192.0.2.1");
         let request = if view == "received" {
             server
                 .state

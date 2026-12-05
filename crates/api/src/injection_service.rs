@@ -255,7 +255,8 @@ fn parse_window(window: Option<proto::MutationWindow>) -> Result<MutationWindowI
 
 /// A required, nonzero admission revision (ADR-0144 §3).
 fn parse_revision(revision: u64) -> Result<NonZeroU64, Status> {
-    NonZeroU64::new(revision).ok_or_else(|| Status::invalid_argument("revision must be nonzero"))
+    NonZeroU64::new(revision)
+        .ok_or_else(|| Status::invalid_argument("admission_revision must be nonzero"))
 }
 
 /// The status of a refused lease-table operation.
@@ -1486,7 +1487,7 @@ impl proto::injection_service_server::InjectionService for InjectionService {
         let (owner, lease_seconds) = parse_lease(req.lease.clone())?;
         let fence = GuardedFence {
             window: parse_window(req.window)?,
-            revision: parse_revision(req.revision)?,
+            revision: parse_revision(req.admission_revision)?,
         };
         set_request_summary(
             &request,
@@ -1544,7 +1545,7 @@ impl proto::injection_service_server::InjectionService for InjectionService {
         }
         let req = request.get_ref();
         validate_owner(&req.owner).map_err(Status::invalid_argument)?;
-        let revision = parse_revision(req.revision)?;
+        let revision = parse_revision(req.admission_revision)?;
         set_request_summary(
             &request,
             guarded_summary(&req.owner, None, Some(revision), None),
@@ -7690,7 +7691,7 @@ mod tests {
                         lease_seconds: 60,
                     }),
                     window,
-                    revision,
+                    admission_revision: revision,
                 }))
                 .await
                 .map(Response::into_inner)
@@ -7708,7 +7709,7 @@ mod tests {
                     afi_safi: proto::AddressFamily::Ipv4Flowspec as i32,
                     components: guarded_rule(port, 0.0).components,
                     owner: owner.into(),
-                    revision,
+                    admission_revision: revision,
                 }))
                 .await
                 .map(Response::into_inner)
@@ -7874,6 +7875,14 @@ mod tests {
         ];
         for (case, status) in &invalid {
             assert_eq!(status.code(), tonic::Code::InvalidArgument, "{case}");
+            if case.ends_with("revision 0") {
+                // Writes and reads share the field name admission_revision.
+                assert_eq!(
+                    status.message(),
+                    "admission_revision must be nonzero",
+                    "{case}"
+                );
+            }
         }
         let missing_rule = rig
             .svc
@@ -7884,7 +7893,7 @@ mod tests {
                     lease_seconds: 60,
                 }),
                 window: Some(window),
-                revision: 1,
+                admission_revision: 1,
             }))
             .await
             .unwrap_err();
@@ -8464,7 +8473,7 @@ mod tests {
                         lease_seconds: 60,
                     }),
                     window: Some(window),
-                    revision,
+                    admission_revision: revision,
                 }))
         };
         let added = add(1).await.unwrap().into_inner();
@@ -8596,7 +8605,7 @@ mod tests {
                     afi_safi: rule.afi_safi,
                     components: rule.components.clone(),
                     owner: "ctl".into(),
-                    revision,
+                    admission_revision: revision,
                 }))
         };
         let stale = delete(2).await.unwrap_err();
@@ -8703,7 +8712,7 @@ mod tests {
                         lease_seconds: 60,
                     }),
                     window: Some(window),
-                    revision: 1,
+                    admission_revision: 1,
                 })
                 .await
                 .map(|_| ())
@@ -8713,7 +8722,7 @@ mod tests {
                     afi_safi: proto::AddressFamily::Ipv4Flowspec as i32,
                     components: guarded_rule("=80", 0.0).components,
                     owner: "ctl".into(),
-                    revision: 1,
+                    admission_revision: 1,
                     ..Default::default()
                 })
                 .await

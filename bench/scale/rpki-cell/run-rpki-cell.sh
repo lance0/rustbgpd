@@ -18,7 +18,7 @@
 # Before each daemon starts, the driver waits for the RTR port to listen; the
 # cell config sets `retry_interval = 5`, because a first connect that races
 # the cache start otherwise waits the 600 s default before retrying. The
-# daemon must report bgp_rpki_vrp_count >= VRPS within VRP_TIMEOUT_SECS before
+# daemon must report bgp_rpki_vrps >= VRPS within VRP_TIMEOUT_SECS before
 # the harness sends any route, or the campaign stops with exit 1.
 #
 # Each run is one cell per arm, base first on odd runs and head first on even

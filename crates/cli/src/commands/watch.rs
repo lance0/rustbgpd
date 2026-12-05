@@ -548,7 +548,7 @@ impl Serialize for JsonEvpnRouteEntry<'_> {
         map.serialize_entry("label2", &route.label2)?;
         map.serialize_entry("mac", &route.mac)?;
         map.serialize_entry("next_hop", &route.next_hop)?;
-        map.serialize_entry("peer", &route.peer_address)?;
+        map.serialize_entry("peer_address", &route.peer_address)?;
         map.serialize_entry("prefix", &route.prefix)?;
         if let Some(view) = &route.prefix_sid {
             map.serialize_entry("prefix_sid", &output::prefix_sid_json(view))?;
@@ -1452,7 +1452,7 @@ mod tests {
             "label": route.label,
             "label2": route.label2,
             "next_hop": route.next_hop,
-            "peer": route.peer_address,
+            "peer_address": route.peer_address,
             "as_path": route.as_path,
             "communities": route.communities,
             "extended_communities": rustbgpctl::extcomm::strings(&route.extended_communities),

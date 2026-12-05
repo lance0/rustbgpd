@@ -47,7 +47,7 @@ def received_routes(raw: str) -> list[dict]:
         raise ValueError("malformed, incomplete, or wrong-source received-route page")
     for row in page["routes"]:
         if (not isinstance(row, dict) or row.get("rd") != SOURCE_RD
-                or row.get("peer") != SOURCE or row.get("route_type") != 2
+                or row.get("peer_address") != SOURCE or row.get("route_type") != 2
                 or not isinstance(row.get("mac"), str) or not isinstance(row.get("ip"), str)):
             raise ValueError("unexpected row in received-route page")
     return page["routes"]

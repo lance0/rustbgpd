@@ -118,8 +118,8 @@ snapshot "$OUT_DIR/rollback-before"
 any_ok=false
 for method_body in \
     "IssueMutationWindow|{\"owner\": \"qual\", \"windowSeconds\": 60}" \
-    "AddGuardedFlowSpec|{\"rule\": $RULE, \"lease\": {\"owner\": \"qual\", \"leaseSeconds\": 30}, \"window\": $WINDOW, \"revision\": \"1\"}" \
-    "DeleteGuardedFlowSpec|{\"afiSafi\": \"ADDRESS_FAMILY_IPV4_FLOWSPEC\", \"components\": [{\"type\": 1, \"prefix\": \"203.0.113.20/32\"}], \"owner\": \"qual\", \"revision\": \"1\"}" \
+    "AddGuardedFlowSpec|{\"rule\": $RULE, \"lease\": {\"owner\": \"qual\", \"leaseSeconds\": 30}, \"window\": $WINDOW, \"admissionRevision\": \"1\"}" \
+    "DeleteGuardedFlowSpec|{\"afiSafi\": \"ADDRESS_FAMILY_IPV4_FLOWSPEC\", \"components\": [{\"type\": 1, \"prefix\": \"203.0.113.20/32\"}], \"owner\": \"qual\", \"admissionRevision\": \"1\"}" \
     "RenewGuardedLease|{\"owner\": \"qual\", \"generation\": {\"incarnation\": \"1\", \"sequence\": \"1\"}, \"leaseSeconds\": 30, \"window\": $WINDOW}"; do
     method=${method_body%%|*}
     body=${method_body#*|}

@@ -10,7 +10,9 @@ exit with code `64` (`EX_USAGE`) before connecting, so they never collide with a
 detailed code such as `2` for "changes present". Argument validation after parsing, such as
 an out-of-range `top --interval` or an empty policy-chain list, keeps exit code
 `1`, as do connection and execution failures and a declined confirmation
-prompt. Commands with detailed exit codes document them in `--help`; those codes
+prompt. The diff commands, `rbgp diff ...` and `rbgp config diff`, follow
+`diff`(1) instead: 0 no differences, 1 differences, 2 any of those errors.
+Commands with detailed exit codes document them in `--help`; those codes
 apply after parsing.
 
 `rbgp shutdown`, a global policy-chain change, and an all-peers `rbgp gshut`
@@ -148,7 +150,7 @@ continuously poll the RIB.
 ### Config Transactions
 
 ```bash
-rbgp config diff config.toml
+rbgp config diff config.toml   # exits 0 no changes / 1 changes / 2 error, like diff(1)
 # The runtime snapshot token printed by plan is opaque — capture it and pass
 # it back verbatim:
 RUNTIME_SNAPSHOT_TOKEN="$(rbgp --json config plan config.toml \
@@ -733,9 +735,9 @@ an exact RD type to be selected when its display text is ambiguous.
 
 Received rows are accepted post-policy Adj-RIB-In; absence does not prove the
 peer never sent a route. Advertised rows are committed Adj-RIB-Out for the
-destination neighbor; each row's `peer` remains its source. Older daemons
-report that the new views are unsupported. Plain `rbgp evpn` retains its
-existing best-route listing.
+destination neighbor; each row's `peer_address` remains its source. Older
+daemons report that the new views are unsupported. Plain `rbgp evpn` retains
+its existing best-route listing.
 
 Best, received, advertised, and exact-explain JSON route rows include
 `communities` as strings (`65000:100`, `NO_EXPORT`) and `extended_communities`

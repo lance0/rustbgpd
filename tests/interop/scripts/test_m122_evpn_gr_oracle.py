@@ -123,7 +123,7 @@ def collision_rows(closer=oracle.SOURCE, coalesced=False):
 def rr_fixture():
     rows = []
     for t in range(1, 6):
-        row = {"route_type": t, "rd": f"65001:{t}1", "peer": oracle.SOURCE, "next_hop": oracle.SOURCE,
+        row = {"route_type": t, "rd": f"65001:{t}1", "peer_address": oracle.SOURCE, "next_hop": oracle.SOURCE,
                "tunnel_type": 8, "extended_communities": [oracle.RT, oracle.VXLAN], "communities": [],
                "ethernet_tag": "0", "esi": ":".join(f"{b:02x}" for b in oracle.esi(1)), "label": oracle.LABEL,
                "mac": "02:00:00:00:12:01", "ip": "192.0.2.1" if t == 2 else oracle.SOURCE,
@@ -708,11 +708,24 @@ class OracleTests(unittest.TestCase):
     def test_rr_exact_fields_reject_wrong_key_vni_rt_and_next_hop(self):
         original = rr_fixture()
         oracle.check_rr(original, [1])
-        for field, value in (("rd", "65001:12"), ("label", 999), ("extended_communities", [oracle.RT]), ("next_hop", "10.0.122.99")):
+        for field, value in (("rd", "65001:12"), ("label", 999), ("extended_communities", [oracle.RT]), ("next_hop", "10.0.122.99"),
+                             ("peer_address", "10.0.122.99")):
             rows = copy.deepcopy(original)
             rows[0][field] = value
             with self.assertRaises(ValueError):
                 oracle.check_rr(rows, [1])
+
+    def test_rr_reads_either_peer_key(self):
+        # Receipts captured before the rename call the source column peer.
+        rows = rr_fixture()
+        for row in rows:
+            row["peer"] = row.pop("peer_address")
+        oracle.check_rr(rows, [1])
+        rows[0]["peer"] = "10.0.122.99"
+        with self.assertRaises(ValueError):
+            oracle.check_rr(rows, [1])
+        rows[0]["peer_address"] = oracle.SOURCE
+        oracle.check_rr(rows, [1])
 
     def test_rr_reads_rbgp_extended_community_strings(self):
         # rbgp prints extended communities as strings; older receipts hold integers.

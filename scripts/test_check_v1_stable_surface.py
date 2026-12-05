@@ -1123,5 +1123,43 @@ class RpolInventoryTests(unittest.TestCase):
         self.rejected(f"differs from the inventory at row {count}", inventory=inventory)
 
 
+
+class PreFreezeNamingTests(unittest.TestCase):
+    """Names and classifications settled before the v1 freeze stay pinned."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.inventory = checker.load_json(checker.INVENTORY_PATH)
+        proto = checker.strip_proto_comments((checker.ROOT / "proto/rustbgpd.proto").read_text())
+        cls.services = checker.parse_services(proto)
+        cls.definitions = checker.parse_proto_definitions(proto)
+
+    def rejected(self, definitions, service):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            checker.check_method_sets(self.inventory, self.services, definitions)
+        self.assertIn(f"stable protobuf message graph changed for {service}", stderr.getvalue())
+
+    def test_guarded_requests_write_the_name_reads_return(self):
+        for message in ("AddGuardedFlowSpecRequest", "DeleteGuardedFlowSpecRequest"):
+            with self.subTest(message=message):
+                self.assertIn("uint64 admission_revision = 4;", self.definitions[message])
+                definitions = dict(self.definitions)
+                definitions[message] = definitions[message].replace(
+                    "uint64 admission_revision = 4;", "uint64 revision = 4;"
+                )
+                self.rejected(definitions, "InjectionService")
+
+    def test_neighbor_interface_read_is_stable_and_configuring_it_stays_alpha(self):
+        unstable = self.inventory["grpc"]["explicitly_unstable_message_fields"]
+        self.assertNotIn("NeighborConfig.interface", unstable)
+        roots = [root["path"] for root in self.inventory["config"]["explicitly_unstable_roots"]]
+        self.assertIn("Neighbor.interface", roots)
+        definitions = dict(self.definitions)
+        definitions["NeighborConfig"] = definitions["NeighborConfig"].replace(
+            "string interface = 13;", "string interface_name = 13;"
+        )
+        self.rejected(definitions, "NeighborService")
+
 if __name__ == "__main__":
     unittest.main()

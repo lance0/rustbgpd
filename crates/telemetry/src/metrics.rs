@@ -2776,7 +2776,7 @@ impl BgpMetrics {
 
         let rpki_vrp_count = IntGaugeVec::new(
             Opts::new(
-                "bgp_rpki_vrp_count",
+                "bgp_rpki_vrps",
                 "Number of RPKI VRP entries by address family identifier (ipv4 or ipv6)",
             ),
             &["afi"],

@@ -550,7 +550,9 @@ async fn versioned_json_rejects_other_formats_before_dispatch() {
         let mut args = vec!["--json", "--json-version", "1"];
         args.extend_from_slice(command);
         let output = finish(start("unix:///nonexistent/rbgp.sock", &args)).await;
-        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        // The diff commands follow diff(1), where 1 means "differences".
+        let error = if command.contains(&"diff") { 2 } else { 1 };
+        assert_eq!(output.status.code(), Some(error), "{args:?}: {output:?}");
         assert!(output.stdout.is_empty());
         assert!(
             String::from_utf8_lossy(&output.stderr)

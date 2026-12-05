@@ -100,7 +100,7 @@ def retained(routes):
          "label": 10500, "prefix": "203.0.118.0/24"},
     ]
     for wanted in expected:
-        matches = [r for r in routes if r.get("peer") == PEER
+        matches = [r for r in routes if r.get("peer_address") == PEER
                    and all(r.get(k) == v for k, v in wanted.items())]
         if len(matches) != 1:
             raise ValueError(f"unsupported input not observed intact in the RIB: {wanted}")

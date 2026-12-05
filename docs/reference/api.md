@@ -4253,8 +4253,8 @@ their API shape only.
 | RPC | Behaviour |
 |---|---|
 | `IssueMutationWindow(owner, window_seconds)` | Issues a window living `window_seconds` (1..=120). An owner holds at most 64 live windows and the daemon 4,096; past either cap the call is `RESOURCE_EXHAUSTED` |
-| `AddGuardedFlowSpec(rule, lease, window, revision)` | A leased FlowSpec add, checked against the window when it commits. The owner's deadline becomes `max(current, min(now + lease_seconds, window expiry))`: the add caps any extension at its window but keeps a later deadline set earlier, which the new rule then shares. `revision` is a nonzero client-chosen value stored with the rule |
-| `DeleteGuardedFlowSpec(rule key, owner, revision)` | Removes the rule only at its revision: `DELETED`, or `NOT_PRESENT` for an absent rule. Needs no window |
+| `AddGuardedFlowSpec(rule, lease, window, admission_revision)` | A leased FlowSpec add, checked against the window when it commits. The owner's deadline becomes `max(current, min(now + lease_seconds, window expiry))`: the add caps any extension at its window but keeps a later deadline set earlier, which the new rule then shares. `admission_revision` is a nonzero client-chosen value stored with the rule |
+| `DeleteGuardedFlowSpec(rule key, owner, admission_revision)` | Removes the rule only at its admission revision: `DELETED`, or `NOT_PRESENT` for an absent rule. Needs no window |
 | `RenewGuardedLease(owner, generation, lease_seconds, window)` | Sets the deadline to exactly `min(now + lease_seconds, window expiry)`, which may shorten it |
 
 A guarded `rule` is an `AddFlowSpecRequest` and accepts the same component
@@ -4276,12 +4276,13 @@ owner's rules and lease in a separate namespace and reports it as
 `ListInjectionLeases`, and as the owner `ListLeasedKeys` takes. The leased
 and unleased methods cannot add, renew or delete a guarded owner's state;
 `DeleteFlowSpec` with `override_owner` remains the operator's break-glass.
-Read-back reports each guarded rule's revision in
-`FlowSpecRouteEntry.admission_revision` and `LeasedKey.admission_revision`.
+Read-back reports each guarded rule's revision under the same name it is
+written with: `FlowSpecRouteEntry.admission_revision` and
+`LeasedKey.admission_revision`.
 
 | Refusal | Status |
 |---|---|
-| Malformed owner, `window_seconds` outside 1..=120, revision 0, missing window, rule, lease or generation, `lease_seconds` outside 5..=3600 | `INVALID_ARGUMENT` |
+| Malformed owner, `window_seconds` outside 1..=120, `admission_revision` 0, missing window, rule, lease or generation, `lease_seconds` outside 5..=3600 | `INVALID_ARGUMENT` |
 | Window expired, unknown, another owner's or another process's | `FAILED_PRECONDITION`, `WINDOW_NOT_LIVE` |
 | Present rule at another revision, or at the same revision with another payload; delete of another revision | `FAILED_PRECONDITION`, `REVISION_MISMATCH` |
 | Rule held by another owner, guarded or not, or by no owner | `FAILED_PRECONDITION`, `OWNER_MISMATCH` or `KEY_UNOWNED` |
@@ -4292,7 +4293,7 @@ These refusals, and `UNIMPLEMENTED` or `PERMISSION_DENIED`, are definitive:
 the request changed nothing. Any other outcome, such as `DEADLINE_EXCEEDED`,
 `UNAVAILABLE` or a dropped connection, is unknown, because the add may have
 committed while its window was live. Resolve it by reading the rule's
-revision back, or by retrying with the same revision under a live window,
+`admission_revision` back, or by retrying with the same revision under a live window,
 which is `UNCHANGED` for an identical payload. To change a guarded rule,
 delete it at its revision and add it with a new one; never reuse a revision
 for a different admission of the same key. A daemon without these methods
@@ -4315,7 +4316,7 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
              "actions": [{"traffic_rate": {"rate": 0}}]},
     "lease": {"owner": "scrubber", "lease_seconds": 30},
     "window": {"incarnation": "<from the window>", "sequence": "<from the window>"},
-    "revision": "1"
+    "admission_revision": "1"
   }' \
   localhost:50051 rustbgpd.v1.InjectionService/AddGuardedFlowSpec
 ```

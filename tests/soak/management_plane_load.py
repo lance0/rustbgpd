@@ -151,7 +151,7 @@ def validate_evpn_view(operation: str, value: object, peer: str) -> str:
         if (
             not isinstance(row, dict)
             or row.get("route_type") not in EVPN_ROUTE_TYPES
-            or (row.get("peer") == peer) != received
+            or (row.get("peer_address") == peer) != received
         ):
             return "route"
     return "ok"

@@ -385,7 +385,7 @@ sudo -u rustbgpd /usr/bin/rs-config-render status \
 | `advisory_receipt` | `matches-current` (its `candidate_sha256` is the `current` target), `stale`, `absent`, `unreadable`; the receipt is advisory and may be absent or stale after an exit 5 |
 | `advisory_receipt_status`, `advisory_receipt_previous_generation` | the receipt's values or `none` |
 | `daemon` | `not-probed` (no `--rbgp`), `healthy`, `unhealthy`, `unreachable`, `invalid` |
-| `runtime_equals_current` | `yes` only when a healthy daemon's `config diff` exits 0; `no` only when it exits 2; `unknown` when not probed, no valid `current` exists, health is unhealthy/unreachable/invalid, comparison staging fails, or `config diff` cannot start, times out, exits 1, or returns any other status |
+| `runtime_equals_current` | `yes` only when a healthy daemon's `config diff` exits 0; `no` only when it exits 1 (changes present); `unknown` when not probed, no valid `current` exists, health is unhealthy/unreachable/invalid, comparison staging fails, or `config diff` cannot start, times out, exits 2 (error), or returns any other status |
 
 Exit 0 whenever the state could be read — manual recovery is a report, not an
 error — and 1 only when the state directory is unreadable. `status` takes no

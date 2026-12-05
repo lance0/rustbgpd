@@ -292,7 +292,7 @@ def main():
         assert not b_rows, 'baseline must have no locally learned or peer-sync CE row'
     else:
         verify_peer_rows(b_rows)
-    assert not any(row.get('mac')==MAC and row.get('peer')=='0.0.0.0' for row in state['b']['routes']), 'B must not originate a locally learned CE route'
+    assert not any(row.get('mac')==MAC and row.get('peer_address')=='0.0.0.0' for row in state['b']['routes']), 'B must not originate a locally learned CE route'
     remote_row=next(row for row in state['r']['fdb'] if row.get('mac')==MAC and row.get('nhid'))
     group=next(row for row in state['r']['nexthops'] if row['id']==remote_row['nhid'])
     ids={row['id'] for row in group['group']}
@@ -317,7 +317,7 @@ def main():
         verify_peer_rows([row for row in final['b']['fdb'] if row.get('mac')==MAC])
     assert final['b']['segments']['segments'][0]['members'][0]['df_role']=='nondf'
     assert any(row.get('ifname')=='es0' and row.get('flood') is False for row in final['b']['ports'])
-    assert not any(row.get('mac')==MAC and row.get('peer')=='0.0.0.0' for row in final['b']['routes']), 'peer-sync row must not become a locally originated MAC'
+    assert not any(row.get('mac')==MAC and row.get('peer_address')=='0.0.0.0' for row in final['b']['routes']), 'peer-sync row must not become a locally originated MAC'
     (OUT/'result.json').write_text(json.dumps({'expectation':expected,'flows':len(b_seeds),'frames_per_flow':10,'decapsulated':sent,'CE_delivered':delivered,'loss_percent':100*(sent-delivered)/sent,'flow_seeds':b_seeds,'control_flows':len(a_seeds),'control_decapsulated':len(a_seeds)*10,'control_delivered':len(control['df-ce-cea'])},indent=2)+'\n')
     print((OUT/'result.json').read_text())
 

@@ -1,9 +1,12 @@
-"""Read extended communities from rbgp JSON output.
+"""Read rbgp JSON fields whose spelling changed, from live output or old receipts.
 
-rbgp prints each one as a string: OV_VALID/OV_NOT_FOUND/OV_INVALID, the
-RT:/RO: short form a policy set encodes, or 0x and the 8 wire octets in hex
+rbgp prints each extended community as a string: OV_VALID/OV_NOT_FOUND/OV_INVALID,
+the RT:/RO: short form a policy set encodes, or 0x and the 8 wire octets in hex
 (crates/cli/README.md, "Extended communities in JSON"). Receipts captured
 before that change hold raw integers, so both forms are accepted.
+
+EVPN route rows name their source `peer_address`; receipts captured before
+that rename call it `peer`, so `peer_address` accepts both.
 """
 
 import ipaddress
@@ -45,6 +48,11 @@ def values(communities):
     return [value(community) for community in communities]
 
 
+def peer_address(row):
+    """The source address of one rbgp EVPN route row, under either key."""
+    return row["peer_address"] if "peer_address" in row else row.get("peer")
+
+
 if __name__ == "__main__":
     # The same vectors as the Rust formatter's round-trip test.
     for text, raw in [
@@ -65,4 +73,7 @@ if __name__ == "__main__":
         except ValueError:
             continue
         raise AssertionError(f"{text} decoded")
+    assert peer_address({"peer_address": "192.0.2.1", "peer": "x"}) == "192.0.2.1"
+    assert peer_address({"peer": "192.0.2.1"}) == "192.0.2.1"
+    assert peer_address({}) is None
     print("ok")
