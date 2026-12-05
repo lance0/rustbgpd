@@ -10066,54 +10066,43 @@ remote_asn = 65004
     );
 }
 
+/// The executor runs every add before any delete, so a delete that fails
+/// always follows the add: the add's session started, the rollback removes
+/// it again, and the error is marked as fully compensated.
 #[tokio::test]
-async fn static_neighbor_mid_batch_add_failure_rolls_back_prior_add_and_snapshot() {
-    let previous_toml = base_toml("");
-    let candidate_toml = base_toml(
+async fn static_neighbor_failure_after_an_add_rolls_back_the_add_and_snapshot() {
+    let previous_toml = base_toml(
         r#"
-[[neighbors]]
-address = "10.0.0.3"
-remote_asn = 65003
-
 [[neighbors]]
 address = "10.0.0.4"
 remote_asn = 65004
 "#,
     );
+    let candidate_toml = base_toml(
+        r#"
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65003
+"#,
+    );
+    let sections = vec![
+        "[[neighbors]] add".to_string(),
+        "[[neighbors]] delete".to_string(),
+    ];
     let snapshot_toml = Arc::new(Mutex::new(previous_toml.clone()));
     let internal_tx = spawn_typed_transaction_manager(
         snapshot_toml.clone(),
         plan(
             RuntimeConfigTransactionStatus::Committable,
-            vec!["[[neighbors]] add".to_string()],
+            sections.clone(),
         ),
     );
-    let peers = Arc::new(Mutex::new(vec![peer_config_from_toml(
-        &candidate_toml,
-        "10.0.0.4",
-    )]));
+    // 10.0.0.4 is missing from the runtime, so its delete fails.
+    let peers = Arc::new(Mutex::new(Vec::new()));
     let (peer_tx, peer_rx) = mpsc::channel(8);
-    // `diff_neighbors` walks a HashMap, so either add can run first; record
-    // the order the executor used.
-    let (proxy_tx, mut proxy_rx) = mpsc::channel::<PeerManagerCommand>(8);
-    let adds = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let add_log = adds.clone();
-    tokio::spawn(async move {
-        while let Some(command) = proxy_rx.recv().await {
-            if let PeerManagerCommand::AddPeer { config, .. } = &command {
-                add_log.lock().unwrap().push(config.address.to_string());
-            }
-            if peer_tx.send(command).await.is_err() {
-                break;
-            }
-        }
-    });
     tokio::spawn(fake_snapshot_peer_manager(
         peer_rx,
-        plan(
-            RuntimeConfigTransactionStatus::Committable,
-            vec!["[[neighbors]] add".to_string()],
-        ),
+        plan(RuntimeConfigTransactionStatus::Committable, sections),
         snapshot_toml.clone(),
         peers.clone(),
     ));
@@ -10127,7 +10116,7 @@ remote_asn = 65004
     ));
 
     let err = apply_config_transaction_with_internal(
-        deps(None, proxy_tx, Some(config_tx), Vec::new()),
+        deps(None, peer_tx, Some(config_tx), Vec::new()),
         proto::ApplyConfigTransactionRequest {
             candidate_toml,
             expected_runtime_snapshot_token: "kv1:old:1".to_string(),
@@ -10141,31 +10130,18 @@ remote_asn = 65004
     .await
     .unwrap_err();
 
-    // When 10.0.0.3 was added (its session started) before 10.0.0.4 failed,
-    // the rollback deleted it again and the error is marked; when 10.0.0.4
-    // failed first, nothing changed and the error stays bare.
-    let adds = adds.lock().unwrap().clone();
-    let inner = if adds.first().map(String::as_str) == Some("10.0.0.3") {
-        compensated(&err)
-    } else {
-        assert_eq!(adds, ["10.0.0.4"]);
-        assert!(
-            !matches!(err, ConfigTransactionApplyError::FullyCompensated(_)),
-            "{err:?}"
-        );
-        &err
-    };
     assert!(
-        matches!(inner, ConfigTransactionApplyError::FailedPrecondition(message)
-            if message.contains("10.0.0.4") && message.contains("already exists")),
+        matches!(compensated(&err), ConfigTransactionApplyError::FailedPrecondition(message)
+            if message.contains("10.0.0.4") && message.contains("not found")),
         "{err:?}"
     );
     assert_snapshot_matches_config(&snapshot_toml.lock().await, &previous_toml);
-    let peers = peers.lock().await;
-    assert_eq!(peers.len(), 1);
-    assert_eq!(peers[0].address.to_string(), "10.0.0.4");
-    // The candidate was staged before the batch began; the mid-batch
-    // failure must discard that stage along with the prior add.
+    assert!(
+        peers.lock().await.is_empty(),
+        "the rollback must delete the added 10.0.0.3 again"
+    );
+    // The candidate was staged before the batch began; the failure must
+    // discard that stage along with the add.
     bridge.await.unwrap();
     assert_eq!(
         *observed.lock().await,

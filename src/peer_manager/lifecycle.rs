@@ -912,12 +912,7 @@ impl PeerManager {
         let enabled = config
             .restore_admin_enabled
             .unwrap_or(config.admin_down.is_none());
-        let peer = PeerKey::new(config.address, config.interface.clone());
-        let graceful_shutdown = config.restore_graceful_shutdown;
-        // Boxed so the peer key held for the replay below does not grow
-        // every caller's future past the large-future limit.
-        Box::pin(self.add_peer_impl(config, sync_config_snapshot, enabled, true)).await?;
-        self.apply_reconfigured_peer_state(peer, graceful_shutdown)
+        self.add_peer_impl(config, sync_config_snapshot, enabled, true)
             .await
     }
 
@@ -1245,6 +1240,9 @@ impl PeerManager {
         }
         self.admit_deferred_rib_updates_for(&peer_key).await;
         let session_id = self.allocate_session_id();
+        // A replayed rollback prior starts with the graceful-shutdown intent
+        // it was captured with; a new peer starts without it.
+        let advertise_graceful_shutdown = config.restore_graceful_shutdown;
         #[cfg(test)]
         if let Some(observations) = &mut self.dataset_generations_at_peer_construction {
             for handle in self.current_config.policy.dataset_bindings.handles() {
@@ -1270,7 +1268,7 @@ impl PeerManager {
                 self.bmp_tx.clone()
             },
             self.validation_rx.clone(),
-            false,
+            advertise_graceful_shutdown,
             SessionIdentity::primary(session_id),
             self.tcp_ao_generation,
             self.fleet_ingest.clone(),
@@ -1363,7 +1361,7 @@ impl PeerManager {
                     accepted_dynamic_range: None,
                     pending_refresh: false,
                     pending_export_apply: false,
-                    advertise_graceful_shutdown: false,
+                    advertise_graceful_shutdown,
                 },
             ),
         );
@@ -1508,8 +1506,8 @@ impl PeerManager {
     }
 
     /// Delete `peer` ahead of its re-add. A purge reset whose primary was not
-    /// admitted fails with the peer, its config and its primary session kept,
-    /// but it retires the pending inbound session it may already have purged;
+    /// admitted fails with the peer, its config and its primary session kept;
+    /// when that purge took and closed the peer's pending inbound session,
     /// that session's peer saw the teardown, so the failure is compensated.
     async fn delete_peer_for_reconfigure(
         &mut self,
@@ -1518,27 +1516,28 @@ impl PeerManager {
         stop: Option<FinalStop>,
         effect: &mut ReconfigurePeerFailureEffect,
     ) -> Result<PeerManagerNeighborConfig, PeerLifecycleError> {
-        let pending_inbound = |manager: &Self| {
-            manager
-                .peers
-                .get(&peer)
-                .map(|managed| managed.pending_inbound.is_some())
-        };
-        let had_pending_inbound = pending_inbound(self) == Some(true);
-        let result = self
-            .delete_peer_checked(
-                peer.clone(),
+        let prepared = self
+            .prepare_delete(
+                peer,
                 false,
                 config.tcp_ao.as_ref(),
-                false,
                 Some(&config.discard_path_attributes),
-                stop,
             )
-            .await;
-        if result.is_err() && had_pending_inbound && pending_inbound(self) == Some(false) {
-            *effect = ReconfigurePeerFailureEffect::FullyCompensated;
+            .await?;
+        if prepared.purge_reset
+            && let Err((error, closed_candidate)) = self.purge_one_for_delete(&prepared.peer).await
+        {
+            if closed_candidate {
+                *effect = ReconfigurePeerFailureEffect::FullyCompensated;
+            }
+            return Err(error);
         }
-        result
+        let detached = self.detach_prepared(prepared, false, stop)?;
+        Ok(self
+            .delete_detached_peers(vec![detached])
+            .await
+            .pop()
+            .expect("one detached peer settles one delete"))
     }
 
     async fn reconfigure_peer_classified(
@@ -2470,17 +2469,32 @@ impl PeerManager {
             )
             .await?;
         if prepared.purge_reset {
-            let PurgeOutcome {
-                mut results,
-                retiring,
-            } = self
-                .purge_reset_for_delete(std::slice::from_ref(&prepared.peer))
-                .await;
-            // No other peer was purged, so nothing else is mid-reconfiguration.
-            self.retire_purged_candidates(retiring).await;
-            results.pop().expect("one purge per prepared peer")?;
+            self.purge_one_for_delete(&prepared.peer)
+                .await
+                .map_err(|(error, _)| error)?;
         }
         self.detach_prepared(prepared, reap_metric_series, stop)
+    }
+
+    /// Purge-reset one prepared peer. A failure also says whether the purge
+    /// took and closed the peer's pending inbound session.
+    async fn purge_one_for_delete(
+        &mut self,
+        peer: &PeerKey,
+    ) -> Result<(), (PeerLifecycleError, bool)> {
+        let PurgeOutcome {
+            mut results,
+            retiring,
+        } = self
+            .purge_reset_for_delete(std::slice::from_ref(peer))
+            .await;
+        let closed_candidate = retiring.iter().any(|candidate| candidate.pending.is_some());
+        // No other peer was purged, so nothing else is mid-reconfiguration.
+        self.retire_purged_candidates(retiring).await;
+        results
+            .pop()
+            .expect("one purge per prepared peer")
+            .map_err(|error| (error, closed_candidate))
     }
 
     /// Validate a delete and build its next snapshot, with no effect on the
@@ -2646,13 +2660,18 @@ impl PeerManager {
                         .peers
                         .get_mut(peer)
                         .and_then(|managed| managed.pending_inbound.take());
+                    let closed = if pending.is_some() {
+                        "; its pending inbound session was closed"
+                    } else {
+                        ""
+                    };
                     retiring.push(PurgedCandidate {
                         peer: peer.clone(),
                         primary_session_id,
                         pending,
                     });
                     Err(PeerLifecycleError::Internal(format!(
-                        "failed to purge-reset primary session for {peer}: {error}"
+                        "failed to purge-reset primary session for {peer}: {error}{closed}"
                     )))
                 }
             });

@@ -804,9 +804,48 @@ async fn a_failed_purge_that_retired_a_candidate_is_fully_compensated() {
 
     assert!(
         matches!(&error, PeerReconfigureError::FullyCompensated(error)
-            if error.to_string().contains("failed to purge-reset primary session")),
+            if error.to_string().contains("failed to purge-reset primary session")
+                && error.to_string().contains("pending inbound session was closed")),
         "{error:?}"
     );
     let managed = &mgr.peers[&key(addr)];
     assert!(managed.pending_inbound.is_none());
+}
+
+/// A candidate that already ended on its own (its `BackToIdle` was queued
+/// before the reconfigure) is gone before the purge runs. The purge then
+/// fails on the wedged primary without touching any candidate, so the
+/// failure has no effect to compensate.
+#[tokio::test(start_paused = true)]
+async fn a_failed_purge_after_the_candidate_closed_on_its_own_has_no_effect() {
+    use rustbgpd_api::peer_types::PeerReconfigureError;
+    let mut mgr = test_peer_manager();
+    let addr = IpAddr::V4(Ipv4Addr::new(127, 0, 4, 4));
+    insert_test_managed_peer(&mut mgr, addr, wedged_session(), false);
+    attach_test_pending_inbound(
+        &mut mgr,
+        addr,
+        promotable_candidate(Arc::new(CandidateCounters::default())),
+        104,
+    );
+    mgr.session_notify_tx
+        .send(SessionNotification::BackToIdle {
+            session_id: 104,
+            role: rustbgpd_transport::SessionRole::InboundCandidate,
+            peer_addr: addr,
+        })
+        .unwrap();
+    let mut config = make_config(addr, 65002);
+    config.discard_path_attributes = std::sync::Arc::from([16_u8]);
+
+    let Err(error) = mgr.reconfigure_peer_runtime(config).await else {
+        panic!("a wedged primary must fail the purge reset");
+    };
+
+    assert!(mgr.peers[&key(addr)].pending_inbound.is_none());
+    assert!(
+        matches!(&error, PeerReconfigureError::NoEffect(error)
+            if !error.to_string().contains("pending inbound session")),
+        "{error:?}"
+    );
 }
