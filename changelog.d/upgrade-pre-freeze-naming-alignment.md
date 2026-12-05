@@ -7,7 +7,7 @@
     [alert rules](../examples/prometheus/rustbgpd-alerts.yml) and
     [Grafana dashboard](../docs/grafana/rustbgpd-overview.json) already use
     the new name. A newer `rbgp doctor` or `rbgp top` reads only the new
-    name.
+    name, so against an older daemon it shows no VRP count.
   - EVPN route-row JSON key `peer` → `peer_address` in `rbgp evpn`,
     `rbgp evpn received`, `rbgp evpn advertised` (`evpn-peer-page-v1`),
     `rbgp evpn explain` and the `route` and `previous_route` objects of EVPN
@@ -15,8 +15,9 @@
   - gRPC `AddGuardedFlowSpecRequest.revision` and
     `DeleteGuardedFlowSpecRequest.revision` → `admission_revision`
     (ProtoJSON `admissionRevision`). The field number stays 4, so a binary
-    client built against the old schema keeps working; regenerated code and
-    JSON clients such as grpcurl use the new name.
+    client built against the old schema keeps working. ProtoJSON and grpcurl
+    clients must send `admission_revision` (or `admissionRevision`); a JSON
+    request that still names `revision` fails with an unknown-field error.
   - `rbgp config diff <candidate>` exit codes: changes present 2 → 1, and
     any error 1 → 2. `config diff --history N` exits 1 for a committable
     preview (was 2) and 2 for an error (was 1); 3 still means rejected.
