@@ -5,6 +5,12 @@
 # of a dev image built from this checkout; the driver checks its source ID.
 # Driven by scripts/test-rr-vjunos-bmp-trial.sh, which deploys and destroys it.
 #
+# vJunos-router needs nested KVM. On AMD hosts, the 25.4R1 image's
+# /home/pfe/junos/start-junos.sh counts only the Intel vmx CPU flag and powers
+# the VM off ("Nested VMX feature is not enabled"). Before building the
+# vrnetlab image there, change that script's CPU_FLAG line to also count svm,
+# for example with virt-edit.
+#
 # Every BGP session and both BMP streams use the 10.97.0.0/24 data bridge, so
 # vJunos runs BGP on ge-0/0/0 (containerlab eth1), not on fxp0 management.
 # Both RRs see the same originator and observer addresses.
