@@ -25,6 +25,13 @@ image is not redistributed, and the VM needs KVM.
   tie decided by the lower BGP identifier. Each snapshot must hold exactly the
   expected winner of every prefix, with the original NEXT_HOP and the
   winner's ORIGINATOR_ID.
+- Both originators reject every route from the reflectors on import. GoBGP
+  prefers its own route over a reflected one with equal LOCAL_PREF, but it
+  takes a reflected path with higher LOCAL_PREF and withdraws its own, which
+  would leave the reflectors only one candidate. Before each comparison, the
+  driver checks that every announcement of both originators, with its
+  AS_PATH, MED and LOCAL_PREF, is in each reflector's input: the originators'
+  Adj-RIB-Out toward vJunos and rustbgpd's Adj-RIB-In (`rbgp rib received`).
 
 ## Modes
 
@@ -90,8 +97,8 @@ it). It waits up to 20 minutes for the vJunos BMP Initiation, which shows that
 Junos booted, loaded its configuration and reached the data bridge.
 `driver.exit` records the trial and `cleanup.exit` the teardown. The evidence
 directory holds versions, configurations, daemon logs, the vJunos console,
-raw BMP JSONL, reconstructed BMP streams, snapshots, observer views, and each
-comparison with its exit status.
+raw BMP JSONL, reconstructed BMP streams, snapshots, observer views, the
+candidate checks, and each comparison with its exit status.
 
 Static checks:
 

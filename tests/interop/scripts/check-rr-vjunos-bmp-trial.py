@@ -110,6 +110,43 @@ def observer(data, family, cluster):
     return {"family": family, "prefixes": len(data), "cluster_list": [cluster]}
 
 
+def candidates(originator, *paths):
+    """One originator's paths as a reflector receives them: every announcement,
+    once, with its modeled AS_PATH, MED and LOCAL_PREF.
+
+    Accepts the originator's GoBGP Adj-RIB-Out toward a reflector (a prefix-keyed
+    object) or rustbgpd's `rbgp rib received` JSON (a route list). Run against
+    both originators, it shows both candidates of every contested prefix are in
+    the reflector's input when the snapshots are taken.
+    """
+    originator = int(originator)
+    expected = {prefix: attrs for _, prefix, k, attrs, _ in announcements() if k == originator}
+    seen = {}
+    for path in paths:
+        data = json.loads(Path(path).read_text())
+        if isinstance(data, dict) and "routes" in data:
+            data = data["routes"]
+        if isinstance(data, dict):  # GoBGP: {prefix: [path, ...]}
+            for prefix, rows in data.items():
+                for row in rows:
+                    attrs = {attr["type"]: attr for attr in row["attrs"]}
+                    as_path = [asn for segment in attrs.get(2, {}).get("as_paths", []) for asn in segment["asns"]]
+                    seen.setdefault(prefix, []).append(
+                        (as_path, attrs.get(4, {}).get("metric"), attrs.get(5, {}).get("value")))
+        else:  # rbgp: [{prefix, peer_address, as_path, med, local_pref_attr}, ...]
+            for row in data:
+                require(row["peer_address"] == ORIGINATORS[originator][0], f"{row['prefix']}: received from another peer")
+                seen.setdefault(row["prefix"], []).append((row["as_path"], row["med"], row.get("local_pref_attr")))
+    require(sorted(seen) == sorted(expected),
+            f"originator {originator}: {len(set(expected) - set(seen))} missing, {len(set(seen) - set(expected))} unexpected")
+    for prefix, rows in seen.items():
+        attrs = expected[prefix]
+        require(rows == [(attrs["as_path"], attrs["med"], attrs["local_pref"])],
+                f"{prefix}: candidate differs from the announcement: {rows}")
+    contested = sum(1 for _, prefix, k, _, _ in announcements() if k != originator and prefix in seen)
+    return {"originator": originator, "routes": len(seen), "contested": contested}
+
+
 def snapshot(path, peer, cluster):
     """A complete snapshot whose every route is the expected winner, reflected."""
     rows = [json.loads(line) for line in Path(path).read_text().splitlines()]
@@ -198,6 +235,34 @@ def self_test():
         else:
             raise AssertionError("short or duplicate observer inventory passed")
 
+    with tempfile.TemporaryDirectory(prefix="rr-vjunos-candidates-") as directory:
+        gobgp, rbgp = Path(directory) / "adj-out.json", Path(directory) / "received.json"
+        mine = [(prefix, attrs) for _, prefix, k, attrs, _ in model if k == 1]
+
+        def gobgp_path(attrs):
+            return [{"attrs": [{"type": 2, "as_paths": [{"asns": attrs["as_path"]}]},
+                               {"type": 4, "metric": attrs["med"]}, {"type": 5, "value": attrs["local_pref"]}]}]
+        adj_out = {prefix: gobgp_path(attrs) for prefix, attrs in mine}
+        received = [{"prefix": prefix, "peer_address": "10.97.0.20", "as_path": attrs["as_path"],
+                     "med": attrs["med"], "local_pref_attr": attrs["local_pref"]} for prefix, attrs in mine]
+        gobgp.write_text(json.dumps(adj_out))
+        rbgp.write_text(json.dumps(received))
+        require(candidates(1, gobgp) == candidates(1, rbgp) == {"originator": 1, "routes": len(mine), "contested": 75},
+                "candidate inventory miscounted")
+        withdrawn = dict(adj_out)
+        del withdrawn[V4[0]]  # contested; its loser withdrew under the old lab
+        lower = dict(adj_out, **{V4[16]: gobgp_path(dict(mine[0][1], local_pref=200))})
+        other_peer = [dict(received[0], peer_address="10.97.0.21")] + received[1:]
+        for broken in [withdrawn, lower, dict(adj_out, **{V4[0]: adj_out[V4[0]] * 2}), other_peer]:
+            target = rbgp if isinstance(broken, list) else gobgp
+            target.write_text(json.dumps(broken))
+            try:
+                candidates(1, target)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("withdrawn, changed, duplicate or foreign candidate passed")
+
     def route(prefix, winner, cluster=INCUMBENT_CLUSTER):
         v4, v6, identity = ORIGINATORS[winner]
         return {"record": "route", "peer": "10.97.0.30", "peer_asn": 65001, "prefix": prefix,
@@ -264,6 +329,8 @@ if __name__ == "__main__":
             sys.exit(0)
         if command == "observer":
             result = observer(json.loads(Path(args[0]).read_text()), *args[1:])
+        elif command == "candidates":
+            result = candidates(*args)
         elif command == "snapshot":
             result = snapshot(*args)
         elif command == "report":
@@ -273,7 +340,7 @@ if __name__ == "__main__":
         elif command == "--self-test":
             result = self_test()
         else:
-            raise ValueError("expected routes, observer, snapshot, report, initiation or --self-test")
+            raise ValueError("expected routes, observer, candidates, snapshot, report, initiation or --self-test")
         print(json.dumps(result, indent=2))
     except (ValueError, KeyError, IndexError, TypeError, OSError, StopIteration) as error:
         sys.exit(f"FAIL: {error}")

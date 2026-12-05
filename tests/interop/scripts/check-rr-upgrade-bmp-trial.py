@@ -77,8 +77,11 @@ def count_opens(raw):
     """BGP OPENs in a Peer Up body after the local address and ports."""
     offset, opens = 6 + M81.PER_PEER_LEN + 20, 0
     while offset + 19 <= len(raw) and raw[offset:offset + 16] == b"\xff" * 16:
+        length = M81.u16(raw, offset + 16)
+        if length < 19 or offset + length > len(raw):
+            raise ValueError(f"Peer Up BGP message length {length} at offset {offset} is malformed")
         opens += raw[offset + 18] == 1
-        offset += M81.u16(raw, offset + 16)
+        offset += length
     return opens
 
 
@@ -263,6 +266,15 @@ def self_test():
         require(eor_family(announce[48:]) is None, "announcement read as End-of-RIB")
         one_open = bmp(M81.PEER_UP, bytes(header[:1]) + b"\0" + bytes(header[2:]) + bytes(20) + opens[:29] + bgp(4, b""))
         require(count_opens(one_open) == 1, "Peer Up KEEPALIVE counted as an OPEN")
+        for length in (0, 18, 200):
+            bad = bytearray(one_open)
+            bad[6 + M81.PER_PEER_LEN + 20 + 16:6 + M81.PER_PEER_LEN + 20 + 18] = length.to_bytes(2, "big")
+            try:
+                count_opens(bytes(bad))
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"Peer Up BGP length {length} passed")
         wrong_view = json.loads(json.dumps(rows))
         raw = bytes.fromhex(wrong_view[2]["hex"])
         wrong_view[2]["hex"] = (raw[:7] + b"\x40" + raw[8:]).hex()

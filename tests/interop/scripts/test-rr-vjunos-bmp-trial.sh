@@ -85,11 +85,14 @@ deploy_status=0
 containerlab deploy -t "$TOPO_FILE" > "$ARTIFACT_DIR/deploy.log" 2>&1 || deploy_status=$?
 printf '%s\n' "$deploy_status" > "$ARTIFACT_DIR/deploy.exit"
 test "$deploy_status" -eq 0
-# test-lib's preflight needs the deployed lab, and it installs its own EXIT
-# trap; restore this driver's evidence-retaining trap after sourcing it.
+# test-lib's preflight needs the deployed lab and can exit while it is being
+# sourced. Its EXIT trap would replace retain_logs for that exit, so ignore
+# EXIT trap changes while sourcing; its INT, TERM and HUP traps still apply.
+# shellcheck disable=SC2064 # a pass-through wrapper; the caller already quoted its handler.
+trap() { if [ "${*: -1}" = EXIT ]; then return 0; fi; builtin trap "$@"; }
 # shellcheck source=tests/interop/scripts/test-lib.sh
 source "$SCRIPT_DIR/test-lib.sh"
-trap retain_logs EXIT
+unset -f trap
 
 test "$(docker exec "$MAIN" cat /usr/local/share/rustbgpd/source-id)" = "$tree_id"
 docker cp "$MAIN:/usr/local/bin/rbgp" "$ARTIFACT_DIR/rbgp"
@@ -129,6 +132,17 @@ for role in originator originator2 observer; do
     case $role in originator) identity=192.0.2.20 ;; originator2) identity=192.0.2.21 ;; *) identity=192.0.2.30 ;; esac
     sed -e "s/PEER_ID/$identity/g" -e "s/INCUMBENT_ADDR/$VJ_IP/g" -e "s/MAIN_ADDR/$MAIN_IP/g" \
         tests/interop/configs/gobgp-rr-vjunos-bmp.toml > "$ARTIFACT_DIR/$role.toml"
+    # An originator that accepted the reflected winner would prefer a higher
+    # LOCAL_PREF over its own path and withdraw it, ending that contest. The
+    # global import policy drops routes from the reflectors, never local ones.
+    if [ "$role" != observer ]; then
+        printf '%s\n' '' '[global.apply-policy.config]' 'import-policy-list = ["reject-reflected"]' \
+            'default-import-policy = "accept-route"' '' '[[defined-sets.neighbor-sets]]' \
+            'neighbor-set-name = "reflectors"' "neighbor-info-list = [\"$VJ_IP\", \"$MAIN_IP\"]" '' \
+            '[[policy-definitions]]' 'name = "reject-reflected"' '[[policy-definitions.statements]]' \
+            '[policy-definitions.statements.conditions.match-neighbor-set]' 'neighbor-set = "reflectors"' \
+            '[policy-definitions.statements.actions]' 'route-disposition = "reject-route"' >> "$ARTIFACT_DIR/$role.toml"
+    fi
     docker cp "$ARTIFACT_DIR/$role.toml" "clab-${TOPO}-$role:/tmp/config.toml"
 done
 for index in 1 2; do python3 "$CHECKER" routes "$index" > "$ARTIFACT_DIR/routes-$index.sh"; done
@@ -180,6 +194,24 @@ observer_ready() {
     for family in ipv4 ipv6; do
         docker exec "$OBSERVER" gobgp neighbor "$peer" adj-in -a "$family" -j > "$prefix-$family.json" &&
             python3 "$CHECKER" observer "$prefix-$family.json" "$family" "$cluster" > "$prefix-$family.check.json" || return 1
+    done
+}
+# Both candidates of every contested prefix must be in each reflector's input:
+# each originator's Adj-RIB-Out toward vJunos and rustbgpd's Adj-RIB-In.
+candidates_present() {
+    local prefix=$1 k node address family
+    for k in 1 2; do
+        node=clab-${TOPO}-originator; address=10.97.0.20
+        if [ "$k" = 2 ]; then node=${node}2; address=10.97.0.21; fi
+        for family in ipv4 ipv6; do
+            docker exec "$node" gobgp neighbor "$VJ_IP" adj-out -a "$family" -j > "$prefix-incumbent-$k-$family.json" || return 1
+            "$RBGP" -s "http://$GRPC_ADDR" --token-file "$INTEROP_TEST_OPERATOR_TOKEN_FILE" rib received "$address" \
+                -a "${family}_unicast" -j > "$prefix-main-$k-$family.json" || return 1
+        done
+        python3 "$CHECKER" candidates "$k" "$prefix-incumbent-$k-ipv4.json" "$prefix-incumbent-$k-ipv6.json" \
+            > "$prefix-incumbent-$k.check.json" || return 1
+        python3 "$CHECKER" candidates "$k" "$prefix-main-$k-ipv4.json" "$prefix-main-$k-ipv6.json" \
+            > "$prefix-main-$k.check.json" || return 1
     done
 }
 start_main() {
@@ -238,8 +270,9 @@ if [ "$MODE" = probe ]; then
     run_check incumbent-strict-capture python3 "$CAPTURE" capture "$out/incumbent.jsonl" "$conn" "$OBSERVER_IP" "$out/incumbent-strict.bmp"
     run_check incumbent-snapshot python3 "$CHECKER" snapshot "$out/incumbent-from-bmp.out" "$OBSERVER_IP" "$CLUSTER"
     run_check incumbent-observer observer_ready "$VJ_IP" "$CLUSTER" "$out/observer-incumbent"
+    run_check candidates candidates_present "$out/candidates"
     cat "$out/incumbent-summary.json"
-    for name in incumbent-from-bmp incumbent-strict-capture incumbent-snapshot incumbent-observer; do
+    for name in incumbent-from-bmp incumbent-strict-capture incumbent-snapshot incumbent-observer candidates; do
         printf '%s exit %s\n' "$name" "$(cat "$out/$name.exit")"
     done
     exit "$probe_status"
@@ -264,6 +297,7 @@ phase() {
     wait_until 120 1 observer_ready "$MAIN_IP" "$cluster" "$ARTIFACT_DIR/$name/observer-main"
     # Observer delivery can precede BMP export or a complete sink JSONL write.
     wait_until 60 1 convert_phase "$name" "$connection" "$cluster" "$generation"
+    candidates_present "$ARTIFACT_DIR/$name/candidates"
     "$RBGP" diff snapshots "$ARTIFACT_DIR/$name/incumbent.ndjson" "$ARTIFACT_DIR/$name/main.ndjson" --json > "$ARTIFACT_DIR/$name/diff.json" || status=$?
     printf '%s\n' "$status" > "$ARTIFACT_DIR/$name/diff.exit"
     test "$status" -eq "$expected"
