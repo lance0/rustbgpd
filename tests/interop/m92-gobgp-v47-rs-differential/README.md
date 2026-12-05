@@ -63,7 +63,10 @@ Sanitized input SHA-256 values:
 | BIRD target config | `61fbbba70926ec33589aef64ec1a9adc374ec953bdd732a6bce41df059c77d1b` |
 | driver | `7d5ed3bf0371f59ccb4440536a8db5c6299e4c606372e6d330c94dc7ab7dfd5f` |
 | raw GoBGP capture | `ab8d50f0f7e468837e93d85a6ff69640f2937535db71c28fe5c624ed0d794c84` |
-| expected ribsnap | `664ee668f34acfd4a3ba23066a7e22ce2d8c092ccf1852cb9252fb1a729f1dd6` |
+| expected ribsnap | `019e79249a4bc28c80199dae7f678a579a2f921bda34bbbc253bcd0fe97331d2` |
+
+The expected ribsnap hash changed when the golden header moved to
+`rbgp-ribsnap/2`; its route lines are unchanged.
 
 ## Pins and load-bearing breaks
 

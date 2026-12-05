@@ -124,9 +124,9 @@ preflight_m103_identity_and_inputs() {
     require_file_sha "$SCRIPT_DIR/../configs/gobgp-m92-source2.toml" 27b9e7036645e00fc1b779bb05a1402e5adf70578f88c405287dac44e885d7e1
     require_file_sha "$SCRIPT_DIR/../configs/bird-m92-target.conf" 61fbbba70926ec33589aef64ec1a9adc374ec953bdd732a6bce41df059c77d1b
     require_file_sha "$V47_RAW" ab8d50f0f7e468837e93d85a6ff69640f2937535db71c28fe5c624ed0d794c84
-    require_file_sha "$V47_GOLDEN" 664ee668f34acfd4a3ba23066a7e22ce2d8c092ccf1852cb9252fb1a729f1dd6
+    require_file_sha "$V47_GOLDEN" 019e79249a4bc28c80199dae7f678a579a2f921bda34bbbc253bcd0fe97331d2
     require_file_sha "$V48_RAW" ba8ba57929ea2add127682fac599914a3baf083e44140e9165e9cd61546173db
-    require_file_sha "$V48_GOLDEN" fd30efb01c8967d0ba335c864dc38f6e6922ad93413fd2b0ef9d9755f3f6c830
+    require_file_sha "$V48_GOLDEN" d43ab13b5ba93b28b82ab7af77f1d272da8fef0b2ab5551d1930205309d26a22
 
     image_id=$(docker image inspect -f '{{.Id}}' gobgp:v4.8.0-m103)
     require_equal "$(docker image inspect -f '{{.Architecture}}' gobgp:v4.8.0-m103)" amd64 \
