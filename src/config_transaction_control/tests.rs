@@ -10093,6 +10093,21 @@ remote_asn = 65004
         "10.0.0.4",
     )]));
     let (peer_tx, peer_rx) = mpsc::channel(8);
+    // `diff_neighbors` walks a HashMap, so either add can run first; record
+    // the order the executor used.
+    let (proxy_tx, mut proxy_rx) = mpsc::channel::<PeerManagerCommand>(8);
+    let adds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let add_log = adds.clone();
+    tokio::spawn(async move {
+        while let Some(command) = proxy_rx.recv().await {
+            if let PeerManagerCommand::AddPeer { config, .. } = &command {
+                add_log.lock().unwrap().push(config.address.to_string());
+            }
+            if peer_tx.send(command).await.is_err() {
+                break;
+            }
+        }
+    });
     tokio::spawn(fake_snapshot_peer_manager(
         peer_rx,
         plan(
@@ -10112,7 +10127,7 @@ remote_asn = 65004
     ));
 
     let err = apply_config_transaction_with_internal(
-        deps(None, peer_tx, Some(config_tx), Vec::new()),
+        deps(None, proxy_tx, Some(config_tx), Vec::new()),
         proto::ApplyConfigTransactionRequest {
             candidate_toml,
             expected_runtime_snapshot_token: "kv1:old:1".to_string(),
@@ -10126,9 +10141,22 @@ remote_asn = 65004
     .await
     .unwrap_err();
 
-    // 10.0.0.3 was added (its session started) before 10.0.0.4 failed.
+    // When 10.0.0.3 was added (its session started) before 10.0.0.4 failed,
+    // the rollback deleted it again and the error is marked; when 10.0.0.4
+    // failed first, nothing changed and the error stays bare.
+    let adds = adds.lock().unwrap().clone();
+    let inner = if adds.first().map(String::as_str) == Some("10.0.0.3") {
+        compensated(&err)
+    } else {
+        assert_eq!(adds, ["10.0.0.4"]);
+        assert!(
+            !matches!(err, ConfigTransactionApplyError::FullyCompensated(_)),
+            "{err:?}"
+        );
+        &err
+    };
     assert!(
-        matches!(compensated(&err), ConfigTransactionApplyError::FailedPrecondition(message)
+        matches!(inner, ConfigTransactionApplyError::FailedPrecondition(message)
             if message.contains("10.0.0.4") && message.contains("already exists")),
         "{err:?}"
     );

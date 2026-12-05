@@ -29,6 +29,9 @@ struct CohortSessionCounters {
     refreshes: AtomicUsize,
     live_import: Mutex<Option<rustbgpd_policy::PolicyChain>>,
     loses_route_refresh: bool,
+    /// Refuse every import install as an Established session without Route
+    /// Refresh does, before installing anything.
+    refuses_import: bool,
     resets: Mutex<Vec<usize>>,
 }
 
@@ -57,6 +60,11 @@ fn import_tolerant_cohort_test_session_with_states(
         let mut state_queries = 0usize;
         while let Some(command) = session_rx.recv().await {
             match command {
+                PeerCommand::UpdateImportPolicy { reply, .. } if counters.refuses_import => {
+                    let _ = reply.send(Err(
+                        rustbgpd_transport::PeerCommandError::RouteRefreshUnsupported,
+                    ));
+                }
                 PeerCommand::UpdateImportPolicy { policy, reply, .. } => {
                     counters.import_installs.fetch_add(1, Ordering::SeqCst);
                     *counters.live_import.lock().unwrap() = policy.map(|policy| *policy);
@@ -1124,6 +1132,78 @@ async fn import_tolerant_cohort_rib_failure_restores_both_chains() {
         vec![PeerId::from_addr(peers[1]), PeerId::from_addr(peers[0])],
         "rollback RIB restores run newest-first"
     );
+}
+
+/// The first cohort member refuses its import install for lack of Route
+/// Refresh before any member changed: no chain moved, so the refusal is a
+/// no-effect rejection, not a compensated failure that would warn a retrying
+/// caller about transient changes.
+#[tokio::test]
+async fn cohort_refusal_before_any_member_changed_is_no_effect() {
+    use rustbgpd_api::peer_types::{PolicySnapshotApplyError, ResolvedPeerPolicy};
+
+    let peers = [
+        IpAddr::V4(Ipv4Addr::new(10, 45, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(10, 45, 0, 2)),
+    ];
+    let counters: Vec<Arc<CohortSessionCounters>> = peers
+        .iter()
+        .map(|_| {
+            Arc::new(CohortSessionCounters {
+                refuses_import: true,
+                ..CohortSessionCounters::default()
+            })
+        })
+        .collect();
+    let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(16);
+    tokio::spawn(async move { while rib_rx.recv().await.is_some() {} });
+    let (_command_tx, command_rx) = mpsc::channel(16);
+    let mut manager = PeerManager::new(
+        command_rx,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx,
+        None,
+    );
+    for (peer, counter) in peers.iter().zip(&counters) {
+        insert_test_managed_peer(
+            &mut manager,
+            *peer,
+            import_tolerant_cohort_test_session(*peer, Arc::clone(counter), None),
+            false,
+        );
+    }
+
+    let result = manager
+        .apply_policy_impact_snapshot(
+            peers
+                .iter()
+                .map(|&address| ResolvedPeerPolicy {
+                    address,
+                    interface: None,
+                    import_policy: Some(validation_policy_chain(ImportValidationDependency::Rpki)),
+                    export_policy: Some(deny_policy_chain()),
+                })
+                .collect(),
+            Vec::new(),
+        )
+        .await;
+
+    assert!(
+        matches!(&result, Err(PolicySnapshotApplyError::NoEffect(message))
+            if message.contains("did not negotiate Route Refresh")),
+        "{result:?}"
+    );
+    for (peer, counter) in peers.iter().zip(&counters) {
+        assert_eq!(counter.import_installs.load(Ordering::SeqCst), 0, "{peer}");
+        assert_eq!(counter.export_installs.load(Ordering::SeqCst), 0, "{peer}");
+        let state = manager.peers.get(&key(*peer)).unwrap();
+        assert_eq!(state.import_policy, None);
+        assert_eq!(state.export_policy, None);
+    }
 }
 
 /// LAN-462/LAN-464: an export hot-apply failure on a member whose import

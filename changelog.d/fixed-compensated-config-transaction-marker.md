@@ -11,3 +11,6 @@
   static-neighbor modify whose own session restore failed now fences as
   `known_divergence` instead of reporting a clean failure. See the
   [error taxonomy](../docs/reference/api.md#error-taxonomy).
+- A config transaction that deletes a static neighbor and then rolls the
+  delete back now restores the peer's graceful-shutdown (RFC 8326) state; the
+  re-added peer previously came back without it.

@@ -815,6 +815,7 @@ impl PeerManager {
             peer_group: managed.peer_group.clone(),
             admin_down: managed.admin_down.clone(),
             restore_admin_enabled: Some(managed.enabled),
+            restore_graceful_shutdown: managed.advertise_graceful_shutdown,
             hold_time: managed.hold_time,
             min_hold_time: tc.peer.min_hold_time,
             send_hold_time: Some(tc.peer.send_hold_time),
@@ -911,7 +912,12 @@ impl PeerManager {
         let enabled = config
             .restore_admin_enabled
             .unwrap_or(config.admin_down.is_none());
-        self.add_peer_impl(config, sync_config_snapshot, enabled, true)
+        let peer = PeerKey::new(config.address, config.interface.clone());
+        let graceful_shutdown = config.restore_graceful_shutdown;
+        // Boxed so the peer key held for the replay below does not grow
+        // every caller's future past the large-future limit.
+        Box::pin(self.add_peer_impl(config, sync_config_snapshot, enabled, true)).await?;
+        self.apply_reconfigured_peer_state(peer, graceful_shutdown)
             .await
     }
 
@@ -1501,6 +1507,40 @@ impl PeerManager {
             .await
     }
 
+    /// Delete `peer` ahead of its re-add. A purge reset whose primary was not
+    /// admitted fails with the peer, its config and its primary session kept,
+    /// but it retires the pending inbound session it may already have purged;
+    /// that session's peer saw the teardown, so the failure is compensated.
+    async fn delete_peer_for_reconfigure(
+        &mut self,
+        peer: PeerKey,
+        config: &PeerManagerNeighborConfig,
+        stop: Option<FinalStop>,
+        effect: &mut ReconfigurePeerFailureEffect,
+    ) -> Result<PeerManagerNeighborConfig, PeerLifecycleError> {
+        let pending_inbound = |manager: &Self| {
+            manager
+                .peers
+                .get(&peer)
+                .map(|managed| managed.pending_inbound.is_some())
+        };
+        let had_pending_inbound = pending_inbound(self) == Some(true);
+        let result = self
+            .delete_peer_checked(
+                peer.clone(),
+                false,
+                config.tcp_ao.as_ref(),
+                false,
+                Some(&config.discard_path_attributes),
+                stop,
+            )
+            .await;
+        if result.is_err() && had_pending_inbound && pending_inbound(self) == Some(false) {
+            *effect = ReconfigurePeerFailureEffect::FullyCompensated;
+        }
+        result
+    }
+
     async fn reconfigure_peer_classified(
         &mut self,
         config: PeerManagerNeighborConfig,
@@ -1538,13 +1578,11 @@ impl PeerManager {
             .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
 
         let previous = self
-            .delete_peer_checked(
+            .delete_peer_for_reconfigure(
                 peer.clone(),
-                false,
-                config.tcp_ao.as_ref(),
-                false,
-                Some(&config.discard_path_attributes),
+                &config,
                 replacement_stop(was_enabled, enabled, &config),
+                effect,
             )
             .await?;
         if let Err(add_error) = self.add_peer_with_admin_state(config, false, enabled).await {
