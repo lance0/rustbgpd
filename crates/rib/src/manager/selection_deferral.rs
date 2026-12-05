@@ -1595,7 +1595,7 @@ impl RibManager {
                 .map(|route| route.prefix)
                 .collect();
             if !prefixes.is_empty() {
-                manager.advance_all_route_pages();
+                manager.advance_all_route_pages_except_flowspec();
                 let mut changed = manager.recompute_best(&prefixes);
                 manager.distribute_changes(&changed, &prefixes);
                 super::retire_hash_set(&mut changed, &mut checkpoint);
@@ -1611,7 +1611,7 @@ impl RibManager {
                 .map(crate::route::FlowSpecRoute::selection_key)
                 .collect();
             if !flowspec.is_empty() {
-                manager.advance_all_route_pages();
+                manager.advance_all_flowspec_pages();
                 manager.recompute_and_distribute_flowspec(&flowspec);
             }
             super::retire_hash_set(&mut flowspec, &mut checkpoint);

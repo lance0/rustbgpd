@@ -794,3 +794,41 @@ async fn the_window_cap_is_resource_exhausted_and_changes_nothing() {
 }
 
 mod vpn_flowspec;
+
+/// Paging is opt-in for guarded rules too: a listing without `page_size`
+/// returns every guarded rule in one reply, past the largest page.
+#[tokio::test]
+async fn unpaged_listing_returns_every_guarded_rule_past_the_largest_page() {
+    let rig = Rig::start();
+    let rules = rustbgpd_rib::manager::ROUTE_QUERY_MAX_PAGE_SIZE + 1;
+    let window = rig.window("ctl", 120).await;
+    for index in 0..rules {
+        let destination = format!("10.{}.{}.0/24", index / 256, index % 256);
+        rig.direct
+            .add_guarded_flow_spec(Request::new(guarded_add(
+                &destination,
+                "ctl",
+                3600,
+                window,
+                1,
+            )))
+            .await
+            .unwrap();
+    }
+    let local = rig.rules().await;
+    assert_eq!(local.len(), rules);
+    assert!(
+        local
+            .iter()
+            .all(|(_, owner, revision)| owner == "guarded:ctl" && *revision == Some(1))
+    );
+    let best = rig
+        .rib
+        .list_flow_spec_routes(Request::new(proto::ListFlowSpecRequest::default()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(best.routes.len(), rules);
+    assert_eq!(best.next_page_token, "");
+    rig.stop().await;
+}

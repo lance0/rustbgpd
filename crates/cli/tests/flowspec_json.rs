@@ -122,6 +122,7 @@ async fn flowspec_json_covers_proto_fields() {
             proto::FlowSpecRouteEntry::default(),
         ],
         advertised_view: false,
+        ..Default::default()
     };
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_rbgp"))
@@ -268,6 +269,7 @@ async fn vpn_flowspec_rows_preserve_scope_in_json_and_text() {
             *server.state.last_list_flowspec.lock().await,
             Some(proto::ListFlowSpecRequest {
                 afi_safi: family as i32,
+                page_size: 1000,
                 ..Default::default()
             })
         );
@@ -488,6 +490,7 @@ async fn received_flowspec_json_projection_covers_proto_fields_and_pending_resul
             .collect(),
         received_view: true,
         advertised_view: false,
+        ..Default::default()
     };
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_rbgp"))
@@ -536,6 +539,8 @@ async fn received_flowspec_json_projection_covers_proto_fields_and_pending_resul
             afi_safi: proto::AddressFamily::Ipv6Flowspec as i32,
             received_peer_address: "2001:db8::1".into(),
             advertised_peer_address: String::new(),
+            page_size: 1000,
+            ..Default::default()
         })
     );
 
@@ -592,6 +597,7 @@ async fn received_flowspec_json_projection_covers_proto_fields_and_pending_resul
         }],
         received_view: true,
         advertised_view: false,
+        ..Default::default()
     };
     let output = run(&args);
     assert!(output.status.success(), "{output:?}");
@@ -633,6 +639,7 @@ async fn received_flowspec_rejects_unacknowledged_old_server_view_without_output
             received_routes: Vec::new(),
             received_view: false,
             advertised_view: false,
+            ..Default::default()
         };
         for flags in [
             vec![],
@@ -667,6 +674,7 @@ async fn advertised_flowspec_rejects_unacknowledged_old_server_view_without_outp
             received_routes: Vec::new(),
             received_view: false,
             advertised_view: false,
+            ..Default::default()
         };
         for flags in [
             vec![],
@@ -849,7 +857,122 @@ async fn advertised_flowspec_projects_rows_and_selector() {
         Some(proto::ListFlowSpecRequest {
             afi_safi: proto::AddressFamily::Ipv6Flowspec as i32,
             advertised_peer_address: "2001:db8::1".into(),
+            page_size: 1000,
             ..Default::default()
         })
+    );
+}
+
+/// A mock serving received pages "" -> "second" -> "third", four rows in
+/// all, with the first `aborts` continuations refused as ABORTED.
+async fn paged_flowspec_server(aborts: usize) -> test_support::MockServerHandle {
+    let server = test_support::spawn_mock_server(None).await;
+    let row = |peer: &str| proto::ReceivedFlowSpecRouteEntry {
+        route: Some(proto::FlowSpecRouteEntry {
+            peer_address: peer.into(),
+            afi_safi: proto::AddressFamily::Ipv4Flowspec as i32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    *server.state.list_flowspec_response.lock().await = proto::ListFlowSpecResponse {
+        received_routes: vec![row("192.0.2.1"), row("192.0.2.1")],
+        received_view: true,
+        next_page_token: "second".into(),
+        ..Default::default()
+    };
+    server
+        .state
+        .list_flowspec_continuations
+        .lock()
+        .await
+        .extend([
+            (
+                "second".to_string(),
+                proto::ListFlowSpecResponse {
+                    received_routes: vec![row("192.0.2.1")],
+                    received_view: true,
+                    next_page_token: "third".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "third".to_string(),
+                proto::ListFlowSpecResponse {
+                    received_routes: vec![row("192.0.2.1")],
+                    received_view: true,
+                    ..Default::default()
+                },
+            ),
+        ]);
+    *server.state.list_flowspec_aborts.lock().await = aborts;
+    server
+}
+
+fn list_received(server: &test_support::MockServerHandle) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_rbgp"))
+        .args([
+            "--addr",
+            &server.addr,
+            "--json",
+            "flowspec",
+            "received",
+            "192.0.2.1",
+        ])
+        .output()
+        .unwrap()
+}
+
+/// Page tokens of every request, each sent with the same selectors and the
+/// shared page size.
+async fn requested_tokens(server: &test_support::MockServerHandle) -> Vec<String> {
+    let requests = server.state.list_flowspec_requests.lock().await.clone();
+    assert!(
+        requests.iter().all(|r| r.page_size == 1000
+            && r.received_peer_address == "192.0.2.1"
+            && r.afi_safi == 0)
+    );
+    requests.into_iter().map(|r| r.page_token).collect()
+}
+
+/// `rbgp flowspec` follows every continuation and prints the joined rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn flowspec_list_fetches_every_page() {
+    let server = paged_flowspec_server(0).await;
+    let output = list_received(&server);
+    assert!(output.status.success(), "{output:?}");
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 4, "{rows}");
+    assert_eq!(requested_tokens(&server).await, ["", "second", "third"]);
+}
+
+/// A rule change between pages restarts the whole walk, and only the
+/// complete second walk is printed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn flowspec_list_restarts_a_walk_aborted_by_a_rule_change() {
+    let server = paged_flowspec_server(1).await;
+    let output = list_received(&server);
+    assert!(output.status.success(), "{output:?}");
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 4, "{rows}");
+    assert_eq!(
+        requested_tokens(&server).await,
+        ["", "second", "", "second", "third"]
+    );
+}
+
+/// Three aborted walks fail the command with the ABORTED error and print
+/// no partial set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn flowspec_list_fails_after_three_aborted_walks() {
+    let server = paged_flowspec_server(usize::MAX).await;
+    let output = list_received(&server);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("FlowSpec rules changed"), "{stderr}");
+    assert_eq!(
+        requested_tokens(&server).await,
+        ["", "second", "", "second", "", "second"]
     );
 }

@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+
+use crate::commands::rib::{ROUTE_PAGE_SIZE, check_page_token};
 use crate::connection::{Connection, MUTATION_RPC_TIMEOUT, mutation_rpc, read_rpc};
 use crate::error::CliError;
 use crate::output::{self, outln};
@@ -5,7 +8,7 @@ use crate::proto::injection_service_client::InjectionServiceClient;
 use crate::proto::{
     AddFlowSpecRequest, DeleteFlowSpecRequest, FlowSpecAction, FlowSpecComponent, FlowSpecRedirect,
     FlowSpecTrafficAction, FlowSpecTrafficMarking, FlowSpecTrafficRate, FlowSpecTrafficRatePackets,
-    ListFlowSpecRequest,
+    ListFlowSpecRequest, ListFlowSpecResponse,
 };
 
 fn format_component(c: &FlowSpecComponent) -> String {
@@ -159,6 +162,9 @@ fn print_route(route: &crate::proto::FlowSpecRouteEntry) -> Result<(), CliError>
     Ok(())
 }
 
+/// Walks of `rbgp flowspec` tried before an ABORTED page fails the command.
+const FLOWSPEC_WALK_ATTEMPTS: usize = 3;
+
 pub async fn list(
     connection: Connection,
     family: Option<i32>,
@@ -169,16 +175,50 @@ pub async fn list(
     let mut client = connection.rib_listing_client();
     // Selectors go out as given: a link-local peer keeps its scope, which
     // the daemon requires.
-    let mut resp = read_rpc(
-        "ListFlowSpecRoutes",
-        client.list_flow_spec_routes(ListFlowSpecRequest {
-            afi_safi: family.unwrap_or(0),
-            advertised_peer_address: advertised_peer.clone().unwrap_or_default(),
-            received_peer_address: received_peer.clone().unwrap_or_default(),
-        }),
-    )
-    .await?
-    .into_inner();
+    let mut request = ListFlowSpecRequest {
+        afi_safi: family.unwrap_or(0),
+        advertised_peer_address: advertised_peer.clone().unwrap_or_default(),
+        received_peer_address: received_peer.clone().unwrap_or_default(),
+        page_size: ROUTE_PAGE_SIZE,
+        ..Default::default()
+    };
+    // Walk every page. A rule change between pages (ABORTED), common while
+    // a mitigation controller is active, restarts the whole walk, at most
+    // FLOWSPEC_WALK_ATTEMPTS times in all; any other failed page stops it
+    // without retrying its token. A partial set is never printed. A daemon
+    // that predates paging answers whole with no token.
+    let mut attempt = 1;
+    let mut resp = ListFlowSpecResponse::default();
+    let mut seen_tokens = HashSet::new();
+    loop {
+        let page = match read_rpc(
+            "ListFlowSpecRoutes",
+            client.list_flow_spec_routes(request.clone()),
+        )
+        .await
+        {
+            Ok(page) => page.into_inner(),
+            Err(status)
+                if status.code() == tonic::Code::Aborted && attempt < FLOWSPEC_WALK_ATTEMPTS =>
+            {
+                attempt += 1;
+                resp = ListFlowSpecResponse::default();
+                seen_tokens.clear();
+                request.page_token.clear();
+                continue;
+            }
+            Err(status) => return Err(status.into()),
+        };
+        check_page_token(&mut seen_tokens, &page.next_page_token)?;
+        resp.routes.extend(page.routes);
+        resp.received_routes.extend(page.received_routes);
+        resp.received_view = page.received_view;
+        resp.advertised_view = page.advertised_view;
+        if page.next_page_token.is_empty() {
+            break;
+        }
+        request.page_token = page.next_page_token;
+    }
     // FlowSpec rows carry a bare source address; a received view's rows all
     // come from the scoped peer that was selected.
     for row in &mut resp.received_routes {

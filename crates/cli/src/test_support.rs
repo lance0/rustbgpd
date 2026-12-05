@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -331,6 +332,13 @@ pub(crate) struct MockState {
     pub(crate) last_list_labeled: Mutex<Option<server_proto::ListLabeledRoutesRequest>>,
     pub(crate) last_list_rtc: Mutex<Option<server_proto::ListRtcRoutesRequest>>,
     pub(crate) list_flowspec_response: Mutex<server_proto::ListFlowSpecResponse>,
+    // Later FlowSpec pages, served by the request's page_token.
+    pub(crate) list_flowspec_continuations:
+        Mutex<HashMap<String, server_proto::ListFlowSpecResponse>>,
+    pub(crate) list_flowspec_requests: Mutex<Vec<server_proto::ListFlowSpecRequest>>,
+    // Continuation requests still to answer with ABORTED, as a rule change
+    // between pages does.
+    pub(crate) list_flowspec_aborts: Mutex<usize>,
     pub(crate) add_flowspec_response: Mutex<server_proto::AddFlowSpecResponse>,
     pub(crate) add_path_response: Mutex<server_proto::AddPathResponse>,
     // Whether the next DeletePath finds no local route; a miss follows the
@@ -2880,10 +2888,31 @@ impl rustbgpd_api::proto::rib_service_server::RibService for MockRibService {
         &self,
         request: Request<server_proto::ListFlowSpecRequest>,
     ) -> Result<Response<server_proto::ListFlowSpecResponse>, Status> {
-        *self.state.last_list_flowspec.lock().await = Some(request.into_inner());
-        Ok(Response::new(
-            self.state.list_flowspec_response.lock().await.clone(),
-        ))
+        let request = request.into_inner();
+        let continuation = self
+            .state
+            .list_flowspec_continuations
+            .lock()
+            .await
+            .get(&request.page_token)
+            .cloned();
+        self.state
+            .list_flowspec_requests
+            .lock()
+            .await
+            .push(request.clone());
+        let continues = !request.page_token.is_empty();
+        *self.state.last_list_flowspec.lock().await = Some(request);
+        let mut aborts = self.state.list_flowspec_aborts.lock().await;
+        if continues && *aborts > 0 {
+            *aborts -= 1;
+            return Err(Status::aborted("FlowSpec rules changed since the page"));
+        }
+        drop(aborts);
+        Ok(Response::new(match continuation {
+            Some(page) => page,
+            None => self.state.list_flowspec_response.lock().await.clone(),
+        }))
     }
 
     async fn list_received_evpn_routes(

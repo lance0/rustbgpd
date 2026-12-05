@@ -102,6 +102,7 @@ async fn vpn_family_filters_every_query_view_before_copying_rows() {
                     afi_safi: family,
                     received_peer_address: received.into(),
                     advertised_peer_address: advertised.into(),
+                    ..Default::default()
                 }))
                 .await
                 .unwrap()

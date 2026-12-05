@@ -674,6 +674,9 @@ impl RibManager {
             );
         };
         checkpoint();
+        if !affected.is_empty() {
+            self.advance_flowspec_table_pages();
+        }
         self.record_deferred_flowspec(affected);
         if affected.is_empty() {
             return HashSet::new();

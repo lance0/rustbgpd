@@ -5665,6 +5665,7 @@ mod tests {
             afi_safi: 0,
             received_peer_address: "0.0.0.0".into(),
             advertised_peer_address: String::new(),
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -5834,6 +5835,314 @@ mod tests {
         let local = list_local_flowspec(&rib).await;
         assert!(local.received_view);
         assert_eq!(local.received_routes.len(), 0);
+
+        drop((svc, rib, rib_tx));
+        manager_task.await.unwrap();
+    }
+
+    async fn add_port_rule(svc: &InjectionService, family: proto::AddressFamily, port: u32) {
+        let vpn = family == proto::AddressFamily::L3vpnIpv4Flowspec;
+        let (prefix, rd) = match family {
+            proto::AddressFamily::Ipv6Flowspec => ("2001:db8:ff::/64", ""),
+            proto::AddressFamily::L3vpnIpv4Flowspec => ("198.51.100.0/24", "65000:1"),
+            _ => ("198.51.100.0/24", ""),
+        };
+        svc.add_flow_spec(Request::new(proto::AddFlowSpecRequest {
+            rd: rd.into(),
+            afi_safi: family as i32,
+            components: vec![
+                proto::FlowSpecComponent {
+                    r#type: 1,
+                    prefix: prefix.into(),
+                    value: String::new(),
+                    // A nonzero IPv6 offset exercises the cursor's rule bytes.
+                    offset: u32::from(family == proto::AddressFamily::Ipv6Flowspec) * 8,
+                },
+                proto::FlowSpecComponent {
+                    r#type: 5,
+                    prefix: String::new(),
+                    value: format!("={port}"),
+                    offset: 0,
+                },
+            ],
+            actions: vec![flowspec_rate(0.0)],
+            route_targets: if vpn { vec!["65000:1".into()] } else { vec![] },
+            ..Default::default()
+        }))
+        .await
+        .expect("add accepted");
+    }
+
+    /// Identity of one listed rule, as a controller reconciles it.
+    fn listed_rule(route: &proto::FlowSpecRouteEntry) -> String {
+        format!(
+            "{}|{}|{:?}|{}",
+            route.afi_safi, route.rd, route.components, route.peer_address
+        )
+    }
+
+    async fn list_flowspec_page(
+        rib: &crate::rib_service::RibService,
+        request: proto::ListFlowSpecRequest,
+    ) -> Result<proto::ListFlowSpecResponse, Status> {
+        use proto::rib_service_server::RibService as _;
+        rib.list_flow_spec_routes(Request::new(request))
+            .await
+            .map(Response::into_inner)
+    }
+
+    /// Follow every continuation of `request`, checking the page bound, the
+    /// stable total and the single version of the walk.
+    async fn walk_flowspec_pages(
+        rib: &crate::rib_service::RibService,
+        mut request: proto::ListFlowSpecRequest,
+    ) -> Vec<String> {
+        let mut rows = Vec::new();
+        let mut first: Option<(u64, proto::RoutePageVersion)> = None;
+        loop {
+            let page = list_flowspec_page(rib, request.clone()).await.unwrap();
+            let rows_in_page = page.routes.len() + page.received_routes.len();
+            assert!(rows_in_page <= request.page_size as usize, "{page:?}");
+            let fence = (page.total_count, page.page_version.unwrap());
+            assert_eq!(*first.get_or_insert(fence), fence);
+            rows.extend(page.routes.iter().map(listed_rule));
+            rows.extend(
+                page.received_routes
+                    .iter()
+                    .map(|row| listed_rule(row.route.as_ref().unwrap())),
+            );
+            if page.next_page_token.is_empty() {
+                assert_eq!(rows.len() as u64, fence.0);
+                return rows;
+            }
+            request.page_token = page.next_page_token;
+        }
+    }
+
+    /// The pages of `ListFlowSpecRoutes` join into exactly the unpaged
+    /// answer, with no row repeated or missing, in the selected, local and
+    /// VPN views. A change between pages refuses the continuation, and an
+    /// invalid, tampered or foreign token is refused.
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one real RIB fixture walks every view and every refusal of the token contract"
+    )]
+    async fn flowspec_listing_pages_join_into_the_unpaged_answer() {
+        let (rib_tx, rib_rx) = mpsc::channel(64);
+        let manager = rustbgpd_rib::RibManager::new(
+            rib_rx,
+            mpsc::channel(1).1,
+            None,
+            None,
+            rustbgpd_telemetry::BgpMetrics::new(),
+        );
+        let manager_task = tokio::spawn(manager.run());
+        let svc = InjectionService::new(
+            rib_tx.clone(),
+            AuthTier::OperatorOnly,
+            Arc::new(InjectionLeases::new()),
+        );
+        let (rib, _roster) = rib_service_with_roster(rib_tx.clone());
+        // An empty paged view: 0 and no continuation, the same reply as an
+        // older daemon or an unpaged request gives. Either way the reply is
+        // the whole set.
+        let empty = list_flowspec_page(
+            &rib,
+            proto::ListFlowSpecRequest {
+                page_size: 4,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(empty.routes.is_empty() && empty.next_page_token.is_empty());
+        assert_eq!(empty.total_count, 0);
+        for port in 0..23 {
+            add_port_rule(&svc, proto::AddressFamily::Ipv4Flowspec, port).await;
+        }
+        for port in 0..4 {
+            add_port_rule(&svc, proto::AddressFamily::Ipv6Flowspec, port).await;
+            add_port_rule(&svc, proto::AddressFamily::L3vpnIpv4Flowspec, port).await;
+        }
+
+        let views = [
+            proto::ListFlowSpecRequest::default(),
+            proto::ListFlowSpecRequest {
+                received_peer_address: "0.0.0.0".into(),
+                ..Default::default()
+            },
+            proto::ListFlowSpecRequest {
+                afi_safi: proto::AddressFamily::L3vpnIpv4Flowspec as i32,
+                ..Default::default()
+            },
+        ];
+        for (view, expected_rows) in views.iter().zip([27, 27, 4]) {
+            let whole = list_flowspec_page(&rib, view.clone()).await.unwrap();
+            assert_eq!(whole.next_page_token, "");
+            assert_eq!(
+                whole.page_version, None,
+                "page_size 0 is the unpaged answer"
+            );
+            let mut whole: Vec<_> = whole
+                .routes
+                .iter()
+                .chain(
+                    whole
+                        .received_routes
+                        .iter()
+                        .filter_map(|row| row.route.as_ref()),
+                )
+                .map(listed_rule)
+                .collect();
+            assert_eq!(whole.len(), expected_rows);
+            let mut walked = walk_flowspec_pages(
+                &rib,
+                proto::ListFlowSpecRequest {
+                    page_size: 4,
+                    ..view.clone()
+                },
+            )
+            .await;
+            let in_order = walked.clone();
+            walked.sort();
+            walked.dedup();
+            assert_eq!(walked.len(), in_order.len(), "a row repeated: {in_order:?}");
+            whole.sort();
+            assert_eq!(walked, whole);
+        }
+
+        let paged = proto::ListFlowSpecRequest {
+            page_size: 5,
+            ..Default::default()
+        };
+        let first = list_flowspec_page(&rib, paged.clone()).await.unwrap();
+        assert_eq!(first.routes.len(), 5);
+        let token = first.next_page_token.clone();
+        let next = |token: &str, request: &proto::ListFlowSpecRequest| proto::ListFlowSpecRequest {
+            page_token: token.into(),
+            ..request.clone()
+        };
+
+        let mut tampered = token.clone();
+        let last = tampered.pop().unwrap();
+        tampered.push(if last == '0' { '1' } else { '0' });
+        // Refused: no page size, a garbled or tampered token, and a token
+        // presented for another family or view.
+        let refused = [
+            next(&token, &proto::ListFlowSpecRequest::default()),
+            next("garbage", &paged),
+            next(&tampered, &paged),
+            next(
+                &token,
+                &proto::ListFlowSpecRequest {
+                    afi_safi: proto::AddressFamily::Ipv4Flowspec as i32,
+                    ..paged.clone()
+                },
+            ),
+            next(
+                &token,
+                &proto::ListFlowSpecRequest {
+                    received_peer_address: "0.0.0.0".into(),
+                    ..paged.clone()
+                },
+            ),
+        ];
+        for request in refused {
+            assert_eq!(
+                list_flowspec_page(&rib, request.clone())
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::InvalidArgument,
+                "{request:?}"
+            );
+        }
+
+        // A rule added or withdrawn between pages refuses the continuation;
+        // a fresh walk then sees the change.
+        add_port_rule(&svc, proto::AddressFamily::Ipv4Flowspec, 99).await;
+        assert_eq!(
+            list_flowspec_page(&rib, next(&token, &paged))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Aborted
+        );
+        let first = list_flowspec_page(&rib, paged.clone()).await.unwrap();
+        assert_eq!(first.total_count, 28);
+        svc.delete_flow_spec(Request::new(proto::DeleteFlowSpecRequest {
+            afi_safi: proto::AddressFamily::Ipv4Flowspec as i32,
+            components: vec![
+                proto::FlowSpecComponent {
+                    r#type: 1,
+                    prefix: "198.51.100.0/24".into(),
+                    ..Default::default()
+                },
+                proto::FlowSpecComponent {
+                    r#type: 5,
+                    value: "=99".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        assert_eq!(
+            list_flowspec_page(&rib, next(&first.next_page_token, &paged))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Aborted
+        );
+        assert_eq!(walk_flowspec_pages(&rib, paged).await.len(), 27);
+
+        drop((svc, rib, rib_tx));
+        manager_task.await.unwrap();
+    }
+
+    /// Paging is opt-in: a request without `page_size`, as deployed
+    /// controllers send it, gets every rule in one reply even when the table
+    /// holds more rules than the largest page. No default page applies.
+    #[tokio::test]
+    async fn unpaged_flowspec_listing_returns_every_rule_past_the_largest_page() {
+        let (rib_tx, rib_rx) = mpsc::channel(64);
+        let manager = rustbgpd_rib::RibManager::new(
+            rib_rx,
+            mpsc::channel(1).1,
+            None,
+            None,
+            rustbgpd_telemetry::BgpMetrics::new(),
+        );
+        let manager_task = tokio::spawn(manager.run());
+        let svc = InjectionService::new(
+            rib_tx.clone(),
+            AuthTier::OperatorOnly,
+            Arc::new(InjectionLeases::new()),
+        );
+        let (rib, _roster) = rib_service_with_roster(rib_tx.clone());
+        let rules = ROUTE_QUERY_MAX_PAGE_SIZE + 1;
+        for port in 0..u32::try_from(rules).unwrap() {
+            add_port_rule(&svc, proto::AddressFamily::Ipv4Flowspec, port).await;
+        }
+        for view in [
+            proto::ListFlowSpecRequest::default(),
+            proto::ListFlowSpecRequest {
+                afi_safi: proto::AddressFamily::Ipv4Flowspec as i32,
+                received_peer_address: "0.0.0.0".into(),
+                ..Default::default()
+            },
+        ] {
+            let reply = list_flowspec_page(&rib, view.clone()).await.unwrap();
+            assert_eq!(
+                reply.routes.len() + reply.received_routes.len(),
+                rules,
+                "{view:?}"
+            );
+            assert_eq!(reply.next_page_token, "");
+            assert_eq!(reply.page_version, None);
+        }
 
         drop((svc, rib, rib_tx));
         manager_task.await.unwrap();

@@ -2477,6 +2477,16 @@ pub type BgpLsRouteQueryKey = (
     u32,
 );
 
+/// `FlowSpec` page identity: AFI number, optional Route Distinguisher and
+/// typed rule, then source and path.
+pub type FlowSpecRouteQueryKey = (
+    u16,
+    Option<[u8; 8]>,
+    rustbgpd_wire::FlowSpecRule,
+    PageSource,
+    u32,
+);
+
 /// ORR topology node page identity: the canonical node key bytes.
 pub type OrrNodeQueryKey = Vec<u8>;
 /// ORR topology link page identity: local and remote canonical node keys,
@@ -4528,6 +4538,37 @@ pub enum RibUpdate {
         /// Response channel; abandoning it cancels only this diagnostic read.
         reply: oneshot::Sender<Vec<ReceivedFlowSpecRoute>>,
     },
+    /// Query one bounded, version-fenced `FlowSpec` Loc-RIB or advertised page.
+    QueryFlowSpecRoutesPage {
+        /// Selected best or one destination's committed export table.
+        scope: RouteQueryScope,
+        /// Predicate applied before cloning.
+        filter: Option<RibRowFilter<FlowSpecRoute>>,
+        /// Last family/RD/rule/source/path identity returned.
+        after: Option<FlowSpecRouteQueryKey>,
+        /// Required for continuation; absent for the first page.
+        expected_version: Option<RoutePageVersion>,
+        /// Clamped to 1..=1000.
+        page_size: usize,
+        /// Dropped receivers skip queued work.
+        reply: oneshot::Sender<Result<RibRowsPage<FlowSpecRoute>, RoutePageError>>,
+    },
+    /// Query one bounded, version-fenced page of one peer's retained
+    /// `FlowSpec` candidates, including infeasible and nonselected rows.
+    QueryReceivedFlowSpecRoutesPage {
+        /// Exact source peer whose Adj-RIB-In is inspected.
+        peer: PeerId,
+        /// Predicate applied to the stored rule before cloning.
+        filter: Option<RibRowFilter<FlowSpecRoute>>,
+        /// Last family/RD/rule/source/path identity returned.
+        after: Option<FlowSpecRouteQueryKey>,
+        /// Required for continuation; absent for the first page.
+        expected_version: Option<RoutePageVersion>,
+        /// Clamped to 1..=1000.
+        page_size: usize,
+        /// Dropped receivers skip queued work.
+        reply: oneshot::Sender<Result<RibRowsPage<ReceivedFlowSpecRoute>, RoutePageError>>,
+    },
     /// Explain a typed EVPN key without changing selection, counters, or outbound state.
     ExplainEvpnRoute {
         key: EvpnRouteKey,
@@ -5135,6 +5176,8 @@ impl RibUpdate {
             | Self::QueryFlowSpecRoutes { .. }
             | Self::QueryAdvertisedFlowSpecRoutes { .. }
             | Self::QueryReceivedFlowSpecRoutes { .. }
+            | Self::QueryFlowSpecRoutesPage { .. }
+            | Self::QueryReceivedFlowSpecRoutesPage { .. }
             | Self::ExplainEvpnRoute { .. }
             | Self::QueryEvpnRoutes { .. }
             | Self::QueryEvpnSessionsSynced { .. }

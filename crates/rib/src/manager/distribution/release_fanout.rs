@@ -222,7 +222,7 @@ impl RibManager {
                     self.fib_candidate_changes_tx
                         .send_modify(|generation| *generation = generation.wrapping_add(1));
                 }
-                self.advance_advertised_pages();
+                self.advance_advertised_pages_except_flowspec();
                 pass.phase = Phase::Classify(None);
             }
             Phase::Classify(after) => {

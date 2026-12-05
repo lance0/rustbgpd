@@ -1399,6 +1399,11 @@ pub struct RibManager {
     /// version; no server-side snapshots are retained.
     route_page_table_version: Option<RoutePageVersion>,
     route_page_advertised_version: Option<RoutePageVersion>,
+    /// `FlowSpec`'s own pair: rule churn must not abort unicast or other
+    /// family walks, nor unicast churn a `FlowSpec` walk. Peer, policy and
+    /// group events advance both pairs.
+    flowspec_page_table_version: Option<RoutePageVersion>,
+    flowspec_page_advertised_version: Option<RoutePageVersion>,
     /// Test-only ingest stall (ADR-0078 fault injection). When set via
     /// [`TEST_INGEST_STALL_ENV`], the run loop sleeps this long before
     /// handling each `RoutesReceived` batch popped from the primary
@@ -3574,6 +3579,8 @@ impl RibManager {
             orr_rebuild_owed_updates: 0,
             route_page_table_version: Some(initial_route_page_version()),
             route_page_advertised_version: Some(initial_route_page_version()),
+            flowspec_page_table_version: Some(initial_route_page_version()),
+            flowspec_page_advertised_version: Some(initial_route_page_version()),
             test_ingest_stall,
             injection_leases: Arc::new(crate::injection_lease::InjectionLeases::new()),
             lease_metric_owners: HashSet::new(),
@@ -4357,10 +4364,21 @@ impl RibManager {
         }
     }
 
+    /// Received and best views of every family, `FlowSpec` included.
     fn advance_table_pages(&mut self) {
+        self.advance_table_pages_except_flowspec();
+        self.advance_flowspec_table_pages();
+    }
+
+    /// Received and best views of unicast and the non-`FlowSpec` families.
+    pub(super) fn advance_table_pages_except_flowspec(&mut self) {
         Self::advance_route_page_version(&mut self.route_page_table_version);
         // A topology built under the old version can serve no further page.
         self.orr_page_topology = None;
+    }
+
+    pub(super) fn advance_flowspec_table_pages(&mut self) {
+        Self::advance_route_page_version(&mut self.flowspec_page_table_version);
     }
 
     pub(super) fn set_peer_group(&mut self, peer: PeerId, group: Option<String>) {
@@ -4387,34 +4405,63 @@ impl RibManager {
         self.export_settings_generation = self.export_settings_generation.wrapping_add(1);
     }
 
+    /// Advertised views of every family, `FlowSpec` included.
     pub(super) fn advance_advertised_pages(&mut self) {
+        self.advance_advertised_pages_except_flowspec();
+        self.advance_flowspec_advertised_pages();
+    }
+
+    /// Advertised views of unicast and the non-`FlowSpec` families.
+    pub(super) fn advance_advertised_pages_except_flowspec(&mut self) {
         Self::advance_route_page_version(&mut self.route_page_advertised_version);
     }
 
+    pub(super) fn advance_flowspec_advertised_pages(&mut self) {
+        Self::advance_route_page_version(&mut self.flowspec_page_advertised_version);
+    }
+
+    /// Every view of every family.
     fn advance_all_route_pages(&mut self) {
         self.advance_table_pages();
         self.advance_advertised_pages();
     }
 
-    fn route_page_versions_snapshot(&self) -> [Option<RoutePageVersion>; 2] {
+    /// Every view of unicast and the non-`FlowSpec` families.
+    pub(super) fn advance_all_route_pages_except_flowspec(&mut self) {
+        self.advance_table_pages_except_flowspec();
+        self.advance_advertised_pages_except_flowspec();
+    }
+
+    /// Every view of `FlowSpec`.
+    pub(super) fn advance_all_flowspec_pages(&mut self) {
+        self.advance_flowspec_table_pages();
+        self.advance_flowspec_advertised_pages();
+    }
+
+    fn route_page_versions_snapshot(&self) -> [Option<RoutePageVersion>; 4] {
         [
             self.route_page_table_version,
             self.route_page_advertised_version,
+            self.flowspec_page_table_version,
+            self.flowspec_page_advertised_version,
         ]
     }
 
-    fn ensure_advertised_pages_advanced(&mut self, snapshot: [Option<RoutePageVersion>; 2]) {
-        // Cover untouched scopes; synchronous internal distribution passes remain uncoalesced.
-        if self.route_page_advertised_version == snapshot[1] {
-            self.advance_advertised_pages();
-        }
-    }
-
-    fn ensure_all_route_pages_advanced(&mut self, snapshot: [Option<RoutePageVersion>; 2]) {
+    /// Advance every version the handled event left untouched; inner
+    /// selection and distribution may already have advanced some.
+    fn ensure_all_route_pages_advanced(&mut self, snapshot: [Option<RoutePageVersion>; 4]) {
         if self.route_page_table_version == snapshot[0] {
-            self.advance_table_pages();
+            self.advance_table_pages_except_flowspec();
         }
-        self.ensure_advertised_pages_advanced(snapshot);
+        if self.route_page_advertised_version == snapshot[1] {
+            self.advance_advertised_pages_except_flowspec();
+        }
+        if self.flowspec_page_table_version == snapshot[2] {
+            self.advance_flowspec_table_pages();
+        }
+        if self.flowspec_page_advertised_version == snapshot[3] {
+            self.advance_flowspec_advertised_pages();
+        }
     }
 
     fn route_page_version(
@@ -4426,6 +4473,20 @@ impl RibManager {
                 self.route_page_table_version
             }
             RouteQueryScope::Advertised { .. } => self.route_page_advertised_version,
+        };
+        version.ok_or(RoutePageError::GenerationExhausted)
+    }
+
+    /// `FlowSpec`'s version for `scope`; never the unicast or family one.
+    fn flowspec_page_version(
+        &self,
+        scope: RouteQueryScope,
+    ) -> Result<RoutePageVersion, RoutePageError> {
+        let version = match scope {
+            RouteQueryScope::Received { .. } | RouteQueryScope::Best => {
+                self.flowspec_page_table_version
+            }
+            RouteQueryScope::Advertised { .. } => self.flowspec_page_advertised_version,
         };
         version.ok_or(RoutePageError::GenerationExhausted)
     }
@@ -4456,12 +4517,20 @@ impl RibManager {
             RibUpdate::PeerUp { .. }
             | RibUpdate::PeerDeleted { .. }
             | RibUpdate::RebindPeer { .. }
-            | RibUpdate::InjectRoute { .. }
+            | RibUpdate::ExpireInjectionLeases { .. } => self.advance_all_route_pages(),
+            // Unicast origination and validation inputs: `FlowSpec`
+            // feasibility reacts only through its own selection.
+            RibUpdate::InjectRoute { .. }
             | RibUpdate::InjectLeasedRoute { .. }
             | RibUpdate::WithdrawInjected { .. }
-            | RibUpdate::ExpireInjectionLeases { .. }
             | RibUpdate::RpkiCacheUpdate { .. }
-            | RibUpdate::AspaTableUpdate { .. } => self.advance_all_route_pages(),
+            | RibUpdate::AspaTableUpdate { .. } => self.advance_all_route_pages_except_flowspec(),
+            // Even a no-op re-add advances, as unicast injection does.
+            RibUpdate::InjectFlowSpec { .. }
+            | RibUpdate::InjectLeasedFlowSpec { .. }
+            | RibUpdate::InjectGuardedFlowSpec { .. }
+            | RibUpdate::WithdrawFlowSpec { .. }
+            | RibUpdate::WithdrawGuardedFlowSpec { .. } => self.advance_all_flowspec_pages(),
             _ => {}
         }
     }
@@ -7057,6 +7126,36 @@ impl RibManager {
             } => {
                 self.send_received_flowspec(peer, filter.as_ref(), reply);
             }
+            RibUpdate::QueryFlowSpecRoutesPage {
+                scope,
+                filter,
+                after,
+                expected_version,
+                page_size,
+                reply,
+            } => self.handle_query_flowspec_routes_page(
+                scope,
+                filter.as_ref(),
+                after.as_ref(),
+                expected_version,
+                page_size,
+                reply,
+            ),
+            RibUpdate::QueryReceivedFlowSpecRoutesPage {
+                peer,
+                filter,
+                after,
+                expected_version,
+                page_size,
+                reply,
+            } => self.handle_query_received_flowspec_routes_page(
+                peer,
+                filter.as_ref(),
+                after.as_ref(),
+                expected_version,
+                page_size,
+                reply,
+            ),
             RibUpdate::ExplainEvpnRoute {
                 key,
                 received_from,
@@ -8142,7 +8241,7 @@ impl RibManager {
             return;
         }
         // Grouped VPN pages read the current membership even when emission defers.
-        self.advance_advertised_pages();
+        self.advance_advertised_pages_except_flowspec();
         let Some(new) = membership else {
             self.peer_rt_membership.remove(&peer);
             return;
