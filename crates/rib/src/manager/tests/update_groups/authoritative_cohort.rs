@@ -2,6 +2,7 @@
 //! shared cohort is attributed once, to the guarded input that stopped it.
 
 use super::*;
+use crate::manager::initial_member_replay::PacedFallbackCause;
 
 /// An RFC 7947 control administrator distinct from `community_chain`'s
 /// 65000-administered tags, so only the injected row is control-tagged.
@@ -44,6 +45,30 @@ fn a_tagged_changed_row_counts_inventory_rejected() {
         .apply_export_policy_replacements_synchronously(batch_replacements(movers, &old_policy))
         .unwrap();
     assert_eq!(refusal_count(&manager, "inventory_rejected") - before, 1.0);
+}
+
+#[test]
+fn an_absent_source_group_is_unpublished_table_not_slot_busy() {
+    let mut fleet = batched_pcb_fleet(Some(&community_chain(0xFDE8_0001)));
+    let gid = fleet.manager.grouped_member_of(fleet.members[0]).unwrap();
+    // Present, but the locked shape is the refusal.
+    assert_eq!(
+        fleet.manager.uncertain_policy_destination_refusal(gid),
+        Some(PacedFallbackCause::IneligibleShape)
+    );
+    // A held slot is contention.
+    fleet.manager.paced_policy_destination = Some(usize::MAX);
+    assert_eq!(
+        fleet.manager.uncertain_policy_destination_refusal(gid),
+        Some(PacedFallbackCause::SlotBusy)
+    );
+    fleet.manager.paced_policy_destination = None;
+    // An absent source table is its own cause, never slot contention.
+    assert!(fleet.manager.group_ribs.remove(&gid).is_some());
+    assert_eq!(
+        fleet.manager.uncertain_policy_destination_refusal(gid),
+        Some(PacedFallbackCause::UnpublishedTable)
+    );
 }
 
 /// Intern the destination key a real batch would classify, without building
