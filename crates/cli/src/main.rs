@@ -102,14 +102,45 @@ fn parse_origin(value: &str) -> Result<u32, String> {
     }
 }
 
-/// Canonical multi-word values are snake_case; accept the kebab-case spelling.
-fn snake_case_value(value: &str) -> Result<String, std::convert::Infallible> {
-    Ok(value.replace('-', "_"))
+/// Each value has one spelling, the one output echoes. A value that differs
+/// from an accepted spelling only in `-` vs `_` is a usage error naming that
+/// spelling; any other value passes through to the command's own validation,
+/// so an unknown value keeps its exit code.
+fn reject_case_variant(value: &str, accepted: impl Fn(&str) -> bool) -> Result<String, String> {
+    if !accepted(value) {
+        for spelling in [value.replace('-', "_"), value.replace('_', "-")] {
+            if spelling != value && accepted(&spelling) {
+                return Err(format!("`{value}` was removed; use `{spelling}`"));
+            }
+        }
+    }
+    Ok(value.to_owned())
 }
 
-/// `--type` event filters: normalizes like `snake_case_value` and lists the
-/// scope's accepted names for help and completions. Validation stays in the
-/// command, so an unknown type keeps its argument-error exit code.
+/// `--family`: every spelling a family parser accepts, case variants refused.
+fn family_value(value: &str) -> Result<String, String> {
+    reject_case_variant(value, |family| {
+        parse_family(family).is_some()
+            || commands::rib::parse_vpn_family(Some(family)).is_ok()
+            || commands::rib::parse_labeled_family(Some(family)).is_ok()
+    })
+}
+
+fn ignore_attribute_value(value: &str) -> Result<String, String> {
+    reject_case_variant(value, |name| {
+        commands::diff::IGNORABLE_ATTRIBUTES.contains(&name)
+    })
+}
+
+fn snapshot_view_value(value: &str) -> Result<String, String> {
+    reject_case_variant(value, |view| {
+        ["adj-rib-out-capture", "loc-rib", "adj-rib-in"].contains(&view)
+    })
+}
+
+/// `--type` event filters: refuses case variants and lists the scope's
+/// accepted names for help and completions. Validation stays in the command,
+/// so an unknown type keeps its argument-error exit code.
 #[derive(Clone)]
 struct EventTypeValues(commands::watch::EventTypeScope);
 
@@ -122,9 +153,12 @@ impl clap::builder::TypedValueParser for EventTypeValues {
         arg: Option<&clap::Arg>,
         value: &std::ffi::OsStr,
     ) -> Result<String, clap::Error> {
-        clap::builder::StringValueParser::new()
-            .parse_ref(command, arg, value)
-            .map(|value| value.replace('-', "_"))
+        let value = clap::builder::StringValueParser::new().parse_ref(command, arg, value)?;
+        reject_case_variant(&value, |name| self.0.names().any(|known| known == name)).map_err(
+            |message| {
+                clap::Error::raw(clap::error::ErrorKind::InvalidValue, message).with_cmd(command)
+            },
+        )
     }
 
     fn possible_values(
@@ -134,11 +168,6 @@ impl clap::builder::TypedValueParser for EventTypeValues {
             self.0.names().map(clap::builder::PossibleValue::new),
         ))
     }
-}
-
-/// The inverse of `snake_case_value` for the few older kebab-case values.
-fn kebab_case_value(value: &str) -> Result<String, std::convert::Infallible> {
-    Ok(value.replace('_', "-"))
 }
 
 fn parse_coverage_percentage(value: &str) -> Result<f64, String> {
@@ -155,7 +184,7 @@ fn parse_coverage_percentage(value: &str) -> Result<f64, String> {
 pub enum RouteRpkiState {
     Valid,
     Invalid,
-    #[value(name = "not_found", alias = "not-found")]
+    #[value(name = "not_found")]
     NotFound,
 }
 
@@ -176,11 +205,15 @@ pub enum RouteAspaState {
 //   spelling is removed, not kept as a hidden alias.
 // - One short flag has one meaning across the whole tree. Add a short
 //   form only when it maps to the same long name everywhere it appears.
-// - Enum values: multi-word values are snake_case, matching what JSON
-//   output, the proto and the config echo back (`ipv4_unicast`,
-//   `not_found`, `best_changed`); the kebab-case spelling is accepted as
-//   a hidden alias. The few older kebab-case values keep their spelling
-//   and accept snake_case. Never rename a value that output echoes.
+// - Enum values: one spelling per value, matching what JSON output, the
+//   proto and the config echo back: snake_case (`ipv4_unicast`,
+//   `not_found`, `best_changed`), except `diff snapshot --view`, which
+//   keeps the kebab-case spelling written into the ribsnap header. No
+//   value accepts a second spelling that differs only in `-` vs `_`;
+//   `reject_case_variant` makes one a usage error naming the accepted
+//   spelling. Deliberate short names (`ipv4`, `labeled-v4`, `rs`,
+//   `rs-client`) are not case variants and stay. Never rename a value
+//   that output echoes.
 // - Pagination: a paged read takes `--limit N` plus `--page-token` and
 //   prints the next token. `--limit` never accepts 0 as "all": omit it for
 //   the default, or offer `--all` where a whole-set read exists.
@@ -411,7 +444,7 @@ enum Command {
         action: Option<RibAction>,
 
         /// Address family filter (ipv4_unicast, ipv6_unicast)
-        #[arg(short = 'a', long)]
+        #[arg(short = 'a', long, value_parser = family_value)]
         family: Option<String>,
 
         /// Prefix filter (e.g., 10.0.0.0/24)
@@ -500,7 +533,7 @@ enum Command {
         action: Option<FlowspecAction>,
 
         /// Address family (ipv4_flowspec, ipv6_flowspec, l3vpn_ipv4_flowspec, l3vpn_ipv6_flowspec)
-        #[arg(short = 'a', long)]
+        #[arg(short = 'a', long, value_parser = family_value)]
         family: Option<String>,
     },
 
@@ -528,7 +561,7 @@ enum Command {
         address: Option<String>,
 
         /// Address family filter
-        #[arg(short = 'a', long)]
+        #[arg(short = 'a', long, value_parser = family_value)]
         family: Option<String>,
     },
 
@@ -542,7 +575,7 @@ enum Command {
         address: Option<String>,
 
         /// Address family filter
-        #[arg(short = 'a', long)]
+        #[arg(short = 'a', long, value_parser = family_value)]
         family: Option<String>,
 
         /// Exact prefix filter, e.g. 203.0.113.0/24
@@ -1041,7 +1074,7 @@ enum PolicyAction {
         #[arg(long = "neighbor")]
         neighbor: Option<String>,
         /// Address family filter (ipv4_unicast, ipv6_unicast)
-        #[arg(short = 'a', long)]
+        #[arg(short = 'a', long, value_parser = family_value)]
         family: Option<String>,
         /// Maximum routes to evaluate (default: every route in the snapshot)
         #[arg(long, value_parser = parse_limit_or_all)]
@@ -1085,7 +1118,7 @@ enum PolicyAction {
         #[arg(long = "neighbor")]
         neighbor: String,
         /// Address family filter (ipv4_unicast, ipv6_unicast)
-        #[arg(short = 'a', long)]
+        #[arg(short = 'a', long, value_parser = family_value)]
         family: Option<String>,
         /// Maximum routes to evaluate (default: every route in the snapshot)
         #[arg(long, value_parser = parse_limit_or_all)]
@@ -1481,7 +1514,7 @@ enum NeighborAction {
     /// Re-apply import policy by requesting an inbound route refresh
     RefreshIn {
         /// Address family to refresh
-        #[arg(short = 'a', long)]
+        #[arg(short = 'a', long, value_parser = family_value)]
         family: Option<String>,
     },
     /// Re-send this peer's current exportable outbound routes
@@ -1518,7 +1551,7 @@ enum DiffAction {
         against: String,
 
         /// Address family filter (ipv4_unicast, ipv6_unicast); may be repeated
-        #[arg(short = 'a', long)]
+        #[arg(short = 'a', long, value_parser = family_value)]
         family: Vec<String>,
 
         /// Maximum retained routes per side; exceeding it refuses the
@@ -1535,7 +1568,7 @@ enum DiffAction {
         /// as_path, next_hop, med, local_pref, communities,
         /// extended_communities, large_communities, unknown); may be
         /// repeated
-        #[arg(long, value_parser = snake_case_value)]
+        #[arg(long, value_parser = ignore_attribute_value)]
         ignore_attribute: Vec<String>,
 
         /// Maximum detailed difference rows in human output (--json is
@@ -1613,7 +1646,7 @@ enum SnapshotAction {
         /// Attestation of what the dump is: adj-rib-out-capture (a
         /// per-client post-policy capture; accepted), loc-rib, or
         /// adj-rib-in (both refused as non-comparable)
-        #[arg(long, value_name = "VIEW", value_parser = kebab_case_value)]
+        #[arg(long, value_name = "VIEW", value_parser = snapshot_view_value)]
         view: String,
 
         /// Neighbor address the captured routes were advertised to
@@ -1766,7 +1799,7 @@ enum RibAction {
         /// Neighbor address
         address: String,
         /// Address family filter
-        #[arg(short = 'a', long)]
+        #[arg(short = 'a', long, value_parser = family_value)]
         family: Option<String>,
         /// Print only the number of matching received routes
         #[arg(long, conflicts_with = "age")]
@@ -1791,7 +1824,7 @@ enum RibAction {
         /// Neighbor address
         address: String,
         /// Address family filter
-        #[arg(short = 'a', long)]
+        #[arg(short = 'a', long, value_parser = family_value)]
         family: Option<String>,
         /// Print only the number of matching advertised routes
         #[arg(long, conflicts_with = "age")]
@@ -1871,9 +1904,9 @@ enum RibAction {
     /// Show BGP-LS routes learned from peers (RFC 9552)
     #[command(name = "bgpls", visible_alias = "bgp-ls")]
     BgpLs {
-        /// BGP-LS family filter: linkstate (aliases bgpls, bgp-ls) or
-        /// linkstate_vpn (aliases bgpls-vpn, bgp-ls-vpn)
-        #[arg(short = 'a', long)]
+        /// BGP-LS family filter: linkstate (aliases bgpls, bgp_ls) or
+        /// linkstate_vpn (aliases bgpls_vpn, bgp_ls_vpn)
+        #[arg(short = 'a', long, value_parser = family_value)]
         family: Option<String>,
         /// Neighbor IP address filter
         #[arg(long = "neighbor", value_name = "NEIGHBOR")]
@@ -1887,7 +1920,7 @@ enum RibAction {
     Vpn {
         /// VPN family filter: l3vpn_ipv4_unicast (alias vpnv4) or
         /// l3vpn_ipv6_unicast (alias vpnv6)
-        #[arg(id = "family_view_family", short = 'a', long = "family", global = true)]
+        #[arg(id = "family_view_family", short = 'a', long = "family", global = true, value_parser = family_value)]
         family: Option<String>,
         /// Source neighbor filter for best routes; peer views take a positional neighbor.
         #[arg(long = "neighbor", value_name = "NEIGHBOR")]
@@ -1917,7 +1950,7 @@ enum RibAction {
     Labeled {
         /// Labeled family filter: ipv4_labeled_unicast (alias labeled-v4) or
         /// ipv6_labeled_unicast (alias labeled-v6)
-        #[arg(id = "family_view_family", short = 'a', long = "family", global = true)]
+        #[arg(id = "family_view_family", short = 'a', long = "family", global = true, value_parser = family_value)]
         family: Option<String>,
         /// Source neighbor filter for best routes; peer views take a positional neighbor.
         #[arg(long = "neighbor", value_name = "NEIGHBOR")]
@@ -2022,7 +2055,7 @@ enum FlowspecAction {
         #[arg(value_parser = commands::neighbor::parse_peer_address)]
         peer: String,
         /// Global or VPN FlowSpec family; defaults to both global families
-        #[arg(short = 'a', long)]
+        #[arg(short = 'a', long, value_parser = family_value)]
         family: Option<String>,
     },
     /// Show retained received candidates, including infeasible and nonselected rules
@@ -2031,13 +2064,13 @@ enum FlowspecAction {
         #[arg(value_parser = commands::neighbor::parse_peer_address)]
         peer: String,
         /// Global or VPN FlowSpec family; defaults to both global families
-        #[arg(short = 'a', long)]
+        #[arg(short = 'a', long, value_parser = family_value)]
         family: Option<String>,
     },
     /// Add a FlowSpec rule
     Add {
         /// Address family (ipv4_flowspec, ipv6_flowspec, l3vpn_ipv4_flowspec, l3vpn_ipv6_flowspec)
-        #[arg(short = 'a', long)]
+        #[arg(short = 'a', long, value_parser = family_value)]
         family: String,
         /// Route distinguisher (required for VPN families), e.g. 65000:100
         #[arg(long)]
@@ -2055,7 +2088,7 @@ enum FlowspecAction {
     /// Delete a FlowSpec rule
     Delete {
         /// Address family (ipv4_flowspec, ipv6_flowspec, l3vpn_ipv4_flowspec, l3vpn_ipv6_flowspec)
-        #[arg(short = 'a', long)]
+        #[arg(short = 'a', long, value_parser = family_value)]
         family: String,
         /// Route distinguisher identifying the VPN rule
         #[arg(long)]
@@ -2090,7 +2123,7 @@ enum EventsAction {
         address: Option<String>,
 
         /// Address family filter
-        #[arg(short = 'a', long)]
+        #[arg(short = 'a', long, value_parser = family_value)]
         family: Option<String>,
 
         /// Exact prefix filter, e.g. 203.0.113.0/24
@@ -10902,9 +10935,9 @@ printf '%s\n' "${COMPREPLY[@]}"
             "rbgp policy chain set-export --neighbor 10.0.0.2 export-policy fallback-policy",
             "rbgp watch --family ipv6",
             "rbgp flowspec --family ipv4_flowspec",
-            "rbgp flowspec add --family ipv6-flowspec",
+            "rbgp flowspec add --family ipv6_flowspec",
             "rbgp rib --family ipv4_unicast",
-            "rbgp rib --family ipv4-unicast advertised 192.0.2.1",
+            "rbgp rib --family ipv4_unicast advertised 192.0.2.1",
             "rbgp rib received 192.0.2.1 --family ipv6_unicast",
             "rbgp rib --family bgpls bgpls",
             "rbgp rib --family vpnv4 vpn",
@@ -10920,8 +10953,8 @@ printf '%s\n' "${COMPREPLY[@]}"
     #[test]
     fn rib_explain_family_preserves_matching_aliases_and_selectors() {
         for (prefix, families) in [
-            ("203.0.113.0/24", ["ipv4", "ipv4_unicast", "ipv4-unicast"]),
-            ("2001:db8::/32", ["ipv6", "ipv6_unicast", "ipv6-unicast"]),
+            ("203.0.113.0/24", ["ipv4", "ipv4_unicast"]),
+            ("2001:db8::/32", ["ipv6", "ipv6_unicast"]),
         ] {
             for family in std::iter::once("").chain(families) {
                 let family = if family.is_empty() {
@@ -11273,7 +11306,7 @@ printf '%s\n' "${COMPREPLY[@]}"
             "from-mrt",
             "dump.mrt",
             "--view",
-            "adj_rib_out_capture",
+            "adj-rib-out-capture",
             flag,
             "192.0.2.1",
             asn_flag,
@@ -11375,19 +11408,14 @@ printf '%s\n' "${COMPREPLY[@]}"
             ])
             .is_err()
         );
-        for value in ["not_found", "not-found"] {
-            let cli = Cli::try_parse_from(["rbgp", "rib", "--rpki-state", value]).unwrap();
-            let Command::Rib { rpki_state, .. } = cli.command else {
-                panic!("expected Rib");
-            };
-            assert_eq!(rpki_state, Some(RouteRpkiState::NotFound), "{value}");
-        }
+        let cli = Cli::try_parse_from(["rbgp", "rib", "--rpki-state", "not_found"]).unwrap();
+        let Command::Rib { rpki_state, .. } = cli.command else {
+            panic!("expected Rib");
+        };
+        assert_eq!(rpki_state, Some(RouteRpkiState::NotFound));
         for (value, rs_client) in [
             ("rs-client", true),
-            ("rs_client", true),
             ("route_server_client", true),
-            ("route-server-client", true),
-            ("route-server", false),
             ("route_server", false),
             ("rs", false),
         ] {
@@ -11422,7 +11450,7 @@ printf '%s\n' "${COMPREPLY[@]}"
             "events",
             "sessions",
             "--type",
-            "state-changed,peer_enabled",
+            "state_changed,peer_enabled",
         ])
         .unwrap();
         let Command::Events {
@@ -12076,5 +12104,101 @@ printf '%s\n' "${COMPREPLY[@]}"
                 }
             }
         }
+    }
+
+    /// One spelling per enum value (see the CLI conventions block): fails
+    /// when any flag's possible values, aliases included, hold two
+    /// spellings that differ only in `-` vs `_`, or when a `--family` flag
+    /// accepts a removed case spelling.
+    #[test]
+    fn enum_values_have_one_spelling() {
+        fn walk(cmd: &clap::Command, path: &str, problems: &mut Vec<String>) {
+            for arg in cmd.get_arguments() {
+                let flag = arg.get_long().unwrap_or(arg.get_id().as_str());
+                let mut seen = std::collections::BTreeMap::<String, String>::new();
+                for value in arg.get_possible_values() {
+                    for spelling in value.get_name_and_aliases() {
+                        if let Some(other) =
+                            seen.insert(spelling.replace('-', "_"), spelling.to_owned())
+                        {
+                            problems.push(format!(
+                                "`{path} --{flag}` accepts both `{other}` and `{spelling}`"
+                            ));
+                        }
+                    }
+                }
+                let accepts = |value: &str| {
+                    clap::Command::new("probe")
+                        .arg(
+                            clap::Arg::new("family")
+                                .long("family")
+                                .value_parser(arg.get_value_parser().clone()),
+                        )
+                        .try_get_matches_from(["probe", "--family", value])
+                        .is_ok()
+                };
+                if flag == "family" && accepts("ipv4-unicast") {
+                    problems.push(format!(
+                        "`{path} --family` accepts `ipv4-unicast`; use value_parser = family_value"
+                    ));
+                }
+            }
+            for sub in cmd.get_subcommands() {
+                walk(sub, &format!("{path} {}", sub.get_name()), problems);
+            }
+        }
+
+        let mut cmd = cli_command(BINARY_NAME);
+        cmd.build();
+        let mut problems = Vec::new();
+        walk(&cmd, BINARY_NAME, &mut problems);
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    #[test]
+    fn removed_case_spellings_name_the_accepted_spelling() {
+        assert_eq!(family_value("ipv4"), Ok("ipv4".to_owned()));
+        assert_eq!(family_value("labeled-v4"), Ok("labeled-v4".to_owned()));
+        // An unknown value keeps the command's own error and exit code.
+        assert_eq!(family_value("bogus-family"), Ok("bogus-family".to_owned()));
+        for (removed, accepted) in [
+            ("ipv4-unicast", "ipv4_unicast"),
+            ("ipv6-unicast", "ipv6_unicast"),
+            ("ipv4-flowspec", "ipv4_flowspec"),
+            ("ipv6-flowspec", "ipv6_flowspec"),
+            ("l3vpn-ipv4-flowspec", "l3vpn_ipv4_flowspec"),
+            ("l3vpn-ipv6-flowspec", "l3vpn_ipv6_flowspec"),
+            ("bgp-ls", "bgp_ls"),
+            ("bgpls-vpn", "bgpls_vpn"),
+            ("bgp-ls-vpn", "bgp_ls_vpn"),
+            ("linkstate-vpn", "linkstate_vpn"),
+            ("vpn-ipv4", "vpn_ipv4"),
+            ("vpn-ipv6", "vpn_ipv6"),
+            ("labeled_v4", "labeled-v4"),
+            ("labeled_v6", "labeled-v6"),
+        ] {
+            assert_eq!(
+                family_value(removed),
+                Err(format!("`{removed}` was removed; use `{accepted}`"))
+            );
+        }
+        assert_eq!(
+            ignore_attribute_value("local-pref"),
+            Err("`local-pref` was removed; use `local_pref`".to_owned())
+        );
+        assert_eq!(
+            snapshot_view_value("adj_rib_in"),
+            Err("`adj_rib_in` was removed; use `adj-rib-in`".to_owned())
+        );
+        let Err(error) = Cli::try_parse_from(["rbgp", "events", "watch", "--type", "best-changed"])
+        else {
+            panic!("best-changed must fail parsing");
+        };
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
+        assert!(
+            error
+                .to_string()
+                .contains("`best-changed` was removed; use `best_changed`")
+        );
     }
 }

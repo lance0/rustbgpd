@@ -242,19 +242,14 @@ pub fn colored_event_type(event_type: &str) -> String {
 /// Map address family string to proto enum value.
 pub fn parse_family(family: &str) -> Option<i32> {
     match family {
-        "ipv4_unicast" | "ipv4-unicast" | "ipv4" => Some(proto::AddressFamily::Ipv4Unicast as i32),
-        "ipv6_unicast" | "ipv6-unicast" | "ipv6" => Some(proto::AddressFamily::Ipv6Unicast as i32),
-        "ipv4_flowspec" | "ipv4-flowspec" => Some(proto::AddressFamily::Ipv4Flowspec as i32),
-        "ipv6_flowspec" | "ipv6-flowspec" => Some(proto::AddressFamily::Ipv6Flowspec as i32),
-        "l3vpn_ipv4_flowspec" | "l3vpn-ipv4-flowspec" => {
-            Some(proto::AddressFamily::L3vpnIpv4Flowspec as i32)
-        }
-        "l3vpn_ipv6_flowspec" | "l3vpn-ipv6-flowspec" => {
-            Some(proto::AddressFamily::L3vpnIpv6Flowspec as i32)
-        }
-        "bgpls" | "bgp_ls" | "bgp-ls" | "linkstate" => Some(proto::AddressFamily::BgpLs as i32),
-        "bgpls_vpn" | "bgpls-vpn" | "bgp_ls_vpn" | "bgp-ls-vpn" | "linkstate_vpn"
-        | "linkstate-vpn" => Some(proto::AddressFamily::BgpLsVpn as i32),
+        "ipv4_unicast" | "ipv4" => Some(proto::AddressFamily::Ipv4Unicast as i32),
+        "ipv6_unicast" | "ipv6" => Some(proto::AddressFamily::Ipv6Unicast as i32),
+        "ipv4_flowspec" => Some(proto::AddressFamily::Ipv4Flowspec as i32),
+        "ipv6_flowspec" => Some(proto::AddressFamily::Ipv6Flowspec as i32),
+        "l3vpn_ipv4_flowspec" => Some(proto::AddressFamily::L3vpnIpv4Flowspec as i32),
+        "l3vpn_ipv6_flowspec" => Some(proto::AddressFamily::L3vpnIpv6Flowspec as i32),
+        "bgpls" | "bgp_ls" | "linkstate" => Some(proto::AddressFamily::BgpLs as i32),
+        "bgpls_vpn" | "bgp_ls_vpn" | "linkstate_vpn" => Some(proto::AddressFamily::BgpLsVpn as i32),
         _ => None,
     }
 }

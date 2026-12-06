@@ -522,7 +522,7 @@ async fn atomic_aggregate_and_aggregator_survive_adj_rib_in_to_export() {
     // (a) Adj-RIB-In: the source's route was accepted, not treat-as-withdrawn.
     let source = peer_addr(SOURCE).to_string();
     let received_json = rbgp
-        .run(&["-j", "rib", "received", &source, "-a", "ipv4-unicast"])
+        .run(&["-j", "rib", "received", &source, "-a", "ipv4_unicast"])
         .await
         .expect("rbgp rib received");
     assert!(

@@ -377,7 +377,7 @@ run_diff() {
     docker exec "$RUSTBGPD" rbgp -s http://127.0.0.1:50051 -j \
         diff advertised --neighbor "$TARGET_ADDR" \
         --against /tmp/m92-incumbent.ndjson \
-        --family ipv4-unicast --family ipv6-unicast >"$result"
+        --family ipv4_unicast --family ipv6_unicast >"$result"
     rc=$?
     set -e
     capture_incumbent "$raw2"
