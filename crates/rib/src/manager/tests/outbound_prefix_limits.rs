@@ -576,6 +576,7 @@ fn source_excluded_route_does_not_consume_grouped_capacity() {
         &mut announce,
         &mut next_hop_override,
         &[],
+        None,
     ));
     assert_eq!(announce.len(), 2);
     assert_eq!(announce[0].prefix, own_route.prefix);

@@ -499,7 +499,7 @@ async fn prepend_toward_target_asn_only() {
 
 /// One-statement permit-everything export chain applying `mods` to
 /// every route.
-fn modifying_export_chain(
+pub(super) fn modifying_export_chain(
     mods: rustbgpd_policy::RouteModifications,
 ) -> rustbgpd_policy::PolicyChain {
     rustbgpd_policy::PolicyChain::new(vec![rustbgpd_policy::Policy {

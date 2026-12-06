@@ -101,7 +101,7 @@ use payload::{
 
 use super::helpers::{LOCAL_PEER, routes_equal, vpn_routes_equal_for_target};
 use super::{PolicyFilteredRouteKey, RibManager, RtcMembership};
-use crate::adj_rib_out::AdjRibOut;
+use crate::adj_rib_out::{AdjRibOut, is_unicast_host};
 use crate::route::{EvpnRibRoute, Route, VpnRibRoute, VpnRibRouteKey};
 use crate::update::{
     DatasetSwap, ExactExportKey, RibCommandError, RouteQueryKey, UpdateGroupClassification,
@@ -3531,7 +3531,7 @@ impl RibManager {
             .flatten()
     }
 
-    pub(super) fn initial_group_admitted_counts(&self, peer: PeerId) -> Option<[usize; 6]> {
+    pub(super) fn initial_group_admitted_counts(&self, peer: PeerId) -> Option<[usize; 8]> {
         if !self.retain_initial_group_admitted(peer) {
             return None;
         }
@@ -3547,40 +3547,76 @@ impl RibManager {
             })
     }
 
+    /// The current writer's receipt is an exact zero, whether or not it is
+    /// retained right now. A first send this receipt cannot count must clear
+    /// it before a later retention could expose a false baseline.
+    pub(super) fn fresh_empty_initial_group_admitted(&self, peer: PeerId) -> bool {
+        let (Some(session), Some(sender)) = (
+            self.outbound_session_ids.get(&peer),
+            self.outbound_peers.get(&peer),
+        ) else {
+            return false;
+        };
+        self.live_sessions.get(&peer).is_some_and(|records| {
+            records.iter().any(|record| {
+                record.session_id == *session
+                    && record.outbound_tx.same_channel(sender)
+                    && record.selection_initial_admitted_valid
+                    && record.selection_initial_admitted == [0; 8]
+            })
+        })
+    }
+
     /// Seed once at the exceptional initial replay. Ordinary sends never
     /// walk the proof universe.
     pub(super) fn seed_initial_group_admitted_counts(&mut self, peer: PeerId) {
         if self.initial_group_admitted(peer).is_none() {
             return;
         }
-        let mut counts = [0; 6];
+        let mut counts = [0; 8];
         let mut previous_prefix = None;
         if let Some(admitted) = self.initial_group_admitted(peer) {
             for key in admitted.iter_with_checkpoint(|force| self.replacement_checkpoint(force)) {
-                let slot = match key {
+                let (slot, host) = match key {
                     ExactExportKey::Unicast(prefix, _) => {
                         let slot = usize::from(matches!(prefix, Prefix::V6(_)));
                         if previous_prefix != Some(prefix) {
                             counts[4 + slot] += 1;
                             previous_prefix = Some(prefix);
                         }
-                        slot
+                        (slot, is_unicast_host(&prefix))
                     }
-                    ExactExportKey::Vpn(key) => 2 + usize::from(key.afi_safi().0 == Afi::Ipv6),
+                    ExactExportKey::Vpn(key) => {
+                        (2 + usize::from(key.afi_safi().0 == Afi::Ipv6), false)
+                    }
                     _ => continue,
                 };
                 counts[slot] += 1;
+                if host {
+                    counts[6 + slot] += 1;
+                }
             }
         }
         self.set_initial_group_admitted_counts(peer, counts);
     }
 
-    pub(super) fn set_initial_group_admitted_counts(&mut self, peer: PeerId, counts: [usize; 6]) {
+    pub(super) fn set_initial_group_admitted_counts(&mut self, peer: PeerId, counts: [usize; 8]) {
         if let Some(session) = self.outbound_session_ids.get(&peer).copied()
             && let Some(record) = self.newest_live_session_mut(peer, session)
         {
             record.selection_initial_admitted = counts;
             record.selection_initial_admitted_valid = true;
+        }
+    }
+
+    /// A successful first send this receipt cannot count leaves it unknown:
+    /// the writer now carries rows the exact-zero baseline never named.
+    pub(super) fn invalidate_initial_group_admitted_counts(&mut self, peer: PeerId) {
+        if let Some(session) = self.outbound_session_ids.get(&peer).copied()
+            && let Some(record) = self.newest_live_session_mut(peer, session)
+        {
+            record.selection_initial_admitted = [0; 8];
+            record.selection_initial_admitted_valid = false;
         }
     }
 
@@ -3594,7 +3630,7 @@ impl RibManager {
         peer: PeerId,
         announce: &[Route],
         source_exclusion: Option<PeerId>,
-    ) -> Option<[usize; 6]> {
+    ) -> Option<[usize; 8]> {
         let mut counts = self.initial_group_admitted_counts(peer)?;
         #[cfg(test)]
         if let Some(admitted) = self.initial_group_admitted(peer) {
@@ -3618,6 +3654,9 @@ impl RibManager {
             let slot = usize::from(matches!(route.prefix, Prefix::V6(_)));
             counts[slot] = counts[slot].checked_add(1)?;
             counts[4 + slot] = counts[4 + slot].checked_add(1)?;
+            if is_unicast_host(&route.prefix) && counts[6 + slot] != usize::MAX {
+                counts[6 + slot] = counts[6 + slot].checked_add(1)?;
+            }
         }
         Some(counts)
     }
@@ -3632,7 +3671,7 @@ impl RibManager {
         source_exclusion: Option<PeerId>,
         vpn_announce: &[VpnRibRoute],
         vpn_withdraw: &[VpnRibRouteKey],
-    ) -> Option<[usize; 6]> {
+    ) -> Option<[usize; 8]> {
         let mut counts = self.initial_group_admitted_counts(peer)?;
         let admitted = self.initial_group_admitted(peer)?;
         let mut prefixes: crate::fast_hash::FastMap<Prefix, (usize, usize)> =
@@ -3645,6 +3684,9 @@ impl RibManager {
             if admitted.contains(&ExactExportKey::Unicast(prefix, path_id)) {
                 let slot = usize::from(matches!(prefix, Prefix::V6(_)));
                 counts[slot] = counts[slot].checked_sub(1)?;
+                if is_unicast_host(&prefix) && counts[6 + slot] != usize::MAX {
+                    counts[6 + slot] = counts[6 + slot].checked_sub(1)?;
+                }
                 let entry = prefixes.entry(prefix).or_insert_with(|| {
                     let old = admitted
                         .unicast_prefix_paths(prefix, &mut |_| self.replacement_checkpoint(false));
@@ -3671,6 +3713,9 @@ impl RibManager {
             {
                 let slot = usize::from(matches!(route.prefix, Prefix::V6(_)));
                 counts[slot] = counts[slot].checked_add(1)?;
+                if is_unicast_host(&route.prefix) && counts[6 + slot] != usize::MAX {
+                    counts[6 + slot] = counts[6 + slot].checked_add(1)?;
+                }
                 let entry = prefixes.entry(route.prefix).or_insert_with(|| {
                     let old = admitted.unicast_prefix_paths(route.prefix, &mut |_| {
                         self.replacement_checkpoint(false);
@@ -3707,6 +3752,18 @@ impl RibManager {
         Some(counts)
     }
 
+    pub(super) fn selection_local_source_changed_for_key(
+        &self,
+        prefix: &Prefix,
+        source: crate::adj_rib_out::LocalExportSource,
+    ) -> bool {
+        self.ribs
+            .get(&PeerId::LOCAL)
+            .and_then(|rib| rib.get(prefix, source.path_id))
+            .and_then(crate::adj_rib_out::LocalExportSource::from_route)
+            != Some(source)
+    }
+
     /// A frozen local source that disappears or loses RTBH eligibility needs
     /// actual-key replay even if another globally selected source is unchanged.
     pub(super) fn selection_local_source_changed(
@@ -3719,13 +3776,7 @@ impl RibManager {
         };
         let changed = |prefix, output_id| {
             out.local_export_source(&prefix, output_id)
-                .is_some_and(|source| {
-                    self.ribs
-                        .get(&crate::manager::helpers::LOCAL_PEER)
-                        .and_then(|rib| rib.get(&prefix, source.path_id))
-                        .and_then(crate::adj_rib_out::LocalExportSource::from_route)
-                        != Some(source)
-                })
+                .is_some_and(|source| self.selection_local_source_changed_for_key(&prefix, source))
         };
         for &prefix in prefixes {
             self.replacement_checkpoint(false);
@@ -3737,6 +3788,11 @@ impl RibManager {
                     &mut |path_id| any |= changed(prefix, path_id),
                 );
                 if any {
+                    return true;
+                }
+            } else if self.add_path_send_max_for_prefix(peer, &prefix) == 0 {
+                // A keys-only handoff keeps writer provenance, not bodies.
+                if changed(prefix, 0) {
                     return true;
                 }
             } else if out.iter_prefix(&prefix).any(|route| {
@@ -3904,11 +3960,27 @@ impl RibManager {
                             lens.vpn[1],
                             rib.unicast_prefix_count(Afi::Ipv4),
                             rib.unicast_prefix_count(Afi::Ipv6),
+                            rib.unicast_host_key_count(Afi::Ipv4),
+                            rib.unicast_host_key_count(Afi::Ipv6),
                         ])
                     } else {
                         let uc = self.grouped_advertised_unicast_lens(peer)?;
                         let vpn = self.grouped_vpn_advertised_lens(peer).unwrap_or([0; 2]);
-                        Some([uc[0], uc[1], vpn[0], vpn[1], uc[0], uc[1]])
+                        // A grouped member's advertised host keys depend on its
+                        // own-source split, its exact-export rejections and lane
+                        // substitutions, so they are not derivable without a
+                        // full advertised-view walk. Leave them unknown rather
+                        // than infer zero.
+                        Some([
+                            uc[0],
+                            uc[1],
+                            vpn[0],
+                            vpn[1],
+                            uc[0],
+                            uc[1],
+                            usize::MAX,
+                            usize::MAX,
+                        ])
                     }
                 })
                 .flatten()
@@ -3925,7 +3997,29 @@ impl RibManager {
             }
             if self.initial_group_admitted(peer).is_some() {
                 self.seed_initial_group_admitted_counts(peer);
-            } else if let Some(previous) = previous {
+            } else if let Some(mut previous) = previous {
+                // The bounded capture refused, so this clean member has no
+                // receipt. No mutating work was admitted since the hook and a
+                // failed capture publishes no Complete proof, so the group
+                // table still projects the pre-capture member view. Count its
+                // host keys in one checkpointed pass over the same unicast
+                // table as capture: at most one projected row per staged
+                // (prefix, path_id), including lane substitutions. A refusal
+                // can end capture early; this pass still visits the whole
+                // table, but never runs on capture success or on dirty retry.
+                if self.grouped_member_of(peer).is_some()
+                    && (previous[6] == usize::MAX || previous[7] == usize::MAX)
+                    && let Some(routes) = self.grouped_advertised_routes_iter(peer)
+                {
+                    let mut hosts = [0_usize; 2];
+                    for route in routes {
+                        if is_unicast_host(&route.prefix) {
+                            hosts[usize::from(matches!(route.prefix, Prefix::V6(_)))] += 1;
+                        }
+                    }
+                    previous[6] = hosts[0];
+                    previous[7] = hosts[1];
+                }
                 self.set_initial_group_admitted_counts(peer, previous);
             }
         }
@@ -3963,7 +4057,7 @@ impl RibManager {
             record.selection_initial_pending = false;
             record.selection_partial_pending = [false; 4];
             record.selection_partial_caught_up = false;
-            record.selection_initial_admitted = [0; 6];
+            record.selection_initial_admitted = [0; 8];
             record.selection_initial_admitted_valid = false;
         }
     }
@@ -4104,15 +4198,74 @@ impl RibManager {
         }
         // A source-flip member-scoped withdraw (this member is the delta's
         // new source) keeps the key IN the table, invisible to tombstones.
-        let lost: Vec<(Prefix, u32)> = stage
+        // A held grouped receiver whose proof was refused has no body
+        // proof: an in-place replacement at the same key looks unchanged to
+        // provenance. Retain the output key of a local row this writer has
+        // already proven, so the refused-proof retry replays it once. Keys
+        // still projected keep the candidate (the resync's retention guard
+        // never turns it into a withdrawal); a later success consumes it.
+        let mut candidates: Vec<(Prefix, u32)> = stage
             .member_scoped_withdraws(peer, &|| self.replacement_checkpoint(false))
             .collect();
-        if !lost.is_empty() {
+        // Record a missed local replacement only for a refused writer. A
+        // reconnect can miss it before the retry sets selection_partial_pending.
+        if self.selection_deferred_any()
+            && self.admission_proof_refused(peer)
+            && self.selection_receiver_held_families(peer)[..2].contains(&true)
+            && let Some(rib) = self
+                .adj_ribs_out
+                .get(&peer)
+                .filter(|rib| rib.has_local_export_sources())
+        {
+            let proven = |key: &(Prefix, u32)| rib.local_export_source(&key.0, key.1).is_some();
+            candidates.extend(
+                stage
+                    .deltas
+                    .iter()
+                    .inspect(|_| self.replacement_checkpoint(false))
+                    .filter(|delta| {
+                        delta
+                            .new
+                            .as_ref()
+                            .is_some_and(|(route, _)| route.peer == PeerId::LOCAL)
+                    })
+                    .map(|delta| (delta.prefix, delta.path_id))
+                    .filter(proven),
+            );
+            candidates.extend(stage.lane_deltas.iter().filter_map(|delta| {
+                self.replacement_checkpoint(false);
+                (delta.emit_target == Some(peer)
+                    && delta
+                        .new
+                        .as_ref()
+                        .is_some_and(|entry| entry.route.peer == PeerId::LOCAL))
+                .then_some((delta.prefix, 0))
+                .filter(proven)
+            }));
+            if !stage.rs_transitions.is_empty()
+                && let Some(rs) = self.rs_control_context(peer)
+            {
+                // A stripped tag can change this member's AS_PATH without a
+                // body delta. Resync already derives suppressions as withdraws.
+                candidates.extend(stage.rs_transitions.iter().filter_map(|transition| {
+                    self.replacement_checkpoint(false);
+                    let key = (transition.prefix, transition.path_id);
+                    (transition.route.peer == PeerId::LOCAL
+                        && proven(&key)
+                        && matches!(
+                            transition.change_for(peer, rs),
+                            payload::RsTagChange::Announce { .. }
+                        ))
+                    .then_some(key)
+                }));
+            }
+        }
+        if !candidates.is_empty() {
             self.pending_extra_withdraws
                 .entry(peer)
                 .or_default()
                 .unicast
-                .extend(lost);
+                .extend(candidates);
         }
     }
 

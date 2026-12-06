@@ -30,8 +30,41 @@ pub(super) fn connect_session(
     restarting: bool,
     private: bool,
 ) -> mpsc::Receiver<OutboundRouteUpdate> {
+    connect_session_mode(
+        manager,
+        address,
+        session_id,
+        capacity,
+        waiter,
+        restarting,
+        if private {
+            ExportMode::Private
+        } else {
+            ExportMode::SingleBest
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+enum ExportMode {
+    Private,
+    SingleBest,
+    PerClientBest,
+}
+
+/// [`connect_session`] in either outbound best-path mode. Per-client-best
+/// groups stage the exception lane, so a regression must cover both.
+fn connect_session_mode(
+    manager: &mut RibManager,
+    address: Ipv4Addr,
+    session_id: u64,
+    capacity: usize,
+    waiter: bool,
+    restarting: bool,
+    mode: ExportMode,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
     let peer = peer_v4(address);
-    let export_policy = private.then(|| {
+    let export_policy = matches!(mode, ExportMode::Private).then(|| {
         let mut chain =
             deny_prefixes_chain(&[Prefix::V4(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0))]);
         let entry = &mut chain.policies[0].policy.entries[0];
@@ -66,7 +99,7 @@ pub(super) fn connect_session(
         is_ebgp: true,
         route_reflector_client: false,
         orr_vantage: None,
-        per_client_best: false,
+        per_client_best: matches!(mode, ExportMode::PerClientBest),
         interpret_rfc1997: true,
         add_path_send_families: vec![],
         add_path_send_max: 0,
@@ -444,7 +477,8 @@ fn private_dirty_resync_exports_rtbh_without_withdrawing_a_frozen_ordinary_adver
 fn target_with_policy(
     manager: &mut RibManager,
     policy: rustbgpd_policy::PolicyChain,
-    mode: usize,
+    per_client: bool,
+    add_path_max: u32,
 ) -> mpsc::Receiver<OutboundRouteUpdate> {
     let peer = peer_v4(OBSERVER);
     let session_id = u64::from(OBSERVER.octets()[3]);
@@ -470,11 +504,11 @@ fn target_with_policy(
     } = &mut up
     {
         *export_policy = Some(policy);
-        *per_client_best = mode != 2;
+        *per_client_best = per_client;
         *sendable_families = vec![FAMILY];
-        if mode == 2 {
-            *add_path_send_families = add_path_limits([FAMILY], 4);
-            *add_path_send_max = 4;
+        if add_path_max != 0 {
+            *add_path_send_families = add_path_limits([FAMILY], add_path_max);
+            *add_path_send_max = add_path_max;
         }
     }
     manager.handle_update(up);
@@ -511,7 +545,7 @@ fn inject_aggregate(manager: &mut RibManager, prefix: Ipv4Prefix, path_id: u32, 
     result.try_recv().unwrap().unwrap();
 }
 
-fn apply_wire(
+pub(super) fn apply_wire(
     rx: &mut mpsc::Receiver<OutboundRouteUpdate>,
     wire: &mut std::collections::HashMap<(Prefix, u32), Route>,
 ) -> Vec<OutboundRouteUpdate> {
@@ -557,7 +591,8 @@ fn dirty_recovery_preserves_target_ordinary_choice_when_global_rtbh_is_denied() 
             let mut rx = target_with_policy(
                 &mut manager,
                 rustbgpd_policy::PolicyChain::from_named(policy.policies),
-                mode,
+                mode != 2,
+                if mode == 2 { 4 } else { 0 },
             );
             let _initial = rx.try_recv().map(delivered).unwrap();
             assert_eq!(
@@ -689,6 +724,7 @@ fn policy_stripped_blackhole_removal_withdraws_original_rtbh_intent() {
         let mut rx = target_with_policy(
             &mut manager,
             rustbgpd_policy::PolicyChain::from_named(policy.policies),
+            true,
             0,
         );
         let _initial = rx.try_recv().map(delivered).unwrap();
@@ -748,7 +784,8 @@ fn final_encoder_refusal_keeps_frozen_ordinary_capacity_and_recovery_owned() {
     let mut rx = target_with_policy(
         &mut manager,
         rustbgpd_policy::PolicyChain::from_named(policy.policies),
-        1,
+        true,
+        0,
     );
     let _initial = rx.try_recv().map(delivered).unwrap();
     super::outbound_prefix_limits::prepare(
@@ -882,6 +919,7 @@ fn clean_group_to_private_preserves_original_local_source_provenance() {
         let mut rx = target_with_policy(
             &mut manager,
             rustbgpd_policy::PolicyChain::from_named(policy.policies),
+            true,
             0,
         );
         let _initial = rx.try_recv().map(delivered).unwrap();
@@ -1462,12 +1500,18 @@ fn partial_family_release_wakes_omitted_data_before_its_initial_eor() {
 
 #[test]
 fn refused_partial_admission_proof_keeps_actual_inventory_and_counts_until_release() {
+    for received_length in [24, 32] {
+        check_refused_host_inventory(received_length);
+    }
+}
+
+fn check_refused_host_inventory(received_length: u8) {
     let mut manager = manager_with_dormant_waiter();
     let _source = connect(&mut manager, SOURCE, 64, false, false);
     let observer = peer_v4(OBSERVER);
     let mut rx = connect(&mut manager, OBSERVER, 1, false, false);
     rx.try_recv().map(delivered).unwrap();
-    let ordinary = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let ordinary = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), received_length);
     manager.handle_update(RibUpdate::RoutesReceived {
         peer: peer_v4(SOURCE),
         session_id: 81,
@@ -1499,17 +1543,51 @@ fn refused_partial_admission_proof_keeps_actual_inventory_and_counts_until_relea
     );
     assert!(manager.group_recovery_fallback(observer).is_some());
     apply_wire(&mut rx, &mut wire);
+    // A received host makes a missing local key ambiguous. A received
+    // aggregate occupies no host key, so the second host can be counted now.
+    let proven = received_length != 32;
+    let expected = 2 + usize::from(proven);
+    assert_eq!(wire.len(), expected);
+    assert_eq!(manager.actual_unicast_advertised_count(observer), expected);
     assert_eq!(
-        wire.len(),
-        2,
-        "unknown held OLD refuses partial admission rather than discarding its proof"
+        manager.neighbor_rib_snapshot(observer).advertised_count,
+        expected
     );
-    assert_eq!(manager.actual_unicast_advertised_count(observer), 2);
-    assert_eq!(manager.neighbor_rib_snapshot(observer).advertised_count, 2);
-    assert_cached_actual_surfaces(&mut manager, observer, 2);
+    assert_cached_actual_surfaces(&mut manager, observer, u32::try_from(expected).unwrap());
     assert!(manager.dirty_peers.contains(&observer));
     assert!(wire.contains_key(&(Prefix::V4(ordinary), 0)));
-    assert!(!wire.contains_key(&(Prefix::V4(second), 0)));
+    assert_eq!(wire.contains_key(&(Prefix::V4(second), 0)), proven);
+    if proven {
+        // The same source and output key can change attributes behind a
+        // full writer. Presence proves a count-neutral replacement, not
+        // that the peer already has its new body.
+        let permit = manager.outbound_peers[&observer]
+            .clone()
+            .try_reserve_owned()
+            .unwrap();
+        inject_aggregate(&mut manager, first, 0, true);
+        assert!(apply_wire(&mut rx, &mut wire).is_empty());
+        let residue_before =
+            gauge_metric_value(&manager.metrics, "bgp_update_group_residue_entries", &[]);
+        drop(permit);
+        manager.distribute_resync_request();
+        apply_wire(&mut rx, &mut wire);
+        let residue_after =
+            gauge_metric_value(&manager.metrics, "bgp_update_group_residue_entries", &[]);
+        assert!(
+            (residue_before - residue_after - 1.0).abs() < f64::EPSILON,
+            "admitting the changed body retires exactly its replay candidate"
+        );
+        assert!(
+            wire[&(Prefix::V4(first), 0)]
+                .communities()
+                .contains(&rustbgpd_wire::COMMUNITY_BLACKHOLE)
+        );
+        assert_eq!(
+            manager.actual_unicast_advertised_count(observer),
+            wire.len()
+        );
+    }
     manager.handle_update(RibUpdate::EndOfRib {
         peer: peer_v4(WAITER),
         session_id: 83,
@@ -1524,6 +1602,76 @@ fn refused_partial_admission_proof_keeps_actual_inventory_and_counts_until_relea
     assert_cached_actual_surfaces(&mut manager, observer, 3);
     assert!(!manager.dirty_peers.contains(&observer));
     assert!(!manager.pending_group_admitted.contains_record(observer));
+}
+
+/// The refused-proof replay candidate exists only for a refused proof. A
+/// proved held receiver's resync already carries its changed body, so it
+/// must get no `pending_extra_withdraws` entry, no residue-gauge growth and
+/// therefore no lagging flag before release.
+#[test]
+fn proved_held_receiver_keeps_no_replay_candidate_or_residue() {
+    let mut manager = manager_with_dormant_waiter();
+    let _source = connect(&mut manager, SOURCE, 64, false, false);
+    let observer = peer_v4(OBSERVER);
+    let mut rx = connect(&mut manager, OBSERVER, 1, false, false);
+    rx.try_recv().map(delivered).unwrap();
+    let ordinary = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    manager.handle_update(RibUpdate::RoutesReceived {
+        peer: peer_v4(SOURCE),
+        session_id: 81,
+        announced: vec![make_route(ordinary, SOURCE)],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+    let mut wire = std::collections::HashMap::new();
+    apply_wire(&mut rx, &mut wire);
+    let _waiter = connect(&mut manager, WAITER, 64, true, false);
+    assert!(manager.selection_deferred(FAMILY));
+    let first = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 32);
+    let second = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 2), 32);
+    inject_host(&mut manager, first);
+    inject_host(&mut manager, second);
+    apply_wire(&mut rx, &mut wire);
+    assert_eq!(wire.len(), 2);
+    // This held receiver's proof is admitted, not refused.
+    manager.distribute_scoped_resync([observer], HashMap::new(), false);
+    apply_wire(&mut rx, &mut wire);
+    assert!(manager.selection_resync_held(observer));
+    assert!(!manager.held_admission_proof_refused(observer));
+    assert!(manager.initial_group_admitted(observer).is_some());
+    // Block the writer and replace the proven key's body in place, so the
+    // pass defers exactly where the refused-proof replay would insert.
+    let permit = manager.outbound_peers[&observer]
+        .clone()
+        .try_reserve_owned()
+        .unwrap();
+    inject_aggregate(&mut manager, first, 0, true);
+    assert!(apply_wire(&mut rx, &mut wire).is_empty());
+    let residue_before =
+        gauge_metric_value(&manager.metrics, "bgp_update_group_residue_entries", &[]);
+    drop(permit);
+    manager.distribute_resync_request();
+    apply_wire(&mut rx, &mut wire);
+    assert!(
+        !manager.pending_extra_withdraws.contains_key(&observer),
+        "a proved held receiver must not carry a phantom replay candidate"
+    );
+    assert_eq!(
+        gauge_metric_value(&manager.metrics, "bgp_update_group_residue_entries", &[],),
+        residue_before,
+        "a proved held receiver must not inflate the residue gauge"
+    );
+    assert!(
+        wire[&(Prefix::V4(first), 0)]
+            .communities()
+            .contains(&rustbgpd_wire::COMMUNITY_BLACKHOLE),
+        "the changed body still reaches the proved writer"
+    );
 }
 
 fn assert_cached_actual_surfaces(manager: &mut RibManager, peer: PeerId, expected: u32) {
@@ -1779,7 +1927,15 @@ fn refused_private_handoff_withdraws_removed_old_unicast_and_vpn_at_release() {
         "proof reservation must really refuse"
     );
     apply_wire(&mut rx, &mut wire);
-    assert_eq!(wire.len(), 2);
+    assert_eq!(
+        wire.len(),
+        4,
+        "three proven hosts beside the frozen aggregate"
+    );
+    assert_eq!(
+        manager.actual_unicast_advertised_count(observer),
+        wire.len()
+    );
     manager.handle_update(RibUpdate::RoutesReceived {
         peer: peer_v4(SOURCE),
         session_id: 81,
@@ -1855,6 +2011,7 @@ enum RefusedRtbhRemoval {
     Expire,
     Demote,
     PolicyDeny,
+    PolicyRollback,
 }
 
 #[expect(
@@ -2007,7 +2164,9 @@ async fn assert_removed_rtbh_after_proof_refusal(
     manager.distribute_scoped_resync([observer], HashMap::new(), false);
     assert!(manager.pending_group_admitted.get(&observer).is_none());
     assert!(manager.group_recovery_fallback(observer).is_some());
-    assert!(apply_wire(&mut rx, &mut wire).is_empty());
+    apply_wire(&mut rx, &mut wire);
+    assert!(wire.contains_key(&(second, 0)));
+    assert_eq!(manager.actual_unicast_advertised_count(observer), 3);
     let occupied = writer_full.then(|| {
         manager.outbound_peers[&observer]
             .clone()
@@ -2045,7 +2204,7 @@ async fn assert_removed_rtbh_after_proof_refusal(
                 crate::update::InjectOutcome::Replaced
             );
         }
-        RefusedRtbhRemoval::PolicyDeny => {
+        RefusedRtbhRemoval::PolicyDeny | RefusedRtbhRemoval::PolicyRollback => {
             let (reply, mut result) = oneshot::channel();
             manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
                 expected_registration: None,
@@ -2057,7 +2216,7 @@ async fn assert_removed_rtbh_after_proof_refusal(
         }
     }
     if let Some(occupied) = occupied {
-        assert_eq!(manager.actual_unicast_advertised_count(observer), 2);
+        assert_eq!(manager.actual_unicast_advertised_count(observer), 3);
         assert!(
             manager.adj_ribs_out[&observer]
                 .local_export_source(&first, 0)
@@ -2070,12 +2229,29 @@ async fn assert_removed_rtbh_after_proof_refusal(
         // The removal's pass leaves the dirty member to the resync tick.
         drain_resync_ticks(&mut manager);
     }
+    // A grouped dirty resync re-announces already-admitted exempt rows in
+    // the same envelope as its withdrawals (their prior is desired, not
+    // wire). Count-neutral re-announcements of retained rows are allowed;
+    // the removed key and any new row are not, and no key may both be
+    // announced and withdrawn.
+    let retained: std::collections::HashSet<_> = wire
+        .keys()
+        .copied()
+        .filter(|key| *key != (first, 0))
+        .collect();
     let updates = apply_wire(&mut rx, &mut wire);
     assert!(manager.selection_deferred(family));
+    let only_survivor = |u: &OutboundRouteUpdate| {
+        u.end_of_rib.is_empty()
+            && u.announce.iter().all(|r| {
+                let key = (r.prefix, r.path_id);
+                retained.contains(&key)
+                    && !u.unicast_withdrawals().any(|withdrawn| withdrawn == &key)
+            })
+    };
     assert!(
-        updates
-            .iter()
-            .all(|update| update.announce.is_empty() && update.end_of_rib.is_empty())
+        updates.iter().all(only_survivor),
+        "only retained admitted rows may be re-announced beside the withdrawal"
     );
     assert_eq!(
         updates
@@ -2094,17 +2270,17 @@ async fn assert_removed_rtbh_after_proof_refusal(
         "removed RTBH must withdraw despite proof refusal"
     );
     assert!(
-        !wire.contains_key(&(second, 0)),
-        "missing proof permits no new admission"
+        wire.contains_key(&(second, 0)),
+        "removing a different source must not lose the admitted host"
     );
-    assert_eq!(manager.actual_unicast_advertised_count(observer), 1);
-    assert_eq!(manager.neighbor_rib_snapshot(observer).advertised_count, 1);
+    assert_eq!(manager.actual_unicast_advertised_count(observer), 2);
+    assert_eq!(manager.neighbor_rib_snapshot(observer).advertised_count, 2);
     let rows = manager.outbound_prefix_limit_rows(observer);
     let row = rows
         .iter()
         .find(|row| row.family == if ipv6 { "ipv6_unicast" } else { "ipv4_unicast" })
         .unwrap();
-    assert_eq!((row.usage, row.headroom), (1, Some(2)));
+    assert_eq!((row.usage, row.headroom), (2, Some(1)));
     assert!(manager.dirty_peers.contains(&observer));
     assert!(manager.group_recovery_fallback(observer).is_some());
     manager.distribute_resync_request();
@@ -2112,7 +2288,30 @@ async fn assert_removed_rtbh_after_proof_refusal(
         apply_wire(&mut rx, &mut wire).is_empty(),
         "held retry must not debit or withdraw twice"
     );
-    assert_eq!(manager.actual_unicast_advertised_count(observer), 1);
+    assert_eq!(manager.actual_unicast_advertised_count(observer), 2);
+    if matches!(removal, RefusedRtbhRemoval::PolicyRollback) {
+        let (reply, mut result) = oneshot::channel();
+        manager.handle_update(RibUpdate::RestorePacedExportPolicies {
+            replacements: vec![crate::update::PeerExportPolicyReplacement {
+                peer: observer,
+                export_policy: None,
+                original_registration: None,
+            }],
+            cost: None,
+            reply,
+        });
+        assert_eq!(result.try_recv().unwrap().unwrap().applied, 1);
+        drain_resync_ticks(&mut manager);
+        let restored = apply_wire(&mut rx, &mut wire);
+        assert!(manager.selection_deferred(family));
+        assert!(restored.iter().all(|u| u.end_of_rib.is_empty()));
+        assert!(wire.contains_key(&(first, 0)));
+        assert_eq!(wire.len(), 3);
+        assert_eq!(
+            manager.actual_unicast_advertised_count(observer),
+            wire.len()
+        );
+    }
     manager.handle_update(RibUpdate::EndOfRib {
         peer: peer_v4(WAITER),
         session_id: 83,
@@ -2134,7 +2333,10 @@ async fn assert_removed_rtbh_after_proof_refusal(
     }
     manager.distribute_resync_request();
     apply_wire(&mut rx, &mut wire);
-    let expected = if matches!(removal, RefusedRtbhRemoval::Demote) {
+    let expected = if matches!(
+        removal,
+        RefusedRtbhRemoval::Demote | RefusedRtbhRemoval::PolicyRollback
+    ) {
         3
     } else {
         2
@@ -2189,6 +2391,11 @@ async fn refused_proof_still_withdraws_policy_denied_ipv6_rtbh() {
 #[tokio::test(start_paused = true)]
 async fn refused_proof_still_withdraws_only_after_writer_admission() {
     assert_removed_rtbh_after_proof_refusal(false, RefusedRtbhRemoval::Delete, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rollback_after_proof_refusal_restores_the_denied_host_during_the_hold() {
+    assert_removed_rtbh_after_proof_refusal(false, RefusedRtbhRemoval::PolicyRollback, false).await;
 }
 
 fn assert_late_waiter_advertised_truth(
@@ -2958,10 +3165,9 @@ fn late_waiter_private_refused_capture_keeps_known_capacity_and_recovers_intent(
 /// admitted counts after the refused retry, so it is the wire: the delete
 /// withdraws only the deleted path's key, the sibling keeps its own before
 /// and after release, and the prefix stays blackholed throughout. With one
-/// path per prefix (a grouped receiver) the refused admission keeps the
-/// deleted path: the replacement has no other key, and the prefix must never
-/// lose its blackhole. `held_counts` also checks the advertised count inside
-/// the hold.
+/// path per prefix, the replacement updates the admitted key in place: no
+/// intermediate withdrawal may remove the receiver's last blackhole.
+/// `held_counts` also checks the advertised count inside the hold.
 #[expect(
     clippy::too_many_lines,
     reason = "one transcript covers pre-hold admission, refused proof, the replacement and release"
@@ -3075,11 +3281,10 @@ fn assert_refused_proof_rtbh_replacement(add_path: bool, held_counts: bool) {
     );
     assert!(manager.pending_group_admitted.get(&observer).is_none());
     assert!(manager.group_recovery_fallback(observer).is_some());
-    // The private Add-Path receiver's complete bodies still prove the new
-    // RTBH's capacity; a grouped receiver waits for the refused proof.
-    let admitted = apply_wire(&mut rx, &mut wire);
-    assert_eq!(admitted.is_empty(), !add_path);
-    assert_eq!(wire.contains_key(&(pending, first)), add_path);
+    // Private bodies prove the Add-Path case. With a single path the
+    // admitted host count and the local key prove the new host was absent.
+    apply_wire(&mut rx, &mut wire);
+    assert!(wire.contains_key(&(pending, first)));
     let before = wire.len();
     if held_counts {
         assert_eq!(manager.actual_unicast_advertised_count(observer), before);
@@ -3095,7 +3300,15 @@ fn assert_refused_proof_rtbh_replacement(add_path: bool, held_counts: bool) {
         reply,
     });
     assert!(result.try_recv().unwrap().unwrap().removed);
-    let updates = apply_wire(&mut rx, &mut wire);
+    let mut updates = apply_wire(&mut rx, &mut wire);
+    if !add_path {
+        assert!(
+            wire.contains_key(&(prefix, 0)),
+            "no gap before the dirty retry"
+        );
+        drain_resync_ticks(&mut manager);
+        updates.extend(apply_wire(&mut rx, &mut wire));
+    }
     assert!(manager.selection_deferred(FAMILY));
     let withdrawn: Vec<_> = updates
         .iter()
@@ -3119,15 +3332,13 @@ fn assert_refused_proof_rtbh_replacement(add_path: bool, held_counts: bool) {
             );
         }
     } else {
-        assert!(
-            updates.iter().all(|update| update.announce.is_empty()),
-            "re-announcing path 23 needs the refused admission"
-        );
+        // The installed path changes in place, not via a withdrawal of
+        // the sole wire key followed by a later announcement.
         assert_eq!(withdrawn, [], "the replacement has no other key");
         assert_eq!(
             wire.get(&(prefix, 0)).map(Route::local_pref),
-            Some(200),
-            "the prefix stays blackholed until the replacement is admitted"
+            Some(100),
+            "the surviving blackhole replaces the deleted source under the hold"
         );
         assert_eq!(manager.actual_unicast_advertised_count(observer), before);
     }
@@ -3883,4 +4094,383 @@ fn refresh_behind_group_withdrawals_waits_for_another_familys_selection_hold() {
     drain_resync_ticks(&mut manager);
     apply(&mut rx, &mut order);
     assert_eq!(order, ["W", "BoRR", "EoRR"], "answered twice");
+}
+
+/// A refused proof re-announces a proven row only while this writer's
+/// evidence for it can have changed. One retry admits the new host; the
+/// tagged `/24` stays owed, so the hold keeps retrying, and no retry repeats
+/// rows whose body this writer already carries.
+#[test]
+fn refused_proof_reannounces_a_proven_row_only_once_across_dirty_retries() {
+    for per_client_best in [false, true] {
+        let mut manager = manager_with_dormant_waiter();
+        let _source = connect(&mut manager, SOURCE, 64, false, false);
+        let observer = peer_v4(OBSERVER);
+        let mut rx = connect_session_mode(
+            &mut manager,
+            OBSERVER,
+            u64::from(OBSERVER.octets()[3]),
+            1,
+            false,
+            false,
+            if per_client_best {
+                ExportMode::PerClientBest
+            } else {
+                ExportMode::SingleBest
+            },
+        );
+        assert!(
+            manager.grouped_member_of(observer).is_some(),
+            "pcb={per_client_best}"
+        );
+        assert_eq!(delivered(rx.try_recv().unwrap()).end_of_rib, vec![FAMILY]);
+        let mut wire = std::collections::HashMap::new();
+
+        // A received /24 keeps this writer's family receipt unequal to its
+        // local provenance, so only the host receipt can prove a new host.
+        let ordinary = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+        manager.handle_update(RibUpdate::RoutesReceived {
+            peer: peer_v4(SOURCE),
+            session_id: u64::from(SOURCE.octets()[3]),
+            announced: vec![make_route_with_lp(ordinary, SOURCE, 100)],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        drain_route_chunks(&mut manager);
+        apply_wire(&mut rx, &mut wire);
+        assert_eq!(wire.len(), 1, "pcb={per_client_best}: {wire:?}");
+
+        // Admitted before the hold: every retry must leave its body alone.
+        let kept = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 10), 32);
+        inject_host(&mut manager, kept);
+        apply_wire(&mut rx, &mut wire);
+        assert_eq!(wire.len(), 2, "pcb={per_client_best}: {wire:?}");
+
+        let _waiter = connect(&mut manager, WAITER, 64, true, false);
+        assert!(manager.selection_deferred(FAMILY));
+
+        // Both new local rows stage behind the full writer: one host the
+        // receipt can prove absent, one tagged /24 it cannot.
+        let permit = manager.outbound_peers[&observer]
+            .clone()
+            .try_reserve_owned()
+            .unwrap();
+        let new_host = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 20), 32);
+        let tagged = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+        inject_host(&mut manager, new_host);
+        inject_aggregate(&mut manager, tagged, 0, true);
+        assert!(apply_wire(&mut rx, &mut wire).is_empty());
+        manager
+            .pending_group_admitted
+            .fail_next_allocation_for_test();
+        drop(permit);
+
+        // The refused capture leaves fallback. The host is provable; the
+        // tagged /24 stays owed, so the member remains dirty through the
+        // retries below.
+        manager.distribute_resync_request();
+        assert!(manager.group_recovery_fallback(observer).is_some());
+        assert!(manager.dirty_peers.contains(&observer));
+
+        let mut updates = Vec::new();
+        updates.extend(apply_wire(&mut rx, &mut wire));
+        for _ in 0..3 {
+            manager.distribute_resync_request();
+            updates.extend(apply_wire(&mut rx, &mut wire));
+        }
+
+        let bodies: Vec<_> = updates
+            .iter()
+            .filter(|u| !u.announce.is_empty() || u.unicast_withdrawals().next().is_some())
+            .collect();
+        assert_eq!(
+            bodies.len(),
+            1,
+            "one UPDATE across four retries, pcb={per_client_best}"
+        );
+        assert_eq!(bodies[0].announce.len(), 1);
+        assert_eq!(
+            (bodies[0].announce[0].prefix, bodies[0].announce[0].path_id),
+            (Prefix::V4(new_host), 0)
+        );
+        assert!(bodies[0].unicast_withdrawals().next().is_none());
+        assert!(
+            !wire.contains_key(&(Prefix::V4(tagged), 0)),
+            "pcb={per_client_best}: the tagged /24 stays owed"
+        );
+        assert!(wire.contains_key(&(Prefix::V4(new_host), 0)));
+        assert!(wire.contains_key(&(Prefix::V4(kept), 0)));
+        assert!(wire.contains_key(&(Prefix::V4(ordinary), 0)));
+        assert!(manager.selection_deferred(FAMILY));
+        assert!(
+            manager.dirty_peers.contains(&observer),
+            "pcb={per_client_best}: the tagged /24 keeps the resync owed"
+        );
+
+        assert_retry_release(&mut manager, &mut rx, &mut wire, tagged);
+    }
+}
+
+fn assert_retry_release(
+    manager: &mut RibManager,
+    rx: &mut mpsc::Receiver<OutboundRouteUpdate>,
+    wire: &mut std::collections::HashMap<(Prefix, u32), Route>,
+    tagged: Ipv4Prefix,
+) {
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: peer_v4(WAITER),
+        session_id: u64::from(WAITER.octets()[3]),
+        afi: FAMILY.0,
+        safi: FAMILY.1,
+    });
+    let mut tagged_announcements = 0;
+    for _ in 0..3 {
+        manager.distribute_resync_request();
+        for update in apply_wire(rx, wire) {
+            assert!(
+                update.unicast_withdrawals().next().is_none(),
+                "a retained candidate must not become a withdrawal"
+            );
+            tagged_announcements += update
+                .announce
+                .iter()
+                .filter(|r| r.prefix == Prefix::V4(tagged))
+                .count();
+        }
+    }
+    assert!(!manager.selection_deferred(FAMILY));
+    assert_eq!(
+        tagged_announcements, 1,
+        "the owed tagged /24 is delivered once"
+    );
+    assert!(wire.contains_key(&(Prefix::V4(tagged), 0)));
+    assert_eq!(wire.len(), 4);
+    assert!(!manager.dirty_peers.contains(&peer_v4(OBSERVER)));
+}
+
+/// A fresh grouped member's exact-zero receipt must not survive a first send
+/// it cannot count. A VPN announcement is such a send: no proof exists to
+/// plan its counts, yet the writer now carries a row, so the baseline is
+/// invalid rather than an exact unicast zero.
+#[test]
+fn uncountable_first_vpn_send_invalidates_an_exact_zero_receipt() {
+    let vpn_family = (Afi::Ipv4, Safi::MplsVpn);
+    let (_tx, rx) = mpsc::channel(16);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let observer = peer_v4(OBSERVER);
+    let (tx, mut wire) = mpsc::channel(16);
+    let mut up = super::lifecycle::test_peer_up(observer, 82, tx);
+    if let RibUpdate::PeerUp {
+        sendable_families, ..
+    } = &mut up
+    {
+        *sendable_families = vec![FAMILY, vpn_family];
+    }
+    manager.handle_update(up);
+    while wire.try_recv().is_ok() {}
+    assert!(
+        manager.grouped_member_of(observer).is_some(),
+        "the observer joins a group"
+    );
+    let session = manager.outbound_session_ids[&observer];
+    let record = manager
+        .newest_live_session_mut(observer, session)
+        .expect("the registration left a live session");
+    record.selection_initial_admitted = [0; 8];
+    record.selection_initial_admitted_valid = true;
+    let _source = connect(&mut manager, SOURCE, 64, false, false);
+    let route = make_vpn_rib_route(SOURCE, 31, 100, 100);
+    manager.handle_update(RibUpdate::VpnRoutesReceived {
+        peer: peer_v4(SOURCE),
+        session_id: u64::from(SOURCE.octets()[3]),
+        announced: vec![route],
+        withdrawn: vec![],
+    });
+    drain_route_chunks(&mut manager);
+    let updates: Vec<_> = std::iter::from_fn(|| wire.try_recv().map(delivered).ok()).collect();
+    assert!(
+        updates.iter().any(|update| !update.vpn_announce.is_empty()),
+        "the first changed send is the VPN announcement"
+    );
+    let record = manager.live_sessions[&observer]
+        .last()
+        .expect("the writer's live session");
+    assert!(
+        !record.selection_initial_admitted_valid,
+        "an uncountable first send clears the exact-zero receipt"
+    );
+}
+
+const RS_AS: u32 = 65_100;
+const MEMBER_AS: u32 = 65_000;
+const CLIENT_AS: u32 = 64_500;
+type Lc = rustbgpd_wire::LargeCommunity;
+
+fn rs_tag(function: u32) -> Lc {
+    Lc {
+        global_admin: RS_AS,
+        local_data1: function,
+        local_data2: MEMBER_AS,
+    }
+}
+
+fn inject_local_host(manager: &mut RibManager, prefix: Ipv4Prefix, tags: &[Lc]) {
+    let mut route = make_route(prefix, SOURCE);
+    set_peer(&mut route, crate::PeerId::LOCAL);
+    route.origin_type = crate::route::RouteOrigin::Local;
+    route.attributes = AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![rustbgpd_wire::AsPathSegment::AsSequence(vec![CLIENT_AS])],
+        }),
+        PathAttribute::LargeCommunities(tags.to_vec()),
+    ]);
+    let (reply, mut result) = oneshot::channel();
+    manager.handle_update(RibUpdate::InjectRoute { route, reply });
+    result.try_recv().unwrap().unwrap();
+}
+
+fn assert_host_path(route: &Route, prepend: u8, tag: &str) {
+    let asns = vec![CLIENT_AS; usize::from(prepend) + 1];
+    let expected = AsPath {
+        segments: vec![rustbgpd_wire::AsPathSegment::AsSequence(asns)],
+    };
+    assert_eq!(route.as_path(), Some(&expected), "{tag}: exact AS_PATH");
+}
+
+fn assert_held_rs_change(
+    label: &str,
+    after: u32,
+    expected_prepend: u8,
+    per_client_best: bool,
+    strip: bool,
+) {
+    let tag = format!("{label} pcb={per_client_best} strip={strip}");
+    let mut manager = manager_with_dormant_waiter();
+    let _source = connect(&mut manager, SOURCE, 64, false, false);
+    let observer = peer_v4(OBSERVER);
+    manager.handle_update(RibUpdate::SetPeerRsControl {
+        peer: observer,
+        session_id: u64::from(OBSERVER.octets()[3]),
+        rs_control_asn: Some(RS_AS),
+    });
+    let mut mods = rustbgpd_policy::RouteModifications::default();
+    if strip {
+        mods.large_communities_remove = vec![rs_tag(0), rs_tag(101), rs_tag(102)];
+    }
+    let mut rx = target_with_policy(
+        &mut manager,
+        super::rs_control::modifying_export_chain(mods),
+        per_client_best,
+        0,
+    );
+    assert!(manager.grouped_member_of(observer).is_some());
+    let mut wire = std::collections::HashMap::new();
+    assert_eq!(
+        delivered(rx.try_recv().unwrap()).end_of_rib,
+        vec![FAMILY],
+        "{tag}"
+    );
+
+    let ordinary = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    manager.handle_update(super::lifecycle::test_session_routes_received(
+        peer_v4(SOURCE),
+        u64::from(SOURCE.octets()[3]),
+        vec![make_route_with_lp(ordinary, SOURCE, 100)],
+    ));
+    drain_route_chunks(&mut manager);
+    apply_wire(&mut rx, &mut wire);
+
+    let host = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 10), 32);
+    let host_key = (Prefix::V4(host), 0);
+    inject_local_host(&mut manager, host, &[rs_tag(101)]);
+    apply_wire(&mut rx, &mut wire);
+    assert_host_path(&wire[&host_key], 1, &tag);
+
+    let _waiter = connect(&mut manager, WAITER, 64, true, false);
+    assert!(manager.selection_deferred(FAMILY), "{tag}");
+    let permit = manager.outbound_peers[&observer]
+        .clone()
+        .try_reserve_owned()
+        .unwrap();
+    let owed = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    inject_aggregate(&mut manager, owed, 0, true);
+    manager
+        .pending_group_admitted
+        .fail_next_allocation_for_test();
+    drop(permit);
+    manager.distribute_resync_request();
+    apply_wire(&mut rx, &mut wire);
+    assert!(manager.group_recovery_fallback(observer).is_some(), "{tag}");
+    assert!(manager.dirty_peers.contains(&observer), "{tag}");
+
+    inject_local_host(&mut manager, host, &[rs_tag(after)]);
+    let mut updates = apply_wire(&mut rx, &mut wire);
+    for _ in 0..3 {
+        manager.distribute_resync_request();
+        updates.extend(apply_wire(&mut rx, &mut wire));
+    }
+    assert!(manager.selection_deferred(FAMILY), "{tag}: still held");
+    assert!(manager.dirty_peers.contains(&observer), "{tag}: retrying");
+    assert!(
+        wire.contains_key(&(Prefix::V4(ordinary), 0)),
+        "{tag}: unrelated row"
+    );
+    assert!(
+        !wire.contains_key(&(Prefix::V4(owed), 0)),
+        "{tag}: owed parked"
+    );
+    let announcements = updates
+        .iter()
+        .flat_map(|u| u.announce.iter())
+        .filter(|r| (r.prefix, r.path_id) == host_key)
+        .count();
+    let withdrawals = updates
+        .iter()
+        .flat_map(OutboundRouteUpdate::unicast_withdrawals)
+        .filter(|key| **key == host_key)
+        .count();
+    assert_eq!(
+        (announcements, withdrawals),
+        if expected_prepend == 0 {
+            (0, 1)
+        } else {
+            (1, 0)
+        },
+        "{tag}: exactly one change across repeated dirty retries"
+    );
+    if expected_prepend == 0 {
+        assert!(
+            !wire.contains_key(&host_key),
+            "{tag}: suppressed host leaves the wire"
+        );
+    } else {
+        assert_host_path(&wire[&host_key], expected_prepend, &format!("{tag}: held"));
+    }
+}
+
+macro_rules! held_rs_change_tests {
+    ($($name:ident: $label:literal, $after:expr, $prepend:expr, $pcb:expr, $strip:expr;)*) => {
+        $(
+            #[test]
+            fn $name() {
+                assert_held_rs_change($label, $after, $prepend, $pcb, $strip);
+            }
+        )*
+    };
+}
+
+held_rs_change_tests! {
+    held_prepend_single_stripped: "prepend", 102, 2, false, true;
+    held_prepend_per_client_stripped: "prepend", 102, 2, true, true;
+    held_prepend_single_unstripped: "prepend", 102, 2, false, false;
+    held_prepend_per_client_unstripped: "prepend", 102, 2, true, false;
+    held_suppress_single_stripped: "suppress", 0, 0, false, true;
+    held_suppress_per_client_stripped: "suppress", 0, 0, true, true;
+    held_suppress_single_unstripped: "suppress", 0, 0, false, false;
+    held_suppress_per_client_unstripped: "suppress", 0, 0, true, false;
 }
