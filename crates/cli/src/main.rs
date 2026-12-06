@@ -138,9 +138,10 @@ fn snapshot_view_value(value: &str) -> Result<String, String> {
     })
 }
 
-/// `--type` event filters: refuses case variants and lists the scope's
-/// accepted names for help and completions. Validation stays in the command,
-/// so an unknown type keeps its argument-error exit code.
+/// `--type` event filters: refuses a case variant of any name the event
+/// parser accepts, aliases included, and lists the scope's canonical names for
+/// help and completions. Validation stays in the command, so an unknown type
+/// keeps its argument-error exit code.
 #[derive(Clone)]
 struct EventTypeValues(commands::watch::EventTypeScope);
 
@@ -154,11 +155,12 @@ impl clap::builder::TypedValueParser for EventTypeValues {
         value: &std::ffi::OsStr,
     ) -> Result<String, clap::Error> {
         let value = clap::builder::StringValueParser::new().parse_ref(command, arg, value)?;
-        reject_case_variant(&value, |name| self.0.names().any(|known| known == name)).map_err(
-            |message| {
-                clap::Error::raw(clap::error::ErrorKind::InvalidValue, message).with_cmd(command)
-            },
-        )
+        reject_case_variant(&value, |name| {
+            commands::watch::parse_bgp_event_type(name).is_ok()
+        })
+        .map_err(|message| {
+            clap::Error::raw(clap::error::ErrorKind::InvalidValue, message).with_cmd(command)
+        })
     }
 
     fn possible_values(

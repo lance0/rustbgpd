@@ -433,6 +433,15 @@ fn removed_case_spellings_exit_usage_and_name_the_accepted_spelling() {
             vec!["events", "sessions", "--type", "state-changed"],
             "`state_changed`",
         ),
+        // Case variants of the parser's aliases, not only the canonical names.
+        (
+            vec!["events", "watch", "--type", "route-best-changed"],
+            "`route-best-changed` was removed; use `route_best_changed`",
+        ),
+        (
+            vec!["events", "sessions", "--type", "session-state-changed"],
+            "`session-state-changed` was removed; use `session_state_changed`",
+        ),
         (
             vec![
                 "diff",
