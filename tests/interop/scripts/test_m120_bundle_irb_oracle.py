@@ -4,6 +4,9 @@
 import copy
 import json
 from pathlib import Path
+import subprocess
+import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -1177,6 +1180,33 @@ class CaptureWitnessTests(unittest.TestCase):
         for packets in invalid:
             with self.subTest(packets=packets), self.assertRaises(ValueError):
                 oracle.capture_witness(render(packets), REMOTE_MAC)
+
+
+class CommittedReceiptTests(unittest.TestCase):
+    oracle_script = Path(oracle.__file__).resolve()
+    receipt = oracle_script.parents[3] / "docs/artifacts/interop/m120-evpn-bundle-irb-20261011T045852Z"
+
+    def run_oracle(self, receipt, mode):
+        return subprocess.run([sys.executable, str(self.oracle_script), str(receipt), mode],
+                              capture_output=True, text=True, check=False)
+
+    def test_committed_receipt_replays_from_its_directory(self):
+        for mode in ("replay", "capture-witness"):
+            with self.subTest(mode=mode):
+                result = self.run_oracle(self.receipt, mode)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_receipt_missing_a_replay_file_fails(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            receipt = Path(scratch)
+            with tarfile.open(self.receipt / "evidence.tar.gz") as source, \
+                    tarfile.open(receipt / "evidence.tar.gz", "w:gz") as pruned:
+                for member in source.getmembers():
+                    if member.name != "state/initial/runtime.json":
+                        pruned.addfile(member, source.extractfile(member))
+            result = self.run_oracle(receipt, "replay")
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("state/initial/runtime.json", result.stderr)
 
 
 if __name__ == "__main__":
