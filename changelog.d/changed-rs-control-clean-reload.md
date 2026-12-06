@@ -9,4 +9,3 @@
   and destination groups, the reload hands off before anything is sent and
   counts
   `bgp_rib_paced_fallback_total{job="clean_transition",cause="rs_control_changed"}`.
-  The authoritative batch path still applies such cohorts per member.

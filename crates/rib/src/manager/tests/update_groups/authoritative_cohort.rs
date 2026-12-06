@@ -16,8 +16,14 @@ pub(super) fn refusal_count(manager: &RibManager, cause: &str) -> f64 {
     )
 }
 
-#[test]
-fn a_tagged_changed_row_counts_inventory_rejected() {
+/// Two movers of a three-member rs-control fleet go to `next_policy` and,
+/// after `between` runs, return to the incumbent's group. Returns the
+/// refusals the return trip counted (`inventory_rejected`,
+/// `rs_control_changed`), the members it shared, and the receipt's emits
+/// (succeeded, degraded).
+fn return_trip(
+    between: impl FnOnce(&mut RibManager, usize, &[PeerId]),
+) -> (f64, f64, usize, (usize, usize)) {
     let old_policy = community_chain(0xFDE8_0001);
     let next_policy = community_chain(0xFDE8_0002);
     let (mut manager, peers, mut receivers) =
@@ -30,21 +36,83 @@ fn a_tagged_changed_row_counts_inventory_rejected() {
     for receiver in &mut receivers {
         while receiver.try_recv().map(delivered).is_ok() {}
     }
-    // A changed row carrying a control community cannot ride the shared
-    // delta, so the return trip refuses its inventory.
+    let gid = manager.grouped_member_of(movers[0]).unwrap();
+    between(&mut manager, gid, movers);
+    for receiver in &mut receivers {
+        while receiver.try_recv().map(delivered).is_ok() {}
+    }
+    let rejected = refusal_count(&manager, "inventory_rejected");
+    let changed = refusal_count(&manager, "rs_control_changed");
+    let shared = manager
+        .policy_transition_stats
+        .batched_authoritative_shared_members;
+    manager
+        .apply_export_policy_replacements_synchronously(batch_replacements(movers, &old_policy))
+        .unwrap();
+    (
+        refusal_count(&manager, "inventory_rejected") - rejected,
+        refusal_count(&manager, "rs_control_changed") - changed,
+        manager
+            .policy_transition_stats
+            .batched_authoritative_shared_members
+            - shared,
+        manager
+            .authoritative_transition_receipts
+            .last()
+            .map(|receipt| (receipt.emits_succeeded, receipt.emits_degraded))
+            .unwrap(),
+    )
+}
+
+fn tagged_churn(manager: &mut RibManager) {
     let mut route = make_route_with_lp(fixture_prefix(9), OVERLAP_SOURCE, 100);
     AttrSet::edit(&mut route.attributes, |attrs| {
         attrs.push(PathAttribute::Communities(vec![(CONTROL_ASN << 16) | 1]));
     });
-    churn_fixture_source(&mut manager, vec![route], vec![]);
-    for receiver in &mut receivers {
-        while receiver.try_recv().map(delivered).is_ok() {}
-    }
-    let before = refusal_count(&manager, "inventory_rejected");
-    manager
-        .apply_export_policy_replacements_synchronously(batch_replacements(movers, &old_policy))
-        .unwrap();
-    assert_eq!(refusal_count(&manager, "inventory_rejected") - before, 1.0);
+    churn_fixture_source(manager, vec![route], vec![]);
+}
+
+/// A changed row carrying a control community rides the shared cohort
+/// under its rule class instead of refusing the inventory.
+#[test]
+fn a_tagged_changed_row_rides_the_shared_cohort() {
+    let outcome = return_trip(|manager, _, _| tagged_churn(manager));
+    assert_eq!(outcome, (0.0, 0.0, 2, (2, 0)));
+}
+
+/// The reserved-refusal clear reads the raw rows only, so a mover holding
+/// an exact-export refusal takes its own resync under rule classes while
+/// the other mover rides the shared delta.
+#[test]
+fn a_mover_with_a_refused_key_resyncs_under_rule_classes() {
+    let outcome = return_trip(|manager, _, movers| {
+        tagged_churn(manager);
+        let refused = ExactExportKey::Unicast(Prefix::V4(fixture_prefix(1)), 0);
+        manager.set_exact_export_rejection(movers[0], refused, true);
+    });
+    assert_eq!(outcome, (0.0, 0.0, 2, (1, 1)));
+}
+
+/// A key whose two groups hold different source control sets cannot ride
+/// the shared cohort, since member verdicts may flip: the batch refuses it
+/// with its own cause. Production stages both groups from the same Loc-RIB
+/// route, so the stale set is written directly into the movers' group.
+#[test]
+fn a_changed_source_control_set_counts_rs_control_changed() {
+    let outcome = return_trip(|manager, gid, _| {
+        manager
+            .group_ribs
+            .get_mut(&gid)
+            .unwrap()
+            .set_source_attrs_for_test(
+                (Prefix::V4(fixture_prefix(0)), 0),
+                AttrSet::new(vec![PathAttribute::Communities(vec![
+                    (CONTROL_ASN << 16) | 1,
+                ])]),
+            );
+    });
+    assert_eq!(outcome.0, 0.0);
+    assert_eq!((outcome.1, outcome.2), (1.0, 0));
 }
 
 #[test]

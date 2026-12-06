@@ -2275,7 +2275,10 @@ source that cannot use a speculative destination, or an empty cohort.
 `slot_busy` means another job held the needed slot. `unpublished_table` means
 the source table was absent. `inventory_rejected` means the source had
 OTC-blocked routes or the shared delta could not represent the members'
-exports. These decisions are separate from an earlier `clean_transition`
+exports. `rs_control_changed` means a route's RFC 7947 control communities
+differ between the two groups' copies of its source route; routes whose
+control communities are unchanged move with the shared cohort under shared
+rules. These decisions are separate from an earlier `clean_transition`
 handoff, if there was one.
 
 #### Upgrading policy-transition dashboards

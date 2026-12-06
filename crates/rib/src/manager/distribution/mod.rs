@@ -8999,6 +8999,13 @@ impl RibManager {
         // A freshly built destination stages only Loc-RIB keys. A retained
         // destination can contribute other prefixes to the logical denial scope.
         let mut filtered_scope = HashSet::new();
+        let mut rs_asns: Vec<u32> = members
+            .iter()
+            .inspect(|_| self.replacement_checkpoint(false))
+            .filter_map(|member| self.peer_rs_control.get(member).copied())
+            .collect();
+        rs_asns.sort_unstable();
+        rs_asns.dedup();
         let mut inventory = {
             let Some(source_group) = self.group_ribs.get(&source) else {
                 self.note_authoritative_cohort_refusal(PacedFallbackCause::UnpublishedTable);
@@ -9021,13 +9028,6 @@ impl RibManager {
             // (ADR-0126 Decision 5). A role-bearing route-server fleet
             // with no OTC-attributed routes — the rendered default —
             // shares normally.
-            let mut rs_asns: Vec<u32> = members
-                .iter()
-                .inspect(|_| self.replacement_checkpoint(false))
-                .filter_map(|member| self.peer_rs_control.get(member).copied())
-                .collect();
-            rs_asns.sort_unstable();
-            rs_asns.dedup();
             match Self::batched_transition_inventory(
                 source_group,
                 destination_group,
@@ -9047,8 +9047,8 @@ impl RibManager {
                 },
             ) {
                 Ok(inventory) => inventory,
-                Err(scratch) => {
-                    self.note_authoritative_cohort_refusal(PacedFallbackCause::InventoryRejected);
+                Err((cause, scratch)) => {
+                    self.note_authoritative_cohort_refusal(cause);
                     if speculative {
                         self.retire_refused_authoritative_destination(destination, scratch);
                     }
@@ -9059,6 +9059,24 @@ impl RibManager {
                 }
             }
         };
+        // Tagged rows: each RS ASN's verdicts once per rule and its
+        // rewritten rows once, as on the clean transition.
+        if !inventory.classes.is_empty() {
+            let mut builder =
+                super::update_groups::RuleVariantsBuilder::new(&inventory.classes, &rs_asns);
+            builder.take_verdicts(&inventory.classes, inventory.classes.len(), &mut || {
+                self.replacement_checkpoint_at("rs_rule_verdicts", false);
+            });
+            builder.extend(
+                &inventory.announce,
+                &inventory.next_hop_override,
+                &inventory.rules,
+                inventory.announce.len(),
+                &mut || self.replacement_checkpoint(false),
+            );
+            inventory.variants = builder.finish();
+        }
+        super::retire_vec(&mut rs_asns, &mut || self.replacement_checkpoint(false));
         receipt.inventory_build_us = receipt
             .inventory_build_us
             .saturating_add(u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX));
@@ -9133,6 +9151,13 @@ impl RibManager {
             if lagging.contains(&peer) {
                 continue;
             }
+            // The held projection and the reserved-refusal clear read the raw
+            // rows only, so an rs-control member of a ruled inventory with
+            // either takes its own resync instead.
+            let ruled_refusal = !inventory.classes.is_empty()
+                && self.peer_rs_control.contains_key(&peer)
+                && (held || self.peer_unexportable.contains_key(&peer));
+            let held = held && !ruled_refusal;
             let (view, encode) = if held {
                 let view = held_inventory[mask - 1].get_or_insert_with(|| {
                     self.held_policy_shared_payload(destination, mask, &inventory)
@@ -9149,16 +9174,20 @@ impl RibManager {
                 (&inventory, shared_encode.as_ref())
             };
             receipt.emits_attempted += 1;
-            let mut result = self.prepare_batched_member_envelopes(
-                peer,
-                source,
-                destination,
-                view,
-                &inventory.withdraw,
-                held,
-                encode,
-                &mut probe_cache,
-            );
+            let mut result = if ruled_refusal {
+                Err("rs-control member held or carrying refused keys under rule classes")
+            } else {
+                self.prepare_batched_member_envelopes(
+                    peer,
+                    source,
+                    destination,
+                    view,
+                    &inventory.withdraw,
+                    held,
+                    encode,
+                    &mut probe_cache,
+                )
+            };
             if held
                 && let Ok(envelopes) = &result
                 && let Err(failure) = self
@@ -9535,95 +9564,14 @@ impl RibManager {
             // seeds the cohort cache; every compatible member afterwards
             // proves only the largest encoded message against its own
             // ceiling (the clean transition's reuse shape).
-            if !inventory.announce.is_empty() {
-                let reused = probe_cache.reuse_grouped_exact_export_maximum(
-                    destination,
-                    &inventory.announce,
-                    &inventory.next_hop_override,
-                    snapshot.as_ref(),
-                );
-                match reused {
-                    Some(Ok(_)) => {}
-                    Some(Err(_)) => {
-                        return Err("shared payload exceeds the member's message ceiling");
-                    }
-                    None => {
-                        let mut candidates: Vec<crate::update::ExactExportCandidate<'_>> =
-                            inventory
-                                .announce
-                                .iter()
-                                .inspect(|_| self.replacement_checkpoint(false))
-                                .zip(
-                                    inventory
-                                        .next_hop_override
-                                        .iter()
-                                        .inspect(|_| self.replacement_checkpoint(false)),
-                                )
-                                .map(|(route, next_hop)| {
-                                    crate::update::ExactExportCandidate::Unicast {
-                                        route,
-                                        next_hop_override: next_hop.as_ref(),
-                                    }
-                                })
-                                .collect();
-                        let (mut results, cardinality_correct) = probe_exact_export_announcements(
-                            peer,
-                            snapshot.as_ref(),
-                            &candidates,
-                            &mut || self.replacement_checkpoint(true),
-                        );
-                        self.replacement_capacity(
-                            "exact_candidates",
-                            candidates.len(),
-                            candidates.capacity(),
-                        );
-                        self.replacement_capacity(
-                            "exact_results",
-                            results.len(),
-                            results.capacity(),
-                        );
-                        if !cardinality_correct
-                            || results
-                                .iter()
-                                .inspect(|_| self.replacement_checkpoint(false))
-                                .any(Result::is_err)
-                        {
-                            super::retire_vec(&mut results, &mut || {
-                                self.replacement_checkpoint(false);
-                            });
-                            super::retire_vec(&mut candidates, &mut || {
-                                self.replacement_checkpoint(false);
-                            });
-                            self.replacement_checkpoint(true);
-                            return Err("shared payload exact-export probe rejected");
-                        }
-                        let encoded_lengths = results
-                            .iter()
-                            .inspect(|_| self.replacement_checkpoint(false))
-                            .map(|result| {
-                                result
-                                    .as_ref()
-                                    .expect("successful probe validated above")
-                                    .encoded_len
-                            })
-                            .collect();
-                        probe_cache.store(
-                            destination,
-                            Arc::clone(&inventory.announce),
-                            Arc::clone(&inventory.next_hop_override),
-                            Arc::clone(&snapshot),
-                            encoded_lengths,
-                            &mut || self.replacement_checkpoint(false),
-                        );
-                        self.replacement_checkpoint(true);
-                        super::retire_vec(&mut results, &mut || self.replacement_checkpoint(false));
-                        super::retire_vec(&mut candidates, &mut || {
-                            self.replacement_checkpoint(false);
-                        });
-                        self.replacement_checkpoint(true);
-                    }
-                }
-            }
+            self.probe_batched_shared_payload(
+                peer,
+                destination,
+                &inventory.announce,
+                &inventory.next_hop_override,
+                &snapshot,
+                probe_cache,
+            )?;
             // Probe the member-scoped lane substitutions.
             if let Some(entry) = supplement {
                 for (route, next_hop) in &entry.announce {
@@ -9639,25 +9587,82 @@ impl RibManager {
                     }
                 }
             }
+            // An rs-control member of a ruled inventory takes the raw rows
+            // minus every ruled row, its RS ASN's variant minus the rules it
+            // excludes, and its private rows, as on the clean transition.
+            let rules = match rs_control {
+                Some((rs_asn, peer_asn)) if !inventory.variants.variants.is_empty() => {
+                    let variants = &inventory.variants;
+                    let Some(mut plan) = variants.plan_member(rs_asn) else {
+                        return Err("no rule variant for the member's RS ASN");
+                    };
+                    variants.extend_member_plan(&mut plan, peer_asn, usize::MAX, &mut || {
+                        self.replacement_checkpoint_at("rs_member_rules", false);
+                    });
+                    let (member, private_len) = variants.finish_member_plan(plan);
+                    let mut private = super::update_groups::PrivateRowsBuild::default();
+                    if private_len > 0 {
+                        self.replacement_checkpoint(true);
+                        private.announce.reserve_exact(private_len);
+                        private.next_hop_override.reserve_exact(private_len);
+                        self.replacement_checkpoint(true);
+                    }
+                    variants.extend_private_rows(
+                        &member,
+                        &inventory.announce,
+                        &inventory.next_hop_override,
+                        &mut private,
+                        usize::MAX,
+                        &mut || self.replacement_checkpoint_at("rs_private_rows", false),
+                    );
+                    let variant = &variants.variants[member.variant];
+                    self.probe_batched_shared_payload(
+                        peer,
+                        destination,
+                        &variant.announce,
+                        &variant.next_hop_override,
+                        &snapshot,
+                        probe_cache,
+                    )?;
+                    for (route, next_hop) in private.announce.iter().zip(&private.next_hop_override)
+                    {
+                        self.replacement_checkpoint(false);
+                        if snapshot
+                            .probe_announcement(crate::update::ExactExportCandidate::Unicast {
+                                route,
+                                next_hop_override: next_hop.as_ref(),
+                            })
+                            .is_err()
+                        {
+                            return Err("private rule rows exact-export probe rejected");
+                        }
+                    }
+                    Some((member, private))
+                }
+                _ => None,
+            };
             // Reserve every needed permit before sending anything, so a full
             // channel degrades the member cleanly instead of half-emitting.
-            let shared_permit = if inventory.announce.is_empty() {
-                None
-            } else {
-                match sender.clone().try_reserve_owned() {
-                    Ok(permit) => Some(permit),
-                    Err(_) => return Err("outbound channel full"),
+            let reserve = |rows: usize| {
+                if rows == 0 {
+                    return Ok(None);
                 }
+                sender
+                    .clone()
+                    .try_reserve_owned()
+                    .map(Some)
+                    .map_err(|_| "outbound channel full")
             };
-            let supplement_permit = if supplement_announce == 0 && supplement_withdraw.is_empty() {
-                None
-            } else {
-                match sender.clone().try_reserve_owned() {
-                    Ok(permit) => Some(permit),
-                    Err(_) => return Err("outbound channel full"),
-                }
+            let shared_permit = reserve(inventory.announce.len())?;
+            let (variant_permit, private_permit) = match &rules {
+                Some((member, private)) => (
+                    reserve(inventory.variants.variants[member.variant].announce.len())?,
+                    reserve(private.announce.len())?,
+                ),
+                None => (None, None),
             };
-            let mut envelopes = Vec::with_capacity(2);
+            let supplement_permit = reserve(supplement_announce + supplement_withdraw.len())?;
+            let mut envelopes = Vec::with_capacity(4);
             if let Some(permit) = shared_permit {
                 envelopes.push((
                     permit,
@@ -9666,10 +9671,44 @@ impl RibManager {
                         announce_source_exclusion: Some(peer),
                         announce: Arc::clone(&inventory.announce),
                         next_hop_override: Arc::clone(&inventory.next_hop_override),
+                        announce_rules: Arc::clone(&inventory.rules),
+                        announce_rule_exclusion: rules
+                            .is_some()
+                            .then(|| Arc::clone(&inventory.variants.every_rule)),
                         shared_group_encode: shared_encode.map(Arc::clone),
                         ..OutboundRouteUpdate::default()
                     },
                 ));
+            }
+            if let Some((member, private)) = rules {
+                let variant = &inventory.variants.variants[member.variant];
+                if let Some(permit) = variant_permit {
+                    envelopes.push((
+                        permit,
+                        OutboundRouteUpdate {
+                            exact_export_snapshot: Some(Arc::clone(&snapshot)),
+                            announce_source_exclusion: Some(peer),
+                            announce: Arc::clone(&variant.announce),
+                            next_hop_override: Arc::clone(&variant.next_hop_override),
+                            announce_rules: Arc::clone(&variant.rules),
+                            announce_rule_exclusion: Some(member.exclusion),
+                            shared_group_encode: Some(Arc::clone(&variant.shared_encode)),
+                            ..OutboundRouteUpdate::default()
+                        },
+                    ));
+                }
+                if let Some(permit) = private_permit {
+                    envelopes.push((
+                        permit,
+                        OutboundRouteUpdate {
+                            exact_export_snapshot: Some(Arc::clone(&snapshot)),
+                            announce_source_exclusion: Some(peer),
+                            announce: private.announce.into(),
+                            next_hop_override: private.next_hop_override.into(),
+                            ..OutboundRouteUpdate::default()
+                        },
+                    ));
+                }
             }
             if let Some(permit) = supplement_permit {
                 let (announce, next_hop_override): (
@@ -9704,6 +9743,103 @@ impl RibManager {
         });
         self.replacement_checkpoint(true);
         result
+    }
+
+    /// Prove one shared unicast payload against a batch member's exact-export
+    /// snapshot: reuse a sibling's full probe of the same `Arc`s by its
+    /// largest message, else probe every row and seed the cohort cache.
+    fn probe_batched_shared_payload(
+        &self,
+        peer: PeerId,
+        destination: usize,
+        announce: &Arc<Vec<crate::route::Route>>,
+        next_hop_override: &Arc<Vec<Option<rustbgpd_policy::NextHopAction>>>,
+        snapshot: &Arc<dyn crate::update::ExactExportSnapshot>,
+        probe_cache: &mut SharedUnicastProbeCache,
+    ) -> Result<(), &'static str> {
+        if !announce.is_empty() {
+            let reused = probe_cache.reuse_grouped_exact_export_maximum(
+                destination,
+                announce,
+                next_hop_override,
+                snapshot.as_ref(),
+            );
+            match reused {
+                Some(Ok(_)) => {}
+                Some(Err(_)) => {
+                    return Err("shared payload exceeds the member's message ceiling");
+                }
+                None => {
+                    let mut candidates: Vec<crate::update::ExactExportCandidate<'_>> = announce
+                        .iter()
+                        .inspect(|_| self.replacement_checkpoint(false))
+                        .zip(
+                            next_hop_override
+                                .iter()
+                                .inspect(|_| self.replacement_checkpoint(false)),
+                        )
+                        .map(
+                            |(route, next_hop)| crate::update::ExactExportCandidate::Unicast {
+                                route,
+                                next_hop_override: next_hop.as_ref(),
+                            },
+                        )
+                        .collect();
+                    let (mut results, cardinality_correct) = probe_exact_export_announcements(
+                        peer,
+                        snapshot.as_ref(),
+                        &candidates,
+                        &mut || self.replacement_checkpoint(true),
+                    );
+                    self.replacement_capacity(
+                        "exact_candidates",
+                        candidates.len(),
+                        candidates.capacity(),
+                    );
+                    self.replacement_capacity("exact_results", results.len(), results.capacity());
+                    if !cardinality_correct
+                        || results
+                            .iter()
+                            .inspect(|_| self.replacement_checkpoint(false))
+                            .any(Result::is_err)
+                    {
+                        super::retire_vec(&mut results, &mut || {
+                            self.replacement_checkpoint(false);
+                        });
+                        super::retire_vec(&mut candidates, &mut || {
+                            self.replacement_checkpoint(false);
+                        });
+                        self.replacement_checkpoint(true);
+                        return Err("shared payload exact-export probe rejected");
+                    }
+                    let encoded_lengths = results
+                        .iter()
+                        .inspect(|_| self.replacement_checkpoint(false))
+                        .map(|result| {
+                            result
+                                .as_ref()
+                                .expect("successful probe validated above")
+                                .encoded_len
+                        })
+                        .collect();
+                    probe_cache.store(
+                        destination,
+                        Arc::clone(announce),
+                        Arc::clone(next_hop_override),
+                        Arc::clone(snapshot),
+                        encoded_lengths,
+                        &mut || self.replacement_checkpoint(false),
+                    );
+                    self.replacement_checkpoint(true);
+                    super::retire_vec(&mut results, &mut || self.replacement_checkpoint(false));
+                    super::retire_vec(&mut candidates, &mut || {
+                        self.replacement_checkpoint(false);
+                    });
+                    self.replacement_checkpoint(true);
+                }
+            }
+        }
+        Ok(())
     }
 
     #[cfg(test)]

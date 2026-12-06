@@ -701,6 +701,21 @@ holds whole members up to one route slice of work, but the total remains
 O(rs-control members × announce-to-none keys). The authoritative batch still
 refuses a tagged cohort.
 
+**Amended:** 2026-12-06 — the authoritative batch carries tagged keys under
+the same rule classes. Its inventory walk interns each changed row's source
+control set as a rule and refuses the cohort as
+`authoritative_cohort/rs_control_changed` when a key's two groups project
+different source control sets. The batch then takes every rule's verdicts and
+rewrites the tagged rows into each RS ASN's copy in the same command, and each
+rs-control member takes the same three envelopes as on the clean transition,
+each probed against its exact-export snapshot before any permit is reserved.
+An rs-control member held by selection deferral, or one that holds an
+exact-export refusal, takes its own resync instead, because the held
+projection and the refusal clear read only the raw rows. Per-client-best
+cohorts and tagged exception-lane entries still refuse, as before. The batch
+command remains one turn; its work is O(table + rules × RS ASNs + named
+pairs) plus the member install's announce-to-none visits above.
+
 **Amended:** 2026-12-04 — once the inventory is sealed, unrelated unicast
 UPDATEs no longer wait for the whole transition. The seam after each poll
 that continues, in the rule-variants, probe, validate and commit phases,

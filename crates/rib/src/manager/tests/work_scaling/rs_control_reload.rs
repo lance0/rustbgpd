@@ -87,6 +87,15 @@ struct Reload {
     total: Work,
     /// Each member's export-policy permit and deny counters after the reload.
     counters: Vec<(u64, u64)>,
+    /// Keys the rs-control member installs visited (`add_rs_member`).
+    install: usize,
+}
+
+fn rs_member_install() -> usize {
+    slice_timing::group_work()
+        .get("rs_member_install")
+        .copied()
+        .unwrap_or(0)
 }
 
 impl Reload {
@@ -219,6 +228,7 @@ fn reload_cohort(
         .policy_transition_stats
         .batched_authoritative_shared_members;
     let mut reload = Reload::default();
+    let install_before = rs_member_install();
     if one_stride_turns {
         manager.flush_poll_budget = Duration::ZERO;
     }
@@ -301,6 +311,7 @@ fn reload_cohort(
         .policy_transition_stats
         .batched_authoritative_shared_members
         - shared_before;
+    reload.install = rs_member_install() - install_before;
     assert!(
         manager.dirty_peers.is_empty(),
         "size {size} {tags:?}: members left dirty"
@@ -659,4 +670,47 @@ fn rs_control_fallback_retires_rule_rows_a_route_at_a_time() {
         retired >= 2 * ROWS,
         "{retired} checkpoints for {ROWS} variant and {ROWS} private rows: {work:?}"
     );
+}
+
+/// The authoritative batch, which the peer manager runs after a clean
+/// fallback and for every cohort the clean offer did not select, carries
+/// tagged rows under the clean transition's rule classes: every member moves
+/// with the shared cohort, none takes the per-member walk, and each member's
+/// wire matches its own verdict. The batch's work stays flat from 8 to 32
+/// members (within 1.10x) apart from each rs-control member's control-index
+/// install, which the clean transition shares and is bounded separately.
+#[test]
+fn rs_control_authoritative_batch_carries_tagged_rows() {
+    for rows in [1_024, 4_096] {
+        for tags in [Tags::None, Tags::One, Tags::Share(10), Tags::Share(70)] {
+            let small = reload_cohort(SMALL, rows, tags, true, false);
+            let large = reload_cohort(LARGE, rows, tags, true, false);
+            eprintln!(
+                "rows={rows} {tags:?} K={SMALL}: {} install={}",
+                summary(&small),
+                small.install
+            );
+            eprintln!(
+                "rows={rows} {tags:?} K={LARGE}: {} install={}",
+                summary(&large),
+                large.install
+            );
+            for (size, reload) in [(SMALL, &small), (LARGE, &large)] {
+                assert_eq!(
+                    (reload.shared_members, reload.residual_members),
+                    (size + 1, 0),
+                    "rows={rows} {tags:?} K={size}: {}",
+                    summary(reload)
+                );
+                assert!(!reload.total.contains_key("fallback_baseline"));
+            }
+            let batch = |reload: &Reload| reload.total[ALL] - reload.install;
+            assert!(
+                batch(&large) * 10 < batch(&small) * 11,
+                "rows={rows} {tags:?}: the batch's work grew with the members: {} -> {}",
+                batch(&small),
+                batch(&large)
+            );
+        }
+    }
 }
