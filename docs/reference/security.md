@@ -140,8 +140,8 @@ Preferred posture:
   entering structured logs verbatim.
   Roles authorize or deny calls by method tier unconditionally: the former
   Legacy migration mode (roles as audit context only) was removed in v0.63.0;
-  v0.65 accepts only `tier` in the typed schema and gives the exact retired
-  value an actionable load diagnostic.
+  v0.65 accepts only `tier` in the typed schema, and the retired value gets
+  the ordinary unknown-value load error.
   A trusted client certificate can complete TLS even when its principal has
   no role mapping; each RPC then receives `PERMISSION_DENIED`. The
   handshake-time rejection described in the historical
@@ -671,7 +671,8 @@ the roadmap:
   (`security.grpc.enforcement = "tier"`, default since v0.24.0, mandatory
   since v0.63.0) layered on listener `max_tier` caps.
   `enforcement = "legacy"` was removed in v0.63.0 and from the typed schema in
-  v0.65. Boot, `--check`, and reload retain its exact migration diagnostic.
+  v0.65. Boot, `--check`, and reload reject it with the ordinary
+  unknown-value error.
   Earlier editions of this document stated a
   two-minor/90-day floor (≈2026-10-09) as removal *eligibility*; that
   guidance is superseded — the removal landed earlier as an explicit owner

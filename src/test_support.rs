@@ -152,7 +152,7 @@ mod tier_auth_tests {
     #[test]
     fn tier_auth_helper_rejects_preexisting_auth_or_listener() {
         for source in [
-            "[security.grpc]\nenforcement = \"legacy\"\n",
+            "[security.grpc]\nenforcement = \"tier\"\n",
             "[global.telemetry.grpc_uds]\npath = \"/tmp/x\"\n",
             "[global.telemetry.grpc_tcp]\naddress = \"127.0.0.1:50051\"\n",
         ] {

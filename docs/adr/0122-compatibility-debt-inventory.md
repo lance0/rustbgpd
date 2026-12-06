@@ -61,6 +61,12 @@ as inventory history).
 | C2 | Retired-key migration pointers in the TOML loader (`retired_key_error`, `src/config/mod.rs`): `[global.telemetry.looking_glass]` and `[[policy.import]]`/`[[policy.export]]`, both removed in v0.51.0. | Actionable migration error instead of a bare serde unknown-field diagnostic. | Two string branches; trivial. | removed (v0.63) | The pointers aged past the three-minor lifetime and were deleted; the documented `retired_key_error` insertion seam remains for C1. The retired keys now receive the ordinary typed-config diagnostic. |
 | C3 | `BgpRoleConfig` serde aliases `rs` / `rs-client` (`src/config/schema.rs`). | Common shorthand spellings for RFC 9234 roles in operator configs. | Two attribute lines; zero runtime cost. | keep | Documented spellings, not a migration shim. |
 
+**C1 status (2026-12-06):** the `enforcement = "legacy"` migration pointer
+and the `rbgp doctor` legacy arm were deleted, long past the three-minor
+pointer lifetime. The retired value now gets the ordinary unknown-variant
+error. The `retired_key_error` seam remains for the other retired-key
+pointers.
+
 #### CLI surface
 
 | # | Item | What it preserves | Cost of keeping | Classification | Removal mechanics |

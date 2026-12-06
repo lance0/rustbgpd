@@ -33,7 +33,7 @@ this inventory before the handler runs, and applies two checks in order:
    This check is unconditional: `"tier"` has been the default since
    v0.24.0 and is the only mode since v0.63.0, when
    `enforcement = "legacy"` (roles as audit context only) was removed; v0.65
-   removed its typed enum variant while retaining exact migration guidance.
+   removed its typed enum variant.
    Earlier editions of this document stated
    a two-minor/90-day floor (≈2026-10-09) as removal *eligibility*; that
    guidance is superseded by the explicit owner decision to remove the mode

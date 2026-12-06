@@ -93,8 +93,8 @@ pub struct Config {
     /// Daemon-wide BGP settings (ASN, router ID, listeners, telemetry).
     pub global: Global,
     /// Security policy and authorization configuration. Empty by
-    /// default so existing deployments keep legacy listener-level
-    /// authorization until operators opt into later ADR-0064 slices.
+    /// default: tier enforcement applies, and owner-only UDS clients are
+    /// the implicit `local-operator`.
     #[serde(default)]
     pub security: SecurityConfig,
     /// Statically configured BGP neighbors, including interface-only
@@ -434,8 +434,6 @@ pub struct SecurityConfig {
 #[serde(deny_unknown_fields)]
 pub struct GrpcSecurityConfig {
     /// Role-enforcement mode. `"tier"` is the only accepted mode.
-    /// The loader gives the removed `"legacy"` value an actionable
-    /// migration diagnostic after typed deserialization rejects it.
     #[serde(default)]
     pub enforcement: GrpcEnforcementConfig,
     /// Per-principal role assignments (principal name -> role).

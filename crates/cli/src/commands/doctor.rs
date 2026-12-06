@@ -3573,13 +3573,6 @@ fn authz_enforcement_check(value: &toml::Value) -> Option<Check> {
                  ({mapped_roles} principal(s) mapped in [security.grpc.roles])"
             ),
         ),
-        "legacy" => (
-            CheckStatus::Warn,
-            "enforcement = \"legacy\": principal roles are audit-only and the listener \
-             max_tier authorizes calls; migrate to enforcement = \"tier\" \
-             (see docs/reference/configuration.md)"
-                .to_string(),
-        ),
         other => (
             CheckStatus::Warn,
             format!("unrecognized [security.grpc] enforcement mode \"{other}\""),
@@ -7131,10 +7124,15 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
         assert_eq!(check.status, CheckStatus::Ok);
         assert!(check.detail.contains("1 principal(s) mapped"));
 
+        // No supported daemon runs the removed legacy mode, so its value
+        // gets no dedicated arm: it reads as any unrecognized mode.
         let legacy = "[security.grpc]\nenforcement = \"legacy\"\n";
         let check = authz_enforcement_check(&toml::from_str(legacy).unwrap()).unwrap();
         assert_eq!(check.status, CheckStatus::Warn);
-        assert!(check.detail.contains("audit-only"));
+        assert_eq!(
+            check.detail,
+            "unrecognized [security.grpc] enforcement mode \"legacy\""
+        );
 
         // Older daemons without the section in the dump: skip, never FAIL.
         assert!(

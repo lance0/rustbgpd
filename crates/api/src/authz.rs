@@ -5,8 +5,7 @@
 //! `max_tier` ceilings in `authz_runtime` (backed by handler-level
 //! read-only checks in `server.rs`), and ADR-0064 per-principal role
 //! ceilings — unconditionally: the pre-v0.24.0 "legacy" mode that
-//! skipped role ceilings was removed. Typed config accepts only `tier`;
-//! the exact retired value gets a migration diagnostic during loading.
+//! skipped role ceilings was removed. Typed config accepts only `tier`.
 
 /// Authorization tier assigned to one gRPC method.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]

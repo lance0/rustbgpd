@@ -203,7 +203,7 @@ authenticated principal's configured role ceiling before the handler runs —
 unconditionally: `"tier"` has been the default since v0.24.0 and is the only
 mode since v0.63.0. The former `"legacy"` migration mode (roles recorded as
 audit context but never enforced) was removed; a config that still sets it is
-rejected at boot, `--check`, and reload with a migration message.
+rejected at boot, `--check`, and reload with the ordinary unknown-value error.
 Forwarded calls emit result-aware labels such as `result="handler_ok"` or
 `result="handler_invalid_argument"` after the handler returns. Rejected calls use
 bounded pre-handler labels: `result="listener_tier_denied"` means the method was
@@ -246,7 +246,7 @@ whose only management surface is a local socket needs no `[security.grpc]`
 block at all. Only group/world-accessible UDS sockets require an explicit
 `principal` mapped in `[security.grpc.roles]`.
 `enforcement = "legacy"` was removed in v0.63.0 and from the typed schema in
-v0.65; the exact retired value still receives a migration diagnostic. Earlier
+v0.65; the retired value gets the ordinary unknown-value error. Earlier
 editions of this document projected a two-minor/90-day
 compatibility floor (approximately 2026-10-09) as the earliest *eligibility*
 for removal; that guidance is superseded. The removal landed earlier as an

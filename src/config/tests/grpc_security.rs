@@ -329,81 +329,17 @@ fn grpc_listener_ceiling_mapping_never_widens_on_migration() {
 }
 
 #[test]
-fn explicit_legacy_grpc_enforcement_is_rejected() {
-    // Load-bearing: restoring the enum variant bypasses the post-deserialize
-    // migration detector and makes this config load; removing the exact-path
-    // detector replaces the paste-ready guidance with a generic enum error.
+fn explicit_legacy_grpc_enforcement_gets_the_plain_unknown_variant_error() {
+    // The removed value has no migration pointer: it fails typed
+    // deserialization like any other unknown mode.
     let toml_str = format!(
         "{}\n[security.grpc]\nenforcement = \"legacy\"\n\n[security.grpc.roles]\n\"operator.example\" = \"operator\"\n",
         valid_toml_no_grpc_security()
     );
     let err = Config::load_toml_with_diagnostics(&toml_str, "legacy removal")
-        .expect_err("legacy enforcement must fail validation");
-    assert!(
-        err.starts_with("error: security.grpc.enforcement"),
-        "migration guidance must retain the standard diagnostic heading: {err}"
-    );
-    assert!(
-        err.contains("security.grpc.enforcement = \"legacy\" was removed in v0.63.0"),
-        "rejection must name the removal decision: {err}"
-    );
-    // Local-only operators get the zero-config exit: the implicit
-    // local-operator identity covers owner-only UDS clients.
-    assert!(
-        err.contains("delete the whole [security.grpc] block") && err.contains("local-operator"),
-        "rejection must give the delete-the-block guidance: {err}"
-    );
-    // Named-principal setups get the paste block for the tier config to keep.
-    assert!(
-        err.contains("[security.grpc]\nenforcement = \"tier\"")
-            && err.contains("[security.grpc.roles]\n\"<your-principal>\" = \"operator\""),
-        "rejection must carry the copy-pasteable tier fix: {err}"
-    );
-    assert!(
-        err.contains("docs/reference/configuration.md") && err.contains("docs/adr/0064"),
-        "rejection must cite the migration references: {err}"
-    );
-}
-
-#[test]
-fn legacy_grpc_migration_detection_is_semantic_and_fail_closed() {
-    let base = valid_toml_no_grpc_security();
-    Config::load_toml_with_diagnostics(
-        &format!("{base}\n# [security.grpc]\n# enforcement = \"legacy\"\n"),
-        "legacy comment control",
-    )
-    .expect("a comment must not trigger retired-value detection");
-
-    for (name, suffix, ordinary_needle) in [
-        (
-            "unrelated table",
-            "[unrelated]\nenforcement = \"legacy\"\n",
-            "unknown field `unrelated`",
-        ),
-        (
-            "unrelated string",
-            "migration_note = 'security.grpc.enforcement = \"legacy\"'\n",
-            "unknown field `migration_note`",
-        ),
-        (
-            "bogus enum",
-            "[security.grpc]\nenforcement = \"bogus\"\n",
-            "unknown variant `bogus`",
-        ),
-        (
-            "malformed toml",
-            "[security.grpc\nenforcement = \"legacy\"\n",
-            "unclosed table",
-        ),
-    ] {
-        let error = Config::load_toml_with_diagnostics(&format!("{base}\n{suffix}"), name)
-            .expect_err("invalid control must retain its ordinary diagnostic");
-        assert!(error.contains(ordinary_needle), "{name}: {error}");
-        assert!(
-            !error.contains("was removed in v0.63.0"),
-            "{name} falsely triggered the legacy migration pointer: {error}"
-        );
-    }
+        .expect_err("legacy enforcement must fail to load");
+    assert!(err.contains("unknown variant `legacy`"), "{err}");
+    assert!(!err.contains("was removed in v0.63.0"), "{err}");
 }
 
 #[test]
@@ -1159,14 +1095,6 @@ fn config_loader_has_no_test_only_legacy_bypass() {
             .count(),
         0,
         "validation must not retain a dead typed Legacy branch"
-    );
-    assert!(
-        source.contains("LEGACY_GRPC_ENFORCEMENT_MIGRATION")
-            && source.contains("let document: toml::Value = toml::from_str(content).ok()?")
-            && source.contains(".get(\"security\")?")
-            && source.contains(".get(\"grpc\")?")
-            && source.contains(".get(\"enforcement\")?"),
-        "the production loader must keep the exact semantic migration detector"
     );
 }
 
