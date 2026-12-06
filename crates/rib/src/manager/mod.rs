@@ -2408,8 +2408,11 @@ pub(super) struct LiveSessionRecord {
     /// Every currently exportable change is admitted; only held work remains.
     selection_partial_caught_up: bool,
     /// Actual admitted UC-v4/v6 and VPN-v4/v6 path counts, then UC-v4/v6
-    /// prefix counts. Final batch deltas keep frozen-view gauges O(batch).
-    selection_initial_admitted: [usize; 6],
+    /// prefix counts, then UC-v4/v6 host-key path counts (`/32`, `/128`).
+    /// Final batch deltas keep frozen-view gauges O(batch). A host slot is
+    /// `usize::MAX` when the baseline is genuinely unobservable; it is never
+    /// inferred as zero.
+    selection_initial_admitted: [usize; 8],
     /// Counts remain truthful if a later bounded proof reservation refuses.
     selection_initial_admitted_valid: bool,
     /// The neighbor's export-policy totals, installed with the registration.
@@ -4255,11 +4258,18 @@ impl RibManager {
 
     #[must_use]
     fn add_path_send_max_for_prefix(&self, peer: PeerId, prefix: &Prefix) -> u32 {
+        self.add_path_send_max_for_family(peer, prefix_family(prefix))
+    }
+
+    /// Negotiated Add-Path send limit for one family; `0` when the family is
+    /// not negotiated. Any nonzero limit, including one, uses nonzero wire
+    /// path IDs, so only `0` proves one path per prefix.
+    #[must_use]
+    fn add_path_send_max_for_family(&self, peer: PeerId, family: (Afi, Safi)) -> u32 {
         let send_max = self.peer_add_path_send_max.get(&peer).copied().unwrap_or(0);
         if send_max == 0 {
             return 0;
         }
-        let family = prefix_family(prefix);
         // The exact family map is subordinate to the negotiated Add-Path
         // send set. Keep this check ahead of the map lookup so a malformed
         // cross-crate payload can never enable Add-Path for an unnegotiated

@@ -38,14 +38,49 @@ impl LocalExportSource {
     pub(crate) fn from_route(route: &Route) -> Option<Self> {
         (route.peer == PeerId::LOCAL).then(|| Self {
             path_id: route.path_id,
-            deferral_exempt: match route.prefix {
-                Prefix::V4(prefix) => prefix.len == 32,
-                Prefix::V6(prefix) => prefix.len == 128,
-            } || route
-                .communities()
-                .contains(&rustbgpd_wire::COMMUNITY_BLACKHOLE),
+            deferral_exempt: is_unicast_host(&route.prefix)
+                || route
+                    .communities()
+                    .contains(&rustbgpd_wire::COMMUNITY_BLACKHOLE),
         })
     }
+}
+
+/// The one unicast host-prefix predicate: an IPv4 `/32` or an IPv6 `/128`.
+/// Admission and the RTBH receipt classify prefixes with this, and the
+/// Adj-RIB-Out host counters below use the same rule.
+#[must_use]
+pub(crate) fn is_unicast_host(prefix: &Prefix) -> bool {
+    match prefix {
+        Prefix::V4(prefix) => prefix.len == 32,
+        Prefix::V6(prefix) => prefix.len == 128,
+    }
+}
+
+/// Family slot of a unicast prefix: `0` for IPv4, `1` for IPv6.
+fn unicast_slot(prefix: &Prefix) -> usize {
+    usize::from(matches!(prefix, Prefix::V6(_)))
+}
+
+/// Family slot of a unicast AFI, or `None` for an AFI this table never keys.
+fn afi_slot(afi: Afi) -> Option<usize> {
+    match afi {
+        Afi::Ipv4 => Some(0),
+        Afi::Ipv6 => Some(1),
+        _ => None,
+    }
+}
+
+/// Per-family counts the held-route receipt compares without scanning a
+/// table. Indexed `[IPv4, IPv6]`; every unicast writer keeps them exact.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct UnicastKeyCounts {
+    /// Admitted unicast host keys, `/32` or `/128`.
+    hosts: [usize; 2],
+    /// Local admission provenance keys of any length.
+    local: [usize; 2],
+    /// Local admission provenance host keys.
+    local_hosts: [usize; 2],
 }
 
 type RouteRowKey = (Prefix, u32);
@@ -64,11 +99,12 @@ impl<V> Default for RouteRows<V> {
 }
 
 impl<V> RouteRows<V> {
-    fn insert(&mut self, key: RouteRowKey, value: V) {
+    /// Insert `value` under `key`, returning whether the key is new.
+    fn insert(&mut self, key: RouteRowKey, value: V) -> bool {
         match self {
-            Self::Hashed(table) => table.insert(key, value),
-            Self::Ordered(table) => table.insert(key, value),
-        };
+            Self::Hashed(table) => table.insert(key, value).is_none(),
+            Self::Ordered(table) => table.insert(key, value).is_none(),
+        }
     }
 
     fn get(&self, key: &RouteRowKey) -> Option<&V> {
@@ -100,11 +136,12 @@ impl<V> RouteRows<V> {
         }
     }
 
-    fn remove(&mut self, key: &RouteRowKey) {
+    /// Remove `key`, returning whether it was present.
+    fn remove(&mut self, key: &RouteRowKey) -> bool {
         match self {
-            Self::Hashed(table) => table.remove(key),
-            Self::Ordered(table) => table.remove(key),
-        };
+            Self::Hashed(table) => table.remove(key).is_some(),
+            Self::Ordered(table) => table.remove(key).is_some(),
+        }
     }
 
     fn clear(&mut self) {
@@ -145,10 +182,15 @@ impl<H: ExactSizeIterator, O: ExactSizeIterator<Item = H::Item>> Iterator
     type Item = H::Item;
 
     fn next(&mut self) -> Option<Self::Item> {
-        match self {
+        let next = match self {
             Self::Hashed(iter) => iter.next(),
             Self::Ordered(iter) => iter.next(),
+        };
+        #[cfg(test)]
+        if next.is_some() {
+            LOCAL_SOURCE_ITER_VISITS.with(|visits| visits.set(visits.get() + 1));
         }
+        next
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -169,6 +211,8 @@ thread_local! {
     /// Calls to [`AdjRibOut::family_counts`], so tests can pin that a query
     /// path reads maintained counters instead of walking every family table.
     pub(crate) static FAMILY_COUNT_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Actual entries visited by a provenance scan (not keyed lookups).
+    pub(crate) static LOCAL_SOURCE_ITER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -344,6 +388,9 @@ pub struct AdjRibOut {
     /// Second-family counts for the mixed-AFI maps (see
     /// [`crate::loc_rib::FamilyLens`]), maintained at every insert/remove.
     second_family: SecondFamilyCounts,
+    /// O(1) host-key and local-provenance counts per family, maintained by
+    /// the same writers that change `routes` and `local_export_sources`.
+    unicast_key_counts: UnicastKeyCounts,
 }
 
 /// The VPN key-set changes after version `base` of this table, oldest first:
@@ -565,6 +612,7 @@ impl AdjRibOut {
             vpn_keys: VpnKeyVersion::new(),
             vpn_key_log: None,
             second_family: SecondFamilyCounts::default(),
+            unicast_key_counts: UnicastKeyCounts::default(),
         }
     }
 
@@ -654,6 +702,7 @@ impl AdjRibOut {
         let cell = self.prefix_path_ids.entry_or_default(route.prefix);
         checkpoint();
         let v6 = matches!(key.0, Prefix::V6(_));
+        let mut added_key = false;
         let handle = match cell.route() {
             Err(_) if *cell == PathCell::VACANT => {
                 checkpoint();
@@ -662,6 +711,7 @@ impl AdjRibOut {
                 checkpoint();
                 *cell = PathCell::one(handle);
                 checkpoint();
+                added_key = true;
                 handle
             }
             Ok(first) => {
@@ -682,6 +732,7 @@ impl AdjRibOut {
                     }
                     *cell = PathCell::list(self.path_lists.insert(ids));
                     checkpoint();
+                    added_key = true;
                     handle
                 }
             }
@@ -715,11 +766,15 @@ impl AdjRibOut {
                         }
                         ids[position] = (key.1, handle);
                         checkpoint();
+                        added_key = true;
                         handle
                     }
                 }
             }
         };
+        if added_key {
+            self.track_unicast_key(&key.0, true);
+        }
         let is_self = matches!(action, Some(NextHopAction::Self_));
         self.set_self_next_hop(handle, is_self);
         if let Some(action) = action.filter(|_| !is_self) {
@@ -829,15 +884,46 @@ impl AdjRibOut {
         matches!(self.local_export_sources, RouteRows::Ordered(_))
     }
 
+    /// Adjust the admitted host-key count of one unicast key that entered or
+    /// left `routes`. A replacement of the same key is not a change.
+    fn track_unicast_key(&mut self, prefix: &Prefix, added: bool) {
+        if !is_unicast_host(prefix) {
+            return;
+        }
+        let slot = unicast_slot(prefix);
+        let count = &mut self.unicast_key_counts.hosts[slot];
+        if added {
+            *count += 1;
+        } else {
+            *count -= 1;
+        }
+    }
+
+    /// Adjust the local-provenance counts of one key that entered or left
+    /// `local_export_sources`.
+    fn track_local_key(&mut self, prefix: &Prefix, added: bool) {
+        let slot = unicast_slot(prefix);
+        let counts = &mut self.unicast_key_counts;
+        if added {
+            counts.local[slot] += 1;
+            counts.local_hosts[slot] += usize::from(is_unicast_host(prefix));
+        } else {
+            counts.local[slot] -= 1;
+            counts.local_hosts[slot] -= usize::from(is_unicast_host(prefix));
+        }
+    }
+
     pub(crate) fn set_local_export_source(
         &mut self,
         key: (Prefix, u32),
         source: Option<LocalExportSource>,
     ) {
-        if let Some(source) = source {
-            self.local_export_sources.insert(key, source);
-        } else {
-            self.local_export_sources.remove(&key);
+        let changed = match source {
+            Some(source) => self.local_export_sources.insert(key, source),
+            None => self.local_export_sources.remove(&key),
+        };
+        if changed {
+            self.track_local_key(&key.0, source.is_some());
         }
     }
 
@@ -895,7 +981,7 @@ impl AdjRibOut {
         let (prefix, path_id) = (route.prefix, route.path_id);
         let cell = self.prefix_path_ids.remove(&prefix).expect("indexed route");
         let handle = cell.route().expect("a first-group table is single-best");
-        self.local_export_sources.remove(&(prefix, path_id));
+        self.set_local_export_source((prefix, path_id), None);
         self.next_hop_overrides.remove(&(prefix, path_id));
         self.set_self_next_hop(handle, false);
         track(
@@ -904,6 +990,7 @@ impl AdjRibOut {
             false,
             true,
         );
+        self.track_unicast_key(&prefix, false);
         Some((route.peer, prefix))
     }
 
@@ -967,7 +1054,7 @@ impl AdjRibOut {
         }
         checkpoint();
         self.next_hop_overrides.remove(&(*prefix, path_id));
-        self.local_export_sources.remove(&(*prefix, path_id));
+        self.set_local_export_source((*prefix, path_id), None);
         self.set_self_next_hop(handle, false);
         let retired = self.routes.remove(handle);
         let removed = retired.is_some();
@@ -977,6 +1064,9 @@ impl AdjRibOut {
             false,
             removed,
         );
+        if removed {
+            self.track_unicast_key(prefix, false);
+        }
         drop(retired);
         checkpoint();
         removed
@@ -1093,6 +1183,24 @@ impl AdjRibOut {
         self.prefix_path_ids.family_len(afi)
     }
 
+    /// Return the number of admitted unicast host keys (`/32` or `/128`) in
+    /// one address family, independent of prefix count and path rank. O(1).
+    pub(crate) fn unicast_host_key_count(&self, afi: Afi) -> usize {
+        afi_slot(afi).map_or(0, |slot| self.unicast_key_counts.hosts[slot])
+    }
+
+    /// Return the number of local admission provenance keys in one address
+    /// family, whatever their length. O(1): no provenance scan.
+    pub(crate) fn local_unicast_key_count(&self, afi: Afi) -> usize {
+        afi_slot(afi).map_or(0, |slot| self.unicast_key_counts.local[slot])
+    }
+
+    /// Return the number of local admission provenance keys that are host
+    /// prefixes in one address family. O(1): no provenance scan.
+    pub(crate) fn local_unicast_host_key_count(&self, afi: Afi) -> usize {
+        afi_slot(afi).map_or(0, |slot| self.unicast_key_counts.local_hosts[slot])
+    }
+
     /// Return all path IDs currently advertised for a given prefix.
     #[must_use]
     pub fn path_ids_for_prefix(&self, prefix: &Prefix) -> SmallVec<[u32; 1]> {
@@ -1114,6 +1222,7 @@ impl AdjRibOut {
     /// Use [`Self::release_unicast`] when ownership moves to an update group.
     pub fn clear_unicast(&mut self) {
         self.second_family.unicast = 0;
+        self.unicast_key_counts = UnicastKeyCounts::default();
         self.routes.clear();
         self.next_hop_overrides.clear();
         self.local_export_sources.clear();
@@ -1134,6 +1243,7 @@ impl AdjRibOut {
     /// memory.
     pub fn release_unicast(&mut self) {
         self.second_family.unicast = 0;
+        self.unicast_key_counts = UnicastKeyCounts::default();
         self.routes = RouteSlab::default();
         self.next_hop_overrides = RouteRows::default();
         self.local_export_sources = RouteRows::default();
@@ -1147,6 +1257,9 @@ impl AdjRibOut {
     /// provenance stays with this receiver across the ownership change.
     pub(crate) fn release_unicast_with(&mut self, checkpoint: &mut impl FnMut()) {
         self.second_family.unicast = 0;
+        // Local admission provenance stays with this receiver, so only the
+        // admitted-body counts reset here.
+        self.unicast_key_counts.hosts = [0; 2];
         self.routes.release_with(checkpoint);
         self.next_hop_overrides.release_with(checkpoint);
         self.self_next_hop = Vec::new();
@@ -1249,6 +1362,7 @@ impl AdjRibOut {
     /// VPN, labeled-unicast, and RTC — and the secondary prefix index.
     pub fn clear(&mut self) {
         self.second_family = SecondFamilyCounts::default();
+        self.unicast_key_counts = UnicastKeyCounts::default();
         self.routes.clear();
         self.next_hop_overrides.clear();
         self.local_export_sources.clear();
@@ -1271,6 +1385,7 @@ impl AdjRibOut {
     /// Retire every advertised family while retaining its backing allocations.
     pub(crate) fn retire_with(&mut self, checkpoint: &mut impl RetirementCheckpoint) {
         self.second_family = SecondFamilyCounts::default();
+        self.unicast_key_counts = UnicastKeyCounts::default();
         self.routes.retire_with(checkpoint);
         self.next_hop_overrides.retire_with(checkpoint);
         self.local_export_sources.retire_with(checkpoint);
@@ -1908,6 +2023,175 @@ mod tests {
         rib.insert(make_route(v6, 1));
         rib.clear();
         assert_eq!(rib.family_lens().unicast, [0, 0]);
+    }
+
+    fn v4_host(octet: u8) -> Prefix {
+        Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, octet), 32))
+    }
+
+    fn v6_prefix(len: u8) -> Prefix {
+        Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(
+            "2001:db8::1".parse().unwrap(),
+            len,
+        ))
+    }
+
+    /// The held-route receipt compares these counts with admitted key counts,
+    /// so every insert, replacement, Add-Path sibling, withdrawal and failed
+    /// withdrawal must move them exactly. A scan would hide a missed writer.
+    #[test]
+    fn host_key_counts_track_both_families_through_insert_replace_and_withdraw() {
+        let mut rib = AdjRibOut::new(PeerId::from_addr("192.0.2.1".parse().unwrap()));
+        let (v4, v4_net) = (v4_host(9), prefix_a());
+        let (v6, v6_net) = (v6_prefix(128), v6_prefix(64));
+
+        rib.insert(make_route(v4, 0));
+        rib.insert(make_route(v4, 0)); // replace, not a new key
+        rib.insert(make_route(v4, 7)); // Add-Path sibling
+        rib.insert(make_route(v4_net, 0));
+        rib.insert(make_route(v6, 0));
+        rib.insert(make_route(v6, 9));
+        rib.insert(make_route(v6_net, 0));
+        assert_eq!(rib.unicast_host_key_count(Afi::Ipv4), 2);
+        assert_eq!(rib.unicast_host_key_count(Afi::Ipv6), 2);
+        assert_eq!(rib.unicast_prefix_count(Afi::Ipv4), 2);
+        assert_eq!(rib.unicast_prefix_count(Afi::Ipv6), 2);
+        assert_eq!(rib.unicast_host_key_count(Afi::L2Vpn), 0);
+
+        // A labeled-unicast /32 is a different SAFI row: it must not
+        // inflate the unicast host counters the receipt compares.
+        rib.insert_labeled(labeled_host(1));
+        assert_eq!(rib.unicast_host_key_count(Afi::Ipv4), 2);
+        assert_eq!(rib.local_unicast_key_count(Afi::Ipv4), 0);
+
+        assert!(rib.withdraw(&v4, 7));
+        assert!(!rib.withdraw(&v4, 7)); // failed withdrawal leaves the count
+        assert!(rib.withdraw(&v6, 0));
+        assert_eq!(rib.unicast_host_key_count(Afi::Ipv4), 1);
+        assert_eq!(rib.unicast_host_key_count(Afi::Ipv6), 1);
+
+        assert!(rib.withdraw(&v4, 0));
+        assert!(rib.withdraw(&v6, 9));
+        assert_eq!(rib.unicast_host_key_count(Afi::Ipv4), 0);
+        assert_eq!(rib.unicast_host_key_count(Afi::Ipv6), 0);
+        assert_eq!(rib.local_unicast_key_count(Afi::Ipv4), 0);
+    }
+
+    /// Provenance insertion, replacement and removal feed the local counts;
+    /// replacing an existing key is not a new key.
+    #[test]
+    fn local_provenance_counts_stay_exact_for_replacements_and_removals() {
+        let mut rib = AdjRibOut::new(PeerId::from_addr("192.0.2.1".parse().unwrap()));
+        let (v4, v4_net) = (v4_host(9), prefix_a());
+        let (v6, v6_net) = (v6_prefix(128), v6_prefix(64));
+        let source = |path_id| LocalExportSource {
+            path_id,
+            deferral_exempt: false,
+        };
+
+        rib.set_local_export_source((v4, 0), Some(source(3)));
+        rib.set_local_export_source((v4, 0), Some(source(4)));
+        rib.set_local_export_source((v4_net, 0), Some(source(5)));
+        rib.set_local_export_source((v6, 11), Some(source(6)));
+        rib.set_local_export_source((v6_net, 0), Some(source(7)));
+        assert_eq!(rib.local_unicast_key_count(Afi::Ipv4), 2);
+        assert_eq!(rib.local_unicast_host_key_count(Afi::Ipv4), 1);
+        assert_eq!(rib.local_unicast_key_count(Afi::Ipv6), 2);
+        assert_eq!(rib.local_unicast_host_key_count(Afi::Ipv6), 1);
+        assert_eq!(rib.local_unicast_key_count(Afi::BgpLs), 0);
+        assert_eq!(
+            rib.local_export_source(&v4, 0).map(|source| source.path_id),
+            Some(4)
+        );
+
+        rib.set_local_export_source((v4, 0), None);
+        rib.set_local_export_source((v4, 0), None); // absent: no second debit
+        assert_eq!(rib.local_unicast_key_count(Afi::Ipv4), 1);
+        assert_eq!(rib.local_unicast_host_key_count(Afi::Ipv4), 0);
+    }
+
+    /// Group transfer releases the bodies only: admitted host keys drop to
+    /// zero while the receiver's local provenance counters stay exact.
+    #[test]
+    fn body_release_drops_host_keys_but_keeps_local_provenance_counts() {
+        let mut rib = AdjRibOut::new(PeerId::LOCAL);
+        let (v4, v6) = (v4_host(9), v6_prefix(128));
+        for (prefix, path_id) in [(v4, 0), (v6, 4)] {
+            let mut route = make_route(prefix, path_id);
+            route.peer = PeerId::LOCAL;
+            rib.insert(route);
+        }
+        assert_eq!(rib.unicast_host_key_count(Afi::Ipv4), 1);
+        assert_eq!(rib.unicast_host_key_count(Afi::Ipv6), 1);
+        assert_eq!(rib.local_unicast_key_count(Afi::Ipv4), 1);
+        assert_eq!(rib.local_unicast_host_key_count(Afi::Ipv6), 1);
+
+        rib.release_unicast_with(&mut || {});
+
+        assert!(rib.is_empty());
+        assert_eq!(rib.unicast_host_key_count(Afi::Ipv4), 0);
+        assert_eq!(rib.unicast_host_key_count(Afi::Ipv6), 0);
+        assert_eq!(rib.local_unicast_key_count(Afi::Ipv4), 1);
+        assert_eq!(rib.local_unicast_key_count(Afi::Ipv6), 1);
+        assert_eq!(rib.local_unicast_host_key_count(Afi::Ipv4), 1);
+        assert_eq!(rib.local_unicast_host_key_count(Afi::Ipv6), 1);
+    }
+
+    /// Every wholesale reset covers the admitted and provenance counts in
+    /// both families, and first-group slot retirement debits one key.
+    #[test]
+    fn count_resets_cover_clear_release_retire_and_first_group_retirement() {
+        let populated = || {
+            let mut rib = AdjRibOut::new(PeerId::LOCAL);
+            let mut route = make_route(v4_host(9), 0);
+            route.peer = PeerId::LOCAL;
+            rib.insert(route);
+            rib.set_local_export_source(
+                (v6_prefix(128), 3),
+                Some(LocalExportSource {
+                    path_id: 3,
+                    deferral_exempt: true,
+                }),
+            );
+            assert_eq!(rib.unicast_host_key_count(Afi::Ipv4), 1);
+            assert_eq!(rib.local_unicast_key_count(Afi::Ipv4), 1);
+            assert_eq!(rib.local_unicast_host_key_count(Afi::Ipv6), 1);
+            rib
+        };
+        let assert_empty_counts = |rib: &AdjRibOut| {
+            for afi in [Afi::Ipv4, Afi::Ipv6] {
+                assert_eq!(rib.unicast_host_key_count(afi), 0);
+                assert_eq!(rib.local_unicast_key_count(afi), 0);
+                assert_eq!(rib.local_unicast_host_key_count(afi), 0);
+            }
+        };
+
+        let mut rib = populated();
+        rib.clear_unicast();
+        assert_empty_counts(&rib);
+
+        let mut rib = populated();
+        rib.release_unicast();
+        assert_empty_counts(&rib);
+
+        let mut rib = populated();
+        rib.clear();
+        assert_empty_counts(&rib);
+
+        let mut rib = populated();
+        rib.retire_with(&mut || {});
+        assert_empty_counts(&rib);
+
+        // First-group retirement debits the one route it consumes. The
+        // provenance-only v6 key has no route to retire, so leave it out.
+        let mut rib = AdjRibOut::new(PeerId::LOCAL);
+        let mut route = make_route(v4_host(9), 0);
+        route.peer = PeerId::LOCAL;
+        rib.insert(route);
+        assert!(rib.retire_first_group_slot().is_some());
+        assert_eq!(rib.unicast_host_key_count(Afi::Ipv4), 0);
+        assert_eq!(rib.local_unicast_key_count(Afi::Ipv4), 0);
+        assert_eq!(rib.local_unicast_host_key_count(Afi::Ipv4), 0);
     }
 
     #[test]

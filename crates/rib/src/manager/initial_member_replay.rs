@@ -525,7 +525,7 @@ impl RibManager {
         );
         debug_assert!(previous.is_none(), "a live replay was overwritten");
         self.initial_member_replays.ready.push_back(peer);
-        self.set_initial_group_admitted_counts(peer, [0; 6]);
+        self.set_initial_group_admitted_counts(peer, [0; 8]);
         self.start_initial_replay_policy(peer, gid);
         #[cfg(feature = "bench-internals")]
         self.observe_initial_replay(peer, BenchReplayEvent::Enrolled);
