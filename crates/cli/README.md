@@ -486,8 +486,8 @@ predates `LookupBestPath` returns `not supported by this daemon`. The CLI does
 not fall back to downloading or scanning the route table.
 
 The accepted-route filters can be placed after `received PEER` or
-`advertised PEER`, where their `--help` pages list them. The older parent form
-(`rbgp rib --prefix CIDR received PEER`) remains accepted for compatibility.
+`advertised PEER`, where their `--help` pages list them. The parent form
+(`rbgp rib --prefix CIDR received PEER`) is also accepted.
 Filter dimensions compose with AND semantics. Repeated standard-community
 values are OR-matched with one another, as are repeated large-community
 values; a route must still satisfy every other requested dimension.

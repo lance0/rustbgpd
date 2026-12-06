@@ -739,13 +739,9 @@ run a version in the v0.38.0–v0.45.0 range at least once first — its
 converge re-writes every owned row with the stamp — before moving
 on. Foreign stamps are always refused.
 
-The `RUSTBGPD_EVPN_ADOPTION_ACCEPT_LEGACY=1` escape hatch that
-restored stamp-or-legacy acceptance for a skip-version upgrade's
-first boot was **removed in v0.50.0**: the daemon now refuses
-to start if the variable is set (to any value), so stale automation
-fails loudly instead of silently changing adoption behavior. If you
-still have pre-stamp kernel rows, step through a v0.38.0–v0.45.0
-release once (or clear the stale rows by hand) before upgrading.
+If you still have pre-stamp kernel rows, step through a
+v0.38.0–v0.45.0 release once (or clear the stale rows by hand) before
+upgrading.
 
 FDB rows are unaffected either way: mainline kernels don't store the
 attribute for AF_BRIDGE entries, so FDB adoption stays flag-based

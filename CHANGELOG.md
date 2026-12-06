@@ -8936,7 +8936,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   at startup instead of at the first event.
   **Operator-visible:** a `required = true` daemon whose `events.db` is not
   writable by its user now refuses to start instead of starting degraded;
-  see [Recovery and degraded health](docs/reference/configuration.md#recovery-and-degraded-health).
+  see [Recovery and degraded health](https://github.com/lance0/rustbgpd/blob/v0.73.0/docs/reference/configuration.md#recovery-and-degraded-health).
 - Preserve each EVPN MAC's primary destination when MACs sharing a Linux
   nexthop-group key disagree on members or standby. Conflicting MACs use
   individual destination rows, with shared-group forwarding restored when

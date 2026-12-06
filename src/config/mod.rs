@@ -1567,7 +1567,7 @@ impl Config {
             .map(|s| s.parse().expect("validated in Config::load"))
     }
 
-    /// The legacy dual-family wildcard addresses at `listen_port`. These are
+    /// The default dual-family wildcard addresses at `listen_port`. These are
     /// used only when `listen_addresses` is absent; an unavailable family then
     /// degrades to a warning while the other keeps serving.
     pub fn listen_addrs(&self) -> (SocketAddr, SocketAddr) {
@@ -1577,7 +1577,7 @@ impl Config {
         )
     }
 
-    /// Exact opt-in BGP endpoints, or `None` for the legacy tolerant dual
+    /// Exact opt-in BGP endpoints, or `None` for the default tolerant dual
     /// wildcard listener.
     pub(crate) fn explicit_listen_endpoints(&self) -> Option<Vec<SocketAddr>> {
         self.global.listen_addresses.as_ref().map(|addresses| {
@@ -1590,7 +1590,7 @@ impl Config {
     }
 
     /// Source address selected for an active open to `remote` in explicit
-    /// mode. Legacy wildcard mode leaves source selection to the kernel.
+    /// mode. Default wildcard mode leaves source selection to the kernel.
     pub(crate) fn active_source_for(&self, remote: IpAddr) -> Option<IpAddr> {
         self.global.listen_addresses.as_ref().and_then(|addresses| {
             addresses

@@ -8,7 +8,7 @@ use bytes::{Buf, BufMut, Bytes};
 /// How IPv4 unicast NLRI should be encoded in an outbound UPDATE.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ipv4UnicastMode {
-    /// Encode IPv4 announcements/withdrawals in the legacy body NLRI fields.
+    /// Encode IPv4 announcements/withdrawals in the base UPDATE body NLRI fields.
     Body,
     /// Encode IPv4 announcements/withdrawals in `MP_REACH_NLRI` /
     /// `MP_UNREACH_NLRI` attributes instead of the body fields.
@@ -1001,7 +1001,7 @@ mod tests {
             path_attributes: Bytes::from(attrs),
             nlri: Bytes::from_static(&[24, 203, 0, 113]),
         };
-        // The legacy parse still aborts on the same bytes.
+        // The strict `parse` still aborts on the same bytes.
         assert!(msg.parse(true, false, &[]).is_err());
         let revised = msg.parse_revised(true, false, false, &[]).unwrap();
         assert_eq!(revised.update.attributes.len(), 3);
@@ -1047,9 +1047,9 @@ mod tests {
             nlri: Bytes::new(),
         };
 
-        let legacy = msg.parse_revised(true, false, false, &[]).unwrap();
+        let plain = msg.parse_revised(true, false, false, &[]).unwrap();
         let (observed, observations) = msg.parse_revised_observed(true, false, false, &[]).unwrap();
-        assert_eq!(observed, legacy);
+        assert_eq!(observed, plain);
         assert_eq!(observations, vec![(42, 2), (99, 2), (255, 1)]);
     }
 
@@ -1174,7 +1174,7 @@ mod tests {
     /// the route key, so the route is dropped rather than keyed as the
     /// 48-bit route for the same MAC: an announcement withdraws only its
     /// well-formed siblings, and a withdrawal removes only its siblings.
-    /// Neither is session-reset. The legacy structural parser still rejects
+    /// Neither is session-reset. The strict `parse` decoder still rejects
     /// it.
     #[test]
     fn parse_revised_zero_length_mac_type2_never_aliases_the_48_bit_key() {
@@ -1400,15 +1400,15 @@ mod tests {
                 path_attributes: Bytes::from(attributes),
                 nlri: Bytes::from(nlri),
             };
-            let legacy = msg
+            let plain = msg
                 .parse_revised_observed(true, false, false, &[])
                 .unwrap_err();
             let context = msg
                 .parse_revised_observed_with_error_context(true, false, false, &[])
                 .unwrap_err();
             assert_eq!(context.type_code, type_code);
-            assert_eq!(context.error, legacy);
-            assert_eq!(context.error.to_notification(), legacy.to_notification());
+            assert_eq!(context.error, plain);
+            assert_eq!(context.error.to_notification(), plain.to_notification());
             if type_code.is_some() {
                 assert!(
                     context.error.to_notification().2.is_empty(),

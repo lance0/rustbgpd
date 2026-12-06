@@ -597,8 +597,7 @@ a configured neighbor that stays down does not. See the
 
 `NeighborState.paths_limits` is sorted by numeric AFI then SAFI. Optional
 `effective_send_limit` is presence-aware: presence means active, with zero
-unlimited and non-zero finite; absence means inactive. The superseded raw
-sentinel field number and name (`effective_send_max`, field 5) are reserved.
+unlimited and non-zero finite; absence means inactive.
 
 `NeighborState.slow_peer` is `true` while the peer is flagged slow: the
 session is Established and alive but its outbound queue has stayed above

@@ -18,9 +18,7 @@
 //!    has `NUD_PERMANENT` and whose flags carry `NTF_EXT_LEARNED`,
 //!    and whose `NDA_PROTOCOL` is `RTPROT_BGP` (the ADR-0082
 //!    ownership stamp; required unconditionally — the stamp-or-
-//!    legacy migration window closed at v0.38.0 and the
-//!    `RUSTBGPD_EVPN_ADOPTION_ACCEPT_LEGACY` escape hatch has been
-//!    removed).
+//!    legacy migration window closed at v0.38.0).
 //! 3. **L3VXLAN FDB rows** — `AF_BRIDGE` `RTM_GETNEIGH`, keeping
 //!    `extern_learn` + permanent-state rows on managed L3VXLAN
 //!    ifindexes. The existing bridge-FDB snapshot (`super::fdb`)
@@ -208,9 +206,7 @@ pub(crate) fn classify_foreign_route(
 /// stamps `RTPROT_ZEBRA`) and is never adopted. A stamp-less row is
 /// not adopted either: the ADR-0082 decision 4 stamp-or-legacy
 /// migration window closed once v0.38.0 shipped stamping on every
-/// install site, so absence means "not ours" (the
-/// `RUSTBGPD_EVPN_ADOPTION_ACCEPT_LEGACY` escape hatch that restored
-/// the old rule has been removed).
+/// install site, so absence means "not ours".
 /// Returns the `(ifindex, next_hop) → vrf_id` pair the
 /// adoption dump records, or `None` for foreign / unmanaged rows.
 #[must_use]
@@ -1064,8 +1060,7 @@ mod tests {
         // The ADR-0082 decision 4 migration window closed: every
         // install site has stamped since v0.38.0, so a stamp-less
         // row is not provably ours and is classified NotOurs (never
-        // adopted, never reaped). The RUSTBGPD_EVPN_ADOPTION_ACCEPT_LEGACY
-        // escape hatch that re-admitted such rows has been removed.
+        // adopted, never reaped).
         let msg = neigh_msg(
             AddressFamily::Inet,
             42,

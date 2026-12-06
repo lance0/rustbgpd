@@ -1751,9 +1751,8 @@ configured path cap remains visible in the local warning, counter, and peer
 latch reason.
 Neighbor output orders rows by numeric AFI/SAFI and carries an optional
 normalized limit whose presence distinguishes active unlimited from inactive.
-The raw `effective_send_max` sentinel is gone: `PathsLimitState` field number
-and name 5 are reserved, and optional `effective_send_limit` (field 6) alone
-carries inactive (absent), unlimited (zero), or finite.
+Optional `effective_send_limit` carries inactive (absent), unlimited (zero),
+or finite.
 
 ### Base Add-Path
 

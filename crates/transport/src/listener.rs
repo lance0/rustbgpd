@@ -950,7 +950,7 @@ impl BgpListener {
     }
 
     /// Bind every explicitly configured endpoint as one atomic listener.
-    /// Unlike the legacy dual-wildcard constructor, any bind failure closes
+    /// Unlike the default dual-wildcard constructor, any bind failure closes
     /// already-created sockets and fails startup.
     ///
     /// # Errors

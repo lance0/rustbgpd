@@ -665,21 +665,6 @@ Required. Configures observability and management endpoints.
 `prometheus_addr`, when present, must be a valid `ip:port` socket address. The
 same listener serves `/metrics`, `/livez`, and `/readyz`.
 
-### `[global.telemetry.looking_glass]` (removed)
-
-The in-daemon Birdwatcher-shaped looking glass HTTP server has been removed.
-The daemon's durable API is gRPC + `rbgp`; its four status, peer, and
-accepted-route endpoints (`/status`, `/protocols/bgp`,
-`/routes/protocol/{id}`, `/routes/peer/{peer}`) now live in the maintained
-external `examples/birdwatcher-adapter`, which also serves a filtered-route
-view (`/routes/filtered/{id}`, from `PolicyService.ListRejectedRoutes` with
-structured reject reasons) and a noexport view (`/routes/noexport/{id}`,
-best-routes-minus-advertised with each suppression explained by
-`RibService.ExplainAdvertisedRoute`). A
-config that still sets `[global.telemetry.looking_glass]` fails to load with an
-ordinary unknown-field diagnostic. See the adapter README for the endpoint→gRPC
-mapping.
-
 gRPC listeners are configured with optional subtables:
 
 ### `[global.telemetry.grpc_uds]`
@@ -2884,8 +2869,6 @@ AFI/SAFI order. Effective send renders as `inactive`, `unlimited`, or a finite
 cap. JSON pairs `effective_send_active` with optional `effective_send_limit`;
 protobuf uses the same encoding: absent is inactive, present zero is active and
 unlimited, and present non-zero is active with that finite limit.
-Clients that still read the removed raw `effective_send_max` field must upgrade
-to the presence-aware field.
 
 **Multi-path send (route server mode):** When `send = true`, the RIB
 distributes multiple candidate paths per prefix to this peer, sorted by
@@ -3168,7 +3151,7 @@ Valid role values are `"provider"`, `"route_server"`, `"route_server_client"`,
 `"customer"`, and `"peer"`. The short aliases `"rs"` and `"rs-client"` are also
 accepted, and the published JSON Schema lists both spellings; the daemon writes
 the snake_case names when it saves a config. The gRPC API and `rbgp` output
-report the role as `"rs"` / `"rs-client"`. When `role` is configured, rustbgpd
+report the role as `"route_server"` / `"route_server_client"`. When `role` is configured, rustbgpd
 advertises the BGP Role capability and applies OTC rules based on the local
 role even if the peer does not advertise a Role. `strict_role = true` changes that compatibility behavior:
 the peer must advertise a compatible Role or the OPEN is rejected with Role
@@ -3778,19 +3761,6 @@ See [ADR-0034](../adr/0034-rpki-origin-validation.md) for design details.
 Optional. Defines named policy definitions, global policy chains, and
 `.rpol` policy files that apply to all neighbors that do not declare
 their own per-neighbor policy.
-
-### Inline policy (removed)
-
-The global inline fallback (`[[policy.import]]` / `[[policy.export]]`)
-has been removed: it predated the current policy architecture, was
-restart-required on change (no SIGHUP hot-apply), and was invisible to
-config transactions and the impact planner. A config that still sets it
-fails to load with an ordinary unknown-field diagnostic. Move the statements to
-[named policy definitions](#named-policy-definitions) referenced from
-`import_chain` / `export_chain`, or to
-[`.rpol` policy files](rpol-language.md) via `policy.rpol_files`.
-Per-neighbor inline policy (`[[neighbors.import_policy]]` /
-`[[neighbors.export_policy]]`) is **unchanged**.
 
 ### Named policy definitions
 
@@ -6449,27 +6419,6 @@ Status states:
 | `unknown` | No dataplane status snapshot has been published yet, or the link dump failed |
 
 ---
-
-## `[event_history]` (removed)
-
-<a id="recovery-and-degraded-health"></a>
-
-The optional durable event history (a SQLite outbox under
-`runtime_state_dir`, replayed through `SubscribeFromEvent`) has been removed.
-A config that still contains an `[event_history]` section fails to load:
-delete the section, and delete any leftover `events.db` (with its `-wal` and
-`-shm` files) under `runtime_state_dir`. Settle any pending commit-confirm
-transaction with the previous release before upgrading (`rbgp config confirm`
-or `rbgp config abort`), and never edit its retained prior: boot recovery
-checks that file's length, identity and SHA-256. If the prior still holds
-`[event_history]`, an upgraded daemon exits at startup with "v3 commit-confirm
-boot authority is invalid or unavailable" and leaves the locator, pending
-files and config untouched. To recover, reinstall the previous release and
-start it (its boot recovery restores the prior and ends the transaction),
-remove the section, then upgrade again. For reconnecting automation, open and
-buffer `WatchEvents` before reading state, or use gNMI `Subscribe` ON_CHANGE,
-which subscribes before its snapshot internally. BMP to a collector,
-Prometheus, and logs are the durable record.
 
 ## Config Persistence
 
