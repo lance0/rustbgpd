@@ -30,8 +30,41 @@ pub(super) fn connect_session(
     restarting: bool,
     private: bool,
 ) -> mpsc::Receiver<OutboundRouteUpdate> {
+    connect_session_mode(
+        manager,
+        address,
+        session_id,
+        capacity,
+        waiter,
+        restarting,
+        if private {
+            ExportMode::Private
+        } else {
+            ExportMode::SingleBest
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+enum ExportMode {
+    Private,
+    SingleBest,
+    PerClientBest,
+}
+
+/// [`connect_session`] in either outbound best-path mode. Per-client-best
+/// groups stage the exception lane, so a regression must cover both.
+fn connect_session_mode(
+    manager: &mut RibManager,
+    address: Ipv4Addr,
+    session_id: u64,
+    capacity: usize,
+    waiter: bool,
+    restarting: bool,
+    mode: ExportMode,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
     let peer = peer_v4(address);
-    let export_policy = private.then(|| {
+    let export_policy = matches!(mode, ExportMode::Private).then(|| {
         let mut chain =
             deny_prefixes_chain(&[Prefix::V4(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0))]);
         let entry = &mut chain.policies[0].policy.entries[0];
@@ -66,7 +99,7 @@ pub(super) fn connect_session(
         is_ebgp: true,
         route_reflector_client: false,
         orr_vantage: None,
-        per_client_best: false,
+        per_client_best: matches!(mode, ExportMode::PerClientBest),
         interpret_rfc1997: true,
         add_path_send_families: vec![],
         add_path_send_max: 0,
@@ -511,7 +544,7 @@ fn inject_aggregate(manager: &mut RibManager, prefix: Ipv4Prefix, path_id: u32, 
     result.try_recv().unwrap().unwrap();
 }
 
-fn apply_wire(
+pub(super) fn apply_wire(
     rx: &mut mpsc::Receiver<OutboundRouteUpdate>,
     wire: &mut std::collections::HashMap<(Prefix, u32), Route>,
 ) -> Vec<OutboundRouteUpdate> {
@@ -1529,9 +1562,17 @@ fn check_refused_host_inventory(received_length: u8) {
             .unwrap();
         inject_aggregate(&mut manager, first, 0, true);
         assert!(apply_wire(&mut rx, &mut wire).is_empty());
+        let residue_before =
+            gauge_metric_value(&manager.metrics, "bgp_update_group_residue_entries", &[]);
         drop(permit);
         manager.distribute_resync_request();
         apply_wire(&mut rx, &mut wire);
+        let residue_after =
+            gauge_metric_value(&manager.metrics, "bgp_update_group_residue_entries", &[]);
+        assert!(
+            (residue_before - residue_after - 1.0).abs() < f64::EPSILON,
+            "admitting the changed body retires exactly its replay candidate"
+        );
         assert!(
             wire[&(Prefix::V4(first), 0)]
                 .communities()
@@ -3978,4 +4019,213 @@ fn refresh_behind_group_withdrawals_waits_for_another_familys_selection_hold() {
     drain_resync_ticks(&mut manager);
     apply(&mut rx, &mut order);
     assert_eq!(order, ["W", "BoRR", "EoRR"], "answered twice");
+}
+
+/// A refused proof re-announces a proven row only while this writer's
+/// evidence for it can have changed. One retry admits the new host; the
+/// tagged `/24` stays owed, so the hold keeps retrying, and no retry repeats
+/// rows whose body this writer already carries.
+#[test]
+fn refused_proof_reannounces_a_proven_row_only_once_across_dirty_retries() {
+    for per_client_best in [false, true] {
+        let mut manager = manager_with_dormant_waiter();
+        let _source = connect(&mut manager, SOURCE, 64, false, false);
+        let observer = peer_v4(OBSERVER);
+        let mut rx = connect_session_mode(
+            &mut manager,
+            OBSERVER,
+            u64::from(OBSERVER.octets()[3]),
+            1,
+            false,
+            false,
+            if per_client_best {
+                ExportMode::PerClientBest
+            } else {
+                ExportMode::SingleBest
+            },
+        );
+        assert!(
+            manager.grouped_member_of(observer).is_some(),
+            "pcb={per_client_best}"
+        );
+        assert_eq!(delivered(rx.try_recv().unwrap()).end_of_rib, vec![FAMILY]);
+        let mut wire = std::collections::HashMap::new();
+
+        // A received /24 keeps this writer's family receipt unequal to its
+        // local provenance, so only the host receipt can prove a new host.
+        let ordinary = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+        manager.handle_update(RibUpdate::RoutesReceived {
+            peer: peer_v4(SOURCE),
+            session_id: u64::from(SOURCE.octets()[3]),
+            announced: vec![make_route_with_lp(ordinary, SOURCE, 100)],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        drain_route_chunks(&mut manager);
+        apply_wire(&mut rx, &mut wire);
+        assert_eq!(wire.len(), 1, "pcb={per_client_best}: {wire:?}");
+
+        // Admitted before the hold: every retry must leave its body alone.
+        let kept = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 10), 32);
+        inject_host(&mut manager, kept);
+        apply_wire(&mut rx, &mut wire);
+        assert_eq!(wire.len(), 2, "pcb={per_client_best}: {wire:?}");
+
+        let _waiter = connect(&mut manager, WAITER, 64, true, false);
+        assert!(manager.selection_deferred(FAMILY));
+
+        // Both new local rows stage behind the full writer: one host the
+        // receipt can prove absent, one tagged /24 it cannot.
+        let permit = manager.outbound_peers[&observer]
+            .clone()
+            .try_reserve_owned()
+            .unwrap();
+        let new_host = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 20), 32);
+        let tagged = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+        inject_host(&mut manager, new_host);
+        inject_aggregate(&mut manager, tagged, 0, true);
+        assert!(apply_wire(&mut rx, &mut wire).is_empty());
+        manager
+            .pending_group_admitted
+            .fail_next_allocation_for_test();
+        drop(permit);
+
+        // The refused capture leaves fallback. The host is provable; the
+        // tagged /24 stays owed, so the member remains dirty through the
+        // retries below.
+        manager.distribute_resync_request();
+        assert!(manager.group_recovery_fallback(observer).is_some());
+        assert!(manager.dirty_peers.contains(&observer));
+
+        let mut updates = Vec::new();
+        updates.extend(apply_wire(&mut rx, &mut wire));
+        for _ in 0..3 {
+            manager.distribute_resync_request();
+            updates.extend(apply_wire(&mut rx, &mut wire));
+        }
+
+        let bodies: Vec<_> = updates
+            .iter()
+            .filter(|u| !u.announce.is_empty() || u.unicast_withdrawals().next().is_some())
+            .collect();
+        assert_eq!(
+            bodies.len(),
+            1,
+            "one UPDATE across four retries, pcb={per_client_best}"
+        );
+        assert_eq!(bodies[0].announce.len(), 1);
+        assert_eq!(
+            (bodies[0].announce[0].prefix, bodies[0].announce[0].path_id),
+            (Prefix::V4(new_host), 0)
+        );
+        assert!(bodies[0].unicast_withdrawals().next().is_none());
+        assert!(
+            !wire.contains_key(&(Prefix::V4(tagged), 0)),
+            "pcb={per_client_best}: the tagged /24 stays owed"
+        );
+        assert!(wire.contains_key(&(Prefix::V4(new_host), 0)));
+        assert!(wire.contains_key(&(Prefix::V4(kept), 0)));
+        assert!(wire.contains_key(&(Prefix::V4(ordinary), 0)));
+        assert!(manager.selection_deferred(FAMILY));
+        assert!(
+            manager.dirty_peers.contains(&observer),
+            "pcb={per_client_best}: the tagged /24 keeps the resync owed"
+        );
+
+        assert_retry_release(&mut manager, &mut rx, &mut wire, tagged);
+    }
+}
+
+fn assert_retry_release(
+    manager: &mut RibManager,
+    rx: &mut mpsc::Receiver<OutboundRouteUpdate>,
+    wire: &mut std::collections::HashMap<(Prefix, u32), Route>,
+    tagged: Ipv4Prefix,
+) {
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: peer_v4(WAITER),
+        session_id: u64::from(WAITER.octets()[3]),
+        afi: FAMILY.0,
+        safi: FAMILY.1,
+    });
+    let mut tagged_announcements = 0;
+    for _ in 0..3 {
+        manager.distribute_resync_request();
+        for update in apply_wire(rx, wire) {
+            assert!(
+                update.unicast_withdrawals().next().is_none(),
+                "a retained candidate must not become a withdrawal"
+            );
+            tagged_announcements += update
+                .announce
+                .iter()
+                .filter(|r| r.prefix == Prefix::V4(tagged))
+                .count();
+        }
+    }
+    assert!(!manager.selection_deferred(FAMILY));
+    assert_eq!(
+        tagged_announcements, 1,
+        "the owed tagged /24 is delivered once"
+    );
+    assert!(wire.contains_key(&(Prefix::V4(tagged), 0)));
+    assert_eq!(wire.len(), 4);
+    assert!(!manager.dirty_peers.contains(&peer_v4(OBSERVER)));
+}
+
+/// A fresh grouped member's exact-zero receipt must not survive a first send
+/// it cannot count. A VPN announcement is such a send: no proof exists to
+/// plan its counts, yet the writer now carries a row, so the baseline is
+/// invalid rather than an exact unicast zero.
+#[test]
+fn uncountable_first_vpn_send_invalidates_an_exact_zero_receipt() {
+    let vpn_family = (Afi::Ipv4, Safi::MplsVpn);
+    let (_tx, rx) = mpsc::channel(16);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let observer = peer_v4(OBSERVER);
+    let (tx, mut wire) = mpsc::channel(16);
+    let mut up = super::lifecycle::test_peer_up(observer, 82, tx);
+    if let RibUpdate::PeerUp {
+        sendable_families, ..
+    } = &mut up
+    {
+        *sendable_families = vec![FAMILY, vpn_family];
+    }
+    manager.handle_update(up);
+    while wire.try_recv().is_ok() {}
+    assert!(
+        manager.grouped_member_of(observer).is_some(),
+        "the observer joins a group"
+    );
+    let session = manager.outbound_session_ids[&observer];
+    let record = manager
+        .newest_live_session_mut(observer, session)
+        .expect("the registration left a live session");
+    record.selection_initial_admitted = [0; 8];
+    record.selection_initial_admitted_valid = true;
+    let _source = connect(&mut manager, SOURCE, 64, false, false);
+    let route = make_vpn_rib_route(SOURCE, 31, 100, 100);
+    manager.handle_update(RibUpdate::VpnRoutesReceived {
+        peer: peer_v4(SOURCE),
+        session_id: u64::from(SOURCE.octets()[3]),
+        announced: vec![route],
+        withdrawn: vec![],
+    });
+    drain_route_chunks(&mut manager);
+    let updates: Vec<_> = std::iter::from_fn(|| wire.try_recv().map(delivered).ok()).collect();
+    assert!(
+        updates.iter().any(|update| !update.vpn_announce.is_empty()),
+        "the first changed send is the VPN announcement"
+    );
+    let record = manager.live_sessions[&observer]
+        .last()
+        .expect("the writer's live session");
+    assert!(
+        !record.selection_initial_admitted_valid,
+        "an uncountable first send clears the exact-zero receipt"
+    );
 }

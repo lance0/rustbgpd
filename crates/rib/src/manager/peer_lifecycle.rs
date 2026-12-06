@@ -2487,6 +2487,18 @@ impl RibManager {
         // deleted, its routes become stale, and this session's End-of-RIB or
         // the stale timer removes what it does not re-announce. Only an
         // unnamed collision during retention leaves the routes untouched.
+        // Before teardown can forget the old sender, distinguish a new
+        // writer from a same-channel PeerUp (including legacy ID zero).
+        let fresh_zero_receipt = self.selection_deferred_any()
+            && !self
+                .outbound_peers
+                .get(&peer)
+                .is_some_and(|old| old.same_channel(&outbound_tx))
+            && !self.live_sessions.get(&peer).is_some_and(|sessions| {
+                sessions
+                    .iter()
+                    .any(|record| record.outbound_tx.same_channel(&outbound_tx))
+            });
         let mut register_after_departure = false;
         if self.outbound_peers.contains_key(&peer)
             || self.pending_initial_registrations.contains(&peer)
@@ -2764,7 +2776,7 @@ impl RibManager {
             selection_partial_pending: [false; 4],
             selection_initial_admitted: [0; 8],
             selection_partial_caught_up: false,
-            selection_initial_admitted_valid: false,
+            selection_initial_admitted_valid: fresh_zero_receipt,
             export_policy_counters,
         };
         self.drop_evpn_feed_receipts(peer, Some(session_id));
@@ -4708,6 +4720,11 @@ impl RibManager {
                     })
             });
         let selection_initial_pending = late_release_join || omitted_unicast || omitted_vpn;
+        // Only the actual held/refused grouped registration keeps the
+        // fresh channel's exact zero; any other start is unknown until the
+        // retained proof seeds real counts.
+        let refused_group_seed =
+            member_of.is_some() && self.group_recovery_fallback(peer).is_some();
         if let Some(session_id) = self.outbound_session_ids.get(&peer).copied()
             && let Some(record) = self.newest_live_session_mut(peer, session_id)
         {
@@ -4717,8 +4734,9 @@ impl RibManager {
                 .into_iter()
                 .any(|held| held)
             {
+                record.selection_initial_admitted_valid &=
+                    refused_group_seed && record.selection_initial_admitted == [0; 8];
                 record.selection_initial_admitted = [0; 8];
-                record.selection_initial_admitted_valid = false;
             }
         }
         if self.retain_initial_group_admitted(peer) {

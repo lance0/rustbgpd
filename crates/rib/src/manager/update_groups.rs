@@ -3547,6 +3547,26 @@ impl RibManager {
             })
     }
 
+    /// The current writer's receipt is an exact zero, whether or not it is
+    /// retained right now. A first send this receipt cannot count must clear
+    /// it before a later retention could expose a false baseline.
+    pub(super) fn fresh_empty_initial_group_admitted(&self, peer: PeerId) -> bool {
+        let (Some(session), Some(sender)) = (
+            self.outbound_session_ids.get(&peer),
+            self.outbound_peers.get(&peer),
+        ) else {
+            return false;
+        };
+        self.live_sessions.get(&peer).is_some_and(|records| {
+            records.iter().any(|record| {
+                record.session_id == *session
+                    && record.outbound_tx.same_channel(sender)
+                    && record.selection_initial_admitted_valid
+                    && record.selection_initial_admitted == [0; 8]
+            })
+        })
+    }
+
     /// Seed once at the exceptional initial replay. Ordinary sends never
     /// walk the proof universe.
     pub(super) fn seed_initial_group_admitted_counts(&mut self, peer: PeerId) {
@@ -3586,6 +3606,17 @@ impl RibManager {
         {
             record.selection_initial_admitted = counts;
             record.selection_initial_admitted_valid = true;
+        }
+    }
+
+    /// A successful first send this receipt cannot count leaves it unknown:
+    /// the writer now carries rows the exact-zero baseline never named.
+    pub(super) fn invalidate_initial_group_admitted_counts(&mut self, peer: PeerId) {
+        if let Some(session) = self.outbound_session_ids.get(&peer).copied()
+            && let Some(record) = self.newest_live_session_mut(peer, session)
+        {
+            record.selection_initial_admitted = [0; 8];
+            record.selection_initial_admitted_valid = false;
         }
     }
 
@@ -3721,6 +3752,18 @@ impl RibManager {
         Some(counts)
     }
 
+    pub(super) fn selection_local_source_changed_for_key(
+        &self,
+        prefix: &Prefix,
+        source: crate::adj_rib_out::LocalExportSource,
+    ) -> bool {
+        self.ribs
+            .get(&PeerId::LOCAL)
+            .and_then(|rib| rib.get(prefix, source.path_id))
+            .and_then(crate::adj_rib_out::LocalExportSource::from_route)
+            != Some(source)
+    }
+
     /// A frozen local source that disappears or loses RTBH eligibility needs
     /// actual-key replay even if another globally selected source is unchanged.
     pub(super) fn selection_local_source_changed(
@@ -3733,13 +3776,7 @@ impl RibManager {
         };
         let changed = |prefix, output_id| {
             out.local_export_source(&prefix, output_id)
-                .is_some_and(|source| {
-                    self.ribs
-                        .get(&crate::manager::helpers::LOCAL_PEER)
-                        .and_then(|rib| rib.get(&prefix, source.path_id))
-                        .and_then(crate::adj_rib_out::LocalExportSource::from_route)
-                        != Some(source)
-                })
+                .is_some_and(|source| self.selection_local_source_changed_for_key(&prefix, source))
         };
         for &prefix in prefixes {
             self.replacement_checkpoint(false);
@@ -3965,11 +4002,11 @@ impl RibManager {
                 // receipt. No mutating work was admitted since the hook and a
                 // failed capture publishes no Complete proof, so the group
                 // table still projects the pre-capture member view. Count its
-                // host keys once, through the existing checkpointed
-                // advertised-view iterator (split horizon, exact-export
-                // rejections, outbound maxima, PCB and rs-control included).
-                // The common capture-success path seeds from the proof and
-                // never pays this walk.
+                // host keys in one checkpointed pass over the same unicast
+                // table as capture: at most one projected row per staged
+                // (prefix, path_id), including lane substitutions. A refusal
+                // can end capture early; this pass still visits the whole
+                // table, but never runs on capture success or on dirty retry.
                 if self.grouped_member_of(peer).is_some()
                     && (previous[6] == usize::MAX || previous[7] == usize::MAX)
                     && let Some(routes) = self.grouped_advertised_routes_iter(peer)
@@ -4161,15 +4198,56 @@ impl RibManager {
         }
         // A source-flip member-scoped withdraw (this member is the delta's
         // new source) keeps the key IN the table, invisible to tombstones.
-        let lost: Vec<(Prefix, u32)> = stage
+        // A held grouped receiver whose proof was refused has no body
+        // proof: an in-place replacement at the same key looks unchanged to
+        // provenance. Retain the output key of a local row this writer has
+        // already proven, so the refused-proof retry replays it once. Keys
+        // still projected keep the candidate (the resync's retention guard
+        // never turns it into a withdrawal); a later success consumes it.
+        let mut candidates: Vec<(Prefix, u32)> = stage
             .member_scoped_withdraws(peer, &|| self.replacement_checkpoint(false))
             .collect();
-        if !lost.is_empty() {
+        // A reconnect may not mark its own partial resync pending until
+        // the retry, after this shared table has already advanced.
+        if self.selection_deferred_any()
+            && self.selection_receiver_held_families(peer)[..2].contains(&true)
+            && let Some(rib) = self
+                .adj_ribs_out
+                .get(&peer)
+                .filter(|rib| rib.has_local_export_sources())
+        {
+            let proven = |key: &(Prefix, u32)| rib.local_export_source(&key.0, key.1).is_some();
+            candidates.extend(
+                stage
+                    .deltas
+                    .iter()
+                    .inspect(|_| self.replacement_checkpoint(false))
+                    .filter(|delta| {
+                        delta
+                            .new
+                            .as_ref()
+                            .is_some_and(|(route, _)| route.peer == PeerId::LOCAL)
+                    })
+                    .map(|delta| (delta.prefix, delta.path_id))
+                    .filter(proven),
+            );
+            candidates.extend(stage.lane_deltas.iter().filter_map(|delta| {
+                self.replacement_checkpoint(false);
+                (delta.emit_target == Some(peer)
+                    && delta
+                        .new
+                        .as_ref()
+                        .is_some_and(|entry| entry.route.peer == PeerId::LOCAL))
+                .then_some((delta.prefix, 0))
+                .filter(proven)
+            }));
+        }
+        if !candidates.is_empty() {
             self.pending_extra_withdraws
                 .entry(peer)
                 .or_default()
                 .unicast
-                .extend(lost);
+                .extend(candidates);
         }
     }
 

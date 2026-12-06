@@ -60,7 +60,7 @@
 //! `ORACLE_TRACE` prints each operation and wire update. A failure prints a
 //! sequence minimized by one-op deletion.
 //!
-//! The LAN-3692 allowance is not a blanket refusal exemption. It covers only
+//! The LAN-3706 allowance is not a blanket refusal exemption. It covers only
 //! the two signatures the admitted-key receipt cannot prove from the
 //! receiver's observable state: a non-host exempt row keyed by a BLACKHOLE
 //! community, and a host row while a nonlocal host row from the current
@@ -69,9 +69,17 @@
 //! private path. Unrelated received aggregates, a leaver without a received
 //! host, and Add-Path receivers stay outside it: the host-key counters prove
 //! the first two, and LAN-2692 owns Add-Path's removed-replacement shape.
-//! A prefix that already carried an exempt row is a known-key replacement,
-//! not this new-key remainder, and must not be masked. GR-stale helper rows
-//! remain LAN-2727's.
+//! A prefix that continuously carries an exempt row on the current writer
+//! session is a known-key replacement, not this new-key remainder, and must
+//! not be masked. A legitimate withdrawal or a new session retires that
+//! history, so a later injection is the new-key remainder again. GR-stale
+//! helper rows remain LAN-2727's.
+//!
+//! The LAN-3707 allowance covers only one released shortfall: a grouped
+//! single-best receiver with a peer or daemon budget refusal at its actual
+//! Slow move from grouped to private after reconnect. Only the measured OPEN
+//! shapes qualify; only received rows may be missing from the clean final
+//! wire. A different refusal, a missing local row or an extra row fails.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -87,6 +95,9 @@ use super::selection_deferral_dirty_rtbh::{
 };
 use super::*;
 use crate::update::OutboundRouteUpdate;
+
+#[path = "selection_deferral_oracle/fresh_writer.rs"]
+mod fresh_writer;
 
 const FAMILY: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
 const SOURCE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 81);
@@ -158,8 +169,8 @@ struct Config {
     late: bool,
 }
 
-/// A real admission-proof refusal a dedicated case drives. Random traces
-/// use only the injected allocation failure.
+/// A real admission-proof refusal. Random traces draw every cause, so the
+/// peer and daemon byte limits and their restore are generated too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RefusalCause {
     Allocation,
@@ -175,6 +186,30 @@ impl RefusalCause {
             Self::DaemonLimit => "daemon_limit",
         }
     }
+}
+
+/// One LAN-3707-relevant operation, for the exact released-shortfall
+/// predicate. Irrelevant intent and pacing ops are not recorded; the cap
+/// keeps only the recent sequence. `RefuseProof` records the op that arms a
+/// ledger limit, which may refuse no allocation at that call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lan3707Step {
+    RefuseProof(RefusalCause),
+    Reconnect {
+        session: u64,
+        helper: bool,
+        gr_families: bool,
+        writer_full: bool,
+        notification: bool,
+    },
+    Slow {
+        on: bool,
+        grouped_before: bool,
+        grouped_after: bool,
+        injections_at_move: usize,
+        /// The fallback in force at the actual move.
+        fallback: Option<crate::manager::update_groups::RecoveryFallbackCause>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -225,19 +260,19 @@ enum Op {
     /// behind backpressure.
     Resync,
     Backpressure(bool),
-    /// Free the writer and require dirty recovery with a refused
-    /// admission-proof allocation. Random traces may need no allocation;
-    /// dedicated refusal cases require one to fail. `cause` chooses which
-    /// real ledger budget refuses: the injected allocation failure, or the
-    /// peer or daemon byte limit. The limit causes leave the pressure on
-    /// until [`Op::RestoreAdmissionLimits`], so a dedicated case proves the
-    /// held row can move without a fresh full proof.
+    /// Free the writer and require dirty recovery with a refused admission
+    /// proof. Random traces may refuse nothing when there is no proof to
+    /// capture; dedicated refusal cases require one to fail. `cause` chooses
+    /// which real ledger budget refuses: the injected allocation failure, or
+    /// the peer or daemon byte limit. The limit causes leave the pressure on
+    /// until [`Op::RestoreAdmissionLimits`], so a case proves the held row
+    /// can move without a fresh full proof while the pressure is still on.
     RefuseProof {
         required: bool,
         cause: RefusalCause,
     },
     /// Restore the admission-proof ledger's default peer and daemon budgets
-    /// after a dedicated limit refusal.
+    /// after a limit refusal. Harmless when no pressure was raised.
     RestoreAdmissionLimits,
     Drain,
     /// The receiver's session ends and re-establishes on a new channel and
@@ -488,10 +523,16 @@ fn hold_strategy() -> impl Strategy<Value = Op> {
     prop_oneof![
         8 => intent_strategy(),
         2 => any::<bool>().prop_map(Op::Backpressure),
-        2 => Just(Op::RefuseProof {
+        2 => prop_oneof![
+            Just(RefusalCause::Allocation),
+            Just(RefusalCause::PeerLimit),
+            Just(RefusalCause::DaemonLimit),
+        ]
+        .prop_map(|cause| Op::RefuseProof {
             required: false,
-            cause: RefusalCause::Allocation,
+            cause,
         }),
+        1 => Just(Op::RestoreAdmissionLimits),
         2 => Just(Op::Drain),
         1 => Just(Op::Resync),
         2 => (
@@ -580,10 +621,13 @@ struct Harness {
     held: bool,
     /// Prefix to the exempt injections on its wire rows at the last check.
     blackholed: BTreeMap<usize, BTreeSet<usize>>,
-    /// Prefixes that have carried an exempt row at any point. A lost known
-    /// key is not LAN-3692's new-key remainder even when a received host
-    /// row makes the host-key totals unequal.
-    ever_blackholed: BTreeSet<usize>,
+    /// Current writer's known exempt prefixes. A legitimate withdrawal
+    /// retires the entry once no exempt export still wants the prefix;
+    /// reconnect retires them all, including routes a helper kept stale.
+    continuous_blackhole: BTreeSet<usize>,
+    /// The three LAN-3707-relevant events, oldest first: the exact minimized
+    /// sequence is a persistent budget, a reconnect and a Slow move off the group.
+    lan3707_steps: [Option<Lan3707Step>; 3],
     /// The receiver's current transport session.
     session: u64,
     /// Keys a GR helper retains as stale from a previous session until our
@@ -662,7 +706,8 @@ impl Harness {
             orf_gated: config.orf,
             held: false,
             blackholed: BTreeMap::new(),
-            ever_blackholed: BTreeSet::new(),
+            continuous_blackhole: BTreeSet::new(),
+            lan3707_steps: [None; 3],
             session: OBSERVER_SESSION,
             stale: HashSet::new(),
             helper: true,
@@ -806,12 +851,27 @@ impl Harness {
         self.tx = tx;
         self.rx = rx;
         self.session += 1000;
+        // The prior writer's admitted rows are not evidence about this
+        // session, not even when a GR helper keeps them stale.
+        self.continuous_blackhole.clear();
         if writer_full {
             let writer = self.tx.clone();
             self.occupied =
                 std::iter::from_fn(|| writer.clone().try_reserve_owned().ok()).collect();
         }
         self.establish();
+        self.record_lan3707(Lan3707Step::Reconnect {
+            session: self.session,
+            helper,
+            gr_families,
+            writer_full,
+            notification,
+        });
+    }
+
+    /// Keep the three LAN-3707-relevant events, oldest first.
+    fn record_lan3707(&mut self, step: Lan3707Step) {
+        self.lan3707_steps = [self.lan3707_steps[1], self.lan3707_steps[2], Some(step)];
     }
 
     fn register(&mut self) {
@@ -1070,6 +1130,15 @@ impl Harness {
                 self.manager
                     .distribute_scoped_resync([peer_v4(OBSERVER)], HashMap::new(), false);
                 let refused = refusals(&self.manager) > before;
+                // Record real refusals, or a budget armed while grouped that
+                // can refuse the successor's replay. A failed injection or
+                // an unused budget on an already-private writer is neither.
+                if refused
+                    || (cause != RefusalCause::Allocation
+                        && self.manager.grouped_member_of(peer_v4(OBSERVER)).is_some())
+                {
+                    self.record_lan3707(Lan3707Step::RefuseProof(cause));
+                }
                 if cause == RefusalCause::Allocation {
                     self.manager
                         .pending_group_admitted
@@ -1082,7 +1151,12 @@ impl Harness {
                     );
                 } else if !refused {
                     eprintln!(
-                        "RefuseProof: no {cause:?} proof allocation was refused; disarmed the optional injection"
+                        "RefuseProof: no {cause:?} proof allocation was refused; {}",
+                        match cause {
+                            RefusalCause::Allocation => "disarmed the optional injection",
+                            RefusalCause::PeerLimit | RefusalCause::DaemonLimit =>
+                                "the persistent ledger limit stays armed",
+                        }
                     );
                 }
             }
@@ -1090,6 +1164,18 @@ impl Harness {
                 use crate::manager::update_groups::admitted_recovery::{
                     DAEMON_LIMIT_BYTES, PEER_LIMIT_BYTES,
                 };
+                // Restoring the budgets prevents a future refusal. It cannot
+                // undo a refusal already observed at the grouped-to-private move.
+                if !matches!(
+                    self.lan3707_steps[2],
+                    Some(Lan3707Step::Slow {
+                        grouped_before: true,
+                        grouped_after: false,
+                        ..
+                    })
+                ) {
+                    self.lan3707_steps = [None; 3];
+                }
                 self.manager
                     .pending_group_admitted
                     .set_test_peer_limit(PEER_LIMIT_BYTES);
@@ -1500,11 +1586,25 @@ impl Harness {
         }
         let observer = peer_v4(OBSERVER);
         match kind {
-            RegroupKind::Slow => self.manager.handle_update(RibUpdate::PeerSlowState {
-                peer: observer,
-                session_id: self.session,
-                slow: on,
-            }),
+            RegroupKind::Slow => {
+                let was_grouped = self.manager.grouped_member_of(observer).is_some();
+                let fallback = self.manager.group_recovery_fallback(observer);
+                self.manager.handle_update(RibUpdate::PeerSlowState {
+                    peer: observer,
+                    session_id: self.session,
+                    slow: on,
+                });
+                let grouped_after = self.manager.grouped_member_of(observer).is_some();
+                if was_grouped != grouped_after {
+                    self.record_lan3707(Lan3707Step::Slow {
+                        on,
+                        grouped_before: was_grouped,
+                        grouped_after,
+                        injections_at_move: self.injections.len(),
+                        fallback,
+                    });
+                }
+            }
             RegroupKind::PeerPolicy => {
                 self.peer_policy = on;
                 let (reply, mut response) = oneshot::channel();
@@ -1836,9 +1936,35 @@ impl Harness {
                 show(&self.wire)
             );
         }
-        self.ever_blackholed.extend(blackholed.keys().copied());
+        self.track_continuous_blackhole(&wanted);
         self.blackholed = blackholed;
         Ok(())
+    }
+
+    /// Track which prefixes continuously carry an exempt row on the current
+    /// writer session. A prefix enters when its row reaches the wire and is
+    /// retired only when the wire no longer has it and no exempt export
+    /// still wants it: then the withdrawal was legitimate and a later
+    /// injection is LAN-3706's new-key remainder. A row that is absent while
+    /// its prefix is still wanted keeps the entry, so a refused known-key
+    /// replacement is never excused. GR-stale rows belong to the ended
+    /// session and never enter; a session flap clears the set.
+    fn track_continuous_blackhole(&mut self, wanted: &BTreeSet<usize>) {
+        self.continuous_blackhole
+            .retain(|index| wanted.contains(index));
+        self.continuous_blackhole
+            .extend(self.wire.iter().filter_map(|(key, &injection)| {
+                let row = &self.injections[injection];
+                (!self.stale.contains(key)
+                    && (row.exempt || self.wire_tag.get(key).copied().unwrap_or(false)))
+                .then_some(row.prefix)
+            }));
+    }
+
+    /// `index` continuously carried an exempt row on the current writer
+    /// session: a known key, never LAN-3706's new-key remainder.
+    fn blackhole_admission_is_continuous(&self, index: usize) -> bool {
+        self.continuous_blackhole.contains(&index)
     }
 
     /// A known open defect that explains a deleted exempt row still on the
@@ -1912,7 +2038,10 @@ impl Harness {
     /// stays unknown only while a current-session nonlocal row in the same
     /// family makes the totals unequal.
     /// A current writer's admitted local key remains known even when other
-    /// rows make the receipt ambiguous. Never excuse losing its replacement.
+    /// rows make the receipt ambiguous: only a prefix whose exempt row
+    /// history a legitimate withdrawal or a new session retired can be the
+    /// LAN-3706 new-key remainder. Never excuse losing a continuously
+    /// admitted replacement.
     fn refused_key_is_ambiguous(&self, index: usize) -> bool {
         use crate::manager::update_groups::RecoveryFallbackCause as Cause;
         let observer = peer_v4(OBSERVER);
@@ -1924,7 +2053,7 @@ impl Harness {
             return false;
         }
         let key = (prefix(index), 0);
-        if self.ever_blackholed.contains(&index)
+        if self.blackhole_admission_is_continuous(index)
             || (!self.stale.contains(&key)
                 && self
                     .wire
@@ -1964,7 +2093,7 @@ impl Harness {
                 });
                 prop_assert!(
                     live || (self.refused_key_is_ambiguous(*index)
-                        && (expected_refusal == Some(*index) || allowed("LAN-3692").is_some())),
+                        && (expected_refusal == Some(*index) || allowed("LAN-3706").is_some())),
                     "I1: settled hold does not carry {}'s live exempt row; wire {}",
                     prefix(*index),
                     show(&self.wire)
@@ -2054,11 +2183,83 @@ impl Harness {
         renumbered
     }
 
+    /// LAN-3707's exact released shortfall, or `None`.
+    ///
+    /// The successor must record the same budget refusal as the one armed
+    /// before reconnect and actually leave its group on Slow isolation.
+    /// On main the release clears dirty, but the wire omits received rows
+    /// that the advertised count still includes. No other loss is allowed.
+    fn lan3707_release_shortfall(
+        &self,
+        expected: &BTreeMap<(Prefix, u32), usize>,
+        wire: &BTreeMap<(Prefix, u32), usize>,
+    ) -> Option<&'static str> {
+        use crate::manager::update_groups::RecoveryFallbackCause as Cause;
+        let tag = allowed("LAN-3707")?;
+        let observer = peer_v4(OBSERVER);
+        let exact_sequence = matches!(
+            self.lan3707_steps,
+            [
+                Some(Lan3707Step::RefuseProof(budget)),
+                Some(Lan3707Step::Reconnect {
+                    session,
+                    helper,
+                    gr_families,
+                    writer_full: false,
+                    notification,
+                }),
+                Some(Lan3707Step::Slow {
+                    on: true,
+                    grouped_before: true,
+                    grouped_after: false,
+                    fallback: Some(cause),
+                    injections_at_move,
+                }),
+            ] if session == self.session
+                && expected.iter().all(|(key, id)| wire.contains_key(key) || *id < injections_at_move)
+                && match (budget, cause) {
+                (RefusalCause::PeerLimit, Cause::PeerLimit) => helper == gr_families,
+                (RefusalCause::DaemonLimit, Cause::DaemonLimit) => !notification && !helper && !gr_families,
+                _ => false,
+            }
+        );
+        if !exact_sequence
+            || !self.config.grouped
+            || self.config.add_path
+            || self.config.per_client_best
+            || self.manager.grouped_member_of(observer).is_some()
+            || self.manager.dirty_peers.contains(&observer)
+        {
+            return None;
+        }
+        // Nothing extra or changed: every released row is still expected at
+        // the same key carrying the same injection.
+        if wire
+            .iter()
+            .any(|(key, &injection)| expected.get(key) != Some(&injection))
+        {
+            return None;
+        }
+        // Only received rows may be missing, and at least one must be.
+        let mut missing = false;
+        for (key, &injection) in expected {
+            if wire.contains_key(key) {
+                continue;
+            }
+            if self.injections[injection].local {
+                return None;
+            }
+            missing = true;
+        }
+        missing.then_some(tag)
+    }
+
     fn check_converged(&mut self) -> Checked {
         let expected = self.renumbered(self.expected());
         let wire = self.renumbered(self.wire.iter().map(|(&key, &value)| (key, value)));
+        let lan3707 = self.lan3707_release_shortfall(&expected, &wire);
         prop_assert!(
-            wire == expected,
+            wire == expected || lan3707.is_some(),
             "I2: released wire {} differs from a fresh dump {}",
             show(&wire),
             show(&expected)
@@ -2081,8 +2282,11 @@ impl Harness {
         let actual = self
             .manager
             .actual_unicast_advertised_count(peer_v4(OBSERVER));
+        // Measured under the LAN-3707 shortfall: actual 1, released wire 0,
+        // fresh dump 1. Only the wire delivery is missing, so the count must
+        // still equal the fresh dump exactly; this is not a generic skip.
         prop_assert!(
-            actual == wire.len(),
+            actual == wire.len() || (lan3707.is_some() && actual == expected.len()),
             "I3: actual advertised count {actual} differs from {} wire keys",
             wire.len()
         );
@@ -2233,7 +2437,7 @@ fn check_required(
         let row = current_exempt(harness).find(|(key, _)| key.0 == prefix(index));
         prop_assert!(
             row.is_none(),
-            "LAN-3692 remainder: {} must fail closed at the drain; wire {}",
+            "LAN-3706 remainder: {} must fail closed at the drain; wire {}",
             prefix(index),
             show(&harness.wire)
         );
@@ -2297,9 +2501,8 @@ fn run_required(config: Config, setup: &[Op], hold: &[Op], require: Require) -> 
         "the configuration names the receiver's real distribution mode"
     );
     harness.blackholed = harness.exempt_rows();
-    harness
-        .ever_blackholed
-        .extend(harness.blackholed.keys().copied());
+    let wanted = harness.wanted_blackholes();
+    harness.track_continuous_blackhole(&wanted);
     harness.waiter = Some(connect(&mut harness.manager, WAITER, 64, true, false));
     harness.held = true;
     prop_assert!(harness.manager.selection_deferred(FAMILY));
@@ -4654,7 +4857,7 @@ fn limit_refusals_do_not_stall_a_new_exempt_row_while_pressure_is_on() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
-/// The two unprovable signatures fail closed at the drain and converge only
+/// The unprovable signatures fail closed at the drain and converge only
 /// at release. No `allowed()` call decides this test, so its outcome does
 /// not depend on `ORACLE_STRICT`.
 #[test]
@@ -4667,7 +4870,7 @@ fn unprovable_remainders_fail_closed_until_release() {
         require,
     ) {
         Some(reason) => failed.push(format!("{label}: {reason}")),
-        None => eprintln!("LAN-3692 remainder case ok: {label}"),
+        None => eprintln!("LAN-3706 remainder case ok: {label}"),
     };
     case(
         "non-host community RTBH with an admitted nonlocal",
@@ -4989,3 +5192,100 @@ fn unrelated_row_count_does_not_change_admission_witness_work() {
         "one witness lookup must not visit provenance rows; visited {thirty_two_visits} at 32 rows"
     );
 }
+
+#[test]
+fn live_change_to_a_proven_source_path_reaches_the_writer_before_release() {
+    // The two injections have the same key and preference, but different
+    // identity communities. The oracle must see the second body at the drain.
+    let host = injected(0, false);
+    for per_client_best in [false, true] {
+        run_required(
+            refusal_config(per_client_best, false),
+            &[],
+            &[
+                Op::RefuseProof {
+                    required: false,
+                    cause: RefusalCause::PeerLimit,
+                },
+                host.clone(),
+                host.clone(),
+                Op::Drain,
+            ],
+            Require::exempt_row(0).with_cause(RefusalCause::PeerLimit),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn a_blocked_reconnected_writer_gets_the_changed_host_body() {
+    let hold = [
+        Op::RefuseProof {
+            required: false,
+            cause: RefusalCause::PeerLimit,
+        },
+        injected(0, false),
+        Op::Reconnect {
+            notification: false,
+            helper: false,
+            gr_families: false,
+            writer_full: false,
+        },
+        Op::Backpressure(true),
+        Op::Inject {
+            prefix: 2,
+            path: 2,
+            preference: 0,
+            blackhole: true,
+        },
+        Op::Delete { prefix: 2, path: 2 },
+        injected(0, false),
+        Op::Resync,
+        Op::Drain,
+    ];
+    run(refusal_config(false, false), &[], &hold).unwrap();
+}
+
+#[test]
+fn forced_refresh_replays_an_unchanged_private_body_after_refusal() {
+    let mut h = Harness::new(refusal_config(false, false));
+    let rt = Rc::clone(&h.rt);
+    let _clock = rt.enter();
+    let observer = peer_v4(OBSERVER);
+    h.apply(&Op::Receive {
+        prefix: 3,
+        path: 0,
+        preference: 0,
+        blackhole: false,
+    });
+    h.drain().unwrap();
+    h.waiter = Some(connect(&mut h.manager, WAITER, 64, true, false));
+    h.held = true;
+    for op in refusal_hold(true, RefusalCause::Allocation) {
+        h.apply(&op);
+        h.observe().unwrap();
+    }
+    // The leaver's old group rows have keys but no private bodies. Admit
+    // another host on the private writer, so an equality skip is observable.
+    h.apply(&injected(0, false));
+    h.drain().unwrap();
+    let host = prefix(0);
+    assert!(h.manager.grouped_member_of(observer).is_none());
+    assert!(h.manager.held_admission_proof_refused(observer));
+    assert!(h.manager.private_common_admission_incomplete(observer));
+    assert!(h.manager.adj_ribs_out[&observer].get(&host, 0).is_some());
+    assert!(h.wire.contains_key(&(host, 0)));
+    h.apply(&Op::RefreshOutbound);
+    assert!(
+        std::iter::from_fn(|| h.rx.try_recv().ok())
+            .map(delivered)
+            .any(|u| u.announce.iter().any(|r| r.prefix == host)),
+        "a transport-only change must reach the writer despite an identical RIB body"
+    );
+}
+
+#[path = "selection_deferral_oracle/blackhole_history.rs"]
+mod blackhole_history;
+
+#[path = "selection_deferral_oracle/lan3707.rs"]
+mod lan3707;

@@ -5175,6 +5175,11 @@ impl RibManager {
                 let mut admitted_expected = crate::fast_hash::FastSet::default();
                 let mut candidate_refused = false;
                 if held_families[0] || held_families[1] {
+                    let staged_change = group_stage.is_some_and(|stage| {
+                        !stage.deltas.is_empty()
+                            || !stage.lane_deltas.is_empty()
+                            || !stage.rs_transitions.is_empty()
+                    });
                     for (route, action) in batch
                         .unicast
                         .announce
@@ -5194,13 +5199,23 @@ impl RibManager {
                         super::slice_timing::record_work("held_admission_witness_key", 1);
                         match self.refusal_unicast_key_admitted(peer, route.prefix, route.path_id) {
                             Some(false) => {
+                                if admitted_new_keys.is_empty() {
+                                    admitted_new_keys.reserve(batch.unicast.announce.len());
+                                }
                                 admitted_new_keys.insert((route.prefix, route.path_id));
                             }
                             Some(true) => {
-                                if !self.refusal_present_update_needed(peer, route, action.as_ref())
-                                {
-                                    // The exact private body and action already
-                                    // on this writer's wire: no re-announcement.
+                                if !self.refusal_present_update_needed(
+                                    peer,
+                                    route,
+                                    action.as_ref(),
+                                    &batch.local_sources,
+                                    batch.force_unicast_replay,
+                                    staged_change,
+                                ) {
+                                    // The exact body and action already on this
+                                    // writer's wire, and no missed change for
+                                    // its key: no re-announcement.
                                     continue;
                                 }
                             }
@@ -5208,6 +5223,15 @@ impl RibManager {
                                 candidate_refused = true;
                                 continue;
                             }
+                        }
+                        if admitted_announce.is_empty() {
+                            // Reserve before the first accepted row: no later
+                            // insertion copies a growing batch between checkpoints,
+                            // and a retry with no accepted rows allocates nothing.
+                            let bound = batch.unicast.announce.len();
+                            admitted_announce.reserve_exact(bound);
+                            admitted_actions.reserve_exact(bound);
+                            admitted_expected.reserve(bound);
                         }
                         if !admitted_expected.insert((route.prefix, route.path_id)) {
                             // One envelope names each key once.
@@ -5314,12 +5338,16 @@ impl RibManager {
                         OutboundCommitFailure::Refused(OutboundCommitRefusal::SelectionGate),
                     );
                 }
-                let local_sources = batch
-                    .local_sources
-                    .iter()
-                    .filter(|(key, _)| admitted_expected.contains(key))
-                    .map(|(key, source)| (*key, *source))
-                    .collect();
+                let mut local_sources = crate::fast_hash::FastMap::with_capacity_and_hasher(
+                    admitted_expected.len().min(batch.local_sources.len()),
+                    crate::fast_hash::FastState::default(),
+                );
+                for key in &admitted_expected {
+                    self.replacement_checkpoint(false);
+                    if let Some(source) = batch.local_sources.get(key) {
+                        local_sources.insert(*key, *source);
+                    }
+                }
                 let mut refused = std::mem::replace(
                     &mut batch,
                     OutboundCommitBatch {
@@ -6774,9 +6802,20 @@ impl RibManager {
                     peer,
                     &announce,
                 )
-                .is_some()
-                && announce.iter().all(|route| route.path_id == 0);
-            if fresh {
+                .is_some();
+            // A genuinely new channel whose refused cold seed kept an
+            // exact-empty receipt: its first send starts from nothing, so the
+            // final filtered unicast identities are its whole post-send
+            // receipt. Only this exact-empty baseline is countable this way.
+            let first_send = !fresh
+                && self.selection_deferred_any()
+                && withdraw.is_empty()
+                && vpn_announce.is_empty()
+                && vpn_withdraw.is_empty()
+                && self.initial_group_admitted_counts(peer) == Some([0; 8])
+                && self.grouped_member_of(peer).is_some()
+                && self.initial_group_admitted(peer).is_none();
+            if (fresh || first_send) && announce.iter().all(|route| route.path_id == 0) {
                 self.planned_fresh_initial_group_admitted_counts(
                     peer,
                     &announce,
@@ -7270,6 +7309,36 @@ impl RibManager {
         }
         if let Some(counts) = initial_admitted_counts {
             self.set_initial_group_admitted_counts(peer, counts);
+        } else if (!announce.is_empty() || !vpn_announce.is_empty())
+            && self.grouped_member_of(peer).is_some()
+            && self.fresh_empty_initial_group_admitted(peer)
+        {
+            // A successful first send of rows this exact-zero receipt cannot
+            // count (another family, an Add-Path identity or another
+            // unplannable shape) would leave a false baseline. Withdrawals and
+            // markers add no admitted rows, so they keep an exact zero.
+            self.invalidate_initial_group_admitted_counts(peer);
+        }
+        if held_admission_partial {
+            // This proofless envelope admitted these rows: their retained
+            // change candidates are satisfied on this writer's wire. Keys the
+            // envelope did not admit keep their candidate for the next retry.
+            if let Some(mut extras) = self.pending_extra_withdraws.remove(&peer) {
+                let before = extras.unicast.len();
+                for route in announce.iter() {
+                    self.replacement_checkpoint(false);
+                    if announce_source_exclusion != Some(route.peer) {
+                        extras.unicast.remove(&(route.prefix, route.path_id));
+                    }
+                }
+                let removed = before - extras.unicast.len();
+                if removed != 0 {
+                    self.metrics.remove_update_group_residue_entries(removed);
+                }
+                if !extras.unicast.is_empty() || !extras.vpn.is_empty() {
+                    self.pending_extra_withdraws.insert(peer, extras);
+                }
+            }
         }
 
         // ADR-0113 capacity gauges publish the committed admitted truth, so
@@ -11166,9 +11235,13 @@ impl RibManager {
         if !self.held_admission_proof_refused(peer) {
             return None;
         }
-        let counts = self.initial_group_admitted_counts(peer)?;
         let slot = usize::from(matches!(prefix, Prefix::V6(_)));
         let rib = self.adj_ribs_out.get(&peer);
+        let Some(counts) = self.initial_group_admitted_counts(peer) else {
+            // Current-writer provenance proves this key is already admitted.
+            // Replacing its body changes no count; absence still needs a receipt.
+            return rib?.local_export_source(&prefix, path_id).map(|_| true);
+        };
         if self.grouped_member_of(peer).is_none() {
             let rib = rib?;
             if rib.family_lens().unicast[slot] == counts[slot] {
@@ -11207,21 +11280,46 @@ impl RibManager {
         None
     }
 
-    /// Whether a key proven present must be re-announced. Only an exact
-    /// private body and action prove this writer's wire already carries the
-    /// exact row. A dirty grouped row has no actual-body proof: its grouped
-    /// prior is the desired table, not what was sent, so a same-key
-    /// re-announcement is the safe answer. It is count-neutral (the key and
-    /// prefix are already admitted), and it keeps a body change right before
-    /// coverage is reported.
+    /// A forced replay (including graceful shutdown) or changed provenance
+    /// requires a send even if the stored body compares equal. Private
+    /// writers can compare bodies and next-hop actions. Grouped writers
+    /// replay a live delta, or a missed delta retained for this key in
+    /// [`Self::pending_extra_withdraws`]; an idle retry needs neither.
     fn refusal_present_update_needed(
         &self,
         peer: PeerId,
         route: &crate::route::Route,
         action: Option<&rustbgpd_policy::NextHopAction>,
+        sources: &crate::fast_hash::FastMap<(Prefix, u32), LocalExportSource>,
+        force_unicast_replay: bool,
+        staged_change: bool,
     ) -> bool {
-        if self.grouped_member_of(peer).is_some() {
+        if force_unicast_replay || self.force_outbound_peers.contains(&peer) {
             return true;
+        }
+        let stored = self
+            .adj_ribs_out
+            .get(&peer)
+            .and_then(|rib| rib.local_export_source(&route.prefix, route.path_id));
+        if stored != self.exported_local_source(peer, route, sources)
+            || stored.is_some_and(|source| {
+                self.selection_local_source_changed_for_key(&route.prefix, source)
+            })
+        {
+            // The selected local intent changed, disappeared or lost exemption.
+            return true;
+        }
+        if self.grouped_member_of(peer).is_some() {
+            // This pass staged a delta for the group: every announce in the
+            // batch is that delta's new body, so a proven row still owes the
+            // restaged body (an equal path ID does not mean an equal row).
+            if staged_change {
+                return true;
+            }
+            return self
+                .pending_extra_withdraws
+                .get(&peer)
+                .is_some_and(|extras| extras.unicast.contains(&(route.prefix, route.path_id)));
         }
         self.adj_ribs_out.get(&peer).is_none_or(|rib| {
             rib.get(&route.prefix, route.path_id).is_none_or(|stored| {

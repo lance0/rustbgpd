@@ -7,6 +7,7 @@
 //! one-path-per-prefix inference on negotiated Add-Path send rather than on
 //! incidentally equal counts.
 
+use super::selection_deferral_dirty_rtbh::apply_wire;
 use super::*;
 use crate::update::OutboundRouteUpdate;
 
@@ -95,13 +96,7 @@ fn receive(manager: &mut RibManager, prefixes: impl IntoIterator<Item = Prefix>)
 }
 
 fn inject(manager: &mut RibManager, prefix: Prefix) {
-    let (reply, mut result) = oneshot::channel();
-    manager.handle_update(RibUpdate::InjectRoute {
-        route: local_route(prefix),
-        reply,
-    });
-    result.try_recv().unwrap().unwrap();
-    drain_route_chunks(manager);
+    inject_route(manager, local_route(prefix));
 }
 
 fn collect(rx: &mut mpsc::Receiver<OutboundRouteUpdate>) -> Vec<OutboundRouteUpdate> {
@@ -183,17 +178,22 @@ fn seed_dual_stack_old(manager: &mut RibManager) -> ([Prefix; 4], [Prefix; 2]) {
     (aggregates, hosts)
 }
 
-#[test]
-fn capture_refusal_at_hold_activation_projects_exact_host_counts() {
+fn dual_stack_manager() -> RibManager {
     let (_, rx) = mpsc::channel(16);
-    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
-        .with_selection_deferral(SelectionDeferralConfig {
+    RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new()).with_selection_deferral(
+        SelectionDeferralConfig {
             timeout: Duration::from_secs(60),
             waiters: vec![SelectionDeferralWaiterConfig {
                 peer: peer_v4(WAITER).into(),
                 families: vec![FAMILY, FAMILY_V6],
             }],
-        });
+        },
+    )
+}
+
+#[test]
+fn capture_refusal_at_hold_activation_projects_exact_host_counts() {
+    let mut manager = dual_stack_manager();
     let _source = register(&mut manager, SOURCE, vec![], None);
     let observer = peer_v4(OBSERVER);
     let mut observer_rx = register(&mut manager, OBSERVER, vec![FAMILY, FAMILY_V6], None);
@@ -329,4 +329,135 @@ fn removal_inference_uses_negotiated_add_path_not_equal_counts() {
             "limit {limit:?}: only an unnegotiated family frees the prefix"
         );
     }
+}
+
+fn local_blackhole_route(prefix: Prefix) -> Route {
+    let mut route = local_route(prefix);
+    route.attributes = AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath { segments: vec![] }),
+        PathAttribute::LocalPref(200),
+        PathAttribute::Communities(vec![rustbgpd_wire::COMMUNITY_BLACKHOLE]),
+    ]);
+    route
+}
+
+fn inject_route(manager: &mut RibManager, route: Route) {
+    let (reply, mut result) = oneshot::channel();
+    manager.handle_update(RibUpdate::InjectRoute { route, reply });
+    result.try_recv().unwrap().unwrap();
+    drain_route_chunks(manager);
+}
+
+/// Asymmetric receiver: every IPv4 key is local, while one received IPv6 host
+/// and a local BLACKHOLE select the same IPv6 prefix. The IPv6 candidate has no
+/// per-key evidence, so it must stay owed; reading the complete IPv4 receipt in
+/// its place (family slot `0`) would announce the unproven body before release.
+#[test]
+fn asymmetric_host_receipt_keeps_same_prefix_ipv6_candidate_owed() {
+    let mut manager = dual_stack_manager();
+    let _source = register(&mut manager, SOURCE, vec![], None);
+    let observer = peer_v4(OBSERVER);
+    let mut observer_rx = register(&mut manager, OBSERVER, vec![FAMILY, FAMILY_V6], None);
+    let mut wire = std::collections::HashMap::new();
+    let received = v6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 5), 128);
+    let local_v4 = v4(Ipv4Addr::new(198, 51, 100, 10), 32);
+    receive(&mut manager, [received]);
+    inject(&mut manager, local_v4);
+    apply_wire(&mut observer_rx, &mut wire);
+    assert_eq!(wire.len(), 2);
+    assert!(wire.contains_key(&(local_v4, 0)));
+    let old = wire[&(received, 0)].attributes.clone();
+
+    manager
+        .pending_group_admitted
+        .fail_next_allocation_for_test();
+    connect_waiter(&mut manager);
+    assert!(manager.selection_deferred(FAMILY));
+    assert!(manager.selection_deferred(FAMILY_V6));
+    assert_eq!(
+        manager.group_recovery_fallback(observer),
+        Some(crate::manager::update_groups::RecoveryFallbackCause::AllocationFailure),
+        "the hold-activation capture was the refused allocation"
+    );
+    assert!(!manager.pending_group_admitted.contains_record(observer));
+    let frozen = manager
+        .initial_group_admitted_counts(observer)
+        .expect("the refusal arm still freezes a receipt");
+    assert_eq!(
+        frozen,
+        [1, 1, 0, 0, 1, 1, 1, 1],
+        "one path, prefix and host key per family"
+    );
+    apply_wire(&mut observer_rx, &mut wire);
+
+    // The local BLACKHOLE selects the received host's prefix. Its family has a
+    // received key, so the receipt cannot prove it absent; only the IPv4
+    // family is complete, and it says nothing about IPv6.
+    inject_route(&mut manager, local_blackhole_route(received));
+    let mut updates = apply_wire(&mut observer_rx, &mut wire);
+    manager.distribute_scoped_resync([observer], std::collections::HashMap::new(), false);
+    updates.extend(apply_wire(&mut observer_rx, &mut wire));
+    assert!(
+        updates
+            .iter()
+            .flat_map(|update| update.announce.iter())
+            .all(|route| route.prefix != received),
+        "an unproven IPv6 candidate must not be announced during the hold"
+    );
+    assert!(
+        updates
+            .iter()
+            .flat_map(OutboundRouteUpdate::unicast_withdrawals)
+            .all(|(prefix, _)| *prefix != received),
+        "the received row stays on the wire"
+    );
+    assert_eq!(wire.len(), 2);
+    assert!(wire.contains_key(&(local_v4, 0)));
+    assert_eq!(wire[&(received, 0)].attributes, old);
+    assert_eq!(
+        manager.initial_group_admitted_counts(observer),
+        Some(frozen),
+        "the refused batch advances no receipt"
+    );
+    assert_eq!(manager.actual_unicast_advertised_count(observer), 2);
+    assert!(manager.group_recovery_fallback(observer).is_some());
+    assert_eq!(
+        manager.refusal_unicast_key_admitted(observer, received, 0),
+        None,
+        "the IPv6 candidate is owed: the IPv4 receipt proves nothing for it"
+    );
+
+    for family in [FAMILY, FAMILY_V6] {
+        manager.handle_update(RibUpdate::EndOfRib {
+            peer: peer_v4(WAITER),
+            session_id: u64::from(WAITER.octets()[3]),
+            afi: family.0,
+            safi: family.1,
+        });
+    }
+    // This observer registered before the gate armed, so its initial
+    // End-of-RIB already went out; release changes bodies without replaying
+    // that marker.
+    drain_resync_ticks(&mut manager);
+    manager.distribute_resync_request();
+    apply_wire(&mut observer_rx, &mut wire);
+    assert_eq!(wire.len(), 2);
+    assert!(wire.contains_key(&(local_v4, 0)));
+    let released = &wire[&(received, 0)];
+    assert!(
+        released
+            .communities()
+            .contains(&rustbgpd_wire::COMMUNITY_BLACKHOLE),
+        "release replaces the received body with the local blackhole"
+    );
+    assert_eq!(manager.actual_unicast_advertised_count(observer), 2);
+    if let Some(after) = manager.initial_group_admitted_counts(observer) {
+        assert_eq!(after, frozen, "a retained release receipt stays exact");
+    }
+    assert!(manager.group_recovery_fallback(observer).is_none());
+    assert!(!manager.pending_group_admitted.contains_record(observer));
+    assert!(!manager.dirty_peers.contains(&observer));
+    assert!(!manager.selection_deferred(FAMILY));
+    assert!(!manager.selection_deferred(FAMILY_V6));
 }
