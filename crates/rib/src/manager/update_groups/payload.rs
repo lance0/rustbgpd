@@ -1093,6 +1093,13 @@ pub(in crate::manager) struct BatchedTransitionInventory {
     pub(in crate::manager) announce: Arc<Vec<Route>>,
     /// Next-hop-override flags aligned with `announce`.
     pub(in crate::manager) next_hop_override: Arc<Vec<Option<NextHopAction>>>,
+    /// The RFC 7947 control rule of each `announce` row (empty: all `0`),
+    /// interned as on the clean transition.
+    pub(in crate::manager) rules: Arc<Vec<u32>>,
+    pub(in crate::manager) classes: super::RuleClasses,
+    /// Each cohort RS ASN's rewritten rows, built once the inventory
+    /// carries a rule.
+    pub(in crate::manager) variants: super::RuleVariants,
     /// Keys the destination no longer stages (over-withdraw safe).
     pub(in crate::manager) withdraw: Vec<(Prefix, u32)>,
     /// Member-scoped corrections the shared exclusion cannot express:
@@ -1119,6 +1126,12 @@ impl BatchedTransitionInventory {
         drop(std::mem::take(&mut self.announce));
         checkpoint(true);
         drop(std::mem::take(&mut self.next_hop_override));
+        checkpoint(true);
+        crate::manager::distribution::retire_arc_vec(std::mem::take(&mut self.rules), &mut || {
+            checkpoint(false);
+        });
+        self.classes.retire_with(&mut || checkpoint(false));
+        self.variants.retire_with(&mut || checkpoint(false));
         checkpoint(true);
     }
 }

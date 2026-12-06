@@ -87,6 +87,15 @@ struct Reload {
     total: Work,
     /// Each member's export-policy permit and deny counters after the reload.
     counters: Vec<(u64, u64)>,
+    /// Keys the rs-control member installs visited (`add_rs_member`).
+    install: usize,
+}
+
+fn rs_member_install() -> usize {
+    slice_timing::group_work()
+        .get("rs_member_install")
+        .copied()
+        .unwrap_or(0)
 }
 
 impl Reload {
@@ -123,18 +132,29 @@ fn wire_per_member(
 }
 
 fn rs_control_reload(size: usize, rows: usize, tags: Tags) -> Reload {
-    reload_cohort(size, rows, tags, false, false)
+    reload_cohort(size, rows, tags, Path::Clean, false)
 }
 
 /// [`rs_control_reload`] with a zero poll budget, so every turn of the
 /// clean transition is exactly one stride and its longest turn is the
 /// largest unit of work the job does without yielding.
 fn paged_reload(size: usize, rows: usize, tags: Tags) -> Reload {
-    reload_cohort(size, rows, tags, false, true)
+    reload_cohort(size, rows, tags, Path::Clean, true)
 }
 
-/// [`rs_control_reload`], or with `authoritative` the peer manager's
-/// fallback alone: the authoritative batch and the paced walk.
+/// How [`reload_cohort`] applies the new policy.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Path {
+    /// The clean cohort offer, then the peer manager's fallback if refused.
+    Clean,
+    /// The peer manager's fallback alone: the authoritative batch, then the
+    /// paced walk for the members it hands back.
+    Batch,
+    /// The paced per-member walk for every member, skipping the batch.
+    PerMember,
+}
+
+/// [`rs_control_reload`] over `path`.
 #[expect(
     clippy::too_many_lines,
     reason = "one fixture drives the clean offer, the authoritative batch and the paced walk the peer manager's way, pinning the wire"
@@ -143,7 +163,7 @@ fn reload_cohort(
     size: usize,
     rows: usize,
     tags: Tags,
-    authoritative: bool,
+    path: Path,
     one_stride_turns: bool,
 ) -> Reload {
     let (_tx, mut manager) = manager();
@@ -219,17 +239,14 @@ fn reload_cohort(
         .policy_transition_stats
         .batched_authoritative_shared_members;
     let mut reload = Reload::default();
+    let install_before = rs_member_install();
     if one_stride_turns {
         manager.flush_poll_budget = Duration::ZERO;
     }
 
     // The clean cohort transition, one poll per turn as the run loop drives it.
     let (reply, mut response) = oneshot::channel();
-    if authoritative {
-        let _ = reply.send(Ok(
-            ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
-        ));
-    } else {
+    if path == Path::Clean {
         reload.turn(checkpoints_in(|| {
             manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
                 preparation: None,
@@ -237,6 +254,10 @@ fn reload_cohort(
                 reply,
             });
         }));
+    } else {
+        let _ = reply.send(Ok(
+            ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+        ));
     }
     while let Some(pending) = manager.pending_clean_policy_transition.take() {
         let phase = pending.phase_name();
@@ -272,15 +293,17 @@ fn reload_cohort(
     reload.clean = Some(clean);
 
     if fell_back {
-        let mut pending = Vec::new();
-        reload.turn(checkpoints_in(|| {
-            let (reply, mut response) = oneshot::channel();
-            manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
-                replacements: replacements(&all),
-                reply,
-            });
-            pending = response.try_recv().unwrap().unwrap();
-        }));
+        let mut pending = all.clone();
+        if path != Path::PerMember {
+            reload.turn(checkpoints_in(|| {
+                let (reply, mut response) = oneshot::channel();
+                manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                    replacements: replacements(&all),
+                    reply,
+                });
+                pending = response.try_recv().unwrap().unwrap();
+            }));
+        }
         reload.residual_members = pending.len();
         while !pending.is_empty() {
             let mut outcome = None;
@@ -301,6 +324,7 @@ fn reload_cohort(
         .policy_transition_stats
         .batched_authoritative_shared_members
         - shared_before;
+    reload.install = rs_member_install() - install_before;
     assert!(
         manager.dirty_peers.is_empty(),
         "size {size} {tags:?}: members left dirty"
@@ -416,26 +440,30 @@ fn rs_control_reload_distinct_control_sets_stay_flat() {
     );
 }
 
-/// The clean transition counts each member's export-policy permits as the
-/// authoritative per-peer apply does: policy permits a control-suppressed
-/// row before RFC 7947 suppresses it, so the counts stay uniform.
+/// The clean transition and the authoritative batch count each member's
+/// export-policy permits as the per-member walk does: policy permits a
+/// control-suppressed row before RFC 7947 suppresses it, so the counts stay
+/// uniform. Each run pins its own wire.
 #[test]
 fn rs_control_reload_counts_match_the_authoritative_apply() {
     for tags in [Tags::One, Tags::Share(70)] {
-        let clean = reload_cohort(SMALL, 1_024, tags, false, false);
-        let authoritative = reload_cohort(SMALL, 1_024, tags, true, false);
+        let clean = reload_cohort(SMALL, 1_024, tags, Path::Clean, false);
+        let batch = reload_cohort(SMALL, 1_024, tags, Path::Batch, false);
+        let per_member = reload_cohort(SMALL, 1_024, tags, Path::PerMember, false);
         assert_eq!(clean.clean, Some(ExportPolicyCohortOutcome::Committed));
         assert_eq!(
-            authoritative.clean,
-            Some(ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply)
+            (batch.shared_members, batch.residual_members),
+            (SMALL + 1, 0)
         );
+        assert_eq!(per_member.shared_members, 0);
         assert!(
-            clean
+            per_member
                 .counters
                 .iter()
                 .all(|&(permitted, _)| permitted >= 2_048)
         );
-        assert_eq!(clean.counters, authoritative.counters, "{tags:?}");
+        assert_eq!(clean.counters, per_member.counters, "clean {tags:?}");
+        assert_eq!(batch.counters, per_member.counters, "batch {tags:?}");
     }
 }
 
@@ -659,4 +687,56 @@ fn rs_control_fallback_retires_rule_rows_a_route_at_a_time() {
         retired >= 2 * ROWS,
         "{retired} checkpoints for {ROWS} variant and {ROWS} private rows: {work:?}"
     );
+}
+
+/// The authoritative batch, which the peer manager runs after a clean
+/// fallback and for every cohort the clean offer did not select, carries
+/// tagged rows under the clean transition's rule classes: every member moves
+/// with the shared cohort, none takes the per-member walk, and each member's
+/// wire matches its own verdict. The batch's work stays flat from 8 to 32
+/// members (within 1.10x) apart from each rs-control member's control-index
+/// install, which the clean transition shares. That install walk is not yet
+/// flat: with it, the raw total at 70% tagged rows reads 1.19-1.21x, over the
+/// 1.10x bar, and is held under a 1.25x ceiling so the install cannot grow
+/// unnoticed.
+#[test]
+fn rs_control_authoritative_batch_carries_tagged_rows() {
+    for rows in [1_024, 4_096] {
+        for tags in [Tags::None, Tags::One, Tags::Share(10), Tags::Share(70)] {
+            let small = reload_cohort(SMALL, rows, tags, Path::Batch, false);
+            let large = reload_cohort(LARGE, rows, tags, Path::Batch, false);
+            eprintln!(
+                "rows={rows} {tags:?} K={SMALL}: {} install={}",
+                summary(&small),
+                small.install
+            );
+            eprintln!(
+                "rows={rows} {tags:?} K={LARGE}: {} install={}",
+                summary(&large),
+                large.install
+            );
+            for (size, reload) in [(SMALL, &small), (LARGE, &large)] {
+                assert_eq!(
+                    (reload.shared_members, reload.residual_members),
+                    (size + 1, 0),
+                    "rows={rows} {tags:?} K={size}: {}",
+                    summary(reload)
+                );
+                assert!(!reload.total.contains_key("fallback_baseline"));
+            }
+            let batch = |reload: &Reload| reload.total[ALL] - reload.install;
+            assert!(
+                batch(&large) * 10 < batch(&small) * 11,
+                "rows={rows} {tags:?}: the batch's work grew with the members: {} -> {}",
+                batch(&small),
+                batch(&large)
+            );
+            assert!(
+                large.total[ALL] * 100 < small.total[ALL] * 125,
+                "rows={rows} {tags:?}: the raw work, install included, grew past 1.25x: {} -> {}",
+                small.total[ALL],
+                large.total[ALL]
+            );
+        }
+    }
 }

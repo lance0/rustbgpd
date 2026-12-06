@@ -1615,13 +1615,15 @@ impl RibManager {
     /// cohort transition ([`crate::update::RibUpdate::ReplacePeerExportPoliciesAuthoritatively`]):
     /// every batch member of `source` moves to the current staged
     /// `destination` (same staging profile except the chain — validated
-    /// by the caller). Refuses when the delta carries an RFC 7947
-    /// control-form community for one of the cohort's rs-control ASNs on
-    /// either side of policy — per-target suppress/prepend/scrub cannot
-    /// ride a shared payload, so the caller degrades the cohort to the
-    /// ordinary per-member machinery (the clean transition carries
-    /// such keys under rule classes instead). A speculative single-best refusal hands
-    /// any partial inventory to the newly created table's retirement owner.
+    /// by the caller). A changed key carrying an RFC 7947 control-form
+    /// community for one of the cohort's rs-control ASNs on either side of
+    /// policy rides under its rule class, as on the clean transition: each
+    /// row's rule is interned from its SOURCE control, which must project
+    /// the same in both groups (refused as `rs_control_changed` otherwise),
+    /// so every member keeps its verdict and needs only a per-member filter.
+    /// A tagged exception-lane entry still refuses. The refusal names its
+    /// cause; a speculative single-best refusal hands any partial inventory
+    /// to the newly created table's retirement owner.
     ///
     /// The shared announce carries each destination entry whose wire
     /// form differs from the source entry at the same key
@@ -1647,8 +1649,16 @@ impl RibManager {
         speculative: bool,
         mut visit_destination: impl FnMut(Prefix),
         checkpoint: &mut impl FnMut(bool),
-    ) -> Result<BatchedTransitionInventory, Option<Box<super::RejectedBatchedInventory>>> {
-        use crate::manager::distribution::rs_control::rs_control_route_tagged;
+    ) -> Result<
+        BatchedTransitionInventory,
+        (
+            PacedFallbackCause,
+            Option<Box<super::RejectedBatchedInventory>>,
+        ),
+    > {
+        use crate::manager::distribution::rs_control::{
+            rs_control_projection, rs_control_route_tagged,
+        };
         debug_assert!(
             !speculative || (destination.members.is_empty() && !destination.per_client_best)
         );
@@ -1656,12 +1666,15 @@ impl RibManager {
         // even when per-client best also stages an alternate. Membership changes
         // must reconcile each member's diagnostic through the regular path.
         if !source.otc_blocked.is_empty() || !destination.otc_blocked.is_empty() {
-            return Err(None);
+            return Err((PacedFallbackCause::InventoryRejected, None));
         }
         let attrs_tagged = |attrs: (&[u32], &[LargeCommunity])| {
             rs_asns
                 .iter()
                 .any(|&rs_asn| rs_control_route_tagged(attrs.0, attrs.1, rs_asn))
+        };
+        let projection = |(communities, large): (&[u32], &[LargeCommunity])| {
+            rs_control_projection(communities, large, rs_asns)
         };
         let route_tagged = |route: &Route| {
             rs_asns.iter().any(|&rs_asn| {
@@ -1683,8 +1696,11 @@ impl RibManager {
         checkpoint(true);
         let mut supplements: AddrMap<PeerId, BatchedMemberSupplement> = AddrMap::default();
         let mut counters = BatchedTransitionCounters::default();
+        // One rule per announced row from the first tagged row on.
+        let mut rules: Vec<u32> = Vec::new();
+        let mut classes = RuleClasses::default();
         let mut matched = 0;
-        let mut rejected = false;
+        let mut rejected = None;
         'destination: for route in destination.table.iter() {
             checkpoint(false);
             let key = (route.prefix, route.path_id);
@@ -1711,7 +1727,17 @@ impl RibManager {
                         )
                     })
             {
-                rejected = true;
+                rejected = Some(PacedFallbackCause::InventoryRejected);
+                break 'destination;
+            }
+            // Member verdicts come from the SOURCE control, so they hold
+            // across the move only when both groups project it the same.
+            if !rs_asns.is_empty()
+                && prior.is_some()
+                && projection(source.source_control(key))
+                    != projection(destination.source_control(key))
+            {
+                rejected = Some(PacedFallbackCause::RsControlChanged);
                 break 'destination;
             }
             // An rs-control member whose winner is suppressed toward it holds
@@ -1723,7 +1749,7 @@ impl RibManager {
                     destination.rs_fallback.get(&route.prefix),
                 )
             {
-                rejected = true;
+                rejected = Some(PacedFallbackCause::InventoryRejected);
                 break 'destination;
             }
             let changed = match prior {
@@ -1733,14 +1759,23 @@ impl RibManager {
                 }
             };
             if changed {
-                if blocked(route)
-                    || (!rs_asns.is_empty()
-                        && (route_tagged(route)
-                            || attrs_tagged(destination.source_control(key))
-                            || attrs_tagged(source.source_control(key))))
-                {
-                    rejected = true;
+                if blocked(route) {
+                    rejected = Some(PacedFallbackCause::InventoryRejected);
                     break 'destination;
+                }
+                if !rs_asns.is_empty() {
+                    let control = destination.source_control(key);
+                    let tagged = route_tagged(route) || attrs_tagged(control);
+                    let rule = classes.rule_for(tagged, control, rs_asns, destination.table.len());
+                    if rule != 0 || !rules.is_empty() {
+                        if rules.is_empty() {
+                            checkpoint(true);
+                            rules.reserve_exact(destination.table.len());
+                            rules.resize(announce.len(), 0);
+                            checkpoint(true);
+                        }
+                        rules.push(rule);
+                    }
                 }
                 next_hop_override.push(next_hop);
                 announce.push(route.clone());
@@ -1773,7 +1808,7 @@ impl RibManager {
                                     attrs_tagged(source_control_input(prev.source_attrs.as_ref()))
                                 })))
                     {
-                        rejected = true;
+                        rejected = Some(PacedFallbackCause::InventoryRejected);
                         break 'destination;
                     }
                     let supplement = supplements.entry(route.peer).or_default();
@@ -1813,17 +1848,22 @@ impl RibManager {
                 }
             }
         }
-        if rejected {
+        if let Some(cause) = rejected {
+            crate::manager::retire_vec(&mut rules, &mut || checkpoint(false));
+            classes.retire_with(&mut || checkpoint(false));
             if speculative {
                 // Every partial permit and supplement belongs to the source
                 // of a destination slab row. Its exclusive retirement owns
                 // these allocations before any other table write can intervene.
-                return Err(Some(Box::new(super::RejectedBatchedInventory::new(
-                    announce,
-                    next_hop_override,
-                    supplements,
-                    counters,
-                ))));
+                return Err((
+                    cause,
+                    Some(Box::new(super::RejectedBatchedInventory::new(
+                        announce,
+                        next_hop_override,
+                        supplements,
+                        counters,
+                    ))),
+                ));
             }
             checkpoint(true);
             crate::manager::retire_vec(&mut announce, &mut || checkpoint(false));
@@ -1840,7 +1880,7 @@ impl RibManager {
             counters.retire_with(checkpoint);
             drop(counters);
             checkpoint(true);
-            return Err(None);
+            return Err((cause, None));
         }
         checkpoint(true);
         // Each staged key occurs once, so every unmatched source key needs a withdrawal.
@@ -1885,9 +1925,14 @@ impl RibManager {
         checkpoint(true);
         let next_hop_override = next_hop_override.into();
         checkpoint(true);
+        let rules = rules.into();
+        checkpoint(true);
         Ok(BatchedTransitionInventory {
             announce,
             next_hop_override,
+            rules,
+            classes,
+            variants: super::RuleVariants::default(),
             withdraw,
             supplements,
             counters,
