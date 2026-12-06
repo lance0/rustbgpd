@@ -492,15 +492,13 @@ impl PeerManager {
         })
     }
 
-    /// Settle a successful replacement's countdown. A replayed rollback
-    /// prior (`replay`) only puts back the countdown it `carried`, which its
-    /// forward replacement canceled, with its original generation and
-    /// deadline, and only while the latch still has the generation that
-    /// cancel left: an enable, a disable or a new incident in between wins,
-    /// and a replay never cancels. Any other replacement cancels the old
-    /// incident's countdown, which the replacement must not inherit, and
-    /// records on the replaced peer's prior (`previous`) what replaying it
-    /// needs to put an armed one back.
+    /// Settle a successful replacement's countdown, recording on the replaced
+    /// peer's prior (`previous`) what replaying it needs to undo the change.
+    /// A replayed rollback prior (`replay`) only puts back the countdown state
+    /// it `carried`, and only while the latch still has the generation the
+    /// replacement it undoes left: an enable, a disable or a new incident in
+    /// between wins, and a replay never cancels. Any other replacement cancels
+    /// the old incident's countdown, which the replacement must not inherit.
     fn replace_max_prefix_restart(
         &mut self,
         peer: &PeerKey,
@@ -509,14 +507,19 @@ impl PeerManager {
         carried: Option<Box<RestoreMaxPrefixCountdown>>,
     ) {
         if replay {
-            if let Some(countdown) = carried
+            if let Some(carried) = carried
                 && let Some(latch) = self
                     .max_prefix_latches
                     .get_mut(peer)
-                    .filter(|latch| latch.generation == countdown.canceled_generation)
+                    .filter(|latch| latch.generation == carried.replaced_generation)
             {
-                latch.generation = countdown.generation;
-                latch.deadline = Some(countdown.deadline);
+                previous.restore_max_prefix_countdown = Some(Box::new(RestoreMaxPrefixCountdown {
+                    generation: latch.generation,
+                    deadline: latch.deadline,
+                    replaced_generation: carried.generation,
+                }));
+                latch.generation = carried.generation;
+                latch.deadline = carried.deadline;
                 self.recompute_next_max_prefix_restart_deadline();
             }
             return;
@@ -529,8 +532,8 @@ impl PeerManager {
         previous.restore_max_prefix_countdown = armed.and_then(|(generation, deadline)| {
             Some(Box::new(RestoreMaxPrefixCountdown {
                 generation,
-                deadline,
-                canceled_generation: self.max_prefix_latches.get(peer)?.generation,
+                deadline: Some(deadline),
+                replaced_generation: self.max_prefix_latches.get(peer)?.generation,
             }))
         });
     }

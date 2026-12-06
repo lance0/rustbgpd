@@ -2574,6 +2574,46 @@ async fn reshape_rollback_keeps_a_newer_incidents_countdown() {
     assert_restart_fires_at(&mut mgr, addr, deadline).await;
 }
 
+/// A rollback reshape that restores the first target's countdown and then
+/// fails on the second undoes its own restore: the first target is back on
+/// its replacement config, and so is its countdown, canceled.
+#[tokio::test(start_paused = true)]
+async fn failed_rollback_reshape_cancels_the_countdown_it_restored() {
+    use rustbgpd_api::peer_types::PeerReconfigureError;
+    let (mut mgr, _rib_rx) = countdown_manager();
+    let first = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 97));
+    let second = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 98));
+    let (_, deadline) = latched_peer_with_countdown(&mut mgr, first).await;
+    mgr.add_peer(make_config(second, 65002), false)
+        .await
+        .unwrap();
+    // The forward reshape passes the second target; its rollback fails there.
+    mgr.inject_reconfigure_failures.insert(key(second), 1);
+
+    let priors = mgr
+        .apply_peer_reshape_snapshot(vec![reshaped(first), reshaped(second)])
+        .await
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    let canceled = mgr.max_prefix_latches[&key(first)].generation;
+    let error = mgr
+        .apply_peer_reshape_snapshot(priors)
+        .await
+        .err()
+        .expect("the rollback fails on its second target");
+
+    assert!(
+        matches!(error, PeerReconfigureError::FullyCompensated(_)),
+        "{error:?}"
+    );
+    assert_eq!(mgr.peers[&key(first)].hold_time, Some(45));
+    let latch = &mgr.max_prefix_latches[&key(first)];
+    assert_eq!(latch.generation, canceled);
+    assert_eq!(latch.deadline, None);
+    tokio::time::advance(deadline + Duration::from_secs(1) - tokio::time::Instant::now()).await;
+    mgr.handle_due_max_prefix_restarts().await;
+    assert!(!mgr.peers[&key(first)].enabled);
+}
+
 /// A reshape whose second target fails restores the first through its prior
 /// in the same command; that restore puts the first target's countdown back.
 #[tokio::test(start_paused = true)]
