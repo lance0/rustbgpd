@@ -626,6 +626,7 @@ async fn received_validation_routes(tx: &mpsc::Sender<RibUpdate>, peer: IpAddr) 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::QueryRoutesPage {
         accept_releasing: false,
+        live: false,
         scope: rustbgpd_rib::RouteQueryScope::Received {
             peer: Some(PeerId::from_addr(peer)),
         },

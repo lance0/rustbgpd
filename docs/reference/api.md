@@ -1982,8 +1982,10 @@ sorts after the cursor. An advertised walk whose destination session drops
 ends with an empty final page. Because rows added ahead of the cursor are
 returned, a walk can take more pages than its first `total_count` implies
 while routes keep arriving. Every page reports `page_version`; the same value on every page means the
-walked view did not change during the walk. Unicast route pages and
-`ListFlowSpecRoutes` keep their version fence and return `ABORTED` instead.
+walked view did not change during the walk. Unicast route pages keep their
+version fence by default and walk live only with `live_paging`
+([Pagination](#pagination)); `ListFlowSpecRoutes` keeps its fence and returns
+`ABORTED` instead.
 
 The three unicast route-listing RPCs return raw ordered
 `extended_communities`, the ASPA verification string in `aspa_state`, and
@@ -2315,12 +2317,30 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
 response (empty = listing complete), and only reuse it with the same RPC,
 neighbor, route scope, and semantically equivalent route filters. Changing a
 scope or filter returns gRPC `INVALID_ARGUMENT`; changing only `page_size` is
-safe. Tokens are process-local and mutation-fenced: Received and Best share one
+safe. Tokens are process-local and, by default, mutation-fenced: Received and Best share one
 conservative table generation, while Advertised has an independent generation.
 Any mutation in that class makes the next request fail with gRPC `ABORTED`; a peer-specific
 listing can therefore restart after an unrelated peer in the same class
 changes. The server retains no route snapshot or cursor registry. `page_size`
 is capped server-side at 1000 rows per page (0 = default of 100).
+
+On a busy table a fenced walk of many pages may never finish. Set
+`live_paging` to walk the live table instead, with the cursor semantics of the
+[bounded family pages](#bounded-vpn-labeled-rtc-bgp-ls-and-evpn-best-pages).
+A continuation returns the rows after its cursor in the table as it is now,
+and a table change between pages never returns `ABORTED`. A row present for
+the whole walk appears exactly once, a row removed mid-walk stops appearing,
+and a row added mid-walk appears only if it sorts after the cursor. Every page
+still reports `page_version`, and `total_count` counts the table when the page
+was served, so a walk can take more pages than its first `total_count`
+implies. The token records the mode: continuing it with the other
+`live_paging` value returns `INVALID_ARGUMENT`. `live_paging` is independent
+of `accept_releasing`, and the Advertised resynchronization and readiness
+checks apply in both modes. The default stays fenced, because snapshot
+consumers depend on it: `rbgp diff`, the `TestPolicy` and `ComparePolicy` dry
+runs, and clients that compare `page_version` across pages. Human-output
+`rbgp rib` listings set `live_paging`. Older daemons ignore the field and keep
+the fence.
 
 Every `ListRoutesResponse`, including an empty or terminal page, carries a
 `page_version` message with an `epoch` and `generation`. The pair exposes the

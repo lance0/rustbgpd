@@ -76,6 +76,7 @@ fn snapshot(manager: &mut RibManager, scope: RouteQueryScope) -> Vec<Route> {
     let (reply, mut response) = oneshot::channel();
     manager.handle_update(RibUpdate::QueryRoutesPage {
         accept_releasing: false,
+        live: false,
         scope,
         filter: None,
         after: None,

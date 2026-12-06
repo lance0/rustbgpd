@@ -1368,18 +1368,51 @@ impl RibManager {
         }
     }
 
-    /// One bounded page of a resumable route listing. The reply channel
-    /// doubles as the cancellation token: an abandoned caller (dropped
-    /// receiver — e.g. a canceled gRPC request whose page query was
-    /// already enqueued) skips the scan entirely, so abandoned
-    /// pagination stops costing the RIB task anything.
-    #[expect(clippy::too_many_lines, reason = "paired paging branches")]
+    /// One bounded page of a version-fenced route listing; see
+    /// [`Self::handle_query_routes_page_in_mode`].
+    #[cfg(any(test, feature = "bench-internals"))]
     pub(super) fn handle_query_routes_page_versioned(
         &mut self,
         scope: RouteQueryScope,
         filter: Option<&RouteQueryFilter>,
         after: Option<RouteQueryKey>,
         expected_version: Option<RoutePageVersion>,
+        page_size: usize,
+        reply: tokio::sync::oneshot::Sender<Result<RoutePage, RoutePageError>>,
+    ) {
+        self.handle_query_routes_page_in_mode(
+            scope,
+            filter,
+            after,
+            expected_version,
+            false,
+            page_size,
+            reply,
+        );
+    }
+
+    /// One bounded page of a resumable route listing. The reply channel
+    /// doubles as the cancellation token: an abandoned caller (dropped
+    /// receiver — e.g. a canceled gRPC request whose page query was
+    /// already enqueued) skips the scan entirely, so abandoned
+    /// pagination stops costing the RIB task anything.
+    ///
+    /// A fenced continuation (`live == false`) whose version differs from
+    /// the scope's current one returns [`RoutePageError::Invalidated`]. A
+    /// live continuation skips only that comparison: it returns the keys
+    /// after its cursor in the table as it is now.
+    #[expect(clippy::too_many_lines, reason = "paired paging branches")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per page request field"
+    )]
+    pub(super) fn handle_query_routes_page_in_mode(
+        &mut self,
+        scope: RouteQueryScope,
+        filter: Option<&RouteQueryFilter>,
+        after: Option<RouteQueryKey>,
+        expected_version: Option<RoutePageVersion>,
+        live: bool,
         page_size: usize,
         reply: tokio::sync::oneshot::Sender<Result<RoutePage, RoutePageError>>,
     ) {
@@ -1399,7 +1432,7 @@ impl RibManager {
             let _ = reply.send(Err(RoutePageError::Invalidated));
             return;
         }
-        if expected_version.is_some_and(|expected| expected != version) {
+        if !live && expected_version.is_some_and(|expected| expected != version) {
             let _ = reply.send(Err(RoutePageError::Invalidated));
             return;
         }

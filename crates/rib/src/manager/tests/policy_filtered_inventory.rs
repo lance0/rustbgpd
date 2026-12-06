@@ -491,6 +491,7 @@ fn collect_pages(manager: &mut RibManager, scope: RouteQueryScope, total: u64) -
         let (reply, mut response) = oneshot::channel();
         manager.handle_update(RibUpdate::QueryRoutesPage {
             accept_releasing: false,
+            live: false,
             scope,
             filter: None,
             after,

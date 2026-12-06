@@ -378,13 +378,20 @@ async fn json_lines_end_token_continues_a_limited_walk() {
         assert!(requests[0].page_token.is_empty());
         assert_eq!(requests[1].page_token, token);
         assert!(requests.iter().all(|request| request.page_size == 1));
+        assert!(
+            requests.iter().all(|request| !request.live_paging),
+            "JSON-lines walks keep the snapshot fence"
+        );
         drop(requests);
 
         *server.state.list_route_continuation_error.lock().await =
             Some((tonic::Code::Aborted, "RIB changed".into()));
         let stale = finish(run(Some(token))).await;
         assert_eq!(stale.status.code(), Some(1), "{view:?}: {stale:?}");
-        assert!(String::from_utf8_lossy(&stale.stderr).contains("RIB changed"));
+        assert!(
+            String::from_utf8_lossy(&stale.stderr).contains("route table changed during the walk"),
+            "{stale:?}"
+        );
         let stale = json_lines(&stale);
         assert_eq!(stale.len(), 1, "header only, no end record: {stale:?}");
         assert_eq!(stale[0]["type"], "header");
@@ -404,7 +411,8 @@ async fn later_page_abort_preserves_legacy_atomicity_and_leaves_stream_unfinishe
         vec!["rib", "advertised", "192.0.2.1"],
     ] {
         for mode in [
-            &["--json"][..],
+            &[][..],
+            &["--json"],
             &["--json", "--json-version", "1"],
             &["--json-lines"],
         ] {
@@ -416,8 +424,15 @@ async fn later_page_abort_preserves_legacy_atomicity_and_leaves_stream_unfinishe
             args.extend(view.iter().copied());
             let output = finish(start(&server.addr, &args)).await;
             assert_eq!(output.status.code(), Some(1));
-            assert!(String::from_utf8_lossy(&output.stderr).contains("RIB changed"));
-            if mode[0] == "--json" {
+            // A fenced walk (a daemon without live paging) names the cause
+            // and the way out instead of the daemon's restart advice.
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("route table changed during the walk")
+                    && stderr.contains("--limit or a narrower filter"),
+                "{stderr}"
+            );
+            if mode.first() != Some(&"--json-lines") {
                 assert!(output.stdout.is_empty());
             } else {
                 let records: Vec<serde_json::Value> = std::str::from_utf8(&output.stdout)
@@ -428,13 +443,39 @@ async fn later_page_abort_preserves_legacy_atomicity_and_leaves_stream_unfinishe
                 assert_eq!(records.len(), 2);
                 assert_eq!(records[1]["type"], "route");
             }
-            assert_eq!(
-                server.state.list_route_requests.lock().await.len(),
-                2,
-                "no restart or retry"
+            let requests = server.state.list_route_requests.lock().await;
+            assert_eq!(requests.len(), 2, "no restart or retry");
+            // Human output walks live; machine formats keep the fence,
+            // whose `complete` promises one consistent table.
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| request.live_paging == mode.is_empty()),
+                "{view:?} {mode:?}: wrong paging mode"
             );
         }
     }
+}
+
+/// A token from the other output mode is refused in CLI terms, not with the
+/// API's `live_paging` field name.
+#[tokio::test]
+async fn page_token_from_another_output_mode_names_the_way_out() {
+    let server = test_support::spawn_mock_server(None).await;
+    *server.state.list_route_continuation_error.lock().await = Some((
+        tonic::Code::InvalidArgument,
+        "page_token belongs to different route filters or live_paging mode".into(),
+    ));
+    let args = ["rib", "--limit", "1", "--page-token", "json-token"];
+    let output = finish(start(&server.addr, &args)).await;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("different output mode (human vs --json)")
+            && stderr.contains("without --page-token")
+            && !stderr.contains("live_paging"),
+        "{stderr}"
+    );
 }
 
 /// Opt-in partial stats name the exited sessions in human output.

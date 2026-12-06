@@ -499,20 +499,26 @@ members. It does not run policy or a regular expression. RFC 9774 rejection of
 newly received `AS_SET` and `AS_CONFED_SET` forms remains unchanged; this
 inspection filter only sees path forms already represented in the RIB.
 
-`--limit N` returns one server-fenced page, with `N` from 1 through the
-server's 1000-row page cap. Human output says whether it is showing the first
-N of the exact matching total and prints `Next page token: <token>` when more
-routes match. JSON uses
+`--limit N` returns one page, with `N` from 1 through the server's 1000-row
+page cap. Human output says whether it is showing the first N of the exact
+matching total and prints `Next page token: <token>` when more routes match.
+JSON uses
 `{"routes": [...], "returned_count": N, "total_count": T, "complete": false, "next_page_token": "<token>"}`;
 the token is empty when `complete` is true. Pass it back with
-`--page-token <token>` and the same view, `--limit` and filters for the next
-page; a table change between pages makes the daemon refuse the stale token, so
-restart without it. `--page-token` requires `--limit`; it works with human,
+`--page-token <token>` and the same view, output mode, `--limit` and filters
+for the next page. `--page-token` requires `--limit`; it works with human,
 `--json`, and `--json-lines` output (the JSON-lines `end` record carries
 `next_page_token`).
-This is the bounded inspection path for a live full table. Without `--limit`,
-the CLI still follows every page and fails closed if the table changes; it
-never labels a torn multi-page walk complete.
+
+Human output walks the live table (the API's `live_paging`): routes changing
+during the walk do not stop it. A row present for the whole walk is printed
+once, a row removed mid-walk stops appearing, and a row added mid-walk appears
+only if it sorts after the rows already read. `--json` and `--json-lines` keep
+the fenced walk, so their `complete` still means one consistent table: if the
+table changes between pages, the command exits 1 naming the change and the way
+out (`--limit` or a narrower filter), and never labels a torn multi-page walk
+complete. A token from one output mode does not continue in the other. Against
+a daemon that predates live paging, human output is fenced too.
 
 Unicast JSON route rows expose `aggregator` as `{"asn":65551,"router_id":"192.0.2.9"}`
 when AGGREGATOR is present, and `atomic_aggregate: true` only when
@@ -577,14 +583,12 @@ promised and which changed with the table. The row set, each row's fields and
 the JSON shape are unchanged; a script that depended on the old order must
 sort the rows itself.
 
-A walk prints a consistent table or nothing. If the table changes between two
-pages the daemon answers `ABORTED`; the command exits 1 with
-`aborted: route table changed during pagination; restart with an empty
-page_token`, prints no rows and does not retry, exactly as `rib bgpls` does.
-A plain listing of a table that keeps changing can therefore abort every
-time: run it again, or read the table one page at a time with `--limit` and
-`--page-token`. Each page scans the table, so a plain listing costs about one
-scan per 1000 rows.
+Because the walk reads the live table, a row present for the whole walk is
+printed once, a row removed mid-walk stops appearing, and a row added mid-walk
+appears only if it sorts after the rows already read. A daemon that predates
+live family pages answers `ABORTED` when the table changes between two pages;
+the command then exits 1, prints no rows and does not retry. Each page scans
+the table, so a plain listing costs about one scan per 1000 rows.
 
 `evpn diagnose` reads its Type 2 and Type 3 route counts from the
 `total_count` of one single-row `ListBestEvpnRoutes` page per type. It follows

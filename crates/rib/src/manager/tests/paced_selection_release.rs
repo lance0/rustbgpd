@@ -320,6 +320,7 @@ fn page(
     let (after, expected_version) = cursor.unzip();
     manager.serve_general_query(RibUpdate::QueryRoutesPage {
         accept_releasing,
+        live: false,
         scope: RouteQueryScope::Best,
         filter,
         after,

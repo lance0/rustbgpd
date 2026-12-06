@@ -1615,6 +1615,7 @@ fn unicast_page(
     let (reply, mut rx) = oneshot::channel();
     manager.handle_update(RibUpdate::QueryRoutesPage {
         accept_releasing: false,
+        live: false,
         scope,
         filter: None,
         after,

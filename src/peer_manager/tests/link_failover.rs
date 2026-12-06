@@ -265,6 +265,7 @@ async fn retained_routes(
     let (reply, response) = oneshot::channel();
     rib.send(RibUpdate::QueryRoutesPage {
         accept_releasing: false,
+        live: false,
         scope: rustbgpd_rib::update::RouteQueryScope::Received { peer: Some(peer) },
         filter: None,
         after: None,

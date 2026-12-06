@@ -227,6 +227,7 @@ async fn timer_drain_invalidates_a_page_before_the_next_route_chunk() {
     query_tx
         .try_send(RibUpdate::QueryRoutesPage {
             accept_releasing: false,
+            live: false,
             scope: RouteQueryScope::Best,
             filter: None,
             after: None,
@@ -253,6 +254,7 @@ async fn timer_drain_invalidates_a_page_before_the_next_route_chunk() {
     query_tx
         .try_send(RibUpdate::QueryRoutesPage {
             accept_releasing: false,
+            live: false,
             scope: RouteQueryScope::Best,
             filter: None,
             after: page.routes.last().map(route_query_key),

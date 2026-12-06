@@ -66,6 +66,7 @@ fn make_route_request(
 
     Ok(ListRoutesRequest {
         accept_releasing: false,
+        live_paging: false,
         neighbor_address: neighbor.unwrap_or_default().to_string(),
         afi_safi: family.unwrap_or(0),
         page_size: 0,
@@ -243,10 +244,11 @@ struct RouteListing {
 
 /// Fetch a route listing.
 ///
-/// Without `limit`, the CLI follows every continuation and preserves the
-/// daemon's fail-closed mutation fence. A bounded query deliberately issues
-/// exactly one RPC: the server caps the requested page at 1000, so the result
-/// can be useful on a churning full table without presenting a torn snapshot.
+/// Without `limit`, the CLI follows every continuation: human output walks
+/// the live table, while JSON output keeps the daemon's fail-closed mutation
+/// fence. A bounded query deliberately issues exactly one RPC: the server caps
+/// the requested page at 1000, so the result can be useful on a churning full
+/// table without presenting a torn snapshot.
 async fn fetch_route_listing(
     client: &mut RibClient,
     rpc: &RouteListRpc,
@@ -278,6 +280,40 @@ async fn fetch_route_listing(
     })
 }
 
+/// Human listings walk the live table. `--json` and `--json-lines` keep the
+/// fenced walk, whose `complete` promises one consistent table.
+fn interactive_request(request: ListRoutesRequest, json: bool) -> ListRoutesRequest {
+    ListRoutesRequest {
+        live_paging: !json,
+        ..request
+    }
+}
+
+/// A fenced walk's `ABORTED`, and a page token from another output mode or
+/// filter set, name the cause and the way out in CLI terms.
+fn route_walk_error(status: tonic::Status) -> CliError {
+    if status.code() == tonic::Code::Aborted {
+        return CliError::Rpc(
+            "aborted: the route table changed during the walk; rerun with --limit or a \
+             narrower filter, without --page-token"
+                .to_string(),
+        );
+    }
+    if status.code() == tonic::Code::InvalidArgument
+        && status
+            .message()
+            .contains("page_token belongs to different route filters")
+    {
+        return CliError::Rpc(
+            "invalid argument: this page token came from a different output mode \
+             (human vs --json) or different filters; start the listing again without \
+             --page-token"
+                .to_string(),
+        );
+    }
+    status.into()
+}
+
 /// Consume each page before requesting its continuation. A failed consumer or
 /// RPC stops the walk without retrying an opaque continuation token. Returns
 /// the total and the next-page token, which is empty once the walk is complete.
@@ -293,23 +329,24 @@ async fn walk_route_pages(
     loop {
         let resp = match rpc {
             RouteListRpc::Best => {
-                read_rpc("ListBestRoutes", client.list_best_routes(req.clone())).await?
+                read_rpc("ListBestRoutes", client.list_best_routes(req.clone())).await
             }
             RouteListRpc::Received => {
                 read_rpc(
                     "ListReceivedRoutes",
                     client.list_received_routes(req.clone()),
                 )
-                .await?
+                .await
             }
             RouteListRpc::Advertised => {
                 read_rpc(
                     "ListAdvertisedRoutes",
                     client.list_advertised_routes(req.clone()),
                 )
-                .await?
+                .await
             }
         }
+        .map_err(route_walk_error)?
         .into_inner();
         if limit.is_none() {
             check_page_token(&mut seen_tokens, &resp.next_page_token)?;
@@ -2208,7 +2245,7 @@ pub async fn best(
     let listing = fetch_route_listing(
         &mut client,
         &RouteListRpc::Best,
-        make_route_request(None, family, filters)?,
+        interactive_request(make_route_request(None, family, filters)?, json),
         filters.limit,
     )
     .await?;
@@ -2554,7 +2591,7 @@ pub async fn received(
     let listing = fetch_route_listing(
         &mut client,
         &RouteListRpc::Received,
-        make_route_request(Some(address), family, filters)?,
+        interactive_request(make_route_request(Some(address), family, filters)?, json),
         filters.limit,
     )
     .await?;
@@ -2749,7 +2786,7 @@ pub async fn advertised(
     let listing = fetch_route_listing(
         &mut client,
         &RouteListRpc::Advertised,
-        make_route_request(Some(address), family, filters)?,
+        interactive_request(make_route_request(Some(address), family, filters)?, json),
         filters.limit,
     )
     .await?;

@@ -413,6 +413,7 @@ fn assert_rtbh_dirty_recovery_preserves_frozen_ordinary(grouped: bool, regroup: 
         let (reply, mut page) = oneshot::channel();
         manager.handle_update(RibUpdate::QueryRoutesPage {
             accept_releasing: false,
+            live: false,
             scope: crate::update::RouteQueryScope::Advertised { peer: observer },
             filter: None,
             after: None,
@@ -2430,6 +2431,7 @@ fn assert_late_waiter_advertised_truth(
     let (reply, mut listing) = oneshot::channel();
     manager.handle_update(RibUpdate::QueryRoutesPage {
         accept_releasing: false,
+        live: false,
         scope: crate::update::RouteQueryScope::Advertised { peer: observer },
         filter: None,
         after: None,
