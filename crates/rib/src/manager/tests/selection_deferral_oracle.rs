@@ -1812,19 +1812,33 @@ impl Harness {
         Ok(())
     }
 
+    /// A known open defect that explains a settled hold not carrying a live
+    /// exempt row, or `None`.
+    fn known_unannounced_blackhole(&self) -> Option<&'static str> {
+        use crate::manager::update_groups::RecoveryFallbackCause as Cause;
+        // LAN-3692: a grouped receiver whose admission proof was refused
+        // inside the hold gets no new exempt announcement until release.
+        let observer = peer_v4(OBSERVER);
+        let refused = matches!(
+            self.manager.group_recovery_fallback(observer),
+            Some(Cause::PeerLimit | Cause::DaemonLimit | Cause::AllocationFailure)
+        );
+        if self.manager.grouped_member_of(observer).is_some()
+            && refused
+            && self.manager.selection_resync_held(observer)
+        {
+            return allowed("LAN-3692");
+        }
+        None
+    }
+
     /// I1's liveness half after a clean drain in the hold, and I5.
     fn check_hold(&mut self, drained: bool) -> Checked {
         if drained && self.occupied.is_empty() {
             self.check_deleted_blackholes()?;
         }
         let wanted = self.wanted_blackholes();
-        let settled = drained
-            && self.occupied.is_empty()
-            && !self.orf_gated
-            && self
-                .manager
-                .group_recovery_fallback(peer_v4(OBSERVER))
-                .is_none();
+        let settled = drained && self.occupied.is_empty() && !self.orf_gated;
         if settled {
             for index in &wanted {
                 let live = self.blackholed.get(index).is_some_and(|rows| {
@@ -1832,7 +1846,7 @@ impl Harness {
                         .any(|&injection| self.injections[injection].live)
                 });
                 prop_assert!(
-                    live,
+                    live || self.known_unannounced_blackhole().is_some(),
                     "I1: settled hold does not carry {}'s live exempt row; wire {}",
                     prefix(*index),
                     show(&self.wire)
@@ -3842,6 +3856,207 @@ fn deferred_forced_resync_keeps_a_rereceived_rtbh_at_release() {
                 failed.push(format!("{name}, {config:?}, {trigger:?}: {reason}"));
             }
         }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// I5 after a regroup on and off across a full-writer reconnect inside the
+/// hold. The receiver leaves its group, its session ends cleanly toward a
+/// GR helper, and the new session registers privately behind a full writer,
+/// so it sends nothing and stays dirty. It then rejoins the group still
+/// dirty. Joining without an admission proof put it in recovery fallback,
+/// and while the hold froze the withdrawal the fallback could not prove,
+/// every resync tick refused its whole table: the new RTBH never went out
+/// and the session never caught up, so the deleted RTBH the helper kept as
+/// stale stayed on the wire until the release. The other regroup triggers,
+/// per-client best, a GR-capable new session and a reset run the same
+/// sequence; an Add-Path receiver is private and only reconnects.
+#[test]
+fn regroup_across_a_full_writer_reconnect_withdraws_a_deleted_exempt_row() {
+    let config = |grouped, add_path, per_client_best| Config {
+        grouped,
+        add_path,
+        per_client_best,
+        orf: false,
+        limit: false,
+        late: false,
+    };
+    let setup = [Op::Inject {
+        prefix: 1,
+        path: 1,
+        preference: 0,
+        blackhole: false,
+    }];
+    let reconnect = |notification, helper| Op::Reconnect {
+        notification,
+        helper,
+        gr_families: helper,
+        writer_full: true,
+    };
+    let hold = |kind, reconnect| {
+        vec![
+            Op::Regroup { kind, on: true },
+            reconnect,
+            Op::Regroup { kind, on: false },
+            Op::Inject {
+                prefix: 0,
+                path: 0,
+                preference: 0,
+                blackhole: false,
+            },
+            Op::Backpressure(false),
+            Op::Delete { prefix: 1, path: 1 },
+            Op::Drain,
+        ]
+    };
+    let conditional = RegroupKind::Conditional;
+    let cases = [
+        (
+            "conditional",
+            config(true, false, false),
+            hold(conditional, reconnect(false, false)),
+        ),
+        (
+            "peer policy",
+            config(true, false, false),
+            hold(RegroupKind::PeerPolicy, reconnect(false, false)),
+        ),
+        (
+            "slow peer",
+            config(true, false, false),
+            hold(RegroupKind::Slow, reconnect(false, false)),
+        ),
+        (
+            "per-client best",
+            config(true, false, true),
+            hold(conditional, reconnect(false, false)),
+        ),
+        (
+            "GR-capable new session",
+            config(true, false, false),
+            hold(conditional, reconnect(false, true)),
+        ),
+        (
+            "reset",
+            config(true, false, false),
+            hold(conditional, reconnect(true, false)),
+        ),
+        (
+            "Add-Path",
+            config(false, true, false),
+            hold(conditional, reconnect(false, false)),
+        ),
+    ];
+    let failed: Vec<_> = cases
+        .into_iter()
+        .filter_map(|(name, config, hold)| {
+            failure(config, &setup, &hold).map(|reason| format!("{name}: {reason}"))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// I1 after a regroup on and off around a reconnect whose new session
+/// already sent rows: its writer is free, so it sends its table, then a full
+/// writer leaves it dirty owing a new RTBH when it rejoins its group. Joining
+/// without an admission proof stalled it in recovery fallback the same way,
+/// so the new RTBH waited for the release. A clean end, a GR-capable new
+/// session, a reset, an ordinary delete and per-client best run the same
+/// sequence.
+#[test]
+fn regroup_after_a_reconnect_that_sent_rows_announces_a_new_exempt_row() {
+    let config = |per_client_best| Config {
+        grouped: true,
+        add_path: false,
+        per_client_best,
+        orf: false,
+        limit: false,
+        late: false,
+    };
+    let conditional = RegroupKind::Conditional;
+    let sent_setup = [
+        Op::Inject {
+            prefix: 1,
+            path: 1,
+            preference: 0,
+            blackhole: false,
+        },
+        Op::Inject {
+            prefix: 2,
+            path: 0,
+            preference: 0,
+            blackhole: false,
+        },
+        Op::Receive {
+            prefix: 3,
+            path: 0,
+            preference: 0,
+            blackhole: false,
+        },
+    ];
+    let sent = |notification, helper, delete: Op| {
+        vec![
+            Op::Regroup {
+                kind: conditional,
+                on: true,
+            },
+            Op::Reconnect {
+                notification,
+                helper,
+                gr_families: helper,
+                writer_full: false,
+            },
+            Op::Backpressure(true),
+            Op::Inject {
+                prefix: 4,
+                path: 0,
+                preference: 0,
+                blackhole: true,
+            },
+            Op::Regroup {
+                kind: conditional,
+                on: false,
+            },
+            Op::Inject {
+                prefix: 0,
+                path: 0,
+                preference: 0,
+                blackhole: false,
+            },
+            Op::Backpressure(false),
+            delete,
+            Op::Drain,
+        ]
+    };
+    let exempt = Op::Delete { prefix: 1, path: 1 };
+    let ordinary = Op::Delete { prefix: 2, path: 0 };
+    let single = config(false);
+    let mut failed = Vec::new();
+    for (name, config, hold) in [
+        ("sent rows", single, sent(false, false, exempt.clone())),
+        (
+            "sent rows, GR-capable new session",
+            single,
+            sent(false, true, exempt.clone()),
+        ),
+        (
+            "sent rows, reset",
+            single,
+            sent(true, false, exempt.clone()),
+        ),
+        (
+            "sent rows, ordinary delete",
+            single,
+            sent(false, false, ordinary),
+        ),
+        (
+            "sent rows, per-client best",
+            config(true),
+            sent(false, false, exempt),
+        ),
+    ] {
+        failed
+            .extend(failure(config, &sent_setup, &hold).map(|reason| format!("{name}: {reason}")));
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }

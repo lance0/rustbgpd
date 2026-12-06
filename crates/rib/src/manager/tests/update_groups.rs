@@ -8135,7 +8135,7 @@ impl RefreshReceiver {
 enum RefreshPeer {
     Grouped,
     RefusedProof,
-    MissingProof,
+    RegroupedJoiner,
     Private,
     GroupLeaver,
     PrivateJoiner,
@@ -8148,11 +8148,12 @@ enum RefreshPeer {
 /// The member drains and sends a ROUTE-REFRESH before the resync tick. With
 /// a proof (or privately), the answer (`BoRR`, the current table, `EoRR`)
 /// settles the owed withdrawal, and the resync must not withdraw the route
-/// again. Without a proof (the joiner, missing-proof and refused-proof
-/// shapes) only the resync knows the withdrawal: the answer waits for it and
-/// the resync sends it in its own turn, ahead of `BoRR`. Red proof: without
-/// either, the member's `EoRR` purges the route and the resync then
-/// withdraws a route the receiver no longer holds.
+/// again. A private joiner carries its private table into the group as its
+/// proof, so it answers the same way, through one regroup or two. Without a
+/// proof (the refused-proof shapes) only the resync knows the withdrawal: the
+/// answer waits for it and the resync sends it in its own turn, ahead of
+/// `BoRR`. Red proof: without either, the member's `EoRR` purges the route
+/// and the resync then withdraws a route the receiver no longer holds.
 #[expect(
     clippy::too_many_lines,
     reason = "one transcript fills a real session channel, then refreshes and resyncs"
@@ -8202,7 +8203,7 @@ fn refresh_answer_settles_the_owed_withdrawal(shape: RefreshPeer) {
     manager.test_force_ungrouped = shape == RefreshPeer::Private;
     let joiner = matches!(
         shape,
-        RefreshPeer::PrivateJoiner | RefreshPeer::MissingProof
+        RefreshPeer::PrivateJoiner | RefreshPeer::RegroupedJoiner
     );
     let refused = matches!(
         shape,
@@ -8375,24 +8376,18 @@ fn refresh_answer_settles_the_owed_withdrawal(shape: RefreshPeer) {
         assert!(manager.grouped_member_of(stuck).is_some());
         assert!(manager.dirty_peers.contains(&stuck));
         assert!(manager.owing(stuck).is_none());
-        assert!(!manager.pending_group_admitted.contains_key(&stuck));
         assert!(!manager.pending_extra_withdraws.contains_key(&stuck));
         assert!(manager.adj_ribs_out[&stuck].is_empty());
     }
-    if shape == RefreshPeer::MissingProof {
+    if shape == RefreshPeer::RegroupedJoiner {
         // The second regroup hands the unfinished baseline to the new
-        // group's withdrawal candidates. No member proof was captured.
+        // group's withdrawal candidates.
         let unrelated = Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 1), 32);
         manager
             .replace_peer_export_policy_synchronously(stuck, Some(deny_chain(unrelated)))
             .unwrap();
         let group = manager.grouped_member_of(stuck).unwrap();
         assert_ne!(Some(group), manager.grouped_member_of(live));
-        assert_eq!(
-            manager.group_recovery_fallback(stuck),
-            Some(RecoveryFallbackCause::MissingProof)
-        );
-        assert!(manager.pending_group_admitted.get(&stuck).is_none());
         assert!(!manager.pending_regroup_baseline.contains_key(&stuck));
         assert!(
             !manager.group_ribs[&group]
@@ -8400,8 +8395,9 @@ fn refresh_answer_settles_the_owed_withdrawal(shape: RefreshPeer) {
                 .contains(&(prefix(0), 0))
         );
     }
-    let fallback = joiner || refused;
-    if fallback {
+    let fallback = refused;
+    if fallback || joiner {
+        // A refresh while the writer is full waits for the resync.
         refresh(&mut manager);
         assert!(manager.pending_refresh[&stuck].contains(&(Afi::Ipv4, Safi::Unicast)));
         assert!(manager.dirty_peers.contains(&stuck));
@@ -8412,7 +8408,7 @@ fn refresh_answer_settles_the_owed_withdrawal(shape: RefreshPeer) {
                 .unicast
                 .contains_key(&(prefix(0), 0))
         );
-    } else if shape == RefreshPeer::MissingProof {
+    } else if shape == RefreshPeer::RegroupedJoiner {
         assert!(
             manager.pending_extra_withdraws[&stuck]
                 .unicast
@@ -8505,8 +8501,8 @@ fn grouped_refused_proof_refresh_settles_withdrawal_before_eorr() {
 }
 
 #[test]
-fn grouped_missing_proof_refresh_settles_withdrawal_before_eorr() {
-    refresh_answer_settles_the_owed_withdrawal(RefreshPeer::MissingProof);
+fn regrouped_joiner_refresh_settles_withdrawal_before_eorr() {
+    refresh_answer_settles_the_owed_withdrawal(RefreshPeer::RegroupedJoiner);
 }
 
 #[test]

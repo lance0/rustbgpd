@@ -54,15 +54,20 @@ enum VpnRefresh {
     RefusedProof,
     /// The same member after it left its group: its extra withdrawals.
     RefusedProofLeaver,
-    /// A private peer that joined a group owing the key: its regroup baseline.
+    /// A private peer that joined a group owing the key: its private table
+    /// rides in as its proof.
     PrivateJoiner,
 }
 
-/// A dirty peer without a proof owes one VPN withdrawal that only its resync
-/// can send. Its VPN refresh answer waits for that resync, which answers in
-/// its own turn: the receiver sees the withdrawal, then `BoRR` and `EoRR`.
-/// Red proof: with the shape's candidate left out of the deferral, the
-/// answer goes out first and the resync withdraws a purged route.
+/// A dirty peer owes one VPN withdrawal. Without a proof (the refused
+/// shapes) only its resync can send it: the VPN refresh answer waits for that
+/// resync, which answers in its own turn, so the receiver sees the
+/// withdrawal, then `BoRR` and `EoRR`. A private joiner carries its private
+/// table into the group as its proof, so its answer withdraws the key
+/// between its markers. Either way the key leaves before `EoRR` and nothing
+/// withdraws it again. Red proof: with the shape's candidate left out of the
+/// deferral, the answer goes out first and the resync withdraws a purged
+/// route.
 #[expect(
     clippy::too_many_lines,
     reason = "one transcript per shape refuses a VPN withdrawal, then refreshes and resyncs"
@@ -149,34 +154,56 @@ fn vpn_refresh_follows_the_owed_withdrawal(shape: VpnRefresh) {
         );
     }
     assert!(manager.dirty_peers.contains(&peer));
-    assert!(manager.pending_group_admitted.get(&peer).is_none());
     drop(permits);
     manager.send_route_refresh_response(peer, afi, safi);
-    assert!(manager.pending_refresh[&peer].contains(&family));
-    assert!(receiver.try_recv().is_err(), "answered ahead of the resync");
-    // One tick: the resync answers in its own turn. The tick's refresh-retry
-    // lane runs ahead of the resync and skips a dirty peer.
-    manager.resync_dirty_peers_bounded();
+    if !joiner {
+        // Without a proof only the resync knows the withdrawal: the answer
+        // waits for it. One tick: the resync answers in its own turn. The
+        // tick's refresh-retry lane runs ahead of the resync and skips a
+        // dirty peer.
+        assert!(manager.pending_group_admitted.get(&peer).is_none());
+        assert!(manager.pending_refresh[&peer].contains(&family));
+        assert!(receiver.try_recv().is_err(), "answered ahead of the resync");
+        manager.resync_dirty_peers_bounded();
+    }
     let mut order = Vec::new();
-    while let Ok(update) = receiver.try_recv().map(delivered) {
-        if update.refresh_markers.contains(&(afi, safi, BoRR)) {
-            order.push("BoRR");
-            for stale in held.values_mut() {
-                *stale = true;
+    let mut observe = |receiver: &mut mpsc::Receiver<OutboundRouteUpdate>| {
+        while let Ok(update) = receiver.try_recv().map(delivered) {
+            if update.refresh_markers.contains(&(afi, safi, BoRR)) {
+                order.push("BoRR");
+                for stale in held.values_mut() {
+                    *stale = true;
+                }
+            }
+            for key in update.vpn_withdraw {
+                assert_eq!(key, owed);
+                assert!(held.remove(&key).is_some(), "withdrawal of a purged route");
+                order.push("W");
+            }
+            held.extend(update.vpn_announce.iter().map(|row| (row.key(), false)));
+            if update.refresh_markers.contains(&(afi, safi, EoRR)) {
+                order.push("EoRR");
+                held.retain(|_, stale| !*stale);
             }
         }
-        for key in update.vpn_withdraw {
-            assert_eq!(key, owed);
-            assert!(held.remove(&key).is_some(), "withdrawal of a purged route");
-            order.push("W");
+    };
+    observe(&mut receiver);
+    // The joiner's private table rode into the group as its proof, so its
+    // answer withdraws the owed key itself, between its markers; the resync
+    // that clears it must not withdraw the purged key again.
+    for _ in 0..8 {
+        if !manager.resync_tick_pending() {
+            break;
         }
-        held.extend(update.vpn_announce.iter().map(|row| (row.key(), false)));
-        if update.refresh_markers.contains(&(afi, safi, EoRR)) {
-            order.push("EoRR");
-            held.retain(|_, stale| !*stale);
-        }
+        manager.resync_dirty_peers_bounded();
+        observe(&mut receiver);
     }
-    assert_eq!(order, ["W", "BoRR", "EoRR"]);
+    let expected = if joiner {
+        ["BoRR", "W", "EoRR"]
+    } else {
+        ["W", "BoRR", "EoRR"]
+    };
+    assert_eq!(order, expected);
     assert_eq!(held, HashMap::from([(kept, false)]));
     assert!(!manager.pending_refresh.contains_key(&peer));
     assert!(!manager.dirty_peers.contains(&peer));

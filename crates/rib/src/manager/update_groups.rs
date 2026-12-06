@@ -2806,6 +2806,39 @@ impl RibManager {
         self.capture_group_admitted_keys_inner(peer, false)
     }
 
+    /// Capture a dirty private peer's admitted OLD as it joins a group, as a
+    /// clean private joiner's capture does. A private Adj-RIB-Out commits
+    /// only after its send succeeds (the commit reserves the writer before it
+    /// changes the table), so while the peer is dirty its table still names
+    /// exactly the unicast and VPN rows the peer was sent. A dirty member's group view, by contrast,
+    /// advances before its send, which is why
+    /// [`Self::capture_group_admitted_keys`] skips dirty peers. Without this
+    /// proof the new member falls back, and inside a selection hold a
+    /// fallback member's resync is refused while a withdrawal it cannot prove
+    /// stays frozen, so its RTBH rows wait for the release. Candidate
+    /// withdrawals an earlier dirty leave carried are on the wire but in
+    /// neither record, and a regroup baseline the capture would prefer may
+    /// predate rows the private session sent since, so a peer holding either
+    /// keeps the fallback.
+    pub(in crate::manager) fn seed_dirty_private_join_proof(&mut self, peer: PeerId) {
+        if self.grouped_member_of(peer).is_some()
+            || !self.dirty_peers.contains(&peer)
+            || self.pending_extra_withdraws.contains_key(&peer)
+            || self.pending_regroup_baseline.contains_key(&peer)
+            || self.pending_group_admitted.contains_record(peer)
+            || self.group_recovery_fallback(peer).is_some()
+            || self.outbound_channel_gone(peer)
+            || self.private_common_admission_incomplete(peer)
+        {
+            return;
+        }
+        super::with_executor_handoff(|| {
+            self.with_replacement_readiness(|manager| {
+                manager.capture_group_admitted_keys_with_readiness(peer, true)
+            })
+        });
+    }
+
     /// No proof, fallback or dirt yet, and a live channel: a capture owns
     /// this member's next episode.
     fn group_capture_fresh(&self, peer: PeerId) -> bool {
