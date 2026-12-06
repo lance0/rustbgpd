@@ -337,7 +337,8 @@ HTML reports are generated to `target/criterion/`.
 ### EVPN dataplane generation query
 
 The `evpn_dataplane_query` target isolates the internal query/materialization
-seam. Its legacy path is the exact pre-change whole-EVPN-table clone; the new
+seam. Its legacy arm, timed in the 2026-08-24 comparison below and since
+removed, was the exact pre-change whole-EVPN-table clone; the new
 changed path clones only Type 1/2/5 rows. The downstream intent projection is
 outside both timings, which conservatively omits the new path's smaller mixed
 input. Both sides receive the same input cardinality; mixed output cardinality
@@ -353,6 +354,9 @@ the changed receipt visited every input row and returned the exact relevant
 cardinality; the unchanged receipt must be `routes=None` with zero row visits.
 Those are control-flow/materialization receipts, not allocator measurements;
 no allocation-count or byte claim is made here.
+
+Current source no longer builds the legacy arm, so it does not reproduce
+the Legacy clone column or the deltas against it.
 
 Measured 2026-08-24 from the PR #1988 candidate based on
 `5871d4c2fb5583fe1dd1b24c28849f624fa68043`, with rustc 1.98.0, Linux

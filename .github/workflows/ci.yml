@@ -421,14 +421,14 @@ jobs:
           set -euo pipefail
           receipt=docs/perf/artifacts/policy-attribution-criterion-2026-07
           python3 "$receipt/verify.py"
-      - name: Check event-history host-fence and naming guards
+      - name: Check host-fence and event-history receipt naming guards
         run: |
           set -euo pipefail
-          bash docs/perf/test-event-history-host-fence.sh
+          bash bench/tests/test-host-fence.sh
           bash docs/perf/test-event-history-naming.sh
           shellcheck -x \
-            docs/perf/event-history-host-fence.sh \
-            docs/perf/test-event-history-host-fence.sh \
+            bench/host-fence.sh \
+            bench/tests/test-host-fence.sh \
             docs/perf/test-event-history-naming.sh
 
   # The bench smoke runs beside `core` rather than inside it, split across two
@@ -743,6 +743,7 @@ jobs:
           python3 -m unittest -v bench/scale/headline/test_headline.py
           shellcheck -x bench/scale/rpki-cell/run-rpki-cell.sh
           python3 -m unittest -v bench/scale/rpki-cell/test_rpki_cell.py
+          python3 -m unittest -v bench/evpn-load/test_fanout.py
           shellcheck -x bench/scale/reloadstall/run-converged-rejoin.sh
           python3 -m unittest discover -s bench/scale/reloadstall -p 'test_*.py' -v
           python3 -m unittest -v tests/soak/test_intern_churn_analyzers.py

@@ -1,14 +1,10 @@
 //! Microbench for inbound UPDATE attribute-clone churn (PR2).
 //!
-//! Measures the per-NLRI attribute materialization on the inbound path.
-//! Because the pre-PR2 behavior no longer exists on this branch, the
-//! bench carries BOTH variants so a single run gives the before/after:
+//! Measures the per-NLRI attribute materialization on the inbound path:
 //!
-//! - `legacy` — what `process_update` did before: deep-clone the canonical
-//!   attribute `Vec` per accepted route and run `apply_modifications`
-//!   unconditionally, then `Arc::new`.
 //! - `new` — `materialize_attrs`: share the canonical `Arc` when policy made
 //!   no modifications (the common case), deep-clone + apply only when it did.
+//! - `memo` — `ImportAttrMemo`: one memo per UPDATE across its routes.
 //!
 //! Matrix: attr richness (typical / rich) × output count (1 / 100 / 1000
 //! NLRI) × modifications (none / one). The headline win is
@@ -24,7 +20,7 @@ use std::sync::Arc;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 
-use rustbgpd_policy::{RouteModifications, apply_modifications};
+use rustbgpd_policy::RouteModifications;
 use rustbgpd_rib::AttrSet;
 use rustbgpd_transport::{ImportAttrMemo, RouteAttrBundle, materialize_attrs};
 use rustbgpd_wire::{
@@ -108,16 +104,6 @@ fn run_memo(canonical: &Arc<AttrSet>, mods: &[RouteModifications], count: usize)
     }
 }
 
-/// Legacy path: deep-clone the canonical `Vec` and apply unconditionally.
-fn run_legacy(canonical: &Arc<AttrSet>, mods: &RouteModifications, count: usize) {
-    for _ in 0..count {
-        let mut attrs = canonical.to_vec();
-        let nh = apply_modifications(&mut attrs, mods);
-        let attrs = AttrSet::new(attrs);
-        black_box((&attrs, &nh));
-    }
-}
-
 fn bench_materialize(c: &mut Criterion) {
     let mut group = c.benchmark_group("inbound_attr_materialize");
     for (richness, base) in [("typical", typical_attrs()), ("rich", rich_attrs())] {
@@ -139,11 +125,6 @@ fn bench_materialize(c: &mut Criterion) {
                     BenchmarkId::new(format!("memo/{richness}/{mods_name}"), count),
                     &count,
                     |b, &count| b.iter(|| run_memo(&canonical, &memo_mods, count)),
-                );
-                group.bench_with_input(
-                    BenchmarkId::new(format!("legacy/{richness}/{mods_name}"), count),
-                    &count,
-                    |b, &count| b.iter(|| run_legacy(&canonical, &mods, count)),
                 );
             }
         }

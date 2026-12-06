@@ -28,7 +28,7 @@ rustbgpd_host_quiet_competitors() {
                 name == "perf" || name == "rustbgpd" || name == "rrtransport" ||
                 name == "reloadstall" || name ~ /^rrharness/ ||
                 name ~ /^route_paging/ || name ~ /^rib_nlri_build/ ||
-                name ~ /^nlri_build/ || name ~ /^event_history_/ ||
+                name ~ /^nlri_build/ ||
                 name ~ /^codec/ || name ~ /^fanout/ || name ~ /^inbound_attrs/ ||
                 name ~ /^rib_ops/ || name ~ /^policy_eval/ ||
                 name ~ /^explain_snapsho/ || name ~ /^bgperf/ ||
