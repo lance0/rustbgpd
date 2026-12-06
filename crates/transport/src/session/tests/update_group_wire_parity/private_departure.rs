@@ -90,6 +90,7 @@ async fn first_advertised(run: &mut Run) -> Route {
     let (reply, page) = oneshot::channel();
     run.send(RibUpdate::QueryRoutesPage {
         accept_releasing: false,
+        live: false,
         scope: rustbgpd_rib::RouteQueryScope::Advertised {
             peer: PeerId::from_ipv4(A),
         },

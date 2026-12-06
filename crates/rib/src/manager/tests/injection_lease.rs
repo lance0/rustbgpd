@@ -1097,6 +1097,7 @@ async fn read_back_captures_tags_with_the_snapshot() {
     let (reply, rx) = oneshot::channel();
     h.tx.send(RibUpdate::QueryRoutesPage {
         accept_releasing: false,
+        live: false,
         scope: RouteQueryScope::Received {
             peer: Some(LOCAL_PEER),
         },
@@ -1388,6 +1389,7 @@ async fn route_page(tx: &mpsc::Sender<RibUpdate>, scope: RouteQueryScope) -> Rou
     let (reply, rx) = oneshot::channel();
     tx.send(RibUpdate::QueryRoutesPage {
         accept_releasing: false,
+        live: false,
         scope,
         filter: None,
         after: None,

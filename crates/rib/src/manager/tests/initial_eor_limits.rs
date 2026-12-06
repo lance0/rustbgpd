@@ -1476,6 +1476,7 @@ async fn a_deferred_first_table_invalidates_an_advertised_page_walk() {
         let (reply, page) = oneshot::channel();
         let query = RibUpdate::QueryRoutesPage {
             accept_releasing: false,
+            live: false,
             scope: RouteQueryScope::Advertised { peer: TARGET },
             filter: None,
             after: None,

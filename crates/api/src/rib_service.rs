@@ -578,6 +578,7 @@ impl RibService {
         let filter = build_route_query_filter(req.afi_safi, filters, known_total);
         let mut page = rib_manager_read(&self.rib_tx, |reply| RibUpdate::QueryRoutesPage {
             accept_releasing: req.accept_releasing,
+            live: req.live_paging,
             scope,
             filter,
             after,
@@ -1467,10 +1468,12 @@ fn parse_route_page_params(
         }
         if cursor.query_identity != query_identity {
             return Err(Status::invalid_argument(
-                "page_token belongs to different route filters",
+                "page_token belongs to different route filters or live_paging mode",
             ));
         }
-        (Some(cursor.after), Some(cursor.version), Some(cursor.total))
+        // A live walk reports the table's current total on every page.
+        let known_total = (!req.live_paging).then_some(cursor.total);
+        (Some(cursor.after), Some(cursor.version), known_total)
     };
     let page_size = if req.page_size == 0 {
         DEFAULT_ROUTE_PAGE_SIZE
@@ -1517,11 +1520,13 @@ fn parse_route_page_scope_token(token: &str) -> Option<RouteQueryScope> {
     Some(RouteQueryScope::Advertised { peer: peer(raw)? })
 }
 
-/// Canonical semantic identity of every route-listing predicate. OR filters
-/// are sorted and deduplicated, prefixes are already network-normalized by
-/// `RouteFilters::from_request`, and `longer` is ignored when no prefix exists.
-/// The fixed-size digest bounds response tokens independently of filter count.
-fn route_page_query_identity(afi_safi: i32, filters: &RouteFilters) -> String {
+/// Canonical semantic identity of every route-listing predicate and of the
+/// `live_paging` mode, so a token never continues in the other mode. OR
+/// filters are sorted and deduplicated, prefixes are already
+/// network-normalized by `RouteFilters::from_request`, and `longer` is
+/// ignored when no prefix exists. The fixed-size digest bounds response
+/// tokens independently of filter count.
+fn route_page_query_identity(afi_safi: i32, filters: &RouteFilters, live_paging: bool) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
 
     let mut bytes = Vec::new();
@@ -1599,6 +1604,7 @@ fn route_page_query_identity(afi_safi: i32, filters: &RouteFilters) -> String {
             bytes.extend_from_slice(&asn.to_be_bytes());
         }
     }
+    bytes.push(u8::from(live_paging));
 
     let digest = Sha256::digest(bytes);
     let mut encoded = String::with_capacity(digest.len() * 2);
@@ -3226,7 +3232,7 @@ impl proto::rib_service_server::RibService for RibService {
 
         let filters = RouteFilters::from_request(&req)?;
         let query_identity = crate::peer_selector::scoped_identity(
-            route_page_query_identity(req.afi_safi, &filters),
+            route_page_query_identity(req.afi_safi, &filters, req.live_paging),
             key.as_ref(),
         );
         let scope = RouteQueryScope::Received { peer };
@@ -3263,7 +3269,7 @@ impl proto::rib_service_server::RibService for RibService {
         let req = request.into_inner();
         validate_unicast_afi_safi(req.afi_safi)?;
         let filters = RouteFilters::from_request(&req)?;
-        let query_identity = route_page_query_identity(req.afi_safi, &filters);
+        let query_identity = route_page_query_identity(req.afi_safi, &filters, req.live_paging);
         let scope = RouteQueryScope::Best;
         let page = self
             .query_routes_page(scope, &req, filters, &query_identity)
@@ -3300,7 +3306,7 @@ impl proto::rib_service_server::RibService for RibService {
 
         let filters = RouteFilters::from_request(&req)?;
         let query_identity = crate::peer_selector::scoped_identity(
-            route_page_query_identity(req.afi_safi, &filters),
+            route_page_query_identity(req.afi_safi, &filters, req.live_paging),
             Some(&key),
         );
         let scope = RouteQueryScope::Advertised { peer };
@@ -6119,6 +6125,9 @@ mod tests {
 
     #[path = "rebind_pages_tests.rs"]
     mod rebind_pages;
+
+    #[path = "live_route_pages_tests.rs"]
+    mod live_route_pages;
 
     fn non_unicast_routes(
         peer: IpAddr,
@@ -9054,6 +9063,7 @@ mod tests {
     fn list_routes_request() -> proto::ListRoutesRequest {
         proto::ListRoutesRequest {
             accept_releasing: false,
+            live_paging: false,
             neighbor_address: String::new(),
             afi_safi: 0,
             page_size: 0,
@@ -9072,7 +9082,7 @@ mod tests {
 
     fn route_page_identity(req: &proto::ListRoutesRequest) -> String {
         let filters = RouteFilters::from_request(req).expect("valid route filters");
-        route_page_query_identity(req.afi_safi, &filters)
+        route_page_query_identity(req.afi_safi, &filters, req.live_paging)
     }
 
     fn fib_snapshot_provider(rows: Vec<proto::FibRouteStatus>) -> FibRouteSnapshotReader {
@@ -12593,6 +12603,7 @@ mod tests {
             while let Some(update) = rx.recv().await {
                 if let RibUpdate::QueryRoutesPage {
                     accept_releasing: _,
+                    live: false,
                     scope,
                     filter,
                     after,

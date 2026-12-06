@@ -816,6 +816,7 @@ async fn collect_query_routes(tx: &mpsc::Sender<RibUpdate>, scope: RouteQuerySco
         let (reply, response) = oneshot::channel();
         tx.send(RibUpdate::QueryRoutesPage {
             accept_releasing: false,
+            live: false,
             scope,
             filter: None,
             after,

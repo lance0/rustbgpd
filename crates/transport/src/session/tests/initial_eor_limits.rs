@@ -1016,6 +1016,7 @@ impl Receiver {
         self.rib
             .send(RibUpdate::QueryRoutesPage {
                 accept_releasing: false,
+                live: false,
                 scope: rustbgpd_rib::RouteQueryScope::Received {
                     peer: Some(Self::SERVER),
                 },

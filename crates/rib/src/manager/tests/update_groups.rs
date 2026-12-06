@@ -6854,6 +6854,7 @@ fn advertised_page_at_transition_seam(
     query_tx
         .try_send(RibUpdate::QueryRoutesPage {
             accept_releasing: false,
+            live: false,
             scope: RouteQueryScope::Advertised { peer },
             filter: None,
             after: None,

@@ -6413,6 +6413,7 @@ impl RibManager {
             }
             RibUpdate::QueryRoutesPage {
                 accept_releasing: _,
+                live,
                 scope,
                 filter,
                 after,
@@ -6420,11 +6421,12 @@ impl RibManager {
                 page_size,
                 reply,
             } => {
-                self.handle_query_routes_page_versioned(
+                self.handle_query_routes_page_in_mode(
                     scope,
                     filter.as_ref(),
                     after,
                     expected_version,
+                    live,
                     page_size,
                     reply,
                 );

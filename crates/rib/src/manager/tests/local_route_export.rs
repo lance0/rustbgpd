@@ -2507,6 +2507,7 @@ fn dormant_selection_arming_replays_frozen_routes_to_late_joiners() {
         let (reply, mut response) = oneshot::channel();
         manager.handle_update(RibUpdate::QueryRoutesPage {
             accept_releasing: false,
+            live: false,
             scope: crate::update::RouteQueryScope::Advertised { peer },
             filter: None,
             after: None,

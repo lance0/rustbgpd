@@ -273,6 +273,7 @@ async fn observe(
         tx.send(RibUpdate::QueryRoutesPage {
             scope: rustbgpd_rib::RouteQueryScope::Advertised { peer: row.peer },
             accept_releasing: false,
+            live: false,
             filter: None,
             after: None,
             expected_version: None,

@@ -1371,6 +1371,7 @@ fn reading_a_waiters_adj_rib_out_shows_nothing_and_starts_no_work() {
     let (reply, mut page) = oneshot::channel();
     manager.handle_update(RibUpdate::QueryRoutesPage {
         accept_releasing: false,
+        live: false,
         scope: RouteQueryScope::Advertised { peer: receiver(n) },
         filter: None,
         after: None,

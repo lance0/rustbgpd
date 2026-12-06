@@ -3508,14 +3508,18 @@ pub enum RibUpdate {
     },
     /// Query: one bounded page of a resumable route listing. Filtering
     /// and pagination run inside the RIB task with per-page bounded
-    /// allocation. Continuations are mutation-fenced: a change in the
-    /// manager's conservative Received, Best, or Advertised scope class
-    /// returns [`RoutePageError::Invalidated`] instead of serving a torn walk.
-    /// The reply channel doubles as the cancellation token: an
+    /// allocation. Continuations are mutation-fenced unless `live` is set:
+    /// a change in the manager's conservative Received, Best, or Advertised
+    /// scope class returns [`RoutePageError::Invalidated`] instead of serving
+    /// a torn walk. The reply channel doubles as the cancellation token: an
     /// abandoned caller (dropped receiver) skips the scan entirely.
     QueryRoutesPage {
         /// The consumer can display the releasing families captured with this page.
         accept_releasing: bool,
+        /// Resume after the cursor in the table as it is now instead of
+        /// refusing a continuation whose version changed. The page still
+        /// reports its version; every other check is unchanged.
+        live: bool,
         /// Which table to read.
         scope: RouteQueryScope,
         /// Optional row filter evaluated inside the RIB task; `None`

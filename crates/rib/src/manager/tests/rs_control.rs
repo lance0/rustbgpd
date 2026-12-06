@@ -1270,6 +1270,7 @@ async fn advertised_surfaces(
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::QueryRoutesPage {
         accept_releasing: false,
+        live: false,
         scope: RouteQueryScope::Advertised { peer },
         filter: Some(Box::new(|_: &Route| true)),
         after: None,
@@ -1786,6 +1787,7 @@ async fn filtered_page(
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::QueryRoutesPage {
         accept_releasing: false,
+        live: false,
         scope: RouteQueryScope::Advertised { peer },
         filter: Some(match prefix {
             Some(prefix) => crate::update::prefix_route_query_filter(prefix, filter),

@@ -2551,6 +2551,7 @@ async fn query_test_policy_page(
 
     rib_manager_read(rib_tx, |reply| RibUpdate::QueryRoutesPage {
         accept_releasing: false,
+        live: false,
         scope,
         filter: None,
         after,
@@ -4514,6 +4515,7 @@ policy customer-in(peer_lp: u32) {
                 match update {
                     rustbgpd_rib::RibUpdate::QueryRoutesPage {
                         accept_releasing: _,
+                        live: _,
                         scope,
                         filter,
                         after,

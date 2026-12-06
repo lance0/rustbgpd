@@ -2767,12 +2767,13 @@ message ListRoutesRequest {
   AddressFamily afi_safi = 2;
   uint32 page_size = 3;
   // Opaque, process-local continuation returned by next_page_token. The token
-  // is bound to this RPC's exact route scope, canonical filter semantics, and
-  // shared Received/Best table or independent Advertised generation. A changed
-  // scope or filter returns INVALID_ARGUMENT; any mutation in the same class
-  // returns ABORTED, including an unrelated peer change. Restart with an empty
-  // token. Never parse or synthesize a token. page_size may change between
-  // pages.
+  // is bound to this RPC's exact route scope, canonical filter semantics,
+  // live_paging mode, and shared Received/Best table or independent
+  // Advertised generation. A changed scope, filter or live_paging mode returns
+  // INVALID_ARGUMENT. Without live_paging, any mutation in the same class
+  // returns ABORTED, including an unrelated peer change; restart with an
+  // empty token. Never parse or synthesize a token. page_size may change
+  // between pages.
   string page_token = 4;
 
   // Route filters — all are optional; when set, only matching routes are returned.
@@ -2808,6 +2809,15 @@ message ListRoutesRequest {
   // Accept a page from an in-progress startup selection release. Clients
   // opting in must surface selection_release even on empty and final pages.
   bool accept_releasing = 14;
+  // Walk the live table instead of a version-fenced snapshot. A continuation
+  // returns the rows after its cursor in the table as it is now and never
+  // returns ABORTED for a table change: a row present for the whole walk
+  // appears once, a row removed mid-walk stops appearing, and a row added
+  // behind the cursor is missed. Every page still reports page_version and
+  // the table's current total_count. Default false keeps the fence, which
+  // snapshot consumers rely on. Independent of accept_releasing. Daemons
+  // that predate this field ignore it and keep the fence.
+  bool live_paging = 15;
 }
 
 enum RouteAspaValidation {

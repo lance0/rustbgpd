@@ -37,6 +37,7 @@ async fn query_page_at(
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(RibUpdate::QueryRoutesPage {
         accept_releasing: false,
+        live: false,
         scope,
         filter,
         after,
@@ -55,6 +56,7 @@ fn public_route_query_filter_and_command_remain_closure_compatible() {
     let (reply, _receiver) = oneshot::channel();
     let _query = RibUpdate::QueryRoutesPage {
         accept_releasing: false,
+        live: false,
         scope: RouteQueryScope::Best,
         filter: Some(f),
         after: None,
@@ -885,6 +887,7 @@ async fn canceled_paged_query_skips_the_scan() {
     drop(reply_rx); // caller gone before the actor dequeues the query
     tx.send(RibUpdate::QueryRoutesPage {
         accept_releasing: false,
+        live: false,
         scope: RouteQueryScope::Received { peer: None },
         filter: Some(Box::new(move |_: &Route| {
             probe_in_filter.fetch_add(1, Ordering::Relaxed);
@@ -2671,4 +2674,92 @@ fn ungrouped_advertised_family_total_reads_counters_not_other_family_tables() {
     route.prefix = Prefix::V6(Ipv6Prefix::new(Ipv6Addr::LOCALHOST, 128));
     outbound.insert(route);
     assert_totals(&mut manager, [2, 1]);
+}
+
+fn live_page(
+    manager: &mut RibManager,
+    scope: RouteQueryScope,
+    after: Option<RouteQueryKey>,
+    version: Option<RoutePageVersion>,
+) -> Result<RoutePage, RoutePageError> {
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_query_routes_page_in_mode(scope, None, after, version, true, 1, reply);
+    response
+        .try_recv()
+        .expect("route page handler replies synchronously")
+}
+
+/// A live continuation skips only the version comparison: Received, Best and
+/// a grouped Advertised walk finish under another peer's churn after every
+/// page, return each row present for the whole walk once, and still report
+/// the version each page was served at. The same continuation without
+/// `live` stays fenced.
+#[test]
+fn live_route_walks_finish_under_churn_in_every_scope() {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let target = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
+    let source_a = peer_v4(Ipv4Addr::new(192, 0, 2, 1));
+    let source_b = peer_v4(Ipv4Addr::new(192, 0, 2, 2));
+    let _target_rx = peer_up_direct(&mut manager, target);
+    let route = |source: PeerId, third: u8| {
+        make_route(
+            Ipv4Prefix::new(Ipv4Addr::new(10, 1, third, 0), 24),
+            source.to_string().parse().unwrap(),
+        )
+    };
+    receive_direct(
+        &mut manager,
+        source_a,
+        (0..4).map(|i| route(source_a, i * 2)).collect(),
+        vec![],
+    );
+    let lasting: Vec<Prefix> = (0..4).map(|i| route(source_a, i * 2).prefix).collect();
+
+    // Each churn row sorts before every earlier one, so it lands behind any
+    // cursor and a page size of one still makes progress.
+    let mut churn = u8::MAX;
+    for scope in [
+        RouteQueryScope::Received { peer: None },
+        RouteQueryScope::Best,
+        RouteQueryScope::Advertised { peer: target },
+    ] {
+        let mut seen = Vec::new();
+        let mut after = None;
+        let mut version = None;
+        let mut versions = std::collections::BTreeSet::new();
+        loop {
+            let page = live_page(&mut manager, scope, after, version)
+                .unwrap_or_else(|error| panic!("{scope:?}: {error:?}"));
+            versions.insert((page.version.epoch, page.version.generation));
+            seen.extend(page.routes.iter().map(|route| route.prefix));
+            if !page.has_more {
+                break;
+            }
+            after = page.routes.last().map(route_query_key);
+            version = Some(page.version);
+            let behind = make_route(
+                Ipv4Prefix::new(Ipv4Addr::new(10, 0, churn, 0), 24),
+                source_b.to_string().parse().unwrap(),
+            );
+            receive_direct(&mut manager, source_b, vec![behind], vec![]);
+            churn -= 1;
+            assert_eq!(
+                direct_page_at(&mut manager, scope, after, version, 1).unwrap_err(),
+                RoutePageError::Invalidated,
+                "{scope:?}: the same continuation stays fenced without live"
+            );
+        }
+        for prefix in &lasting {
+            assert_eq!(
+                seen.iter().filter(|seen| *seen == prefix).count(),
+                1,
+                "{scope:?}: {prefix:?} must appear exactly once"
+            );
+        }
+        assert!(
+            versions.len() > 1,
+            "{scope:?}: pages report the changed version"
+        );
+    }
 }
