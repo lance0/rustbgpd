@@ -9,3 +9,7 @@
   communities differ between the current and destination groups, the batch
   applies the cohort per member and counts
   `bgp_rib_paced_fallback_total{job="authoritative_cohort",cause="rs_control_changed"}`.
+  A route-server member held by selection deferral, or holding an
+  exact-export refusal, still takes its own whole-table resync during such a
+  move; each one counts
+  `bgp_rib_paced_fallback_total{job="authoritative_cohort",cause="rs_control_member"}`.

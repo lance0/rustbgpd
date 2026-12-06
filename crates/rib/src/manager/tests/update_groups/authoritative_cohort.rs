@@ -19,11 +19,12 @@ pub(super) fn refusal_count(manager: &RibManager, cause: &str) -> f64 {
 /// Two movers of a three-member rs-control fleet go to `next_policy` and,
 /// after `between` runs, return to the incumbent's group. Returns the
 /// refusals the return trip counted (`inventory_rejected`,
-/// `rs_control_changed`), the members it shared, and the receipt's emits
-/// (succeeded, degraded).
+/// `rs_control_changed`), the members it shared, the receipt's emits
+/// (succeeded, degraded), and the members it handed to their own resync
+/// (`rs_control_member`).
 fn return_trip(
     between: impl FnOnce(&mut RibManager, usize, &[PeerId]),
-) -> (f64, f64, usize, (usize, usize)) {
+) -> (f64, f64, usize, (usize, usize), f64) {
     let old_policy = community_chain(0xFDE8_0001);
     let next_policy = community_chain(0xFDE8_0002);
     let (mut manager, peers, mut receivers) =
@@ -43,6 +44,7 @@ fn return_trip(
     }
     let rejected = refusal_count(&manager, "inventory_rejected");
     let changed = refusal_count(&manager, "rs_control_changed");
+    let member = refusal_count(&manager, "rs_control_member");
     let shared = manager
         .policy_transition_stats
         .batched_authoritative_shared_members;
@@ -61,6 +63,7 @@ fn return_trip(
             .last()
             .map(|receipt| (receipt.emits_succeeded, receipt.emits_degraded))
             .unwrap(),
+        refusal_count(&manager, "rs_control_member") - member,
     )
 }
 
@@ -77,7 +80,7 @@ fn tagged_churn(manager: &mut RibManager) {
 #[test]
 fn a_tagged_changed_row_rides_the_shared_cohort() {
     let outcome = return_trip(|manager, _, _| tagged_churn(manager));
-    assert_eq!(outcome, (0.0, 0.0, 2, (2, 0)));
+    assert_eq!(outcome, (0.0, 0.0, 2, (2, 0), 0.0));
 }
 
 /// The reserved-refusal clear reads the raw rows only, so a mover holding
@@ -90,7 +93,7 @@ fn a_mover_with_a_refused_key_resyncs_under_rule_classes() {
         let refused = ExactExportKey::Unicast(Prefix::V4(fixture_prefix(1)), 0);
         manager.set_exact_export_rejection(movers[0], refused, true);
     });
-    assert_eq!(outcome, (0.0, 0.0, 2, (1, 1)));
+    assert_eq!(outcome, (0.0, 0.0, 2, (1, 1), 1.0));
 }
 
 /// A key whose two groups hold different source control sets cannot ride
@@ -113,6 +116,112 @@ fn a_changed_source_control_set_counts_rs_control_changed() {
     });
     assert_eq!(outcome.0, 0.0);
     assert_eq!((outcome.1, outcome.2), (1.0, 0));
+}
+
+/// A held member's projection reads the raw rows without their rule
+/// classes, and it still sends a selection-exempt local route at once. A
+/// held rs-control mover therefore takes its own resync, counted once per
+/// member, and no row its RFC 7947 verdict suppresses reaches it.
+#[test]
+fn a_held_rs_control_mover_resyncs_without_suppressed_rows() {
+    const FAMILY: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
+    let old_policy = community_chain(0xFDE8_0001);
+    let next_policy = community_chain(0xFDE8_0002);
+    let (mut manager, peers, mut receivers) =
+        direct_clean_transition_fixture(&old_policy, 3, 4, None, Some(CONTROL_ASN));
+    let movers = &peers[..2];
+    let host = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 9), 32);
+    let suppressed = Prefix::V4(host);
+    // The rows a member actually sends, after its rule and source exclusions.
+    let sent = |receiver: &mut mpsc::Receiver<OutboundRouteUpdate>| {
+        let mut prefixes = Vec::new();
+        while let Ok(update) = receiver.try_recv().map(delivered) {
+            for (index, route) in update.announce.iter().enumerate() {
+                let excluded = update
+                    .announce_rule_exclusion
+                    .as_deref()
+                    .is_some_and(|exclusion| exclusion.excludes(update.announce_rule(index)));
+                if !excluded && Some(route.peer) != update.announce_source_exclusion {
+                    prefixes.push(route.prefix);
+                }
+            }
+        }
+        prefixes
+    };
+    manager
+        .apply_export_policy_replacements_synchronously(batch_replacements(movers, &next_policy))
+        .unwrap();
+    // A local host route is exempt from selection deferral. Its `0:peer-as`
+    // community suppresses it toward every member, all in AS 65000.
+    let mut route = make_route(host, OVERLAP_SOURCE);
+    set_peer(&mut route, PeerId::LOCAL);
+    route.origin_type = crate::route::RouteOrigin::Local;
+    route.attributes = AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath { segments: vec![] }),
+        PathAttribute::Communities(vec![65_000]),
+    ]);
+    let (reply, mut result) = oneshot::channel();
+    manager.handle_update(RibUpdate::InjectRoute { route, reply });
+    result.try_recv().unwrap().unwrap();
+    for receiver in &mut receivers {
+        assert!(!sent(receiver).contains(&suppressed));
+    }
+
+    let waiter = Ipv4Addr::new(192, 0, 2, 83);
+    let config = crate::SelectionDeferralConfig {
+        timeout: Duration::from_secs(60),
+        waiters: vec![crate::SelectionDeferralWaiterConfig {
+            peer: peer_v4(waiter).into(),
+            families: vec![FAMILY],
+        }],
+    };
+    let (_, rx) = mpsc::channel(1);
+    let other = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    manager = std::mem::replace(&mut manager, other).with_selection_deferral(config);
+    let _waiter =
+        super::super::selection_deferral_dirty_rtbh::connect(&mut manager, waiter, 64, true, false);
+    assert!(manager.selection_deferred(FAMILY));
+    let member = refusal_count(&manager, "rs_control_member");
+    manager
+        .apply_export_policy_replacements_synchronously(batch_replacements(movers, &old_policy))
+        .unwrap();
+    let receipt = manager.authoritative_transition_receipts.last().unwrap();
+    assert_eq!(receipt.held_policy_members[0], 2);
+    assert_eq!(
+        receipt.held_without_admitted_list, 0,
+        "both movers are held"
+    );
+    assert_eq!((receipt.emits_succeeded, receipt.emits_degraded), (0, 2));
+    assert_eq!(refusal_count(&manager, "rs_control_member") - member, 2.0);
+
+    manager.expire_selection_deferral();
+    let mut resent = [Vec::new(), Vec::new()];
+    for _ in 0..64 {
+        for (rows, receiver) in resent.iter_mut().zip(&mut receivers) {
+            rows.extend(sent(receiver));
+        }
+        if manager.unicast_release_runnable() {
+            manager.advance_unicast_release();
+        } else if manager.next_late_release_join().is_some() {
+            manager.recover_late_release_join();
+        } else if manager.resync_tick_pending() {
+            manager.resync_dirty_peers_bounded();
+        } else {
+            break;
+        }
+    }
+    assert!(!manager.selection_deferred(FAMILY));
+    assert!(
+        movers
+            .iter()
+            .all(|peer| !manager.dirty_peers.contains(peer))
+    );
+    for (rows, receiver) in resent.iter_mut().zip(&mut receivers) {
+        rows.extend(sent(receiver));
+        assert!(rows.contains(&Prefix::V4(fixture_prefix(0))), "{rows:?}");
+        assert!(!rows.contains(&suppressed), "{rows:?}");
+    }
 }
 
 #[test]

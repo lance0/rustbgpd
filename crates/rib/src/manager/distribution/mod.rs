@@ -9175,6 +9175,11 @@ impl RibManager {
             };
             receipt.emits_attempted += 1;
             let mut result = if ruled_refusal {
+                self.note_paced_fallback(
+                    PacedJob::AuthoritativeCohort,
+                    PacedFallbackCause::RsControlMember,
+                    peer,
+                );
                 Err("rs-control member held or carrying refused keys under rule classes")
             } else {
                 self.prepare_batched_member_envelopes(
