@@ -41,8 +41,8 @@ pub(crate) fn parse_peer_address(value: &str) -> Result<String, String> {
     Ok(value.to_string())
 }
 
-/// The `rbgp neighbor` action names and aliases, plus the `list`, `show` and
-/// `help` verbs operators type from habit. A positional equal to one of these,
+/// The `rbgp neighbor` action names, the removed `softreset` spelling, and
+/// the `list`, `show` and `help` verbs operators type from habit. A positional equal to one of these,
 /// or one edit away from one, is a usage error rather than an interface name,
 /// so a mistyped command such as `rbgp neighbor lst` never becomes a lookup of
 /// an interface called `lst`.

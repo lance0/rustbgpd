@@ -158,7 +158,7 @@ wrap_index() {
 rb_inject_add() {
     local prefix=${1:?}
     docker exec "$RUSTBGPD" rbgp -s "$GRPC_ADDR" rib add "$prefix" \
-        --nexthop "$NEXTHOP" >/dev/null
+        --next-hop "$NEXTHOP" >/dev/null
 }
 
 rb_inject_del() {

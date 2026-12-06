@@ -4351,7 +4351,7 @@ rbgp neighbor 10.0.0.2 refresh-in
 ```
 
 Re-applies import policy to all routes from this peer without tearing down
-the session. `softreset` remains accepted as an alias.
+the session.
 
 > Note: as of v0.12.0, `update_runtime_policies` automatically issues a
 > Route Refresh whenever a peer's effective import chain materially

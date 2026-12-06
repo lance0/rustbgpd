@@ -193,7 +193,7 @@ rbgp neighbor <addr> add --remote-asn <asn> [--peer-group <name>] [--families <l
 rbgp neighbor <addr> enable
 rbgp neighbor <addr> disable --reason "maintenance"
 rbgp neighbor <addr> reset [--reason "maintenance"]   # Cease/Administrative Reset; static peers retry, dynamic peers reconnect inbound
-rbgp neighbor <addr> refresh-in             # re-apply import policy via inbound route refresh (alias: softreset)
+rbgp neighbor <addr> refresh-in             # re-apply import policy via inbound route refresh
 rbgp neighbor <addr> refresh-out            # re-send this peer's current exportable outbound routes
 rbgp neighbor <addr> replay-out             # explicit unicast replay; scheduling acknowledgement only
 rbgp neighbor <addr> delete
@@ -289,7 +289,7 @@ rbgp rib --prefix <prefix> --explain
 rbgp rib --prefix <prefix> --explain --explain-peer <peer>   # scope the explain to one peer's Add-Path send view
 rbgp rib blackholes
 rbgp rib fib
-rbgp rib fib --limit 500 [--page-token <token>]   # one bounded page; the older --page-size spelling still parses
+rbgp rib fib --limit 500 [--page-token <token>]   # one bounded page
 rbgp rib bgpls    # selected BGP-LS routes (RFC 9552), walking every bounded page
 rbgp rib vpn      # VPNv4/VPNv6 routes (RFC 4364/4659, SAFI 128), walking every bounded page
 rbgp rib labeled  # labeled-unicast routes (RFC 8277, SAFI 4), walking every bounded page
@@ -328,8 +328,6 @@ rbgp flowspec delete -a ipv4_flowspec --match "dest=192.0.2.0/24 port==80" [--al
 rbgp fib-table list
 rbgp fib-table set edge --table-id 1000 --metric 200 --families ipv4_unicast,ipv6_unicast
 ```
-
-`rib add --nexthop` remains a compatibility alias for `--next-hop`.
 
 `rbgp --json flowspec` includes `extended_communities` as
 [extended-community strings](#extended-communities-in-json) in response order,
@@ -549,8 +547,7 @@ in its diagnostic bundle and marks the system section partial if the metrics
 RPC fails, including when the snapshot exceeds that ceiling.
 
 Paginated unicast listings, streams, and other control RPCs keep tonic's 4 MiB
-default. `rib fib --limit N [--page-token T]` returns one bounded page instead;
-the older `--page-size` spelling remains a hidden alias.
+default. `rib fib --limit N [--page-token T]` returns one bounded page instead.
 A `received`/`advertised` view, `--limit`, `--page-token`, `--prefix`
 (`vpn`, `labeled`), `--rd` (`vpn`), `--route-target` or `--origin-as` (`rtc`)
 prints one bounded `List*RibRoutes` page with its total and continuation
