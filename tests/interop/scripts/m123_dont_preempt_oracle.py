@@ -5,7 +5,7 @@
     m123_dont_preempt_oracle.py replay ROOT       re-check every phase under ROOT
 
 A phase directory holds rbgp `evpn es list -j` and `evpn --route-type 4 -j`
-(ListEvpnRoutes), SR Linux ES and BGP RIB state, and the CE bond report.
+(ListBestEvpnRoutes), SR Linux ES and BGP RIB state, and the CE bond report.
 Type 4 DF Election values are decoded from the raw extended community on the
 rustbgpd side and from SR Linux's own rendering on the SR Linux side, so each
 PE's view of the other is its own decoding of the wire.

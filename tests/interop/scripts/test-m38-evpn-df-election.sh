@@ -64,9 +64,7 @@ grpc_list_evpn() {
     local ip
     ip=$(resolve_ip "$container")
     [ -z "$ip" ] && return 1
-    grpcurl_call \
-        -d "{\"route_type_filter\": $route_type}" \
-        "${ip}:50051" rustbgpd.v1.RibService/ListEvpnRoutes 2>/dev/null
+    list_best_evpn_routes "${ip}:50051" "{\"route_type_filter\": $route_type}" 2>/dev/null
 }
 
 evpn_route_count() {

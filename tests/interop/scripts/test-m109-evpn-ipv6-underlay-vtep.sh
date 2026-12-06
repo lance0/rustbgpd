@@ -80,7 +80,7 @@ rb_fdb() {
 dump_state() {
     echo "--- rustbgpd: bridge fdb show dev $VXLAN ---" >&2
     rb_fdb >&2
-    echo "--- rustbgpd: ListEvpnRoutes ---" >&2
+    echo "--- rustbgpd: ListBestEvpnRoutes ---" >&2
     rb_evpn_json 2>/dev/null | jq -c '.routes[]?' >&2 || true
     echo "--- FRR: show bgp l2vpn evpn route ---" >&2
     docker exec "$FRR" vtysh -c "show bgp l2vpn evpn route" 2>/dev/null >&2 || true
@@ -89,7 +89,7 @@ dump_state() {
 # Full EVPN RIB as rustbgpd sees it. Exits non-zero when the RPC itself
 # fails, so absence checks can tell "query broke" from "route gone".
 rb_evpn_json() {
-    grpcurl_call -d '{}' "$GRPC_ADDR" rustbgpd.v1.RibService/ListEvpnRoutes 2>/dev/null
+    list_best_evpn_routes "$GRPC_ADDR" 2>/dev/null
 }
 
 # Next hop of the first EVPN route matching a jq row predicate; empty

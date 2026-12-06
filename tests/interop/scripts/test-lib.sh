@@ -9,7 +9,7 @@
 # Provides:
 #   - Pre-flight checks (docker, grpcurl, containerlab topology running)
 #   - Timestamped log/ok/fail helpers
-#   - resolve_grpc_addr, resolve_ip, grpcurl_call
+#   - resolve_grpc_addr, resolve_ip, grpcurl_call, list_best_evpn_routes
 #   - start_rustbgpd with gRPC health wait
 #   - wait_until (command polling), wait_frr_established (FRR vtysh polling)
 #   - wait_capture_ready / capture_summary (packet capture arming + diagnosis)
@@ -140,6 +140,26 @@ grpcurl_call() {
 
     grpcurl -plaintext -import-path . -proto "$PROTO" \
         "${auth_args[@]}" "$@"
+}
+
+# Walk every ListBestEvpnRoutes page and print one {"routes": [...]}
+# document, so callers keep their single-response parsing.
+#   list_best_evpn_routes ADDR [FILTERS_JSON]
+# FILTERS_JSON is a request object without paging fields, for example
+# '{"route_type_filter": 2}'.
+list_best_evpn_routes() {
+    local addr=${1:?} filters=${2:-'{}'} token="" req page
+    local -a pages=()
+    while :; do
+        req=$(jq -c --arg t "$token" '. + {page_size: 1000, page_token: $t}' \
+            <<<"$filters") || return 1
+        page=$(grpcurl_call -d "$req" "$addr" \
+            rustbgpd.v1.RibService/ListBestEvpnRoutes) || return 1
+        pages+=("$page")
+        token=$(jq -r '.nextPageToken // empty' <<<"$page") || return 1
+        [ -n "$token" ] || break
+    done
+    printf '%s\n' "${pages[@]}" | jq -s '{routes: [.[].routes // [] | .[]]}'
 }
 
 grpc_health() {

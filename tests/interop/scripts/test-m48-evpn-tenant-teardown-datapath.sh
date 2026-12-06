@@ -62,8 +62,7 @@ fi
 # ---------------------------------------------------------------------------
 
 grpc_list_evpn() {
-    grpcurl_call \
-        -d '{}' "$GRPC_ADDR" rustbgpd.v1.RibService/ListEvpnRoutes 2>/dev/null
+    list_best_evpn_routes "$GRPC_ADDR" 2>/dev/null
 }
 
 grpc_apply_teardown() {

@@ -118,7 +118,7 @@ name: Interop
 #
 # EVPN + SIGHUP tier:
 #   - M29 (~10 s test): control-plane sanity — session Established
-#     + L2VPN/EVPN capability negotiation + gRPC ListEvpnRoutes
+#     + L2VPN/EVPN capability negotiation + gRPC ListBestEvpnRoutes
 #     shape. No kernel VXLAN, no MAC learning.
 #   - M30 (~6 s test): EVPN Type 2 MAC reflection end-to-end with
 #     kernel VXLAN + bridge per VTEP. Empirically viable on

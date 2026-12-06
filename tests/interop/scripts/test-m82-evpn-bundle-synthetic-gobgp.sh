@@ -11,7 +11,7 @@
 #   1. Both iBGP sessions Established with l2vpn-evpn negotiated.
 #   2. RR RIB keys the same (RD, MAC) under tags 10 and 20 as TWO
 #      distinct Type 2 entries (no (VNI, MAC) collapse), tags surfaced
-#      via ListEvpnRoutes / rbgp evpn.
+#      via ListBestEvpnRoutes / rbgp evpn.
 #   3. RR RIB holds distinct Type 3 IMET entries for tags 10 and 20.
 #   4. The sink receives all four routes reflected with ORIGINATOR_ID =
 #      src and CLUSTER_LIST = the RR cluster-id.

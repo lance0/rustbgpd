@@ -1,7 +1,7 @@
 # Containerlab topology: rustbgpd EVPN Route Reflector ↔ 1× FRR VTEP
 # (M30b — Type 5 IP Prefix Route, RFC 9136)
 #
-# Validates: rustbgpd's RFC 9136 Type 5 decoder + ListEvpnRoutes gRPC
+# Validates: rustbgpd's RFC 9136 Type 5 decoder + ListBestEvpnRoutes gRPC
 # surface against a real FRR origination. FRR exports a /32 from a
 # tenant VRF (vrf1) bound to L3VNI 100, advertising it as a Type 5
 # NLRI over the L2VPN/EVPN session toward rustbgpd as a Route

@@ -6,14 +6,14 @@
 # M30b's decode direction):
 #   1. rustbgpd reaches Established with FRR on L2VPN/EVPN.
 #   2. InjectionService.AddEvpnRoute (route_type 5) is accepted.
-#   3. rustbgpd's ListEvpnRoutes surfaces the injected Type 5 route.
+#   3. rustbgpd's ListBestEvpnRoutes surfaces the injected Type 5 route.
 #   4. FRR receives the Type 5 NLRI into its global BGP EVPN RIB with
 #      the injected prefix, next-hop = rustbgpd (10.0.0.1), and the
 #      requested route-target — proving the over-the-wire NLRI +
 #      extended-community encoding decodes cleanly on a real peer.
 #   5. DeleteEvpnRoute withdraws it; FRR drops it from the EVPN RIB.
 #   6. A second Type 5 carrying a non-zero Gateway Address is accepted,
-#      surfaces through ListEvpnRoutes with that gateway, reaches FRR's
+#      surfaces through ListBestEvpnRoutes with that gateway, reaches FRR's
 #      EVPN RIB, and withdraws cleanly.
 #
 # Pure control-plane: no kernel VRF / L3VNI on the FRR side, so the
@@ -78,9 +78,7 @@ grpc_delete_type5_overlay_gateway() {
 }
 
 grpc_list_evpn() {
-    grpcurl_call \
-        -d '{}' \
-        "$GRPC_ADDR" rustbgpd.v1.RibService/ListEvpnRoutes 2>/dev/null || true
+    list_best_evpn_routes "$GRPC_ADDR" 2>/dev/null || true
 }
 
 # ---------------------------------------------------------------------------
@@ -145,13 +143,13 @@ else
     ok "AddEvpnRoute Type 5 accepted"
 fi
 
-# Test 3: rustbgpd ListEvpnRoutes surfaces the injected Type 5
-log "[test] rustbgpd ListEvpnRoutes shows the injected Type 5"
+# Test 3: rustbgpd ListBestEvpnRoutes surfaces the injected Type 5
+log "[test] rustbgpd ListBestEvpnRoutes shows the injected Type 5"
 evpn_json=$(grpc_list_evpn)
 if echo "$evpn_json" | grep -q '"routeType": 5' && echo "$evpn_json" | grep -q "$PREFIX"; then
-    ok "ListEvpnRoutes includes the injected Type 5 prefix"
+    ok "ListBestEvpnRoutes includes the injected Type 5 prefix"
 else
-    fail "ListEvpnRoutes missing the injected Type 5"
+    fail "ListBestEvpnRoutes missing the injected Type 5"
     echo "$evpn_json" | head -40 >&2
 fi
 
@@ -212,13 +210,13 @@ else
     ok "AddEvpnRoute overlay-index Type 5 accepted"
 fi
 
-log "[test] rustbgpd ListEvpnRoutes shows the overlay-index gateway"
+log "[test] rustbgpd ListBestEvpnRoutes shows the overlay-index gateway"
 evpn_json=$(grpc_list_evpn)
 if echo "$evpn_json" | grep -q "$OVERLAY_PREFIX" \
     && echo "$evpn_json" | grep -q "\"gateway\": \"$OVERLAY_GATEWAY\""; then
-    ok "ListEvpnRoutes includes overlay-index Type 5 gateway ${OVERLAY_GATEWAY}"
+    ok "ListBestEvpnRoutes includes overlay-index Type 5 gateway ${OVERLAY_GATEWAY}"
 else
-    fail "ListEvpnRoutes missing overlay-index Type 5 gateway ${OVERLAY_GATEWAY}"
+    fail "ListBestEvpnRoutes missing overlay-index Type 5 gateway ${OVERLAY_GATEWAY}"
     echo "$evpn_json" | head -60 >&2
 fi
 

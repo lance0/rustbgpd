@@ -64,9 +64,7 @@ EXPECTED_AUTO_RT="65000:100"
 # ---------------------------------------------------------------------------
 
 grpc_list_evpn() {
-    grpcurl_call \
-        -d '{}' \
-        "$GRPC_ADDR" rustbgpd.v1.RibService/ListEvpnRoutes 2>/dev/null || true
+    list_best_evpn_routes "$GRPC_ADDR" 2>/dev/null || true
 }
 
 wait_frr_sees_type5() {

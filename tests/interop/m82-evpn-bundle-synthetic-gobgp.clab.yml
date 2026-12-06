@@ -7,7 +7,7 @@
 # Type 3 IMET routes carrying Ethernet Tags 10 and 20 in one EVI (same
 # RD, same RT), including the SAME MAC address under both tags; the RR
 # must key them as distinct RIB entries, surface the tag over
-# ListEvpnRoutes, and reflect NLRIs tag-verbatim to gobgp-sink.
+# ListBestEvpnRoutes, and reflect NLRIs tag-verbatim to gobgp-sink.
 # Withdrawing one tag's route must remove exactly that entry.
 #
 # This is the ADR-0092 GoBGP-synthetic first slice (the M71/M72
