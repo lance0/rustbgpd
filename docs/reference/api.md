@@ -1985,8 +1985,11 @@ and ORR topology pages walk the live table, not a snapshot. A continuation
 token is bound to the RPC, view and filters, and returns the next rows after
 its cursor in the table as it is now. A table change between pages never
 aborts the walk: a row present for the whole walk appears exactly once, a row
-removed mid-walk stops appearing, and a row added behind the cursor is missed.
-Every page reports `page_version`; the same value on every page means the
+removed mid-walk stops appearing, and a row added mid-walk appears only if it
+sorts after the cursor. An advertised walk whose destination session drops
+ends with an empty final page. Because rows added ahead of the cursor are
+returned, a walk can take more pages than its first `total_count` implies
+while routes keep arriving. Every page reports `page_version`; the same value on every page means the
 walked view did not change during the walk. Unicast route pages and
 `ListFlowSpecRoutes` keep their version fence and return `ABORTED` instead.
 
@@ -2031,10 +2034,13 @@ within its read deadline, and `GetPolicyStats` sees every configured neighbor
 at once when registration ends. `/readyz` and systemd `READY=1` are reported
 only after the roster is installed.
 
-A unicast continuation token does not outlive its peer. Removing a peer
-mutates the route table, so the next continuation returns `ABORTED`. An EVPN
-continuation walks on: it returns only the rows still retained past its
-cursor. Restarting from an
+A peer-scoped continuation token does not outlive its peer. Once the
+neighbor is removed, a continuation of a unicast, EVPN or other family view
+scoped to it returns `INVALID_ARGUMENT` before the RIB is read, because the
+token names a peer the roster no longer has; restart with an empty token. A
+best-view or all-peers walk continues: an EVPN or other family walk returns
+only the rows still retained past its cursor, and a unicast walk returns
+`ABORTED` because removing the peer changed the table. Restarting from an
 empty token returns `NOT_FOUND` only once the address is neither managed nor
 retaining stale routes; while its Adj-RIB-In still retains Graceful Restart or
 LLGR stale routes, the restart returns `OK` with those rows.
