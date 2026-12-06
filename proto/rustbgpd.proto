@@ -654,8 +654,8 @@ message NeighborConfig {
   // max-prefix shutdown. Unset preserves the fail-closed shutdown latch.
   optional uint32 max_prefix_restart_seconds = 19;
   // Families that must be present in the final negotiated intersection.
-  // Empty inherits a non-empty peer-group list; when both are empty, legacy
-  // partial-intersection behavior is preserved.
+  // Empty inherits a non-empty peer-group list; when both are empty, a
+  // partial intersection is accepted.
   repeated string required_families = 20;
   // Minimum hold time accepted from the peer. Valid range 3..65535.
   // When set, a peer proposal of zero is rejected.
@@ -2912,9 +2912,9 @@ message ExportGateStep {
   // Stable gate name, e.g. split_horizon, rr_reflection, family,
   // llgr, orf, rt_membership, export_policy, adj_rib_out.
   string gate = 1;
-  // Reason code for this step - matches the legacy ExplainReason.code
-  // vocabulary where one existed (e.g. rr_non_client_to_non_client,
-  // policy_denied, already_advertised).
+  // Reason code for this step - matches the ExplainReason.code vocabulary
+  // where one exists (e.g. rr_non_client_to_non_client, policy_denied,
+  // already_advertised).
   string code = 2;
   ExportGateVerdict verdict = 3;
   // Human-readable detail (which policy term decided, the advertised
@@ -3009,8 +3009,8 @@ message ExplainAdvertisedRouteResponse {
   // Lossless RD text echoed back for VPN explain; small-ASN Type 2 uses raw
   // 0x plus 16 hex digits. Empty for unicast.
   string rd = 16;
-  // Echo of the requested Adj-RIB-In source identity. Absent for the
-  // legacy winner-oriented query. `path_id` above remains the independently
+  // Echo of the requested Adj-RIB-In source identity. Absent for a
+  // winner-oriented query (no request source). `path_id` above remains the independently
   // assigned outbound Add-Path rank (0 when the source is not selected).
   RouteSourceIdentity source = 17;
   // Scope of the target peer_address (echoed from the request) and of
@@ -3255,8 +3255,8 @@ message FibRouteStatus {
   // All equal-cost next-hops installed for this row (unicast multipath /
   // ECMP, ADR-0066). One entry == single-path; more == kernel RTA_MULTIPATH.
   // The list is canonical (sorted, deduplicated). The scalar `next_hop` above
-  // stays populated for back-compat with clients that predate multipath — it
-  // is the selected best route's next-hop and is a member of `next_hops` when
+  // is always populated for single-next-hop readers — it is the selected
+  // best route's next-hop and is a member of `next_hops` when
   // the set is non-empty (not necessarily `next_hops[0]`).
   repeated string next_hops = 16;
   // Interface of the scoped (IPv6 link-local) neighbor named by
@@ -4141,7 +4141,7 @@ service InjectionService {
   // retrying with the same revision under a live window. A daemon without
   // these methods answers UNIMPLEMENTED (or PERMISSION_DENIED to a
   // non-operator credential) and changes nothing; never retry a guarded
-  // mutation through the legacy methods.
+  // mutation through the unguarded AddFlowSpec or DeleteFlowSpec.
   rpc IssueMutationWindow(IssueMutationWindowRequest) returns (IssueMutationWindowResponse);
   rpc AddGuardedFlowSpec(AddGuardedFlowSpecRequest) returns (AddGuardedFlowSpecResponse);
   rpc DeleteGuardedFlowSpec(DeleteGuardedFlowSpecRequest) returns (DeleteGuardedFlowSpecResponse);

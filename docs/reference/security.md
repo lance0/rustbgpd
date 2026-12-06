@@ -249,8 +249,7 @@ to gRPC.
 
 ## Looking glass adapter
 
-The in-daemon looking glass HTTP server has been removed. The external
-`examples/birdwatcher-adapter` binary serves a Birdwatcher-shaped read-only
+The external `examples/birdwatcher-adapter` binary serves a Birdwatcher-shaped read-only
 surface over the daemon's gRPC API. Its 15 registered HTTP routes disclose:
 
 - Daemon identity and health through `GET /status`.

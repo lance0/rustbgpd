@@ -7,60 +7,6 @@ Part of [rustbgpd](https://github.com/lance0/rustbgpd). Requires Rust 1.95 or
 newer. Release-by-release crate changes are recorded in the
 [changelog](CHANGELOG.md).
 
-`rustbgpd-rpki` 0.10.1 is an additive patch on wire `0.28` with no breaking
-change. `RtrClient::run` and `VrpManager::run` with a cache inventory recover
-from a panic instead of ending their task, with the optional
-`RtrClient::with_restart_observer`, `VrpManager::with_fault_observer` and
-`VrpManager::with_resync_observer` callbacks. A cache's replacing full table
-or removal now carries a delta in `RpkiTableUpdate` and `AspaTableUpdate`.
-
-`rustbgpd-rpki` 0.10.0 moves to wire `0.28.0` and bounds the RTR records a
-client holds by default; existing verifier and RTR signatures are unchanged.
-Upgrade wire 0.28, FSM 0.15 and RPKI 0.10 together when exchanging public wire
-types. See the
-[wire changelog](../wire/CHANGELOG.md).
-
-`rustbgpd-rpki` 0.9.0 moves to wire `0.27.0`; verifier and RTR signatures
-are unchanged. Upgrade wire 0.27, FSM 0.14 and RPKI 0.9 together when
-exchanging public wire types. The
-[wire changelog](../wire/CHANGELOG.md) describes the new wire types and decoded variants.
-
-`rustbgpd-rpki` 0.8.1 is a documentation-only patch on wire `0.26` with no
-public item or behavior change.
-
-`rustbgpd-rpki` 0.8.0 moves to the wire `0.26.0` dependency; verifier and RTR
-signatures are unchanged. Upgrade crates exchanging public wire types together
-with FSM 0.13.
-
-`rustbgpd-rpki` 0.7.0 moves to the wire `0.25.0` dependency; verifier and RTR
-signatures are unchanged. Upgrade crates exchanging public wire types together
-with FSM 0.12.
-
-`rustbgpd-rpki` 0.6.0 moves to the wire `0.24.0` dependency; verifier and RTR
-signatures are unchanged. Upgrade crates exchanging public wire types together
-with FSM 0.11. It also adds `VrpManager::with_end_of_data_observer`, an
-optional callback for each configured cache's last accepted End of Data.
-
-`rustbgpd-rpki` 0.5.0 moves to the wire `0.23.0` dependency for the Type 6
-SMET decoder change; verifier and RTR signatures are unchanged.
-
-`rustbgpd-rpki` 0.4.0 moves to the wire `0.22.0` dependency; verifier and RTR
-method signatures are unchanged from the `0.3` line.
-Upgrade dependencies that exchange public wire types together. The `0.3` line
-makes four RTR enums non-exhaustive; downstream exhaustive matches need a
-fallback, as described under [Enum exhaustiveness](#enum-exhaustiveness).
-Those compatibility changes do not alter runtime behavior. `0.3.1` adds no
-public item; it bounds the configured RTR client timers, as the RTR client
-entry below describes.
-
-`0.3.2` adds `AspaTable::providers` for borrowed, sorted merged-provider
-lookup, `aspa_verify::validation_context` for shared eBGP context
-construction, and `VrpManager::with_connectivity_observer` for per-cache RTR
-session up/down notification. These additive helpers preserve verifier
-behavior. `0.3.2` also publishes the first accepted empty VRP and ASPA tables,
-so consumers can tell authoritative empty data from unavailable data, and caps
-a configured `retry_interval` at 7200 seconds.
-
 ## What this crate provides
 
 - **VRP table** — a synchronous, immutable `VrpTable` for RFC 6811 origin
@@ -211,14 +157,10 @@ details.
 This is an alpha `0.x` crate. Backward-compatible fixes and additions use patch
 releases within a compatibility line. Breaking public API changes or an
 incompatible public wire-type dependency require the next `0.x` minor version.
-The first `0.1.x` line used wire `0.19`; `0.2.x` used wire `0.20`. The
-`0.3.x` line uses wire `0.21` and adopts the enum policy below. The
-`0.4.x` line moves the public wire dependency to `0.22`, the `0.5.x` line
-moves it to `0.23`, the `0.6.x` line moves it to `0.24`, the `0.7.x` line
-moves it to `0.25`, the `0.8.x` line moves it to `0.26`, the `0.9.x`
-line moves it to `0.27`, and the `0.10.x` line moves it to `0.28`, each with
-verifier and RTR method signatures unchanged. The `0.10.x` line also adds
-the record-limit API (`RtrClient::with_record_limits`) and default record limits.
+`rustbgpd-rpki` 0.10 pairs with `rustbgpd-wire` 0.28 and `rustbgpd-fsm` 0.15;
+upgrade the three crates together when exchanging public wire types. Each
+release's changes, including the wire line of every earlier version, are in the
+[changelog](CHANGELOG.md).
 
 ## Enum exhaustiveness
 

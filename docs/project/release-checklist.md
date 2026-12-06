@@ -1081,7 +1081,8 @@ makes these edits, all in the release commit, and nothing after publishing:
    `docs/reference/embedding.md` §3 examples also move, so those examples stay
    one coordinated set.
 3. A dated heading and entries in the crate's `CHANGELOG.md`. For a
-   breaking wire line, add a compatibility note to `crates/wire/README.md`.
+   breaking wire line, update the pairing sentence under `## Compatibility` in
+   the wire, FSM and RPKI READMEs.
 4. A `rustbgpd-<crate>` entry in the repository-level release notes, through
    a `changelog.d/` fragment.
 

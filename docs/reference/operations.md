@@ -5378,8 +5378,7 @@ per route; the noexport view diffs Loc-RIB best against the peer's
 Adj-RIB-Out and names each suppression's export gate via
 `RibService.ExplainAdvertisedRoute`, with its own synthesized
 noexport-reason community (mapping tables and Alice-LG config in the
-adapter's README). The in-daemon `[global.telemetry.looking_glass]`
-server has been removed.
+adapter's README).
 
 ### EVPN Route Reflector + Bidirectional VTEP
 
