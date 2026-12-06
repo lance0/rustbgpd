@@ -2777,7 +2777,7 @@ The new CLI pages print a JSON object with `view`, `neighbor` (nullable for
 unscoped best), `routes`, `total_count`, `next_page_token` and `page_version`.
 The plain list commands keep their JSON arrays and build them by walking
 every bounded page, so rows come out in the pages' key order. `--page-token`
-continues the selected page; `--page-size` aliases `--limit`. Per-peer
+continues the selected page. Per-peer
 views and filtered queries default to 100 rows. No CLI command requests an old
 whole-table RPC.
 

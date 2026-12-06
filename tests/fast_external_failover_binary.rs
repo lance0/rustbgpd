@@ -356,7 +356,7 @@ fn fast_external_failover_end_to_end() {
     a.wait("every session Established", RECOVERY_BOUND, |a| {
         all.iter().all(|peer| a.established(peer))
     });
-    let added = b.rbgp(&["rib", "add", PREFIX, "--nexthop", "10.0.1.2"]);
+    let added = b.rbgp(&["rib", "add", PREFIX, "--next-hop", "10.0.1.2"]);
     assert!(
         added.status.success(),
         "rib add: {}",

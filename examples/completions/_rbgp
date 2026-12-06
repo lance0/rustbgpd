@@ -1727,7 +1727,6 @@ esac
 (add)
 _arguments "${_arguments_options[@]}" : \
 '--next-hop=[Next hop address]:NEXT_HOP:_default' \
-'--nexthop=[Next hop address]:NEXT_HOP:_default' \
 '--origin=[Origin\: igp, egp, incomplete (or 0, 1, 2)]:ORIGIN:_default' \
 '--local-pref=[Local preference]:LOCAL_PREF:_default' \
 '--med=[MED]:MED:_default' \

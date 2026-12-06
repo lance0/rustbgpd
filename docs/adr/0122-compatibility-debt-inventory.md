@@ -104,3 +104,24 @@ as inventory history).
   A2, D1, and D3 were removed for v0.65.
 - C1 and A1 completed their blessed-surface re-bless and CHANGELOG migration;
   retained entries continue under their recorded compatibility policy.
+
+## Status addendum (2026-12-06): pre-v1 CLI spelling removals
+
+Before v1, the project removes dead CLI spellings outright instead of keeping
+them through a deprecation window. Each removal ships with a changelog entry,
+an upgrade note mapping the old spelling to the new one, and a usage error
+(exit 64) whose tip names the replacement. The table rows above are the dated
+record and stay as written; this addendum records the later outcome.
+
+| Item | Outcome | Replacement |
+|------|---------|-------------|
+| L2 visible aliases `--peer`, `--asn`, and `--peer-asn` on `diff snapshot from-mrt` | **Reversed and removed.** The "keep: canonical convention" decision and the rule that every peer selector adds a visible `--peer` alias no longer hold. | `--neighbor`, `--remote-asn`, `--neighbor-asn` |
+| Hidden `--address` alias on `events` and its `watch`, `sessions`, `policy`, and `evpn` views (renamed in v0.73; no earlier row) | **Removed.** | `--neighbor` |
+| Hidden `--page-size` alias on `rib fib`, the EVPN peer views, and the family page arguments (renamed in v0.73; no earlier row) | **Removed.** | `--limit` |
+| `neighbor <addr> softreset` subcommand alias (v0.79; no earlier row) | **Removed.** The word stays reserved, so `rbgp neighbor softreset` is a usage error, not an interface lookup. | `refresh-in` |
+| Visible `--nexthop` alias on `rib add` (v0.69; no earlier row) | **Removed.** | `--next-hop` |
+
+`REMOVED_SPELLINGS` in `crates/cli/src/main.rs` lists every removed spelling
+with its replacement. It drives the usage-error tip, and the CLI vocabulary
+test fails if any removed spelling comes back as a flag, alias, or subcommand
+name.

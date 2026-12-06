@@ -172,8 +172,8 @@ pub enum RouteAspaState {
 // - Neighbor noun: the canonical flag for selecting a BGP peer is
 //   `--neighbor` (the proto and product language), with no `--peer`
 //   alias; commands that take the address as a positional
-//   (`rbgp neighbor <ADDRESS>`) keep it positional. A legacy selector
-//   spelling (`--address`) stays as a hidden alias.
+//   (`rbgp neighbor <ADDRESS>`) keep it positional. The old `--address`
+//   spelling is removed, not kept as a hidden alias.
 // - One short flag has one meaning across the whole tree. Add a short
 //   form only when it maps to the same long name everywhere it appears.
 // - Enum values: multi-word values are snake_case, matching what JSON
@@ -188,13 +188,13 @@ pub enum RouteAspaState {
 //   or is required (as `--direction` is on every `policy` subcommand).
 // - `flag_vocabulary_is_consistent` in the tests enforces the short-flag,
 //   neighbor, default and pagination rules with no exceptions.
-// - Next-hop address: use `--next-hop`; `rib add` keeps `--nexthop` as
-//   a visible compatibility alias.
+// - Next-hop address: use `--next-hop`, with no `--nexthop` alias.
 // - ASNs: a remote AS flag is `--remote-asn` (`--neighbor-asn` where it
 //   pairs with `--neighbor`), never `--asn` or `--peer-asn`; an
-//   unqualified "ASN" in output means the local AS. The removed spellings
-//   `--peer`, `--asn` and `--peer-asn` fail with a tip naming the
-//   replacement (`REMOVED_FLAG_SPELLINGS`).
+//   unqualified "ASN" in output means the local AS.
+// - Renamed spellings are removed, not aliased. A removed spelling listed
+//   in `REMOVED_SPELLINGS` fails with a tip naming its replacement, and
+//   the vocabulary guard rejects it as a flag, alias or subcommand name.
 // - TOML and policy-program file arguments are positional (`policy check
 //   FILE`, `policy fmt FILE...`, `config diff CANDIDATE`), never
 //   `--from-file` flags. The JSON CRUD commands (`policy set`,
@@ -538,7 +538,7 @@ enum Command {
         action: Option<EventsAction>,
 
         /// Neighbor address filter
-        #[arg(long = "neighbor", alias = "address", value_name = "NEIGHBOR")]
+        #[arg(long = "neighbor", value_name = "NEIGHBOR")]
         address: Option<String>,
 
         /// Address family filter
@@ -1479,9 +1479,6 @@ enum NeighborAction {
         reason: Option<String>,
     },
     /// Re-apply import policy by requesting an inbound route refresh
-    ///
-    /// `softreset` remains accepted as a compatibility alias.
-    #[command(alias = "softreset")]
     RefreshIn {
         /// Address family to refresh
         #[arg(short = 'a', long)]
@@ -1864,7 +1861,6 @@ enum RibAction {
         /// Maximum FIB status rows in this page; omit for the full snapshot
         #[arg(
             long = "limit",
-            alias = "page-size",
             value_parser = clap::value_parser!(u32).range(1..)
         )]
         page_size: Option<u32>,
@@ -1965,7 +1961,7 @@ enum RibAction {
         /// Prefix (e.g., 10.0.0.0/24)
         prefix: String,
         /// Next hop address
-        #[arg(long = "next-hop", visible_alias = "nexthop", value_name = "NEXT_HOP")]
+        #[arg(long = "next-hop", value_name = "NEXT_HOP")]
         nexthop: String,
         /// Origin: igp, egp, incomplete (or 0, 1, 2)
         #[arg(long, value_parser = parse_origin)]
@@ -2090,7 +2086,7 @@ enum EventsAction {
         categories: Vec<String>,
 
         /// Neighbor address filter
-        #[arg(long = "neighbor", alias = "address", value_name = "NEIGHBOR")]
+        #[arg(long = "neighbor", value_name = "NEIGHBOR")]
         address: Option<String>,
 
         /// Address family filter
@@ -2118,7 +2114,7 @@ enum EventsAction {
     /// Show recent session lifecycle events
     Sessions {
         /// Neighbor address filter
-        #[arg(long = "neighbor", alias = "address", value_name = "NEIGHBOR")]
+        #[arg(long = "neighbor", value_name = "NEIGHBOR")]
         address: Option<String>,
 
         /// Session event type filter (comma-separated)
@@ -2140,7 +2136,7 @@ enum EventsAction {
     /// Show recent policy / neighbor-set / peer-group / chain mutation events
     Policy {
         /// Neighbor address filter. Only peer-scoped policy events match.
-        #[arg(long = "neighbor", alias = "address", value_name = "NEIGHBOR")]
+        #[arg(long = "neighbor", value_name = "NEIGHBOR")]
         address: Option<String>,
 
         /// Policy event type filter (comma-separated)
@@ -2162,7 +2158,7 @@ enum EventsAction {
     /// Show recent EVPN route events
     Evpn {
         /// Neighbor address filter. Matches current and previous best-path peer.
-        #[arg(long = "neighbor", alias = "address", value_name = "NEIGHBOR")]
+        #[arg(long = "neighbor", value_name = "NEIGHBOR")]
         address: Option<String>,
 
         /// EVPN route type filter (1..=6)
@@ -2194,7 +2190,7 @@ enum EventsAction {
 #[derive(Args, Default)]
 struct FamilyPageArgs {
     /// Maximum rows in the page (default 100 for peer views and filtered queries).
-    #[arg(long = "limit", alias = "page-size", global = true, value_parser = clap::value_parser!(u32).range(1..=1000))]
+    #[arg(long = "limit", global = true, value_parser = clap::value_parser!(u32).range(1..=1000))]
     page_size: Option<u32>,
     /// Opaque continuation token; restart after a route table change.
     #[arg(id = "family_page_token", long = "page-token", global = true)]
@@ -2290,7 +2286,6 @@ struct EvpnPeerViewArgs {
     /// Maximum rows in this page (1..=1000).
     #[arg(
         long = "limit",
-        alias = "page-size",
         default_value_t = 100,
         value_parser = clap::value_parser!(u32).range(1..=1000)
     )]
@@ -3492,19 +3487,25 @@ fn group_root_help(command: clap::Command) -> clap::Command {
 /// detailed "changes present" and "red checks" codes.
 const USAGE_EXIT_CODE: i32 = 64;
 
-/// Flag spellings removed before v1, with their replacements. Clap's
-/// similarity tip cannot connect `--peer` to `--neighbor`, so a parse
-/// failure on one of these adds an explicit tip.
-const REMOVED_FLAG_SPELLINGS: [(&str, &str); 3] = [
+/// Flag and subcommand spellings removed before v1, with their
+/// replacements. Clap's similarity tip cannot connect `--peer` to
+/// `--neighbor` (it suggests `--pager`), so a parse failure on one of
+/// these adds an explicit tip.
+const REMOVED_SPELLINGS: [(&str, &str); 7] = [
     ("--peer", "--neighbor"),
     ("--asn", "--remote-asn"),
     ("--peer-asn", "--neighbor-asn"),
+    ("--address", "--neighbor"),
+    ("--page-size", "--limit"),
+    ("--nexthop", "--next-hop"),
+    ("softreset", "refresh-in"),
 ];
 
 /// Replace clap's tips with one naming the replacement when `error` rejects
-/// a removed flag spelling (`--peer 192.0.2.1` and `--peer=192.0.2.1`
-/// alike). Clap's own "similar argument" tip would point `--peer` at
-/// `--pager`, so it is dropped rather than shown beside the real one.
+/// a removed spelling (`--peer 192.0.2.1` and `--peer=192.0.2.1` alike, or
+/// the `softreset` subcommand). Clap's own "similar argument" tip would
+/// point `--peer` at `--pager`, so it is dropped rather than shown beside
+/// the real one.
 fn with_removed_flag_tip(error: clap::Error, command: &clap::Command) -> clap::Error {
     use clap::error::{ContextKind, ContextValue, ErrorKind};
     if error.kind() != ErrorKind::UnknownArgument {
@@ -3516,7 +3517,7 @@ fn with_removed_flag_tip(error: clap::Error, command: &clap::Command) -> clap::E
     let flag = argument
         .split_once('=')
         .map_or(argument.as_str(), |(flag, _)| flag);
-    let Some((removed, replacement)) = REMOVED_FLAG_SPELLINGS
+    let Some((removed, replacement)) = REMOVED_SPELLINGS
         .iter()
         .find(|(removed, _)| *removed == flag)
     else {
@@ -7909,20 +7910,19 @@ printf '%s\n' "${COMPREPLY[@]}"
     }
 
     #[test]
-    fn test_parse_neighbor_refresh_in_accepts_softreset_alias() {
-        for verb in ["refresh-in", "softreset"] {
-            let cli =
-                Cli::try_parse_from(["rbgp", "neighbor", "192.0.2.1", verb, "-a", "ipv4_unicast"])
-                    .unwrap();
-            assert!(matches!(
-                cli.command,
-                Command::Neighbor {
-                    address: Some(address),
-                    action: Some(NeighborAction::RefreshIn { family: Some(family) }),
-                    ..
-                } if address == "192.0.2.1" && family == "ipv4_unicast"
-            ));
-        }
+    fn test_parse_neighbor_refresh_in() {
+        let verb = "refresh-in";
+        let cli =
+            Cli::try_parse_from(["rbgp", "neighbor", "192.0.2.1", verb, "-a", "ipv4_unicast"])
+                .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Neighbor {
+                address: Some(address),
+                action: Some(NeighborAction::RefreshIn { family: Some(family) }),
+                ..
+            } if address == "192.0.2.1" && family == "ipv4_unicast"
+        ));
     }
 
     #[test]
@@ -9253,7 +9253,7 @@ printf '%s\n' "${COMPREPLY[@]}"
             "--count",
             "add",
             "203.0.113.0/24",
-            "--nexthop",
+            "--next-hop",
             "192.0.2.1",
         ])
         .unwrap();
@@ -9452,7 +9452,7 @@ printf '%s\n' "${COMPREPLY[@]}"
             "vpn",
             "labeled",
             "rtc",
-            "add 203.0.113.0/24 --nexthop 192.0.2.1",
+            "add 203.0.113.0/24 --next-hop 192.0.2.1",
             "delete 203.0.113.0/24",
         ] {
             let args = format!("rbgp --addr http://127.0.0.1:1 rib --age {action}");
@@ -10227,52 +10227,34 @@ printf '%s\n' "${COMPREPLY[@]}"
 
     #[test]
     fn test_parse_rib_add() {
-        for flag in ["--next-hop", "--nexthop"] {
-            for (expected_prefix, expected_next_hop) in [
-                ("10.0.0.0/24", "10.0.0.1"),
-                ("2001:db8::/32", "2001:db8::1"),
-            ] {
-                let cli = Cli::try_parse_from([
-                    "rbgp",
-                    "rib",
-                    "add",
-                    expected_prefix,
-                    flag,
-                    expected_next_hop,
-                ])
-                .unwrap();
-                if let Command::Rib {
-                    action:
-                        Some(RibAction::Add {
-                            prefix, nexthop, ..
-                        }),
-                    ..
-                } = cli.command
-                {
-                    assert_eq!(prefix, expected_prefix);
-                    assert_eq!(nexthop, expected_next_hop);
-                } else {
-                    panic!("expected Rib Add command");
-                }
+        let flag = "--next-hop";
+        for (expected_prefix, expected_next_hop) in [
+            ("10.0.0.0/24", "10.0.0.1"),
+            ("2001:db8::/32", "2001:db8::1"),
+        ] {
+            let cli = Cli::try_parse_from([
+                "rbgp",
+                "rib",
+                "add",
+                expected_prefix,
+                flag,
+                expected_next_hop,
+            ])
+            .unwrap();
+            if let Command::Rib {
+                action:
+                    Some(RibAction::Add {
+                        prefix, nexthop, ..
+                    }),
+                ..
+            } = cli.command
+            {
+                assert_eq!(prefix, expected_prefix);
+                assert_eq!(nexthop, expected_next_hop);
+            } else {
+                panic!("expected Rib Add command");
             }
         }
-    }
-
-    #[test]
-    fn rib_add_next_hop_alias_rejects_duplicate_values() {
-        let error = Cli::try_parse_from([
-            "rbgp",
-            "rib",
-            "add",
-            "10.0.0.0/24",
-            "--next-hop",
-            "10.0.0.1",
-            "--nexthop",
-            "10.0.0.2",
-        ])
-        .err()
-        .expect("both spellings name the same argument");
-        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]
@@ -10286,7 +10268,7 @@ printf '%s\n' "${COMPREPLY[@]}"
             .render_long_help()
             .to_string();
         assert!(help.contains("--next-hop <NEXT_HOP>"), "{help}");
-        assert!(help.contains("[alias: --nexthop]"), "{help}");
+        assert!(!help.contains("nexthop"), "{help}");
 
         let mut output = Vec::new();
         generate_man(BINARY_NAME, &mut output).unwrap();
@@ -10613,7 +10595,7 @@ printf '%s\n' "${COMPREPLY[@]}"
             "rbgp",
             "events",
             "sessions",
-            "--address",
+            "--neighbor",
             "10.0.0.2",
             "--type",
             "established,lost",
@@ -10641,7 +10623,7 @@ printf '%s\n' "${COMPREPLY[@]}"
             "rbgp",
             "events",
             "policy",
-            "--address",
+            "--neighbor",
             "10.0.0.2",
             "--type",
             "policy_changed",
@@ -10669,7 +10651,7 @@ printf '%s\n' "${COMPREPLY[@]}"
             "rbgp",
             "events",
             "evpn",
-            "--address",
+            "--neighbor",
             "10.0.0.2",
             "--route-type",
             "2",
@@ -10717,7 +10699,7 @@ printf '%s\n' "${COMPREPLY[@]}"
         let cli = Cli::try_parse_from([
             "rbgp",
             "events",
-            "--address",
+            "--neighbor",
             "10.0.0.2",
             "--limit",
             "5",
@@ -10777,7 +10759,7 @@ printf '%s\n' "${COMPREPLY[@]}"
             "evpn",
             "--type",
             "evpn_added,evpn_withdrawn",
-            "--address",
+            "--neighbor",
             "192.0.2.1",
         ])
         .unwrap();
@@ -10807,7 +10789,7 @@ printf '%s\n' "${COMPREPLY[@]}"
             "route,session",
             "--type",
             "added,established",
-            "--address",
+            "--neighbor",
             "192.0.2.1",
         ])
         .unwrap();
@@ -11267,22 +11249,21 @@ printf '%s\n' "${COMPREPLY[@]}"
         assert_eq!(peer.as_deref(), Some("10.0.0.1"), "evpn {flag}");
     }
 
-    /// Additive spellings: `events` and `diff snapshot` take `--neighbor`
-    /// (legacy `--address` still parses on `events`), IMET mutations take
+    /// Additive spellings: `events` and `diff snapshot` take `--neighbor`,
+    /// IMET mutations take
     /// `--originator-ip`, `rib add --origin` takes names, and multi-word
     /// enum values accept the other separator.
     #[test]
     fn flag_vocabulary_aliases_parse() {
-        for flag in ["--neighbor", "--address"] {
-            let cli = Cli::try_parse_from(["rbgp", "events", flag, "10.0.0.1"]).unwrap();
-            let Command::Events { address, .. } = cli.command else {
-                panic!("expected Events");
-            };
-            assert_eq!(address.as_deref(), Some("10.0.0.1"), "events {flag}");
-            for sub in ["watch", "sessions", "policy", "evpn"] {
-                Cli::try_parse_from(["rbgp", "events", sub, flag, "10.0.0.1"])
-                    .unwrap_or_else(|error| panic!("events {sub} {flag}: {error}"));
-            }
+        let flag = "--neighbor";
+        let cli = Cli::try_parse_from(["rbgp", "events", flag, "10.0.0.1"]).unwrap();
+        let Command::Events { address, .. } = cli.command else {
+            panic!("expected Events");
+        };
+        assert_eq!(address.as_deref(), Some("10.0.0.1"), "events {flag}");
+        for sub in ["watch", "sessions", "policy", "evpn"] {
+            Cli::try_parse_from(["rbgp", "events", sub, flag, "10.0.0.1"])
+                .unwrap_or_else(|error| panic!("events {sub} {flag}: {error}"));
         }
         let (flag, asn_flag) = ("--neighbor", "--neighbor-asn");
         let cli = Cli::try_parse_from([
@@ -11500,26 +11481,25 @@ printf '%s\n' "${COMPREPLY[@]}"
         assert_eq!(events_limit(Some(5), false), 5);
         assert_eq!(events_limit(None, true), 0);
 
-        for flag in ["--limit", "--page-size"] {
-            let Command::Evpn {
-                action: Some(EvpnAction::Received(args)),
-                ..
-            } = parse(&["rbgp", "evpn", "received", "192.0.2.1", flag, "5"])
-                .unwrap()
-                .command
-            else {
-                panic!("expected evpn received");
-            };
-            assert_eq!(args.page_size, 5, "evpn {flag}");
-            let Command::Rib {
-                action: Some(RibAction::Fib { page_size, .. }),
-                ..
-            } = parse(&["rbgp", "rib", "fib", flag, "5"]).unwrap().command
-            else {
-                panic!("expected rib fib");
-            };
-            assert_eq!(page_size, Some(5), "fib {flag}");
-        }
+        let flag = "--limit";
+        let Command::Evpn {
+            action: Some(EvpnAction::Received(args)),
+            ..
+        } = parse(&["rbgp", "evpn", "received", "192.0.2.1", flag, "5"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected evpn received");
+        };
+        assert_eq!(args.page_size, 5, "evpn {flag}");
+        let Command::Rib {
+            action: Some(RibAction::Fib { page_size, .. }),
+            ..
+        } = parse(&["rbgp", "rib", "fib", flag, "5"]).unwrap().command
+        else {
+            panic!("expected rib fib");
+        };
+        assert_eq!(page_size, Some(5), "fib {flag}");
         let Command::Evpn {
             action: Some(EvpnAction::Received(args)),
             ..
@@ -11615,8 +11595,8 @@ printf '%s\n' "${COMPREPLY[@]}"
     /// Tree-wide flag vocabulary guard (see the CLI conventions block).
     /// Fails when one short flag maps to two long names, when a
     /// peer-selecting flag (`--neighbor` or `--address` in any spelling) is
-    /// not canonical `--neighbor`, when any flag's long name or alias is a
-    /// removed spelling (`--peer`, `--asn`, `--peer-asn`), when one flag
+    /// not canonical `--neighbor`, when any flag or subcommand name or alias
+    /// is a removed spelling (`REMOVED_SPELLINGS`), when one flag
     /// name carries two different defaults, when a
     /// `--limit` accepts 0 (everything is `--all`), or when a
     /// `--page-token` has no `--limit` beside it.
@@ -11662,7 +11642,7 @@ printf '%s\n' "${COMPREPLY[@]}"
                 let names = || std::iter::once(long).chain(aliases.iter().copied());
                 for name in names() {
                     let flag = format!("--{name}");
-                    if let Some((_, replacement)) = REMOVED_FLAG_SPELLINGS
+                    if let Some((_, replacement)) = REMOVED_SPELLINGS
                         .iter()
                         .find(|(removed, _)| *removed == flag)
                     {
@@ -11697,6 +11677,17 @@ printf '%s\n' "${COMPREPLY[@]}"
             }
             for sub in cmd.get_subcommands() {
                 let sub_path = format!("{path} {}", sub.get_name());
+                for name in std::iter::once(sub.get_name()).chain(sub.get_all_aliases()) {
+                    if let Some((_, replacement)) = REMOVED_SPELLINGS
+                        .iter()
+                        .find(|(removed, _)| *removed == name)
+                    {
+                        problems.push(format!(
+                            "`{sub_path}` spells the removed `{name}`; use `{replacement}` \
+                             with no alias"
+                        ));
+                    }
+                }
                 walk(sub, &sub_path, shorts, defaults, problems);
             }
         }
@@ -12001,7 +11992,7 @@ printf '%s\n' "${COMPREPLY[@]}"
                 "192.0.2.1",
                 "-a",
                 "labeled-v4",
-                "--page-size",
+                "--limit",
                 "1000",
             ],
             vec![

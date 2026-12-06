@@ -87,9 +87,10 @@ fn valid_neighbor_addresses_and_list_mode_reach_transport() {
     }
 }
 
-/// The removed `--peer`, `--asn` and `--peer-asn` spellings are usage
-/// errors on the commands that used to accept them, and the error names
-/// the replacement.
+/// The removed `--peer`, `--asn`, `--peer-asn`, `--address`, `--page-size`
+/// and `--nexthop` spellings and the `softreset` subcommand are usage errors
+/// on the commands that used to accept them, and the error names the
+/// replacement.
 #[test]
 fn removed_flag_spellings_exit_usage_and_name_the_replacement() {
     for (args, tip) in [
@@ -141,6 +142,30 @@ fn removed_flag_spellings_exit_usage_and_name_the_replacement() {
                 "64500",
             ],
             "`--peer-asn` was removed; use `--neighbor-asn`",
+        ),
+        (
+            vec!["events", "--address", "10.0.0.2"],
+            "`--address` was removed; use `--neighbor`",
+        ),
+        (
+            vec!["events", "sessions", "--address=10.0.0.2"],
+            "`--address` was removed; use `--neighbor`",
+        ),
+        (
+            vec!["rib", "fib", "--page-size", "5"],
+            "`--page-size` was removed; use `--limit`",
+        ),
+        (
+            vec!["evpn", "received", "192.0.2.1", "--page-size", "5"],
+            "`--page-size` was removed; use `--limit`",
+        ),
+        (
+            vec!["rib", "add", "203.0.113.0/24", "--nexthop", "192.0.2.1"],
+            "`--nexthop` was removed; use `--next-hop`",
+        ),
+        (
+            vec!["neighbor", "192.0.2.1", "softreset"],
+            "`softreset` was removed; use `refresh-in`",
         ),
     ] {
         let output = run(&args);
