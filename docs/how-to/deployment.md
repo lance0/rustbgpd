@@ -1815,24 +1815,34 @@ The config file itself is mutable across runs: neighbor add/delete
 operations via gRPC persist back to the config file (see
 [`CONFIGURATION.md`](../reference/configuration.md) → "Config Persistence").
 
-### Migrate whole-table family reads
+### Bounded family reads
 
-Before the v1 inventory freeze, the scoped RR-only read contract moves to
-bounded pages. Replace `ListVpnRoutes`, `ListLabeledRoutes` and `ListRtcRoutes`
-with `ListVpnRibRoutes`, `ListLabeledRibRoutes` and `ListRtcRibRoutes`, selecting
-`view = BEST` for the previous winner-only behavior. Replace `ListBgpLsRoutes`
-with `ListBgpLsRibRoutes` and `view = BEST`; its old `peer_filter` becomes
-`source_peer_filter`. Replace `ListTopologyNodes` and `ListTopologyLinks` with
-`ListOrrTopologyNodes` and `ListOrrTopologyLinks`. Replace `ListEvpnRoutes`
-with `ListBestEvpnRoutes`; select each of Types 1–5 separately for the scoped
-EVPN role. The seven whole-table methods remain functional but are deprecated
-and outside v1. No RPC is removed. Plain CLI JSON arrays keep their shape;
-`rbgp` builds them from the bounded pages, in the pages' key order.
+The seven whole-table family reads are removed; a current daemon answers each
+with `UNIMPLEMENTED`. Replace them as follows. In every replacement, the old
+`peer_filter` becomes `source_peer_filter`, and the VPN and labeled string
+`afi_safi` becomes the typed `AddressFamily`.
 
-Follow `next_page_token` until empty. A table mutation returns `ABORTED`;
-restart the walk with an empty token. Page size 0 defaults to 100; values above
-1000 clamp to 1000. Older daemons can return `UNIMPLEMENTED` for the bounded
-methods, so check server support before switching automation. See the
+| Removed method | Replacement |
+|---|---|
+| `ListVpnRoutes` | `ListVpnRibRoutes` with `view = BEST` |
+| `ListLabeledRoutes` | `ListLabeledRibRoutes` with `view = BEST` |
+| `ListRtcRoutes` | `ListRtcRibRoutes` with `view = BEST` |
+| `ListBgpLsRoutes` | `ListBgpLsRibRoutes` with `view = BEST` |
+| `ListEvpnRoutes` | `ListBestEvpnRoutes`; select each of Types 1–5 separately for the scoped EVPN role |
+| `ListTopologyNodes` | `ListOrrTopologyNodes` |
+| `ListTopologyLinks` | `ListOrrTopologyLinks` |
+
+The methods were deprecated outside v1 with a note that none would be
+removed. That note is withdrawn: they are removed before the v1 freeze, after
+four minor releases but before 90 days, and the removal waives the 90-day half
+of that notice. Plain CLI JSON arrays keep their shape; `rbgp` already builds
+them from the bounded pages, in the pages' key order.
+
+Follow `next_page_token` until it is empty. A continuation walks the live
+table, not a snapshot: a table change between pages does not abort it.
+Page size 0 defaults to 100; values above 1000 clamp to 1000. A daemon older
+than the bounded methods returns `UNIMPLEMENTED` for them, so check server
+support before switching automation. See the
 [family page contract](../reference/api.md#bounded-vpn-labeled-rtc-bgp-ls-and-evpn-best-pages)
 for view, filter and peer semantics. Clients using additive EVPN peer filters
 must also verify the documented response acknowledgement before using rows.

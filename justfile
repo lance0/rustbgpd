@@ -183,14 +183,12 @@ links:
     fi
     git ls-files '*.md' | lychee --files-from - --offline --include-fragments=anchor-only --no-progress
 
-# Compile the feature-gated RIB, transport, and API bench surfaces.
+# Compile the feature-gated RIB and transport bench surfaces.
 gate-rib:
     cargo check --locked -p rustbgpd --features bench-internals --benches
     cargo check --locked -p rustbgpd-rib --features bench-internals --benches
     cargo check --locked -p rustbgpd-transport --features bench-internals --benches
     cargo check --locked -p rustbgpd-transport --features retention-probe --tests
-    cargo check --locked -p rustbgpd-api --features bench-internals --benches
-    cargo check --locked -p rustbgpd-api --features bench-internals,vpn-query-allocation --bench vpn_query_allocation
 
 # Execute every Criterion benchmark body once without collecting timings.
 gate-contract:
@@ -349,7 +347,6 @@ bench-list:
       bench-route-server-1000       bench/scale/route-server-1000/run-receipt.sh
       bench-enhanced-route-refresh  bench/scale/enhanced-route-refresh/run-receipt.sh
       bench-irr-reload              bench/scale/irrreload/run-irr-reload.sh
-      bench-vpn-query               bench/run-vpn-query-campaign.sh
       bench-headline                bench/scale/headline/run-campaign.sh (multi-arm headline campaign)
       bench-headline-summary        bench/scale/headline/summarize.py (extraction only)
       bench-rpki-cell               bench/scale/rpki-cell/run-rpki-cell.sh (A/B with a VRP table loaded)
@@ -557,19 +554,6 @@ bench-irr-reload *cells:
     #!/usr/bin/env bash
     set -euo pipefail
     exec bash bench/scale/irrreload/run-irr-reload.sh "$@"
-
-# Measure the VPN query campaign into OUTPUT, a new directory, pinned to RUSTBGPD_BENCH_CORE unless --cpu is given; `--smoke` and `--retry` come first.
-[positional-arguments]
-bench-vpn-query output *args:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    output="$1"
-    shift
-    cpu_args=()
-    if [[ " $* " != *" --cpu "* && -n ${RUSTBGPD_BENCH_CORE:-} ]]; then
-        cpu_args=(--cpu "${RUSTBGPD_BENCH_CORE}")
-    fi
-    exec bash bench/run-vpn-query-campaign.sh "$@" "${cpu_args[@]}" "$output"
 
 # Run the headline campaign (IXP matrix S2 and S3, IRR reload, RR1000) across arms given as LABEL=REF into OUT_DIR, rotating the arm order each run; CELLS, RUNS, SMOKE=1 and DRY_RUN=1 are described in bench/scale/headline/run-campaign.sh.
 [positional-arguments]

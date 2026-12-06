@@ -4,8 +4,6 @@ use rustbgpd_rib::{PageSource, PeerId, PeerScope};
 use std::net::{IpAddr, Ipv4Addr};
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
-#[cfg(feature = "bench-internals")]
-use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
@@ -22,10 +20,9 @@ use rustbgpd_rib::{
     BgpLsFamily, BgpLsRibRoute, EvpnRibRoute, EvpnRouteQueryKey, ExplainAdvertisedRoute,
     ExplainAdvertisedRouteError, ExplainBestPath, ExplainDecision, ExportGateVerdict,
     FlowSpecRoute, FlowSpecValidationStatus, LabeledRibRoute, OrrLinkSnapshot, OrrNodeSnapshot,
-    OrrStatusSnapshot, OrrTopologySnapshot, OrrVantageStatus, ReceivedFlowSpecRoute, RibRowFilter,
-    RibUpdate, Route, RouteEventType, RoutePage, RoutePageError, RoutePageVersion,
-    RouteQueryFilter, RouteQueryKey, RouteQueryScope, RouteSourceIdentity, RtcRibRoute,
-    VpnRibRoute, route_query_key_in,
+    OrrStatusSnapshot, OrrVantageStatus, ReceivedFlowSpecRoute, RibRowFilter, RibUpdate, Route,
+    RouteEventType, RoutePage, RoutePageError, RoutePageVersion, RouteQueryFilter, RouteQueryKey,
+    RouteQueryScope, RouteSourceIdentity, RtcRibRoute, VpnRibRoute, route_query_key_in,
 };
 use rustbgpd_wire::{
     Afi, AsPath, AsPathSegment, AspaValidation, EvpnRoute, LargeCommunity, PathAttribute, Prefix,
@@ -396,14 +393,6 @@ pub type FibTableControlFuture = Pin<
 pub type FibTableControlFn =
     std::sync::Arc<dyn Fn(FibTableControlRequest) -> FibTableControlFuture + Send + Sync + 'static>;
 
-/// Benchmark-only receipt for work performed after the RIB actor snapshot.
-#[cfg(feature = "bench-internals")]
-#[derive(Debug, Clone, Copy)]
-pub struct VpnQueryServiceReceipt {
-    pub post_actor_ns: u64,
-    pub returned_rows: usize,
-}
-
 /// gRPC service for querying the RIB (received, best, advertised routes).
 pub struct RibService {
     rib_tx: mpsc::Sender<RibUpdate>,
@@ -422,23 +411,20 @@ pub struct RibService {
     /// ADR-0141 lease table, for the owner and remaining lease on locally
     /// injected rows. `None` leaves those fields unset.
     injection_leases: Option<std::sync::Arc<rustbgpd_rib::injection_lease::InjectionLeases>>,
-    #[cfg(feature = "bench-internals")]
-    vpn_query_bench_receipts: Option<mpsc::Sender<VpnQueryServiceReceipt>>,
 }
 
 impl RibService {
     /// Create a new RIB service backed by the given RIB channel.
     ///
-    /// Test- and bench-only, and `cfg(test)` holds only inside this crate:
+    /// Test-only, and `cfg(test)` holds only inside this crate:
     /// the daemon, other workspace crates, and this crate's own `tests/*.rs`
     /// integration targets all link `rustbgpd-api` as an ordinary dependency
     /// with `cfg(test)` unset, so none of them can call this even under
     /// `cargo test --workspace`. Build it the way production does instead —
     /// [`RibService::with_status_snapshots`], plus
     /// [`RibService::with_fib_table_control`] for the mutating FIB-table
-    /// RPCs. Benchmarks reach this through the `bench-internals` feature
-    /// rather than through `cfg(test)`.
-    #[cfg(any(test, feature = "bench-internals"))]
+    /// RPCs.
+    #[cfg(test)]
     pub fn new(rib_tx: mpsc::Sender<RibUpdate>) -> Self {
         Self {
             rib_tx,
@@ -449,8 +435,6 @@ impl RibService {
             fib_table_control: None,
             known_peers: None,
             injection_leases: None,
-            #[cfg(feature = "bench-internals")]
-            vpn_query_bench_receipts: None,
         }
     }
 
@@ -468,20 +452,7 @@ impl RibService {
             fib_table_control: None,
             known_peers: None,
             injection_leases: None,
-            #[cfg(feature = "bench-internals")]
-            vpn_query_bench_receipts: None,
         }
-    }
-
-    /// Arm bounded benchmark receipts for VPN query post-actor work.
-    #[cfg(feature = "bench-internals")]
-    #[must_use]
-    pub fn with_vpn_query_bench_receipts(
-        mut self,
-        receipts: mpsc::Sender<VpnQueryServiceReceipt>,
-    ) -> Self {
-        self.vpn_query_bench_receipts = Some(receipts);
-        self
     }
 
     /// Attach the per-listener ceiling and the daemon FIB-table CRUD hook,
@@ -551,10 +522,6 @@ impl RibService {
             Some(known_peers) if empty => known_peers.require_known(peer).await,
             _ => Ok(()),
         }
-    }
-
-    async fn query_orr_topology(&self) -> Result<OrrTopologySnapshot, Status> {
-        rib_manager_read(&self.rib_tx, |reply| RibUpdate::QueryOrrTopology { reply }).await
     }
 
     async fn query_orr_status(&self) -> Result<OrrStatusSnapshot, Status> {
@@ -3574,65 +3541,6 @@ impl proto::rib_service_server::RibService for RibService {
         }))
     }
 
-    async fn list_evpn_routes(
-        &self,
-        request: Request<proto::ListEvpnRequest>,
-    ) -> Result<Response<proto::ListEvpnResponse>, Status> {
-        let req = request.into_inner();
-        if req.route_type_filter > 6 {
-            return Err(Status::invalid_argument(format!(
-                "invalid route_type_filter {}: expected 0 or 1..=6",
-                req.route_type_filter
-            )));
-        }
-        let peer_filter = crate::peer_selector::parse_neighbor_rib_peer(
-            "peer_filter",
-            &req.peer_filter,
-            self.roster(),
-        )?;
-        let rd_filter = parse_family_rd(&req.rd_filter)?;
-
-        let type_filter = req.route_type_filter;
-        let filter = row_filter(
-            type_filter != 0 || peer_filter.is_some() || rd_filter.is_some(),
-            move |r: &EvpnRibRoute| {
-                if type_filter != 0 && u32::from(r.route_type()) != type_filter {
-                    return false;
-                }
-                if peer_filter.is_some_and(|peer| r.peer != peer) {
-                    return false;
-                }
-                if let Some(rd_filter) = rd_filter {
-                    let entry_rd = match &r.route {
-                        EvpnRoute::EadPerEs(e) => e.rd,
-                        EvpnRoute::EadPerEvi(e) => e.rd,
-                        EvpnRoute::MacIp(e) => e.rd,
-                        EvpnRoute::Imet(e) => e.rd,
-                        EvpnRoute::Es(e) => e.rd,
-                        EvpnRoute::IpPrefix(e) => e.rd,
-                        EvpnRoute::Smet(e) => e.rd,
-                        // Unmodeled route types never match an RD filter.
-                        _ => return false,
-                    };
-                    if entry_rd != rd_filter {
-                        return false;
-                    }
-                }
-                true
-            },
-        );
-
-        let matched = rib_manager_read(&self.rib_tx, |reply| RibUpdate::QueryEvpnRoutes {
-            filter,
-            reply,
-        })
-        .await?;
-
-        let routes: Vec<proto::EvpnRouteEntry> = matched.iter().map(evpn_route_to_proto).collect();
-
-        Ok(Response::new(proto::ListEvpnResponse { routes }))
-    }
-
     async fn list_received_evpn_routes(
         &self,
         request: Request<proto::ListPeerEvpnRoutesRequest>,
@@ -3715,190 +3623,6 @@ impl proto::rib_service_server::RibService for RibService {
             selector,
             companion_selector,
         )))
-    }
-
-    async fn list_bgp_ls_routes(
-        &self,
-        request: Request<proto::ListBgpLsRequest>,
-    ) -> Result<Response<proto::ListBgpLsResponse>, Status> {
-        let req = request.into_inner();
-        if !matches!(
-            req.afi_safi,
-            x if x == proto::AddressFamily::Unspecified as i32
-                || x == proto::AddressFamily::BgpLs as i32
-                || x == proto::AddressFamily::BgpLsVpn as i32
-        ) {
-            return Err(Status::invalid_argument(format!(
-                "invalid afi_safi {}: expected BGP-LS, BGP-LS VPN, or unspecified",
-                req.afi_safi
-            )));
-        }
-        let peer_filter = crate::peer_selector::parse_neighbor_rib_peer(
-            "peer_filter",
-            &req.peer_filter,
-            self.roster(),
-        )?;
-
-        let family_filter = req.afi_safi;
-        let type_filter = req.nlri_type_filter;
-        let filter = row_filter(
-            family_filter != proto::AddressFamily::Unspecified as i32
-                || peer_filter.is_some()
-                || type_filter != 0,
-            move |route: &BgpLsRibRoute| {
-                if family_filter != proto::AddressFamily::Unspecified as i32
-                    && bgpls_family_to_proto(route.family) as i32 != family_filter
-                {
-                    return false;
-                }
-                if peer_filter.is_some_and(|peer| route.peer != peer) {
-                    return false;
-                }
-                if type_filter != 0 && u32::from(route.nlri.nlri_type.as_u16()) != type_filter {
-                    return false;
-                }
-                true
-            },
-        );
-
-        let matched = rib_manager_read(&self.rib_tx, |reply| RibUpdate::QueryBgpLsRoutes {
-            filter,
-            reply,
-        })
-        .await?;
-
-        let routes = matched.iter().map(bgpls_route_to_proto).collect();
-
-        Ok(Response::new(proto::ListBgpLsResponse { routes }))
-    }
-
-    async fn list_vpn_routes(
-        &self,
-        request: Request<proto::ListVpnRoutesRequest>,
-    ) -> Result<Response<proto::ListVpnRoutesResponse>, Status> {
-        let req = request.into_inner();
-        let peer_filter = crate::peer_selector::parse_neighbor_rib_peer(
-            "peer_filter",
-            &req.peer_filter,
-            self.roster(),
-        )?;
-
-        if !req.afi_safi.is_empty()
-            && req.afi_safi != "l3vpn_ipv4_unicast"
-            && req.afi_safi != "l3vpn_ipv6_unicast"
-        {
-            return Err(Status::invalid_argument(format!(
-                "unknown VPN family {:?}, expected \"l3vpn_ipv4_unicast\" or \"l3vpn_ipv6_unicast\"",
-                req.afi_safi
-            )));
-        }
-
-        let family_filter = req.afi_safi;
-        let filter = row_filter(
-            !family_filter.is_empty() || peer_filter.is_some(),
-            move |route: &VpnRibRoute| {
-                if !family_filter.is_empty() && vpn_family_label(route) != family_filter {
-                    return false;
-                }
-                if peer_filter.is_some_and(|peer| route.peer != peer) {
-                    return false;
-                }
-                true
-            },
-        );
-
-        let matched = rib_manager_read(&self.rib_tx, |reply| RibUpdate::QueryVpnRoutes {
-            filter,
-            reply,
-        })
-        .await?;
-
-        #[cfg(feature = "bench-internals")]
-        let post_actor_started = Instant::now();
-        let routes: Vec<_> = matched.iter().map(vpn_route_to_proto).collect();
-        #[cfg(feature = "bench-internals")]
-        if let Some(receipts) = &self.vpn_query_bench_receipts {
-            let post_actor_ns =
-                u64::try_from(post_actor_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            let _ = receipts.try_send(VpnQueryServiceReceipt {
-                post_actor_ns,
-                returned_rows: routes.len(),
-            });
-        }
-
-        Ok(Response::new(proto::ListVpnRoutesResponse { routes }))
-    }
-
-    async fn list_labeled_routes(
-        &self,
-        request: Request<proto::ListLabeledRoutesRequest>,
-    ) -> Result<Response<proto::ListLabeledRoutesResponse>, Status> {
-        let req = request.into_inner();
-        let peer_filter = crate::peer_selector::parse_neighbor_rib_peer(
-            "peer_filter",
-            &req.peer_filter,
-            self.roster(),
-        )?;
-
-        if !req.afi_safi.is_empty()
-            && req.afi_safi != "ipv4_labeled_unicast"
-            && req.afi_safi != "ipv6_labeled_unicast"
-        {
-            return Err(Status::invalid_argument(format!(
-                "unknown labeled family {:?}, expected \"ipv4_labeled_unicast\" or \"ipv6_labeled_unicast\"",
-                req.afi_safi
-            )));
-        }
-
-        let family_filter = req.afi_safi;
-        let filter = row_filter(
-            !family_filter.is_empty() || peer_filter.is_some(),
-            move |route: &LabeledRibRoute| {
-                if !family_filter.is_empty() && labeled_family_label(route) != family_filter {
-                    return false;
-                }
-                if peer_filter.is_some_and(|peer| route.peer != peer) {
-                    return false;
-                }
-                true
-            },
-        );
-
-        let matched = rib_manager_read(&self.rib_tx, |reply| RibUpdate::QueryLabeledRoutes {
-            filter,
-            reply,
-        })
-        .await?;
-
-        let routes = matched.iter().map(labeled_route_to_proto).collect();
-
-        Ok(Response::new(proto::ListLabeledRoutesResponse { routes }))
-    }
-
-    async fn list_rtc_routes(
-        &self,
-        request: Request<proto::ListRtcRoutesRequest>,
-    ) -> Result<Response<proto::ListRtcRoutesResponse>, Status> {
-        let req = request.into_inner();
-        let peer_filter = crate::peer_selector::parse_neighbor_rib_peer(
-            "peer_filter",
-            &req.peer_filter,
-            self.roster(),
-        )?;
-
-        let filter = row_filter(peer_filter.is_some(), move |route: &RtcRibRoute| {
-            peer_filter.is_none_or(|peer| route.peer == peer)
-        });
-
-        let matched = rib_manager_read(&self.rib_tx, |reply| RibUpdate::QueryRtcRoutes {
-            filter,
-            reply,
-        })
-        .await?;
-
-        let routes = matched.iter().map(rtc_route_to_proto).collect();
-
-        Ok(Response::new(proto::ListRtcRoutesResponse { routes }))
     }
 
     async fn list_vpn_rib_routes(
@@ -4291,26 +4015,6 @@ impl proto::rib_service_server::RibService for RibService {
                 epoch: page.version.epoch,
                 generation: page.version.generation,
             }),
-        }))
-    }
-
-    async fn list_topology_nodes(
-        &self,
-        _request: Request<proto::ListTopologyNodesRequest>,
-    ) -> Result<Response<proto::ListTopologyNodesResponse>, Status> {
-        let snapshot = self.query_orr_topology().await?;
-        Ok(Response::new(proto::ListTopologyNodesResponse {
-            nodes: snapshot.nodes.iter().map(topology_node_to_proto).collect(),
-        }))
-    }
-
-    async fn list_topology_links(
-        &self,
-        _request: Request<proto::ListTopologyLinksRequest>,
-    ) -> Result<Response<proto::ListTopologyLinksResponse>, Status> {
-        let snapshot = self.query_orr_topology().await?;
-        Ok(Response::new(proto::ListTopologyLinksResponse {
-            links: snapshot.links.iter().map(topology_link_to_proto).collect(),
         }))
     }
 
@@ -5467,7 +5171,6 @@ mod tests {
     use rustbgpd_rib::PeerId;
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
     use bytes::Bytes;
@@ -5497,27 +5200,20 @@ mod tests {
         ListFlowSpecRoutes,
         ListReceivedFlowSpecRoutes,
         ListAdvertisedFlowSpecRoutes,
-        ListEvpnRoutes,
         ListReceivedEvpnRoutes,
         ListAdvertisedEvpnRoutes,
         ExplainEvpnRoute,
-        ListBgpLsRoutes,
-        ListVpnRoutes,
-        ListLabeledRoutes,
-        ListRtcRoutes,
         ListVpnRibRoutes,
         ListLabeledRibRoutes,
         ListRtcRibRoutes,
         ListBgpLsRibRoutes,
         ListBestEvpnRoutes,
-        ListTopologyNodes,
-        ListTopologyLinks,
         ListOrrTopologyNodes,
         ListOrrTopologyLinks,
         ListOrrStatus,
     }
 
-    const UNARY_RIB_READS: [UnaryRibRead; 28] = [
+    const UNARY_RIB_READS: [UnaryRibRead; 21] = [
         UnaryRibRead::ListReceivedRoutes,
         UnaryRibRead::ListBestRoutes,
         UnaryRibRead::ListAdvertisedRoutes,
@@ -5528,21 +5224,14 @@ mod tests {
         UnaryRibRead::ListFlowSpecRoutes,
         UnaryRibRead::ListReceivedFlowSpecRoutes,
         UnaryRibRead::ListAdvertisedFlowSpecRoutes,
-        UnaryRibRead::ListEvpnRoutes,
         UnaryRibRead::ListReceivedEvpnRoutes,
         UnaryRibRead::ListAdvertisedEvpnRoutes,
         UnaryRibRead::ExplainEvpnRoute,
-        UnaryRibRead::ListBgpLsRoutes,
-        UnaryRibRead::ListVpnRoutes,
-        UnaryRibRead::ListLabeledRoutes,
-        UnaryRibRead::ListRtcRoutes,
         UnaryRibRead::ListVpnRibRoutes,
         UnaryRibRead::ListLabeledRibRoutes,
         UnaryRibRead::ListRtcRibRoutes,
         UnaryRibRead::ListBgpLsRibRoutes,
         UnaryRibRead::ListBestEvpnRoutes,
-        UnaryRibRead::ListTopologyNodes,
-        UnaryRibRead::ListTopologyLinks,
         UnaryRibRead::ListOrrTopologyNodes,
         UnaryRibRead::ListOrrTopologyLinks,
         UnaryRibRead::ListOrrStatus,
@@ -5612,10 +5301,6 @@ mod tests {
                 }))
                 .await
                 .map(|_| ()),
-            UnaryRibRead::ListEvpnRoutes => svc
-                .list_evpn_routes(Request::new(proto::ListEvpnRequest::default()))
-                .await
-                .map(|_| ()),
             UnaryRibRead::ListReceivedEvpnRoutes => svc
                 .list_received_evpn_routes(Request::new(proto::ListPeerEvpnRoutesRequest {
                     neighbor_address: "192.0.2.1".into(),
@@ -5632,22 +5317,6 @@ mod tests {
                 .map(|_| ()),
             UnaryRibRead::ExplainEvpnRoute => svc
                 .explain_evpn_route(Request::new(evpn_explain_request()))
-                .await
-                .map(|_| ()),
-            UnaryRibRead::ListBgpLsRoutes => svc
-                .list_bgp_ls_routes(Request::new(proto::ListBgpLsRequest::default()))
-                .await
-                .map(|_| ()),
-            UnaryRibRead::ListVpnRoutes => svc
-                .list_vpn_routes(Request::new(proto::ListVpnRoutesRequest::default()))
-                .await
-                .map(|_| ()),
-            UnaryRibRead::ListLabeledRoutes => svc
-                .list_labeled_routes(Request::new(proto::ListLabeledRoutesRequest::default()))
-                .await
-                .map(|_| ()),
-            UnaryRibRead::ListRtcRoutes => svc
-                .list_rtc_routes(Request::new(proto::ListRtcRoutesRequest::default()))
                 .await
                 .map(|_| ()),
             UnaryRibRead::ListVpnRibRoutes => svc
@@ -5680,14 +5349,6 @@ mod tests {
                 .map(|_| ()),
             UnaryRibRead::ListBestEvpnRoutes => svc
                 .list_best_evpn_routes(Request::new(proto::ListBestEvpnRoutesRequest::default()))
-                .await
-                .map(|_| ()),
-            UnaryRibRead::ListTopologyNodes => svc
-                .list_topology_nodes(Request::new(proto::ListTopologyNodesRequest {}))
-                .await
-                .map(|_| ()),
-            UnaryRibRead::ListTopologyLinks => svc
-                .list_topology_links(Request::new(proto::ListTopologyLinksRequest {}))
                 .await
                 .map(|_| ()),
             UnaryRibRead::ListOrrTopologyNodes => svc
@@ -6766,13 +6427,8 @@ mod tests {
         let expected_key = route.key();
         let (tx, mut rx) = mpsc::channel(1);
         let actor = tokio::spawn(async move {
-            for index in 0..3 {
+            for index in 0..2 {
                 match rx.recv().await.unwrap() {
-                    RibUpdate::QueryEvpnRoutes { filter, reply } => {
-                        assert_eq!(index, 0);
-                        assert!(filter.as_ref().unwrap()(&route));
-                        reply.send(vec![route.clone()]).unwrap();
-                    }
                     RibUpdate::QueryEvpnRoutesPage {
                         scope,
                         filter,
@@ -6782,7 +6438,7 @@ mod tests {
                     } => {
                         assert_eq!(
                             scope,
-                            if index == 1 {
+                            if index == 0 {
                                 RouteQueryScope::Received { peer: Some(peer) }
                             } else {
                                 RouteQueryScope::Advertised { peer }
@@ -6808,16 +6464,6 @@ mod tests {
             }
         });
         let service = RibService::new(tx);
-        let listed = service
-            .list_evpn_routes(Request::new(proto::ListEvpnRequest {
-                route_type_filter: 6,
-                peer_filter: peer.to_string(),
-                rd_filter: "65000:100".into(),
-            }))
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(listed.routes, vec![expected.clone()]);
         for advertised in [false, true] {
             let request = Request::new(proto::ListPeerEvpnRoutesRequest {
                 neighbor_address: peer.to_string(),
@@ -7956,269 +7602,6 @@ mod tests {
             .collect()
     }
 
-    fn non_unicast_service(peer: IpAddr) -> RibService {
-        let routes = non_unicast_routes(peer);
-        let (tx, mut rx) = mpsc::channel(16);
-        tokio::spawn(async move {
-            while let Some(update) = rx.recv().await {
-                // Applies the pushed-down predicate exactly as the RIB actor
-                // does, so the filter assertions below exercise the real
-                // closures rather than a fake that ignores them.
-                match update {
-                    RibUpdate::QueryEvpnRoutes { filter, reply } => {
-                        let _ =
-                            reply.send(matching(std::slice::from_ref(&routes.0), filter.as_ref()));
-                    }
-                    RibUpdate::QueryBgpLsRoutes { filter, reply } => {
-                        let _ = reply.send(matching(&routes.1, filter.as_ref()));
-                    }
-                    RibUpdate::QueryVpnRoutes { filter, reply } => {
-                        let _ =
-                            reply.send(matching(std::slice::from_ref(&routes.2), filter.as_ref()));
-                    }
-                    RibUpdate::QueryLabeledRoutes { filter, reply } => {
-                        let _ =
-                            reply.send(matching(std::slice::from_ref(&routes.3), filter.as_ref()));
-                    }
-                    RibUpdate::QueryRtcRoutes { filter, reply } => {
-                        let _ =
-                            reply.send(matching(std::slice::from_ref(&routes.4), filter.as_ref()));
-                    }
-                    _ => panic!("unexpected RIB update"),
-                }
-            }
-        });
-        RibService::new(tx)
-    }
-
-    fn counting_non_unicast_service() -> (RibService, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)
-    {
-        let (tx, mut rx) = mpsc::channel(16);
-        let queries = Arc::new(AtomicUsize::new(0));
-        let actor_queries = Arc::clone(&queries);
-        let actor = tokio::spawn(async move {
-            while let Some(update) = rx.recv().await {
-                actor_queries.fetch_add(1, Ordering::Relaxed);
-                match update {
-                    RibUpdate::QueryEvpnRoutes { reply, .. } => {
-                        let _ = reply.send(Vec::new());
-                    }
-                    RibUpdate::QueryBgpLsRoutes { reply, .. } => {
-                        let _ = reply.send(Vec::new());
-                    }
-                    RibUpdate::QueryVpnRoutes { reply, .. } => {
-                        let _ = reply.send(Vec::new());
-                    }
-                    RibUpdate::QueryLabeledRoutes { reply, .. } => {
-                        let _ = reply.send(Vec::new());
-                    }
-                    RibUpdate::QueryRtcRoutes { reply, .. } => {
-                        let _ = reply.send(Vec::new());
-                    }
-                    _ => panic!("unexpected RIB update"),
-                }
-            }
-        });
-        (RibService::new(tx), queries, actor)
-    }
-
-    async fn assert_empty_non_unicast_filters_noop(svc: &RibService) {
-        assert_eq!(
-            svc.list_evpn_routes(Request::new(proto::ListEvpnRequest::default()))
-                .await
-                .unwrap()
-                .into_inner()
-                .routes
-                .len(),
-            1
-        );
-        assert_eq!(
-            svc.list_bgp_ls_routes(Request::new(proto::ListBgpLsRequest::default()))
-                .await
-                .unwrap()
-                .into_inner()
-                .routes
-                .len(),
-            2
-        );
-        assert_eq!(
-            svc.list_vpn_routes(Request::new(proto::ListVpnRoutesRequest::default()))
-                .await
-                .unwrap()
-                .into_inner()
-                .routes
-                .len(),
-            1
-        );
-        assert_eq!(
-            svc.list_labeled_routes(Request::new(proto::ListLabeledRoutesRequest::default()))
-                .await
-                .unwrap()
-                .into_inner()
-                .routes
-                .len(),
-            1
-        );
-        assert_eq!(
-            svc.list_rtc_routes(Request::new(proto::ListRtcRoutesRequest::default()))
-                .await
-                .unwrap()
-                .into_inner()
-                .routes
-                .len(),
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn non_unicast_peer_and_rd_filters_are_typed_and_empty_is_noop() {
-        let peer: IpAddr = "2001:db8::1".parse().unwrap();
-        let expanded_peer = "2001:0db8:0:0:0:0:0:1";
-        let svc = non_unicast_service(peer);
-
-        let evpn = svc
-            .list_evpn_routes(Request::new(proto::ListEvpnRequest {
-                route_type_filter: 3,
-                peer_filter: expanded_peer.to_string(),
-                rd_filter: "065000:000100".to_string(),
-            }))
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(evpn.routes.len(), 1);
-        let bgpls = svc
-            .list_bgp_ls_routes(Request::new(proto::ListBgpLsRequest {
-                afi_safi: proto::AddressFamily::BgpLs as i32,
-                peer_filter: expanded_peer.to_string(),
-                ..Default::default()
-            }))
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(bgpls.routes.len(), 1);
-        assert_eq!(
-            svc.list_bgp_ls_routes(Request::new(proto::ListBgpLsRequest {
-                afi_safi: proto::AddressFamily::BgpLsVpn as i32,
-                ..Default::default()
-            }))
-            .await
-            .unwrap()
-            .into_inner()
-            .routes
-            .len(),
-            1
-        );
-        let vpn = svc
-            .list_vpn_routes(Request::new(proto::ListVpnRoutesRequest {
-                peer_filter: expanded_peer.to_string(),
-                ..Default::default()
-            }))
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(vpn.routes.len(), 1);
-        let labeled = svc
-            .list_labeled_routes(Request::new(proto::ListLabeledRoutesRequest {
-                peer_filter: expanded_peer.to_string(),
-                ..Default::default()
-            }))
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(labeled.routes.len(), 1);
-        let rtc = svc
-            .list_rtc_routes(Request::new(proto::ListRtcRoutesRequest {
-                peer_filter: expanded_peer.to_string(),
-            }))
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(rtc.routes.len(), 1);
-
-        assert_empty_non_unicast_filters_noop(&svc).await;
-    }
-
-    #[tokio::test]
-    async fn invalid_non_unicast_filters_fail_before_rib_query() {
-        let (svc, queries, actor) = counting_non_unicast_service();
-
-        for status in [
-            svc.list_evpn_routes(Request::new(proto::ListEvpnRequest {
-                peer_filter: "not-an-ip".to_string(),
-                ..Default::default()
-            }))
-            .await
-            .unwrap_err(),
-            svc.list_bgp_ls_routes(Request::new(proto::ListBgpLsRequest {
-                peer_filter: "not-an-ip".to_string(),
-                ..Default::default()
-            }))
-            .await
-            .unwrap_err(),
-            svc.list_vpn_routes(Request::new(proto::ListVpnRoutesRequest {
-                peer_filter: "not-an-ip".to_string(),
-                ..Default::default()
-            }))
-            .await
-            .unwrap_err(),
-            svc.list_labeled_routes(Request::new(proto::ListLabeledRoutesRequest {
-                peer_filter: "not-an-ip".to_string(),
-                ..Default::default()
-            }))
-            .await
-            .unwrap_err(),
-            svc.list_rtc_routes(Request::new(proto::ListRtcRoutesRequest {
-                peer_filter: "not-an-ip".to_string(),
-            }))
-            .await
-            .unwrap_err(),
-        ] {
-            assert_eq!(status.code(), tonic::Code::InvalidArgument);
-            assert!(status.message().contains("peer_filter"));
-        }
-
-        for (status, field) in [
-            (
-                svc.list_evpn_routes(Request::new(proto::ListEvpnRequest {
-                    rd_filter: "not-an-rd".to_string(),
-                    ..Default::default()
-                }))
-                .await
-                .unwrap_err(),
-                "rd_filter",
-            ),
-            (
-                svc.list_evpn_routes(Request::new(proto::ListEvpnRequest {
-                    route_type_filter: 7,
-                    ..Default::default()
-                }))
-                .await
-                .unwrap_err(),
-                "route_type_filter",
-            ),
-            (
-                svc.list_bgp_ls_routes(Request::new(proto::ListBgpLsRequest {
-                    afi_safi: 99,
-                    ..Default::default()
-                }))
-                .await
-                .unwrap_err(),
-                "afi_safi",
-            ),
-        ] {
-            assert_eq!(status.code(), tonic::Code::InvalidArgument);
-            assert!(status.message().contains(field));
-        }
-
-        drop(svc);
-        actor.await.unwrap();
-        assert_eq!(
-            queries.load(Ordering::Relaxed),
-            0,
-            "invalid filters must not query the RIB actor"
-        );
-    }
-
     fn fib_table_proto(name: &str) -> proto::FibTableConfig {
         proto::FibTableConfig {
             name: name.to_string(),
@@ -8594,45 +7977,58 @@ mod tests {
         assert_eq!(entry.peer_address, "0.0.0.0");
     }
 
-    /// `ListTopologyNodes`/`ListTopologyLinks` round-trip: the service
-    /// queries the manager channel and maps the snapshot to proto entries.
+    /// `ListOrrTopologyNodes`/`ListOrrTopologyLinks` round-trip: the service
+    /// queries the manager channel and maps each page row to proto entries.
     #[tokio::test]
-    async fn list_topology_nodes_and_links_round_trip_snapshot() {
+    async fn list_orr_topology_nodes_and_links_map_page_rows() {
         let (tx, mut rx) = mpsc::channel(16);
         let svc = RibService::new(tx);
         tokio::spawn(async move {
             while let Some(update) = rx.recv().await {
-                let RibUpdate::QueryOrrTopology { reply } = update else {
-                    panic!("unexpected RIB update");
-                };
-                let _ = reply.send(OrrTopologySnapshot {
-                    nodes: vec![OrrNodeSnapshot {
-                        key_hex: "02aabb".to_string(),
-                        asn: Some(64512),
-                        bgp_ls_id: None,
-                        router_id_hex: "000000000001".to_string(),
-                        link_count: 2,
-                    }],
-                    links: vec![OrrLinkSnapshot {
-                        local_key_hex: "02aabb".to_string(),
-                        local_router_id_hex: "000000000001".to_string(),
-                        remote_key_hex: "02ccdd".to_string(),
-                        remote_router_id_hex: String::new(),
-                        cost: 10,
-                        addresses: vec!["10.0.8.1".to_string()],
-                        nlri: rustbgpd_wire::bgpls::BgpLsNlri {
-                            nlri_type: rustbgpd_wire::bgpls::BgpLsNlriType::Link,
-                            route_distinguisher: None,
-                            payload: bytes::Bytes::new(),
-                        },
-                    }],
-                    prefixes: vec![],
-                });
+                match update {
+                    RibUpdate::QueryOrrTopologyNodesPage { reply, .. } => {
+                        let _ = reply.send(Ok(rustbgpd_rib::RibRowsPage {
+                            routes: vec![OrrNodeSnapshot {
+                                key_hex: "02aabb".to_string(),
+                                asn: Some(64512),
+                                bgp_ls_id: None,
+                                router_id_hex: "000000000001".to_string(),
+                                link_count: 2,
+                            }],
+                            total: 1,
+                            has_more: false,
+                            version: rustbgpd_rib::RoutePageVersion::default(),
+                            peer_scope: rustbgpd_rib::PeerScope::default(),
+                        }));
+                    }
+                    RibUpdate::QueryOrrTopologyLinksPage { reply, .. } => {
+                        let _ = reply.send(Ok(rustbgpd_rib::RibRowsPage {
+                            routes: vec![OrrLinkSnapshot {
+                                local_key_hex: "02aabb".to_string(),
+                                local_router_id_hex: "000000000001".to_string(),
+                                remote_key_hex: "02ccdd".to_string(),
+                                remote_router_id_hex: String::new(),
+                                cost: 10,
+                                addresses: vec!["10.0.8.1".to_string()],
+                                nlri: rustbgpd_wire::bgpls::BgpLsNlri {
+                                    nlri_type: rustbgpd_wire::bgpls::BgpLsNlriType::Link,
+                                    route_distinguisher: None,
+                                    payload: bytes::Bytes::new(),
+                                },
+                            }],
+                            total: 1,
+                            has_more: false,
+                            version: rustbgpd_rib::RoutePageVersion::default(),
+                            peer_scope: rustbgpd_rib::PeerScope::default(),
+                        }));
+                    }
+                    _ => panic!("unexpected RIB update"),
+                }
             }
         });
 
         let nodes = svc
-            .list_topology_nodes(Request::new(proto::ListTopologyNodesRequest {}))
+            .list_orr_topology_nodes(Request::new(proto::ListOrrTopologyNodesRequest::default()))
             .await
             .expect("nodes query succeeds")
             .into_inner()
@@ -8645,7 +8041,7 @@ mod tests {
         assert_eq!(nodes[0].link_count, 2);
 
         let links = svc
-            .list_topology_links(Request::new(proto::ListTopologyLinksRequest {}))
+            .list_orr_topology_links(Request::new(proto::ListOrrTopologyLinksRequest::default()))
             .await
             .expect("links query succeeds")
             .into_inner()

@@ -176,18 +176,9 @@ async fn query_topology_reflects_adj_rib_in_across_multiple_peers() {
     .await
     .unwrap();
 
-    let snapshot = query_orr_topology(&tx).await;
-    assert_eq!(
-        snapshot.nodes.len(),
-        4,
-        "endpoints from both peers interned"
-    );
-    assert_eq!(
-        snapshot.links.len(),
-        2,
-        "disjoint links from both peers kept"
-    );
-    assert!(snapshot.prefixes.is_empty());
+    let (nodes, links) = query_orr_topology_counts(&tx).await;
+    assert_eq!(nodes, 4, "endpoints from both peers interned");
+    assert_eq!(links, 2, "disjoint links from both peers kept");
 
     drop(tx);
     handle.await.unwrap();
@@ -755,7 +746,7 @@ async fn send_initial_table_includes_bgpls_routes() {
 
 /// A peer going down must drop its BGP-LS routes from the Loc-RIB the same way
 /// unicast/FlowSpec/EVPN do — otherwise the entries strand until process
-/// restart and `QueryBgpLsRoutes`/`ListBgpLsRoutes` keep reporting a dead
+/// restart and `QueryBgpLsRoutesPage`/`ListBgpLsRibRoutes` keep reporting a dead
 /// peer's routes as live. Two peers advertise the same key so we can assert the
 /// Loc-RIB *falls back* to the surviving peer on the first teardown, then
 /// *empties* on the second.

@@ -261,7 +261,6 @@ mod tests {
             panic!("one topology node page expected, got {requests:?}");
         };
         assert_eq!(request.page_size, ROUTE_PAGE_SIZE);
-        assert!(server.state.last_list_topology_nodes.lock().await.is_none());
 
         // Table rendering: 0/empty descriptor fields render as `-`, long
         // keys are shortened.
@@ -281,8 +280,6 @@ mod tests {
                 link_count: 0,
             },
         ];
-        let response = crate::proto::ListTopologyNodesResponse { nodes: rows };
-        let rows = response.nodes;
         assert_eq!(
             serde_json::to_value(JsonTopologyNodes(&rows)).unwrap(),
             serde_json::json!([
@@ -312,7 +309,6 @@ mod tests {
             panic!("one topology link page expected, got {requests:?}");
         };
         assert_eq!(request.page_size, ROUTE_PAGE_SIZE);
-        assert!(server.state.last_list_topology_links.lock().await.is_none());
 
         // Endpoint label prefers the router-ID, falls back to the key.
         let row = TopologyLinkEntry {
@@ -323,8 +319,6 @@ mod tests {
             cost: 10,
             addresses: vec!["10.0.8.1".to_string(), "10.0.8.2".to_string()],
         };
-        let response = crate::proto::ListTopologyLinksResponse { links: vec![row] };
-        let row = response.links.into_iter().next().unwrap();
         assert_eq!(
             endpoint_label(&row.local_router_id, &row.local_key),
             "000000000001"

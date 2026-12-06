@@ -16,7 +16,7 @@ and multi-homing — see
 deployment and not this document.
 
 **Proven by:** [M29](../receipts.md#interop-labs--pr-gated-interopyml)
-(EVPN RR capability + `ListEvpnRoutes` vs FRR), M30 (Type 2 MAC
+(EVPN RR capability + `ListBestEvpnRoutes` vs FRR), M30 (Type 2 MAC
 reflection end-to-end between kernel VXLAN VTEPs), M31 (MAC mobility +
 sticky preservation), M32 (multi-homing Type 1 EAD / Type 4 ES
 reflection), M82 (VLAN-aware-bundle reflection with non-zero Ethernet

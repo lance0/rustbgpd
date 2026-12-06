@@ -221,13 +221,6 @@ class EvpnReflectorRoleTests(unittest.TestCase):
         self.check()
         checker.check_metrics(self.inventory, self.metric_source, self.emission_sources)
 
-    def test_deferred_unpaged_loc_rib_rpc_cannot_join_the_role(self):
-        inventory = copy.deepcopy(self.inventory)
-        self.evpn_entry(inventory)["methods"].append("ListEvpnRoutes")
-        self.rejected(
-            lambda: self.check(inventory),
-            "method ListEvpnRoutes takes ListEvpnRequest, not the profiled request",
-        )
 
     def test_promoted_field_change_fails(self):
         for old, new in (("string rd = 2;", ""), ("string mac = 5;", "bytes mac = 5;")):
@@ -429,6 +422,60 @@ class EvpnReflectorRoleTests(unittest.TestCase):
             with self.subTest(prefix=prefix):
                 text = checker.strip_cfg_test_items(prefix + self.HELPER)
                 self.check_with({"fixture.rs": text})
+
+
+class RetiredMethodTests(unittest.TestCase):
+    """Removed RPC names stay retired: protobuf cannot reserve them."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.inventory = checker.load_json(checker.INVENTORY_PATH)
+        cls.proto = checker.strip_proto_comments(
+            (checker.ROOT / "proto/rustbgpd.proto").read_text()
+        )
+
+    def rejected(self, action, expected):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            action()
+        self.assertIn(expected, stderr.getvalue())
+
+    def test_live_proto_reuses_no_retired_name(self):
+        checker.check_retired_methods(self.inventory, checker.parse_services(self.proto))
+
+    def test_every_removed_family_rpc_is_retired(self):
+        self.assertEqual(
+            self.inventory["grpc"]["retired_methods"],
+            [
+                "RibService.ListBgpLsRoutes",
+                "RibService.ListEvpnRoutes",
+                "RibService.ListLabeledRoutes",
+                "RibService.ListRtcRoutes",
+                "RibService.ListTopologyLinks",
+                "RibService.ListTopologyNodes",
+                "RibService.ListVpnRoutes",
+            ],
+        )
+
+    def test_readded_retired_name_fails(self):
+        anchor = "service RibService {\n"
+        self.assertIn(anchor, self.proto)
+        proto = self.proto.replace(
+            anchor,
+            anchor + "  rpc ListVpnRoutes(ListVpnRibRoutesRequest) returns (ListVpnRibRoutesResponse);\n",
+        )
+        self.rejected(
+            lambda: checker.check_retired_methods(self.inventory, checker.parse_services(proto)),
+            "retired gRPC method 'RibService.ListVpnRoutes' must not be reused",
+        )
+
+    def test_retired_list_must_stay_sorted(self):
+        inventory = copy.deepcopy(self.inventory)
+        inventory["grpc"]["retired_methods"].reverse()
+        self.rejected(
+            lambda: checker.check_retired_methods(inventory, {}),
+            "grpc.retired_methods must be sorted",
+        )
 
 
 class MetricFloorTests(unittest.TestCase):

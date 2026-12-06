@@ -169,7 +169,7 @@ shape itself does not raise the tier.
 | `SetNeighborPeerGroup` | `mutating` | Single-neighbor reassignment. |
 | `ClearNeighborPeerGroup` | `mutating` | Single-neighbor. |
 
-### RibService (31 RPCs)
+### RibService (24 RPCs)
 
 | RPC | Tier | Notes |
 |-----|------|-------|
@@ -186,21 +186,14 @@ shape itself does not raise the tier.
 | `ListFibTables` | `sensitive_read` | Configured FIB table set + runtime availability. |
 | `ListRouteEvents` | `sensitive_read` | Bounded route-event history. |
 | `ListFlowSpecRoutes` | `sensitive_read` | Selected, retained or committed FlowSpec rules. `UNSPECIFIED` selects global SAFI 133 only; explicit families 13/14 return RD/RT-bearing IPv4/IPv6 VPN rows outside v1. Discloses traffic-filter intent and export state, not remote installation. |
-| `ListEvpnRoutes` | `sensitive_read` | Deprecated whole-table selected EVPN view, outside v1; use `ListBestEvpnRoutes` for bounded best pages. |
 | `ListReceivedEvpnRoutes` | `sensitive_read` | Bounded accepted post-policy EVPN routes from one source neighbor. |
 | `ListAdvertisedEvpnRoutes` | `sensitive_read` | Bounded committed EVPN routes to one destination neighbor, retaining route source identity. |
 | `ExplainEvpnRoute` | `sensitive_read` | Exact EVPN candidate selection and export diagnostics, including policy gates and committed outbound topology. |
-| `ListBgpLsRoutes` | `sensitive_read` | Deprecated whole-table selected BGP-LS / BGP-LS VPN view, outside v1; use `ListBgpLsRibRoutes` with `view = BEST`. |
-| `ListVpnRoutes` | `sensitive_read` | Deprecated whole-table selected VPNv4/VPNv6 view, outside v1; use `ListVpnRibRoutes` with `view = BEST`. |
-| `ListLabeledRoutes` | `sensitive_read` | Deprecated whole-table selected labeled-unicast view, outside v1; use `ListLabeledRibRoutes` with `view = BEST`. |
-| `ListRtcRoutes` | `sensitive_read` | Deprecated whole-table selected RT-Constrain view, outside v1; use `ListRtcRibRoutes` with `view = BEST`. |
 | `ListVpnRibRoutes` | `sensitive_read` | Scoped RR-only L3VPN: bounded, filtered, live-walk best/received/advertised pages; exposes RD-scoped route topology. |
 | `ListLabeledRibRoutes` | `sensitive_read` | Scoped RR-only labeled-unicast: bounded, filtered, live-walk best/received/advertised pages; exposes label stacks and reachability. |
 | `ListRtcRibRoutes` | `sensitive_read` | Scoped RR-only RT-Constrain: bounded, filtered, live-walk best/received/advertised pages; exposes membership topology. |
 | `ListBgpLsRibRoutes` | `sensitive_read` | Scoped RR-only RFC 9552 BGP-LS / BGP-LS VPN: bounded, filtered, live-walk best/received/advertised pages; exposes controller-facing topology as opaque NLRI/TLV bytes. |
 | `ListBestEvpnRoutes` | `sensitive_read` | Scoped RR-only EVPN Types 1–5: bounded, filtered, live-walk selected best pages. All-types and Type 6 calls remain outside v1. |
-| `ListTopologyNodes` | `sensitive_read` | Deprecated whole-graph RFC 9107 ORR node view, outside v1; use `ListOrrTopologyNodes`. |
-| `ListTopologyLinks` | `sensitive_read` | Deprecated whole-graph RFC 9107 ORR link view, outside v1; use `ListOrrTopologyLinks`. |
 | `ListOrrTopologyNodes` | `sensitive_read` | Scoped RR-only RFC 9107 ORR topology nodes from the BGP-LS Adj-RIB-In union: bounded, live-walk pages; discloses IGP node identity (AS, router-IDs). |
 | `ListOrrTopologyLinks` | `sensitive_read` | Scoped RR-only RFC 9107 ORR topology links: bounded, live-walk pages; discloses IGP adjacencies, link addresses, and metrics (the SPF input). |
 | `ListOrrStatus` | `sensitive_read` | RFC 9107 ORR per-vantage status — discloses configured vantage IPs (IGP locations), their resolved topology nodes, and the peers bound to them. |
@@ -293,11 +286,11 @@ shape itself does not raise the tier.
 
 | Tier | Count | % |
 |------|------:|--:|
-| `read` | 1 | 0.7% |
-| `sensitive_read` | 84 | 60.4% |
-| `mutating` | 22 | 15.8% |
-| `operator_only` | 32 | 23.0% |
-| **Total** | **139** | **100%** |
+| `read` | 1 | 0.8% |
+| `sensitive_read` | 77 | 58.3% |
+| `mutating` | 22 | 16.7% |
+| `operator_only` | 32 | 24.2% |
+| **Total** | **132** | **100%** |
 
 (Counts include `SetGracefulShutdown` as one `NeighborService` RPC. The total
 includes the four `gnmi.gNMI` RPCs; the remainder are native `rustbgpd.v1`

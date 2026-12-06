@@ -24,7 +24,9 @@ use crate::route::{
 use crate::test_support::{
     make_flowspec_route, make_route, make_route_with_lp, make_v6_route, session_router_id, set_peer,
 };
-use crate::update::{EffectiveDistributionMode, RouteQueryScope, route_query_key};
+use crate::update::{
+    EffectiveDistributionMode, PageSource, RibRowsPage, RouteQueryScope, route_query_key,
+};
 
 /// Fill a live channel after the producer's capacity gate, at the existing
 /// encoder-snapshot seam before the commit reserves its channel slot.
@@ -847,56 +849,120 @@ async fn query_evpn_routes(tx: &mpsc::Sender<RibUpdate>) -> Vec<EvpnRibRoute> {
     reply_rx.await.unwrap()
 }
 
+type FamilyPageReply<T> = oneshot::Sender<Result<RibRowsPage<T>, RoutePageError>>;
+
+/// Every selected row of one family, walked through its bounded pages.
+async fn collect_best_family_rows<T, K>(
+    tx: &mpsc::Sender<RibUpdate>,
+    request: impl Fn(Option<K>, Option<RoutePageVersion>, FamilyPageReply<T>) -> RibUpdate,
+    key: impl Fn(&T) -> K,
+) -> Vec<T> {
+    let mut rows = Vec::new();
+    let mut after = None;
+    let mut expected_version = None;
+    loop {
+        let (reply, response) = oneshot::channel();
+        tx.send(request(after, expected_version, reply))
+            .await
+            .unwrap();
+        let page = response.await.unwrap().unwrap();
+        expected_version = Some(page.version);
+        after = page.routes.last().map(&key);
+        rows.extend(page.routes);
+        if !page.has_more {
+            return rows;
+        }
+    }
+}
+
 async fn query_bgpls_routes(tx: &mpsc::Sender<RibUpdate>) -> Vec<BgpLsRibRoute> {
-    let (reply_tx, reply_rx) = oneshot::channel();
-    tx.send(RibUpdate::QueryBgpLsRoutes {
-        filter: None,
-        reply: reply_tx,
+    collect_best_family_rows(
+        tx,
+        |after, expected_version, reply| RibUpdate::QueryBgpLsRoutesPage {
+            scope: RouteQueryScope::Best,
+            filter: None,
+            after,
+            expected_version,
+            page_size: ROUTE_QUERY_MAX_PAGE_SIZE,
+            reply,
+        },
+        family_pages::bgpls_query_key,
+    )
+    .await
+}
+
+/// The ORR topology's node and link counts, from one bounded page each.
+async fn query_orr_topology_counts(tx: &mpsc::Sender<RibUpdate>) -> (u64, u64) {
+    let (reply, nodes) = oneshot::channel();
+    tx.send(RibUpdate::QueryOrrTopologyNodesPage {
+        after: None,
+        expected_version: None,
+        page_size: 1,
+        reply,
     })
     .await
     .unwrap();
-    reply_rx.await.unwrap()
-}
-
-async fn query_orr_topology(tx: &mpsc::Sender<RibUpdate>) -> crate::orr::OrrTopologySnapshot {
-    let (reply_tx, reply_rx) = oneshot::channel();
-    tx.send(RibUpdate::QueryOrrTopology { reply: reply_tx })
-        .await
-        .unwrap();
-    reply_rx.await.unwrap()
+    let (reply, links) = oneshot::channel();
+    tx.send(RibUpdate::QueryOrrTopologyLinksPage {
+        after: None,
+        expected_version: None,
+        page_size: 1,
+        reply,
+    })
+    .await
+    .unwrap();
+    (
+        nodes.await.unwrap().unwrap().total,
+        links.await.unwrap().unwrap().total,
+    )
 }
 
 async fn query_vpn_routes(tx: &mpsc::Sender<RibUpdate>) -> Vec<VpnRibRoute> {
-    let (reply_tx, reply_rx) = oneshot::channel();
-    tx.send(RibUpdate::QueryVpnRoutes {
-        filter: None,
-        reply: reply_tx,
-    })
+    collect_best_family_rows(
+        tx,
+        |after, expected_version, reply| RibUpdate::QueryVpnRoutesPage {
+            scope: RouteQueryScope::Best,
+            filter: None,
+            after,
+            expected_version,
+            page_size: ROUTE_QUERY_MAX_PAGE_SIZE,
+            reply,
+        },
+        |r: &VpnRibRoute| (r.nlri.key(), PageSource::of(r.peer), r.path_id),
+    )
     .await
-    .unwrap();
-    reply_rx.await.unwrap()
 }
 
 async fn query_labeled_routes(tx: &mpsc::Sender<RibUpdate>) -> Vec<crate::route::LabeledRibRoute> {
-    let (reply_tx, reply_rx) = oneshot::channel();
-    tx.send(RibUpdate::QueryLabeledRoutes {
-        filter: None,
-        reply: reply_tx,
-    })
+    collect_best_family_rows(
+        tx,
+        |after, expected_version, reply| RibUpdate::QueryLabeledRoutesPage {
+            scope: RouteQueryScope::Best,
+            filter: None,
+            after,
+            expected_version,
+            page_size: ROUTE_QUERY_MAX_PAGE_SIZE,
+            reply,
+        },
+        |r: &crate::route::LabeledRibRoute| (r.nlri.prefix, PageSource::of(r.peer), r.path_id),
+    )
     .await
-    .unwrap();
-    reply_rx.await.unwrap()
 }
 
 async fn query_rtc_routes(tx: &mpsc::Sender<RibUpdate>) -> Vec<crate::route::RtcRibRoute> {
-    let (reply_tx, reply_rx) = oneshot::channel();
-    tx.send(RibUpdate::QueryRtcRoutes {
-        filter: None,
-        reply: reply_tx,
-    })
+    collect_best_family_rows(
+        tx,
+        |after, expected_version, reply| RibUpdate::QueryRtcRoutesPage {
+            scope: RouteQueryScope::Best,
+            filter: None,
+            after,
+            expected_version,
+            page_size: ROUTE_QUERY_MAX_PAGE_SIZE,
+            reply,
+        },
+        |r: &crate::route::RtcRibRoute| (r.nlri, PageSource::of(r.peer), r.path_id),
+    )
     .await
-    .unwrap();
-    reply_rx.await.unwrap()
 }
 
 async fn query_explain_advertised_route(

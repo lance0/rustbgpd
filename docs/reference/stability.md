@@ -30,7 +30,7 @@ In particular:
   best and received/advertised peer views, the peer-view CLI JSON page, and
   named metrics,
   within the [EVPN reflector boundary](v1-stable-contract.md#evpn-route-reflector-boundary).
-  The unpaged `ListEvpnRoutes` query and base `rbgp evpn` command, EVPN explain
+  The base `rbgp evpn` command, EVPN explain
   and events, Type 6 SMET relay, VTEP, IRB (including
   [interface-less IRB on bundle members](../how-to/evpn-vtep-setup.md#vlan-aware-bundle-members)),
   multi-homing, and every Linux dataplane behavior remain alpha.
@@ -41,8 +41,8 @@ In particular:
   `ListOrrTopologyLinks`. EVPN best uses `ListBestEvpnRoutes` with a Type 1–5
   filter. The older whole-table `ListVpnRoutes`, `ListLabeledRoutes`,
   `ListRtcRoutes`, `ListBgpLsRoutes`, `ListTopologyNodes`, `ListTopologyLinks`
-  and `ListEvpnRoutes` remain functional but are deprecated and outside v1;
-  use their bounded replacements for new integrations. The plain CLI listings
+  and `ListEvpnRoutes` have been removed; see the
+  [upgrade note](../how-to/deployment.md#bounded-family-reads). The plain CLI listings
   walk the bounded pages: their JSON arrays and rows are unchanged, in the
   pages' key order. These pages walk the live table, not a snapshot: a table
   change between pages never aborts the walk (see

@@ -836,6 +836,16 @@ def check_method_sets(inventory: dict, services: dict, definitions: dict[str, st
     return stable_paths
 
 
+def check_retired_methods(inventory: dict, services: dict) -> None:
+    """Protobuf cannot reserve RPC names, so a removed method's name stays retired here."""
+    retired = inventory["grpc"]["retired_methods"]
+    require_sorted_unique(retired, "grpc.retired_methods")
+    for surface in retired:
+        service, _, method = surface.partition(".")
+        if method in {row[0] for row in services.get(service, [])}:
+            fail(f"retired gRPC method {surface!r} must not be reused")
+
+
 def check_grpc(inventory: dict) -> None:
     proto_path = ROOT / inventory["grpc"]["proto"]
     try:
@@ -844,6 +854,7 @@ def check_grpc(inventory: dict) -> None:
         fail(f"cannot read {proto_path.relative_to(ROOT)}: {error}")
     services = parse_services(proto)
     definitions = parse_proto_definitions(proto)
+    check_retired_methods(inventory, services)
     stable_paths = check_method_sets(inventory, services, definitions)
     unstable_fields = inventory["grpc"]["explicitly_unstable_message_fields"]
     require_sorted_unique(unstable_fields, "grpc.explicitly_unstable_message_fields")

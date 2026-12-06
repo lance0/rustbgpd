@@ -23,7 +23,7 @@ fn rd_routes() -> [EvpnRibRoute; 2] {
 }
 
 #[tokio::test]
-async fn rd_output_round_trips_legacy_best_and_both_peer_filters() {
+async fn rd_output_round_trips_best_and_both_peer_filters() {
     let routes = rd_routes();
     let (tx, mut rx) = mpsc::channel(8);
     let service = RibService::new(tx);
@@ -31,9 +31,6 @@ async fn rd_output_round_trips_legacy_best_and_both_peer_filters() {
     let actor = tokio::spawn(async move {
         while let Some(update) = rx.recv().await {
             match update {
-                RibUpdate::QueryEvpnRoutes { filter, reply } => {
-                    reply.send(matching(&expected, filter.as_ref())).unwrap();
-                }
                 RibUpdate::QueryEvpnRoutesPage { filter, reply, .. } => {
                     let rows = matching(&expected, filter.as_ref());
                     reply
@@ -61,15 +58,6 @@ async fn rd_output_round_trips_legacy_best_and_both_peer_filters() {
         );
         let inputs = [row.rd.clone(), row.rd.to_ascii_uppercase()];
         for rd_filter in inputs {
-            let legacy = service
-                .list_evpn_routes(Request::new(proto::ListEvpnRequest {
-                    rd_filter: rd_filter.clone(),
-                    ..Default::default()
-                }))
-                .await
-                .unwrap()
-                .into_inner();
-            assert_eq!(legacy.routes, vec![row.clone()]);
             let best = service
                 .list_best_evpn_routes(Request::new(proto::ListBestEvpnRoutesRequest {
                     rd_filter: rd_filter.clone(),

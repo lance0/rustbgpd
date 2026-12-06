@@ -52,7 +52,7 @@ fn rtc_no_advertise_policy(next_hop: IpAddr, add: bool) -> rustbgpd_policy::Poli
 }
 
 /// Received RTC routes land in the typed Adj-RIB-In / Loc-RIB and are
-/// queryable through `QueryRtcRoutes`.
+/// queryable through `QueryRtcRoutesPage`.
 #[tokio::test]
 async fn rtc_routes_received_stored_and_queryable() {
     let (tx, rx) = mpsc::channel(64);

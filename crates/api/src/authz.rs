@@ -601,12 +601,6 @@ pub const METHODS: &[GrpcMethodAuthz] = &[
     ),
     method(
         "rustbgpd.v1.RibService",
-        "ListEvpnRoutes",
-        "/rustbgpd.v1.RibService/ListEvpnRoutes",
-        AuthTier::SensitiveRead,
-    ),
-    method(
-        "rustbgpd.v1.RibService",
         "ListReceivedEvpnRoutes",
         "/rustbgpd.v1.RibService/ListReceivedEvpnRoutes",
         AuthTier::SensitiveRead,
@@ -621,30 +615,6 @@ pub const METHODS: &[GrpcMethodAuthz] = &[
         "rustbgpd.v1.RibService",
         "ExplainEvpnRoute",
         "/rustbgpd.v1.RibService/ExplainEvpnRoute",
-        AuthTier::SensitiveRead,
-    ),
-    method(
-        "rustbgpd.v1.RibService",
-        "ListBgpLsRoutes",
-        "/rustbgpd.v1.RibService/ListBgpLsRoutes",
-        AuthTier::SensitiveRead,
-    ),
-    method(
-        "rustbgpd.v1.RibService",
-        "ListVpnRoutes",
-        "/rustbgpd.v1.RibService/ListVpnRoutes",
-        AuthTier::SensitiveRead,
-    ),
-    method(
-        "rustbgpd.v1.RibService",
-        "ListLabeledRoutes",
-        "/rustbgpd.v1.RibService/ListLabeledRoutes",
-        AuthTier::SensitiveRead,
-    ),
-    method(
-        "rustbgpd.v1.RibService",
-        "ListRtcRoutes",
-        "/rustbgpd.v1.RibService/ListRtcRoutes",
         AuthTier::SensitiveRead,
     ),
     method(
@@ -675,18 +645,6 @@ pub const METHODS: &[GrpcMethodAuthz] = &[
         "rustbgpd.v1.RibService",
         "ListBestEvpnRoutes",
         "/rustbgpd.v1.RibService/ListBestEvpnRoutes",
-        AuthTier::SensitiveRead,
-    ),
-    method(
-        "rustbgpd.v1.RibService",
-        "ListTopologyNodes",
-        "/rustbgpd.v1.RibService/ListTopologyNodes",
-        AuthTier::SensitiveRead,
-    ),
-    method(
-        "rustbgpd.v1.RibService",
-        "ListTopologyLinks",
-        "/rustbgpd.v1.RibService/ListTopologyLinks",
         AuthTier::SensitiveRead,
     ),
     method(
@@ -1010,8 +968,8 @@ mod tests {
         include_str!("../../../proto/github.com/openconfig/gnmi/proto/gnmi/gnmi.proto");
     const INVENTORY_JSON: &str = include_str!("../../../docs/reference/grpc-method-inventory.json");
     const INVENTORY_MD: &str = include_str!("../../../docs/reference/grpc-method-inventory.md");
-    const READ_TOTAL: &str = "| `read` | 1 | 0.7% |";
-    const SENSITIVE_TOTAL: &str = "| `sensitive_read` | 84 | 60.4% |";
+    const READ_TOTAL: &str = "| `read` | 1 | 0.8% |";
+    const SENSITIVE_TOTAL: &str = "| `sensitive_read` | 77 | 58.3% |";
     const AUTHZ_SOURCE_PATH: &str = "crates/api/src/authz.rs";
     const PRIMARY_PROTO_PATH: &str = "proto/rustbgpd.proto";
     const ADDITIONAL_PROTO_PATHS: &[&str] =
@@ -1251,7 +1209,7 @@ mod tests {
             .collect::<BTreeSet<_>>();
 
         assert_eq!(matrix_methods, proto_methods);
-        assert_eq!(METHODS.len(), 139);
+        assert_eq!(METHODS.len(), 132);
     }
 
     #[test]
@@ -1292,7 +1250,7 @@ mod tests {
     #[test]
     fn method_matrix_tier_counts_match_inventory() {
         assert_eq!(method_count_by_tier(AuthTier::Read), 1);
-        assert_eq!(method_count_by_tier(AuthTier::SensitiveRead), 84);
+        assert_eq!(method_count_by_tier(AuthTier::SensitiveRead), 77);
         assert_eq!(method_count_by_tier(AuthTier::Mutating), 22);
         assert_eq!(method_count_by_tier(AuthTier::OperatorOnly), 32);
     }
@@ -1513,7 +1471,7 @@ mod tests {
 
     #[test]
     fn markdown_totals_rejects_stale_percentage() {
-        let stale = INVENTORY_MD.replace(SENSITIVE_TOTAL, "| `sensitive_read` | 84 | 57.0% |");
+        let stale = INVENTORY_MD.replace(SENSITIVE_TOTAL, "| `sensitive_read` | 77 | 57.0% |");
         assert_eq!(
             verify_markdown_totals(&stale, &fixture_totals(), METHODS.len()),
             Err("percentage mismatch")
@@ -1605,27 +1563,27 @@ mod tests {
             Some(AuthTier::SensitiveRead)
         );
         assert_eq!(
-            method_authz("/rustbgpd.v1.RibService/ListBgpLsRoutes").map(|m| m.tier),
+            method_authz("/rustbgpd.v1.RibService/ListBgpLsRibRoutes").map(|m| m.tier),
             Some(AuthTier::SensitiveRead)
         );
         assert_eq!(
-            method_authz("/rustbgpd.v1.RibService/ListVpnRoutes").map(|m| m.tier),
+            method_authz("/rustbgpd.v1.RibService/ListVpnRibRoutes").map(|m| m.tier),
             Some(AuthTier::SensitiveRead)
         );
         assert_eq!(
-            method_authz("/rustbgpd.v1.RibService/ListLabeledRoutes").map(|m| m.tier),
+            method_authz("/rustbgpd.v1.RibService/ListLabeledRibRoutes").map(|m| m.tier),
             Some(AuthTier::SensitiveRead)
         );
         assert_eq!(
-            method_authz("/rustbgpd.v1.RibService/ListRtcRoutes").map(|m| m.tier),
+            method_authz("/rustbgpd.v1.RibService/ListRtcRibRoutes").map(|m| m.tier),
             Some(AuthTier::SensitiveRead)
         );
         assert_eq!(
-            method_authz("/rustbgpd.v1.RibService/ListTopologyNodes").map(|m| m.tier),
+            method_authz("/rustbgpd.v1.RibService/ListOrrTopologyNodes").map(|m| m.tier),
             Some(AuthTier::SensitiveRead)
         );
         assert_eq!(
-            method_authz("/rustbgpd.v1.RibService/ListTopologyLinks").map(|m| m.tier),
+            method_authz("/rustbgpd.v1.RibService/ListOrrTopologyLinks").map(|m| m.tier),
             Some(AuthTier::SensitiveRead)
         );
         assert_eq!(

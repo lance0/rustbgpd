@@ -391,7 +391,6 @@ records.
 | [`tcp-unsent-threshold-128k-screen-2026-10.md`](tcp-unsent-threshold-128k-screen-2026-10.md) | 2026-10-06 | Same shape with six legs, three unset and three at a 131,072-byte threshold; baselines not pooled with the 64 KiB screen | NO-GO under the unchanged +2% gate: completion p50 median +4.378% while the observed cgroup peak median fell 338.922 MiB; container sizing should use whole-cgroup reload peaks | Fleet acceptance, statistical significance, another workload, or a production setting or default change |
 | [`unicast-prefix-announcer-index-2026-08.md`][unicast-prefix-announcer-index-2026-08.md] | 2026-08 | Three admitted campaigns and six pairs per rung | Announcer-index compaction passed the bounded no-regression gate | Universal throughput speedup |
 | [`v0.61.0-final-performance-2026-07.md`][v0.61.0-final-performance-2026-07.md] | 2026-07 | Three 1,000-client, 400k-route daemon runs plus Criterion rows | Absolute v0.61.0 release-candidate baseline | An A/B optimization or CPU-delta claim |
-| [`vpn-rib-query-occupancy-method.md`][vpn-rib-query-occupancy-method.md] | Unstated | Existing `ListVpnRoutes` path with a 48-cell campaign method | The required campaign and verifier protocol | A committed result or API redesign |
 | [`wire-codec-allocation-2026-07.md`][wire-codec-allocation-2026-07.md] | July 2026 | Rich 11-attribute encode and six-attribute UPDATE validation fixtures | Measured fixture improvements of 28.34% and 90.57% | Framing, policy, RIB, fanout, sockets, or convergence |
 
 [actor-ceiling-1m-2026-07.md]: actor-ceiling-1m-2026-07.md
@@ -460,7 +459,6 @@ records.
 [shared-source-ordering-2026-07.md]: shared-source-ordering-2026-07.md
 [unicast-prefix-announcer-index-2026-08.md]: unicast-prefix-announcer-index-2026-08.md
 [v0.61.0-final-performance-2026-07.md]: v0.61.0-final-performance-2026-07.md
-[vpn-rib-query-occupancy-method.md]: vpn-rib-query-occupancy-method.md
 [wire-codec-allocation-2026-07.md]: wire-codec-allocation-2026-07.md
 
 ## Supporting records
@@ -603,12 +601,11 @@ Supporting artifacts often rely on their parent receipt for context; this
 index deliberately leaves their own missing metadata as `Unstated` instead of
 copying it down.
 
-Among primary records, every file states a workload or shape. Three do not
+Among primary records, every file states a workload or shape. Two do not
 state a date:
 
 - [`grouped-private-adj-rib-out-late-join-2026-07.md`][grouped-private-adj-rib-out-late-join-2026-07.md]
 - [`policy-attribution-criterion-2026-07.md`][policy-attribution-criterion-2026-07.md]
-- [`vpn-rib-query-occupancy-method.md`][vpn-rib-query-occupancy-method.md]
 
 Every primary record states a claim and claim boundary. In the supporting
 table, a file that does not state its own date, an independent claim, or an

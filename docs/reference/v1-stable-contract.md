@@ -308,18 +308,21 @@ Group-owned advertised views may return `FAILED_PRECONDITION` until resync
 completes. The [API reference](api.md#bounded-vpn-labeled-rtc-bgp-ls-and-evpn-best-pages)
 defines the typed family selectors, filters and continuation behavior.
 
-Before the v1 freeze, the inventory replaces the unbounded `ListVpnRoutes`,
-`ListLabeledRoutes`, `ListRtcRoutes` and `ListBgpLsRoutes` calls with those
-bounded methods, and the whole-graph `ListTopologyNodes` and
-`ListTopologyLinks` with the bounded `ListOrrTopologyNodes` and
-`ListOrrTopologyLinks`. The older calls are deprecated and outside v1, as is
-`ListEvpnRoutes`; `ListBestEvpnRoutes` is its bounded replacement. Every older
-method retains its signature and behavior. This change removes no RPC and sets
-no removal schedule. Existing plain CLI listings retain their JSON arrays and
-build them by walking every bounded page: `rbgp rib bgpls`, `rbgp rib vpn`,
+These bounded methods replaced the unbounded `ListVpnRoutes`,
+`ListLabeledRoutes`, `ListRtcRoutes` and `ListBgpLsRoutes` calls, the
+whole-graph `ListTopologyNodes` and `ListTopologyLinks` (replaced by
+`ListOrrTopologyNodes` and `ListOrrTopologyLinks`) and `ListEvpnRoutes`
+(replaced by `ListBestEvpnRoutes`). Those seven methods were deprecated outside
+v1 with a note that none would be removed; that note is withdrawn, and the
+seven are removed before the v1 freeze. They had been deprecated for four minor
+releases but not 90 days; the removal waives the 90-day half of that notice
+under the pre-1.0 rule in [Deprecation floors](#deprecation-floors). The
+inventory's `grpc.retired_methods` lists them, and the inventory checker
+refuses any service that defines one of those names again. Existing plain CLI
+listings retain their JSON arrays and build them by walking every bounded page: `rbgp rib bgpls`, `rbgp rib vpn`,
 `rbgp rib labeled`, `rbgp rib rtc`, base `rbgp evpn`, `rbgp topology nodes`
 and `rbgp topology links`. Their rows follow the pages' key order, and no CLI
-command calls a deprecated whole-table method. Promoting the RPCs
+command calls a whole-table method. Promoting the RPCs
 does not promote additional CLI dimensions.
 
 ### EVPN route-reflector boundary
@@ -341,10 +344,8 @@ behavior.
 | Metrics | Names, types and label sets of the nine series in the inventory's `metrics.scoped_rr_only_series`, including `family="l2vpn_evpn"` on `bgp_rib_prefixes`, `bgp_rib_loc_prefixes`, `bgp_rib_adj_out_prefixes` and `bgp_route_refresh_stale_entries`. | The EVPN table gauges count the whole table, including any Type 6 routes. `bgp_gr_stale_routes` sums the routes a peer currently holds GR- or LLGR-stale across all families; it falls as routes are re-advertised, withdrawn or swept, and no per-route EVPN stale query exists. VTEP `evpn_*` series stay alpha. |
 
 `RibService.ListBestEvpnRoutes` supplies the bounded selected Loc-RIB view.
-The deprecated `RibService.ListEvpnRoutes` is not paginated: it scans the
-EVPN table and clones every matching row, and a route-type filter bounds
-neither. Base `rbgp evpn` prints the whole best table by walking every
-`ListBestEvpnRoutes` page. Both remain outside v1.
+Base `rbgp evpn` prints the whole best table by walking every
+`ListBestEvpnRoutes` page and remains outside v1.
 `RibService.ExplainEvpnRoute` references a Type 6 selector and an optional
 SRv6 Argument companion, and EVPN events (`EventService.ListEvpnEvents` and
 the `BgpEvent.evpn` payload) remain alpha.

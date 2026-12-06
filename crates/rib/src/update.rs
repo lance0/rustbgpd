@@ -4631,34 +4631,6 @@ pub enum RibUpdate {
         /// Response channel.
         reply: oneshot::Sender<EvpnDataplaneRoutesResponse>,
     },
-    /// Query BGP-LS routes from the Loc-RIB (RFC 9552).
-    QueryBgpLsRoutes {
-        /// Row filter evaluated inside the RIB task; `None` copies every row.
-        filter: Option<RibRowFilter<BgpLsRibRoute>>,
-        /// Response channel.
-        reply: oneshot::Sender<Vec<BgpLsRibRoute>>,
-    },
-    /// Query VPNv4/VPNv6 routes from the Loc-RIB (RFC 4364 / RFC 4659).
-    QueryVpnRoutes {
-        /// Row filter evaluated inside the RIB task; `None` copies every row.
-        filter: Option<RibRowFilter<VpnRibRoute>>,
-        /// Response channel.
-        reply: oneshot::Sender<Vec<VpnRibRoute>>,
-    },
-    /// Query IPv4/IPv6 labeled-unicast routes from the Loc-RIB (RFC 8277).
-    QueryLabeledRoutes {
-        /// Row filter evaluated inside the RIB task; `None` copies every row.
-        filter: Option<RibRowFilter<LabeledRibRoute>>,
-        /// Response channel.
-        reply: oneshot::Sender<Vec<LabeledRibRoute>>,
-    },
-    /// Query RT-Constrain routes from the Loc-RIB (RFC 4684).
-    QueryRtcRoutes {
-        /// Row filter evaluated inside the RIB task; `None` copies every row.
-        filter: Option<RibRowFilter<RtcRibRoute>>,
-        /// Response channel.
-        reply: oneshot::Sender<Vec<RtcRibRoute>>,
-    },
     /// Query one bounded, live-walk Vpn table page.
     QueryVpnRoutesPage {
         /// Accepted input, selected best, or local export table.
@@ -4718,13 +4690,6 @@ pub enum RibUpdate {
         page_size: usize,
         /// Dropped receivers skip queued work.
         reply: oneshot::Sender<Result<RibRowsPage<RtcRibRoute>, RoutePageError>>,
-    },
-    /// Query a snapshot of the RFC 9107 ORR topology graph, built on
-    /// demand from every peer's BGP-LS Adj-RIB-In (NOT the Loc-RIB —
-    /// the SPF wants the union view across peers).
-    QueryOrrTopology {
-        /// Response channel.
-        reply: oneshot::Sender<crate::orr::OrrTopologySnapshot>,
     },
     /// Query one bounded, live-walk page of ORR topology nodes,
     /// ordered by canonical node key.
@@ -5184,15 +5149,10 @@ impl RibUpdate {
             | Self::QueryEvpnEsSnapshot { .. }
             | Self::QueryEvpnRoutesPage { .. }
             | Self::QueryEvpnDataplaneRoutes { .. }
-            | Self::QueryBgpLsRoutes { .. }
-            | Self::QueryVpnRoutes { .. }
-            | Self::QueryLabeledRoutes { .. }
-            | Self::QueryRtcRoutes { .. }
             | Self::QueryVpnRoutesPage { .. }
             | Self::QueryLabeledRoutesPage { .. }
             | Self::QueryBgpLsRoutesPage { .. }
             | Self::QueryRtcRoutesPage { .. }
-            | Self::QueryOrrTopology { .. }
             | Self::QueryOrrTopologyNodesPage { .. }
             | Self::QueryOrrTopologyLinksPage { .. }
             | Self::QueryOrrStatus { .. }

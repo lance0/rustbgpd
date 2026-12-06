@@ -193,16 +193,6 @@ pub(crate) fn require_current_scope<'a>(
     }
 }
 
-/// [`parse_neighbor`] resolved to the neighbor's RIB identity.
-pub(crate) fn parse_neighbor_rib_peer(
-    field: &str,
-    value: &str,
-    roster: Option<&ImportRosterReader>,
-) -> Result<Option<rustbgpd_rib::PeerId>, Status> {
-    Ok(parse_neighbor(field, value, "", roster)?
-        .map(|key| rib_peer(roster, key.address, key.interface.as_deref())))
-}
-
 /// [`parse_neighbor`] for a required selector.
 pub(crate) fn require_neighbor(
     field: &str,

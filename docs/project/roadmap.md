@@ -47,7 +47,7 @@ those.
 | BGP Roles + Only-to-Customer (9234) | Shipped | Static eBGP, IPv4/IPv6 unicast (ADR-0071, M55) |
 | BGP unnumbered / IPv6 link-local peering | Shipped | Static interface-bound link-local (ADR-0069, M53) |
 | Confederation (5065) | Rejected | See "Researched and rejected" under Next — no demand signal; revival requires a new recorded decision |
-| EVPN-VXLAN: Route Reflector (types 1–5) | Shipped, scoped RR-only v1 | `route-reflector-evpn` [boundary](../reference/v1-stable-contract.md#evpn-route-reflector-boundary): type-filtered received/advertised peer views, their CLI JSON page and named metrics; GR/LLGR receipt M122; the unpaged `ListEvpnRoutes` / base `rbgp evpn` view stays alpha |
+| EVPN-VXLAN: Route Reflector (types 1–5) | Shipped, scoped RR-only v1 | `route-reflector-evpn` [boundary](../reference/v1-stable-contract.md#evpn-route-reflector-boundary): type-filtered received/advertised peer views, their CLI JSON page and named metrics; GR/LLGR receipt M122; the base `rbgp evpn` view stays alpha |
 | EVPN-VXLAN: Type 6 SMET relay | Shipped, alpha | Relay-only; [M113 raw-peer/TShark proof](../artifacts/interop/m113-smet-20261001T180815Z/README.md), vendor interoperability unproven |
 | EVPN-VXLAN: single-homed VTEP (Type-2 / Type-3 IMET origination, FDB program) | Partial (alpha) | Linux/VXLAN only |
 | EVPN-VXLAN: multi-homing (ESI, Type-1/4, DF election, BUM suppression, aliasing ECMP) | Partial (alpha) | Production-default enforcement with opt-out |

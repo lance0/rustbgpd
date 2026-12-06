@@ -10,7 +10,8 @@ use crate::PeerId;
 use crate::test_support::peer_v4;
 use crate::update::RibRowFilter;
 
-/// Two peers' rows in every non-unicast family, in the Loc-RIB.
+/// Two peers' rows in the EVPN and `FlowSpec` Loc-RIBs, the families that
+/// keep whole-table internal queries.
 fn manager_with_two_peers_per_family() -> (RibManager, PeerId, PeerId) {
     let (_tx, rx) = mpsc::channel(8);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
@@ -23,22 +24,6 @@ fn manager_with_two_peers_per_family() -> (RibManager, PeerId, PeerId) {
         manager
             .loc_rib
             .recompute_evpn(evpn.key(), std::iter::once(&evpn));
-        let bgpls = make_bgpls_route(peer, 0x40 + octet, 100);
-        manager
-            .loc_rib
-            .recompute_bgpls(bgpls.key(), std::iter::once(&bgpls));
-        let vpn = make_vpn_rib_route(peer, 40 + octet, 1040, 100);
-        manager
-            .loc_rib
-            .recompute_vpn(vpn.nlri.key(), std::iter::once(&vpn));
-        let labeled = make_labeled_rib_route(peer, 50 + octet, 1050, 100);
-        manager
-            .loc_rib
-            .recompute_labeled(labeled.nlri.prefix, std::iter::once(&labeled));
-        let rtc = make_rtc_rib_route(peer, 60 + u16::from(octet), 100);
-        manager
-            .loc_rib
-            .recompute_rtc(rtc.key(), std::iter::once(&rtc));
     }
 
     // FlowSpec selection is keyed by rule, not by peer, so two peers on one
@@ -74,48 +59,6 @@ fn filters_are_applied_inside_the_actor() {
     });
     let rows = rx.try_recv().expect("actor replies synchronously");
     assert_eq!(rows.len(), 1, "EVPN filter must run inside the actor");
-    assert_eq!(rows[0].peer, kept);
-
-    let (reply, mut rx) = oneshot::channel();
-    manager.handle_update(RibUpdate::QueryBgpLsRoutes {
-        filter: Some(by_peer(kept, |row: &BgpLsRibRoute| row.peer)),
-        reply,
-    });
-    let rows = rx.try_recv().expect("actor replies synchronously");
-    assert_eq!(rows.len(), 1, "BGP-LS filter must run inside the actor");
-    assert_eq!(rows[0].peer, kept);
-
-    let (reply, mut rx) = oneshot::channel();
-    manager.handle_update(RibUpdate::QueryVpnRoutes {
-        filter: Some(by_peer(kept, |row: &VpnRibRoute| row.peer)),
-        reply,
-    });
-    let rows = rx.try_recv().expect("actor replies synchronously");
-    assert_eq!(rows.len(), 1, "VPN filter must run inside the actor");
-    assert_eq!(rows[0].peer, kept);
-
-    let (reply, mut rx) = oneshot::channel();
-    manager.handle_update(RibUpdate::QueryLabeledRoutes {
-        filter: Some(by_peer(kept, |row: &crate::route::LabeledRibRoute| {
-            row.peer
-        })),
-        reply,
-    });
-    let rows = rx.try_recv().expect("actor replies synchronously");
-    assert_eq!(rows.len(), 1, "labeled filter must run inside the actor");
-    assert_eq!(rows[0].peer, kept);
-
-    let (reply, mut rx) = oneshot::channel();
-    manager.handle_update(RibUpdate::QueryRtcRoutes {
-        filter: Some(by_peer(kept, |row: &crate::route::RtcRibRoute| row.peer)),
-        reply,
-    });
-    let rows = rx.try_recv().expect("actor replies synchronously");
-    assert_eq!(
-        rows.len(),
-        1,
-        "RT-Constrain filter must run inside the actor"
-    );
     assert_eq!(rows[0].peer, kept);
 
     let (reply, mut rx) = oneshot::channel();
@@ -174,18 +117,4 @@ fn canceled_listing_skips_the_scan() {
         0,
         "a dropped receiver must skip the scan entirely"
     );
-}
-
-#[test]
-fn canceled_vpn_listing_skips_materialization() {
-    let (mut manager, _kept, _dropped) = manager_with_two_peers_per_family();
-    let (reply, receiver) = oneshot::channel();
-    drop(receiver);
-
-    manager.handle_update(RibUpdate::QueryVpnRoutes {
-        filter: Some(Box::new(|_: &VpnRibRoute| {
-            panic!("canceled VPN query invoked its filter")
-        })),
-        reply,
-    });
 }

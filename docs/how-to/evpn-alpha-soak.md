@@ -131,13 +131,13 @@ as last recorded here; current EVPN status is in the pages linked above.
   Type 2 `(VNI, MAC)` entries out of `DataplaneIntent.remote_macs`, so
   Linux FDB / NHG reconciliation stops programming forwarding state for
   a quarantined remote MAC while Loc-RIB, RR reflection, and
-  `ListEvpnRoutes` remain visible.
+  `ListBestEvpnRoutes` remain visible.
 - [x] **Duplicate-MAC remote route-processing suppression.** During an
   active `suppress_local` quarantine, EVPN Type 2 MAC-only and MAC+IP
   best-path changes still refresh the originator's remote contender
   caches, but no longer drive `on_remote_changed` /
   `on_remote_ip_changed` route-processing callbacks. This preserves
-  Loc-RIB, RR reflection, and `ListEvpnRoutes` visibility while keeping
+  Loc-RIB, RR reflection, and `ListBestEvpnRoutes` visibility while keeping
   local Type 2 originations suppressed until timed recovery.
 - [x] **Duplicate-MAC loop-protection completion (#139).** Remote-route
   processing suppression, receive-side intent filtering, and the manual
@@ -313,7 +313,7 @@ landing, tracked here for visibility)
      routes when building the local DF-election candidate set:
      remote Type 4 routes with a missing or mismatched ES-Import RT
      are ignored for local DF election, while `QueryEvpnRoutes`,
-     `ListEvpnRoutes`, and RR reflection still expose the complete
+     `ListBestEvpnRoutes`, and RR reflection still expose the complete
      EVPN Loc-RIB for observability.
 - [x] **Gate 9 — symmetric Interface-less IRB end-to-end (v0.18.0).**
   Per-VRF IP routes via Type 5, MAC-VRF + IP-VRF separation,

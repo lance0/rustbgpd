@@ -99,8 +99,8 @@ pub use manager::{authoritative_reload_build_pages, source_retirement_policy_def
 #[cfg(feature = "bench-internals")]
 pub use orf::bench_orf_filter;
 pub use orr::{
-    NodeDescriptors, NodeIx, OrrLink, OrrLinkSnapshot, OrrNodeSnapshot, OrrPrefixSnapshot,
-    OrrState, OrrStatusSnapshot, OrrTopology, OrrTopologySnapshot, OrrVantageStatus, SpfResult,
+    NodeDescriptors, NodeIx, OrrLink, OrrLinkSnapshot, OrrNodeSnapshot, OrrState,
+    OrrStatusSnapshot, OrrTopology, OrrVantageStatus, SpfResult,
 };
 pub use outbound_credit::{OperationLatch, OutboundCharge, OutboundCredit};
 pub use peer_id::{PeerEndpoint, PeerId, PeerScope};

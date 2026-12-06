@@ -11,12 +11,6 @@ categories.workspace = true
 description = "gRPC API server — tonic bindings for the rustbgpd management and diagnostic services"
 readme = "README.md"
 
-[features]
-# Exposes RIB benchmark-only internals to the VPN query benchmarks. Normal API
-# and daemon builds do not compile that surface.
-bench-internals = ["rustbgpd-rib/bench-internals"]
-vpn-query-allocation = []
-
 [dependencies]
 rustbgpd-wire.workspace = true
 rustbgpd-fsm.workspace = true
@@ -64,13 +58,3 @@ tikv-jemallocator.workspace = true
 [[bench]]
 name = "import_roster"
 harness = false
-
-[[bench]]
-name = "vpn_query_timing"
-harness = false
-required-features = ["bench-internals"]
-
-[[bench]]
-name = "vpn_query_allocation"
-harness = false
-required-features = ["bench-internals", "vpn-query-allocation"]
