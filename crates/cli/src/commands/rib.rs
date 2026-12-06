@@ -244,10 +244,11 @@ struct RouteListing {
 
 /// Fetch a route listing.
 ///
-/// Without `limit`, the CLI follows every continuation and preserves the
-/// daemon's fail-closed mutation fence. A bounded query deliberately issues
-/// exactly one RPC: the server caps the requested page at 1000, so the result
-/// can be useful on a churning full table without presenting a torn snapshot.
+/// Without `limit`, the CLI follows every continuation: human output walks
+/// the live table, while JSON output keeps the daemon's fail-closed mutation
+/// fence. A bounded query deliberately issues exactly one RPC: the server caps
+/// the requested page at 1000, so the result can be useful on a churning full
+/// table without presenting a torn snapshot.
 async fn fetch_route_listing(
     client: &mut RibClient,
     rpc: &RouteListRpc,
@@ -288,12 +289,25 @@ fn interactive_request(request: ListRoutesRequest, json: bool) -> ListRoutesRequ
     }
 }
 
-/// A fenced walk's `ABORTED` names the cause and the way out.
+/// A fenced walk's `ABORTED`, and a page token from another output mode or
+/// filter set, name the cause and the way out in CLI terms.
 fn route_walk_error(status: tonic::Status) -> CliError {
     if status.code() == tonic::Code::Aborted {
         return CliError::Rpc(
             "aborted: the route table changed during the walk; rerun with --limit or a \
              narrower filter, without --page-token"
+                .to_string(),
+        );
+    }
+    if status.code() == tonic::Code::InvalidArgument
+        && status
+            .message()
+            .contains("page_token belongs to different route filters")
+    {
+        return CliError::Rpc(
+            "invalid argument: this page token came from a different output mode \
+             (human vs --json) or different filters; start the listing again without \
+             --page-token"
                 .to_string(),
         );
     }

@@ -2328,7 +2328,7 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
 response (empty = listing complete), and only reuse it with the same RPC,
 neighbor, route scope, and semantically equivalent route filters. Changing a
 scope or filter returns gRPC `INVALID_ARGUMENT`; changing only `page_size` is
-safe. Tokens are process-local and mutation-fenced: Received and Best share one
+safe. Tokens are process-local and, by default, mutation-fenced: Received and Best share one
 conservative table generation, while Advertised has an independent generation.
 Any mutation in that class makes the next request fail with gRPC `ABORTED`; a peer-specific
 listing can therefore restart after an unrelated peer in the same class
@@ -2349,7 +2349,7 @@ implies. The token records the mode: continuing it with the other
 of `accept_releasing`, and the Advertised resynchronization and readiness
 checks apply in both modes. The default stays fenced, because snapshot
 consumers depend on it: `rbgp diff`, the `TestPolicy` and `ComparePolicy` dry
-runs, and clients that compare `page_version` across pages. Interactive
+runs, and clients that compare `page_version` across pages. Human-output
 `rbgp rib` listings set `live_paging`. Older daemons ignore the field and keep
 the fence.
 

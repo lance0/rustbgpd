@@ -2763,3 +2763,49 @@ fn live_route_walks_finish_under_churn_in_every_scope() {
         );
     }
 }
+
+/// A row withdrawn mid-walk ahead of a live cursor stops appearing, and every
+/// row present for the whole walk still appears once, in every scope.
+#[test]
+fn live_route_walks_drop_a_row_removed_mid_walk() {
+    let target = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
+    let source = peer_v4(Ipv4Addr::new(192, 0, 2, 1));
+    let prefix = |third: u8| Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 1, third, 0), 24));
+    for scope in [
+        RouteQueryScope::Received { peer: None },
+        RouteQueryScope::Best,
+        RouteQueryScope::Advertised { peer: target },
+    ] {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let _target_rx = peer_up_direct(&mut manager, target);
+        let routes = (0..4)
+            .map(|i| {
+                make_route(
+                    Ipv4Prefix::new(Ipv4Addr::new(10, 1, i * 2, 0), 24),
+                    source.to_string().parse().unwrap(),
+                )
+            })
+            .collect();
+        receive_direct(&mut manager, source, routes, vec![]);
+
+        let first = live_page(&mut manager, scope, None, None).unwrap();
+        assert_eq!(first.routes[0].prefix, prefix(0), "{scope:?}");
+        // Withdraw a row the cursor has not reached yet.
+        receive_direct(&mut manager, source, vec![], vec![(prefix(4), 0)]);
+        let mut seen: Vec<Prefix> = first.routes.iter().map(|route| route.prefix).collect();
+        let mut after = first.routes.last().map(route_query_key);
+        let mut version = Some(first.version);
+        loop {
+            let page = live_page(&mut manager, scope, after, version)
+                .unwrap_or_else(|error| panic!("{scope:?}: {error:?}"));
+            seen.extend(page.routes.iter().map(|route| route.prefix));
+            if !page.has_more {
+                break;
+            }
+            after = page.routes.last().map(route_query_key);
+            version = Some(page.version);
+        }
+        assert_eq!(seen, [prefix(0), prefix(2), prefix(6)], "{scope:?}");
+    }
+}

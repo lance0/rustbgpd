@@ -458,6 +458,27 @@ async fn later_page_abort_preserves_legacy_atomicity_and_leaves_stream_unfinishe
     }
 }
 
+/// A token from the other output mode is refused in CLI terms, not with the
+/// API's `live_paging` field name.
+#[tokio::test]
+async fn page_token_from_another_output_mode_names_the_way_out() {
+    let server = test_support::spawn_mock_server(None).await;
+    *server.state.list_route_continuation_error.lock().await = Some((
+        tonic::Code::InvalidArgument,
+        "page_token belongs to different route filters or live_paging mode".into(),
+    ));
+    let args = ["rib", "--limit", "1", "--page-token", "json-token"];
+    let output = finish(start(&server.addr, &args)).await;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("different output mode (human vs --json)")
+            && stderr.contains("without --page-token")
+            && !stderr.contains("live_paging"),
+        "{stderr}"
+    );
+}
+
 /// Opt-in partial stats name the exited sessions in human output.
 #[tokio::test]
 async fn partial_policy_stats_text_names_exited_sessions() {
