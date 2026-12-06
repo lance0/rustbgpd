@@ -5152,6 +5152,29 @@ fn forced_refresh_replays_an_unchanged_private_body_after_refusal() {
     );
 }
 
+/// Slow-peer isolation moves the receiver to a private writer. Draining it
+/// during the hold must recover the host missed behind the full grouped writer.
+#[test]
+fn refused_grouped_proof_then_slow_regroup_keeps_the_live_exempt_row() {
+    let setup = [
+        injected(1, false),
+        Op::Backpressure(true),
+        injected(0, false),
+    ];
+    let hold = [
+        Op::RefuseProof {
+            required: false,
+            cause: RefusalCause::Allocation,
+        },
+        Op::Regroup {
+            kind: RegroupKind::Slow,
+            on: true,
+        },
+        Op::Drain,
+    ];
+    run(refusal_config(false, false), &setup, &hold).unwrap();
+}
+
 #[path = "selection_deferral_oracle/blackhole_history.rs"]
 mod blackhole_history;
 

@@ -451,6 +451,44 @@ pub(in crate::manager) struct RsTagTransition {
     pub(in crate::manager) source_attrs: Option<Arc<AttrSet>>,
 }
 
+pub(super) enum RsTagChange {
+    Unchanged,
+    Withdraw,
+    Announce { prepend: u8 },
+}
+
+impl RsTagTransition {
+    /// Compare the pre-policy controls even when export policy erased them
+    /// from the shared body. A deferred writer needs the same verdict as emit,
+    /// but only the key, not a cloned and rewritten route.
+    pub(super) fn change_for(&self, member: PeerId, rs: (u32, u32)) -> RsTagChange {
+        use crate::manager::distribution::rs_control::{
+            rs_control_prepend_count, rs_control_suppressed,
+        };
+
+        if self.route.peer == member {
+            return RsTagChange::Unchanged;
+        }
+        let (old_std, old_large) = source_control_input(self.prior_source_attrs.as_ref());
+        let (new_std, new_large) = source_control_input(self.source_attrs.as_ref());
+        let was_suppressed = rs_control_suppressed(old_std, old_large, Some(rs));
+        if rs_control_suppressed(new_std, new_large, Some(rs)) {
+            return if was_suppressed {
+                RsTagChange::Unchanged
+            } else {
+                RsTagChange::Withdraw
+            };
+        }
+        let (rs_asn, member_asn) = rs;
+        let prepend = rs_control_prepend_count(new_large, rs_asn, member_asn);
+        if was_suppressed || rs_control_prepend_count(old_large, rs_asn, member_asn) != prepend {
+            RsTagChange::Announce { prepend }
+        } else {
+            RsTagChange::Unchanged
+        }
+    }
+}
+
 /// The `Arc`-shared unicast announce payload of one group staging pass:
 /// the announce vector and its aligned next-hop-override flags, enqueued
 /// per member by `Arc` clone.
@@ -1916,36 +1954,24 @@ pub(in crate::manager) fn emit_rs_tag_transitions_with_checkpoint<'a>(
     nh_override_flags: &mut Vec<Option<NextHopAction>>,
     checkpoint: &mut impl FnMut(),
 ) {
-    use crate::manager::distribution::rs_control::{
-        rs_control_prepend_count, rs_control_route_rewrite, rs_control_suppressed,
-    };
-    let Some((rs_asn, member_asn)) = rs_control else {
+    use crate::manager::distribution::rs_control::apply_rs_control_egress;
+
+    let Some(rs) = rs_control else {
         return;
     };
     for transition in transitions {
         #[cfg(test)]
         crate::manager::source_departure::inspect_receiver_row();
         checkpoint();
-        if transition.route.peer == member {
-            continue;
-        }
-        let (old_communities, old_large) =
-            source_control_input(transition.prior_source_attrs.as_ref());
-        let (new_communities, new_large) = source_control_input(transition.source_attrs.as_ref());
-        let was = rs_control_suppressed(old_communities, old_large, rs_control);
-        let now = rs_control_suppressed(new_communities, new_large, rs_control);
-        if now {
-            if !was {
-                withdraw.push((transition.prefix, transition.path_id));
+        match transition.change_for(member, rs) {
+            RsTagChange::Unchanged => {}
+            RsTagChange::Withdraw => withdraw.push((transition.prefix, transition.path_id)),
+            RsTagChange::Announce { prepend } => {
+                let mut route = transition.route.clone();
+                apply_rs_control_egress(&mut route, rs.0, prepend);
+                nh_override_flags.push(transition.nh.clone());
+                announce.push(route);
             }
-        } else if was
-            || rs_control_prepend_count(old_large, rs_asn, member_asn)
-                != rs_control_prepend_count(new_large, rs_asn, member_asn)
-        {
-            let mut route = transition.route.clone();
-            rs_control_route_rewrite(&mut route, new_large, rs_control);
-            nh_override_flags.push(transition.nh.clone());
-            announce.push(route);
         }
     }
 }

@@ -4242,6 +4242,23 @@ impl RibManager {
                 .then_some((delta.prefix, 0))
                 .filter(proven)
             }));
+            if !stage.rs_transitions.is_empty()
+                && let Some(rs) = self.rs_control_context(peer)
+            {
+                // A stripped tag can change this member's AS_PATH without a
+                // body delta. Resync already derives suppressions as withdraws.
+                candidates.extend(stage.rs_transitions.iter().filter_map(|transition| {
+                    self.replacement_checkpoint(false);
+                    let key = (transition.prefix, transition.path_id);
+                    (transition.route.peer == PeerId::LOCAL
+                        && proven(&key)
+                        && matches!(
+                            transition.change_for(peer, rs),
+                            payload::RsTagChange::Announce { .. }
+                        ))
+                    .then_some(key)
+                }));
+            }
         }
         if !candidates.is_empty() {
             self.pending_extra_withdraws

@@ -477,7 +477,8 @@ fn private_dirty_resync_exports_rtbh_without_withdrawing_a_frozen_ordinary_adver
 fn target_with_policy(
     manager: &mut RibManager,
     policy: rustbgpd_policy::PolicyChain,
-    mode: usize,
+    per_client: bool,
+    add_path_max: u32,
 ) -> mpsc::Receiver<OutboundRouteUpdate> {
     let peer = peer_v4(OBSERVER);
     let session_id = u64::from(OBSERVER.octets()[3]);
@@ -503,11 +504,11 @@ fn target_with_policy(
     } = &mut up
     {
         *export_policy = Some(policy);
-        *per_client_best = mode != 2;
+        *per_client_best = per_client;
         *sendable_families = vec![FAMILY];
-        if mode == 2 {
-            *add_path_send_families = add_path_limits([FAMILY], 4);
-            *add_path_send_max = 4;
+        if add_path_max != 0 {
+            *add_path_send_families = add_path_limits([FAMILY], add_path_max);
+            *add_path_send_max = add_path_max;
         }
     }
     manager.handle_update(up);
@@ -590,7 +591,8 @@ fn dirty_recovery_preserves_target_ordinary_choice_when_global_rtbh_is_denied() 
             let mut rx = target_with_policy(
                 &mut manager,
                 rustbgpd_policy::PolicyChain::from_named(policy.policies),
-                mode,
+                mode != 2,
+                if mode == 2 { 4 } else { 0 },
             );
             let _initial = rx.try_recv().map(delivered).unwrap();
             assert_eq!(
@@ -722,6 +724,7 @@ fn policy_stripped_blackhole_removal_withdraws_original_rtbh_intent() {
         let mut rx = target_with_policy(
             &mut manager,
             rustbgpd_policy::PolicyChain::from_named(policy.policies),
+            true,
             0,
         );
         let _initial = rx.try_recv().map(delivered).unwrap();
@@ -781,7 +784,8 @@ fn final_encoder_refusal_keeps_frozen_ordinary_capacity_and_recovery_owned() {
     let mut rx = target_with_policy(
         &mut manager,
         rustbgpd_policy::PolicyChain::from_named(policy.policies),
-        1,
+        true,
+        0,
     );
     let _initial = rx.try_recv().map(delivered).unwrap();
     super::outbound_prefix_limits::prepare(
@@ -915,6 +919,7 @@ fn clean_group_to_private_preserves_original_local_source_provenance() {
         let mut rx = target_with_policy(
             &mut manager,
             rustbgpd_policy::PolicyChain::from_named(policy.policies),
+            true,
             0,
         );
         let _initial = rx.try_recv().map(delivered).unwrap();
@@ -4298,4 +4303,174 @@ fn uncountable_first_vpn_send_invalidates_an_exact_zero_receipt() {
         !record.selection_initial_admitted_valid,
         "an uncountable first send clears the exact-zero receipt"
     );
+}
+
+const RS_AS: u32 = 65_100;
+const MEMBER_AS: u32 = 65_000;
+const CLIENT_AS: u32 = 64_500;
+type Lc = rustbgpd_wire::LargeCommunity;
+
+fn rs_tag(function: u32) -> Lc {
+    Lc {
+        global_admin: RS_AS,
+        local_data1: function,
+        local_data2: MEMBER_AS,
+    }
+}
+
+fn inject_local_host(manager: &mut RibManager, prefix: Ipv4Prefix, tags: &[Lc]) {
+    let mut route = make_route(prefix, SOURCE);
+    set_peer(&mut route, crate::PeerId::LOCAL);
+    route.origin_type = crate::route::RouteOrigin::Local;
+    route.attributes = AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![rustbgpd_wire::AsPathSegment::AsSequence(vec![CLIENT_AS])],
+        }),
+        PathAttribute::LargeCommunities(tags.to_vec()),
+    ]);
+    let (reply, mut result) = oneshot::channel();
+    manager.handle_update(RibUpdate::InjectRoute { route, reply });
+    result.try_recv().unwrap().unwrap();
+}
+
+fn assert_host_path(route: &Route, prepend: u8, tag: &str) {
+    let asns = vec![CLIENT_AS; usize::from(prepend) + 1];
+    let expected = AsPath {
+        segments: vec![rustbgpd_wire::AsPathSegment::AsSequence(asns)],
+    };
+    assert_eq!(route.as_path(), Some(&expected), "{tag}: exact AS_PATH");
+}
+
+fn assert_held_rs_change(
+    label: &str,
+    after: u32,
+    expected_prepend: u8,
+    per_client_best: bool,
+    strip: bool,
+) {
+    let tag = format!("{label} pcb={per_client_best} strip={strip}");
+    let mut manager = manager_with_dormant_waiter();
+    let _source = connect(&mut manager, SOURCE, 64, false, false);
+    let observer = peer_v4(OBSERVER);
+    manager.handle_update(RibUpdate::SetPeerRsControl {
+        peer: observer,
+        session_id: u64::from(OBSERVER.octets()[3]),
+        rs_control_asn: Some(RS_AS),
+    });
+    let mut mods = rustbgpd_policy::RouteModifications::default();
+    if strip {
+        mods.large_communities_remove = vec![rs_tag(0), rs_tag(101), rs_tag(102)];
+    }
+    let mut rx = target_with_policy(
+        &mut manager,
+        super::rs_control::modifying_export_chain(mods),
+        per_client_best,
+        0,
+    );
+    assert!(manager.grouped_member_of(observer).is_some());
+    let mut wire = std::collections::HashMap::new();
+    assert_eq!(
+        delivered(rx.try_recv().unwrap()).end_of_rib,
+        vec![FAMILY],
+        "{tag}"
+    );
+
+    let ordinary = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    manager.handle_update(super::lifecycle::test_session_routes_received(
+        peer_v4(SOURCE),
+        u64::from(SOURCE.octets()[3]),
+        vec![make_route_with_lp(ordinary, SOURCE, 100)],
+    ));
+    drain_route_chunks(&mut manager);
+    apply_wire(&mut rx, &mut wire);
+
+    let host = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 10), 32);
+    let host_key = (Prefix::V4(host), 0);
+    inject_local_host(&mut manager, host, &[rs_tag(101)]);
+    apply_wire(&mut rx, &mut wire);
+    assert_host_path(&wire[&host_key], 1, &tag);
+
+    let _waiter = connect(&mut manager, WAITER, 64, true, false);
+    assert!(manager.selection_deferred(FAMILY), "{tag}");
+    let permit = manager.outbound_peers[&observer]
+        .clone()
+        .try_reserve_owned()
+        .unwrap();
+    let owed = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    inject_aggregate(&mut manager, owed, 0, true);
+    manager
+        .pending_group_admitted
+        .fail_next_allocation_for_test();
+    drop(permit);
+    manager.distribute_resync_request();
+    apply_wire(&mut rx, &mut wire);
+    assert!(manager.group_recovery_fallback(observer).is_some(), "{tag}");
+    assert!(manager.dirty_peers.contains(&observer), "{tag}");
+
+    inject_local_host(&mut manager, host, &[rs_tag(after)]);
+    let mut updates = apply_wire(&mut rx, &mut wire);
+    for _ in 0..3 {
+        manager.distribute_resync_request();
+        updates.extend(apply_wire(&mut rx, &mut wire));
+    }
+    assert!(manager.selection_deferred(FAMILY), "{tag}: still held");
+    assert!(manager.dirty_peers.contains(&observer), "{tag}: retrying");
+    assert!(
+        wire.contains_key(&(Prefix::V4(ordinary), 0)),
+        "{tag}: unrelated row"
+    );
+    assert!(
+        !wire.contains_key(&(Prefix::V4(owed), 0)),
+        "{tag}: owed parked"
+    );
+    let announcements = updates
+        .iter()
+        .flat_map(|u| u.announce.iter())
+        .filter(|r| (r.prefix, r.path_id) == host_key)
+        .count();
+    let withdrawals = updates
+        .iter()
+        .flat_map(OutboundRouteUpdate::unicast_withdrawals)
+        .filter(|key| **key == host_key)
+        .count();
+    assert_eq!(
+        (announcements, withdrawals),
+        if expected_prepend == 0 {
+            (0, 1)
+        } else {
+            (1, 0)
+        },
+        "{tag}: exactly one change across repeated dirty retries"
+    );
+    if expected_prepend == 0 {
+        assert!(
+            !wire.contains_key(&host_key),
+            "{tag}: suppressed host leaves the wire"
+        );
+    } else {
+        assert_host_path(&wire[&host_key], expected_prepend, &format!("{tag}: held"));
+    }
+}
+
+macro_rules! held_rs_change_tests {
+    ($($name:ident: $label:literal, $after:expr, $prepend:expr, $pcb:expr, $strip:expr;)*) => {
+        $(
+            #[test]
+            fn $name() {
+                assert_held_rs_change($label, $after, $prepend, $pcb, $strip);
+            }
+        )*
+    };
+}
+
+held_rs_change_tests! {
+    held_prepend_single_stripped: "prepend", 102, 2, false, true;
+    held_prepend_per_client_stripped: "prepend", 102, 2, true, true;
+    held_prepend_single_unstripped: "prepend", 102, 2, false, false;
+    held_prepend_per_client_unstripped: "prepend", 102, 2, true, false;
+    held_suppress_single_stripped: "suppress", 0, 0, false, true;
+    held_suppress_per_client_stripped: "suppress", 0, 0, true, true;
+    held_suppress_single_unstripped: "suppress", 0, 0, false, false;
+    held_suppress_per_client_unstripped: "suppress", 0, 0, true, false;
 }
