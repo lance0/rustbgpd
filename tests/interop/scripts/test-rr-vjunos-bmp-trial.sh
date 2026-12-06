@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
-# vJunos-router incumbent RR versus rustbgpd main over post-policy
-# Adj-RIB-Out BMP. Local and operator-run; never in CI. See
-# rr-vjunos-bmp-trial.md. Run from the repository root on a quiet host:
+# Junos incumbent RR versus rustbgpd main over post-policy Adj-RIB-Out BMP.
+# Local and operator-run; never in CI. See rr-vjunos-bmp-trial.md. Run from
+# the repository root on a quiet host:
 #
 #   VJUNOS_IMAGE=<local vrnetlab vJunos-router image> \
-#   RR_MAIN_IMAGE_ALIAS=rustbgpd:rr-vjunos-<short-sha> \
+#   RR_MAIN_IMAGE_ALIAS=rustbgpd:rr-<short-sha> \
 #   ARTIFACT_DIR=<new empty evidence directory> \
 #   bash tests/interop/scripts/test-rr-vjunos-bmp-trial.sh probe|full
 #
+# INCUMBENT=evo with EVO_IMAGE=<local cJunos Evolved image> replaces the
+# vJunos-router incumbent (INCUMBENT=vjunos, the default) with cJunos Evolved.
+#
 # probe: boot, wait for every session, capture CAPTURE_SECONDS (120) of BMP,
-#        report message shapes and run from-bmp on the vJunos capture.
+#        report message shapes and run from-bmp on the incumbent capture.
 # full:  three comparisons. Equal configuration must be InSync; changing only
 #        rustbgpd's cluster_id must change only CLUSTER_LIST on every route;
 #        an export community on rustbgpd must change only communities.
@@ -36,10 +39,20 @@ export INTEROP_TEST_OPERATOR_AUTH
 
 readonly VJ_IP=10.97.0.10 MAIN_IP=10.97.0.11 OBSERVER_IP=10.97.0.30
 readonly CLUSTER=192.0.2.1
-VJUNOS_IMAGE=${VJUNOS_IMAGE:?set the locally built vrnetlab vJunos-router image}
+INCUMBENT=${INCUMBENT:-vjunos}
+case "$INCUMBENT" in
+    vjunos)
+        INCUMBENT_KIND=juniper_vjunosrouter INCUMBENT_PORT=eth1
+        INCUMBENT_IMAGE=${VJUNOS_IMAGE:?set the locally built vrnetlab vJunos-router image} ;;
+    evo)
+        INCUMBENT_KIND=juniper_cjunosevolved INCUMBENT_PORT=eth4
+        INCUMBENT_IMAGE=${EVO_IMAGE:?set the local cJunos Evolved image} ;;
+    *) echo 'INCUMBENT must be vjunos or evo' >&2; exit 2 ;;
+esac
+INCUMBENT_CONFIG=./configs/$INCUMBENT-rr-bmp.conf
 RR_MAIN_IMAGE_ALIAS=${RR_MAIN_IMAGE_ALIAS:?set an owned alias of a dev image built from this checkout}
-export VJUNOS_IMAGE RR_MAIN_IMAGE_ALIAS
-case "$RR_MAIN_IMAGE_ALIAS" in rustbgpd:rr-vjunos-*) ;; *) echo 'use an owned rustbgpd:rr-vjunos-* alias' >&2; exit 2 ;; esac
+export INCUMBENT_KIND INCUMBENT_PORT INCUMBENT_IMAGE INCUMBENT_CONFIG RR_MAIN_IMAGE_ALIAS
+case "$RR_MAIN_IMAGE_ALIAS" in rustbgpd:rr-*) ;; *) echo 'use an owned rustbgpd:rr-* alias' >&2; exit 2 ;; esac
 ARTIFACT_DIR=${ARTIFACT_DIR:?set a new, empty evidence directory}
 CAPTURE=$SCRIPT_DIR/check-rr-upgrade-bmp-trial.py
 CHECKER=$SCRIPT_DIR/check-rr-vjunos-bmp-trial.py
@@ -76,7 +89,8 @@ tree_id=$(bash scripts/source-id.sh)
     printf 'mode=%s\nhead=%s\nsource_id=%s\n' "$MODE" "$(git rev-parse HEAD)" "$tree_id"
     git status --short
     docker image inspect -f 'main_image={{.Id}}' "$RR_MAIN_IMAGE_ALIAS"
-    docker image inspect -f 'vjunos_image={{.Id}} {{index .RepoTags 0}}' "$VJUNOS_IMAGE"
+    printf 'incumbent=%s\n' "$INCUMBENT"
+    docker image inspect -f 'incumbent_image={{.Id}} {{index .RepoTags 0}}' "$INCUMBENT_IMAGE"
     containerlab version
 } > "$ARTIFACT_DIR/versions.txt"
 
@@ -116,7 +130,7 @@ done
     docker exec "$MAIN" sha256sum /usr/local/bin/rustbgpd /usr/local/bin/rbgp
 } >> "$ARTIFACT_DIR/versions.txt"
 docker inspect "$MAIN" "$VJ" "${CLIENTS[@]}" "$SINK" > "$ARTIFACT_DIR/containers.json"
-cp "$SCRIPT_DIR/../configs/vjunos-rr-bmp.conf" "$ARTIFACT_DIR/incumbent.conf"
+cp "$SCRIPT_DIR/../$INCUMBENT_CONFIG" "$ARTIFACT_DIR/incumbent.conf"
 
 # Three rustbgpd configurations differ in exactly one setting each.
 sed "s/CLUSTER_ID/$CLUSTER/" tests/interop/configs/rustbgpd-rr-vjunos-bmp.toml > "$ARTIFACT_DIR/main-equal.toml"
@@ -197,7 +211,7 @@ observer_ready() {
     done
 }
 # Both candidates of every contested prefix must be in each reflector's input:
-# each originator's Adj-RIB-Out toward vJunos and rustbgpd's Adj-RIB-In.
+# each originator's Adj-RIB-Out toward the incumbent and rustbgpd's Adj-RIB-In.
 candidates_present() {
     local prefix=$1 k node address family
     for k in 1 2; do
@@ -218,7 +232,7 @@ start_main() {
     resolve_grpc_addr
     start_rustbgpd "echo \$\$ > /tmp/daemon.pid; exec /usr/local/bin/rustbgpd /tmp/config.toml >>/tmp/daemon.log 2>&1"
 }
-# The newest vJunos BMP connection; Junos may reconnect while it boots.
+# The newest incumbent BMP connection; Junos may reconnect while it boots.
 latest_connection() { jq -s 'map(.conn) | max // 0' "$1"; }
 
 log "Starting both BMP collectors and rustbgpd main"
@@ -227,18 +241,18 @@ docker exec -d "$SINK" sh -c 'exec python3 /usr/local/bin/bmp-raw-sink.py >/tmp/
 wait_until 10 1 sink_ready
 start_main
 wait_until 30 1 collector_ready 11020 0
-# vJunos's BMP Initiation shows Junos booted, loaded the startup config and
-# reached the data bridge. vrnetlab's own "Startup complete" line is not a
+# The incumbent's BMP Initiation shows Junos booted, loaded the startup config
+# and reached the data bridge. vrnetlab's own "Startup complete" line is not a
 # reliable signal: its console login can wait indefinitely for a prompt.
-log "Waiting up to 20 minutes for the vJunos VM to boot and open BMP"
-wait_until 1200 1 collector_ready 11019 0 || { echo 'vJunos sent no BMP Initiation on 11019' >&2; exit 1; }
-date -u +%FT%TZ > "$ARTIFACT_DIR/vjunos-booted.utc"
+log "Waiting up to 20 minutes for the $INCUMBENT incumbent to boot and open BMP"
+wait_until 1200 1 collector_ready 11019 0 || { echo "$INCUMBENT sent no BMP Initiation on 11019" >&2; exit 1; }
+date -u +%FT%TZ > "$ARTIFACT_DIR/incumbent-booted.utc"
 python3 "$CHECKER" initiation <(docker exec "$SINK" cat /tmp/bmp-raw-11019.jsonl) > "$ARTIFACT_DIR/incumbent-initiation.json"
 for node in "${CLIENTS[@]}"; do
     docker exec -d "$node" sh -c 'exec gobgpd -f /tmp/config.toml >/tmp/daemon.log 2>&1'
 done
 for node in "${CLIENTS[@]}"; do
-    wait_until 600 1 peer_ready "$node" "$VJ_IP" || { echo "$node: no vJunos session" >&2; exit 1; }
+    wait_until 600 1 peer_ready "$node" "$VJ_IP" || { echo "$node: no $INCUMBENT session" >&2; exit 1; }
     wait_until 60 1 peer_ready "$node" "$MAIN_IP"
 done
 date -u +%FT%TZ > "$ARTIFACT_DIR/sessions-established.utc"
