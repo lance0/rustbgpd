@@ -135,7 +135,7 @@ sink_ready() {
 rr_state() {
     local phase=$1
     docker exec "$RUSTBGPD" rbgp -s http://127.0.0.1:50051 evpn \
-        --route-type 2 --peer 2001:db8:112:10::2 -j >"$ARTIFACT_DIR/rr-current.json" \
+        --route-type 2 --neighbor 2001:db8:112:10::2 -j >"$ARTIFACT_DIR/rr-current.json" \
         && python3 "$SCRIPT_DIR/m112_capture_oracle.py" rr "$ARTIFACT_DIR/rr-current.json" \
             --phase "$phase" "${TYPED_ARGS[@]}" >"$ARTIFACT_DIR/rr-current-check.json" 2>"$ARTIFACT_DIR/rr-current-error.log"
 }

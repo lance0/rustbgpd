@@ -514,7 +514,7 @@ fn make_fib_request(filters: &FibRouteFilterOpts) -> Result<ListFibRoutesRequest
     let peer_address = if let Some(peer) = &filters.peer {
         bare_ip_rpc_address(peer)
             .parse::<std::net::IpAddr>()
-            .map_err(|e| CliError::Argument(format!("invalid --peer address: {e}")))?;
+            .map_err(|e| CliError::Argument(format!("invalid --neighbor address: {e}")))?;
         // A link-local neighbor keeps its scope; the daemon requires it.
         peer.clone()
     } else {
@@ -4360,7 +4360,7 @@ mod tests {
             page_token: None,
         })
         .unwrap_err();
-        assert!(err.to_string().contains("invalid --peer address"));
+        assert!(err.to_string().contains("invalid --neighbor address"));
     }
 
     #[test]

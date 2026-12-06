@@ -330,7 +330,7 @@ fi
 
 log "Test 5: rbgp policy test — customer-in(500) candidate over the live RIB"
 test_json=$(rbgp --json policy test /etc/rustbgpd/policies/core.rpol \
-    --policy "customer-in(500)" --direction import --peer "$SRC_PEER" \
+    --policy "customer-in(500)" --direction import --neighbor "$SRC_PEER" \
     --show-changes 2)
 
 read -r t_eval t_acc t_rej t_mod <<<"$(echo "$test_json" \
@@ -376,7 +376,7 @@ fi
 # ---------------------------------------------------------------------------
 
 log "Test 6: rbgp policy stats shows nonzero live term hits for edge-out"
-stats_json=$(rbgp --json policy stats --peer "$DOWN_PEER" --direction export)
+stats_json=$(rbgp --json policy stats --neighbor "$DOWN_PEER" --direction export)
 noleak_hits=$(echo "$stats_json" | jq -r '
     [.chains[] | select(.peer_address == "'"$DOWN_PEER"'") | .terms[]
      | select(.policy == "edge-out" and .term == "no-leak")][0].hits // 0')
@@ -395,7 +395,7 @@ else
 fi
 
 log "Test 6b: rbgp policy stats --direction import — live import term hits (#761)"
-import_stats=$(rbgp --json policy stats --peer "$SRC_PEER" --direction import)
+import_stats=$(rbgp --json policy stats --neighbor "$SRC_PEER" --direction import)
 ip4_hits=$(echo "$import_stats" | jq -r '
     [.chains[] | select(.peer_address == "'"$SRC_PEER"'") | .terms[]
      | select(.term == "partner-v4")][0].hits // 0')
@@ -463,7 +463,7 @@ down_refresh_before=$(frr_refresh_recv "$DOWN" "10.0.1.1")
 # Import-chain install generations (#761) — the reload must bump
 # src's (its resolved chain changed) and leave down's alone.
 import_chain_gen() {
-    rbgp --json policy stats --peer "$1" --direction import \
+    rbgp --json policy stats --neighbor "$1" --direction import \
         | jq -r '[.chains[] | select(.peer_address == "'"$1"'")][0].policy_generation // 0'
 }
 gen_src_before=$(import_chain_gen "$SRC_PEER")

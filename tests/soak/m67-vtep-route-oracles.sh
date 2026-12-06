@@ -3,7 +3,7 @@
 
 vtep_routes() {
     local route_type=${1:?} peer=${2:?} raw routes
-    if ! raw=$(vtep_ctl evpn --route-type "$route_type" --peer "$peer" -j 2>/dev/null); then
+    if ! raw=$(vtep_ctl evpn --route-type "$route_type" --neighbor "$peer" -j 2>/dev/null); then
         printf 'ERROR: VTEP route observation failed for route type %s peer %s\n' \
             "$route_type" "$peer" >&2
         return 2

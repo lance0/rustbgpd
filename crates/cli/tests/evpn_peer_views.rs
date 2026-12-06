@@ -108,7 +108,7 @@ fn invalid_peer_view_arguments_fail_before_connecting() {
     for args in [
         vec!["evpn", "received", "invalid"],
         vec!["evpn", "received", "192.0.2.1", "--rd", "invalid"],
-        vec!["evpn", "--peer", "192.0.2.1", "advertised", "192.0.2.2"],
+        vec!["evpn", "--neighbor", "192.0.2.1", "advertised", "192.0.2.2"],
         vec!["evpn", "advertised", "192.0.2.1", "--limit", "1001"],
     ] {
         let output = run("http://127.0.0.1:1", &args);

@@ -276,7 +276,7 @@ vtep_routes() {
     local route_type=${1:?}
     local peer=${2:?}
     local routes rc
-    if routes=$(vtep_ctl evpn --route-type "$route_type" --peer "$peer" -j); then
+    if routes=$(vtep_ctl evpn --route-type "$route_type" --neighbor "$peer" -j); then
         :
     else
         rc=$?

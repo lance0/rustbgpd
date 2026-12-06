@@ -1754,7 +1754,7 @@ assert_reload_stability() {
             | if length == 1 then .[0].local_pref
               else error("FRR probe route is not uniquely present")
               end')
-    generation_before=$(rs_ctl -j policy stats --peer "$FRR_ADDR" --direction import \
+    generation_before=$(rs_ctl -j policy stats --neighbor "$FRR_ADDR" --direction import \
         | jq -er --arg peer "$FRR_ADDR" '
             [.chains[] | select(.peer_address == $peer and .direction == "import")]
             | if length == 1 then .[0].policy_generation
@@ -1785,7 +1785,7 @@ assert_reload_stability() {
                 | if length == 1 then .[0].local_pref
                   else error("FRR probe route is not uniquely present")
                   end')
-        generation_after=$(rs_ctl -j policy stats --peer "$FRR_ADDR" --direction import \
+        generation_after=$(rs_ctl -j policy stats --neighbor "$FRR_ADDR" --direction import \
             | jq -er --arg peer "$FRR_ADDR" '
                 [.chains[] | select(.peer_address == $peer and .direction == "import")]
                 | if length == 1 then .[0].policy_generation

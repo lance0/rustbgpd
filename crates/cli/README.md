@@ -798,7 +798,7 @@ rbgp events --all          # the full retained route-event window
 rbgp events watch
 rbgp events watch --backfill 50
 rbgp events watch --category bfd --type bfd_up,bfd_down,bfd_state_changed
-rbgp events sessions --neighbor 192.0.2.1   # --peer is an accepted alias
+rbgp events sessions --neighbor 192.0.2.1
 rbgp events policy
 rbgp events evpn
 rbgp watch              # legacy route-update stream

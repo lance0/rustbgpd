@@ -407,7 +407,6 @@ _arguments "${_arguments_options[@]}" : \
             (add)
 _arguments "${_arguments_options[@]}" : \
 '--remote-asn=[Remote AS of the peer\: a number, \`external\` (any AS but the local one) or \`internal\` (the local AS, shown by \`rbgp global\`)]:ASN:_default' \
-'--asn=[Remote AS of the peer\: a number, \`external\` (any AS but the local one) or \`internal\` (the local AS, shown by \`rbgp global\`)]:ASN:_default' \
 '--description=[Description]:DESCRIPTION:_default' \
 '--hold-time=[Hold time in seconds]:HOLD_TIME:_default' \
 '--min-hold-time=[Minimum hold time accepted from the peer (3..=65535)]:MIN_HOLD_TIME:_default' \
@@ -654,7 +653,6 @@ _arguments "${_arguments_options[@]}" : \
             (add)
 _arguments "${_arguments_options[@]}" : \
 '--remote-asn=[Remote AS of the peer\: a number, \`external\` (any AS but the local one) or \`internal\` (the local AS, shown by \`rbgp global\`)]:ASN:_default' \
-'--asn=[Remote AS of the peer\: a number, \`external\` (any AS but the local one) or \`internal\` (the local AS, shown by \`rbgp global\`)]:ASN:_default' \
 '--description=[Description]:DESCRIPTION:_default' \
 '--hold-time=[Hold time in seconds]:HOLD_TIME:_default' \
 '--min-hold-time=[Minimum hold time accepted from the peer (3..=65535)]:MIN_HOLD_TIME:_default' \
@@ -1328,7 +1326,6 @@ _arguments "${_arguments_options[@]}" : \
 '--reason=[Exact reason-code filter, e.g. owned or route_limit_exceeded]:REASON:_default' \
 '--prefix=[Exact prefix filter, e.g. 203.0.113.0/24]:PREFIX:_default' \
 '--neighbor=[Source neighbor-address filter]:NEIGHBOR:_default' \
-'--peer=[Source neighbor-address filter]:NEIGHBOR:_default' \
 '--limit=[Maximum FIB status rows in this page; omit for the full snapshot]:PAGE_SIZE:_default' \
 '--page-token=[Page token returned by a previous FIB status page (requires --limit)]:PAGE_TOKEN:_default' \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
@@ -1351,7 +1348,6 @@ _arguments "${_arguments_options[@]}" : \
 '-a+[BGP-LS family filter\: linkstate (aliases bgpls, bgp-ls) or linkstate_vpn (aliases bgpls-vpn, bgp-ls-vpn)]:FAMILY:_default' \
 '--family=[BGP-LS family filter\: linkstate (aliases bgpls, bgp-ls) or linkstate_vpn (aliases bgpls-vpn, bgp-ls-vpn)]:FAMILY:_default' \
 '--neighbor=[Neighbor IP address filter]:NEIGHBOR:_default' \
-'--peer=[Neighbor IP address filter]:NEIGHBOR:_default' \
 '--nlri-type=[NLRI type filter (1=node, 2=link, 3=IPv4 prefix, 4=IPv6 prefix)]:NLRI_TYPE:_default' \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--addr=[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
@@ -1373,7 +1369,6 @@ _arguments "${_arguments_options[@]}" : \
 '-a+[BGP-LS family filter\: linkstate (aliases bgpls, bgp-ls) or linkstate_vpn (aliases bgpls-vpn, bgp-ls-vpn)]:FAMILY:_default' \
 '--family=[BGP-LS family filter\: linkstate (aliases bgpls, bgp-ls) or linkstate_vpn (aliases bgpls-vpn, bgp-ls-vpn)]:FAMILY:_default' \
 '--neighbor=[Neighbor IP address filter]:NEIGHBOR:_default' \
-'--peer=[Neighbor IP address filter]:NEIGHBOR:_default' \
 '--nlri-type=[NLRI type filter (1=node, 2=link, 3=IPv4 prefix, 4=IPv6 prefix)]:NLRI_TYPE:_default' \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--addr=[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
@@ -1395,7 +1390,6 @@ _arguments "${_arguments_options[@]}" : \
 '-a+[VPN family filter\: l3vpn_ipv4_unicast (alias vpnv4) or l3vpn_ipv6_unicast (alias vpnv6)]:family_view_family:_default' \
 '--family=[VPN family filter\: l3vpn_ipv4_unicast (alias vpnv4) or l3vpn_ipv6_unicast (alias vpnv6)]:family_view_family:_default' \
 '--neighbor=[Source neighbor filter for best routes; peer views take a positional neighbor]:NEIGHBOR:_default' \
-'--peer=[Source neighbor filter for best routes; peer views take a positional neighbor]:NEIGHBOR:_default' \
 '--limit=[Maximum rows in the page (default 100 for peer views and filtered queries)]:PAGE_SIZE:_default' \
 '--page-token=[Opaque continuation token; restart after a route table change]:family_page_token:_default' \
 '--prefix=[Canonical IP prefix; exact unless --longer is set]:family_view_prefix:_default' \
@@ -1514,7 +1508,6 @@ _arguments "${_arguments_options[@]}" : \
 '-a+[Labeled family filter\: ipv4_labeled_unicast (alias labeled-v4) or ipv6_labeled_unicast (alias labeled-v6)]:family_view_family:_default' \
 '--family=[Labeled family filter\: ipv4_labeled_unicast (alias labeled-v4) or ipv6_labeled_unicast (alias labeled-v6)]:family_view_family:_default' \
 '--neighbor=[Source neighbor filter for best routes; peer views take a positional neighbor]:NEIGHBOR:_default' \
-'--peer=[Source neighbor filter for best routes; peer views take a positional neighbor]:NEIGHBOR:_default' \
 '--limit=[Maximum rows in the page (default 100 for peer views and filtered queries)]:PAGE_SIZE:_default' \
 '--page-token=[Opaque continuation token; restart after a route table change]:family_page_token:_default' \
 '--prefix=[Canonical IP prefix; exact unless --longer is set]:family_view_prefix:_default' \
@@ -1628,7 +1621,6 @@ esac
 (rtc)
 _arguments "${_arguments_options[@]}" : \
 '--neighbor=[Neighbor IP address filter]:NEIGHBOR:_default' \
-'--peer=[Neighbor IP address filter]:NEIGHBOR:_default' \
 '--limit=[Maximum rows in the page (default 100 for peer views and filtered queries)]:PAGE_SIZE:_default' \
 '--page-token=[Opaque continuation token; restart after a route table change]:family_page_token:_default' \
 '--route-target=[Exact full Route Target membership (text or 0x plus 16 raw hex digits)]:ROUTE_TARGET:_default' \
@@ -2044,7 +2036,6 @@ _arguments "${_arguments_options[@]}" : \
             (advertised)
 _arguments "${_arguments_options[@]}" : \
 '*--neighbor=[Neighbor address to compare; may be repeated. Omit to compare every peer present in the snapshot]:NEIGHBOR:_default' \
-'*--peer=[Neighbor address to compare; may be repeated. Omit to compare every peer present in the snapshot]:NEIGHBOR:_default' \
 '--against=[Path to the incumbent \`rbgp-ribsnap/2\` NDJSON snapshot]:PATH:_default' \
 '*-a+[Address family filter (ipv4_unicast, ipv6_unicast); may be repeated]:FAMILY:_default' \
 '*--family=[Address family filter (ipv4_unicast, ipv6_unicast); may be repeated]:FAMILY:_default' \
@@ -2116,9 +2107,7 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '--view=[Attestation of what the dump is\: adj-rib-out-capture (a per-client post-policy capture; accepted), loc-rib, or adj-rib-in (both refused as non-comparable)]:VIEW:_default' \
 '--neighbor=[Neighbor address the captured routes were advertised to]:NEIGHBOR:_default' \
-'--peer=[Neighbor address the captured routes were advertised to]:NEIGHBOR:_default' \
 '--neighbor-asn=[ASN of that neighbor]:NEIGHBOR_ASN:_default' \
-'--peer-asn=[ASN of that neighbor]:NEIGHBOR_ASN:_default' \
 '--source=[Free-form provenance label appended to the header \`source\`]:SOURCE:_default' \
 '--generation=[Capture-round generation stamped into the header]:GENERATION:_default' \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
@@ -2139,7 +2128,6 @@ _arguments "${_arguments_options[@]}" : \
 (from-bmp)
 _arguments "${_arguments_options[@]}" : \
 '*--neighbor=[Neighbor address to emit; may be repeated. Omit to emit every complete global-instance peer (all of which must then be complete)]:NEIGHBOR:_default' \
-'*--peer=[Neighbor address to emit; may be repeated. Omit to emit every complete global-instance peer (all of which must then be complete)]:NEIGHBOR:_default' \
 '--source=[Free-form provenance label appended to the header \`source\`]:SOURCE:_default' \
 '--generation=[Capture-round generation stamped into the header]:GENERATION:_default' \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
@@ -2403,7 +2391,6 @@ esac
 _arguments "${_arguments_options[@]}" : \
 '--route-type=[Route type filter (1..=6) — applies when no subcommand is given]:ROUTE_TYPE:_default' \
 '--neighbor=[Neighbor IP address filter (list mode only)]:NEIGHBOR:_default' \
-'--peer=[Neighbor IP address filter (list mode only)]:NEIGHBOR:_default' \
 '--rd=[Route Distinguisher filter (list mode only), e.g. "65000\:100"]:RD:_default' \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--addr=[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
@@ -2432,7 +2419,6 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '--route-type=[Only this EVPN route type (1..=6)]:ROUTE_TYPE:_default' \
 '--neighbor=[Source neighbor filter for the installed best route]:PEER:_default' \
-'--peer=[Source neighbor filter for the installed best route]:PEER:_default' \
 '--rd=[Exact Route Distinguisher (text or 0x plus 16 raw hex digits)]:RD:_default' \
 '--mac=[Exact Type 2 MAC address]:MAC:_default' \
 '--esi=[Exact 10-byte Ethernet Segment Identifier]:ESI:_default' \
@@ -3317,7 +3303,6 @@ _arguments "${_arguments_options[@]}" : \
 (events)
 _arguments "${_arguments_options[@]}" : \
 '--neighbor=[Neighbor address filter]:NEIGHBOR:_default' \
-'--peer=[Neighbor address filter]:NEIGHBOR:_default' \
 '-a+[Address family filter]:FAMILY:_default' \
 '--family=[Address family filter]:FAMILY:_default' \
 '--prefix=[Exact prefix filter, e.g. 203.0.113.0/24]:PREFIX:_default' \
@@ -3349,7 +3334,6 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '*--category=[Event category filter\: route, session, policy, dataplane, evpn, bfd]:CATEGORIES:_default' \
 '--neighbor=[Neighbor address filter]:NEIGHBOR:_default' \
-'--peer=[Neighbor address filter]:NEIGHBOR:_default' \
 '-a+[Address family filter]:FAMILY:_default' \
 '--family=[Address family filter]:FAMILY:_default' \
 '--prefix=[Exact prefix filter, e.g. 203.0.113.0/24]:PREFIX:_default' \
@@ -3372,7 +3356,6 @@ _arguments "${_arguments_options[@]}" : \
 (sessions)
 _arguments "${_arguments_options[@]}" : \
 '--neighbor=[Neighbor address filter]:NEIGHBOR:_default' \
-'--peer=[Neighbor address filter]:NEIGHBOR:_default' \
 '*--type=[Session event type filter (comma-separated)]:EVENT_TYPES:(state_changed established lost peer_added peer_removed peer_enabled peer_disabled max_prefix_warning)' \
 '--limit=[Maximum recent session events to return (default 100)]:LIMIT:_default' \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
@@ -3393,7 +3376,6 @@ _arguments "${_arguments_options[@]}" : \
 (policy)
 _arguments "${_arguments_options[@]}" : \
 '--neighbor=[Neighbor address filter. Only peer-scoped policy events match]:NEIGHBOR:_default' \
-'--peer=[Neighbor address filter. Only peer-scoped policy events match]:NEIGHBOR:_default' \
 '*--type=[Policy event type filter (comma-separated)]:EVENT_TYPES:(policy_changed)' \
 '--limit=[Maximum recent policy events to return (default 100)]:LIMIT:_default' \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
@@ -3414,7 +3396,6 @@ _arguments "${_arguments_options[@]}" : \
 (evpn)
 _arguments "${_arguments_options[@]}" : \
 '--neighbor=[Neighbor address filter. Matches current and previous best-path peer]:NEIGHBOR:_default' \
-'--peer=[Neighbor address filter. Matches current and previous best-path peer]:NEIGHBOR:_default' \
 '--route-type=[EVPN route type filter (1..=6)]:ROUTE_TYPE:_default' \
 '--rd=[Route Distinguisher filter, e.g. "65000\:100"]:RD:_default' \
 '*--type=[EVPN event type filter (comma-separated)]:EVENT_TYPES:(evpn_added evpn_withdrawn evpn_best_changed)' \
@@ -3566,7 +3547,6 @@ _arguments "${_arguments_options[@]}" : \
 (gshut)
 _arguments "${_arguments_options[@]}" : \
 '(--all)--neighbor=[Neighbor address; this or --all is required]:NEIGHBOR:_default' \
-'(--all)--peer=[Neighbor address; this or --all is required]:NEIGHBOR:_default' \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--addr=[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--token-file=[Bearer token file for authenticated gRPC endpoints]:TOKEN_FILE:_default' \
@@ -3694,7 +3674,6 @@ _arguments "${_arguments_options[@]}" : \
 '--policy=[Policy to evaluate\: a name, or a call-form for parameterized policies, e.g. "customer-in(200, cust-65001)"]:POLICY:_default' \
 '--direction=[Evaluation direction\: import (retained post-policy Adj-RIB-In\: routes admitted when received or last re-evaluated; newly admitted routes are not visible) or export (Loc-RIB best routes)]:DIRECTION:_default' \
 '--neighbor=[Neighbor address\: restricts the import snapshot to one peer'\''s retained post-policy Adj-RIB-In, or sets the export evaluation target]:NEIGHBOR:_default' \
-'--peer=[Neighbor address\: restricts the import snapshot to one peer'\''s retained post-policy Adj-RIB-In, or sets the export evaluation target]:NEIGHBOR:_default' \
 '-a+[Address family filter (ipv4_unicast, ipv6_unicast)]:FAMILY:_default' \
 '--family=[Address family filter (ipv4_unicast, ipv6_unicast)]:FAMILY:_default' \
 '--limit=[Maximum routes to evaluate (default\: every route in the snapshot)]:LIMIT:_default' \
@@ -3723,7 +3702,6 @@ _arguments "${_arguments_options[@]}" : \
 '*--policy=[Candidate policy, a name or call form such as "customer-in(200)"; repeat in chain order to compare a whole candidate chain]:POLICIES:_default' \
 '--replace=[Installed chain member that the single --policy replaces; every other installed member stays in place]:MEMBER:_default' \
 '--neighbor=[Export target whose installed chain is the baseline]:NEIGHBOR:_default' \
-'--peer=[Export target whose installed chain is the baseline]:NEIGHBOR:_default' \
 '-a+[Address family filter (ipv4_unicast, ipv6_unicast)]:FAMILY:_default' \
 '--family=[Address family filter (ipv4_unicast, ipv6_unicast)]:FAMILY:_default' \
 '--limit=[Maximum routes to evaluate (default\: every route in the snapshot)]:LIMIT:_default' \
@@ -3829,7 +3807,6 @@ _arguments "${_arguments_options[@]}" : \
             (show)
 _arguments "${_arguments_options[@]}" : \
 '--neighbor=[Neighbor address (omit for the global chains)]:NEIGHBOR:_default' \
-'--peer=[Neighbor address (omit for the global chains)]:NEIGHBOR:_default' \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--addr=[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--token-file=[Bearer token file for authenticated gRPC endpoints]:TOKEN_FILE:_default' \
@@ -3848,7 +3825,6 @@ _arguments "${_arguments_options[@]}" : \
 (set-import)
 _arguments "${_arguments_options[@]}" : \
 '(--global)--neighbor=[Neighbor address; this or --global is required]:NEIGHBOR:_default' \
-'(--global)--peer=[Neighbor address; this or --global is required]:NEIGHBOR:_default' \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--addr=[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--token-file=[Bearer token file for authenticated gRPC endpoints]:TOKEN_FILE:_default' \
@@ -3871,7 +3847,6 @@ _arguments "${_arguments_options[@]}" : \
 (set-export)
 _arguments "${_arguments_options[@]}" : \
 '(--global)--neighbor=[Neighbor address; this or --global is required]:NEIGHBOR:_default' \
-'(--global)--peer=[Neighbor address; this or --global is required]:NEIGHBOR:_default' \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--addr=[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--token-file=[Bearer token file for authenticated gRPC endpoints]:TOKEN_FILE:_default' \
@@ -3894,7 +3869,6 @@ _arguments "${_arguments_options[@]}" : \
 (clear-import)
 _arguments "${_arguments_options[@]}" : \
 '(--global)--neighbor=[Neighbor address; this or --global is required]:NEIGHBOR:_default' \
-'(--global)--peer=[Neighbor address; this or --global is required]:NEIGHBOR:_default' \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--addr=[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--token-file=[Bearer token file for authenticated gRPC endpoints]:TOKEN_FILE:_default' \
@@ -3916,7 +3890,6 @@ _arguments "${_arguments_options[@]}" : \
 (clear-export)
 _arguments "${_arguments_options[@]}" : \
 '(--global)--neighbor=[Neighbor address; this or --global is required]:NEIGHBOR:_default' \
-'(--global)--peer=[Neighbor address; this or --global is required]:NEIGHBOR:_default' \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--addr=[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--token-file=[Bearer token file for authenticated gRPC endpoints]:TOKEN_FILE:_default' \
@@ -3982,7 +3955,6 @@ esac
 (stats)
 _arguments "${_arguments_options[@]}" : \
 '(--allow-partial)--neighbor=[Restrict to one neighbor'\''s installed chain]:NEIGHBOR:_default' \
-'(--allow-partial)--peer=[Restrict to one neighbor'\''s installed chain]:NEIGHBOR:_default' \
 '--direction=[Direction\: import, export, or both]:DIRECTION:(import export both)' \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--addr=[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
@@ -4003,7 +3975,6 @@ _arguments "${_arguments_options[@]}" : \
 (counters)
 _arguments "${_arguments_options[@]}" : \
 '(--allow-partial)--neighbor=[Restrict to one neighbor'\''s installed chain]:NEIGHBOR:_default' \
-'(--allow-partial)--peer=[Restrict to one neighbor'\''s installed chain]:NEIGHBOR:_default' \
 '--direction=[Direction\: import, export, or both]:DIRECTION:(import export both)' \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--addr=[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
@@ -4024,7 +3995,6 @@ _arguments "${_arguments_options[@]}" : \
 (explain)
 _arguments "${_arguments_options[@]}" : \
 '--neighbor=[Neighbor (peer) address whose decision to explain]:NEIGHBOR:_default' \
-'--peer=[Neighbor (peer) address whose decision to explain]:NEIGHBOR:_default' \
 '--prefix=[Prefix in CIDR form, e.g. \`192.0.2.0/24\` or \`2001\:db8\:\:/32\`]:PREFIX:_default' \
 '--path-id=[Add-Path identifier (import only); omit to show every matching path]:PATH_ID:_default' \
 '--direction=[Direction\: import or export]:DIRECTION:(import export)' \
@@ -4546,7 +4516,6 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '--peer-group=[Peer group the dynamic peers inherit]:PEER_GROUP:_default' \
 '--remote-asn=[Expected remote ASN (0 = accept any ASN from OPEN)]:ASN:_default' \
-'--asn=[Expected remote ASN (0 = accept any ASN from OPEN)]:ASN:_default' \
 '--description=[Optional description]:DESCRIPTION:_default' \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--addr=[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \

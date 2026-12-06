@@ -217,7 +217,7 @@ fn check_opts(opts: &FromMrtOpts<'_>) -> Result<IpAddr, String> {
     }
     opts.peer
         .parse()
-        .map_err(|e| format!("invalid --peer address {:?}: {e}", opts.peer))
+        .map_err(|e| format!("invalid --neighbor address {:?}: {e}", opts.peer))
 }
 
 #[cfg(test)]
@@ -229,7 +229,7 @@ fn run(opts: &FromMrtOpts<'_>) -> Result<String, String> {
 }
 
 /// Convert an in-memory dump into the snapshot text: everything `from-mrt`
-/// does after validating `--view`/`--peer` and reading the file. Also the
+/// does after validating `--view`/`--neighbor` and reading the file. Also the
 /// entry point for the `ribsnap_convert` fuzz target.
 ///
 /// # Errors
@@ -1192,6 +1192,6 @@ mod tests {
         let dump = write_dump(&sample_dump());
         let mut bad = opts(dump.path(), "adj-rib-out-capture");
         bad.peer = "not-an-ip";
-        assert!(run(&bad).unwrap_err().contains("invalid --peer"));
+        assert!(run(&bad).unwrap_err().contains("invalid --neighbor"));
     }
 }

@@ -1719,7 +1719,7 @@ fn stats_chain_heading(chain: &crate::proto::PolicyChainStats, peer: Option<&str
     )
 }
 
-/// `rbgp policy stats [--peer ADDR] [--direction import|export|both]`
+/// `rbgp policy stats [--neighbor ADDR] [--direction import|export|both]`
 /// — live per-term hit counters of the installed chains (ADR-0096).
 pub async fn stats(
     connection: Connection,
