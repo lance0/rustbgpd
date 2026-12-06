@@ -4,8 +4,6 @@
   (entries with `severity: "error"`) instead of `diagnostics`, and expect
   `format_version` `2.0`. A consumer that checks the major version, as the
   format contract asks, sees the change.
-- `rbgp --json flowspec` consumers read `component_details` (`type`,
-  `prefix`, `value`, `offset`) instead of the `components` strings.
 - Event `--type` filters use the documented names:
 
   | Removed | Use |
