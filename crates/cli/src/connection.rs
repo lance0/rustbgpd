@@ -1229,8 +1229,12 @@ mod tests {
             advertise_if: "absent".to_string(),
             observed: "absent".to_string(),
             applied: "advertise".to_string(),
-            attached_peers: (0..peers).map(|i| format!("2001:db8::{i:x}")).collect(),
-            attached_neighbors: Vec::new(),
+            attached_neighbors: (0..peers)
+                .map(|i| server_proto::ConditionalAdvertisementNeighbor {
+                    peer_address: format!("2001:db8::{i:x}"),
+                    peer_interface: String::new(),
+                })
+                .collect(),
             ..Default::default()
         };
         server_proto::ListConditionalAdvertisementsResponse {

@@ -875,25 +875,24 @@ mod tests {
         // Red proof: renumbering any enum value changes its literal assertion.
         assert_eq!(proto::ConfigHistoryProvenanceStatus::Unspecified as i32, 0);
         assert_eq!(proto::ConfigHistoryProvenanceStatus::Recorded as i32, 1);
-        assert_eq!(
-            proto::ConfigHistoryProvenanceStatus::LegacyTomlOnly as i32,
-            2
-        );
+        // 2 is reserved: the retired LEGACY_TOML_ONLY value never decodes.
+        assert!(proto::ConfigHistoryProvenanceStatus::try_from(2).is_err());
         assert_eq!(proto::ConfigHistoryProvenanceStatus::Unreadable as i32, 3);
+        assert_eq!(proto::ConfigHistoryProvenanceStatus::MetadataOnly as i32, 4);
         // Red proof: reverting any raw proto symbol to an unprefixed spelling
         // changes the generated as_str_name value and fails this assertion.
         assert_eq!(
             [
                 proto::ConfigHistoryProvenanceStatus::Unspecified.as_str_name(),
                 proto::ConfigHistoryProvenanceStatus::Recorded.as_str_name(),
-                proto::ConfigHistoryProvenanceStatus::LegacyTomlOnly.as_str_name(),
                 proto::ConfigHistoryProvenanceStatus::Unreadable.as_str_name(),
+                proto::ConfigHistoryProvenanceStatus::MetadataOnly.as_str_name(),
             ],
             [
                 "CONFIG_HISTORY_PROVENANCE_STATUS_UNSPECIFIED",
                 "CONFIG_HISTORY_PROVENANCE_STATUS_RECORDED",
-                "CONFIG_HISTORY_PROVENANCE_STATUS_LEGACY_TOML_ONLY",
                 "CONFIG_HISTORY_PROVENANCE_STATUS_UNREADABLE",
+                "CONFIG_HISTORY_PROVENANCE_STATUS_METADATA_ONLY",
             ]
         );
     }
@@ -1646,7 +1645,7 @@ mod tests {
                             source_sha256: String::new(),
                             normalized_toml_bytes: 0,
                             metadata_only_reason: String::new(),
-                            provenance_status: proto::ConfigHistoryProvenanceStatus::LegacyTomlOnly
+                            provenance_status: proto::ConfigHistoryProvenanceStatus::Recorded
                                 .into(),
                         }],
                         human_text: "1 applied config(s) retained.\n".to_string(),

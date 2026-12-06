@@ -87,6 +87,10 @@ as inventory history).
 | D3 | Frozen v2 commit-confirm recovery reader (`src/confirm_journal/v2.rs`). | **Removed (v0.65).** V3 is the sole write/read authority. | A canonical v2 locator refuses untouched. Coexistence with locator-free retired authority is rejected before candidate or v3 mutation. |
 | D2 | Unary `PlanConfigTransaction` / `ApplyConfigTransaction` (`proto/rustbgpd.proto`) alongside streaming Plan/Apply. | **Keep.** Unary Plan/Apply is the permanent, documented small-candidate path. Streaming remains additive and outside the initial v1 frozen inventory; it does not turn unary into a deprecation shim. | Preserve unary byte and behavior compatibility and the CLI's bounded `UNIMPLEMENTED`-only fallback. Any future reversal is a new blessed-surface decision subject to the v1 deprecation floor. |
 
+**D1 status (2026-12-06):** the receive-only window is over. Proto enum value
+2 and its name `CONFIG_HISTORY_PROVENANCE_STATUS_LEGACY_TOML_ONLY` are
+reserved, and the CLI renders a value 2 from an old server as `unknown`.
+
 #### Internal / examples (remove-now follow-up)
 
 | # | Item | What it preserves | Cost of keeping | Classification | Removal mechanics |

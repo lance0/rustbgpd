@@ -1090,7 +1090,10 @@ fn spawn_conditional_status_rib(
                 settle_remaining: None,
                 selection_deferred: false,
                 attached_peers: vec!["192.0.2.1".parse().unwrap()],
-                attached_neighbors: Vec::new(),
+                attached_neighbors: vec![rustbgpd_rib::PeerEndpoint::new(
+                    "192.0.2.1".parse().unwrap(),
+                    None,
+                )],
             }]);
         }
         served
@@ -1161,7 +1164,8 @@ async fn conditional_advertisement_status_is_a_sensitive_read() {
                 assert_eq!(definition.name, "backup");
                 assert_eq!(definition.applied, "advertise");
                 assert_eq!(definition.observed_for_ms, 7_000);
-                assert_eq!(definition.attached_peers, ["192.0.2.1"]);
+                assert_eq!(definition.attached_neighbors.len(), 1);
+                assert_eq!(definition.attached_neighbors[0].peer_address, "192.0.2.1");
             }
             Some(code) => assert_eq!(result.unwrap_err().code(), code),
         }

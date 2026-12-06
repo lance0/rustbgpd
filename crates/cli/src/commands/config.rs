@@ -1133,7 +1133,6 @@ fn history_human_line(entry: &crate::proto::ConfigHistoryEntry) -> String {
 fn history_provenance_label(status: i32) -> &'static str {
     match crate::proto::ConfigHistoryProvenanceStatus::try_from(status) {
         Ok(crate::proto::ConfigHistoryProvenanceStatus::Recorded) => "recorded",
-        Ok(crate::proto::ConfigHistoryProvenanceStatus::LegacyTomlOnly) => "legacy_toml_only",
         Ok(crate::proto::ConfigHistoryProvenanceStatus::Unreadable) => "unreadable",
         Ok(crate::proto::ConfigHistoryProvenanceStatus::MetadataOnly) => "metadata_only",
         Ok(crate::proto::ConfigHistoryProvenanceStatus::Unspecified) | Err(_) => "unknown",
@@ -3402,7 +3401,8 @@ nested = [{ label = "first", values = [3, 1, 3] }, { label = "second", values = 
         // expected object also catches losses from the current projection.
         for (status, label, eligible) in [
             (Provenance::Recorded as i32, "recorded", true),
-            (Provenance::LegacyTomlOnly as i32, "legacy_toml_only", false),
+            // The reserved LEGACY_TOML_ONLY value an old server could send.
+            (2, "unknown", false),
             (Provenance::Unreadable as i32, "unreadable", false),
             (Provenance::MetadataOnly as i32, "metadata_only", false),
             (Provenance::Unspecified as i32, "unknown", false),
