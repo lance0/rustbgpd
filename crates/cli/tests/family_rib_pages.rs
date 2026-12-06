@@ -1127,3 +1127,79 @@ async fn topology_listings_walk_every_page() {
         "a partial walk must not print rows"
     );
 }
+
+/// VPN and labeled-unicast rows carry the daemon's extended-community
+/// strings; `rbgp` prints them unchanged, and each one parses back to the
+/// value the daemon formatted, including the encodings whose short
+/// `RT:` text would name a different value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vpn_and_labeled_json_extended_communities_round_trip() {
+    const RAW: [u64; 6] = [
+        0x0002_fde8_0000_0001, // RT:65000:1
+        0x0202_0000_fde9_0009, // four-octet AS, ASN fits two octets
+        0x4002_fde9_0000_0009, // non-transitive two-octet-AS route target
+        0x0102_c000_0201_0064, // RT:192.0.2.1:100
+        0x4300_0000_0000_0000, // OV_VALID
+        0x8899_aabb_ccdd_eeff, // unknown type
+    ];
+    let strings: Vec<String> = RAW
+        .iter()
+        .map(|raw| rustbgpd_policy::extcomm::format(*raw))
+        .collect();
+    assert_eq!(
+        strings,
+        [
+            "RT:65000:1",
+            "0x02020000fde90009",
+            "0x4002fde900000009",
+            "RT:192.0.2.1:100",
+            "OV_VALID",
+            "0x8899aabbccddeeff",
+        ]
+    );
+    let server = test_support::spawn_mock_server(None).await;
+    *server.state.vpn_table.lock().await = vec![proto::VpnRouteEntry {
+        afi_safi: "l3vpn_ipv4_unicast".into(),
+        route_distinguisher_str: "65000:1".into(),
+        prefix: "10.1.0.0/24".into(),
+        extended_communities: strings.clone(),
+        ..Default::default()
+    }];
+    *server.state.labeled_table.lock().await = vec![proto::LabeledRouteEntry {
+        afi_safi: "ipv4_labeled_unicast".into(),
+        prefix: "10.2.0.0/24".into(),
+        extended_communities: strings.clone(),
+        ..Default::default()
+    }];
+    for family in ["vpn", "labeled"] {
+        let output = run(&server.addr, &["--json", "rib", family]);
+        assert!(output.status.success(), "{family}: {output:?}");
+        let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let printed: Vec<&str> = rows[0]["extended_communities"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{family}: {rows}"))
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert_eq!(printed, strings, "{family}");
+        let parsed: Vec<_> = printed
+            .iter()
+            .map(|text| rustbgpctl::extcomm::parse(text))
+            .collect();
+        assert_eq!(parsed, RAW.map(Some), "{family}");
+    }
+
+    // The text table lists every route target by wire type, including the
+    // hex forms, and leaves out the other extended communities.
+    let output = run(&server.addr, &["rib", "vpn"]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let row = stdout
+        .lines()
+        .find(|line| line.contains("10.1.0.0/24"))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(
+        row.ends_with(" RT:65000:1 0x02020000fde90009 0x4002fde900000009 RT:192.0.2.1:100"),
+        "{row}"
+    );
+}

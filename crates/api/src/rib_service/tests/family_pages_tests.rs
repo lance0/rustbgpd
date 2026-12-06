@@ -1054,7 +1054,7 @@ async fn rtc_raw_target_filter_matches_only_the_exact_full_wire_membership() {
         .unwrap()
         .into_inner();
     assert_eq!(page.total_count, 1);
-    assert_eq!(page.routes[0].route_target, "RT:65000:100");
+    assert_eq!(page.routes[0].route_target, "0x02020000fde80064");
     task.await.unwrap();
 }
 

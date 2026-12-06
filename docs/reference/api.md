@@ -2715,6 +2715,15 @@ or `0x` plus 16 raw hexadecimal digits. Raw input must encode a Route Target
 extended community; it preserves the administrator encoding. Default and
 partial RTC memberships remain visible without that full-target filter.
 
+VPN and labeled-unicast `extended_communities` strings and the RTC
+`route_target` string use the lossless text form in
+[Extended communities in JSON](../../crates/cli/README.md#extended-communities-in-json):
+`RT:`/`RO:` text only for the encoding a policy `set` of that text produces,
+otherwise `0x` plus 16 hex digits, so each string parses back to the original
+value. For a full `/96` membership, `route_target_filter` accepts the RTC
+`route_target` string unchanged. A partial membership's string carries its
+covered bits with the rest zero, and the full-target filter never selects it.
+
 BGP-LS accepts `ADDRESS_FAMILY_UNSPECIFIED` (0), `ADDRESS_FAMILY_BGP_LS` (6)
 or `ADDRESS_FAMILY_BGP_LS_VPN` (7), and an optional raw `nlri_type_filter`
 (0 selects every type). Rows are ordered by family, raw NLRI type, Route
