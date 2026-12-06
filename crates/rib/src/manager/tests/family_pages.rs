@@ -107,7 +107,7 @@ fn vpn_family_pages_bound_order_and_keep_add_path_candidates() {
 }
 
 #[test]
-fn vpn_family_pages_invalidate_on_receive_withdraw_and_stale_sweep() {
+fn vpn_family_pages_advance_version_on_receive_withdraw_and_stale_sweep() {
     let (mut manager, peer) = fixture();
     let mut route = make_vpn_rib_route(peer, 1, 100, 100);
     let scope = RouteQueryScope::Received {
@@ -118,15 +118,19 @@ fn vpn_family_pages_invalidate_on_receive_withdraw_and_stale_sweep() {
     let after = (route.nlri.key(), PageSource::of(route.peer), route.path_id);
     route.next_hop = "192.0.2.9".parse().unwrap();
     manager.handle_vpn_routes_received(peer_v4(peer), vec![route.clone()], vec![]);
-    assert_eq!(
-        vpn_page(&mut manager, scope, Some(after), Some(first.version), 1).unwrap_err(),
-        RoutePageError::Invalidated
+    assert_ne!(
+        vpn_page(&mut manager, scope, Some(after), Some(first.version), 1)
+            .unwrap()
+            .version,
+        first.version
     );
     let fresh = vpn_page(&mut manager, scope, None, None, 1).unwrap();
     manager.handle_vpn_routes_received(peer_v4(peer), vec![], vec![route.key()]);
-    assert_eq!(
-        vpn_page(&mut manager, scope, Some(after), Some(fresh.version), 1).unwrap_err(),
-        RoutePageError::Invalidated
+    assert_ne!(
+        vpn_page(&mut manager, scope, Some(after), Some(fresh.version), 1)
+            .unwrap()
+            .version,
+        fresh.version
     );
     manager.handle_vpn_routes_received(peer_v4(peer), vec![route.clone()], vec![]);
     let fresh = vpn_page(&mut manager, scope, None, None, 1).unwrap();
@@ -136,9 +140,11 @@ fn vpn_family_pages_invalidate_on_receive_withdraw_and_stale_sweep() {
         .unwrap()
         .mark_stale_vpn(route.afi_safi());
     manager.sweep_gr_stale(peer_v4(peer));
-    assert_eq!(
-        vpn_page(&mut manager, scope, Some(after), Some(fresh.version), 1).unwrap_err(),
-        RoutePageError::Invalidated
+    assert_ne!(
+        vpn_page(&mut manager, scope, Some(after), Some(fresh.version), 1)
+            .unwrap()
+            .version,
+        fresh.version
     );
 }
 
@@ -233,7 +239,7 @@ fn labeled_family_pages_bound_order_and_keep_add_path_candidates() {
 }
 
 #[test]
-fn labeled_family_pages_invalidate_on_receive_withdraw_and_stale_sweep() {
+fn labeled_family_pages_advance_version_on_receive_withdraw_and_stale_sweep() {
     let (mut manager, peer) = fixture();
     let mut route = make_labeled_rib_route(peer, 1, 100, 100);
     let scope = RouteQueryScope::Received {
@@ -244,15 +250,19 @@ fn labeled_family_pages_invalidate_on_receive_withdraw_and_stale_sweep() {
     let after = (route.nlri.prefix, PageSource::of(route.peer), route.path_id);
     route.next_hop = "192.0.2.9".parse().unwrap();
     manager.handle_labeled_routes_received(peer_v4(peer), vec![route.clone()], vec![]);
-    assert_eq!(
-        labeled_page(&mut manager, scope, Some(after), Some(first.version), 1).unwrap_err(),
-        RoutePageError::Invalidated
+    assert_ne!(
+        labeled_page(&mut manager, scope, Some(after), Some(first.version), 1)
+            .unwrap()
+            .version,
+        first.version
     );
     let fresh = labeled_page(&mut manager, scope, None, None, 1).unwrap();
     manager.handle_labeled_routes_received(peer_v4(peer), vec![], vec![route.key()]);
-    assert_eq!(
-        labeled_page(&mut manager, scope, Some(after), Some(fresh.version), 1).unwrap_err(),
-        RoutePageError::Invalidated
+    assert_ne!(
+        labeled_page(&mut manager, scope, Some(after), Some(fresh.version), 1)
+            .unwrap()
+            .version,
+        fresh.version
     );
     manager.handle_labeled_routes_received(peer_v4(peer), vec![route.clone()], vec![]);
     let fresh = labeled_page(&mut manager, scope, None, None, 1).unwrap();
@@ -262,9 +272,11 @@ fn labeled_family_pages_invalidate_on_receive_withdraw_and_stale_sweep() {
         .unwrap()
         .mark_stale_labeled(route.afi_safi());
     manager.sweep_gr_stale(peer_v4(peer));
-    assert_eq!(
-        labeled_page(&mut manager, scope, Some(after), Some(fresh.version), 1).unwrap_err(),
-        RoutePageError::Invalidated
+    assert_ne!(
+        labeled_page(&mut manager, scope, Some(after), Some(fresh.version), 1)
+            .unwrap()
+            .version,
+        fresh.version
     );
 }
 
@@ -359,7 +371,7 @@ fn rtc_family_pages_bound_order_and_keep_add_path_candidates() {
 }
 
 #[test]
-fn rtc_family_pages_invalidate_on_receive_withdraw_and_stale_sweep() {
+fn rtc_family_pages_advance_version_on_receive_withdraw_and_stale_sweep() {
     let (mut manager, peer) = fixture();
     let mut route = make_rtc_rib_route(peer, 1, 100);
     let scope = RouteQueryScope::Received {
@@ -370,15 +382,19 @@ fn rtc_family_pages_invalidate_on_receive_withdraw_and_stale_sweep() {
     let after = (route.nlri, PageSource::of(route.peer), route.path_id);
     route.next_hop = "192.0.2.9".parse().unwrap();
     manager.handle_rtc_routes_received(peer_v4(peer), vec![route.clone()], vec![]);
-    assert_eq!(
-        rtc_page(&mut manager, scope, Some(after), Some(first.version), 1).unwrap_err(),
-        RoutePageError::Invalidated
+    assert_ne!(
+        rtc_page(&mut manager, scope, Some(after), Some(first.version), 1)
+            .unwrap()
+            .version,
+        first.version
     );
     let fresh = rtc_page(&mut manager, scope, None, None, 1).unwrap();
     manager.handle_rtc_routes_received(peer_v4(peer), vec![], vec![route.key()]);
-    assert_eq!(
-        rtc_page(&mut manager, scope, Some(after), Some(fresh.version), 1).unwrap_err(),
-        RoutePageError::Invalidated
+    assert_ne!(
+        rtc_page(&mut manager, scope, Some(after), Some(fresh.version), 1)
+            .unwrap()
+            .version,
+        fresh.version
     );
     manager.handle_rtc_routes_received(peer_v4(peer), vec![route.clone()], vec![]);
     let fresh = rtc_page(&mut manager, scope, None, None, 1).unwrap();
@@ -388,9 +404,11 @@ fn rtc_family_pages_invalidate_on_receive_withdraw_and_stale_sweep() {
         .unwrap()
         .mark_stale_rtc(route.afi_safi());
     manager.sweep_gr_stale(peer_v4(peer));
-    assert_eq!(
-        rtc_page(&mut manager, scope, Some(after), Some(fresh.version), 1).unwrap_err(),
-        RoutePageError::Invalidated
+    assert_ne!(
+        rtc_page(&mut manager, scope, Some(after), Some(fresh.version), 1)
+            .unwrap()
+            .version,
+        fresh.version
     );
 }
 #[test]
@@ -478,7 +496,8 @@ fn vpn_grouped_pages_apply_rtc_split_horizon_and_encoder_rejections() {
     );
     assert_eq!(
         vpn_page(&mut manager, scope, Some(after), Some(before.version), 10).unwrap_err(),
-        RoutePageError::Invalidated
+        RoutePageError::ResyncInProgress,
+        "a continuation never serves dirty grouped state"
     );
     assert_eq!(
         vpn_page(&mut manager, scope, None, None, 10).unwrap_err(),
@@ -574,7 +593,8 @@ fn vpn_grouped_page_refuses_unadmitted_announces_and_undelivered_withdraws() {
     let old_cursor = Some((old.nlri.key(), PageSource::of(old.peer), old.path_id));
     assert_eq!(
         vpn_page(&mut manager, scope, old_cursor, Some(first.version), 1).unwrap_err(),
-        RoutePageError::Invalidated
+        RoutePageError::ResyncInProgress,
+        "a continuation never serves unadmitted grouped state"
     );
     while receiver.try_recv().is_ok() {}
     manager.resync_dirty_peers_bounded();
@@ -770,9 +790,10 @@ fn bgpls_family_pages_walk_every_route_once_in_identity_order() {
     assert!(received.routes.iter().all(|r| r.peer == peer_v4(other)));
 }
 
-/// Receive, withdraw and advertised commits each fence an open BGP-LS walk.
+/// Receive, withdraw and advertised commits each advance the version an open
+/// BGP-LS walk reports, without ending the walk.
 #[test]
-fn bgpls_family_pages_invalidate_on_receive_withdraw_and_export() {
+fn bgpls_family_pages_advance_version_on_receive_withdraw_and_export() {
     let (mut manager, peer) = fixture();
     let destination = peer_v4(Ipv4Addr::new(192, 0, 2, 3));
     let (out_tx, mut out_rx) = mpsc::channel(64);
@@ -808,15 +829,19 @@ fn bgpls_family_pages_invalidate_on_receive_withdraw_and_export() {
         vec![make_bgpls_route(peer, 3, 100)],
         vec![],
     );
-    assert_eq!(
-        bgpls_page(&mut manager, best, after.clone(), Some(first.version), 1).unwrap_err(),
-        RoutePageError::Invalidated
+    assert_ne!(
+        bgpls_page(&mut manager, best, after.clone(), Some(first.version), 1)
+            .unwrap()
+            .version,
+        first.version
     );
     let fresh = bgpls_page(&mut manager, best, None, None, 1).unwrap();
     manager.handle_bgpls_routes_received(peer_v4(peer), vec![], vec![routes[1].key()]);
-    assert_eq!(
-        bgpls_page(&mut manager, best, after, Some(fresh.version), 1).unwrap_err(),
-        RoutePageError::Invalidated
+    assert_ne!(
+        bgpls_page(&mut manager, best, after, Some(fresh.version), 1)
+            .unwrap()
+            .version,
+        fresh.version
     );
 
     let advertised = RouteQueryScope::Advertised { peer: destination };
@@ -828,9 +853,11 @@ fn bgpls_family_pages_invalidate_on_receive_withdraw_and_export() {
         vec![make_bgpls_route(peer, 4, 100)],
         vec![],
     );
-    assert_eq!(
-        bgpls_page(&mut manager, advertised, after, Some(first.version), 1).unwrap_err(),
-        RoutePageError::Invalidated
+    assert_ne!(
+        bgpls_page(&mut manager, advertised, after, Some(first.version), 1)
+            .unwrap()
+            .version,
+        first.version
     );
 }
 
@@ -872,7 +899,7 @@ fn orr_link_page(
 /// order. Two parallel links with identical endpoints, cost and (empty)
 /// addresses differ only by their Link NLRI and must both appear.
 #[test]
-fn orr_topology_pages_walk_every_element_once_and_fence_on_change() {
+fn orr_topology_pages_walk_every_element_once_and_advance_version_on_change() {
     use crate::orr::fixtures::{X, Y, link_route, square_topology};
     let (mut manager, peer) = fixture();
     let link_id = |id: u8| {
@@ -965,15 +992,16 @@ fn orr_topology_pages_walk_every_element_once_and_fence_on_change() {
         vec![link_route(peer, Y, X, Some(7), &[])],
         vec![],
     );
-    assert_eq!(
+    assert_ne!(
         orr_node_page(
             &mut manager,
             Some(expected_nodes[0].clone()),
             Some(first.version),
             1
         )
-        .unwrap_err(),
-        RoutePageError::Invalidated
+        .unwrap()
+        .version,
+        first.version
     );
 }
 
@@ -1025,14 +1053,12 @@ fn orr_topology_pages_keep_one_source_across_vantage_changes() {
             manager.peer_orr_vantage.clear();
         }
         manager.recompute_orr();
-        match orr_node_page(&mut manager, Some(keys[0].clone()), Some(first.version), 1) {
-            Err(RoutePageError::Invalidated) => {}
-            Ok(next) => assert_eq!(
-                next.total, first.total,
-                "a continuation must page the topology page 1 counted"
-            ),
-            Err(other) => panic!("unexpected page error {other:?}"),
-        }
+        let next = orr_node_page(&mut manager, Some(keys[0].clone()), Some(first.version), 1)
+            .expect("a vantage change does not end a topology walk");
+        assert_eq!(
+            next.total, first.total,
+            "a continuation must page the topology page 1 counted"
+        );
     }
 }
 
@@ -1064,10 +1090,10 @@ fn register_destination(
     out_rx
 }
 
-/// Removing a destination's non-empty Adj-RIB-Out fences an open BGP-LS
-/// advertised walk, so the next page cannot read as a finished walk.
+/// Removing a destination's non-empty Adj-RIB-Out advances the version an open
+/// BGP-LS advertised walk reports, so a client can tell the walk saw a change.
 #[test]
-fn bgpls_advertised_pages_invalidate_when_outbound_state_clears() {
+fn bgpls_advertised_pages_advance_version_when_outbound_state_clears() {
     let (mut manager, peer) = fixture();
     let destination = PeerId::from_addr("192.0.2.3".parse().unwrap());
     let _out = register_destination(&mut manager, destination.addr(), bgpls_sendable());
@@ -1078,16 +1104,18 @@ fn bgpls_advertised_pages_invalidate_when_outbound_state_clears() {
     assert_eq!(first.total, 2);
     let after = Some(bgpls_query_key(&first.routes[0]));
     manager.clear_outbound_peer_state(destination);
-    assert_eq!(
-        bgpls_page(&mut manager, scope, after, Some(first.version), 1).unwrap_err(),
-        RoutePageError::Invalidated
+    assert_ne!(
+        bgpls_page(&mut manager, scope, after, Some(first.version), 1)
+            .unwrap()
+            .version,
+        first.version
     );
 }
 
-/// The same fence covers the sibling families, shown here for labeled
+/// The same version covers the sibling families, shown here for labeled
 /// unicast, whose advertised rows also live only in the Adj-RIB-Out.
 #[test]
-fn labeled_advertised_pages_invalidate_when_outbound_state_clears() {
+fn labeled_advertised_pages_advance_version_when_outbound_state_clears() {
     let (mut manager, peer) = fixture();
     let destination = PeerId::from_addr("192.0.2.3".parse().unwrap());
     let _out = register_destination(&mut manager, destination.addr(), labeled_sendable());
@@ -1101,15 +1129,17 @@ fn labeled_advertised_pages_invalidate_when_outbound_state_clears() {
     let route = &first.routes[0];
     let after = Some((route.nlri.prefix, PageSource::of(route.peer), route.path_id));
     manager.clear_outbound_peer_state(destination);
-    assert_eq!(
-        labeled_page(&mut manager, scope, after, Some(first.version), 1).unwrap_err(),
-        RoutePageError::Invalidated
+    assert_ne!(
+        labeled_page(&mut manager, scope, after, Some(first.version), 1)
+            .unwrap()
+            .version,
+        first.version
     );
 }
 
 /// Without vantages a whole node and link walk builds the topology once;
-/// a topology change drops that build, fences the walk and the next page
-/// rebuilds. A vantage cache takes over without keeping a second copy.
+/// a topology change drops that build, and the next page, a continuation
+/// included, rebuilds once for the new version. A vantage cache takes over without keeping a second copy.
 #[test]
 fn orr_topology_page_walks_build_once_per_version() {
     use crate::orr::fixtures::{X, Y, link_route, square_topology};
@@ -1177,9 +1207,11 @@ fn orr_topology_page_walks_build_once_per_version() {
         manager.orr_page_topology.is_none(),
         "a change drops the build"
     );
-    assert_eq!(
-        orr_node_page(&mut manager, Some(keys[0].clone()), Some(first.version), 1).unwrap_err(),
-        RoutePageError::Invalidated
+    assert_ne!(
+        orr_node_page(&mut manager, Some(keys[0].clone()), Some(first.version), 1)
+            .unwrap()
+            .version,
+        first.version
     );
     let fresh = orr_link_page(&mut manager, None, None, 1000).unwrap();
     assert_eq!(fresh.total, 7);
@@ -1689,4 +1721,169 @@ fn flowspec_and_unicast_page_walks_do_not_fence_each_other() {
             "unicast churn fenced the received FlowSpec walk of {peer:?}"
         );
     }
+}
+
+/// One page of a family walk: the row identities served, `has_more`, and the
+/// page version.
+type WalkPage<K> = Result<(Vec<K>, bool, RoutePageVersion), RoutePageError>;
+
+/// Walk a family scope to its end, calling `churn` after every page. Returns
+/// the pages served and every row identity in walk order. Any error, including
+/// `Invalidated`, fails the walk: a client would have to restart it.
+fn walk_with_churn<K: Clone>(
+    manager: &mut RibManager,
+    mut page: impl FnMut(&mut RibManager, Option<K>, Option<RoutePageVersion>) -> WalkPage<K>,
+    mut churn: impl FnMut(&mut RibManager, usize),
+) -> (usize, Vec<K>) {
+    let (mut after, mut version, mut rows) = (None, None, Vec::new());
+    for pages in 1..=100 {
+        let (keys, has_more, served) = page(manager, after.clone(), version)
+            .unwrap_or_else(|error| panic!("page {pages} failed: {error:?}"));
+        after = keys.last().cloned();
+        version = Some(served);
+        rows.extend(keys);
+        if !has_more {
+            return (pages, rows);
+        }
+        churn(manager, pages);
+    }
+    panic!("walk did not finish in 100 pages");
+}
+
+/// Churn every family page shares a version with: one accepted unicast
+/// UPDATE from another peer. Asserts the shared version really advanced.
+fn unicast_churn(manager: &mut RibManager, source: PeerId, round: usize) {
+    let before = manager.route_page_table_version;
+    let octet = u8::try_from(round).unwrap();
+    receive_unicast(manager, source, &[octet], &[]);
+    assert_ne!(manager.route_page_table_version, before, "unicast churn");
+}
+
+/// A large VPN or EVPN listing finishes in its page count with no
+/// `Invalidated` reply while the table changes after every page: a
+/// same-family update and a unicast update land between every two pages.
+#[test]
+fn family_walks_finish_in_their_page_count_under_churn_every_page() {
+    const ROWS: u32 = 10_000;
+    let (mut manager, peer) = fixture();
+    let churner = Ipv4Addr::new(192, 0, 2, 7);
+    register_test_peer(&mut manager, peer_v4(churner), 0);
+    let scope = RouteQueryScope::Received {
+        peer: Some(peer_v4(peer)),
+    };
+    let mut rib = AdjRibIn::new(peer_v4(peer));
+    let mut vpn = make_vpn_rib_route(peer, 1, 100, 100);
+    for path in 0..ROWS {
+        vpn.path_id = path;
+        rib.insert_vpn(vpn.clone());
+        rib.insert_evpn(make_evpn_imet(peer, path));
+    }
+    manager.ribs.insert(peer_v4(peer), rib);
+
+    let (pages, rows) = walk_with_churn(
+        &mut manager,
+        |manager, after, version| {
+            vpn_page(manager, scope, after, version, 1000).map(|page| {
+                let keys = page
+                    .routes
+                    .iter()
+                    .map(|r| (r.nlri.key(), PageSource::of(r.peer), r.path_id))
+                    .collect();
+                (keys, page.has_more, page.version)
+            })
+        },
+        |manager, round| {
+            let before = manager.route_page_table_version;
+            let octet = u8::try_from(round + 1).unwrap();
+            let route = make_vpn_rib_route(churner, octet, 100, 100);
+            manager.handle_vpn_routes_received(peer_v4(churner), vec![route], vec![]);
+            assert_ne!(manager.route_page_table_version, before, "VPN churn");
+            unicast_churn(manager, peer_v4(churner), round);
+        },
+    );
+    assert_eq!(pages, 10);
+    let paths: std::collections::BTreeSet<_> = rows.iter().map(|key| key.2).collect();
+    assert_eq!((rows.len(), paths.len()), (10_000, 10_000));
+
+    let (pages, rows) = walk_with_churn(
+        &mut manager,
+        |manager, after, version| {
+            let (reply, mut rx) = oneshot::channel();
+            manager.handle_update(RibUpdate::QueryEvpnRoutesPage {
+                scope,
+                filter: None,
+                after,
+                expected_version: version,
+                page_size: 1000,
+                reply,
+            });
+            rx.try_recv().unwrap().map(|page| {
+                let keys = page
+                    .routes
+                    .iter()
+                    .map(|r| (r.key(), PageSource::of(r.peer)))
+                    .collect();
+                (keys, page.has_more, page.version)
+            })
+        },
+        |manager, round| {
+            let before = manager.route_page_table_version;
+            let tag = u32::try_from(round).unwrap();
+            manager
+                .process_evpn_announce_chunk(peer_v4(churner), vec![make_evpn_imet(churner, tag)]);
+            assert_ne!(manager.route_page_table_version, before, "EVPN churn");
+            unicast_churn(manager, peer_v4(churner), 100 + round);
+        },
+    );
+    assert_eq!(pages, 10);
+    let keys: std::collections::BTreeSet<_> = rows.iter().copied().collect();
+    assert_eq!((rows.len(), keys.len()), (10_000, 10_000));
+}
+
+/// A continuation reads the table as it is now: a row present for the whole
+/// walk appears exactly once, even when changed mid-walk; a row withdrawn
+/// mid-walk stops appearing; a row added ahead of the cursor appears and one
+/// added behind it is missed.
+#[test]
+fn family_walk_continues_over_the_current_table() {
+    let (mut manager, peer) = fixture();
+    let scope = RouteQueryScope::Received {
+        peer: Some(peer_v4(peer)),
+    };
+    let route = |path: u32| {
+        let mut route = make_vpn_rib_route(peer, 1, 100, 100);
+        route.path_id = path;
+        route
+    };
+    manager.handle_vpn_routes_received(peer_v4(peer), (1..=9).map(route).collect(), vec![]);
+    let page_paths = |page: &RibRowsPage<crate::route::VpnRibRoute>| {
+        page.routes.iter().map(|r| r.path_id).collect::<Vec<_>>()
+    };
+
+    let first = vpn_page(&mut manager, scope, None, None, 3).unwrap();
+    assert_eq!(page_paths(&first), [1, 2, 3]);
+    let last = first.routes.last().unwrap();
+    let after = (last.nlri.key(), PageSource::of(last.peer), last.path_id);
+    let mut changed = route(5);
+    changed.next_hop = "192.0.2.9".parse().unwrap();
+    manager.handle_vpn_routes_received(
+        peer_v4(peer),
+        vec![route(0), changed, route(20)],
+        vec![route(2).key(), route(7).key()],
+    );
+    assert_ne!(manager.route_page_table_version, Some(first.version));
+
+    let mut paths = page_paths(&first);
+    let mut page = vpn_page(&mut manager, scope, Some(after), Some(first.version), 3).unwrap();
+    loop {
+        paths.extend(page_paths(&page));
+        if !page.has_more {
+            break;
+        }
+        let last = page.routes.last().unwrap();
+        let after = (last.nlri.key(), PageSource::of(last.peer), last.path_id);
+        page = vpn_page(&mut manager, scope, Some(after), Some(page.version), 3).unwrap();
+    }
+    assert_eq!(paths, [1, 2, 3, 4, 5, 6, 8, 9, 20]);
+    assert_eq!(page.total, 9, "the current table: 0, 1, 3-6, 8, 9 and 20");
 }

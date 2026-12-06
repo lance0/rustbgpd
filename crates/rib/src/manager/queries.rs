@@ -373,6 +373,12 @@ pub(super) fn page_routes<'a, F: Fn(&crate::route::Route) -> bool + ?Sized>(
     }
 }
 /// Full unordered scope scan, O(page) retained references and clones.
+///
+/// The cursor step is a live walk, like the BMP Loc-RIB dump cursor: it
+/// returns the smallest keys strictly after `after` in the table as it is
+/// now. A row present for the whole walk appears exactly once, a row removed
+/// mid-walk stops appearing, and a row added behind the cursor is missed.
+/// Only `FlowSpec` fences its continuations on a version.
 // shortcut: each page scans its scope; add an ordered index when these families need large-table reads.
 #[expect(
     clippy::needless_pass_by_value,
@@ -793,9 +799,8 @@ impl RibManager {
             return;
         }
         let result = self.route_page_version(scope).and_then(|version| {
-            if after.is_some() != expected_version.is_some()
-                || expected_version.is_some_and(|expected| expected != version)
-            {
+            // Live walk: the version is reported, never compared.
+            if after.is_some() != expected_version.is_some() {
                 return Err(RoutePageError::Invalidated);
             }
             if let RouteQueryScope::Advertised { peer } = scope
@@ -853,9 +858,8 @@ impl RibManager {
             return;
         }
         let result = self.route_page_version(scope).and_then(|version| {
-            if after.is_some() != expected_version.is_some()
-                || expected_version.is_some_and(|expected| expected != version)
-            {
+            // Live walk: the version is reported, never compared.
+            if after.is_some() != expected_version.is_some() {
                 return Err(RoutePageError::Invalidated);
             }
             if let RouteQueryScope::Advertised { peer } = scope
@@ -938,9 +942,8 @@ impl RibManager {
             return;
         }
         let result = self.route_page_version(scope).and_then(|version| {
-            if after.is_some() != expected_version.is_some()
-                || expected_version.is_some_and(|expected| expected != version)
-            {
+            // Live walk: the version is reported, never compared.
+            if after.is_some() != expected_version.is_some() {
                 return Err(RoutePageError::Invalidated);
             }
             let key = |r: &crate::route::LabeledRibRoute| {
@@ -1003,9 +1006,8 @@ impl RibManager {
             return;
         }
         let result = self.route_page_version(scope).and_then(|version| {
-            if after.is_some() != expected_version.is_some()
-                || expected_version.is_some_and(|expected| expected != version)
-            {
+            // Live walk: the version is reported, never compared.
+            if after.is_some() != expected_version.is_some() {
                 return Err(RoutePageError::Invalidated);
             }
             let key = |r: &crate::route::BgpLsRibRoute| {
@@ -1164,9 +1166,9 @@ impl RibManager {
         let _ = reply.send(result);
     }
 
-    /// Run `page` over the current ORR topology under the table page
-    /// fence. The topology is the BGP-LS Adj-RIB-In union, so the table
-    /// version covers every change to it.
+    /// Run `page` over the current ORR topology. The topology is the BGP-LS
+    /// Adj-RIB-In union, so the table version, reported on every page, covers
+    /// every change to it; a continuation walks the current topology.
     fn orr_topology_page<T>(
         &mut self,
         continued: bool,
@@ -1174,9 +1176,8 @@ impl RibManager {
         page: impl FnOnce(&crate::orr::OrrTopology) -> crate::update::RibRowsPage<T>,
     ) -> Result<crate::update::RibRowsPage<T>, RoutePageError> {
         let version = self.route_page_version(RouteQueryScope::Best)?;
-        if continued != expected_version.is_some()
-            || expected_version.is_some_and(|expected| expected != version)
-        {
+        // Live walk: the version is reported, never compared.
+        if continued != expected_version.is_some() {
             return Err(RoutePageError::Invalidated);
         }
         // Without vantages the vantage cache is intentionally empty; build
@@ -1291,9 +1292,8 @@ impl RibManager {
             return;
         }
         let result = self.route_page_version(scope).and_then(|version| {
-            if after.is_some() != expected_version.is_some()
-                || expected_version.is_some_and(|expected| expected != version)
-            {
+            // Live walk: the version is reported, never compared.
+            if after.is_some() != expected_version.is_some() {
                 return Err(RoutePageError::Invalidated);
             }
             let key = |r: &crate::route::RtcRibRoute| {

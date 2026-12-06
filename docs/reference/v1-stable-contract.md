@@ -300,9 +300,10 @@ from unicast `ListRoutesRequest`.
 These calls and the bounded EVPN calls below default `page_size` to 100 and
 clamp values above 1000 to 1000. They clone only the page's rows, but still
 scan the selected table; this bounds response allocation, not scan work.
-Their process-local tokens bind scope, filters and table version. A mutation
-returns `ABORTED`; restart with an empty token. Advertised rows retain their
-source `peer_address` and prove outbound admission, not remote receipt.
+Their process-local tokens bind scope and filters. A continuation is a live
+walk, not a snapshot: a table change between pages does not abort it.
+Advertised rows retain their source `peer_address` and prove outbound
+admission, not remote receipt.
 Group-owned advertised views may return `FAILED_PRECONDITION` until resync
 completes. The [API reference](api.md#bounded-vpn-labeled-rtc-bgp-ls-and-evpn-best-pages)
 defines the typed family selectors, filters and continuation behavior.
@@ -334,7 +335,7 @@ behavior.
 |---|---|---|
 | Configuration | The `l2vpn_evpn` value in the already inventoried `families` and `required_families` keys of a neighbor or peer group, with the inventoried `route_reflector_client`, `cluster_id`, and GR/LLGR keys. No EVPN-specific key is added. | `Config.evpn_instances`, `Config.evpn_ip_vrfs`, `Config.ethernet_segments`, `Config.evpn_core_isolation`, `Config.managed_netdevs`, and every dataplane key. |
 | `RibService.ListReceivedEvpnRoutes`, `RibService.ListAdvertisedEvpnRoutes` | Calls with `route_type_filter` 1–5: accepted post-policy Adj-RIB-In from a source peer, or committed Adj-RIB-Out toward a destination peer, with `rd_filter`, `page_size` (default 100, values above 1000 clamp to 1000) and process-local `page_token` continuation. An advertised row's `peer_address` remains its source peer. | `route_type_filter` 0 (all types) or 6. A committed row proves outbound admission, not remote receipt. |
-| `RibService.ListBestEvpnRoutes` | Installed best/Loc-RIB rows with `route_type_filter` 1–5, optional winner-source, typed RD, MAC, ESI and VNI filters, and bounded mutation-fenced paging. | `route_type_filter` 0 (all types) or 6. This does not promote the base CLI or additional CLI JSON. |
+| `RibService.ListBestEvpnRoutes` | Installed best/Loc-RIB rows with `route_type_filter` 1–5, optional winner-source, typed RD, MAC, ESI and VNI filters, and bounded paging whose continuation is a live walk, not a snapshot. | `route_type_filter` 0 (all types) or 6. This does not promote the base CLI or additional CLI JSON. |
 | `EvpnRouteEntry` | Fields 1–16, `route_type` through `tunnel_type`. Labels, gateway and tunnel type are route data for query and reflection, not a programming promise. | Field 17 `prefix_sid` (SRv6 inspection) and field 18 `smet` (Type 6), both explicitly unstable. |
 | CLI | Command paths `rbgp evpn received PEER` and `rbgp evpn advertised PEER` used with `--route-type` 1–5, and the `evpn-peer-page-v1` key/type floor of their `--json` page: `view`, `neighbor`, `routes`, `next_page_token`, `total_count`, `page_version` (`epoch`, `generation`), and each row's 17 route keys. | Other flags, human-readable output, unfiltered or Type 6 output, the conditional `prefix_sid` and `smet` row keys, base `rbgp evpn`, `rbgp evpn explain`, and injection, runtime, instance, segment and dataplane commands. |
 | Metrics | Names, types and label sets of the nine series in the inventory's `metrics.scoped_rr_only_series`, including `family="l2vpn_evpn"` on `bgp_rib_prefixes`, `bgp_rib_loc_prefixes`, `bgp_rib_adj_out_prefixes` and `bgp_route_refresh_stale_entries`. | The EVPN table gauges count the whole table, including any Type 6 routes. `bgp_gr_stale_routes` sums the routes a peer currently holds GR- or LLGR-stale across all families; it falls as routes are re-advertised, withdrawn or swept, and no per-route EVPN stale query exists. VTEP `evpn_*` series stay alpha. |

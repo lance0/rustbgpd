@@ -2529,16 +2529,16 @@ service RibService {
   rpc ListRtcRoutes(ListRtcRoutesRequest) returns (ListRtcRoutesResponse) {
     option deprecated = true;
   }
-  // Bounded, mutation-fenced VPN route query within the scoped RR-only role.
+  // Bounded, live-walk VPN route query within the scoped RR-only role.
   // Group-owned advertised state returns FAILED_PRECONDITION during resync.
   rpc ListVpnRibRoutes(ListVpnRibRoutesRequest) returns (ListVpnRibRoutesResponse);
-  // Bounded, mutation-fenced labeled route query within the scoped RR-only role.
+  // Bounded, live-walk labeled route query within the scoped RR-only role.
   rpc ListLabeledRibRoutes(ListLabeledRibRoutesRequest) returns (ListLabeledRibRoutesResponse);
-  // Bounded, mutation-fenced RTC route query within the scoped RR-only role.
+  // Bounded, live-walk RTC route query within the scoped RR-only role.
   rpc ListRtcRibRoutes(ListRtcRibRoutesRequest) returns (ListRtcRibRoutesResponse);
-  // Bounded, mutation-fenced BGP-LS route query within the scoped RR-only role.
+  // Bounded, live-walk BGP-LS route query within the scoped RR-only role.
   rpc ListBgpLsRibRoutes(ListBgpLsRibRoutesRequest) returns (ListBgpLsRibRoutesResponse);
-  // Bounded, mutation-fenced EVPN best query; scoped RR-only for Types 1–5.
+  // Bounded, live-walk EVPN best query; scoped RR-only for Types 1–5.
   rpc ListBestEvpnRoutes(ListBestEvpnRoutesRequest) returns (ListBestEvpnRoutesResponse);
 
   // RFC 9107 ORR topology graph, built on demand from every peer's BGP-LS
@@ -2554,10 +2554,10 @@ service RibService {
   rpc ListTopologyLinks(ListTopologyLinksRequest) returns (ListTopologyLinksResponse) {
     option deprecated = true;
   }
-  // Bounded, mutation-fenced ORR topology nodes ordered by canonical key,
+  // Bounded, live-walk ORR topology nodes ordered by canonical key,
   // within the scoped RR-only role.
   rpc ListOrrTopologyNodes(ListOrrTopologyNodesRequest) returns (ListOrrTopologyNodesResponse);
-  // Bounded, mutation-fenced usable ORR topology links ordered by local key,
+  // Bounded, live-walk usable ORR topology links ordered by local key,
   // remote key and Link NLRI identity, within the scoped RR-only role.
   rpc ListOrrTopologyLinks(ListOrrTopologyLinksRequest) returns (ListOrrTopologyLinksResponse);
   // RFC 9107 ORR status: per configured vantage, its resolution against the
@@ -2822,6 +2822,13 @@ enum RouteAspaValidation {
 // logical capture. Received and Best share one table-mutation generation;
 // Advertised is independent. Never treat this as a producer snapshot version.
 // Either value may repeat after a daemon restart.
+//
+// VPN, labeled, RTC, BGP-LS, EVPN and ORR topology pages report the version
+// but are not fenced by it. Their continuation is a live walk: it returns
+// the next keys after the cursor in the table as it is now. A row present
+// for the whole walk appears once, a row removed mid-walk stops appearing,
+// and a row added behind the cursor is missed. The same version on every
+// page means the walked view did not change during the walk.
 message RoutePageVersion {
   uint64 epoch = 1;
   uint64 generation = 2;
@@ -5099,8 +5106,8 @@ message ListPeerEvpnRoutesRequest {
   string rd_filter = 3;
   // 0 defaults to 100. Values above 1000 are clamped to 1000.
   uint32 page_size = 4;
-  // Opaque process-local continuation, bound to scope, filters, and version.
-  // Restart with an empty token after ABORTED (a table mutation).
+  // Opaque process-local continuation, bound to scope and filters. A walk
+  // is not a snapshot; see RoutePageVersion.
   string page_token = 5;
   // Exact Type 2 MAC; types without a MAC do not match. Outside current v1.
   string mac_filter = 6;
@@ -5409,7 +5416,7 @@ message ListVpnRibRoutesRequest {
   FamilyRouteView view = 1;
   // Required source/destination neighbor for received/advertised; invalid for best.
   string neighbor_address = 2;
-  // 0 defaults to 100; values above 1000 clamp. Tokens bind scope, filters and version.
+  // 0 defaults to 100; values above 1000 clamp. Tokens bind scope and filters, not a snapshot.
   uint32 page_size = 3;
   string page_token = 4;
   AddressFamily afi_safi = 5; // UNSPECIFIED selects both VPN address families.
@@ -5431,7 +5438,7 @@ message ListLabeledRibRoutesRequest {
   FamilyRouteView view = 1;
   // Required source/destination neighbor for received/advertised; invalid for best.
   string neighbor_address = 2;
-  // 0 defaults to 100; values above 1000 clamp. Tokens bind scope, filters and version.
+  // 0 defaults to 100; values above 1000 clamp. Tokens bind scope and filters, not a snapshot.
   uint32 page_size = 3;
   string page_token = 4;
   AddressFamily afi_safi = 5; // UNSPECIFIED selects both labeled address families.
@@ -5452,7 +5459,7 @@ message ListRtcRibRoutesRequest {
   FamilyRouteView view = 1;
   // Required source/destination neighbor for received/advertised; invalid for best.
   string neighbor_address = 2;
-  // 0 defaults to 100; values above 1000 clamp. Tokens bind scope, filters and version.
+  // 0 defaults to 100; values above 1000 clamp. Tokens bind scope and filters, not a snapshot.
   uint32 page_size = 3;
   string page_token = 4;
   optional uint32 origin_as_filter = 5;
@@ -5472,7 +5479,7 @@ message ListBgpLsRibRoutesRequest {
   FamilyRouteView view = 1;
   // Required source/destination neighbor for received/advertised; invalid for best.
   string neighbor_address = 2;
-  // 0 defaults to 100; values above 1000 clamp. Tokens bind scope, filters and version.
+  // 0 defaults to 100; values above 1000 clamp. Tokens bind scope and filters, not a snapshot.
   uint32 page_size = 3;
   string page_token = 4;
   AddressFamily afi_safi = 5; // UNSPECIFIED selects both BGP-LS and BGP-LS VPN.
@@ -5497,6 +5504,7 @@ message ListBestEvpnRoutesRequest {
   optional uint32 vni_filter = 6; // VXLAN (tunnel type 8), NLRI/PMSI VNI, 0..16777215.
   // 0 defaults to 100; values above 1000 clamp to 1000.
   uint32 page_size = 7;
+  // Bound to the filters, not a snapshot; see RoutePageVersion.
   string page_token = 8;
 }
 
@@ -5552,7 +5560,7 @@ message ListTopologyLinksResponse {
 }
 
 message ListOrrTopologyNodesRequest {
-  // 0 defaults to 100; values above 1000 clamp. Tokens bind the view and version.
+  // 0 defaults to 100; values above 1000 clamp. Tokens bind the view, not a snapshot.
   uint32 page_size = 1;
   string page_token = 2;
 }
@@ -5565,7 +5573,7 @@ message ListOrrTopologyNodesResponse {
 }
 
 message ListOrrTopologyLinksRequest {
-  // 0 defaults to 100; values above 1000 clamp. Tokens bind the view and version.
+  // 0 defaults to 100; values above 1000 clamp. Tokens bind the view, not a snapshot.
   uint32 page_size = 1;
   string page_token = 2;
 }

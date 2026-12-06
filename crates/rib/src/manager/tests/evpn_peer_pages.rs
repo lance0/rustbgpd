@@ -37,7 +37,7 @@ fn fixture() -> (RibManager, PeerId) {
 }
 
 #[test]
-fn smet_pages_continue_by_key_and_peer_and_invalidate_on_flags_change() {
+fn smet_pages_continue_by_key_and_peer_and_advance_version_on_flags_change() {
     let (mut manager, peer) = fixture();
     let mut route = make_evpn_smet("10.0.0.1".parse().unwrap(), 0xf2);
     let mut other = route.clone();
@@ -62,12 +62,55 @@ fn smet_pages_continue_by_key_and_peer_and_invalidate_on_flags_change() {
     smet.flags = 0xfa;
     assert_eq!(route.key(), original_key);
     manager.process_evpn_announce_chunk(peer, vec![route]);
-    assert_eq!(
-        page(&mut manager, scope, Some(after), Some(first.version), 1).unwrap_err(),
-        RoutePageError::Invalidated
+    assert_ne!(
+        page(&mut manager, scope, Some(after), Some(first.version), 1)
+            .unwrap()
+            .version,
+        first.version
     );
     assert_eq!(page(&mut manager, scope, None, None, 10).unwrap().total, 2);
     assert_eq!(manager.evpn_dataplane_generation, 0);
+}
+
+/// Two sources holding one EVPN route key are distinct rows of the
+/// all-peers received view: a one-row walk must return both, which needs the
+/// source in the cursor's tie-break.
+#[test]
+fn evpn_all_peers_walk_keeps_same_key_rows_from_each_source() {
+    let (mut manager, first_peer) = fixture();
+    let second_peer = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    manager.ribs.insert(second_peer, AdjRibIn::new(second_peer));
+    // One originator's IMET route, reflected by both sources.
+    let route = make_evpn_imet(Ipv4Addr::new(10, 0, 0, 1), 7);
+    for peer in [first_peer, second_peer] {
+        manager
+            .ribs
+            .get_mut(&peer)
+            .unwrap()
+            .insert_evpn(EvpnRibRoute {
+                peer,
+                ..route.clone()
+            });
+    }
+    let scope = RouteQueryScope::Received { peer: None };
+    let mut seen = Vec::new();
+    let (mut after, mut version) = (None, None);
+    loop {
+        let walked = page(&mut manager, scope, after, version, 1).unwrap();
+        assert_eq!(walked.total, 2);
+        let Some(route) = walked.routes.first() else {
+            break;
+        };
+        seen.push((route.key(), route.peer));
+        after = Some((route.key(), crate::update::PageSource::of(route.peer)));
+        version = Some(walked.version);
+        if !walked.has_more {
+            break;
+        }
+    }
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[0].0, seen[1].0, "one route key");
+    assert_ne!(seen[0].1, seen[1].1, "one row per source");
 }
 
 #[test]
@@ -132,7 +175,7 @@ fn evpn_pages_bound_copy_and_order_without_losing_non_best_rows() {
 }
 
 #[test]
-fn evpn_received_pages_invalidate_for_types_three_four_and_attributes() {
+fn evpn_received_page_version_advances_for_types_three_four_and_attributes() {
     let (mut manager, peer) = fixture();
     let scope = RouteQueryScope::Received { peer: Some(peer) };
     let mut route = make_evpn_imet(Ipv4Addr::new(10, 0, 0, 1), 100);
@@ -147,7 +190,7 @@ fn evpn_received_pages_invalidate_for_types_three_four_and_attributes() {
     // dataplane input); the Type 4 change below is not.
     let dataplane_generation = dataplane_generation.wrapping_add(1);
     assert_eq!(manager.evpn_dataplane_generation, dataplane_generation);
-    assert_eq!(
+    assert_ne!(
         page(
             &mut manager,
             scope,
@@ -155,8 +198,9 @@ fn evpn_received_pages_invalidate_for_types_three_four_and_attributes() {
             Some(first.version),
             1
         )
-        .unwrap_err(),
-        RoutePageError::Invalidated
+        .unwrap()
+        .version,
+        first.version
     );
 
     let before = page(&mut manager, scope, None, None, 1).unwrap();
@@ -167,7 +211,7 @@ fn evpn_received_pages_invalidate_for_types_three_four_and_attributes() {
     });
     manager.process_evpn_announce_chunk(peer, vec![route.clone()]);
     assert_eq!(manager.evpn_dataplane_generation, dataplane_generation);
-    assert_eq!(
+    assert_ne!(
         page(
             &mut manager,
             scope,
@@ -175,12 +219,13 @@ fn evpn_received_pages_invalidate_for_types_three_four_and_attributes() {
             Some(before.version),
             1
         )
-        .unwrap_err(),
-        RoutePageError::Invalidated
+        .unwrap()
+        .version,
+        before.version
     );
     let before = page(&mut manager, scope, None, None, 1).unwrap();
     manager.process_evpn_withdraw_chunk(peer, vec![route.key()]);
-    assert_eq!(
+    assert_ne!(
         page(
             &mut manager,
             scope,
@@ -188,8 +233,9 @@ fn evpn_received_pages_invalidate_for_types_three_four_and_attributes() {
             Some(before.version),
             1
         )
-        .unwrap_err(),
-        RoutePageError::Invalidated
+        .unwrap()
+        .version,
+        before.version
     );
 }
 
@@ -247,17 +293,16 @@ fn evpn_advertised_scope_is_destination_and_mutation_version_tracks_commit() {
         peer: destination,
         session_id: 0,
     });
-    assert_eq!(
-        page(
-            &mut manager,
-            scope,
-            Some((route.key(), crate::update::PageSource::of(source))),
-            Some(first.version),
-            1
-        )
-        .unwrap_err(),
-        RoutePageError::Invalidated
-    );
+    let after_down = page(
+        &mut manager,
+        scope,
+        Some((route.key(), crate::update::PageSource::of(source))),
+        Some(first.version),
+        1,
+    )
+    .unwrap();
+    assert!(after_down.routes.is_empty() && !after_down.has_more);
+    assert_ne!(after_down.version, first.version);
     assert_eq!(page(&mut manager, scope, None, None, 1).unwrap().total, 0);
     let received = RouteQueryScope::Received { peer: Some(source) };
     let first = page(&mut manager, received, None, None, 1).unwrap();
@@ -266,7 +311,7 @@ fn evpn_advertised_scope_is_destination_and_mutation_version_tracks_commit() {
         label: None,
         keep_series: false,
     });
-    assert_eq!(
+    assert_ne!(
         page(
             &mut manager,
             received,
@@ -274,13 +319,14 @@ fn evpn_advertised_scope_is_destination_and_mutation_version_tracks_commit() {
             Some(first.version),
             1
         )
-        .unwrap_err(),
-        RoutePageError::Invalidated
+        .unwrap()
+        .version,
+        first.version
     );
 }
 
 #[tokio::test]
-async fn evpn_pages_invalidate_across_gr_retention_and_eor_sweep() {
+async fn evpn_page_version_advances_across_gr_retention_and_eor_sweep() {
     let (mut manager, peer) = fixture();
     let scope = RouteQueryScope::Received { peer: Some(peer) };
     let route = make_evpn_imet(Ipv4Addr::new(10, 0, 0, 1), 100);
@@ -301,7 +347,7 @@ async fn evpn_pages_invalidate_across_gr_retention_and_eor_sweep() {
     assert_eq!(retained.total, 1);
     assert!(retained.routes[0].is_stale);
     assert_ne!(retained.version, first.version);
-    assert_eq!(
+    assert_ne!(
         page(
             &mut manager,
             scope,
@@ -309,12 +355,13 @@ async fn evpn_pages_invalidate_across_gr_retention_and_eor_sweep() {
             Some(first.version),
             1
         )
-        .unwrap_err(),
-        RoutePageError::Invalidated
+        .unwrap()
+        .version,
+        first.version
     );
     manager.handle_end_of_rib(peer, Afi::L2Vpn, Safi::Evpn);
     assert_eq!(page(&mut manager, scope, None, None, 1).unwrap().total, 0);
-    assert_eq!(
+    assert_ne!(
         page(
             &mut manager,
             scope,
@@ -322,13 +369,14 @@ async fn evpn_pages_invalidate_across_gr_retention_and_eor_sweep() {
             Some(retained.version),
             1
         )
-        .unwrap_err(),
-        RoutePageError::Invalidated
+        .unwrap()
+        .version,
+        retained.version
     );
 }
 
 #[test]
-fn evpn_non_best_attribute_change_still_invalidates_received_pages() {
+fn evpn_non_best_attribute_change_still_advances_received_page_version() {
     let (mut manager, peer) = fixture();
     let other = PeerId::from_addr("10.0.0.2".parse().unwrap());
     manager.ribs.insert(other, AdjRibIn::new(other));
@@ -346,7 +394,7 @@ fn evpn_non_best_attribute_change_still_invalidates_received_pages() {
     });
     manager.process_evpn_announce_chunk(other, vec![candidate]);
     assert_eq!(manager.loc_rib.get_evpn(&best.key()).unwrap().peer, peer);
-    assert_eq!(
+    assert_ne!(
         page(
             &mut manager,
             scope,
@@ -354,7 +402,8 @@ fn evpn_non_best_attribute_change_still_invalidates_received_pages() {
             Some(before.version),
             1
         )
-        .unwrap_err(),
-        RoutePageError::Invalidated
+        .unwrap()
+        .version,
+        before.version
     );
 }

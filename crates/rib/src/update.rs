@@ -4603,7 +4603,7 @@ pub enum RibUpdate {
         /// Response channel.
         reply: oneshot::Sender<EvpnEsSnapshot>,
     },
-    /// Query one bounded, version-fenced EVPN table page. Each page scans the
+    /// Query one bounded, live-walk EVPN table page. Each page scans the
     /// scope but copies at most the clamped page size, ordered by typed key.
     QueryEvpnRoutesPage {
         /// Received, best, or committed advertised table.
@@ -4612,7 +4612,7 @@ pub enum RibUpdate {
         filter: Option<RibRowFilter<EvpnRibRoute>>,
         /// Last identity returned by the preceding page.
         after: Option<EvpnRouteQueryKey>,
-        /// Required with a continuation key; absent for the first page.
+        /// Required with a continuation key, absent for the first page; never compared.
         expected_version: Option<RoutePageVersion>,
         /// Clamped to 1..=1000 inside the actor.
         page_size: usize,
@@ -4659,7 +4659,7 @@ pub enum RibUpdate {
         /// Response channel.
         reply: oneshot::Sender<Vec<RtcRibRoute>>,
     },
-    /// Query one bounded, version-fenced Vpn table page.
+    /// Query one bounded, live-walk Vpn table page.
     QueryVpnRoutesPage {
         /// Accepted input, selected best, or local export table.
         scope: RouteQueryScope,
@@ -4667,14 +4667,14 @@ pub enum RibUpdate {
         filter: Option<RibRowFilter<VpnRibRoute>>,
         /// Last NLRI/source/path identity returned.
         after: Option<VpnRouteQueryKey>,
-        /// Required for continuation; absent for the first page.
+        /// Required for continuation, absent for the first page; never compared.
         expected_version: Option<RoutePageVersion>,
         /// Clamped to 1..=1000.
         page_size: usize,
         /// Dropped receivers skip queued work.
         reply: oneshot::Sender<Result<RibRowsPage<VpnRibRoute>, RoutePageError>>,
     },
-    /// Query one bounded, version-fenced Labeled table page.
+    /// Query one bounded, live-walk Labeled table page.
     QueryLabeledRoutesPage {
         /// Accepted input, selected best, or local export table.
         scope: RouteQueryScope,
@@ -4682,14 +4682,14 @@ pub enum RibUpdate {
         filter: Option<RibRowFilter<LabeledRibRoute>>,
         /// Last NLRI/source/path identity returned.
         after: Option<LabeledRouteQueryKey>,
-        /// Required for continuation; absent for the first page.
+        /// Required for continuation, absent for the first page; never compared.
         expected_version: Option<RoutePageVersion>,
         /// Clamped to 1..=1000.
         page_size: usize,
         /// Dropped receivers skip queued work.
         reply: oneshot::Sender<Result<RibRowsPage<LabeledRibRoute>, RoutePageError>>,
     },
-    /// Query one bounded, version-fenced BGP-LS table page.
+    /// Query one bounded, live-walk BGP-LS table page.
     QueryBgpLsRoutesPage {
         /// Accepted input, selected best, or local export table.
         scope: RouteQueryScope,
@@ -4697,14 +4697,14 @@ pub enum RibUpdate {
         filter: Option<RibRowFilter<BgpLsRibRoute>>,
         /// Last NLRI/source/path identity returned.
         after: Option<BgpLsRouteQueryKey>,
-        /// Required for continuation; absent for the first page.
+        /// Required for continuation, absent for the first page; never compared.
         expected_version: Option<RoutePageVersion>,
         /// Clamped to 1..=1000.
         page_size: usize,
         /// Dropped receivers skip queued work.
         reply: oneshot::Sender<Result<RibRowsPage<BgpLsRibRoute>, RoutePageError>>,
     },
-    /// Query one bounded, version-fenced Rtc table page.
+    /// Query one bounded, live-walk Rtc table page.
     QueryRtcRoutesPage {
         /// Accepted input, selected best, or local export table.
         scope: RouteQueryScope,
@@ -4712,7 +4712,7 @@ pub enum RibUpdate {
         filter: Option<RibRowFilter<RtcRibRoute>>,
         /// Last NLRI/source/path identity returned.
         after: Option<RtcRouteQueryKey>,
-        /// Required for continuation; absent for the first page.
+        /// Required for continuation, absent for the first page; never compared.
         expected_version: Option<RoutePageVersion>,
         /// Clamped to 1..=1000.
         page_size: usize,
@@ -4726,24 +4726,24 @@ pub enum RibUpdate {
         /// Response channel.
         reply: oneshot::Sender<crate::orr::OrrTopologySnapshot>,
     },
-    /// Query one bounded, version-fenced page of ORR topology nodes,
+    /// Query one bounded, live-walk page of ORR topology nodes,
     /// ordered by canonical node key.
     QueryOrrTopologyNodesPage {
         /// Last node key returned.
         after: Option<OrrNodeQueryKey>,
-        /// Required for continuation; absent for the first page.
+        /// Required for continuation, absent for the first page; never compared.
         expected_version: Option<RoutePageVersion>,
         /// Clamped to 1..=1000.
         page_size: usize,
         /// Dropped receivers skip queued work.
         reply: oneshot::Sender<Result<RibRowsPage<crate::orr::OrrNodeSnapshot>, RoutePageError>>,
     },
-    /// Query one bounded, version-fenced page of usable ORR topology links,
+    /// Query one bounded, live-walk page of usable ORR topology links,
     /// ordered by endpoint keys and Link NLRI identity.
     QueryOrrTopologyLinksPage {
         /// Last link identity returned.
         after: Option<OrrLinkQueryKey>,
-        /// Required for continuation; absent for the first page.
+        /// Required for continuation, absent for the first page; never compared.
         expected_version: Option<RoutePageVersion>,
         /// Clamped to 1..=1000.
         page_size: usize,
