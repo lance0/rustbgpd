@@ -72,6 +72,47 @@ fn smet_pages_continue_by_key_and_peer_and_advance_version_on_flags_change() {
     assert_eq!(manager.evpn_dataplane_generation, 0);
 }
 
+/// Two sources holding one EVPN route key are distinct rows of the
+/// all-peers received view: a one-row walk must return both, which needs the
+/// source in the cursor's tie-break.
+#[test]
+fn evpn_all_peers_walk_keeps_same_key_rows_from_each_source() {
+    let (mut manager, first_peer) = fixture();
+    let second_peer = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    manager.ribs.insert(second_peer, AdjRibIn::new(second_peer));
+    // One originator's IMET route, reflected by both sources.
+    let route = make_evpn_imet(Ipv4Addr::new(10, 0, 0, 1), 7);
+    for peer in [first_peer, second_peer] {
+        manager
+            .ribs
+            .get_mut(&peer)
+            .unwrap()
+            .insert_evpn(EvpnRibRoute {
+                peer,
+                ..route.clone()
+            });
+    }
+    let scope = RouteQueryScope::Received { peer: None };
+    let mut seen = Vec::new();
+    let (mut after, mut version) = (None, None);
+    loop {
+        let walked = page(&mut manager, scope, after, version, 1).unwrap();
+        assert_eq!(walked.total, 2);
+        let Some(route) = walked.routes.first() else {
+            break;
+        };
+        seen.push((route.key(), route.peer));
+        after = Some((route.key(), crate::update::PageSource::of(route.peer)));
+        version = Some(walked.version);
+        if !walked.has_more {
+            break;
+        }
+    }
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[0].0, seen[1].0, "one route key");
+    assert_ne!(seen[0].1, seen[1].1, "one row per source");
+}
+
 #[test]
 fn evpn_pages_bound_copy_and_order_without_losing_non_best_rows() {
     let (mut manager, peer) = fixture();
