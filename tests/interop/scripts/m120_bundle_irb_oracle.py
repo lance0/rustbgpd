@@ -11,6 +11,8 @@ import json
 from pathlib import Path
 import re
 import sys
+import tarfile
+import tempfile
 
 import m119_bundle_oracle as l2
 import rbgp_extcomm
@@ -564,6 +566,13 @@ if __name__ == "__main__":
     try:
         directory = Path(sys.argv[1])
         mode = sys.argv[2] if len(sys.argv) > 2 else "full"
+        # A committed receipt archives its snapshots in evidence.tar.gz;
+        # replay it from the receipt directory like the other EVPN receipts.
+        if mode in ("replay", "capture-witness") and (directory / "evidence.tar.gz").is_file():
+            scratch = tempfile.TemporaryDirectory()
+            with tarfile.open(directory / "evidence.tar.gz") as archive:
+                archive.extractall(scratch.name, filter="data")
+            directory = Path(scratch.name) / "state"
         if mode == "capture-witness":
             capture_witness((directory / "capture-witness.tsv").read_text(),
                             remote_router_mac(read(directory / "initial", "srl-tunnels.json")))
@@ -571,6 +580,6 @@ if __name__ == "__main__":
             replay(directory)
         else:
             state(directory, mode)
-    except (ValueError, KeyError, IndexError, TypeError, OSError) as error:
+    except (ValueError, KeyError, IndexError, TypeError, OSError, tarfile.TarError) as error:
         print(f"M120 daemon/kernel assertion failed: {error}", file=sys.stderr)
         sys.exit(1)
