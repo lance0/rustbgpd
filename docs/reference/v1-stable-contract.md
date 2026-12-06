@@ -318,7 +318,7 @@ seven are removed before the v1 freeze. They had been deprecated for four minor
 releases but not 90 days; the removal waives the 90-day half of that notice
 under the pre-1.0 rule in [Deprecation floors](#deprecation-floors). The
 inventory's `grpc.retired_methods` lists them, and the inventory checker
-refuses any service that defines one of those names again. Existing plain CLI
+refuses a `RibService` that defines one of those names again. Existing plain CLI
 listings retain their JSON arrays and build them by walking every bounded page: `rbgp rib bgpls`, `rbgp rib vpn`,
 `rbgp rib labeled`, `rbgp rib rtc`, base `rbgp evpn`, `rbgp topology nodes`
 and `rbgp topology links`. Their rows follow the pages' key order, and no CLI

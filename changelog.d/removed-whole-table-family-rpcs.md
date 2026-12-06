@@ -8,5 +8,5 @@
   would not be removed, and waives the 90-day half of their deprecation
   notice: they had been deprecated for four minor releases but not 90 days.
   The stable-surface inventory lists the names as retired, and its checker
-  refuses a service that defines one again. The VPN query benchmark and
+  refuses a `RibService` that defines one again. The VPN query benchmark and
   campaign that measured `ListVpnRoutes` are retired with them.

@@ -1836,7 +1836,10 @@ The methods were deprecated outside v1 with a note that none would be
 removed. That note is withdrawn: they are removed before the v1 freeze, after
 four minor releases but before 90 days, and the removal waives the 90-day half
 of that notice. Plain CLI JSON arrays keep their shape; `rbgp` already builds
-them from the bounded pages, in the pages' key order.
+them from the bounded pages, in the pages' key order. Use `rbgp` v0.83.0 or
+later against this daemon: older binaries call the removed methods and get
+`UNIMPLEMENTED` for `rbgp evpn`, `rbgp rib vpn|labeled|rtc|bgpls` and
+`rbgp topology`.
 
 Follow `next_page_token` until it is empty. A continuation walks the live
 table, not a snapshot: a table change between pages does not abort it.
