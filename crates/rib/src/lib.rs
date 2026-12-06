@@ -86,7 +86,7 @@ pub use manager::{
     DataplanePrefixIndexBenchReceipt, EvpnDataplaneQueryBenchReceipt, EvpnGroupBenchReceipt,
     EvpnPeerBenchReceipt, RecoveryScanReceipt, RecoveryScanSpec,
     bench_evpn_dataplane_generation_query, bench_evpn_dataplane_generation_snapshot,
-    bench_evpn_dataplane_legacy_snapshot, bench_recovery_capture_scan,
+    bench_recovery_capture_scan,
 };
 pub use manager::{
     EorGraceConfig, EorGracePeerConfig, EorGraceTarget, ReplayComplete, SelectionDeferralConfig,
