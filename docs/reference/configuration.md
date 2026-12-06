@@ -1184,7 +1184,9 @@ live peer — static or accepted dynamic, evaluated by effective value after
 peer-group inheritance — is already at or below the candidate. An over-limit
 family rejects the whole edit and names the peer, family, current usage, and
 requested maximum. Reduce the export policy or withdraw routes first; the knob
-is not a pruning tool. Commit-confirmed transactions may only tighten, because
+is not a pruning tool. For a client whose table v0.61–v0.84 left wrong, see
+[Repair after v0.61–v0.84 export-policy reloads](#repair-after-v061v084-export-policy-reloads).
+Commit-confirmed transactions may only tighten, because
 their automatic undo can only loosen.
 
 A maximum edited on a `[[neighbors]]` row applies in place: the session task,
@@ -1262,6 +1264,49 @@ On an FRR peer the matching opt-in is `neighbor X capability link-local`.
 Whether or not it is enabled, a link-local next hop is advertised only to a
 peer on the interface where it was learned, unless the next hop is rewritten
 to a local address.
+
+### Repair after v0.61–v0.84 export-policy reloads
+
+Releases v0.61.0 through v0.84.x could leave an outbound-limited client with a
+wrong table. The affected shape is an IPv4- or IPv6-unicast client that
+received its routes through a shared update group, had an outbound maximum
+(`max_prefixes_out_ipv4_unicast` / `max_prefixes_out_ipv6_unicast`, spelled
+`max_prefixes_out_ipv4` / `max_prefixes_out_ipv6` before v0.84.0), and went
+through an export-policy reload. The reload changed what the client received
+without updating the set of prefixes counted against its maximum. Two faults
+follow:
+
+- **Dead route.** A prefix the reload newly permitted reaches the client
+  uncounted, even far below the maximum. When the source later withdraws it,
+  rustbgpd sends no withdrawal, so the client keeps a route that no longer
+  exists. On the daemon, `rbgp rib advertised <addr>` omits the prefix and
+  the `rbgp neighbor <addr>` usage matches that list; only the client's own
+  table shows the route.
+- **Missing route.** A prefix the reload newly denied is withdrawn from the
+  client but stays counted. The `rbgp neighbor <addr>` usage for the family is
+  higher than `rbgp rib advertised <addr> --family ipv4_unicast --count` (or
+  `ipv6_unicast`), and once usage reaches the maximum
+  (`blocking=outbound_prefix_limit_reached`) a later prefix that passes export
+  policy is withheld.
+
+v0.85.0 fixes the reload path but does not rewrite a table that is already
+wrong while the session stays up. These repairs were checked against a real
+BGP session with a client that did not negotiate graceful restart, on v0.84.0
+and on the fixed code, for both faults:
+
+- Restarting the daemon into v0.85.0 or later ends the session; on reconnect
+  the client receives a table equal to `rbgp rib advertised <addr>`.
+- On an affected release, `rbgp neighbor <addr> reset` does the same for one
+  client.
+- `rbgp neighbor <addr> refresh-out` repaired neither fault.
+
+A correct client holds exactly the routes in `rbgp rib advertised <addr>` for
+each limited family, and for a client without Add-Path send the
+`rbgp neighbor <addr>` usage equals
+`rbgp rib advertised <addr> --family <family> --count`. A client with graceful
+restart can keep routes from the previous session as stale until it receives
+End-of-RIB (RFC 4724); that case was not part of the check, so compare its
+table after End-of-RIB.
 
 ### Scoped neighbor identity
 
