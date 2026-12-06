@@ -2621,14 +2621,13 @@ Ordinary Idle removal and config-rollback reaping return a slot; a terminal
 max-prefix peer retained disabled for explicit recovery still owns one, and so
 does an idle peer kept for graceful restart retention until it is deleted
 (see [`dynamic_neighbor_limit`](configuration.md#global) for the bound).
-`bgp_dynamic_neighbor_limit_rejections_total` increments only when a matching
-inbound dynamic connection is dropped because all slots are occupied.
 `bgp_inbound_connections_dropped_total` breaks accept-path drops down by a
 bounded `reason` vocabulary (ADR-0120): `unconfigured` (source matched no
 static neighbor and no dynamic range, including a link-local connection that
 an interface-only neighbor refused to learn on its interface), `rate_limited` (the opt-in
 `[inbound_admission]` per-source token bucket was empty),
-`dynamic_limit` (slot saturation, counted alongside the legacy counter), and
+`dynamic_limit` (a matching inbound dynamic connection dropped because all
+slots are occupied), and
 `notification_backoff` (a configured neighbor dialled in while its session
 waited out an escalated NOTIFICATION reconnect wait; see
 [Debugging a session that won't establish](#debugging-a-session-that-wont-establish)),
@@ -2665,7 +2664,6 @@ name it.
 | `bgp_dynamic_neighbor_slots_used` | Dynamic peers currently consuming the process-global admission limit, including idle GR/LLGR-retained neighbors and retained disabled max-prefix recovery targets |
 | `bgp_dynamic_neighbor_slots_limit` | Effective process-global `dynamic_neighbor_limit` |
 | `bgp_dynamic_neighbor_slots_headroom` | Saturating `limit - used`; at zero, a new matching address is rejected unless a retained neighbor kept only because it may hold our routes can be evicted |
-| `bgp_dynamic_neighbor_limit_rejections_total` | Matching inbound dynamic connections rejected because the slot limit was already full |
 | `bgp_dynamic_neighbor_retained_until_timestamp_seconds{peer,range,retention}` | An idle dynamic neighbor that keeps its slot for graceful restart retention, with the accepted `range`. `retention="its_routes"` while the RIB retains its routes, valued at the RIB's next GR or LLGR deadline (or the next re-check, at most 30 seconds away, when the RIB reports no timer armed); `retention="our_routes"` while it may retain ours, valued at the latest it can. Unix seconds. A neighbor kept for both has both series. Until a retention check first answers, `its_routes` is valued at the time of the first check, and stays at that value while the RIB does not answer. A value already past is awaiting the neighbor's next check, which removes or renews it; until then a past `its_routes` value still holds the slot. Absent while a reconnect from the address is live, and removed when the neighbor is deleted. `rbgp doctor` reports these as `dynamic_neighbors.retained` |
 | `bgp_inbound_connections_dropped_total{reason}` | Accept-path inbound connection drops by bounded reason: `unconfigured`, `rate_limited` (ADR-0120 `[inbound_admission]`), `dynamic_limit`, `notification_backoff` (a configured neighbor held by its escalated NOTIFICATION reconnect wait), `rib_cleanup_pending` (a deleted neighbor's RIB cleanup was waiting for RIB mailbox room), or `bfd_unavailable` (a BFD range's new session could not register its BFD session without waiting). All six series are exported at 0 from startup |
 | `bgp_bmp_identity_conflicts_total{outcome}` | Neighbors admitted at a link-local address another BMP-monitored neighbor holds: `refused` before the session starts, or `excluded` from BMP when every collector sets `on_identity_conflict = "exclude"`. Both series are exported at 0 from startup |
@@ -4005,7 +4003,7 @@ first 20 neighbors; the metric lists all of them. The check is green and
 informational. At the limit a neighbor kept only for `our_routes` gives way to
 a new address, but one whose routes rustbgpd retains does not. The check is
 therefore yellow only when `bgp_dynamic_neighbor_slots_headroom` is 0,
-`bgp_dynamic_neighbor_limit_rejections_total` is nonzero, and every listed
+`bgp_inbound_connections_dropped_total{reason="dynamic_limit"}` is nonzero, and every listed
 neighbor has `its_routes`: the limit is full, no retained neighbor can give way,
 and new dynamic peers have been refused since the daemon started. To make
 room, raise `global.dynamic_neighbor_limit`, wait for the deadlines, or remove

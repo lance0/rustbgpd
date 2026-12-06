@@ -699,10 +699,13 @@ tests:
         values: "1x13"
       - series: 'bgp_dynamic_neighbor_slots_limit{instance="edge3:9179"}'
         values: "0x13"
-      - series: 'bgp_dynamic_neighbor_limit_rejections_total{instance="edge1:9179"}'
+      - series: 'bgp_inbound_connections_dropped_total{reason="dynamic_limit", instance="edge1:9179"}'
         values: "0 0 0 1 1 1 1 1 1 1 1 1 1"
-      - series: 'bgp_dynamic_neighbor_limit_rejections_total{instance="edge2:9179"}'
+      - series: 'bgp_inbound_connections_dropped_total{reason="dynamic_limit", instance="edge2:9179"}'
         values: "4x13"
+      # Another drop reason never fires the dynamic-limit alert.
+      - series: 'bgp_inbound_connections_dropped_total{reason="rate_limited", instance="edge3:9179"}'
+        values: "0+5x12"
     alert_rule_test:
       - eval_time: 9m
         alertname: BgpDynamicNeighborSlotsNearLimit
@@ -728,6 +731,7 @@ tests:
         exp_alerts:
           - exp_labels:
               severity: critical
+              reason: dynamic_limit
               instance: edge1:9179
             exp_annotations:
               summary: "Dynamic-neighbor admission rejected"
@@ -741,6 +745,7 @@ tests:
         exp_alerts:
           - exp_labels:
               severity: critical
+              reason: dynamic_limit
               instance: edge1:9179
             exp_annotations:
               summary: "Dynamic-neighbor admission rejected"

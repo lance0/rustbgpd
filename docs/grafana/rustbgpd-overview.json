@@ -3105,7 +3105,7 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
-          "expr": "rate(bgp_dynamic_neighbor_limit_rejections_total{instance=~\"$instance\"}[$__rate_interval]) > 0",
+          "expr": "rate(bgp_inbound_connections_dropped_total{instance=~\"$instance\",reason=\"dynamic_limit\"}[$__rate_interval]) > 0",
           "legendFormat": "{{instance}} rejected",
           "refId": "A"
         }

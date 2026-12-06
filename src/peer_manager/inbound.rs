@@ -457,7 +457,6 @@ impl PeerManager {
                 !retained && self.dynamic_peer_count >= self.dynamic_neighbor_limit as usize;
             if let Some(range) = self.match_dynamic_range(peer_ip) {
                 if at_limit && !self.has_evictable_retained_dynamic() {
-                    self.metrics.record_dynamic_neighbor_limit_rejection();
                     self.metrics
                         .record_inbound_connection_drop(InboundConnectionDropReason::DynamicLimit);
                     if let Some(suppressed) = self.dynamic_limit_log.should_log() {
@@ -634,7 +633,6 @@ impl PeerManager {
                     return;
                 }
                 if at_limit && !self.evict_retained_dynamic_for_slot() {
-                    self.metrics.record_dynamic_neighbor_limit_rejection();
                     self.metrics
                         .record_inbound_connection_drop(InboundConnectionDropReason::DynamicLimit);
                     return;

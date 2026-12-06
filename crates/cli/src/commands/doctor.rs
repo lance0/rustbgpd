@@ -1241,7 +1241,8 @@ fn retained_dynamic_neighbors_check(metrics: Option<&str>, observed_at: u64) -> 
             .lines()
             .find_map(|line| line.strip_prefix(prefix)?.trim().parse::<u64>().ok())
     };
-    let refused = gauge("bgp_dynamic_neighbor_limit_rejections_total ").unwrap_or(0);
+    let refused =
+        gauge("bgp_inbound_connections_dropped_total{reason=\"dynamic_limit\"} ").unwrap_or(0);
     // A neighbor kept only for our_routes gives its slot to a new address,
     // so the limit refuses one only when every retained neighbor's routes
     // are retained, as the peer manager last found them, lapsed deadline
@@ -7699,7 +7700,7 @@ paths = ["x"]
         assert!(retained_dynamic_neighbors_check(None, 1000).is_none());
         assert!(
             retained_dynamic_neighbors_check(
-                Some("bgp_dynamic_neighbor_slots_headroom 0\nbgp_dynamic_neighbor_limit_rejections_total 4\n"),
+                Some("bgp_dynamic_neighbor_slots_headroom 0\nbgp_inbound_connections_dropped_total{reason=\"dynamic_limit\"} 4\n"),
                 1000
             )
             .is_none(),
@@ -7721,7 +7722,7 @@ paths = ["x"]
             retained_dynamic_neighbors_check(
                 Some(&format!(
                     "{series}bgp_dynamic_neighbor_slots_headroom {headroom}\n\
-                     bgp_dynamic_neighbor_limit_rejections_total {refused}\n"
+                     bgp_inbound_connections_dropped_total{{reason=\"dynamic_limit\"}} {refused}\n"
                 )),
                 1000,
             )
@@ -7752,6 +7753,21 @@ paths = ["x"]
         );
         let warn = full(&pinned, 0, 3);
         assert_eq!(warn.status, CheckStatus::Warn);
+        // Only the labeled drop series counts refusals: the removed
+        // duplicate counter, or another drop reason, does not warn.
+        for other in [
+            "bgp_dynamic_neighbor_limit_rejections_total 3\n",
+            "bgp_inbound_connections_dropped_total{reason=\"rate_limited\"} 3\n",
+        ] {
+            let check = retained_dynamic_neighbors_check(
+                Some(&format!(
+                    "{pinned}bgp_dynamic_neighbor_slots_headroom 0\n{other}"
+                )),
+                1000,
+            )
+            .unwrap();
+            assert_eq!(check.status, CheckStatus::Ok, "{other}");
+        }
         assert_eq!(
             warn.detail,
             "2 idle dynamic neighbors keep a dynamic_neighbor_limit slot for graceful restart retention: \
