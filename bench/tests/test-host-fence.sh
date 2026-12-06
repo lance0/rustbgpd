@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Adversarial probes for the retained event-history producer host-isolation helpers.
+# Adversarial probes for the shared host-isolation helpers.
 set -euo pipefail
 
 # Prove the inherited environment cannot relax the fixed receipt noise gate.
-export EVENT_HISTORY_PERF_REQUIRED_LOAD_ONE_MAX=999
-# shellcheck source=docs/perf/event-history-host-fence.sh
-source "$(dirname "$0")/event-history-host-fence.sh"
+export HOST_FENCE_REQUIRED_LOAD_ONE_MAX=999
+# shellcheck source=bench/host-fence.sh
+source "$(dirname "$0")/../host-fence.sh"
 
-[[ "$EVENT_HISTORY_PERF_REQUIRED_LOAD_ONE_MAX" == 2.0 ]]
+[[ "$HOST_FENCE_REQUIRED_LOAD_ONE_MAX" == 2.0 ]]
 
 # Model the Linux TASK_COMM_LEN truncation used by `ps comm`, plus every
 # repository benchmark family that can continue running after Cargo exits.
@@ -20,7 +20,6 @@ ps() {
         '105 policy_eval-91a /repo/target/release/deps/policy_eval-91a --bench' \
         '106 explain_snapsho /repo/target/release/deps/explain_snapshot-91a --bench' \
         '107 validate-91a /repo/target/release/deps/validate-91a --bench' \
-        '108 event_history_ /repo/target/release/deps/event_history_producer-91a --bench' \
         '109 rrharness /repo/bench/scale/rrharness/target/release/rrharness flood' \
         '110 reloadstall /repo/bench/scale/reloadstall/target/release/reloadstall' \
         '111 route_paging-9 /repo/target/release/deps/route_paging-91a --bench' \
@@ -33,15 +32,14 @@ ps() {
         '118 sleep sleep 30'
 }
 
-snapshot=$(event_history_competing_process_snapshot)
-[[ $(wc -l <<<"$snapshot") -eq 17 ]]
+snapshot=$(host_fence_competing_process_snapshot)
+[[ $(wc -l <<<"$snapshot") -eq 16 ]]
 [[ "$snapshot" != *'sleep 30'* ]]
 [[ "$snapshot" != *'/repo/'* ]]
 [[ "$snapshot" != *'101 '* ]]
-[[ "$snapshot" == *'event_history_'* ]]
 
-declare -F vpn_query_acquire_host_lock >/dev/null
-declare -F vpn_query_init_host_preflight_log >/dev/null
-declare -F vpn_query_wait_for_idle >/dev/null
+declare -F host_fence_acquire_host_lock >/dev/null
+declare -F host_fence_init_host_preflight_log >/dev/null
+declare -F host_fence_wait_for_idle >/dev/null
 
-printf '%s\n' 'event-history producer host-fence adversarial probes passed'
+printf '%s\n' 'host-fence adversarial probes passed'

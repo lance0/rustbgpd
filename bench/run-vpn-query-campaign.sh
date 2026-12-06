@@ -4,9 +4,9 @@ set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 # shellcheck source-path=SCRIPTDIR/..
-# shellcheck source=docs/perf/event-history-host-fence.sh
+# shellcheck source=bench/host-fence.sh
 # shellcheck disable=SC1091 # Exact CI invocation does not pass the sourced file as an input.
-source "$root/docs/perf/event-history-host-fence.sh"
+source "$root/bench/host-fence.sh"
 
 smoke=0
 attempts=1
@@ -46,9 +46,9 @@ mkdir -p "$output/bin"
     exit 1
 }
 
-vpn_query_acquire_host_lock
-vpn_query_init_host_preflight_log "$output/host-preflight.tsv"
-vpn_query_wait_for_idle build "$output/host-preflight.tsv"
+host_fence_acquire_host_lock
+host_fence_init_host_preflight_log "$output/host-preflight.tsv"
+host_fence_wait_for_idle build "$output/host-preflight.tsv"
 source_commit=$(git -C "$root" rev-parse HEAD)
 source_tree=$(git -C "$root" rev-parse 'HEAD^{tree}')
 source_status=$(git -C "$root" status --porcelain=v1)
@@ -120,7 +120,7 @@ check_provenance() {
 }
 
 if ((smoke)); then
-    vpn_query_wait_for_idle smoke "$output/host-preflight.tsv"
+    host_fence_wait_for_idle smoke "$output/host-preflight.tsv"
     for target in timing allocation; do
         raw="$output/$target-raw.json"
         taskset -c "$declared_cpu" "$output/bin/vpn_query_$target" \
@@ -141,7 +141,7 @@ for attempt in $(seq 1 "$attempts"); do
             for case in U F; do
                 ((ordinal += 1))
                 check_provenance
-                vpn_query_wait_for_idle "attempt-$attempt-timing-$ordinal" \
+                host_fence_wait_for_idle "attempt-$attempt-timing-$ordinal" \
                     "$output/host-preflight.tsv"
                 raw="$output/attempt-$attempt/timing/raw.json"
                 set +e
@@ -173,7 +173,7 @@ for attempt in $(seq 1 "$attempts"); do
     done
 done
 check_provenance
-vpn_query_wait_for_idle allocation "$output/host-preflight.tsv"
+host_fence_wait_for_idle allocation "$output/host-preflight.tsv"
 set +e
 taskset -c "$declared_cpu" "$output/bin/vpn_query_allocation" \
     cell 1000000 U "$output/allocation-raw.json" "$declared_cpu"

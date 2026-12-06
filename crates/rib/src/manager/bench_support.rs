@@ -1735,14 +1735,6 @@ pub struct EvpnDataplaneQueryBenchReceipt {
     pub row_visits: usize,
 }
 
-/// The pre-LAN-1055 whole-table clone paid by every supervisor pass.
-#[must_use]
-pub fn bench_evpn_dataplane_legacy_snapshot(
-    rows: &[crate::route::EvpnRibRoute],
-) -> Vec<crate::route::EvpnRibRoute> {
-    rows.to_vec()
-}
-
 /// Time the production collection helper without receipt instrumentation.
 #[must_use]
 pub fn bench_evpn_dataplane_generation_query(

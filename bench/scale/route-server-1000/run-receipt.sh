@@ -108,7 +108,7 @@ competitors() {
       $1 != self && ($2 == "cargo" || $2 == "rustc" || $2 == "rustbgpd" ||
       $2 == "reloadstall" || $2 == "perf" || $2 ~ /^rrharness/ ||
       $2 ~ /^route_paging/ || $2 ~ /^rib_nlri_build/ || $2 ~ /^nlri_build/ ||
-      $2 ~ /^event_history_/ || $2 ~ /^codec/ || $2 ~ /^fanout/ ||
+      $2 ~ /^codec/ || $2 ~ /^fanout/ ||
       $2 ~ /^inbound_attrs/ || $2 ~ /^rib_ops/ || $2 ~ /^policy_eval/ ||
       $2 ~ /^explain_snapsho/ || $2 ~ /^bgperf/) { print $2 }'
 }

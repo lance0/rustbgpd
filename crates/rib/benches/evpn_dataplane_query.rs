@@ -9,7 +9,6 @@ use rustbgpd_rib::AttrSet;
 use rustbgpd_rib::route::{EvpnRibRoute, RouteOrigin};
 use rustbgpd_rib::{
     bench_evpn_dataplane_generation_query, bench_evpn_dataplane_generation_snapshot,
-    bench_evpn_dataplane_legacy_snapshot,
 };
 use rustbgpd_wire::{
     EthernetSegmentIdentifier, EthernetTagId, EvpnEadPerEvi, EvpnEs, EvpnImet, EvpnIpPrefixRoute,
@@ -129,16 +128,8 @@ fn bench(c: &mut Criterion) {
             );
             assert_eq!(unchanged.row_visits, 0);
             assert!(unchanged.routes.is_none());
-            assert_eq!(bench_evpn_dataplane_legacy_snapshot(&routes).len(), rows);
 
             group.throughput(Throughput::Elements(u64::try_from(rows).unwrap()));
-            group.bench_with_input(
-                BenchmarkId::new("legacy-whole-table", rows),
-                &routes,
-                |b, r| {
-                    b.iter(|| black_box(bench_evpn_dataplane_legacy_snapshot(black_box(r))));
-                },
-            );
             group.bench_with_input(
                 BenchmarkId::new("generation-changed", rows),
                 &routes,
