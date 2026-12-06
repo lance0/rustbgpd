@@ -201,7 +201,7 @@ fn prepare(opts: &FromBmpOpts<'_>, limits: Limits) -> Result<BmpSnapshot, String
         .iter()
         .map(|p| {
             p.parse()
-                .map_err(|e| format!("invalid --peer address {p:?}: {e}"))
+                .map_err(|e| format!("invalid --neighbor address {p:?}: {e}"))
         })
         .collect::<Result<_, _>>()?;
     let display = opts.file.display();
@@ -258,7 +258,7 @@ impl<R: std::io::Read> std::io::Read for InputBudget<R> {
 }
 
 /// Convert an in-memory capture into the snapshot text and notes under the
-/// default hard bounds: everything `from-bmp` does after parsing `--peer`
+/// default hard bounds: everything `from-bmp` does after parsing `--neighbor`
 /// and reading the file. Also the entry point for the `ribsnap_convert`
 /// fuzz target.
 ///
@@ -836,7 +836,7 @@ impl Importer {
                          current connection generation — the post-policy Adj-RIB-Out \
                          dump is incomplete and equality must never be asserted from \
                          it. Re-capture a complete stream (or exclude the peer with \
-                         --peer).",
+                         --neighbor).",
                         fam.name()
                     ));
                 }
@@ -1960,7 +1960,7 @@ mod tests {
         assert!(err.contains("ipv6_unicast"), "{err}");
         assert!(err.contains("End-of-RIB not seen"), "{err}");
 
-        // --peer can exclude the incomplete peer.
+        // --neighbor can exclude the incomplete peer.
         let (mut capture, info) = v4_peer_capture();
         capture.extend(route_monitoring(&info, &simple_announce([10, 0, 0, 0], 24)));
         capture.extend(route_monitoring(&info, &eor_v4()));
@@ -2437,7 +2437,7 @@ mod tests {
 
         let bad = vec!["not-an-ip".to_string()];
         let err = run(&opts(file.path(), &bad)).unwrap_err();
-        assert!(err.contains("invalid --peer"), "{err}");
+        assert!(err.contains("invalid --neighbor"), "{err}");
     }
 
     /// The public entry point maps refusal to exit 2 with no stdout.

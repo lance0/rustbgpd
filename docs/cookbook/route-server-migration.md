@@ -445,7 +445,7 @@ Prerequisites and limitations:
   member's End-of-RIB. **A peer/family without End-of-RIB is an
   incomplete dump and the conversion is refused (exit 2)** — a
   truncated capture must never read as "in sync". Exclude peers you
-  don't care about with `--neighbor` (alias `--peer`) if they never
+  don't care about with `--neighbor` if they never
   completed.
 - Live churn during the capture is fine: updates that interleave with
   the initial dump supersede it, and post-End-of-RIB stats (RFC 8671

@@ -549,7 +549,7 @@ fn malformed_keys_fail_before_connecting() {
         "http://127.0.0.1:1",
         &[
             "evpn",
-            "--peer",
+            "--neighbor",
             "192.0.2.1",
             "explain",
             "imet",

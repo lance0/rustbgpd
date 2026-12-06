@@ -32,7 +32,7 @@ negative_drops() {
         && python3 "$ORACLE" drops "$OUT/instances.json" "$OUT/vrfs.json" "$@"
 }
 retained() {
-    vtep_ctl evpn --peer 10.0.118.2 -j > "$OUT/retained-routes.json" \
+    vtep_ctl evpn --neighbor 10.0.118.2 -j > "$OUT/retained-routes.json" \
         && python3 "$ORACLE" retained "$OUT/retained-routes.json"
 }
 dump_state() {

@@ -87,6 +87,70 @@ fn valid_neighbor_addresses_and_list_mode_reach_transport() {
     }
 }
 
+/// The removed `--peer`, `--asn` and `--peer-asn` spellings are usage
+/// errors on the commands that used to accept them, and the error names
+/// the replacement.
+#[test]
+fn removed_flag_spellings_exit_usage_and_name_the_replacement() {
+    for (args, tip) in [
+        (
+            vec!["gshut", "--peer", "10.0.0.2"],
+            "`--peer` was removed; use `--neighbor`",
+        ),
+        (
+            vec![
+                "policy",
+                "stats",
+                "--peer=10.0.0.2",
+                "--direction",
+                "import",
+            ],
+            "`--peer` was removed; use `--neighbor`",
+        ),
+        (
+            vec!["events", "--peer", "10.0.0.2"],
+            "`--peer` was removed; use `--neighbor`",
+        ),
+        (
+            vec!["neighbor", "10.0.0.2", "add", "--asn", "65001"],
+            "`--asn` was removed; use `--remote-asn`",
+        ),
+        (
+            vec![
+                "dynamic-neighbor",
+                "add",
+                "10.0.0.0/24",
+                "--peer-group",
+                "edge",
+                "--asn",
+                "65001",
+            ],
+            "`--asn` was removed; use `--remote-asn`",
+        ),
+        (
+            vec![
+                "diff",
+                "snapshot",
+                "from-mrt",
+                "dump.mrt",
+                "--view",
+                "adj_rib_out_capture",
+                "--neighbor",
+                "192.0.2.1",
+                "--peer-asn",
+                "64500",
+            ],
+            "`--peer-asn` was removed; use `--neighbor-asn`",
+        ),
+    ] {
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(USAGE), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains(tip), "{args:?}: {error}");
+    }
+}
+
 #[test]
 fn help_and_man_distinguish_parsing_from_argument_validation() {
     for args in [vec!["--help"], vec!["man"]] {

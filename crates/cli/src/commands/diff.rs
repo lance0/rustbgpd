@@ -356,7 +356,7 @@ async fn run(connection: Connection, opts: &AdvertisedDiffOpts) -> Result<(Strin
     };
     if requested.is_empty() {
         return Err(op(
-            "nothing to compare: the snapshot contains no route records and no --peer was given"
+            "nothing to compare: the snapshot contains no route records and no --neighbor was given"
                 .to_string(),
         ));
     }
@@ -481,7 +481,7 @@ async fn run(connection: Connection, opts: &AdvertisedDiffOpts) -> Result<(Strin
             },
             limits,
         );
-        // An explicit scoped --peer goes out as given, so the daemon refuses
+        // An explicit scoped --neighbor goes out as given, so the daemon refuses
         // a scope that does not match; otherwise the configured scope.
         let selector = peer_filter.scoped_labels.get(peer_addr).unwrap_or(selector);
         fetch_advertised_into(
@@ -589,7 +589,7 @@ fn parse_peer_filter(peers: &[String]) -> Result<ParsedPeerFilter, CliError> {
         let bare = bare_ip_rpc_address(peer);
         let address = bare
             .parse::<IpAddr>()
-            .map_err(|e| CliError::Argument(format!("invalid --peer address {peer:?}: {e}")))?;
+            .map_err(|e| CliError::Argument(format!("invalid --neighbor address {peer:?}: {e}")))?;
         addresses.insert(address);
         if bare != peer {
             if let Some(existing) = scoped_labels.get(&address) {
@@ -597,7 +597,7 @@ fn parse_peer_filter(peers: &[String]) -> Result<ParsedPeerFilter, CliError> {
                 let requested_zone = peer.split_once('%').map(|(_, zone)| zone);
                 if existing_zone != requested_zone {
                     return Err(CliError::Argument(format!(
-                        "conflicting --peer scopes for {address}: {existing:?} and {peer:?}; \
+                        "conflicting --neighbor scopes for {address}: {existing:?} and {peer:?}; \
                          specify only one scope per link-local address"
                     )));
                 }
@@ -3492,7 +3492,7 @@ mod tests {
             "fe80:0:0:0:0:0:0:2%eth0"
         );
 
-        // An explicit scoped --peer goes out exactly as given, so the
+        // An explicit scoped --neighbor goes out exactly as given, so the
         // daemon judges its scope; the daemon refuses a bare link-local one.
         let requests = server.state.list_route_requests.lock().await;
         assert_eq!(requests.len(), 2);
@@ -3500,7 +3500,7 @@ mod tests {
         assert_eq!(requests[1].neighbor_address, "fe80:0:0:0:0:0:0:2%eth0");
         drop(requests);
 
-        // Without --peer, the configured scope selects the neighbor.
+        // Without --neighbor, the configured scope selects the neighbor.
         server.state.list_route_requests.lock().await.clear();
         *server.state.list_route_pages.lock().await =
             vec![page(vec![live_route("10.0.0.0", 0)], "", 1)];
@@ -3531,14 +3531,14 @@ mod tests {
         };
         assert_eq!(
             error.to_string(),
-            "conflicting --peer scopes for fe80::2: \"fe80::2%eth0\" and \
+            "conflicting --neighbor scopes for fe80::2: \"fe80::2%eth0\" and \
              \"fe80:0:0:0:0:0:0:2%eth1\"; specify only one scope per link-local address"
         );
     }
 
     #[tokio::test]
     async fn peer_filter_selects_and_content_after_trailer_is_malformed() {
-        // --peer restricts the comparison to the named peer.
+        // --neighbor restricts the comparison to the named peer.
         let other_peer = serde_json::json!({
             "record": "route",
             "peer": "203.0.113.9",

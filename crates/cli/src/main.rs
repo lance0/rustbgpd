@@ -170,11 +170,10 @@ pub enum RouteAspaState {
 // New commands and flags must follow these rules (LAN-329):
 //
 // - Neighbor noun: the canonical flag for selecting a BGP peer is
-//   `--neighbor` (the proto and product language). Always add
-//   `visible_alias = "peer"` so both spellings work; commands that
-//   take the address as a positional (`rbgp neighbor <ADDRESS>`)
-//   keep it positional. A legacy selector spelling (`--address`) stays
-//   as a hidden alias.
+//   `--neighbor` (the proto and product language), with no `--peer`
+//   alias; commands that take the address as a positional
+//   (`rbgp neighbor <ADDRESS>`) keep it positional. A legacy selector
+//   spelling (`--address`) stays as a hidden alias.
 // - One short flag has one meaning across the whole tree. Add a short
 //   form only when it maps to the same long name everywhere it appears.
 // - Enum values: multi-word values are snake_case, matching what JSON
@@ -191,8 +190,11 @@ pub enum RouteAspaState {
 //   neighbor, default and pagination rules with no exceptions.
 // - Next-hop address: use `--next-hop`; `rib add` keeps `--nexthop` as
 //   a visible compatibility alias.
-// - ASNs: a remote AS flag is `--remote-asn` (visible alias
-//   `--asn`); an unqualified "ASN" in output means the local AS.
+// - ASNs: a remote AS flag is `--remote-asn` (`--neighbor-asn` where it
+//   pairs with `--neighbor`), never `--asn` or `--peer-asn`; an
+//   unqualified "ASN" in output means the local AS. The removed spellings
+//   `--peer`, `--asn` and `--peer-asn` fail with a tip naming the
+//   replacement (`REMOVED_FLAG_SPELLINGS`).
 // - TOML and policy-program file arguments are positional (`policy check
 //   FILE`, `policy fmt FILE...`, `config diff CANDIDATE`), never
 //   `--from-file` flags. The JSON CRUD commands (`policy set`,
@@ -512,7 +514,7 @@ enum Command {
         route_type: Option<u32>,
 
         /// Neighbor IP address filter (list mode only)
-        #[arg(long = "neighbor", visible_alias = "peer", value_name = "NEIGHBOR")]
+        #[arg(long = "neighbor", value_name = "NEIGHBOR")]
         peer: Option<String>,
 
         /// Route Distinguisher filter (list mode only), e.g. "65000:100"
@@ -536,12 +538,7 @@ enum Command {
         action: Option<EventsAction>,
 
         /// Neighbor address filter
-        #[arg(
-            long = "neighbor",
-            visible_alias = "peer",
-            alias = "address",
-            value_name = "NEIGHBOR"
-        )]
+        #[arg(long = "neighbor", alias = "address", value_name = "NEIGHBOR")]
         address: Option<String>,
 
         /// Address family filter
@@ -639,7 +636,6 @@ enum Command {
         /// Neighbor address; this or --all is required
         #[arg(
             long = "neighbor",
-            visible_alias = "peer",
             conflicts_with = "all",
             value_parser = parse_scope_neighbor
         )]
@@ -1042,7 +1038,7 @@ enum PolicyAction {
         /// Neighbor address: restricts the import snapshot to one
         /// peer's retained post-policy Adj-RIB-In, or sets the export
         /// evaluation target
-        #[arg(long = "neighbor", visible_alias = "peer")]
+        #[arg(long = "neighbor")]
         neighbor: Option<String>,
         /// Address family filter (ipv4_unicast, ipv6_unicast)
         #[arg(short = 'a', long)]
@@ -1086,7 +1082,7 @@ enum PolicyAction {
         #[arg(long, value_name = "MEMBER")]
         replace: Option<String>,
         /// Export target whose installed chain is the baseline
-        #[arg(long = "neighbor", visible_alias = "peer")]
+        #[arg(long = "neighbor")]
         neighbor: String,
         /// Address family filter (ipv4_unicast, ipv6_unicast)
         #[arg(short = 'a', long)]
@@ -1138,11 +1134,7 @@ enum PolicyAction {
     #[command(visible_alias = "counters")]
     Stats {
         /// Restrict to one neighbor's installed chain
-        #[arg(
-            long = "neighbor",
-            visible_alias = "peer",
-            conflicts_with = "allow_partial"
-        )]
+        #[arg(long = "neighbor", conflicts_with = "allow_partial")]
         neighbor: Option<String>,
         /// Direction: import, export, or both
         #[arg(long, value_parser = ["import", "export", "both"])]
@@ -1162,7 +1154,7 @@ enum PolicyAction {
     /// answer as `rib --prefix <cidr> advertised <neighbor> --explain`.
     Explain {
         /// Neighbor (peer) address whose decision to explain
-        #[arg(long, visible_alias = "peer")]
+        #[arg(long)]
         neighbor: String,
         /// Prefix in CIDR form, e.g. `192.0.2.0/24` or `2001:db8::/32`
         #[arg(long)]
@@ -1199,7 +1191,7 @@ enum PolicyChainAction {
     /// `--neighbor` is given.
     Show {
         /// Neighbor address (omit for the global chains)
-        #[arg(long, visible_alias = "peer")]
+        #[arg(long)]
         neighbor: Option<String>,
     },
     /// Replace the import chain
@@ -1249,7 +1241,6 @@ struct ChainScope {
     /// Neighbor address; this or --global is required
     #[arg(
         long,
-        visible_alias = "peer",
         conflicts_with = "global",
         value_parser = parse_scope_neighbor
     )]
@@ -1337,7 +1328,7 @@ enum DynamicNeighborAction {
         #[arg(long)]
         peer_group: String,
         /// Expected remote ASN (0 = accept any ASN from OPEN)
-        #[arg(long = "remote-asn", visible_alias = "asn", default_value_t = 0)]
+        #[arg(long = "remote-asn", default_value_t = 0)]
         asn: u32,
         /// Optional description
         #[arg(long)]
@@ -1400,7 +1391,7 @@ enum NeighborAction {
     Add {
         /// Remote AS of the peer: a number, `external` (any AS but the local
         /// one) or `internal` (the local AS, shown by `rbgp global`)
-        #[arg(long = "remote-asn", visible_alias = "asn", value_parser = commands::neighbor::parse_remote_asn)]
+        #[arg(long = "remote-asn", value_parser = commands::neighbor::parse_remote_asn)]
         asn: commands::neighbor::RemoteAsnArg,
         /// Description
         #[arg(long)]
@@ -1522,7 +1513,7 @@ enum DiffAction {
     Advertised {
         /// Neighbor address to compare; may be repeated. Omit to compare
         /// every peer present in the snapshot.
-        #[arg(long = "neighbor", visible_alias = "peer", value_name = "NEIGHBOR")]
+        #[arg(long = "neighbor", value_name = "NEIGHBOR")]
         peer: Vec<String>,
 
         /// Path to the incumbent `rbgp-ribsnap/2` NDJSON snapshot
@@ -1629,15 +1620,11 @@ enum SnapshotAction {
         view: String,
 
         /// Neighbor address the captured routes were advertised to
-        #[arg(long = "neighbor", visible_alias = "peer", value_name = "NEIGHBOR")]
+        #[arg(long = "neighbor", value_name = "NEIGHBOR")]
         peer: String,
 
         /// ASN of that neighbor
-        #[arg(
-            long = "neighbor-asn",
-            visible_alias = "peer-asn",
-            value_name = "NEIGHBOR_ASN"
-        )]
+        #[arg(long = "neighbor-asn", value_name = "NEIGHBOR_ASN")]
         peer_asn: u32,
 
         /// Free-form provenance label appended to the header `source`
@@ -1676,7 +1663,7 @@ enum SnapshotAction {
         /// Neighbor address to emit; may be repeated. Omit to emit every
         /// complete global-instance peer (all of which must then be
         /// complete)
-        #[arg(long = "neighbor", visible_alias = "peer", value_name = "NEIGHBOR")]
+        #[arg(long = "neighbor", value_name = "NEIGHBOR")]
         peer: Vec<String>,
 
         /// Free-form provenance label appended to the header `source`
@@ -1872,7 +1859,7 @@ enum RibAction {
         #[arg(long)]
         prefix: Option<String>,
         /// Source neighbor-address filter
-        #[arg(long = "neighbor", visible_alias = "peer", value_name = "NEIGHBOR")]
+        #[arg(long = "neighbor", value_name = "NEIGHBOR")]
         peer: Option<String>,
         /// Maximum FIB status rows in this page; omit for the full snapshot
         #[arg(
@@ -1893,7 +1880,7 @@ enum RibAction {
         #[arg(short = 'a', long)]
         family: Option<String>,
         /// Neighbor IP address filter
-        #[arg(long = "neighbor", visible_alias = "peer", value_name = "NEIGHBOR")]
+        #[arg(long = "neighbor", value_name = "NEIGHBOR")]
         peer: Option<String>,
         /// NLRI type filter (1=node, 2=link, 3=IPv4 prefix, 4=IPv6 prefix)
         #[arg(long)]
@@ -1907,7 +1894,7 @@ enum RibAction {
         #[arg(id = "family_view_family", short = 'a', long = "family", global = true)]
         family: Option<String>,
         /// Source neighbor filter for best routes; peer views take a positional neighbor.
-        #[arg(long = "neighbor", visible_alias = "peer", value_name = "NEIGHBOR")]
+        #[arg(long = "neighbor", value_name = "NEIGHBOR")]
         peer: Option<String>,
         #[command(subcommand)]
         view: Option<FamilyRibViewAction>,
@@ -1937,7 +1924,7 @@ enum RibAction {
         #[arg(id = "family_view_family", short = 'a', long = "family", global = true)]
         family: Option<String>,
         /// Source neighbor filter for best routes; peer views take a positional neighbor.
-        #[arg(long = "neighbor", visible_alias = "peer", value_name = "NEIGHBOR")]
+        #[arg(long = "neighbor", value_name = "NEIGHBOR")]
         peer: Option<String>,
         #[command(subcommand)]
         view: Option<FamilyRibViewAction>,
@@ -1960,7 +1947,7 @@ enum RibAction {
     #[command(name = "rtc")]
     Rtc {
         /// Neighbor IP address filter
-        #[arg(long = "neighbor", visible_alias = "peer", value_name = "NEIGHBOR")]
+        #[arg(long = "neighbor", value_name = "NEIGHBOR")]
         peer: Option<String>,
         #[command(subcommand)]
         view: Option<FamilyRibViewAction>,
@@ -2103,12 +2090,7 @@ enum EventsAction {
         categories: Vec<String>,
 
         /// Neighbor address filter
-        #[arg(
-            long = "neighbor",
-            visible_alias = "peer",
-            alias = "address",
-            value_name = "NEIGHBOR"
-        )]
+        #[arg(long = "neighbor", alias = "address", value_name = "NEIGHBOR")]
         address: Option<String>,
 
         /// Address family filter
@@ -2136,12 +2118,7 @@ enum EventsAction {
     /// Show recent session lifecycle events
     Sessions {
         /// Neighbor address filter
-        #[arg(
-            long = "neighbor",
-            visible_alias = "peer",
-            alias = "address",
-            value_name = "NEIGHBOR"
-        )]
+        #[arg(long = "neighbor", alias = "address", value_name = "NEIGHBOR")]
         address: Option<String>,
 
         /// Session event type filter (comma-separated)
@@ -2163,12 +2140,7 @@ enum EventsAction {
     /// Show recent policy / neighbor-set / peer-group / chain mutation events
     Policy {
         /// Neighbor address filter. Only peer-scoped policy events match.
-        #[arg(
-            long = "neighbor",
-            visible_alias = "peer",
-            alias = "address",
-            value_name = "NEIGHBOR"
-        )]
+        #[arg(long = "neighbor", alias = "address", value_name = "NEIGHBOR")]
         address: Option<String>,
 
         /// Policy event type filter (comma-separated)
@@ -2190,12 +2162,7 @@ enum EventsAction {
     /// Show recent EVPN route events
     Evpn {
         /// Neighbor address filter. Matches current and previous best-path peer.
-        #[arg(
-            long = "neighbor",
-            visible_alias = "peer",
-            alias = "address",
-            value_name = "NEIGHBOR"
-        )]
+        #[arg(long = "neighbor", alias = "address", value_name = "NEIGHBOR")]
         address: Option<String>,
 
         /// EVPN route type filter (1..=6)
@@ -2283,7 +2250,7 @@ struct EvpnLocViewArgs {
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=6))]
     route_type: Option<u32>,
     /// Source neighbor filter for the installed best route.
-    #[arg(long = "neighbor", visible_alias = "peer")]
+    #[arg(long = "neighbor")]
     peer: Option<String>,
     /// Exact Route Distinguisher (text or 0x plus 16 raw hex digits).
     #[arg(long, value_parser = commands::evpn::parse_page_rd)]
@@ -3525,9 +3492,55 @@ fn group_root_help(command: clap::Command) -> clap::Command {
 /// detailed "changes present" and "red checks" codes.
 const USAGE_EXIT_CODE: i32 = 64;
 
+/// Flag spellings removed before v1, with their replacements. Clap's
+/// similarity tip cannot connect `--peer` to `--neighbor`, so a parse
+/// failure on one of these adds an explicit tip.
+const REMOVED_FLAG_SPELLINGS: [(&str, &str); 3] = [
+    ("--peer", "--neighbor"),
+    ("--asn", "--remote-asn"),
+    ("--peer-asn", "--neighbor-asn"),
+];
+
+/// Replace clap's tips with one naming the replacement when `error` rejects
+/// a removed flag spelling (`--peer 192.0.2.1` and `--peer=192.0.2.1`
+/// alike). Clap's own "similar argument" tip would point `--peer` at
+/// `--pager`, so it is dropped rather than shown beside the real one.
+fn with_removed_flag_tip(error: clap::Error, command: &clap::Command) -> clap::Error {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    if error.kind() != ErrorKind::UnknownArgument {
+        return error;
+    }
+    let Some(ContextValue::String(argument)) = error.get(ContextKind::InvalidArg) else {
+        return error;
+    };
+    let flag = argument
+        .split_once('=')
+        .map_or(argument.as_str(), |(flag, _)| flag);
+    let Some((removed, replacement)) = REMOVED_FLAG_SPELLINGS
+        .iter()
+        .find(|(removed, _)| *removed == flag)
+    else {
+        return error;
+    };
+    let mut replaced = clap::Error::new(ErrorKind::UnknownArgument).with_cmd(command);
+    for (kind, value) in error.context() {
+        if !matches!(kind, ContextKind::SuggestedArg | ContextKind::Suggested) {
+            replaced.insert(kind, value.clone());
+        }
+    }
+    let tip = format!("`{removed}` was removed; use `{replacement}`");
+    replaced.insert(
+        ContextKind::Suggested,
+        ContextValue::StyledStrs(vec![tip.into()]),
+    );
+    replaced
+}
+
 fn parse_cli(binary_name: &'static str) -> Cli {
-    cli_command(binary_name)
-        .try_get_matches()
+    let mut command = cli_command(binary_name);
+    command
+        .try_get_matches_from_mut(std::env::args_os())
+        .map_err(|error| with_removed_flag_tip(error, &command))
         .and_then(|matches| Cli::from_arg_matches(&matches))
         .unwrap_or_else(|error| {
             // `--help` and `--version` arrive here too and still exit 0.
@@ -8176,7 +8189,7 @@ printf '%s\n' "${COMPREPLY[@]}"
             "neighbor",
             "10.0.0.1",
             "add",
-            "--asn",
+            "--remote-asn",
             "65001",
             "--role",
             "provider",
@@ -8217,7 +8230,7 @@ printf '%s\n' "${COMPREPLY[@]}"
                 "neighbor",
                 "10.0.0.1",
                 "add",
-                "--asn",
+                "--remote-asn",
                 "65001",
                 "--max-prefix-restart-seconds",
                 "0",
@@ -8235,7 +8248,7 @@ printf '%s\n' "${COMPREPLY[@]}"
             "neighbor",
             "10.0.0.1",
             "add",
-            "--asn",
+            "--remote-asn",
             "65001",
             "--strict-role",
             "--per-client-best",
@@ -8266,7 +8279,7 @@ printf '%s\n' "${COMPREPLY[@]}"
             "neighbor",
             "10.0.0.2",
             "add",
-            "--asn",
+            "--remote-asn",
             "65002",
             "--route-server-client",
             "--no-per-client-best",
@@ -8299,7 +8312,7 @@ printf '%s\n' "${COMPREPLY[@]}"
                 "neighbor",
                 "10.0.0.1",
                 "add",
-                "--asn",
+                "--remote-asn",
                 "65001",
                 flag,
             ];
@@ -8341,7 +8354,14 @@ printf '%s\n' "${COMPREPLY[@]}"
             &["--no-add-path", "--paths-limit-receive-max", "0"],
         ];
         for conflicting in cases {
-            let mut args = vec!["rbgp", "neighbor", "10.0.0.1", "add", "--asn", "65001"];
+            let mut args = vec![
+                "rbgp",
+                "neighbor",
+                "10.0.0.1",
+                "add",
+                "--remote-asn",
+                "65001",
+            ];
             args.extend_from_slice(conflicting);
             let error = match Cli::try_parse_from(args) {
                 Ok(_) => panic!("conflicting flags parsed: {conflicting:?}"),
@@ -8377,7 +8397,7 @@ printf '%s\n' "${COMPREPLY[@]}"
                 "neighbor",
                 "10.0.0.1",
                 "add",
-                "--asn",
+                "--remote-asn",
                 "65001",
             ];
             args.extend_from_slice(flags);
@@ -8424,7 +8444,7 @@ printf '%s\n' "${COMPREPLY[@]}"
             "neighbor",
             "10.0.0.1",
             "add",
-            "--asn",
+            "--remote-asn",
             "65001",
             "--role",
             "provider",
@@ -8451,7 +8471,7 @@ printf '%s\n' "${COMPREPLY[@]}"
             "neighbor",
             "10.0.0.1",
             "add",
-            "--asn",
+            "--remote-asn",
             "65001",
             "--required-families",
             "ipv4_unicast",
@@ -9492,7 +9512,7 @@ printf '%s\n' "${COMPREPLY[@]}"
             "bgpls",
             "--family",
             "linkstate_vpn",
-            "--peer",
+            "--neighbor",
             "192.0.2.1",
             "--nlri-type",
             "1",
@@ -9606,7 +9626,7 @@ printf '%s\n' "${COMPREPLY[@]}"
             "route_limit_exceeded",
             "--prefix",
             "203.0.113.0/24",
-            "--peer",
+            "--neighbor",
             "198.51.100.2",
             "--limit",
             "50",
@@ -9715,7 +9735,7 @@ printf '%s\n' "${COMPREPLY[@]}"
             "rbgp",
             "diff",
             "advertised",
-            "--peer",
+            "--neighbor",
             "192.0.2.1",
             "--against",
             "incumbent.ndjson",
@@ -9922,7 +9942,7 @@ printf '%s\n' "${COMPREPLY[@]}"
             vec!["received", "192.0.2.1", "--rd", "0x0002"],
             vec!["received", "fe80::1%"],
             vec!["received", "2001:db8::1%eth0"],
-            vec!["--peer", "192.0.2.2", "received", "192.0.2.1"],
+            vec!["--neighbor", "192.0.2.2", "received", "192.0.2.1"],
             vec!["--rd", "65000:100", "advertised", "192.0.2.1"],
             vec!["--route-type", "2", "received", "192.0.2.1"],
         ] {
@@ -10372,7 +10392,7 @@ printf '%s\n' "${COMPREPLY[@]}"
         );
         for scoped in [
             "rbgp policy chain clear-import --neighbor 10.0.0.2",
-            "rbgp policy chain set-export --peer 10.0.0.2 p1",
+            "rbgp policy chain set-export --neighbor 10.0.0.2 p1",
             "rbgp policy chain show",
             "rbgp gshut --neighbor 10.0.0.2",
             "rbgp neighbor",
@@ -11164,99 +11184,96 @@ printf '%s\n' "${COMPREPLY[@]}"
         assert!(man.contains("64 parser or usage error"), "man was: {man}");
     }
 
-    /// LAN-329 noun standardization: `--neighbor` is canonical,
-    /// `--peer` stays as a visible compatibility alias (and vice versa
-    /// on args that were already `--neighbor`).
+    /// `--neighbor` selects one peer on each of these commands.
     #[test]
-    fn neighbor_and_peer_flags_are_interchangeable() {
-        for flag in ["--neighbor", "--peer"] {
-            let cli = Cli::try_parse_from(["rbgp", "gshut", flag, "10.0.0.1"]).unwrap();
-            let Command::Gshut { neighbor, .. } = cli.command else {
-                panic!("expected Gshut");
-            };
-            assert_eq!(neighbor.as_deref(), Some("10.0.0.1"), "gshut {flag}");
+    fn neighbor_flag_selects_a_peer() {
+        let flag = "--neighbor";
+        let cli = Cli::try_parse_from(["rbgp", "gshut", flag, "10.0.0.1"]).unwrap();
+        let Command::Gshut { neighbor, .. } = cli.command else {
+            panic!("expected Gshut");
+        };
+        assert_eq!(neighbor.as_deref(), Some("10.0.0.1"), "gshut {flag}");
 
-            let cli = Cli::try_parse_from([
-                "rbgp",
-                "diff",
-                "advertised",
-                flag,
-                "10.0.0.1",
-                "--against",
-                "snap.ndjson",
-            ])
-            .unwrap();
-            let Command::Diff {
-                action: DiffAction::Advertised { peer, .. },
-            } = cli.command
-            else {
-                panic!("expected Diff Advertised");
-            };
-            assert_eq!(peer, vec!["10.0.0.1"], "diff advertised {flag}");
+        let cli = Cli::try_parse_from([
+            "rbgp",
+            "diff",
+            "advertised",
+            flag,
+            "10.0.0.1",
+            "--against",
+            "snap.ndjson",
+        ])
+        .unwrap();
+        let Command::Diff {
+            action: DiffAction::Advertised { peer, .. },
+        } = cli.command
+        else {
+            panic!("expected Diff Advertised");
+        };
+        assert_eq!(peer, vec!["10.0.0.1"], "diff advertised {flag}");
 
-            let cli = Cli::try_parse_from([
-                "rbgp",
-                "policy",
-                "explain",
-                flag,
-                "10.0.0.1",
-                "--prefix",
-                "10.0.0.0/24",
-                "--direction",
-                "import",
-            ])
-            .unwrap();
-            let Command::Policy {
-                action: PolicyAction::Explain { neighbor, .. },
-            } = cli.command
-            else {
-                panic!("expected Policy Explain");
-            };
-            assert_eq!(neighbor, "10.0.0.1", "policy explain {flag}");
+        let cli = Cli::try_parse_from([
+            "rbgp",
+            "policy",
+            "explain",
+            flag,
+            "10.0.0.1",
+            "--prefix",
+            "10.0.0.0/24",
+            "--direction",
+            "import",
+        ])
+        .unwrap();
+        let Command::Policy {
+            action: PolicyAction::Explain { neighbor, .. },
+        } = cli.command
+        else {
+            panic!("expected Policy Explain");
+        };
+        assert_eq!(neighbor, "10.0.0.1", "policy explain {flag}");
 
-            let cli = Cli::try_parse_from([
-                "rbgp",
-                "policy",
-                "stats",
-                flag,
-                "10.0.0.1",
-                "--direction",
-                "export",
-            ])
-            .unwrap();
-            let Command::Policy {
-                action: PolicyAction::Stats { neighbor, .. },
-            } = cli.command
-            else {
-                panic!("expected Policy Stats");
-            };
-            assert_eq!(neighbor.as_deref(), Some("10.0.0.1"), "policy stats {flag}");
+        let cli = Cli::try_parse_from([
+            "rbgp",
+            "policy",
+            "stats",
+            flag,
+            "10.0.0.1",
+            "--direction",
+            "export",
+        ])
+        .unwrap();
+        let Command::Policy {
+            action: PolicyAction::Stats { neighbor, .. },
+        } = cli.command
+        else {
+            panic!("expected Policy Stats");
+        };
+        assert_eq!(neighbor.as_deref(), Some("10.0.0.1"), "policy stats {flag}");
 
-            let cli = Cli::try_parse_from(["rbgp", "rib", "vpn", flag, "10.0.0.1"]).unwrap();
-            let Command::Rib {
-                action: Some(RibAction::Vpn { peer, .. }),
-                ..
-            } = cli.command
-            else {
-                panic!("expected Rib Vpn");
-            };
-            assert_eq!(peer.as_deref(), Some("10.0.0.1"), "rib vpn {flag}");
+        let cli = Cli::try_parse_from(["rbgp", "rib", "vpn", flag, "10.0.0.1"]).unwrap();
+        let Command::Rib {
+            action: Some(RibAction::Vpn { peer, .. }),
+            ..
+        } = cli.command
+        else {
+            panic!("expected Rib Vpn");
+        };
+        assert_eq!(peer.as_deref(), Some("10.0.0.1"), "rib vpn {flag}");
 
-            let cli = Cli::try_parse_from(["rbgp", "evpn", flag, "10.0.0.1"]).unwrap();
-            let Command::Evpn { peer, .. } = cli.command else {
-                panic!("expected Evpn");
-            };
-            assert_eq!(peer.as_deref(), Some("10.0.0.1"), "evpn {flag}");
-        }
+        let cli = Cli::try_parse_from(["rbgp", "evpn", flag, "10.0.0.1"]).unwrap();
+        let Command::Evpn { peer, .. } = cli.command else {
+            panic!("expected Evpn");
+        };
+        assert_eq!(peer.as_deref(), Some("10.0.0.1"), "evpn {flag}");
     }
 
     /// Additive spellings: `events` and `diff snapshot` take `--neighbor`
-    /// (legacy `--address`/`--peer` still parse), IMET mutations take
+    /// (legacy `--address` still parses on `events`), IMET mutations take
     /// `--originator-ip`, `rib add --origin` takes names, and multi-word
     /// enum values accept the other separator.
     #[test]
     fn flag_vocabulary_aliases_parse() {
-        for flag in ["--neighbor", "--peer", "--address"] {
+        for flag in ["--neighbor", "--address"] {
             let cli = Cli::try_parse_from(["rbgp", "events", flag, "10.0.0.1"]).unwrap();
             let Command::Events { address, .. } = cli.command else {
                 panic!("expected Events");
@@ -11267,62 +11284,61 @@ printf '%s\n' "${COMPREPLY[@]}"
                     .unwrap_or_else(|error| panic!("events {sub} {flag}: {error}"));
             }
         }
-        for (flag, asn_flag) in [("--neighbor", "--neighbor-asn"), ("--peer", "--peer-asn")] {
-            let cli = Cli::try_parse_from([
-                "rbgp",
-                "diff",
-                "snapshot",
-                "from-mrt",
-                "dump.mrt",
-                "--view",
-                "adj_rib_out_capture",
-                flag,
-                "192.0.2.1",
-                asn_flag,
-                "64500",
-            ])
-            .unwrap();
-            let Command::Diff {
-                action:
-                    DiffAction::Snapshot {
-                        action:
-                            SnapshotAction::FromMrt {
-                                peer,
-                                view,
-                                peer_asn,
-                                ..
-                            },
-                    },
-            } = cli.command
-            else {
-                panic!("expected from-mrt");
-            };
-            assert_eq!(
-                (peer.as_str(), view.as_str(), peer_asn),
-                ("192.0.2.1", "adj-rib-out-capture", 64500),
-                "from-mrt {flag} {asn_flag}"
-            );
-            let cli = Cli::try_parse_from([
-                "rbgp",
-                "diff",
-                "snapshot",
-                "from-bmp",
-                "cap.bmp",
-                flag,
-                "192.0.2.1",
-            ])
-            .unwrap();
-            let Command::Diff {
-                action:
-                    DiffAction::Snapshot {
-                        action: SnapshotAction::FromBmp { peer, .. },
-                    },
-            } = cli.command
-            else {
-                panic!("expected from-bmp");
-            };
-            assert_eq!(peer, ["192.0.2.1"], "from-bmp {flag}");
-        }
+        let (flag, asn_flag) = ("--neighbor", "--neighbor-asn");
+        let cli = Cli::try_parse_from([
+            "rbgp",
+            "diff",
+            "snapshot",
+            "from-mrt",
+            "dump.mrt",
+            "--view",
+            "adj_rib_out_capture",
+            flag,
+            "192.0.2.1",
+            asn_flag,
+            "64500",
+        ])
+        .unwrap();
+        let Command::Diff {
+            action:
+                DiffAction::Snapshot {
+                    action:
+                        SnapshotAction::FromMrt {
+                            peer,
+                            view,
+                            peer_asn,
+                            ..
+                        },
+                },
+        } = cli.command
+        else {
+            panic!("expected from-mrt");
+        };
+        assert_eq!(
+            (peer.as_str(), view.as_str(), peer_asn),
+            ("192.0.2.1", "adj-rib-out-capture", 64500),
+            "from-mrt {flag} {asn_flag}"
+        );
+        let cli = Cli::try_parse_from([
+            "rbgp",
+            "diff",
+            "snapshot",
+            "from-bmp",
+            "cap.bmp",
+            flag,
+            "192.0.2.1",
+        ])
+        .unwrap();
+        let Command::Diff {
+            action:
+                DiffAction::Snapshot {
+                    action: SnapshotAction::FromBmp { peer, .. },
+                },
+        } = cli.command
+        else {
+            panic!("expected from-bmp");
+        };
+        assert_eq!(peer, ["192.0.2.1"], "from-bmp {flag}");
         for verb in ["add-imet", "delete-imet"] {
             for flag in ["--ip", "--originator-ip"] {
                 let mut args = vec!["rbgp", "evpn", verb, "--rd", "65000:1", flag, "192.0.2.9"];
@@ -11598,9 +11614,10 @@ printf '%s\n' "${COMPREPLY[@]}"
 
     /// Tree-wide flag vocabulary guard (see the CLI conventions block).
     /// Fails when one short flag maps to two long names, when a
-    /// peer-selecting flag (`--neighbor`, `--peer` or `--address` in any
-    /// spelling) is not canonical `--neighbor` with the visible `--peer`
-    /// alias, when one flag name carries two different defaults, when a
+    /// peer-selecting flag (`--neighbor` or `--address` in any spelling) is
+    /// not canonical `--neighbor`, when any flag's long name or alias is a
+    /// removed spelling (`--peer`, `--asn`, `--peer-asn`), when one flag
+    /// name carries two different defaults, when a
     /// `--limit` accepts 0 (everything is `--all`), or when a
     /// `--page-token` has no `--limit` beside it.
     #[test]
@@ -11642,18 +11659,23 @@ printf '%s\n' "${COMPREPLY[@]}"
                         .insert(default);
                 }
                 let aliases = arg.get_all_aliases().unwrap_or_default();
-                let selects_peer = std::iter::once(long)
-                    .chain(aliases)
-                    .any(|name| matches!(name, "neighbor" | "peer" | "address"));
-                let canonical = long == "neighbor"
-                    && arg
-                        .get_visible_aliases()
-                        .unwrap_or_default()
-                        .contains(&"peer");
-                if selects_peer && !canonical {
+                let names = || std::iter::once(long).chain(aliases.iter().copied());
+                for name in names() {
+                    let flag = format!("--{name}");
+                    if let Some((_, replacement)) = REMOVED_FLAG_SPELLINGS
+                        .iter()
+                        .find(|(removed, _)| *removed == flag)
+                    {
+                        problems.push(format!(
+                            "`{path} --{long}` spells the removed `{flag}`; use `{replacement}` \
+                             with no alias"
+                        ));
+                    }
+                }
+                let selects_peer = names().any(|name| matches!(name, "neighbor" | "address"));
+                if selects_peer && long != "neighbor" {
                     problems.push(format!(
-                        "`{path} --{long}` selects a peer: use long = \"neighbor\", \
-                         visible_alias = \"peer\""
+                        "`{path} --{long}` selects a peer: use long = \"neighbor\""
                     ));
                 }
                 // Probe this flag's own value parser in isolation.
@@ -11711,21 +11733,20 @@ printf '%s\n' "${COMPREPLY[@]}"
                 }
             }
         ));
-        for flag in ["--neighbor", "--peer"] {
-            let error = Cli::try_parse_from([
-                "rbgp",
-                "policy",
-                "stats",
-                "--direction",
-                "both",
-                "--allow-partial",
-                flag,
-                "192.0.2.1",
-            ])
-            .err()
-            .unwrap();
-            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
-        }
+        let flag = "--neighbor";
+        let error = Cli::try_parse_from([
+            "rbgp",
+            "policy",
+            "stats",
+            "--direction",
+            "both",
+            "--allow-partial",
+            flag,
+            "192.0.2.1",
+        ])
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     /// `policy stats` and `policy explain` used to default to opposite
@@ -11783,45 +11804,43 @@ printf '%s\n' "${COMPREPLY[@]}"
         .unwrap();
     }
 
-    /// LAN-329: `--remote-asn` is canonical, `--asn` stays as a
-    /// visible compatibility alias.
+    /// `--remote-asn` sets the remote AS on both `add` commands.
     #[test]
-    fn remote_asn_and_asn_flags_are_interchangeable() {
-        for flag in ["--remote-asn", "--asn"] {
-            let cli = Cli::try_parse_from(["rbgp", "neighbor", "10.0.0.1", "add", flag, "65001"])
-                .unwrap();
-            let Command::Neighbor {
-                action: Some(NeighborAction::Add { asn, .. }),
-                ..
-            } = cli.command
-            else {
-                panic!("expected Neighbor Add");
-            };
-            assert_eq!(
-                asn,
-                commands::neighbor::RemoteAsnArg::Number(65001),
-                "neighbor add {flag}"
-            );
+    fn remote_asn_flag_sets_the_remote_as() {
+        let flag = "--remote-asn";
+        let cli =
+            Cli::try_parse_from(["rbgp", "neighbor", "10.0.0.1", "add", flag, "65001"]).unwrap();
+        let Command::Neighbor {
+            action: Some(NeighborAction::Add { asn, .. }),
+            ..
+        } = cli.command
+        else {
+            panic!("expected Neighbor Add");
+        };
+        assert_eq!(
+            asn,
+            commands::neighbor::RemoteAsnArg::Number(65001),
+            "neighbor add {flag}"
+        );
 
-            let cli = Cli::try_parse_from([
-                "rbgp",
-                "dynamic-neighbor",
-                "add",
-                "10.0.0.0/24",
-                "--peer-group",
-                "edge",
-                flag,
-                "65001",
-            ])
-            .unwrap();
-            let Command::DynamicNeighbor {
-                action: DynamicNeighborAction::Add { asn, .. },
-            } = cli.command
-            else {
-                panic!("expected DynamicNeighbor Add");
-            };
-            assert_eq!(asn, 65001, "dynamic-neighbor add {flag}");
-        }
+        let cli = Cli::try_parse_from([
+            "rbgp",
+            "dynamic-neighbor",
+            "add",
+            "10.0.0.0/24",
+            "--peer-group",
+            "edge",
+            flag,
+            "65001",
+        ])
+        .unwrap();
+        let Command::DynamicNeighbor {
+            action: DynamicNeighborAction::Add { asn, .. },
+        } = cli.command
+        else {
+            panic!("expected DynamicNeighbor Add");
+        };
+        assert_eq!(asn, 65001, "dynamic-neighbor add {flag}");
     }
 
     /// ADR-0122 L1: config candidates are positional, while JSON CRUD keeps

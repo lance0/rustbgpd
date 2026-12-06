@@ -782,7 +782,7 @@ impl PeerManager {
                 warn!(
                     peer = %peer_ip,
                     hint = %format_args!(
-                        "to accept: rbgp neighbor {peer_ip} add --asn <REMOTE_ASN>"
+                        "to accept: rbgp neighbor {peer_ip} add --remote-asn <REMOTE_ASN>"
                     ),
                     suppressed,
                     "inbound connection from unknown peer, dropping"

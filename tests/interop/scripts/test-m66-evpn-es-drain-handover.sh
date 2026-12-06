@@ -169,7 +169,7 @@ assert_pe1_routes_absent() {
         ok "$label: pe1 Type 4 / EAD-per-ES / EAD-per-EVI / Type 2 all absent from the vtep RIB"
     else
         fail "$label: pe1 routes still present (t4=$t4 ead_es=$ead_es ead_evi=$ead_evi t2=$t2)"
-        vtep_ctl evpn --peer "$PE1_IP" 2>/dev/null >&2 || true
+        vtep_ctl evpn --neighbor "$PE1_IP" 2>/dev/null >&2 || true
     fi
 }
 

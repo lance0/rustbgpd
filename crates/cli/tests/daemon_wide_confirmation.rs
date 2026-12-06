@@ -164,7 +164,7 @@ fn explicit_scope_flags_conflict_with_neighbor() {
             "chain",
             "set-export",
             "--global",
-            "--peer",
+            "--neighbor",
             "10.0.0.2",
             "p1",
         ],
@@ -212,11 +212,18 @@ async fn empty_scope_neighbor_is_a_usage_error_before_transport() {
                 neighbor,
                 "p1",
             ],
-            vec!["policy", "chain", "set-export", "--peer", neighbor, "p1"],
+            vec![
+                "policy",
+                "chain",
+                "set-export",
+                "--neighbor",
+                neighbor,
+                "p1",
+            ],
             vec!["policy", "chain", "clear-import", "--neighbor", neighbor],
             vec!["policy", "chain", "clear-export", "--neighbor", neighbor],
             vec!["gshut", "--neighbor", neighbor],
-            vec!["gshut", "--peer", neighbor, "--clear"],
+            vec!["gshut", "--neighbor", neighbor, "--clear"],
         ] {
             let output = rbgp(&server.addr, &args);
             assert_eq!(output.status.code(), Some(64), "{args:?}: {output:?}");
