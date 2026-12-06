@@ -206,16 +206,10 @@ fn parse_bgp_event_type(s: &str) -> Result<i32, CliError> {
         "notification_sent" => Ok(BgpEventType::NotificationSent as i32),
         "notification_received" => Ok(BgpEventType::NotificationReceived as i32),
         "policy_changed" => Ok(BgpEventType::PolicyChanged as i32),
-        "dataplane_status_changed" | "dataplane_changed" => {
-            Ok(BgpEventType::DataplaneStatusChanged as i32)
-        }
-        "dataplane_route_installed" | "fib_installed" => {
-            Ok(BgpEventType::DataplaneRouteInstalled as i32)
-        }
-        "dataplane_route_withdrawn" | "fib_withdrawn" => {
-            Ok(BgpEventType::DataplaneRouteWithdrawn as i32)
-        }
-        "dataplane_route_failed" | "fib_failed" => Ok(BgpEventType::DataplaneRouteFailed as i32),
+        "dataplane_status_changed" => Ok(BgpEventType::DataplaneStatusChanged as i32),
+        "dataplane_route_installed" => Ok(BgpEventType::DataplaneRouteInstalled as i32),
+        "dataplane_route_withdrawn" => Ok(BgpEventType::DataplaneRouteWithdrawn as i32),
+        "dataplane_route_failed" => Ok(BgpEventType::DataplaneRouteFailed as i32),
         "evpn_added" | "evpn_route_added" => Ok(BgpEventType::EvpnRouteAdded as i32),
         "evpn_withdrawn" | "evpn_route_withdrawn" => Ok(BgpEventType::EvpnRouteWithdrawn as i32),
         "evpn_best_changed" | "evpn_route_best_changed" => {
@@ -226,13 +220,33 @@ fn parse_bgp_event_type(s: &str) -> Result<i32, CliError> {
         "bfd_state_changed" | "bfd_session_state_changed" => {
             Ok(BgpEventType::BfdSessionStateChanged as i32)
         }
-        "stream_lagged" | "lagged" => Ok(BgpEventType::StreamLagged as i32),
-        other => Err(CliError::Argument(format!(
-            "unsupported event type {other:?}; expected {}",
-            EventTypeScope::All.expected()
-        ))),
+        "stream_lagged" => Ok(BgpEventType::StreamLagged as i32),
+        other => Err(CliError::Argument(
+            match REMOVED_EVENT_TYPE_NAMES
+                .iter()
+                .find(|(removed, _)| *removed == other)
+            {
+                Some((_, replacement)) => {
+                    format!("event type {other:?} was removed; use {replacement:?}")
+                }
+                None => format!(
+                    "unsupported event type {other:?}; expected {}",
+                    EventTypeScope::All.expected()
+                ),
+            },
+        )),
     }
 }
+
+/// Undocumented `--type` synonyms removed before v1, with the names that
+/// replace them. A removed name fails with an error naming the replacement.
+const REMOVED_EVENT_TYPE_NAMES: [(&str, &str); 5] = [
+    ("dataplane_changed", "dataplane_status_changed"),
+    ("fib_installed", "dataplane_route_installed"),
+    ("fib_withdrawn", "dataplane_route_withdrawn"),
+    ("fib_failed", "dataplane_route_failed"),
+    ("lagged", "stream_lagged"),
+];
 
 /// Canonical `--type` spelling of every event type `parse_bgp_event_type`
 /// accepts. Help, completions, and error messages derive from this list.
@@ -2186,7 +2200,7 @@ mod tests {
             BgpEventType::SessionEstablished as i32
         );
         assert_eq!(
-            parse_bgp_event_type("dataplane_changed").unwrap(),
+            parse_bgp_event_type("dataplane_status_changed").unwrap(),
             BgpEventType::DataplaneStatusChanged as i32
         );
         assert_eq!(
@@ -2194,7 +2208,7 @@ mod tests {
             BgpEventType::DataplaneRouteInstalled as i32
         );
         assert_eq!(
-            parse_bgp_event_type("fib_failed").unwrap(),
+            parse_bgp_event_type("dataplane_route_failed").unwrap(),
             BgpEventType::DataplaneRouteFailed as i32
         );
         assert_eq!(
@@ -2206,6 +2220,46 @@ mod tests {
             BgpEventType::RoutePolicyFiltered as i32
         );
         assert!(parse_bgp_event_type("not_an_event").is_err());
+    }
+
+    /// Each removed synonym is rejected, the error names its replacement,
+    /// and the replacement still parses to the same event type.
+    #[test]
+    fn removed_event_type_synonyms_fail_and_name_the_replacement() {
+        for (removed, replacement, expected) in [
+            (
+                "dataplane_changed",
+                "dataplane_status_changed",
+                BgpEventType::DataplaneStatusChanged,
+            ),
+            (
+                "fib_installed",
+                "dataplane_route_installed",
+                BgpEventType::DataplaneRouteInstalled,
+            ),
+            (
+                "fib_withdrawn",
+                "dataplane_route_withdrawn",
+                BgpEventType::DataplaneRouteWithdrawn,
+            ),
+            (
+                "fib_failed",
+                "dataplane_route_failed",
+                BgpEventType::DataplaneRouteFailed,
+            ),
+            ("lagged", "stream_lagged", BgpEventType::StreamLagged),
+        ] {
+            let error = parse_bgp_event_type(removed).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("{removed:?} was removed; use {replacement:?}")),
+                "{removed}: {error}"
+            );
+            assert_eq!(
+                parse_bgp_event_type(replacement).unwrap(),
+                expected as i32,
+                "{replacement}"
+            );
+        }
     }
 
     #[test]
@@ -2289,7 +2343,7 @@ mod tests {
             BgpEventType::EvpnRouteAdded as i32
         );
         assert!(parse_evpn_bgp_event_type("added").is_err());
-        assert!(parse_evpn_bgp_event_type("dataplane_changed").is_err());
+        assert!(parse_evpn_bgp_event_type("dataplane_status_changed").is_err());
     }
 
     #[test]
@@ -2299,7 +2353,7 @@ mod tests {
             BgpEventType::PolicyChanged as i32
         );
         assert!(parse_policy_bgp_event_type("established").is_err());
-        assert!(parse_policy_bgp_event_type("dataplane_changed").is_err());
+        assert!(parse_policy_bgp_event_type("dataplane_status_changed").is_err());
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! `rbgp policy check` as a CI and editor gate: each exit code, the
-//! pinned `rbgp-policy-check/1.0` JSON document, located findings across
+//! pinned `rbgp-policy-check/2.0` JSON document, located findings across
 //! imported files, and the opt-in empty-suite failure.
 
 use std::path::Path;
@@ -107,10 +107,9 @@ fn json_document_shape_is_pinned() {
         json_of(&output),
         json!({
             "format": "rbgp-policy-check",
-            "format_version": "1.0",
+            "format_version": "2.0",
             "file": given,
             "ok": true,
-            "diagnostics": [],
             "findings": [
                 {
                     "severity": "error",
@@ -147,10 +146,9 @@ fn json_document_shape_is_pinned() {
         json_of(&output),
         json!({
             "format": "rbgp-policy-check",
-            "format_version": "1.0",
+            "format_version": "2.0",
             "file": given,
             "ok": false,
-            "diagnostics": ["unknown field `route.prefx`"],
             "findings": [{
                 "severity": "error",
                 "code": "typecheck-error",
@@ -195,8 +193,9 @@ fn compile_findings_have_stage_codes() {
                 .iter()
                 .all(|finding| finding["code"] != "compile-error")
         );
-        assert_eq!(json["format_version"], "1.0");
-        assert!(!json["diagnostics"].as_array().unwrap().is_empty());
+        assert_eq!(json["format_version"], "2.0");
+        assert_eq!(json["ok"], false);
+        assert!(json.get("diagnostics").is_none(), "{json}");
     }
 }
 

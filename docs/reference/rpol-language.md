@@ -71,7 +71,7 @@ file), `2` in-language test failures (or no tests under
 has the full table. `--json` emits a machine-readable report with stable
 compiler-stage codes: `lex-error`, `parse-error`, `resolve-error`,
 `typecheck-error` and `lower-error`. The CLI reference describes their
-boundaries; error messages remain in the legacy `diagnostics` array.
+boundaries; each finding carries its error message.
 
 ## Lexical structure
 

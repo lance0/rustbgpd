@@ -628,16 +628,17 @@ denied lint to stderr as `FILE:LINE:COLUMN: error[LINT]: MESSAGE`; warnings
 appear in `-j` output and in the `--coverage` report. `--fail-on-empty`
 counts tests in the file and every module it imports.
 
-`-j` prints one `rbgp-policy-check/1.0` document on stdout (an unreadable file
+`-j` prints one `rbgp-policy-check/2.0` document on stdout (an unreadable file
 prints none). Consumers should check `format` and the major version and ignore
-unknown fields; additive fields increment the minor version.
+unknown fields; additive fields increment the minor version. Version 2.0
+removed the `diagnostics` string array; read the compile errors from
+`findings`.
 
 | Key | Type | Meaning |
 |-----|------|---------|
-| `format`, `format_version` | string | `"rbgp-policy-check"`, `"1.0"` |
+| `format`, `format_version` | string | `"rbgp-policy-check"`, `"2.0"` |
 | `file` | string | The path as given |
 | `ok` | boolean | Compiles and the tests pass (false under `--fail-on-empty` with no tests); coverage thresholds and denied lints do not change it |
-| `diagnostics` | array of string | Compile error messages only, kept for older consumers |
 | `findings` | array of object | Located compile errors and lints, described below |
 | `tests_total`, `tests_passed` | number | Test counts |
 | `failures` | array of object | `name` and `message` of each failing test |
@@ -665,8 +666,8 @@ Compiler-stage codes are stable values of the existing `code` field:
 
 Older releases used `compile-error` for every compile finding. Consumers
 should use `severity: "error"` to select all errors and the stage code only
-when filtering a particular compiler stage. The JSON keys, version, legacy
-`diagnostics` messages and exit precedence are unchanged.
+when filtering a particular compiler stage. The stage codes changed no other
+JSON key, and the exit precedence is unchanged.
 
 ### Bounded family route pages
 
