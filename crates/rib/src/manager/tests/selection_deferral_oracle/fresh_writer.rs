@@ -40,8 +40,7 @@ fn setup(harness: &mut Harness, ops: &[Op]) {
 /// Arm the hold exactly as `run_required` does after the setup.
 fn arm(harness: &mut Harness) {
     harness.blackholed = harness.exempt_rows();
-    let wanted = harness.wanted_blackholes();
-    harness.track_continuous_blackhole(&wanted);
+    harness.track_continuous_blackhole();
     harness.waiter = Some(connect(&mut harness.manager, WAITER, 64, true, false));
     harness.held = true;
     harness.observe().unwrap();
@@ -385,4 +384,192 @@ fn fresh_writer_with_room_counts_its_initial_exempt_row() {
         .is_none(),
         "the released wire converges"
     );
+}
+
+/// A same-channel `PeerUp` whose refused cold seed leaves no receipt at all:
+/// only the same-channel guard can stop the fresh-channel zero from being
+/// published. A published zero would then let the next held send plan its
+/// receipt from nothing, so the count on the wire omits the rows the reused
+/// writer already carries.
+#[test]
+fn same_channel_peerup_without_a_receipt_does_not_publish_a_false_zero() {
+    let mut harness = Harness::new(FRESH_WRITER);
+    let rt = Rc::clone(&harness.rt);
+    let _clock = rt.enter();
+    let observer = peer_v4(OBSERVER);
+    setup(
+        &mut harness,
+        &[Op::Receive {
+            prefix: 1,
+            path: 0,
+            preference: 0,
+            blackhole: false,
+        }],
+    );
+    arm(&mut harness);
+    // The reannounce's cold seed refuses for the limit, recording the
+    // successor's recovery fallback before any admitted-key proof exists.
+    // There are no counts on this session record, so seeding from the proof
+    // cannot hide a wrong zero.
+    harness
+        .manager
+        .pending_group_admitted
+        .set_test_peer_limit(0);
+    let mut up =
+        super::super::lifecycle::test_peer_up(observer, harness.session + 1000, harness.tx.clone());
+    if let RibUpdate::PeerUp {
+        sendable_families,
+        export_policy,
+        ..
+    } = &mut up
+    {
+        *sendable_families = vec![FAMILY];
+        *export_policy = harness.export_policy();
+    }
+    harness.manager.handle_update(up);
+    harness.settle();
+    harness
+        .manager
+        .pending_group_admitted
+        .set_test_peer_limit(crate::manager::update_groups::admitted_recovery::PEER_LIMIT_BYTES);
+    harness.observe().unwrap();
+    assert_eq!(
+        harness.manager.initial_group_admitted_counts(observer),
+        None,
+        "a same-channel reannounce publishes no receipt"
+    );
+    assert!(
+        harness.wire.keys().any(|(p, _)| *p == prefix(1)),
+        "the reused writer still carries the row it already sent"
+    );
+    // The held family owes a new local host. With no receipt the witness
+    // cannot prove anything absent, so the host stays owed; a false zero
+    // would admit it and then count one row for a two-row wire.
+    harness.apply(&Op::Inject {
+        prefix: 0,
+        path: 0,
+        preference: 0,
+        blackhole: false,
+    });
+    harness.apply(&Op::Drain);
+    harness.drain().unwrap();
+    assert_eq!(
+        harness.manager.actual_unicast_advertised_count(observer),
+        harness.wire.len(),
+        "the advertised count names every row on the wire"
+    );
+    harness.release().unwrap();
+    harness.check_converged().unwrap();
+}
+
+/// A proved, clean successor's Slow move: the captured admitted-key proof
+/// makes the group snapshot actual wire state, so the private path is seeded
+/// from it. The move plus release emit exactly one unicast body envelope;
+/// marker-only End-of-RIB envelopes are not counted.
+#[test]
+fn proved_clean_successor_slow_move_releases_the_held_row_once() {
+    let mut harness = Harness::new(FRESH_WRITER);
+    let rt = Rc::clone(&harness.rt);
+    let _clock = rt.enter();
+    let observer = peer_v4(OBSERVER);
+    setup(
+        &mut harness,
+        &[Op::Receive {
+            prefix: 1,
+            path: 0,
+            preference: 0,
+            blackhole: false,
+        }],
+    );
+    arm(&mut harness);
+    // A genuinely replaced receiver: a new channel and session id register
+    // under the hold. Its own receipt and captured proof describe the new
+    // writer, not the one that sent the row.
+    harness.apply(&Op::Reconnect {
+        notification: false,
+        helper: false,
+        gr_families: false,
+        writer_full: false,
+    });
+    harness.observe().unwrap();
+    harness.drain().unwrap();
+    assert_eq!(
+        harness.manager.outbound_session_ids[&observer],
+        OBSERVER_SESSION + 1000,
+        "the move runs on the successor session"
+    );
+    assert!(
+        harness
+            .manager
+            .pending_group_admitted
+            .get(&observer)
+            .is_some(),
+        "the successor holds a captured admitted-key proof"
+    );
+    assert!(
+        !harness.manager.dirty_peers.contains(&observer),
+        "the proved successor is clean before the move"
+    );
+    let start = harness.observed_body_envelopes;
+    harness.apply(&Op::Regroup {
+        kind: RegroupKind::Slow,
+        on: true,
+    });
+    harness.observe().unwrap();
+    harness.drain().unwrap();
+    harness.release().unwrap();
+    assert_eq!(
+        harness.observed_body_envelopes - start,
+        1,
+        "the successor's move and release emit one unicast body envelope"
+    );
+    harness.check_converged().unwrap();
+}
+
+/// Inject a fallback alongside a complete proof to isolate the no-proof
+/// term in `regroup_baseline_is_actual`. A failed ledger apply normally
+/// retires its proof; this is a state-boundary test, not a reconnect trace.
+/// Ignoring the proof resends the row the member already has.
+#[test]
+fn proved_clean_member_with_a_fallback_slow_move_sends_no_body_update() {
+    let mut harness = Harness::new(FRESH_WRITER);
+    let rt = Rc::clone(&harness.rt);
+    let _clock = rt.enter();
+    let observer = peer_v4(OBSERVER);
+    setup(
+        &mut harness,
+        &[Op::Receive {
+            prefix: 1,
+            path: 0,
+            preference: 0,
+            blackhole: false,
+        }],
+    );
+    arm(&mut harness);
+    assert!(
+        harness
+            .manager
+            .pending_group_admitted
+            .get(&observer)
+            .is_some(),
+        "the member holds a captured admitted-key proof"
+    );
+    harness.manager.set_group_recovery_fallback(
+        observer,
+        crate::manager::update_groups::RecoveryFallbackCause::MissingProof,
+    );
+    let start = harness.observed_body_envelopes;
+    harness.apply(&Op::Regroup {
+        kind: RegroupKind::Slow,
+        on: true,
+    });
+    harness.observe().unwrap();
+    harness.drain().unwrap();
+    harness.release().unwrap();
+    assert_eq!(
+        harness.observed_body_envelopes - start,
+        0,
+        "the move and release send no unicast body UPDATE"
+    );
+    harness.check_converged().unwrap();
 }

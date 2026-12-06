@@ -1599,6 +1599,76 @@ fn check_refused_host_inventory(received_length: u8) {
     assert!(!manager.pending_group_admitted.contains_record(observer));
 }
 
+/// The refused-proof replay candidate exists only for a refused proof. A
+/// proved held receiver's resync already carries its changed body, so it
+/// must get no `pending_extra_withdraws` entry, no residue-gauge growth and
+/// therefore no lagging flag before release.
+#[test]
+fn proved_held_receiver_keeps_no_replay_candidate_or_residue() {
+    let mut manager = manager_with_dormant_waiter();
+    let _source = connect(&mut manager, SOURCE, 64, false, false);
+    let observer = peer_v4(OBSERVER);
+    let mut rx = connect(&mut manager, OBSERVER, 1, false, false);
+    rx.try_recv().map(delivered).unwrap();
+    let ordinary = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    manager.handle_update(RibUpdate::RoutesReceived {
+        peer: peer_v4(SOURCE),
+        session_id: 81,
+        announced: vec![make_route(ordinary, SOURCE)],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+    let mut wire = std::collections::HashMap::new();
+    apply_wire(&mut rx, &mut wire);
+    let _waiter = connect(&mut manager, WAITER, 64, true, false);
+    assert!(manager.selection_deferred(FAMILY));
+    let first = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 32);
+    let second = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 2), 32);
+    inject_host(&mut manager, first);
+    inject_host(&mut manager, second);
+    apply_wire(&mut rx, &mut wire);
+    assert_eq!(wire.len(), 2);
+    // This held receiver's proof is admitted, not refused.
+    manager.distribute_scoped_resync([observer], HashMap::new(), false);
+    apply_wire(&mut rx, &mut wire);
+    assert!(manager.selection_resync_held(observer));
+    assert!(!manager.held_admission_proof_refused(observer));
+    assert!(manager.initial_group_admitted(observer).is_some());
+    // Block the writer and replace the proven key's body in place, so the
+    // pass defers exactly where the refused-proof replay would insert.
+    let permit = manager.outbound_peers[&observer]
+        .clone()
+        .try_reserve_owned()
+        .unwrap();
+    inject_aggregate(&mut manager, first, 0, true);
+    assert!(apply_wire(&mut rx, &mut wire).is_empty());
+    let residue_before =
+        gauge_metric_value(&manager.metrics, "bgp_update_group_residue_entries", &[]);
+    drop(permit);
+    manager.distribute_resync_request();
+    apply_wire(&mut rx, &mut wire);
+    assert!(
+        !manager.pending_extra_withdraws.contains_key(&observer),
+        "a proved held receiver must not carry a phantom replay candidate"
+    );
+    assert_eq!(
+        gauge_metric_value(&manager.metrics, "bgp_update_group_residue_entries", &[],),
+        residue_before,
+        "a proved held receiver must not inflate the residue gauge"
+    );
+    assert!(
+        wire[&(Prefix::V4(first), 0)]
+            .communities()
+            .contains(&rustbgpd_wire::COMMUNITY_BLACKHOLE),
+        "the changed body still reaches the proved writer"
+    );
+}
+
 fn assert_cached_actual_surfaces(manager: &mut RibManager, peer: PeerId, expected: u32) {
     let (reply, mut result) = oneshot::channel();
     manager.handle_update(RibUpdate::QueryBmpPeerStats { reply });

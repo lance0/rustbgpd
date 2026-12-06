@@ -4207,9 +4207,10 @@ impl RibManager {
         let mut candidates: Vec<(Prefix, u32)> = stage
             .member_scoped_withdraws(peer, &|| self.replacement_checkpoint(false))
             .collect();
-        // A reconnect may not mark its own partial resync pending until
-        // the retry, after this shared table has already advanced.
+        // Record a missed local replacement only for a refused writer. A
+        // reconnect can miss it before the retry sets selection_partial_pending.
         if self.selection_deferred_any()
+            && self.admission_proof_refused(peer)
             && self.selection_receiver_held_families(peer)[..2].contains(&true)
             && let Some(rib) = self
                 .adj_ribs_out

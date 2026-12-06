@@ -6227,13 +6227,6 @@ impl BgpMetrics {
         self.0.update_group_residue_entries.set(count);
     }
 
-    /// Retire admitted member keys without recounting the fleet's residue.
-    pub fn remove_update_group_residue_entries(&self, removed: usize) {
-        self.0
-            .update_group_residue_entries
-            .sub(i64::try_from(removed).unwrap_or(i64::MAX));
-    }
-
     /// Set the transient common-family recovery key inventory.
     pub fn set_update_group_recovery_entries(&self, count: i64) {
         self.0.update_group_recovery_entries.set(count);

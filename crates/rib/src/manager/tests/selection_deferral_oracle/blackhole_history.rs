@@ -8,7 +8,6 @@
 //! never excused. `ORACLE_STRICT=LAN-3706` disables the remainder's
 //! allowance; `ORACLE_STRICT=LAN-3692` leaves it enabled.
 
-use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use super::*;
@@ -114,8 +113,7 @@ fn history_is_writer_local_and_continuous() {
     // The row is absent while its prefix is still wanted: a replacement in
     // flight, not a legitimate withdrawal.
     harness.wire.remove(&(prefix(0), 0));
-    let wanted: BTreeSet<usize> = [0].into_iter().collect();
-    harness.track_continuous_blackhole(&wanted);
+    harness.track_continuous_blackhole();
     assert!(
         harness.blackhole_admission_is_continuous(0),
         "an interrupted replacement keeps the key known"
@@ -148,5 +146,118 @@ fn history_is_writer_local_and_continuous() {
     assert!(
         !harness.blackhole_admission_is_continuous(0),
         "a new session retires the old writer's admission"
+    );
+}
+
+/// Seed 77's minimized shape: a received BLACKHOLE row on p0 is still on
+/// the wire while the source restarts and a fresh local host is injected
+/// under a refused admission proof. The received row proves I1 safety but
+/// not that a local candidate was admitted, so the host receipt cannot
+/// prove the new local key absent: its live row is LAN-3706's new-key
+/// remainder, not a known-key replacement.
+#[test]
+fn lan3706_received_blackhole_then_a_local_host_at_the_same_prefix() {
+    let setup = [
+        Op::Receive {
+            prefix: 0,
+            path: 0,
+            preference: 0,
+            blackhole: true,
+        },
+        Op::Backpressure(true),
+        Op::RestartPeer {
+            source: true,
+            restart: 1,
+            stale: 2,
+        },
+        Op::QueueRefresh,
+    ];
+    let hold = [
+        injected(1, false),
+        Op::RefuseProof {
+            required: false,
+            cause: RefusalCause::Allocation,
+        },
+        injected(0, false),
+        Op::Drain,
+    ];
+    if let Some(reason) = failure(refusal_config(false, false), &setup, &hold) {
+        panic!(
+            "LAN-3706 does not explain the received blackhole at the new host's prefix: {reason}"
+        );
+    }
+    // The row really waits for release: it is absent at the settled drain
+    // and the allocation refusal advanced, so this is the fail-closed
+    // remainder rather than a delivered row.
+    let require = Require::absent_row(0)
+        .with_cause(RefusalCause::Allocation)
+        .at_last_drain();
+    if let Some(reason) = failure_required(refusal_config(false, false), &setup, &hold, require) {
+        panic!("the live host row must fail closed until release: {reason}");
+    }
+    eprintln!("LAN-3706 fixed case ok: received blackhole before a local host");
+}
+
+/// The local key history is writer-local and locally admitted: a received
+/// BLACKHOLE row is I1 safety evidence, not proof that a local candidate
+/// was admitted. A delivered local host enters; a received replacement
+/// keeps it while the local export is still wanted; a legitimate local
+/// withdrawal retires it even while a received BLACKHOLE row keeps the
+/// prefix blackholed on the wire.
+#[test]
+fn local_key_history_ignores_a_received_blackhole() {
+    let mut harness = Harness::new(refusal_config(false, false));
+    let rt = Rc::clone(&harness.rt);
+    let _clock = rt.enter();
+    harness.observe().unwrap();
+    harness.apply(&seeded_host()[0]);
+    harness.drain().unwrap();
+    harness.observe().unwrap();
+    assert!(
+        harness.blackhole_admission_is_continuous(0),
+        "a delivered local host admits the key"
+    );
+
+    // A received BLACKHOLE elsewhere in the family never admits a local key.
+    harness.apply(&Op::Receive {
+        prefix: 1,
+        path: 0,
+        preference: 0,
+        blackhole: true,
+    });
+    harness.observe().unwrap();
+    harness.track_continuous_blackhole();
+    assert!(
+        !harness.blackhole_admission_is_continuous(1),
+        "a received BLACKHOLE row is not a locally admitted key"
+    );
+
+    // A received BLACKHOLE at the same prefix wins the single best path and
+    // replaces the row on the wire. The local export still wants it, so the
+    // admitted key stays known.
+    harness.apply(&Op::Receive {
+        prefix: 0,
+        path: 0,
+        preference: 2,
+        blackhole: true,
+    });
+    harness.drain().unwrap();
+    harness.observe().unwrap();
+    harness.track_continuous_blackhole();
+    assert!(
+        harness.blackhole_admission_is_continuous(0),
+        "a received replacement does not retire the admitted local key"
+    );
+
+    // The operator retires the local export. The received BLACKHOLE row is
+    // still wanted and on the wire, but it never admitted a local key: a
+    // later local injection is the new-key remainder again.
+    harness.apply(&Op::Delete { prefix: 0, path: 0 });
+    harness.drain().unwrap();
+    harness.observe().unwrap();
+    harness.track_continuous_blackhole();
+    assert!(
+        !harness.blackhole_admission_is_continuous(0),
+        "a received row must not keep a withdrawn local key known"
     );
 }

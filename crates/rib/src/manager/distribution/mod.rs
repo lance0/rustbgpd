@@ -7324,19 +7324,18 @@ impl RibManager {
             // change candidates are satisfied on this writer's wire. Keys the
             // envelope did not admit keep their candidate for the next retry.
             if let Some(mut extras) = self.pending_extra_withdraws.remove(&peer) {
-                let before = extras.unicast.len();
+                let mut changed = false;
                 for route in announce.iter() {
                     self.replacement_checkpoint(false);
                     if announce_source_exclusion != Some(route.peer) {
-                        extras.unicast.remove(&(route.prefix, route.path_id));
+                        changed |= extras.unicast.remove(&(route.prefix, route.path_id));
                     }
-                }
-                let removed = before - extras.unicast.len();
-                if removed != 0 {
-                    self.metrics.remove_update_group_residue_entries(removed);
                 }
                 if !extras.unicast.is_empty() || !extras.vpn.is_empty() {
                     self.pending_extra_withdraws.insert(peer, extras);
+                }
+                if changed {
+                    self.refresh_group_residue_gauge();
                 }
             }
         }
@@ -11175,26 +11174,22 @@ impl RibManager {
         (planned, freed)
     }
 
-    /// The exact refusal episode the helper-stale flush and the proofless
-    /// admission ladder share: the peer's selection resync is still held,
-    /// its proof capture or reservation was refused for an allocation or
-    /// budget cause, and no full admitted-key proof exists for the current
-    /// writer. Outside it, presence comes from the ordinary proof readers.
-    pub(in crate::manager) fn held_admission_proof_refused(&self, peer: PeerId) -> bool {
-        if !self.selection_resync_held(peer) {
-            return false;
-        }
-        if !matches!(
+    /// A refused capture or reservation with no complete proof for this
+    /// writer. A missed delta can need replay before its resync is parked.
+    pub(in crate::manager) fn admission_proof_refused(&self, peer: PeerId) -> bool {
+        matches!(
             self.group_recovery_fallback(peer),
             Some(
                 super::update_groups::RecoveryFallbackCause::PeerLimit
                     | super::update_groups::RecoveryFallbackCause::DaemonLimit
                     | super::update_groups::RecoveryFallbackCause::AllocationFailure
             )
-        ) {
-            return false;
-        }
-        self.initial_group_admitted(peer).is_none()
+        ) && self.pending_group_admitted.get(&peer).is_none()
+    }
+
+    /// Only an already-parked resync can use the proofless admission ladder.
+    pub(in crate::manager) fn held_admission_proof_refused(&self, peer: PeerId) -> bool {
+        self.selection_resync_held(peer) && self.admission_proof_refused(peer)
     }
 
     /// Unicast families whose own resync is parked for this writer: pending
