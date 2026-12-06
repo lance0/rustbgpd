@@ -500,8 +500,8 @@ TARGETS = {
         'bgp_dynamic_neighbor_slots_headroom{instance=~"$instance"}'
     ),
     ("Dynamic-neighbor admission rejections", "A"): (
-        "rate(bgp_dynamic_neighbor_limit_rejections_total"
-        '{instance=~"$instance"}[$__rate_interval]) > 0'
+        "rate(bgp_inbound_connections_dropped_total"
+        '{instance=~"$instance",reason="dynamic_limit"}[$__rate_interval]) > 0'
     ),
     ("Inbound connection drops by reason", "A"): (
         "sum by (instance, reason) (rate(bgp_inbound_connections_dropped_total"

@@ -349,7 +349,7 @@ groups:
             new matching inbound sessions are rejected.
 
       - alert: BgpDynamicNeighborLimitRejected
-        expr: increase(bgp_dynamic_neighbor_limit_rejections_total[10m]) > 0
+        expr: increase(bgp_inbound_connections_dropped_total{reason="dynamic_limit"}[10m]) > 0
         for: 0m
         labels:
           severity: critical

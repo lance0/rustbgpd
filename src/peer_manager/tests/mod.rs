@@ -1505,7 +1505,7 @@ fn assert_dynamic_neighbor_capacity(
             process_global_metric(metrics, "bgp_dynamic_neighbor_slots_used"),
             process_global_metric(metrics, "bgp_dynamic_neighbor_slots_limit"),
             process_global_metric(metrics, "bgp_dynamic_neighbor_slots_headroom"),
-            process_global_metric(metrics, "bgp_dynamic_neighbor_limit_rejections_total"),
+            inbound_drop_metric(metrics, "dynamic_limit"),
         ),
         (Some(used), Some(limit), Some(headroom), Some(rejections))
     );

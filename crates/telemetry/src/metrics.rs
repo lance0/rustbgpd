@@ -724,7 +724,6 @@ struct BgpMetricsInner {
     dynamic_neighbor_slots_used: IntGauge,
     dynamic_neighbor_slots_limit: IntGauge,
     dynamic_neighbor_slots_headroom: IntGauge,
-    dynamic_neighbor_limit_rejections: IntCounter,
     dynamic_neighbor_retained_until: IntGaugeVec,
     inbound_connections_dropped: IntCounterVec,
     bmp_identity_conflicts: IntCounterVec,
@@ -1291,12 +1290,6 @@ impl BgpMetrics {
         let dynamic_neighbor_slots_headroom = IntGauge::new(
             "bgp_dynamic_neighbor_slots_headroom",
             "Remaining process-global dynamic-neighbor admission slots before the configured limit.",
-        )
-        .expect("valid metric definition");
-
-        let dynamic_neighbor_limit_rejections = IntCounter::new(
-            "bgp_dynamic_neighbor_limit_rejections_total",
-            "Inbound dynamic-neighbor connections dropped because the process-global admission limit was reached.",
         )
         .expect("valid metric definition");
 
@@ -3534,9 +3527,6 @@ impl BgpMetrics {
             .register(Box::new(dynamic_neighbor_slots_headroom.clone()))
             .expect("metric not already registered");
         registry
-            .register(Box::new(dynamic_neighbor_limit_rejections.clone()))
-            .expect("metric not already registered");
-        registry
             .register(Box::new(dynamic_neighbor_retained_until.clone()))
             .expect("metric not already registered");
         registry
@@ -4274,7 +4264,6 @@ impl BgpMetrics {
             dynamic_neighbor_slots_used,
             dynamic_neighbor_slots_limit,
             dynamic_neighbor_slots_headroom,
-            dynamic_neighbor_limit_rejections,
             dynamic_neighbor_retained_until,
             inbound_connections_dropped,
             unnumbered_peer_address_info,
@@ -4562,11 +4551,6 @@ impl BgpMetrics {
         self.0.dynamic_neighbor_slots_headroom.set(i64::from(
             limit.saturating_sub(u32::try_from(used).unwrap_or(u32::MAX)),
         ));
-    }
-
-    /// Record an inbound dynamic-neighbor drop caused by slot saturation.
-    pub fn record_dynamic_neighbor_limit_rejection(&self) {
-        self.0.dynamic_neighbor_limit_rejections.inc();
     }
 
     /// Publish a retained idle dynamic neighbor's retentions in Unix
@@ -8911,7 +8895,6 @@ mod tests {
             "bgp_dynamic_neighbor_slots_used",
             "bgp_dynamic_neighbor_slots_limit",
             "bgp_dynamic_neighbor_slots_headroom",
-            "bgp_dynamic_neighbor_limit_rejections_total",
         ] {
             let family = families
                 .iter()
@@ -8925,19 +8908,16 @@ mod tests {
         }
     }
 
-    /// Load-bearing telemetry API proof: removing the setter, saturating
-    /// headroom calculation, or rejection increment breaks an exact scalar.
+    /// Load-bearing telemetry API proof: removing the setter or saturating
+    /// headroom calculation breaks an exact scalar.
     #[test]
-    fn dynamic_neighbor_capacity_metrics_publish_values_and_rejections() {
+    fn dynamic_neighbor_capacity_metrics_publish_values() {
         let metrics = BgpMetrics::new();
         metrics.set_dynamic_neighbor_capacity(3, 5);
-        metrics.record_dynamic_neighbor_limit_rejection();
-        metrics.record_dynamic_neighbor_limit_rejection();
 
         assert_eq!(metrics.0.dynamic_neighbor_slots_used.get(), 3);
         assert_eq!(metrics.0.dynamic_neighbor_slots_limit.get(), 5);
         assert_eq!(metrics.0.dynamic_neighbor_slots_headroom.get(), 2);
-        assert_eq!(metrics.0.dynamic_neighbor_limit_rejections.get(), 2);
 
         metrics.set_dynamic_neighbor_capacity(6, 5);
         assert_eq!(
@@ -10113,6 +10093,19 @@ mod tests {
                 outcome.as_str()
             )));
         }
+    }
+
+    /// The duplicate dynamic-limit counter is gone; the labeled drop series
+    /// is its only export.
+    #[test]
+    fn dynamic_limit_drops_export_only_the_labeled_series() {
+        use crate::reason_labels::InboundConnectionDropReason;
+        let m = BgpMetrics::new();
+        m.record_inbound_connection_drop(InboundConnectionDropReason::DynamicLimit);
+
+        let text = gather_text(&m);
+        assert!(text.contains("bgp_inbound_connections_dropped_total{reason=\"dynamic_limit\"} 1"));
+        assert!(!text.contains("bgp_dynamic_neighbor_limit_rejections_total"));
     }
 
     #[test]
