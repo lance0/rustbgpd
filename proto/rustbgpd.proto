@@ -3255,9 +3255,10 @@ message FibRouteStatus {
   // All equal-cost next-hops installed for this row (unicast multipath /
   // ECMP, ADR-0066). One entry == single-path; more == kernel RTA_MULTIPATH.
   // The list is canonical (sorted, deduplicated). The scalar `next_hop` above
-  // is always populated for single-next-hop readers — it is the selected
-  // best route's next-hop and is a member of `next_hops` when
-  // the set is non-empty (not necessarily `next_hops[0]`).
+  // is the selected best route's next-hop and is a member of `next_hops` when
+  // the set is non-empty (not necessarily `next_hops[0]`). It is empty on
+  // rows rejected before a next-hop is chosen: `peer_not_allowed`, and
+  // `foreign_route_exists` when no intended or owned route matches the key.
   repeated string next_hops = 16;
   // Interface of the scoped (IPv6 link-local) neighbor named by
   // peer_address; empty for a numbered neighbor or a row with no source
