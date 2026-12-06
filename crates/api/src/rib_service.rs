@@ -5019,10 +5019,11 @@ fn received_flowspec_route_to_proto_in(
     row: &ReceivedFlowSpecRoute,
     peers: &PeerScope,
 ) -> proto::ReceivedFlowSpecRouteEntry {
-    proto::ReceivedFlowSpecRouteEntry {
-        route: Some(flowspec_route_to_proto_in(&row.route, peers)),
-        ..received_flowspec_route_to_proto(row)
+    let mut out = received_flowspec_route_to_proto(row);
+    if let Some(route) = out.route.as_mut() {
+        route.peer_address = peers.display(row.route.peer);
     }
+    out
 }
 
 fn evpn_route_to_proto_in(route: &EvpnRibRoute, peers: &PeerScope) -> proto::EvpnRouteEntry {
