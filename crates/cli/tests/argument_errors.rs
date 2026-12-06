@@ -135,7 +135,7 @@ fn removed_flag_spellings_exit_usage_and_name_the_replacement() {
                 "from-mrt",
                 "dump.mrt",
                 "--view",
-                "adj_rib_out_capture",
+                "adj-rib-out-capture",
                 "--neighbor",
                 "192.0.2.1",
                 "--peer-asn",
@@ -392,4 +392,87 @@ fn json_no_op_commands_warn_once_and_keep_stdout_and_exit() {
     // A command that `-j` does change prints no warning.
     let output = run_with(true, &["neighbor"], "");
     assert!(!String::from_utf8_lossy(&output.stderr).contains("has no effect"));
+}
+
+/// Each enum value has one spelling, the one output echoes. The other case
+/// spelling is a usage error that names it, before any transport is dialed.
+#[test]
+fn removed_case_spellings_exit_usage_and_name_the_accepted_spelling() {
+    let role = |role| {
+        vec![
+            "rpki",
+            "verify-path",
+            "64500",
+            "--neighbor-asn",
+            "64500",
+            "--role",
+            role,
+        ]
+    };
+    for (args, accepted) in [
+        (vec!["rib", "--rpki-state", "not-found"], "not_found"),
+        (role("route-server"), "route_server"),
+        (role("route-server-client"), "route_server_client"),
+        (role("rs_client"), "route_server_client"),
+        (vec!["rib", "--family", "ipv4-unicast"], "`ipv4_unicast`"),
+        (
+            vec!["flowspec", "--family", "ipv6-flowspec"],
+            "`ipv6_flowspec`",
+        ),
+        (vec!["rib", "bgpls", "--family", "bgp-ls"], "`bgp_ls`"),
+        (
+            vec!["rib", "bgpls", "--family", "linkstate-vpn"],
+            "`linkstate_vpn`",
+        ),
+        (
+            vec!["rib", "labeled", "--family", "labeled_v4"],
+            "`labeled-v4`",
+        ),
+        (vec!["rib", "vpn", "--family", "vpn-ipv4"], "`vpn_ipv4`"),
+        (
+            vec!["events", "sessions", "--type", "state-changed"],
+            "`state_changed`",
+        ),
+        // Case variants of the parser's aliases, not only the canonical names.
+        (
+            vec!["events", "watch", "--type", "route-best-changed"],
+            "`route-best-changed` was removed; use `route_best_changed`",
+        ),
+        (
+            vec!["events", "sessions", "--type", "session-state-changed"],
+            "`session-state-changed` was removed; use `session_state_changed`",
+        ),
+        (
+            vec![
+                "diff",
+                "advertised",
+                "--neighbor",
+                "192.0.2.1",
+                "--against",
+                "incumbent.ndjson",
+                "--ignore-attribute",
+                "as-path",
+            ],
+            "`as_path`",
+        ),
+        (
+            vec![
+                "diff",
+                "snapshot",
+                "from-mrt",
+                "dump.mrt",
+                "--view",
+                "adj_rib_out_capture",
+                "--neighbor",
+                "192.0.2.1",
+            ],
+            "`adj-rib-out-capture`",
+        ),
+    ] {
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(USAGE), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains(accepted), "{args:?}: {error}");
+    }
 }

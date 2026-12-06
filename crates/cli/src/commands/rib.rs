@@ -554,8 +554,8 @@ fn parse_bgpls_family(family: Option<&str>) -> Result<i32, CliError> {
         }
         Some(_) | None => Err(CliError::Argument(format!(
             "unsupported BGP-LS family {family:?}; expected linkstate \
-             (aliases: bgpls, bgp-ls, bgp_ls) or linkstate_vpn \
-             (aliases: bgpls-vpn, bgp-ls-vpn, bgp_ls_vpn)"
+             (aliases: bgpls, bgp_ls) or linkstate_vpn \
+             (aliases: bgpls_vpn, bgp_ls_vpn)"
         ))),
     }
 }
@@ -575,15 +575,11 @@ fn make_bgpls_request(
     })
 }
 
-fn parse_vpn_family(family: Option<&str>) -> Result<String, CliError> {
+pub(crate) fn parse_vpn_family(family: Option<&str>) -> Result<String, CliError> {
     match family {
         None => Ok(String::new()),
-        Some("l3vpn_ipv4_unicast" | "vpnv4" | "vpn-ipv4" | "vpn_ipv4") => {
-            Ok("l3vpn_ipv4_unicast".to_string())
-        }
-        Some("l3vpn_ipv6_unicast" | "vpnv6" | "vpn-ipv6" | "vpn_ipv6") => {
-            Ok("l3vpn_ipv6_unicast".to_string())
-        }
+        Some("l3vpn_ipv4_unicast" | "vpnv4" | "vpn_ipv4") => Ok("l3vpn_ipv4_unicast".to_string()),
+        Some("l3vpn_ipv6_unicast" | "vpnv6" | "vpn_ipv6") => Ok("l3vpn_ipv6_unicast".to_string()),
         Some(other) => Err(CliError::Argument(format!(
             "unsupported VPN family {other:?}; expected l3vpn_ipv4_unicast \
              (alias: vpnv4) or l3vpn_ipv6_unicast (alias: vpnv6)"
@@ -612,13 +608,13 @@ fn make_vpn_request(
     })
 }
 
-fn parse_labeled_family(family: Option<&str>) -> Result<String, CliError> {
+pub(crate) fn parse_labeled_family(family: Option<&str>) -> Result<String, CliError> {
     match family {
         None => Ok(String::new()),
-        Some("ipv4_labeled_unicast" | "labeled-v4" | "labeled_v4" | "labeled-ipv4") => {
+        Some("ipv4_labeled_unicast" | "labeled-v4" | "labeled-ipv4") => {
             Ok("ipv4_labeled_unicast".to_string())
         }
-        Some("ipv6_labeled_unicast" | "labeled-v6" | "labeled_v6" | "labeled-ipv6") => {
+        Some("ipv6_labeled_unicast" | "labeled-v6" | "labeled-ipv6") => {
             Ok("ipv6_labeled_unicast".to_string())
         }
         Some(other) => Err(CliError::Argument(format!(

@@ -299,7 +299,7 @@ async fn flowspec_mutations_preserve_family_scope_and_global_defaults() {
             "64500:40",
         ),
         (
-            "l3vpn-ipv6-flowspec",
+            "l3vpn_ipv6_flowspec",
             proto::AddressFamily::L3vpnIpv6Flowspec,
             "2001:db8::/48",
             "64500:40",
@@ -385,7 +385,7 @@ async fn flowspec_mutations_preserve_family_scope_and_global_defaults() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flowspec_add_rejects_vpn_scope_on_non_vpn_families_before_rpc() {
     let server = test_support::spawn_mock_server(None).await;
-    for family in ["ipv4_flowspec", "ipv6-flowspec", "ipv4_unicast"] {
+    for family in ["ipv4_flowspec", "ipv6_flowspec", "ipv4_unicast"] {
         for scope in [
             vec!["--rd", "64500:40"],
             vec!["--route-target", "64500:777"],
@@ -415,7 +415,7 @@ async fn flowspec_add_rejects_vpn_scope_on_non_vpn_families_before_rpc() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn flowspec_delete_rejects_vpn_scope_on_non_vpn_families_before_rpc() {
     let server = test_support::spawn_mock_server(None).await;
-    for family in ["ipv4_flowspec", "ipv6-flowspec", "ipv4_unicast"] {
+    for family in ["ipv4_flowspec", "ipv6_flowspec", "ipv4_unicast"] {
         let mut args = vec![
             "flowspec", "delete", "--match", "port==80", "--rd", "64500:40",
         ];
