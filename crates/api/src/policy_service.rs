@@ -2424,11 +2424,6 @@ fn conditional_status_to_proto(
         settle_pending: status.settle_remaining.is_some(),
         settle_remaining_ms: status.settle_remaining.map_or(0, millis),
         selection_deferred: status.selection_deferred,
-        attached_peers: status
-            .attached_peers
-            .iter()
-            .map(ToString::to_string)
-            .collect(),
         attached_neighbors: status
             .attached_neighbors
             .iter()
@@ -4682,7 +4677,6 @@ policy customer-in(peer_lp: u32) {
                 settle_pending: true,
                 settle_remaining_ms: 3_750,
                 selection_deferred: false,
-                attached_peers: vec!["192.0.2.1".to_string(), "fe80::2".to_string()],
                 attached_neighbors: vec![
                     proto::ConditionalAdvertisementNeighbor {
                         peer_address: "192.0.2.1".to_string(),

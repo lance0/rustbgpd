@@ -1093,8 +1093,7 @@ impl rustbgpd_api::proto::config_service_server::ConfigService for MockConfigSer
                     source_sha256: String::new(),
                     normalized_toml_bytes: 0,
                     metadata_only_reason: String::new(),
-                    provenance_status: server_proto::ConfigHistoryProvenanceStatus::LegacyTomlOnly
-                        .into(),
+                    provenance_status: server_proto::ConfigHistoryProvenanceStatus::Recorded.into(),
                 },
                 server_proto::ConfigHistoryEntry {
                     index: 1,
@@ -1104,8 +1103,7 @@ impl rustbgpd_api::proto::config_service_server::ConfigService for MockConfigSer
                     source_sha256: String::new(),
                     normalized_toml_bytes: 0,
                     metadata_only_reason: String::new(),
-                    provenance_status: server_proto::ConfigHistoryProvenanceStatus::LegacyTomlOnly
-                        .into(),
+                    provenance_status: server_proto::ConfigHistoryProvenanceStatus::Recorded.into(),
                 },
             ],
             human_text: "2 applied config(s) retained.\n".to_string(),
@@ -3130,8 +3128,10 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
                     settle_pending: true,
                     settle_remaining_ms: 3_000,
                     selection_deferred: false,
-                    attached_peers: vec!["192.0.2.1".to_string()],
-                    attached_neighbors: Vec::new(),
+                    attached_neighbors: vec![server_proto::ConditionalAdvertisementNeighbor {
+                        peer_address: "192.0.2.1".to_string(),
+                        peer_interface: String::new(),
+                    }],
                 }],
             },
         ))

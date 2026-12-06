@@ -52,7 +52,6 @@ fn status_json(resp: &ListConditionalAdvertisementsResponse) -> serde_json::Valu
             "settle_pending": definition.settle_pending,
             "settle_remaining_ms": definition.settle_remaining_ms,
             "selection_deferred": definition.selection_deferred,
-            "attached_peers": definition.attached_peers,
             "attached_neighbors": definition.attached_neighbors.iter().map(|neighbor| serde_json::json!({
                 "peer_address": neighbor.peer_address,
                 "peer_interface": neighbor.peer_interface,
@@ -62,23 +61,18 @@ fn status_json(resp: &ListConditionalAdvertisementsResponse) -> serde_json::Valu
 }
 
 /// Each attached neighbor, scoped as `fe80::1%eth0` for a link-local one.
-/// A daemon that predates `attached_neighbors` reports bare addresses only.
 fn attached_text(definition: &ConditionalAdvertisementStatus) -> String {
-    let attached: Vec<String> = if definition.attached_neighbors.is_empty() {
-        definition.attached_peers.clone()
-    } else {
-        definition
-            .attached_neighbors
-            .iter()
-            .map(|neighbor| {
-                if neighbor.peer_interface.is_empty() {
-                    neighbor.peer_address.clone()
-                } else {
-                    format!("{}%{}", neighbor.peer_address, neighbor.peer_interface)
-                }
-            })
-            .collect()
-    };
+    let attached: Vec<String> = definition
+        .attached_neighbors
+        .iter()
+        .map(|neighbor| {
+            if neighbor.peer_interface.is_empty() {
+                neighbor.peer_address.clone()
+            } else {
+                format!("{}%{}", neighbor.peer_address, neighbor.peer_interface)
+            }
+        })
+        .collect();
     if attached.is_empty() {
         "-".to_string()
     } else {
@@ -190,8 +184,10 @@ mod tests {
                     settle_pending: false,
                     settle_remaining_ms: 0,
                     selection_deferred: false,
-                    attached_peers: vec!["203.0.113.2".to_string()],
-                    attached_neighbors: Vec::new(),
+                    attached_neighbors: vec![ConditionalAdvertisementNeighbor {
+                        peer_address: "203.0.113.2".to_string(),
+                        peer_interface: String::new(),
+                    }],
                 },
                 ConditionalAdvertisementStatus {
                     name: "core".to_string(),
@@ -229,8 +225,7 @@ mod tests {
                     settle_remaining_ms: 3_500,
                     selection_deferred: false,
                     // Two neighbors on one link-local address, one per
-                    // interface: the bare list repeats the address.
-                    attached_peers: vec!["fe80::1".to_string(), "fe80::1".to_string()],
+                    // interface.
                     attached_neighbors: ["eth0", "eth1"]
                         .map(|interface| ConditionalAdvertisementNeighbor {
                             peer_address: "fe80::1".to_string(),
@@ -308,7 +303,6 @@ mod tests {
                 "settle_pending": true,
                 "settle_remaining_ms": 3500,
                 "selection_deferred": false,
-                "attached_peers": ["fe80::1", "fe80::1"],
                 "attached_neighbors": [
                     {"peer_address": "fe80::1", "peer_interface": "eth0"},
                     {"peer_address": "fe80::1", "peer_interface": "eth1"},

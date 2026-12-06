@@ -1572,8 +1572,7 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
         let req = request.into_inner();
         let intent = req.intent.ok_or_else(|| {
             Status::invalid_argument(
-                "intent is required; AddNeighborRequest.config was removed in v0.65; populate \
-                 intent.config and intent.override_mask",
+                "intent is required; populate intent.config and intent.override_mask",
             )
         })?;
         self.add_presence_aware_neighbor(intent).await
@@ -2751,7 +2750,11 @@ mod tests {
         );
         let error = svc.add_neighbor(Request::new(request)).await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
-        assert!(error.message().contains("config was removed in v0.65"));
+        assert!(
+            error
+                .message()
+                .contains("intent is required; populate intent.config")
+        );
         assert!(matches!(peer_rx.try_recv(), Err(TryRecvError::Empty)));
         assert!(matches!(config_rx.try_recv(), Err(TryRecvError::Empty)));
     }
