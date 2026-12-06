@@ -1818,11 +1818,15 @@ impl Harness {
         use crate::manager::update_groups::RecoveryFallbackCause as Cause;
         // LAN-3692: a grouped receiver whose admission proof was refused
         // inside the hold gets no new exempt announcement until release.
+        let observer = peer_v4(OBSERVER);
         let refused = matches!(
-            self.manager.group_recovery_fallback(peer_v4(OBSERVER)),
+            self.manager.group_recovery_fallback(observer),
             Some(Cause::PeerLimit | Cause::DaemonLimit | Cause::AllocationFailure)
         );
-        if self.config.grouped && refused && self.manager.selection_resync_held(peer_v4(OBSERVER)) {
+        if self.manager.grouped_member_of(observer).is_some()
+            && refused
+            && self.manager.selection_resync_held(observer)
+        {
             return allowed("LAN-3692");
         }
         None
