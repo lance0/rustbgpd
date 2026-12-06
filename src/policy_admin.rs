@@ -1807,6 +1807,7 @@ peer_group = "fabric"
             admin_down: None,
             restore_admin_enabled: None,
             restore_graceful_shutdown: false,
+            restore_max_prefix_countdown: None,
             min_hold_time: Some(30),
             address,
             interface: None,

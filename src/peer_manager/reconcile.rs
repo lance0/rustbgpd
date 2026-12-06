@@ -194,6 +194,9 @@ impl PeerManager {
                 ));
                 self.reap_deleted_peer_metric_series_for_key(&addr);
             } else {
+                // As in a runtime reconfigure: the replacement does not
+                // inherit the old incident's restart countdown.
+                self.invalidate_max_prefix_restart(&addr);
                 effects.push(PeerReconcileEffect::Replaced(addr));
             }
         }

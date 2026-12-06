@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 use rustbgpd_api::peer_types::{
     ConfigEvent, DynamicPeerBounceOutcome, DynamicRangeTarget, OutboundRefreshError, PeerKey,
     PeerLifecycleError, PeerManagerNeighborConfig, PeerReconfigureError,
-    PresenceAwareNeighborCreate, SessionLifecycleEventType, SetGshutError,
+    PresenceAwareNeighborCreate, RestoreMaxPrefixCountdown, SessionLifecycleEventType,
+    SetGshutError,
 };
 use rustbgpd_rib::{RibCommandError, RibUpdate};
 use rustbgpd_transport::{PeerCommand, PeerCommandError};
@@ -377,7 +378,7 @@ impl PeerManager {
     ) -> Result<PeerHandle, PeerCommandError> {
         self.seed_peer_truth_metrics(peer, enabled);
         #[cfg(test)]
-        let forced_failure = std::mem::take(&mut self.fail_next_peer_start);
+        let forced_failure = should_start && std::mem::take(&mut self.fail_next_peer_start);
         #[cfg(not(test))]
         let forced_failure = false;
         let started = if !should_start {
@@ -479,16 +480,62 @@ impl PeerManager {
         }
     }
 
+    /// Cancel `peer`'s countdown and move its latch to a fresh generation,
+    /// armed or not, so a countdown a replacement carried away for a later
+    /// restore is never put back over an intervening change. Returns whether
+    /// an armed deadline was taken.
     fn invalidate_max_prefix_restart_without_recompute(&mut self, peer: &PeerKey) -> bool {
         let generation = self.allocate_max_prefix_latch_generation();
         self.max_prefix_latches.get_mut(peer).is_some_and(|latch| {
-            if latch.deadline.take().is_some() {
-                latch.generation = generation;
-                true
-            } else {
-                false
-            }
+            latch.generation = generation;
+            latch.deadline.take().is_some()
         })
+    }
+
+    /// Settle a successful replacement's countdown, recording on the replaced
+    /// peer's prior (`previous`) what replaying it needs to undo the change.
+    /// A replayed rollback prior (`replay`) only puts back the countdown state
+    /// it `carried`, and only while the latch still has the generation the
+    /// replacement it undoes left: an enable, a disable or a new incident in
+    /// between wins, and a replay never cancels. Any other replacement cancels
+    /// the old incident's countdown, which the replacement must not inherit.
+    fn replace_max_prefix_restart(
+        &mut self,
+        peer: &PeerKey,
+        previous: &mut PeerManagerNeighborConfig,
+        replay: bool,
+        carried: Option<Box<RestoreMaxPrefixCountdown>>,
+    ) {
+        if replay {
+            if let Some(carried) = carried
+                && let Some(latch) = self
+                    .max_prefix_latches
+                    .get_mut(peer)
+                    .filter(|latch| latch.generation == carried.replaced_generation)
+            {
+                previous.restore_max_prefix_countdown = Some(Box::new(RestoreMaxPrefixCountdown {
+                    generation: latch.generation,
+                    deadline: latch.deadline,
+                    replaced_generation: carried.generation,
+                }));
+                latch.generation = carried.generation;
+                latch.deadline = carried.deadline;
+                self.recompute_next_max_prefix_restart_deadline();
+            }
+            return;
+        }
+        let armed = self
+            .max_prefix_latches
+            .get(peer)
+            .and_then(|latch| latch.deadline.map(|deadline| (latch.generation, deadline)));
+        self.invalidate_max_prefix_restart(peer);
+        previous.restore_max_prefix_countdown = armed.and_then(|(generation, deadline)| {
+            Some(Box::new(RestoreMaxPrefixCountdown {
+                generation,
+                deadline: Some(deadline),
+                replaced_generation: self.max_prefix_latches.get(peer)?.generation,
+            }))
+        });
     }
 
     /// Reconcile a peer's hold-down with an edited restart duration.
@@ -816,6 +863,7 @@ impl PeerManager {
             admin_down: managed.admin_down.clone(),
             restore_admin_enabled: Some(managed.enabled),
             restore_graceful_shutdown: managed.advertise_graceful_shutdown,
+            restore_max_prefix_countdown: None,
             hold_time: managed.hold_time,
             min_hold_time: tc.peer.min_hold_time,
             send_hold_time: Some(tc.peer.send_hold_time),
@@ -1542,7 +1590,7 @@ impl PeerManager {
 
     async fn reconfigure_peer_classified(
         &mut self,
-        config: PeerManagerNeighborConfig,
+        mut config: PeerManagerNeighborConfig,
         effect: &mut ReconfigurePeerFailureEffect,
         rollback_config: Option<&crate::config::Config>,
         dataset_prior: &mut Option<crate::config::DatasetRollback>,
@@ -1566,7 +1614,11 @@ impl PeerManager {
         // An armed max-prefix countdown belongs to the old incident: the
         // replacement must not inherit it. Cancel it only where the
         // replacement took effect or its restore is uncertain; a failure with
-        // no effect or a full compensation leaves the countdown as it was.
+        // no effect or a full compensation leaves the countdown as it was. A
+        // replayed rollback prior (only those carry `restore_admin_enabled`)
+        // puts back the countdown its replacement canceled and cancels none.
+        let carried = config.restore_max_prefix_countdown.take();
+        let replay = config.restore_admin_enabled.is_some();
         let (was_enabled, graceful_shutdown, enabled) = self
             .peers
             .get(&peer)
@@ -1579,7 +1631,7 @@ impl PeerManager {
             })
             .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
 
-        let previous = self
+        let mut previous = self
             .delete_peer_for_reconfigure(
                 peer.clone(),
                 &config,
@@ -1650,7 +1702,7 @@ impl PeerManager {
             };
         }
 
-        self.invalidate_max_prefix_restart(&peer);
+        self.replace_max_prefix_restart(&peer, &mut previous, replay, carried);
         Ok(previous)
     }
 

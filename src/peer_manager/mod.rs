@@ -1204,7 +1204,8 @@ pub struct PeerManager {
     #[cfg(test)]
     dataset_generations_at_peer_construction: Option<Vec<(PeerKey, String, u64)>>,
     /// Fail the next new session's start, as a session that exits before it
-    /// accepts the command does.
+    /// accepts the command does. A session provisioned without a start
+    /// leaves it armed.
     #[cfg(test)]
     fail_next_peer_start: bool,
     /// The same deterministic fault injection for the in-place applier

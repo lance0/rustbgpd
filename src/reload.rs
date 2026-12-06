@@ -251,6 +251,7 @@ pub(crate) fn build_peer_mgr_config(
         admin_down: resolved.admin_down.clone(),
         restore_admin_enabled: None,
         restore_graceful_shutdown: false,
+        restore_max_prefix_countdown: None,
         hold_time: Some(tc.peer.hold_time),
         min_hold_time: tc.peer.min_hold_time,
         send_hold_time: Some(tc.peer.send_hold_time),
@@ -4241,7 +4242,7 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
         // SIGHUP re-detect and retry the same in-place update.
         for (n, neighbor) in hot_changed.into_iter().zip(hot_configs) {
             let cfg = build_peer_mgr_config(&neighbor);
-            if let Err(failure) = hot_peer_step(peer_mgr_tx, &mut progress, cfg).await {
+            if let Err(failure) = Box::pin(hot_peer_step(peer_mgr_tx, &mut progress, cfg)).await {
                 return owned_step_failure(
                     &progress,
                     working_config,
@@ -14973,6 +14974,7 @@ remote_asn = 65002
                     admin_down: None,
                     restore_admin_enabled: None,
                     restore_graceful_shutdown: false,
+                    restore_max_prefix_countdown: None,
                     min_hold_time: None,
                     address: "10.0.0.9".parse().unwrap(),
                     interface: None,
@@ -15099,6 +15101,7 @@ remote_asn = 65002
                     admin_down: None,
                     restore_admin_enabled: None,
                     restore_graceful_shutdown: false,
+                    restore_max_prefix_countdown: None,
                     min_hold_time: None,
                     address: "10.0.0.9".parse().unwrap(),
                     interface: None,
