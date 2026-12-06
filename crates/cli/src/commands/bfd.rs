@@ -49,10 +49,7 @@ fn human_diagnostic(session: &BfdSession) -> String {
         match session.remote_administrative_down {
             Some(true) => format!("{} (remote AdminDown; BGP permitted)", session.diagnostic),
             Some(false) => session.diagnostic.clone(),
-            None => format!(
-                "{} (remote AdminDown cause unknown; serving daemon predates field 5)",
-                session.diagnostic
-            ),
+            None => format!("{} (remote AdminDown cause unknown)", session.diagnostic),
         }
     };
     if session.multihop {
@@ -223,10 +220,13 @@ mod tests {
         let healthy = session("192.0.2.1", BfdSessionState::Up, "none", false, Some(false));
         assert_eq!(human_diagnostic(&healthy), "none");
 
-        let old_down = session("192.0.2.1", BfdSessionState::Down, "none", true, None);
-        assert!(human_diagnostic(&old_down).contains("cause unknown"));
+        let unknown_down = session("192.0.2.1", BfdSessionState::Down, "none", true, None);
         assert_eq!(
-            serde_json::to_value(to_json(&old_down)).unwrap()["remote_administrative_down"],
+            human_diagnostic(&unknown_down),
+            "none (remote AdminDown cause unknown)"
+        );
+        assert_eq!(
+            serde_json::to_value(to_json(&unknown_down)).unwrap()["remote_administrative_down"],
             serde_json::Value::Null,
         );
 

@@ -118,16 +118,16 @@ async fn rib_delete_allow_missing_reports_not_present() {
     }
     *server.state.injected_entry_owner.lock().await = String::new();
 
-    // An older daemon ignores the flag and reports no outcome. It returns OK
-    // only after removing a route, so that is never reported as not present.
-    *server.state.delete_path_legacy.lock().await = true;
+    // OK with no outcome follows a removal, so it renders as plain `deleted`,
+    // never as not present.
+    *server.state.delete_path_no_outcome.lock().await = true;
     *server.state.delete_path_missing.lock().await = false;
     for allow_missing in [false, true] {
         let args = delete(allow_missing);
         assert_json(&rbgp(&server.addr, true, &args), "delete_route", "unknown");
         assert_text(
             &rbgp(&server.addr, false, &args),
-            &format!("Route {PREFIX} deleted (the daemon did not report an outcome)\n"),
+            &format!("Route {PREFIX} deleted\n"),
         );
     }
     *server.state.delete_path_missing.lock().await = true;

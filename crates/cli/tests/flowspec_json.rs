@@ -805,16 +805,16 @@ async fn flowspec_delete_allow_missing_reports_not_present() {
     assert!(!output.status.success(), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
 
-    // An older daemon ignores the flag and reports no outcome. It returns OK
-    // only after removing a rule, so that is never reported as not present.
-    *server.state.delete_flowspec_legacy.lock().await = true;
+    // OK with no outcome follows a removal, so it renders as plain `deleted`,
+    // never as not present.
+    *server.state.delete_flowspec_no_outcome.lock().await = true;
     *server.state.delete_flowspec_matches.lock().await = true;
     for allow_missing in [false, true] {
         expect(delete(true, allow_missing), "unknown", None);
         expect(
             delete(false, allow_missing),
             "unknown",
-            Some("FlowSpec rule deleted (the daemon did not report an outcome)\n"),
+            Some("FlowSpec rule deleted\n"),
         );
     }
     *server.state.delete_flowspec_matches.lock().await = false;

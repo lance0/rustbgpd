@@ -3108,7 +3108,7 @@ Last Error:               last_error-value
         .await
         .unwrap();
         let human = collapse_value_padding(&take_neighbor_show_capture());
-        assert!(human.contains("\nPeer Source: dynamic (range unavailable)\n"));
+        assert!(human.contains("\nPeer Source: dynamic\n"));
         assert!(human.contains("\nEffective Posture: unknown (not exposed by daemon)\n"));
         assert_eq!(next_hop_ownership_label(i32::MAX), "unknown");
     }

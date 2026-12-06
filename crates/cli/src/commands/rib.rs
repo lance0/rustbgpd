@@ -2910,10 +2910,9 @@ pub async fn delete_route(
         }))
     } else {
         output::print_line(&match outcome {
-            "deleted" => format!("Route {prefix} deleted"),
             "not_present" => format!("Route {prefix} not present"),
-            // An older daemon returns OK only after removing a local route.
-            _ => format!("Route {prefix} deleted (the daemon did not report an outcome)"),
+            // `deleted`, or no outcome: OK without `not_present` means removed.
+            _ => format!("Route {prefix} deleted"),
         })
     }
 }

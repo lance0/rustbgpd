@@ -344,13 +344,13 @@ pub(crate) struct MockState {
     // Whether the next DeletePath finds no local route; a miss follows the
     // daemon: NOT_FOUND unless the request sets `allow_missing`.
     pub(crate) delete_path_missing: Mutex<bool>,
-    // Emulate a daemon that predates `allow_missing` and the delete outcome.
-    pub(crate) delete_path_legacy: Mutex<bool>,
+    // Answer a DeletePath that removed a route with no outcome.
+    pub(crate) delete_path_no_outcome: Mutex<bool>,
     // Whether a local rule matches the next DeleteFlowSpec; a miss follows
     // the daemon: NOT_FOUND unless the request sets `allow_missing`.
     pub(crate) delete_flowspec_matches: Mutex<bool>,
-    // Emulate a daemon that predates `allow_missing` and the delete outcome.
-    pub(crate) delete_flowspec_legacy: Mutex<bool>,
+    // Answer a DeleteFlowSpec that removed a rule with no outcome.
+    pub(crate) delete_flowspec_no_outcome: Mutex<bool>,
     // ADR-0141: the lease owner of the injected entry a delete targets ("" =
     // unowned). A delete naming another owner without `override_owner` gets
     // the daemon's FAILED_PRECONDITION.
@@ -1703,8 +1703,8 @@ impl rustbgpd_api::proto::injection_service_server::InjectionService for MockInj
             self.check_injected_owner(&request.owner, request.override_owner)
                 .await?;
         }
-        let legacy = *self.state.delete_path_legacy.lock().await;
-        let outcome = match (missing, legacy) {
+        let no_outcome = *self.state.delete_path_no_outcome.lock().await;
+        let outcome = match (missing, no_outcome) {
             (false, true) => server_proto::PathDeleteOutcome::Unspecified,
             (false, false) => server_proto::PathDeleteOutcome::Deleted,
             (true, false) if request.allow_missing => server_proto::PathDeleteOutcome::NotPresent,
@@ -1736,8 +1736,8 @@ impl rustbgpd_api::proto::injection_service_server::InjectionService for MockInj
             self.check_injected_owner(&request.get_ref().owner, request.get_ref().override_owner)
                 .await?;
         }
-        let legacy = *self.state.delete_flowspec_legacy.lock().await;
-        let outcome = match (matches, legacy) {
+        let no_outcome = *self.state.delete_flowspec_no_outcome.lock().await;
+        let outcome = match (matches, no_outcome) {
             (true, true) => server_proto::FlowSpecDeleteOutcome::Unspecified,
             (true, false) => server_proto::FlowSpecDeleteOutcome::Deleted,
             (false, false) if request.get_ref().allow_missing => {

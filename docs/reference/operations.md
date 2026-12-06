@@ -3982,10 +3982,7 @@ Otherwise each family in `negotiated_session.families` needs its own bound:
 `max_prefixes_<family>` for the other families that have a per-family key.
 BGP-LS has no per-family key, so only the aggregate covers it. The detail names
 the peer and each unbounded family with the keys that would bound it. A bound
-on one family does not satisfy the check for another. When the daemon reports
-no negotiated families, any unicast bound satisfies the check, and the detail
-lists `max_prefixes`, `max_prefixes_ipv4_unicast`, `max_prefixes_ipv6_unicast`,
-`max_prefixes_received_ipv4_unicast`, and `max_prefixes_received_ipv6_unicast`. Static,
+on one family does not satisfy the check for another. Static,
 API-added, and accepted dynamic peers are checked. iBGP, route-reflector clients, down sessions, and stale snapshots
 are excluded; the check also requires the daemon's global ASN and peer
 configuration to be available. This advisory warning retains exit status 0.
@@ -4234,9 +4231,8 @@ rbgp neighbor --wide   # adds Source, MsgRcvd, MsgSent, Flaps, RRC, Slow, State/
 
 `--wide` adds a `Source` column before the classic vendor summary columns.
 Static peers say `static`; dynamic peers name the canonical accepted prefix and
-peer group captured at connection time. An older daemon that exposes only
-`is_dynamic` says `dynamic (range unavailable)` rather than guessing from the
-current matcher. The remaining columns are total messages received/sent (all
+peer group captured at connection time, never a guess from the current
+matcher. The remaining columns are total messages received/sent (all
 types, daemon-lifetime — an Established session whose counters stop moving is
 wedged), flap count, an RR-client marker, and the overloaded `State/PfxRcd`
 column (a number means Established and shows the prefixes received). Its

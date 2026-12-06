@@ -63,9 +63,9 @@ pub(crate) fn inject_outcome_name(outcome: i32) -> &'static str {
     }
 }
 
-/// Name a `DeletePath` or `DeleteFlowSpec` outcome; `unknown` for a daemon
-/// that predates it. `PathDeleteOutcome` and `FlowSpecDeleteOutcome` share
-/// one numbering, pinned by a test below.
+/// Name a `DeletePath` or `DeleteFlowSpec` outcome; `unknown` when the
+/// response carries none. `PathDeleteOutcome` and `FlowSpecDeleteOutcome`
+/// share one numbering, pinned by a test below.
 pub(crate) fn delete_outcome_name(outcome: i32) -> &'static str {
     use crate::proto::PathDeleteOutcome;
     match PathDeleteOutcome::try_from(outcome) {

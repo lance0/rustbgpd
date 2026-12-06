@@ -116,6 +116,7 @@ record and stay as written; this addendum records the later outcome.
 | Item | Outcome | Replacement |
 |------|---------|-------------|
 | L2 visible aliases `--peer`, `--asn`, and `--peer-asn` on `diff snapshot from-mrt` | **Reversed and removed.** The "keep: canonical convention" decision and the rule that every peer selector adds a visible `--peer` alias no longer hold. | `--neighbor`, `--remote-asn`, `--neighbor-asn` |
+| L4 `neighbor_source_label` "range unavailable" arm, with the other older-daemon fallbacks whose emitting release is two or more minors old: the BFD "predates field 5" text, the unicast and FlowSpec "did not report an outcome" delete text, `doctor`'s no-negotiated-family inbound-bound branch, and the TUI "not exposed by older daemon" wording | **Removed** under the N-1 rule. A current daemon always sets each field. An absent optional field renders neutrally, and the doctor check bounds exactly the negotiated families. | plain `dynamic`, `remote AdminDown cause unknown`, `deleted`, `not configured`, `not flagged` |
 | Hidden `--address` alias on `events` and its `watch`, `sessions`, `policy`, and `evpn` views (renamed in v0.73; no earlier row) | **Removed.** | `--neighbor` |
 | Hidden `--page-size` alias on `rib fib`, the EVPN peer views, and the family page arguments (renamed in v0.73; no earlier row) | **Removed.** | `--limit` |
 | `neighbor <addr> softreset` subcommand alias (v0.79; no earlier row) | **Removed.** The word stays reserved, so `rbgp neighbor softreset` is a usage error, not an interface lookup. | `refresh-in` |
