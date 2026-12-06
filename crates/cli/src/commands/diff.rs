@@ -43,7 +43,7 @@ pub const EXIT_DIVERGENT: i32 = 1;
 pub const EXIT_INCOMPARABLE: i32 = 2;
 
 /// Attribute names accepted by `--ignore-attribute`.
-const IGNORABLE_ATTRIBUTES: &[&str] = &[
+pub(crate) const IGNORABLE_ATTRIBUTES: &[&str] = &[
     "origin",
     "as_path",
     "next_hop",
@@ -560,8 +560,8 @@ fn parse_family_filter(families: &[String]) -> Result<Vec<FamilyId>, CliError> {
     let mut parsed = Vec::new();
     for family in families {
         let id = match family.as_str() {
-            "ipv4_unicast" | "ipv4-unicast" | "ipv4" => FamilyId::IPV4_UNICAST,
-            "ipv6_unicast" | "ipv6-unicast" | "ipv6" => FamilyId::IPV6_UNICAST,
+            "ipv4_unicast" | "ipv4" => FamilyId::IPV4_UNICAST,
+            "ipv6_unicast" | "ipv6" => FamilyId::IPV6_UNICAST,
             other => {
                 return Err(CliError::Argument(format!(
                     "unsupported family {other:?}; diff advertised supports ipv4_unicast \

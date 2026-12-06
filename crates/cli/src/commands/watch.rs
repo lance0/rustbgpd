@@ -189,7 +189,7 @@ fn format_route_event_line(event: &RouteEvent) -> String {
     )
 }
 
-fn parse_bgp_event_type(s: &str) -> Result<i32, CliError> {
+pub(crate) fn parse_bgp_event_type(s: &str) -> Result<i32, CliError> {
     match s {
         "added" | "route_added" => Ok(BgpEventType::RouteAdded as i32),
         "withdrawn" | "route_withdrawn" => Ok(BgpEventType::RouteWithdrawn as i32),

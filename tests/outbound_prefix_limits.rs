@@ -856,7 +856,7 @@ async fn collect(rbgp: &Rbgp, metrics_addr: SocketAddr) -> Result<Evidence, Stri
 
     let capped = peer_addr(GROUPED_CAPPED).to_string();
     let mut advertised = Vec::new();
-    for family in ["ipv4-unicast", "ipv6-unicast"] {
+    for family in ["ipv4_unicast", "ipv6_unicast"] {
         let json = rbgp
             .run(&["-j", "rib", "advertised", &capped, "-a", family])
             .await?;

@@ -296,12 +296,9 @@ pub enum LocalRole {
     Provider,
     Customer,
     Peer,
-    #[value(name = "route_server", aliases = ["route-server", "rs"])]
+    #[value(name = "route_server", alias = "rs")]
     RouteServer,
-    #[value(
-        name = "route_server_client",
-        aliases = ["rs-client", "rs_client", "route-server-client"]
-    )]
+    #[value(name = "route_server_client", alias = "rs-client")]
     RsClient,
 }
 

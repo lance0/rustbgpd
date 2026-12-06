@@ -120,8 +120,12 @@ record and stay as written; this addendum records the later outcome.
 | Hidden `--page-size` alias on `rib fib`, the EVPN peer views, and the family page arguments (renamed in v0.73; no earlier row) | **Removed.** | `--limit` |
 | `neighbor <addr> softreset` subcommand alias (v0.79; no earlier row) | **Removed.** The word stays reserved, so `rbgp neighbor softreset` is a usage error, not an interface lookup. | `refresh-in` |
 | Visible `--nexthop` alias on `rib add` (v0.69; no earlier row) | **Removed.** | `--next-hop` |
+| Second case spelling of multi-word enum values: the v0.73 rule that the snake_case value also accepts kebab-case (and older kebab-case values accept snake_case), the hidden `--rpki-state not-found`, and the hidden case aliases on `rpki verify-path --role` (no earlier row) | **Reversed and removed.** Each value accepts one spelling, the one output, JSON, the proto, and the config echo back: snake_case, except `diff snapshot from-mrt --view`, which stays kebab-case. Short names that are not case variants (`ipv4`, `labeled-v4`, `rs`, `rs-client`) stay. | The echoed spelling, such as `not_found`, `ipv4_unicast`, `best_changed`, or `adj-rib-out-capture` |
 
 `REMOVED_SPELLINGS` in `crates/cli/src/main.rs` lists every removed spelling
 with its replacement. It drives the usage-error tip, and the CLI vocabulary
 test fails if any removed spelling comes back as a flag, alias, or subcommand
-name.
+name. For enum values, `reject_case_variant` makes a spelling that differs
+from an accepted one only in `-` vs `_` a usage error naming the accepted
+spelling, and `enum_values_have_one_spelling` fails if a flag's values or
+aliases hold such a pair again.

@@ -1345,8 +1345,8 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (bgpls)
 _arguments "${_arguments_options[@]}" : \
-'-a+[BGP-LS family filter\: linkstate (aliases bgpls, bgp-ls) or linkstate_vpn (aliases bgpls-vpn, bgp-ls-vpn)]:FAMILY:_default' \
-'--family=[BGP-LS family filter\: linkstate (aliases bgpls, bgp-ls) or linkstate_vpn (aliases bgpls-vpn, bgp-ls-vpn)]:FAMILY:_default' \
+'-a+[BGP-LS family filter\: linkstate (aliases bgpls, bgp_ls) or linkstate_vpn (aliases bgpls_vpn, bgp_ls_vpn)]:FAMILY:_default' \
+'--family=[BGP-LS family filter\: linkstate (aliases bgpls, bgp_ls) or linkstate_vpn (aliases bgpls_vpn, bgp_ls_vpn)]:FAMILY:_default' \
 '--neighbor=[Neighbor IP address filter]:NEIGHBOR:_default' \
 '--nlri-type=[NLRI type filter (1=node, 2=link, 3=IPv4 prefix, 4=IPv6 prefix)]:NLRI_TYPE:_default' \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
@@ -1366,8 +1366,8 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (bgp-ls)
 _arguments "${_arguments_options[@]}" : \
-'-a+[BGP-LS family filter\: linkstate (aliases bgpls, bgp-ls) or linkstate_vpn (aliases bgpls-vpn, bgp-ls-vpn)]:FAMILY:_default' \
-'--family=[BGP-LS family filter\: linkstate (aliases bgpls, bgp-ls) or linkstate_vpn (aliases bgpls-vpn, bgp-ls-vpn)]:FAMILY:_default' \
+'-a+[BGP-LS family filter\: linkstate (aliases bgpls, bgp_ls) or linkstate_vpn (aliases bgpls_vpn, bgp_ls_vpn)]:FAMILY:_default' \
+'--family=[BGP-LS family filter\: linkstate (aliases bgpls, bgp_ls) or linkstate_vpn (aliases bgpls_vpn, bgp_ls_vpn)]:FAMILY:_default' \
 '--neighbor=[Neighbor IP address filter]:NEIGHBOR:_default' \
 '--nlri-type=[NLRI type filter (1=node, 2=link, 3=IPv4 prefix, 4=IPv6 prefix)]:NLRI_TYPE:_default' \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
