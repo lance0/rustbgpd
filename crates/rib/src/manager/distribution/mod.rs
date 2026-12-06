@@ -9592,6 +9592,14 @@ impl RibManager {
                     }
                 }
             }
+            // Private rows of a member that does not emit can be
+            // table-sized: release them one route per checkpoint, as the
+            // clean transition's fallback does.
+            let retire_private = |private: &mut super::update_groups::PrivateRowsBuild| {
+                let mut checkpoint = || self.replacement_checkpoint_at("rs_rule_retirement", false);
+                super::retire_vec(&mut private.announce, &mut checkpoint);
+                super::retire_vec(&mut private.next_hop_override, &mut checkpoint);
+            };
             // An rs-control member of a ruled inventory takes the raw rows
             // minus every ruled row, its RS ASN's variant minus the rules it
             // excludes, and its private rows, as on the clean transition.
@@ -9621,26 +9629,38 @@ impl RibManager {
                         &mut || self.replacement_checkpoint_at("rs_private_rows", false),
                     );
                     let variant = &variants.variants[member.variant];
-                    self.probe_batched_shared_payload(
-                        peer,
-                        destination,
-                        &variant.announce,
-                        &variant.next_hop_override,
-                        &snapshot,
-                        probe_cache,
-                    )?;
-                    for (route, next_hop) in private.announce.iter().zip(&private.next_hop_override)
-                    {
-                        self.replacement_checkpoint(false);
-                        if snapshot
-                            .probe_announcement(crate::update::ExactExportCandidate::Unicast {
-                                route,
-                                next_hop_override: next_hop.as_ref(),
-                            })
-                            .is_err()
-                        {
-                            return Err("private rule rows exact-export probe rejected");
-                        }
+                    let proven = self
+                        .probe_batched_shared_payload(
+                            peer,
+                            destination,
+                            &variant.announce,
+                            &variant.next_hop_override,
+                            &snapshot,
+                            probe_cache,
+                        )
+                        .and_then(|()| {
+                            private
+                                .announce
+                                .iter()
+                                .zip(&private.next_hop_override)
+                                .try_for_each(|(route, next_hop)| {
+                                    self.replacement_checkpoint(false);
+                                    snapshot
+                                        .probe_announcement(
+                                            crate::update::ExactExportCandidate::Unicast {
+                                                route,
+                                                next_hop_override: next_hop.as_ref(),
+                                            },
+                                        )
+                                        .map(drop)
+                                        .map_err(
+                                            |_| "private rule rows exact-export probe rejected",
+                                        )
+                                })
+                        });
+                    if let Err(reason) = proven {
+                        retire_private(&mut private);
+                        return Err(reason);
                     }
                     Some((member, private))
                 }
@@ -9658,15 +9678,28 @@ impl RibManager {
                     .map(Some)
                     .map_err(|_| "outbound channel full")
             };
-            let shared_permit = reserve(inventory.announce.len())?;
-            let (variant_permit, private_permit) = match &rules {
-                Some((member, private)) => (
-                    reserve(inventory.variants.variants[member.variant].announce.len())?,
-                    reserve(private.announce.len())?,
-                ),
-                None => (None, None),
+            let reserved = (|| {
+                let shared = reserve(inventory.announce.len())?;
+                let (variant, private) = match &rules {
+                    Some((member, private)) => (
+                        reserve(inventory.variants.variants[member.variant].announce.len())?,
+                        reserve(private.announce.len())?,
+                    ),
+                    None => (None, None),
+                };
+                let supplement = reserve(supplement_announce + supplement_withdraw.len())?;
+                Ok((shared, variant, private, supplement))
+            })();
+            let (shared_permit, variant_permit, private_permit, supplement_permit) = match reserved
+            {
+                Ok(permits) => permits,
+                Err(reason) => {
+                    if let Some((_, mut private)) = rules {
+                        retire_private(&mut private);
+                    }
+                    return Err(reason);
+                }
             };
-            let supplement_permit = reserve(supplement_announce + supplement_withdraw.len())?;
             let mut envelopes = Vec::with_capacity(4);
             if let Some(permit) = shared_permit {
                 envelopes.push((

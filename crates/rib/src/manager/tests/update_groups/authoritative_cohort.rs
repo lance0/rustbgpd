@@ -224,6 +224,54 @@ fn a_held_rs_control_mover_resyncs_without_suppressed_rows() {
     }
 }
 
+/// A mover whose writer is full builds its private rows before its reserve
+/// fails. It resyncs alone and releases those rows one route per
+/// checkpoint, as the clean transition's fallback does.
+#[test]
+fn a_member_that_cannot_reserve_retires_its_private_rows_in_slices() {
+    const ROWS: u8 = 64;
+    let old_policy = community_chain(0xFDE8_0001);
+    let next_policy = community_chain(0xFDE8_0002);
+    let (mut manager, peers, mut receivers) =
+        direct_clean_transition_fixture(&old_policy, 3, 4, None, Some(CONTROL_ASN));
+    let movers = &peers[..2];
+    manager
+        .apply_export_policy_replacements_synchronously(batch_replacements(movers, &next_policy))
+        .unwrap();
+    // A prepend toward AS 65000, every member's, differs from the generic
+    // verdict, so each mover takes these rows privately.
+    let routes = (0..ROWS)
+        .map(|index| {
+            let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, index, 0), 24);
+            let mut route = make_route_with_lp(prefix, OVERLAP_SOURCE, 100);
+            AttrSet::edit(&mut route.attributes, |attrs| {
+                attrs.push(PathAttribute::LargeCommunities(vec![
+                    rustbgpd_wire::LargeCommunity::new(CONTROL_ASN, 101, 65_000),
+                ]));
+            });
+            route
+        })
+        .collect();
+    churn_fixture_source(&mut manager, routes, vec![]);
+    for receiver in &mut receivers {
+        while receiver.try_recv().is_ok() {}
+    }
+    let full = manager.outbound_peers[&movers[0]].clone();
+    while full.try_send(OutboundRouteUpdate::default()).is_ok() {}
+    let work = super::super::work_scaling::checkpoints_in(|| {
+        manager
+            .apply_export_policy_replacements_synchronously(batch_replacements(movers, &old_policy))
+            .unwrap();
+    });
+    let receipt = manager.authoritative_transition_receipts.last().unwrap();
+    assert_eq!((receipt.emits_succeeded, receipt.emits_degraded), (1, 1));
+    let retired = work.get("rs_rule_retirement").copied().unwrap_or(0);
+    assert!(
+        retired > usize::from(ROWS),
+        "{retired} retirement checkpoints for {ROWS} private rows: {work:?}"
+    );
+}
+
 #[test]
 fn an_absent_source_group_is_unpublished_table_not_slot_busy() {
     let mut fleet = batched_pcb_fleet(Some(&community_chain(0xFDE8_0001)));
