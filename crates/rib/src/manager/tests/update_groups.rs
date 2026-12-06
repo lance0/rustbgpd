@@ -8396,7 +8396,8 @@ fn refresh_answer_settles_the_owed_withdrawal(shape: RefreshPeer) {
         );
     }
     let fallback = refused;
-    if fallback {
+    if fallback || joiner {
+        // A refresh while the writer is full waits for the resync.
         refresh(&mut manager);
         assert!(manager.pending_refresh[&stuck].contains(&(Afi::Ipv4, Safi::Unicast)));
         assert!(manager.dirty_peers.contains(&stuck));

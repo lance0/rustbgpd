@@ -1822,7 +1822,7 @@ impl Harness {
             self.manager.group_recovery_fallback(peer_v4(OBSERVER)),
             Some(Cause::PeerLimit | Cause::DaemonLimit | Cause::AllocationFailure)
         );
-        if self.config.grouped && refused {
+        if self.config.grouped && refused && self.manager.selection_resync_held(peer_v4(OBSERVER)) {
             return allowed("LAN-3692");
         }
         None
