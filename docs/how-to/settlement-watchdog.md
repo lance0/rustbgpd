@@ -242,9 +242,29 @@ its peer-manager staging handoff by the same deadline. Neighbor,
 peer-group and policy CRUD bound their peer-manager handoff until the
 actor accepts the command. A config transaction bounds its
 persistence-slot reservation and, when it replaces FIB tables, its table
-read, and peer-group `Set` bounds its read of the existing group. Waits
-after the first runtime effect, including the reply to an accepted
-command, are still bounded only by the budget.
+read, and peer-group `Set` bounds its read of the existing group.
+
+Once the actor accepts a command, its reply has a fixed 10-minute bound,
+counted from acceptance. The bound includes time the command spends queued
+behind earlier actor work. If the reply does not arrive in time, the owner
+fences as `acknowledgement_lost` and the daemon exits 70 after the
+five-second grace. The command may already have taken effect. Fencing keeps
+the process from continuing with an unknown outcome, and boot decides from
+durable state. The bound covers:
+
+- neighbor Add, Delete and Enable, peer-group, and policy mutations;
+- FIB-table Set and Delete, and the FIB-table replacement in a config
+  transaction;
+- the configured-owner publication steps that open and close a SIGHUP
+  reload and a config-transaction apply;
+- source-local dampening capacity Disable.
+
+Because the settlement budget is 30 minutes, a command accepted early in an
+operation reaches this bound first. Legitimate actor work longer than 10
+minutes for one of these commands, such as a policy change on a very large
+fleet, therefore fails the daemon rather than waiting out the budget. The
+bound is fixed. Other waits after the first runtime effect are bounded only
+by the budget.
 
 ## The constants are fixed by design
 
