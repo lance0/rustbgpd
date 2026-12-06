@@ -2546,6 +2546,34 @@ async fn reshape_rollback_after_a_disable_keeps_the_countdown_canceled() {
     assert!(!mgr.peers[&key(addr)].enabled);
 }
 
+/// A new incident between the replacement and the rollback wins: replaying
+/// the prior neither restores the old countdown nor cancels the new one.
+#[tokio::test(start_paused = true)]
+async fn reshape_rollback_keeps_a_newer_incidents_countdown() {
+    let (mut mgr, _rib_rx) = countdown_manager();
+    let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 96));
+    let _ = latched_peer_with_countdown(&mut mgr, addr).await;
+
+    let priors = mgr
+        .apply_peer_reshape_snapshot(vec![reshaped(addr)])
+        .await
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    mgr.enable_peer(key(addr)).await.unwrap();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    mgr.peers.get_mut(&key(addr)).unwrap().enabled = false;
+    assert!(mgr.install_max_prefix_latch(key(addr), 0, "newer".to_string(), Some(30)));
+    let newer = &mgr.max_prefix_latches[&key(addr)];
+    let (generation, deadline) = (newer.generation, newer.deadline.unwrap());
+    mgr.apply_peer_reshape_snapshot(priors)
+        .await
+        .unwrap_or_else(|error| panic!("{error:?}"));
+
+    let latch = &mgr.max_prefix_latches[&key(addr)];
+    assert_eq!(latch.generation, generation);
+    assert_eq!(latch.deadline, Some(deadline));
+    assert_restart_fires_at(&mut mgr, addr, deadline).await;
+}
+
 /// A reshape whose second target fails restores the first through its prior
 /// in the same command; that restore puts the first target's countdown back.
 #[tokio::test(start_paused = true)]

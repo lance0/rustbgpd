@@ -492,51 +492,47 @@ impl PeerManager {
         })
     }
 
-    /// Settle a successful replacement's countdown. Replaying a prior puts
-    /// back the countdown its replacement canceled. Any other replacement
-    /// cancels the old incident's countdown, which the replacement must not
-    /// inherit, and returns what replaying the replaced peer's prior needs to
-    /// put an armed one back.
+    /// Settle a successful replacement's countdown. A replayed rollback
+    /// prior (`replay`) only puts back the countdown it `carried`, which its
+    /// forward replacement canceled, with its original generation and
+    /// deadline, and only while the latch still has the generation that
+    /// cancel left: an enable, a disable or a new incident in between wins,
+    /// and a replay never cancels. Any other replacement cancels the old
+    /// incident's countdown, which the replacement must not inherit, and
+    /// records on the replaced peer's prior (`previous`) what replaying it
+    /// needs to put an armed one back.
     fn replace_max_prefix_restart(
         &mut self,
         peer: &PeerKey,
-        restore: Option<Box<RestoreMaxPrefixCountdown>>,
-    ) -> Option<Box<RestoreMaxPrefixCountdown>> {
-        if restore.is_some_and(|countdown| self.restore_max_prefix_restart(peer, *countdown)) {
-            return None;
+        previous: &mut PeerManagerNeighborConfig,
+        replay: bool,
+        carried: Option<Box<RestoreMaxPrefixCountdown>>,
+    ) {
+        if replay {
+            if let Some(countdown) = carried
+                && let Some(latch) = self
+                    .max_prefix_latches
+                    .get_mut(peer)
+                    .filter(|latch| latch.generation == countdown.canceled_generation)
+            {
+                latch.generation = countdown.generation;
+                latch.deadline = Some(countdown.deadline);
+                self.recompute_next_max_prefix_restart_deadline();
+            }
+            return;
         }
         let armed = self
             .max_prefix_latches
             .get(peer)
             .and_then(|latch| latch.deadline.map(|deadline| (latch.generation, deadline)));
         self.invalidate_max_prefix_restart(peer);
-        let (generation, deadline) = armed?;
-        Some(Box::new(RestoreMaxPrefixCountdown {
-            generation,
-            deadline,
-            canceled_generation: self.max_prefix_latches.get(peer)?.generation,
-        }))
-    }
-
-    /// Put back a countdown that the replacement a prior restores canceled,
-    /// with its original generation and deadline. Refused, returning false,
-    /// once anything else moved the latch.
-    fn restore_max_prefix_restart(
-        &mut self,
-        peer: &PeerKey,
-        countdown: RestoreMaxPrefixCountdown,
-    ) -> bool {
-        let Some(latch) = self
-            .max_prefix_latches
-            .get_mut(peer)
-            .filter(|latch| latch.generation == countdown.canceled_generation)
-        else {
-            return false;
-        };
-        latch.generation = countdown.generation;
-        latch.deadline = Some(countdown.deadline);
-        self.recompute_next_max_prefix_restart_deadline();
-        true
+        previous.restore_max_prefix_countdown = armed.and_then(|(generation, deadline)| {
+            Some(Box::new(RestoreMaxPrefixCountdown {
+                generation,
+                deadline,
+                canceled_generation: self.max_prefix_latches.get(peer)?.generation,
+            }))
+        });
     }
 
     /// Reconcile a peer's hold-down with an edited restart duration.
@@ -1616,9 +1612,10 @@ impl PeerManager {
         // replacement must not inherit it. Cancel it only where the
         // replacement took effect or its restore is uncertain; a failure with
         // no effect or a full compensation leaves the countdown as it was. A
-        // prior replayed to undo a replacement puts back the countdown that
-        // replacement canceled.
-        let restore_countdown = config.restore_max_prefix_countdown.take();
+        // replayed rollback prior (only those carry `restore_admin_enabled`)
+        // puts back the countdown its replacement canceled and cancels none.
+        let carried = config.restore_max_prefix_countdown.take();
+        let replay = config.restore_admin_enabled.is_some();
         let (was_enabled, graceful_shutdown, enabled) = self
             .peers
             .get(&peer)
@@ -1702,8 +1699,7 @@ impl PeerManager {
             };
         }
 
-        previous.restore_max_prefix_countdown =
-            self.replace_max_prefix_restart(&peer, restore_countdown);
+        self.replace_max_prefix_restart(&peer, &mut previous, replay, carried);
         Ok(previous)
     }
 
