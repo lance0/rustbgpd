@@ -2475,9 +2475,8 @@ the origination contract: received SAFI 134 is decoded and discarded, so
 remote received views have no retained VPN rows. See the
 [VPN controller contract](#vpn-flowspec-controller-api).
 
-`rbgp --json flowspec` retains the legacy formatted `components` array and
-also emits ordered `component_details` records with the API component `type`,
-`prefix`, `value`, and `offset`. The explicit offset preserves the RFC 8956
+`rbgp --json flowspec` emits ordered `component_details` records with the API
+component `type`, `prefix`, `value`, and `offset`. The explicit offset preserves the RFC 8956
 IPv6 prefix-match semantics, including zero and nonzero values.
 When a returned row contains VPN scope, JSON also preserves nonempty `rd`
 and `route_targets`; empty fields are omitted, preserving global output.

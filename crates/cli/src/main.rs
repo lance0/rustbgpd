@@ -933,7 +933,7 @@ enum PolicyAction {
     /// order: 1 diagnostics, 2 test failures (or no tests under
     /// --fail-on-empty), 3 coverage below an explicit threshold, 4 a
     /// lint denied by --deny-lints; 0 otherwise. `-j` prints the
-    /// rbgp-policy-check/1.0 document with located findings.
+    /// rbgp-policy-check/2.0 document with located findings.
     Check {
         /// Path to the main `.rpol` file
         #[arg(value_hint = clap::ValueHint::FilePath)]

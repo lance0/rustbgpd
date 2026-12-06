@@ -681,7 +681,7 @@ fn write_coverage_text(
 }
 
 /// The `-j` form of `rbgp policy check` output, the
-/// `rbgp-policy-check/1.0` document (stable keys; the `coverage` object
+/// `rbgp-policy-check/2.0` document (stable keys; the `coverage` object
 /// appears only under `--coverage` or either coverage threshold).
 #[expect(
     clippy::too_many_arguments,
@@ -737,7 +737,6 @@ fn print_check_json(
         format_version: &'static str,
         file: &'a str,
         ok: bool,
-        diagnostics: &'a [String],
         findings: &'a [JsonFinding],
         tests_total: usize,
         tests_passed: usize,
@@ -785,12 +784,11 @@ fn print_check_json(
     });
     let out = JsonCheck {
         format: "rbgp-policy-check",
-        format_version: "1.0",
+        format_version: "2.0",
         file: path,
         ok: diagnostics.is_empty()
             && !empty_suite
             && tests.is_none_or(rustbgpd_policy::rpol::TestReport::all_passed),
-        diagnostics,
         findings,
         tests_total: tests.map_or(0, |t| t.total),
         tests_passed: tests.map_or(0, rustbgpd_policy::rpol::TestReport::passed),

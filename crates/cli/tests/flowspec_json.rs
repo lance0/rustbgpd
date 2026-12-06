@@ -139,12 +139,6 @@ async fn flowspec_json_covers_proto_fields() {
     assert_eq!(
         rows[0],
         serde_json::json!({
-            "components": [
-                "dest=2001:db8::/32",
-                "src=::1234:5678:9a00:0/104",
-                "port==443",
-                "unknown=opaque",
-            ],
             "component_details": [
                 {"type": 1, "prefix": "2001:db8::/32", "value": "", "offset": 0},
                 {"type": 2, "prefix": "::1234:5678:9a00:0/104", "value": "", "offset": 64},
@@ -170,7 +164,7 @@ async fn flowspec_json_covers_proto_fields() {
     assert_eq!(
         rows[1],
         serde_json::json!({
-            "components": [], "component_details": [], "actions": [],
+            "component_details": [], "actions": [],
             "peer_address": "", "afi_safi": "unknown", "as_path": [],
             "communities": [], "extended_communities": [],
         })
@@ -248,7 +242,7 @@ async fn vpn_flowspec_rows_preserve_scope_in_json_and_text() {
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
             serde_json::json!([{
-                "components": [], "component_details": [], "actions": [],
+                "component_details": [], "actions": [],
                 "peer_address": "0.0.0.0", "afi_safi": label,
                 "as_path": [], "communities": [],
                 // A four-octet-AS route target for an ASN that fits two
@@ -515,7 +509,7 @@ async fn received_flowspec_json_projection_covers_proto_fields_and_pending_resul
         .map(|(status, name, pending)| {
             serde_json::json!({
                 "route": {
-                    "components": [], "component_details": [], "actions": [],
+                    "component_details": [], "actions": [],
                     "peer_address": "2001:db8::1", "afi_safi": "ipv6_flowspec",
                     "as_path": [65001], "communities": [], "extended_communities": ["0xffffffffffffffff"],
                 },

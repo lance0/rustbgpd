@@ -80,7 +80,6 @@ fn format_action(a: &FlowSpecAction) -> String {
 
 fn route_to_json(route: &crate::proto::FlowSpecRouteEntry) -> serde_json::Value {
     let mut value = serde_json::json!({
-        "components": route.components.iter().map(format_component).collect::<Vec<_>>(),
         "component_details": route.components.iter().map(|component| serde_json::json!({
             "type": component.r#type,
             "prefix": component.prefix,
