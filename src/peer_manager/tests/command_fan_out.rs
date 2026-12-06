@@ -849,3 +849,93 @@ async fn a_failed_purge_after_the_candidate_closed_on_its_own_has_no_effect() {
         "{error:?}"
     );
 }
+
+/// A primary whose only command slot stays full, so a purge is never
+/// admitted, until `open` fires; it then drains its channel and counts each
+/// `Start`.
+fn gated_session(open: oneshot::Receiver<()>, starts: Arc<AtomicU32>) -> PeerHandle {
+    let (commands, mut receiver) = mpsc::channel(1);
+    commands
+        .try_send(PeerCommand::PurgeReset)
+        .expect("fill the only command slot");
+    let task = tokio::spawn(async move {
+        let _ = open.await;
+        while let Some(command) = receiver.recv().await {
+            if matches!(command, PeerCommand::Start) {
+                starts.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        Ok(())
+    });
+    PeerHandle::from_parts(commands, task)
+}
+
+/// A reconfigure that fails before its commit point, with no effect or
+/// fully compensated, leaves a latched peer's armed max-prefix countdown as
+/// it was: same generation, same deadline, and the automatic restart still
+/// fires at that deadline.
+#[tokio::test(start_paused = true)]
+async fn a_reconfigure_without_effect_keeps_the_max_prefix_countdown() {
+    use rustbgpd_api::peer_types::PeerReconfigureError;
+    for (octet, with_candidate) in [(6, false), (7, true)] {
+        let mut mgr = test_peer_manager();
+        let addr = IpAddr::V4(Ipv4Addr::new(127, 0, 4, octet));
+        let (open, gate) = oneshot::channel();
+        let starts = Arc::new(AtomicU32::new(0));
+        insert_test_managed_peer(&mut mgr, addr, gated_session(gate, starts.clone()), false);
+        if with_candidate {
+            attach_test_pending_inbound(
+                &mut mgr,
+                addr,
+                promotable_candidate(Arc::new(CandidateCounters::default())),
+                100 + u64::from(octet),
+            );
+        }
+        let managed = mgr.peers.get_mut(&key(addr)).unwrap();
+        managed.enabled = false;
+        managed.max_prefix_restart_seconds = Some(60);
+        assert!(mgr.install_max_prefix_latch(key(addr), 1, "max-prefix".to_string(), Some(60)));
+        let generation = mgr.max_prefix_latches[&key(addr)].generation;
+        let deadline = mgr.max_prefix_latches[&key(addr)].deadline.unwrap();
+        let mut config = make_config(addr, 65002);
+        config.discard_path_attributes = std::sync::Arc::from([16_u8]);
+        config.max_prefix_restart_seconds = Some(60);
+
+        let Err(error) = mgr.reconfigure_peer_runtime(config).await else {
+            panic!("a primary that admits no purge must fail the reconfigure");
+        };
+        if with_candidate {
+            assert!(
+                matches!(&error, PeerReconfigureError::FullyCompensated(_)),
+                "{error:?}"
+            );
+        } else {
+            assert!(
+                matches!(&error, PeerReconfigureError::NoEffect(_)),
+                "{error:?}"
+            );
+        }
+        let latch = &mgr.max_prefix_latches[&key(addr)];
+        assert_eq!(latch.generation, generation, "{error:?}");
+        assert_eq!(latch.deadline, Some(deadline), "{error:?}");
+        assert_eq!(mgr.next_max_prefix_restart_deadline, Some(deadline));
+
+        open.send(()).unwrap();
+        tokio::time::advance(deadline - Duration::from_millis(1) - tokio::time::Instant::now())
+            .await;
+        mgr.handle_due_max_prefix_restarts().await;
+        settle().await;
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            0,
+            "fired before its deadline"
+        );
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        mgr.handle_due_max_prefix_restarts().await;
+        settle().await;
+        assert_eq!(starts.load(Ordering::SeqCst), 1, "{error:?}");
+        assert!(mgr.peers[&key(addr)].enabled);
+        assert!(!mgr.max_prefix_latches.contains_key(&key(addr)));
+    }
+}

@@ -1563,7 +1563,10 @@ impl PeerManager {
             }
             *remaining -= 1;
         }
-        self.invalidate_max_prefix_restart(&peer);
+        // An armed max-prefix countdown belongs to the old incident: the
+        // replacement must not inherit it. Cancel it only where the
+        // replacement took effect or its restore is uncertain; a failure with
+        // no effect or a full compensation leaves the countdown as it was.
         let (was_enabled, graceful_shutdown, enabled) = self
             .peers
             .get(&peer)
@@ -1606,6 +1609,7 @@ impl PeerManager {
                 }
                 Err(restore_error) => {
                     *effect = ReconfigurePeerFailureEffect::CompensationAmbiguous;
+                    self.invalidate_max_prefix_restart(&peer);
                     Err(PeerLifecycleError::Internal(format!(
                         "failed to add reconfigured peer {peer}: {add_error}; restore previous peer failed: {restore_error}"
                     )))
@@ -1638,6 +1642,7 @@ impl PeerManager {
                 }
                 Err(restore_error) => {
                     *effect = ReconfigurePeerFailureEffect::CompensationAmbiguous;
+                    self.invalidate_max_prefix_restart(&peer);
                     Err(PeerLifecycleError::Internal(format!(
                         "failed to restore runtime state for reconfigured peer {peer}: {state_error}; restore previous peer failed: {restore_error}"
                     )))
@@ -1645,6 +1650,7 @@ impl PeerManager {
             };
         }
 
+        self.invalidate_max_prefix_restart(&peer);
         Ok(previous)
     }
 
