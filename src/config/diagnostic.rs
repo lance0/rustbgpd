@@ -725,7 +725,7 @@ prometheus_addr = \"0.0.0.0:9179\"
 log_format = \"json\"
 
 [security.grpc]
-enforcement = \"legacy\"
+enforcement = \"tier\"
 
 [[neighbors]]
 address = \"10.0.0.1\"
@@ -781,7 +781,7 @@ prometheus_addr = \"0.0.0.0:9179\"
 log_format = \"json\"
 
 [security.grpc]
-enforcement = \"legacy\"
+enforcement = \"tier\"
 
 [[neighbors]]
 address = \"10.0.0.1\"

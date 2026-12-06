@@ -317,7 +317,10 @@ fn retired_source_keeps_actionable_diagnostic_without_publication() {
     let (_dir, path) = config_file();
     fs::write(
         &path,
-        CONFIG.replace("enforcement = \"tier\"", "enforcement = \"legacy\""),
+        CONFIG.replace(
+            "mode = 0o600\n",
+            "mode = 0o600\naccess_mode = \"read_write\"\n",
+        ),
     )
     .unwrap();
     let before = fs::read(&path).unwrap();
@@ -335,16 +338,9 @@ fn retired_source_keeps_actionable_diagnostic_without_publication() {
     assert_eq!(
         text(&output).1,
         "error: config migration refused: migration source validation failed:\n\
-error: security.grpc.enforcement = \"legacy\" was removed in v0.63.0 and no longer boots:\n  \
-1. legacy mode recorded [security.grpc.roles] as audit context but enforced nothing; that runtime path no longer exists, so there is nothing to opt back into\n  \
-2. if your clients are local (rbgp over a UDS socket, including the implicit default at <runtime_state_dir>/grpc.sock), tier enforcement needs no configuration at all — the owner-only socket authorizes them as the implicit \"local-operator\": simply delete the whole [security.grpc] block\n  \
-3. a listener with a declared principal keeps working under tier with a role entry; keep this instead:\n\
-[security.grpc]\n\
-enforcement = \"tier\"\n\
-\n\
-[security.grpc.roles]\n\
-\"<your-principal>\" = \"operator\"\n\
-(migration: docs/reference/configuration.md [security.grpc]; removal decision: docs/adr/0064-grpc-authorization.md)\n"
+error: global.telemetry.grpc_uds.access_mode was removed; max_tier is the only listener \
+ceiling: delete access_mode; without max_tier the listener serves every tier \
+(migration: docs/reference/configuration.md [global.telemetry.grpc_uds])\n"
     );
     assert_eq!(fs::read(&path).unwrap(), before);
     assert_eq!(fs::metadata(&path).unwrap().ino(), inode);

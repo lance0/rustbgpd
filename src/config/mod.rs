@@ -2393,23 +2393,9 @@ const TRANSACTION_EXTERNAL_POLICY_INPUTS_SECTION: &str =
 
 /// Detect retired config syntax in a TOML document that failed typed
 /// deserialization and return its time-bounded migration pointer.
-///
-const LEGACY_GRPC_ENFORCEMENT_MIGRATION: &str = "security.grpc.enforcement = \"legacy\" was removed in v0.63.0 and no longer boots:\n  \
-1. legacy mode recorded [security.grpc.roles] as audit context but enforced nothing; that runtime path no longer exists, so there is nothing to opt back into\n  \
-2. if your clients are local (rbgp over a UDS socket, including the implicit default at <runtime_state_dir>/grpc.sock), tier enforcement needs no configuration at all — the owner-only socket authorizes them as the implicit \"local-operator\": simply delete the whole [security.grpc] block\n  \
-3. a listener with a declared principal keeps working under tier with a role entry; keep this instead:\n\
-[security.grpc]\n\
-enforcement = \"tier\"\n\
-\n\
-[security.grpc.roles]\n\
-\"<your-principal>\" = \"operator\"\n\
-(migration: docs/reference/configuration.md [security.grpc]; removal decision: docs/adr/0064-grpc-authorization.md)";
-
 fn retired_key_error(content: &str) -> Option<String> {
     let document: toml::Value = toml::from_str(content).ok()?;
-    legacy_grpc_enforcement_error(&document)
-        .or_else(|| retired_access_mode_error(&document))
-        .or_else(|| renamed_key_error(&document))
+    retired_access_mode_error(&document).or_else(|| renamed_key_error(&document))
 }
 
 /// Key spellings removed in favor of a renamed key, per TOML table kind:
@@ -2499,16 +2485,6 @@ fn renamed_key_error(document: &toml::Value) -> Option<String> {
             )
         })
     })
-}
-
-fn legacy_grpc_enforcement_error(document: &toml::Value) -> Option<String> {
-    (document
-        .get("security")?
-        .get("grpc")?
-        .get("enforcement")?
-        .as_str()?
-        == "legacy")
-        .then(|| LEGACY_GRPC_ENFORCEMENT_MIGRATION.to_string())
 }
 
 fn retired_access_mode_error(document: &toml::Value) -> Option<String> {

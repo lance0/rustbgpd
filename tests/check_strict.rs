@@ -115,8 +115,7 @@ orr_vantage = "192.0.2.7"
 "#;
 
 /// The pre-ADR-0064 gRPC authorization mode, removed in v0.63.0: the
-/// config no longer loads at all, so `--check` fails with the migration
-/// message rather than warning.
+/// config no longer loads at all, so `--check` fails rather than warning.
 const LEGACY_GRPC_REJECTED: &str = r#"
 [global]
 asn = 65001
@@ -428,26 +427,20 @@ fn check_strict_fails_on_a_validation_origin_warning() {
 }
 
 /// Legacy gRPC enforcement was removed in v0.63.0: `--check` (strict or
-/// not) fails at load with the one-shot migration message. Restoring the
-/// typed enum bypasses the post-deserialize pointer and makes this red.
+/// not) fails at load with the ordinary unknown-variant error. A restored
+/// migration pointer replaces that error and makes this red.
 #[test]
 fn check_rejects_legacy_grpc_enforcement() {
     for args in [&["--check"][..], &["--check", "--strict"][..]] {
         let (code, stdout, stderr) = run(LEGACY_GRPC_REJECTED, args);
         assert_eq!(code, Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
         assert!(
-            stderr.contains("security.grpc.enforcement = \"legacy\" was removed in v0.63.0"),
-            "rejection did not name the removal:\n{stderr}"
+            stderr.contains("unknown variant `legacy`"),
+            "rejection is not the plain enum error:\n{stderr}"
         );
         assert!(
-            stderr.contains("delete the whole [security.grpc] block"),
-            "rejection did not give the delete-the-block guidance:\n{stderr}"
-        );
-        assert!(
-            stderr.contains("enforcement = \"tier\"")
-                && stderr.contains("[security.grpc.roles]")
-                && stderr.contains("\"<your-principal>\" = \"operator\""),
-            "rejection did not carry the paste block:\n{stderr}"
+            !stderr.contains("was removed in v0.63.0"),
+            "rejection carries a retired migration pointer:\n{stderr}"
         );
     }
 }

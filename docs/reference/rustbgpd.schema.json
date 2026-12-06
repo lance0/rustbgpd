@@ -196,7 +196,7 @@
       "default": null
     },
     "security": {
-      "description": "Security policy and authorization configuration. Empty by\ndefault so existing deployments keep legacy listener-level\nauthorization until operators opt into later ADR-0064 slices.",
+      "description": "Security policy and authorization configuration. Empty by\ndefault: tier enforcement applies, and owner-only UDS clients are\nthe implicit `local-operator`.",
       "$ref": "#/$defs/SecurityConfig",
       "default": {
         "grpc": {
@@ -1549,7 +1549,7 @@
       "type": "object",
       "properties": {
         "enforcement": {
-          "description": "Role-enforcement mode. `\"tier\"` is the only accepted mode.\nThe loader gives the removed `\"legacy\"` value an actionable\nmigration diagnostic after typed deserialization rejects it.",
+          "description": "Role-enforcement mode. `\"tier\"` is the only accepted mode.",
           "$ref": "#/$defs/GrpcEnforcementConfig",
           "default": "tier"
         },
