@@ -45,6 +45,7 @@ use rustbgpd_wire::{
     EthernetSegmentIdentifier, EthernetTagId, EvpnRouteKey, MacAddress, MplsLabel,
     RouteDistinguisher,
 };
+use tracing::warn;
 
 use crate::EvpnInstanceId;
 use crate::origination::OriginationAction;
@@ -274,11 +275,10 @@ impl LocalEadPerEsOriginator {
 /// signal for the flip; the wire stays quiet.
 #[derive(Debug)]
 pub struct LocalEadPerEviOriginator {
-    rd: RouteDistinguisher,
     esi: EthernetSegmentIdentifier,
-    /// Per-VNI RD overrides. Gate 8's daemon wiring fills this from
-    /// the matching `[[evpn_instances]]` entries so each EAD-per-EVI
-    /// route carries the same RD as the EVI it represents.
+    /// Per-VNI RDs. The daemon fills this from the matching
+    /// `[[evpn_instances]]` entries so each EAD-per-EVI route carries
+    /// the same RD as the EVI it represents.
     rd_for_vni: BTreeMap<EvpnInstanceId, RouteDistinguisher>,
     /// Per-`(ESI, VNI)` MPLS label / VNI value carried on the route.
     label_for_vni: BTreeMap<EvpnInstanceId, MplsLabel>,
@@ -296,9 +296,8 @@ struct EadPerEviState {
 
 impl LocalEadPerEviOriginator {
     #[must_use]
-    pub fn new(rd: RouteDistinguisher, esi: EthernetSegmentIdentifier) -> Self {
+    pub fn new(esi: EthernetSegmentIdentifier) -> Self {
         Self {
-            rd,
             esi,
             rd_for_vni: BTreeMap::new(),
             label_for_vni: BTreeMap::new(),
@@ -318,9 +317,9 @@ impl LocalEadPerEviOriginator {
         self.label_for_vni = labels;
     }
 
-    /// Set per-VNI RD values. If a VNI is absent, the constructor RD
-    /// is used as a fallback for backwards-compatible tests and
-    /// single-RD callers.
+    /// Set per-VNI RD values. Every member VNI needs an entry: a VNI
+    /// without one is an invariant violation, and
+    /// [`Self::on_vni_role_changed`] originates nothing for it.
     pub fn set_rds(&mut self, rds: BTreeMap<EvpnInstanceId, RouteDistinguisher>) {
         self.rd_for_vni = rds;
     }
@@ -348,7 +347,15 @@ impl LocalEadPerEviOriginator {
         vni: EvpnInstanceId,
         role: DfRole,
     ) -> Vec<OriginationAction> {
-        let key = self.key_for(vni);
+        let Some(key) = self.key_for(vni) else {
+            debug_assert!(false, "EAD-per-EVI VNI {} has no per-VNI RD", vni.as_u32());
+            warn!(
+                esi = %self.esi,
+                vni = vni.as_u32(),
+                "EAD-per-EVI VNI has no per-VNI RD; not originating"
+            );
+            return Vec::new();
+        };
         let prior = self.by_vni.get(&vni).copied();
         if let Some(prior) = prior {
             if prior.role != role {
@@ -418,12 +425,13 @@ impl LocalEadPerEviOriginator {
     /// With the tag fixed at 0, per-VNI route distinctness rides on
     /// the per-VNI RD (`set_rds`); the daemon always populates it from
     /// the `[[evpn_instances]]` table, whose RDs are validated unique.
-    fn key_for(&self, vni: EvpnInstanceId) -> EvpnRouteKey {
-        EvpnRouteKey::EadPerEvi {
-            rd: self.rd_for_vni.get(&vni).copied().unwrap_or(self.rd),
+    /// `None` when the VNI has no RD.
+    fn key_for(&self, vni: EvpnInstanceId) -> Option<EvpnRouteKey> {
+        Some(EvpnRouteKey::EadPerEvi {
+            rd: *self.rd_for_vni.get(&vni)?,
             esi: self.esi,
             ethernet_tag: EthernetTagId(0),
-        }
+        })
     }
 }
 
@@ -568,9 +576,22 @@ mod tests {
 
     // --- LocalEadPerEviOriginator (Type 1 EAD per-EVI) ---
 
+    /// An EAD-per-EVI originator with a per-VNI RD for VNIs 100, 200
+    /// and 300, as the daemon builds it for every member VNI.
+    fn ead_per_evi() -> LocalEadPerEviOriginator {
+        let mut o = LocalEadPerEviOriginator::new(esi(1));
+        o.set_rds(
+            [100, 200, 300]
+                .into_iter()
+                .map(|v| (vni(v), rd(65000, v)))
+                .collect(),
+        );
+        o
+    }
+
     #[test]
     fn ead_per_evi_first_role_emits_inject() {
-        let mut o = LocalEadPerEviOriginator::new(rd(65000, 100), esi(1));
+        let mut o = ead_per_evi();
         let actions = o.on_vni_role_changed(vni(100), DfRole::Df);
         assert_eq!(actions.len(), 1);
         assert_inject(&actions[0]);
@@ -579,7 +600,7 @@ mod tests {
 
     #[test]
     fn ead_per_evi_idempotent_same_role() {
-        let mut o = LocalEadPerEviOriginator::new(rd(65000, 100), esi(1));
+        let mut o = ead_per_evi();
         let _ = o.on_vni_role_changed(vni(100), DfRole::Df);
         let actions = o.on_vni_role_changed(vni(100), DfRole::Df);
         assert!(
@@ -595,7 +616,7 @@ mod tests {
         // Inject pair on a flip — only the internal role state
         // updates. Gate 8b will layer aliasing extcomms on top and
         // re-introduce wire-side actions then.
-        let mut o = LocalEadPerEviOriginator::new(rd(65000, 100), esi(1));
+        let mut o = ead_per_evi();
         let _ = o.on_vni_role_changed(vni(100), DfRole::Df);
         let actions = o.on_vni_role_changed(vni(100), DfRole::NonDf);
         assert!(actions.is_empty(), "got {actions:?}");
@@ -605,7 +626,7 @@ mod tests {
 
     #[test]
     fn ead_per_evi_multiple_vnis_independent() {
-        let mut o = LocalEadPerEviOriginator::new(rd(65000, 100), esi(1));
+        let mut o = ead_per_evi();
         let _ = o.on_vni_role_changed(vni(100), DfRole::Df);
         let _ = o.on_vni_role_changed(vni(200), DfRole::NonDf);
         assert_eq!(o.advertised_count(), 2);
@@ -618,7 +639,7 @@ mod tests {
 
     #[test]
     fn ead_per_evi_vni_removed_emits_withdraw() {
-        let mut o = LocalEadPerEviOriginator::new(rd(65000, 100), esi(1));
+        let mut o = ead_per_evi();
         let _ = o.on_vni_role_changed(vni(100), DfRole::Df);
         let actions = o.on_vni_removed(vni(100));
         assert_eq!(actions.len(), 1);
@@ -628,13 +649,13 @@ mod tests {
 
     #[test]
     fn ead_per_evi_vni_removed_unknown_no_op() {
-        let mut o = LocalEadPerEviOriginator::new(rd(65000, 100), esi(1));
+        let mut o = ead_per_evi();
         assert_eq!(o.on_vni_removed(vni(100)).len(), 0);
     }
 
     #[test]
     fn ead_per_evi_drain_emits_withdraw_for_each() {
-        let mut o = LocalEadPerEviOriginator::new(rd(65000, 100), esi(1));
+        let mut o = ead_per_evi();
         let _ = o.on_vni_role_changed(vni(100), DfRole::Df);
         let _ = o.on_vni_role_changed(vni(200), DfRole::NonDf);
         let _ = o.on_vni_role_changed(vni(300), DfRole::Df);
@@ -648,7 +669,7 @@ mod tests {
 
     #[test]
     fn ead_per_evi_outstanding_keys_lists_advertising() {
-        let mut o = LocalEadPerEviOriginator::new(rd(65000, 100), esi(1));
+        let mut o = ead_per_evi();
         let _ = o.on_vni_role_changed(vni(100), DfRole::Df);
         let _ = o.on_vni_role_changed(vni(200), DfRole::NonDf);
         let outstanding: Vec<_> = o.outstanding_keys().collect();
@@ -662,7 +683,7 @@ mod tests {
         // route's label field, never the tag. Regression guard for the
         // M65-era bug where the tag carried the VNI and the route could
         // never join a remote receiver's `(ESI, tag 0)` aliasing key.
-        let mut o = LocalEadPerEviOriginator::new(rd(65000, 100), esi(1));
+        let mut o = ead_per_evi();
         let actions = o.on_vni_role_changed(vni(100), DfRole::Df);
         let OriginationAction::Inject { key, .. } = &actions[0] else {
             panic!("expected Inject, got {:?}", actions[0]);
@@ -691,7 +712,7 @@ mod tests {
         let remote_pe: IpAddr = ipa("10.0.0.2");
 
         // The EAD-per-EVI key as the segment originator emits it.
-        let mut ead = LocalEadPerEviOriginator::new(rd(65000, 100), segment);
+        let mut ead = LocalEadPerEviOriginator::new(segment);
         let mut rds = BTreeMap::new();
         rds.insert(vni(100), rd(65000, 100));
         ead.set_rds(rds);
@@ -760,8 +781,8 @@ mod tests {
     }
 
     #[test]
-    fn ead_per_evi_key_uses_per_vni_rd_when_available() {
-        let mut o = LocalEadPerEviOriginator::new(rd(65000, 100), esi(1));
+    fn ead_per_evi_key_uses_per_vni_rd() {
+        let mut o = ead_per_evi();
         let mut rds = BTreeMap::new();
         rds.insert(vni(100), rd(65000, 100));
         rds.insert(vni(200), rd(65000, 200));
@@ -784,10 +805,25 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "EAD-per-EVI VNI 400 has no per-VNI RD")
+    )]
+    fn ead_per_evi_vni_without_rd_originates_nothing() {
+        // A member VNI with no per-VNI RD is an invariant violation. It
+        // must not be originated under some other RD, such as the
+        // segment's; debug builds assert, release builds skip it.
+        let mut o = ead_per_evi();
+        let actions = o.on_vni_role_changed(vni(400), DfRole::Df);
+        assert!(actions.is_empty(), "got {actions:?}");
+        assert_eq!(o.advertised_count(), 0);
+    }
+
+    #[test]
     fn ead_per_evi_set_labels_persists_across_role_changes() {
         // Operator sets per-VNI labels at construction; subsequent
         // role changes should not clear or re-shape them.
-        let mut o = LocalEadPerEviOriginator::new(rd(65000, 100), esi(1));
+        let mut o = ead_per_evi();
         let mut labels = BTreeMap::new();
         labels.insert(vni(100), MplsLabel::new(100));
         labels.insert(vni(200), MplsLabel::new(200));
