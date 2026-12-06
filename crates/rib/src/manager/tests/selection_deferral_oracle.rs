@@ -4060,3 +4060,129 @@ fn regroup_after_a_reconnect_that_sent_rows_announces_a_new_exempt_row() {
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// The successor's empty admission proof is refused while its initial
+/// received row is held. Moving the writer must not make that row look sent.
+fn refused_successor_fixture(
+    index: usize,
+    per_client_best: bool,
+    per_peer_limit: bool,
+    rejoin: bool,
+) -> Checked {
+    use crate::manager::update_groups::admitted_recovery::{DAEMON_LIMIT_BYTES, PEER_LIMIT_BYTES};
+
+    let (cause, other) = if per_peer_limit {
+        ("peer_limit", "daemon_limit")
+    } else {
+        ("daemon_limit", "peer_limit")
+    };
+    let count = |manager: &RibManager, cause: &str| {
+        counter_metric_value(
+            &manager.metrics,
+            "bgp_update_group_recovery_fallback_total",
+            &[("cause", cause)],
+        )
+    };
+    let observer = peer_v4(OBSERVER);
+    let mut harness = Harness::new(Config {
+        grouped: true,
+        add_path: false,
+        per_client_best,
+        orf: false,
+        limit: false,
+        late: false,
+    });
+    let rt = Rc::clone(&harness.rt);
+    let _clock = rt.enter();
+    harness.observe()?;
+    harness.apply(&Op::Receive {
+        prefix: index,
+        path: 0,
+        preference: 0,
+        blackhole: false,
+    });
+    harness.observe()?;
+    harness.settle();
+    harness.observe()?;
+    harness.drain()?;
+    assert!(harness.wire.contains_key(&(prefix(index), 0)));
+    assert!(harness.manager.grouped_member_of(observer).is_some());
+    harness.waiter = Some(connect(&mut harness.manager, WAITER, 64, true, false));
+    harness.held = true;
+    assert!(harness.manager.selection_deferred(FAMILY));
+    harness.observe()?;
+
+    if per_peer_limit {
+        harness
+            .manager
+            .pending_group_admitted
+            .set_test_peer_limit(0);
+    } else {
+        harness
+            .manager
+            .pending_group_admitted
+            .set_test_daemon_limit(0);
+    }
+    harness.manager.mark_outbound_dirty(observer);
+    harness
+        .manager
+        .distribute_scoped_resync([observer], HashMap::new(), false);
+    let before = count(&harness.manager, cause);
+    let other_before = count(&harness.manager, other);
+    harness.apply(&Op::Reconnect {
+        notification: false,
+        helper: false,
+        gr_families: false,
+        writer_full: false,
+    });
+    harness.observe()?;
+    assert!(harness.manager.grouped_member_of(observer).is_some());
+    assert!(
+        count(&harness.manager, cause) > before,
+        "{cause} did not refuse"
+    );
+    assert_eq!(count(&harness.manager, other), other_before);
+    let ledger = &mut harness.manager.pending_group_admitted;
+    ledger.set_test_peer_limit(PEER_LIMIT_BYTES);
+    ledger.set_test_daemon_limit(DAEMON_LIMIT_BYTES);
+
+    harness.apply(&Op::Regroup {
+        kind: RegroupKind::Slow,
+        on: true,
+    });
+    harness.observe()?;
+    assert!(harness.manager.grouped_member_of(observer).is_none());
+    if rejoin {
+        harness.apply(&Op::Regroup {
+            kind: RegroupKind::Slow,
+            on: false,
+        });
+        harness.observe()?;
+        assert!(harness.manager.grouped_member_of(observer).is_some());
+    }
+    harness.release()?;
+    harness.check_converged()
+}
+
+#[test]
+fn budget_refusal_at_the_successor_then_slow_regroup_keeps_the_received_route() {
+    let mut failed = Vec::new();
+    for index in [1, 2] {
+        // received /32 and /24
+        for per_client_best in [false, true] {
+            for per_peer_limit in [true, false] {
+                for rejoin in [false, true] {
+                    if let Err(error) =
+                        refused_successor_fixture(index, per_client_best, per_peer_limit, rejoin)
+                    {
+                        failed.push(format!(
+                            "{} per_client_best={per_client_best} per_peer_limit={per_peer_limit} rejoin={rejoin}: {error}",
+                            prefix(index)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}

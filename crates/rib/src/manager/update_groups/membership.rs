@@ -54,6 +54,22 @@ impl RibManager {
         )
     }
 
+    /// Whether a regroup snapshot of a group member is wire state. The group
+    /// table advances before the send, so a dirty member, or a member whose
+    /// successor recorded a recovery fallback while still owing its held
+    /// initial dump and with no captured proof, has a snapshot of intent
+    /// rather than what it was sent. A private member's Adj-RIB-Out commits
+    /// only after its send.
+    fn regroup_baseline_is_actual(&self, peer: PeerId, group_source: bool) -> bool {
+        if !group_source {
+            return true;
+        }
+        !(self.dirty_peers.contains(&peer)
+            || (self.group_recovery_fallback(peer).is_some()
+                && self.retain_initial_group_admitted(peer)
+                && self.pending_group_admitted.get(&peer).is_none()))
+    }
+
     /// Compute (or recompute) a registered peer's update-group
     /// membership from the fingerprint inputs already in hand, and run
     /// the membership lifecycle (design §4): join = lookup-or-create
@@ -307,6 +323,9 @@ impl RibManager {
                 self.seed_dirty_private_join_proof(peer);
             }
         }
+        // Read the OLD membership's live flags before the registry below
+        // makes the destination authoritative.
+        let baseline_actual = self.regroup_baseline_is_actual(peer, prev_gid.is_some());
         self.update_groups.members.insert(peer, membership);
         // A regroup is an already-registered peer whose membership
         // moved; first registration doesn't count.
@@ -526,8 +545,10 @@ impl RibManager {
                 // (over-announce, the plain-dirty safe direction;
                 // announces are idempotent). Applies to both grouped and
                 // per-peer destinations: neither gets a baseline /
-                // seeded Adj-RIB-Out to suppress against.
-                (Some(base), _) if prev_gid.is_some() && self.dirty_peers.contains(&peer) => {
+                // seeded Adj-RIB-Out to suppress against. A clean member
+                // whose refused successor still owes its held initial dump
+                // and has no proof is in the same position.
+                (Some(base), _) if prev_gid.is_some() && !baseline_actual => {
                     let previous = self.pending_regroup_baseline.remove(&peer);
                     if let Some(prev) = &previous {
                         self.replacement_capacity(
