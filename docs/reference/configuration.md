@@ -959,10 +959,11 @@ two-minor/90-day floor (≈2026-10-09) as the earliest *eligibility* for
 removal; that guidance is superseded — the removal landed earlier as an
 explicit owner decision under the project's pre-1.0 alpha stability posture,
 once the implicit `local-operator` identity removed the migration burden for
-local-only deployments. If an upgrade hits the rejection: local-only configs
-delete the whole `[security.grpc]` block; named-principal setups set
-`enforcement = "tier"` and add a `[security.grpc.roles]` entry for the
-listener principal.
+local-only deployments. If an upgrade hits the rejection, delete the whole
+`[security.grpc]` block only when the sole gRPC listener is an owner-only UDS
+socket without an explicit `grpc_uds.principal` and no TCP listener is
+enabled. Otherwise set `enforcement = "tier"` and keep or add a
+`[security.grpc.roles]` entry for each listener principal.
 
 The safe migration sequence (run against a pre-upgrade daemon if
 possible):
