@@ -558,7 +558,8 @@ whole best table, as `rib bgpls` does. They walk every page of
 `ListVpnRibRoutes`, `ListLabeledRibRoutes`, `ListRtcRibRoutes` or
 `ListBestEvpnRoutes`, 1000 rows per request, and print one listing: a plain
 JSON array with `--json`. `--family` and `--neighbor`, and `--route-type` and
-`--rd` on `evpn`, go out with every page. No command calls a deprecated
+`--rd` on `evpn`, go out with every page. The walk reads the live table, not a
+snapshot: routes changing during the walk do not stop it. No command calls a deprecated
 whole-table RPC, so the daemon must serve the bounded ones; an older daemon
 answers `not supported by this daemon`.
 

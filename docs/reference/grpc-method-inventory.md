@@ -194,15 +194,15 @@ shape itself does not raise the tier.
 | `ListVpnRoutes` | `sensitive_read` | Deprecated whole-table selected VPNv4/VPNv6 view, outside v1; use `ListVpnRibRoutes` with `view = BEST`. |
 | `ListLabeledRoutes` | `sensitive_read` | Deprecated whole-table selected labeled-unicast view, outside v1; use `ListLabeledRibRoutes` with `view = BEST`. |
 | `ListRtcRoutes` | `sensitive_read` | Deprecated whole-table selected RT-Constrain view, outside v1; use `ListRtcRibRoutes` with `view = BEST`. |
-| `ListVpnRibRoutes` | `sensitive_read` | Scoped RR-only L3VPN: bounded, filtered, mutation-fenced best/received/advertised pages; exposes RD-scoped route topology. |
-| `ListLabeledRibRoutes` | `sensitive_read` | Scoped RR-only labeled-unicast: bounded, filtered, mutation-fenced best/received/advertised pages; exposes label stacks and reachability. |
-| `ListRtcRibRoutes` | `sensitive_read` | Scoped RR-only RT-Constrain: bounded, filtered, mutation-fenced best/received/advertised pages; exposes membership topology. |
-| `ListBgpLsRibRoutes` | `sensitive_read` | Scoped RR-only RFC 9552 BGP-LS / BGP-LS VPN: bounded, filtered, mutation-fenced best/received/advertised pages; exposes controller-facing topology as opaque NLRI/TLV bytes. |
-| `ListBestEvpnRoutes` | `sensitive_read` | Scoped RR-only EVPN Types 1–5: bounded, filtered, mutation-fenced selected best pages. All-types and Type 6 calls remain outside v1. |
+| `ListVpnRibRoutes` | `sensitive_read` | Scoped RR-only L3VPN: bounded, filtered, live-walk best/received/advertised pages; exposes RD-scoped route topology. |
+| `ListLabeledRibRoutes` | `sensitive_read` | Scoped RR-only labeled-unicast: bounded, filtered, live-walk best/received/advertised pages; exposes label stacks and reachability. |
+| `ListRtcRibRoutes` | `sensitive_read` | Scoped RR-only RT-Constrain: bounded, filtered, live-walk best/received/advertised pages; exposes membership topology. |
+| `ListBgpLsRibRoutes` | `sensitive_read` | Scoped RR-only RFC 9552 BGP-LS / BGP-LS VPN: bounded, filtered, live-walk best/received/advertised pages; exposes controller-facing topology as opaque NLRI/TLV bytes. |
+| `ListBestEvpnRoutes` | `sensitive_read` | Scoped RR-only EVPN Types 1–5: bounded, filtered, live-walk selected best pages. All-types and Type 6 calls remain outside v1. |
 | `ListTopologyNodes` | `sensitive_read` | Deprecated whole-graph RFC 9107 ORR node view, outside v1; use `ListOrrTopologyNodes`. |
 | `ListTopologyLinks` | `sensitive_read` | Deprecated whole-graph RFC 9107 ORR link view, outside v1; use `ListOrrTopologyLinks`. |
-| `ListOrrTopologyNodes` | `sensitive_read` | Scoped RR-only RFC 9107 ORR topology nodes from the BGP-LS Adj-RIB-In union: bounded, mutation-fenced pages; discloses IGP node identity (AS, router-IDs). |
-| `ListOrrTopologyLinks` | `sensitive_read` | Scoped RR-only RFC 9107 ORR topology links: bounded, mutation-fenced pages; discloses IGP adjacencies, link addresses, and metrics (the SPF input). |
+| `ListOrrTopologyNodes` | `sensitive_read` | Scoped RR-only RFC 9107 ORR topology nodes from the BGP-LS Adj-RIB-In union: bounded, live-walk pages; discloses IGP node identity (AS, router-IDs). |
+| `ListOrrTopologyLinks` | `sensitive_read` | Scoped RR-only RFC 9107 ORR topology links: bounded, live-walk pages; discloses IGP adjacencies, link addresses, and metrics (the SPF input). |
 | `ListOrrStatus` | `sensitive_read` | RFC 9107 ORR per-vantage status — discloses configured vantage IPs (IGP locations), their resolved topology nodes, and the peers bound to them. |
 
 ### BfdService (1 RPC)

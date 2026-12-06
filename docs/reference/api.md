@@ -1980,6 +1980,16 @@ route changes through `EventService.WatchEvents`.
 Limit-blocked `ListBlackholeDiscards` rows reuse `REJECTED` with stable reason
 text `active_limit_exceeded` or `install_rate_limited`; both are retryable.
 
+The bounded VPN, labeled, RTC, BGP-LS, EVPN (best, received and advertised)
+and ORR topology pages walk the live table, not a snapshot. A continuation
+token is bound to the RPC, view and filters, and returns the next rows after
+its cursor in the table as it is now. A table change between pages never
+aborts the walk: a row present for the whole walk appears exactly once, a row
+removed mid-walk stops appearing, and a row added behind the cursor is missed.
+Every page reports `page_version`; the same value on every page means the
+walked view did not change during the walk. Unicast route pages and
+`ListFlowSpecRoutes` keep their version fence and return `ABORTED` instead.
+
 The three unicast route-listing RPCs return raw ordered
 `extended_communities`, the ASPA verification string in `aspa_state`, and
 `received_at_epoch_seconds` on every `Route` (`0` means unknown). MED is
@@ -2021,8 +2031,10 @@ within its read deadline, and `GetPolicyStats` sees every configured neighbor
 at once when registration ends. `/readyz` and systemd `READY=1` are reported
 only after the roster is installed.
 
-A continuation token does not outlive its peer. Removing a peer mutates the
-route table, so the next continuation returns `ABORTED`. Restarting from an
+A unicast continuation token does not outlive its peer. Removing a peer
+mutates the route table, so the next continuation returns `ABORTED`. An EVPN
+continuation walks on: it returns only the rows still retained past its
+cursor. Restarting from an
 empty token returns `NOT_FOUND` only once the address is neither managed nor
 retaining stale routes; while its Adj-RIB-In still retains Graceful Restart or
 LLGR stale routes, the restart returns `OK` with those rows.
@@ -2746,9 +2758,12 @@ to 1000) and an opaque `page_token`. Responses carry `routes`, `total_count`,
 rows are cloned, using O(page) temporary storage. These unordered family
 tables are scanned per page to compute filtered counts; pagination bounds
 allocation, not scan CPU. Tokens include scope, canonical filters, family,
-source and Add-Path identity. A table mutation returns `ABORTED`; restart
-with an empty token. Tokens are process-local and cannot survive a daemon
-restart. Changed scope/filter or malformed tokens return `INVALID_ARGUMENT`.
+source and Add-Path identity. A continuation is a live walk, not a
+snapshot: it returns the rows after the cursor in the table as it is now, so
+a table change between pages never aborts the walk. A row present for the
+whole walk appears exactly once, a row removed mid-walk stops appearing, and a
+row added behind the cursor is missed. Tokens are process-local and cannot
+survive a daemon restart. Changed scope/filter or malformed tokens return `INVALID_ARGUMENT`.
 
 These five RPCs are inventoried within their scoped RR-only roles. EVPN
 calls must select each of Types 1–5 separately to stay inside its role;
@@ -2836,12 +2851,14 @@ These peer methods return one page with `routes`, `total_count`,
 is 1000, and larger requests clamp to 1000. Rows are ordered by typed
 EVPN route identity and source peer. Use the returned token with the same
 neighbor, direction, and filters to continue. Changed scope or filters, malformed
-or modified tokens return `INVALID_ARGUMENT`; table mutations return `ABORTED`,
-requiring a restart from an empty token. An empty page for an address that names
+or modified tokens return `INVALID_ARGUMENT`. A table change between pages does
+not abort the walk: the next page returns the rows after the cursor in the table
+as it is now (a live walk, not a snapshot). An empty page for an address that names
 no known peer returns `NOT_FOUND`
 ([unknown peers](#unknown-peers-in-peer-scoped-views)). Tokens expire on daemon restart.
-Version counters are conservative across peers and families in the same table
-class, so an unrelated mutation can also invalidate a walk. Types 3/4, attribute
+`page_version` is conservative across peers and families in the same table
+class: the same value on every page means the walk saw no change, while a
+different one can come from an unrelated mutation. Types 3/4, attribute
 changes, retained-route lifecycle changes, and peer teardown participate.
 
 Each page scans the selected table: O(table size × log page size) work and
@@ -2861,9 +2878,9 @@ The CLI prints one page and its continuation metadata; pass `--page-token '<toke
 to resume, quoting the opaque token for the shell. `--json` returns a page
 object. For selected Loc-RIB pages, use `ListBestEvpnRoutes`: each example
 below returns one page, not the whole table. Repeat the same filters with the
-returned `next_page_token` until it is empty; after `ABORTED`, restart with an
-empty token. Plain `rbgp evpn` walks every page itself and prints one listing;
-after `ABORTED` it fails without retrying.
+returned `next_page_token` until it is empty. A table change between pages
+does not abort the walk; the listing is a live walk, not a snapshot. Plain
+`rbgp evpn` walks every page itself and prints one listing.
 
 ```bash
 # First Loc-RIB page across all supported types (outside the scoped v1 profile)
@@ -3107,8 +3124,9 @@ node key. Links are ordered by local key, remote key, then the Link NLRI
 endpoints each appear once even when their visible fields match. Paging
 follows the [bounded family contract](#bounded-vpn-labeled-rtc-bgp-ls-and-evpn-best-pages):
 `page_size` 0 defaults to 100 and values above 1000 clamp to 1000. Tokens are
-process-local and signed. Any BGP-LS input change returns `ABORTED`; restart
-with an empty token. A changed or malformed token returns `INVALID_ARGUMENT`.
+process-local and signed. A continuation walks the current topology: a BGP-LS
+input change between pages does not abort it. A changed or malformed token
+returns `INVALID_ARGUMENT`.
 A link token carries its Link NLRI bytes, so it can be larger than other
 family tokens. `rbgp topology nodes` and `rbgp topology links` walk every
 page and keep their JSON arrays. Both methods require `sensitive_read`.

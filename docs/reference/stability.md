@@ -44,7 +44,9 @@ In particular:
   and `ListEvpnRoutes` remain functional but are deprecated and outside v1;
   use their bounded replacements for new integrations. The plain CLI listings
   walk the bounded pages: their JSON arrays and rows are unchanged, in the
-  pages' key order.
+  pages' key order. These pages walk the live table, not a snapshot: a table
+  change between pages never aborts the walk (see
+  [the RibService notes](api.md#ribservice)).
 - Linux dataplane work, including FIB and managed-netdev behavior, remains
   outside the control-plane contract.
 - Experimental features remain outside the contract.
