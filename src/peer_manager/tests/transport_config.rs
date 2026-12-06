@@ -245,6 +245,7 @@ fn build_transport_config_reflects_every_transport_field() {
         admin_down: None,
         restore_admin_enabled: None,
         restore_graceful_shutdown: false,
+        restore_max_prefix_countdown: None,
         min_hold_time: Some(30),
         address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
         interface: Some("test-if".to_string()),
@@ -327,6 +328,7 @@ fn build_transport_config_reflects_every_transport_field() {
     let PeerManagerNeighborConfig {
         restore_admin_enabled: _restore_admin_enabled, // NON-TRANSPORT: rollback-only admin state.
         restore_graceful_shutdown: _restore_graceful_shutdown, // NON-TRANSPORT: rollback-only GSHUT intent.
+        restore_max_prefix_countdown: _restore_max_prefix_countdown, // NON-TRANSPORT: rollback-only countdown carry.
         address,
         interface,
         scope_id,

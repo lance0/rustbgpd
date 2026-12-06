@@ -7479,6 +7479,7 @@ impl PeerManager {
             admin_down: resolved.admin_down,
             restore_admin_enabled: None,
             restore_graceful_shutdown: false,
+            restore_max_prefix_countdown: None,
             hold_time: Some(tc.peer.hold_time),
             min_hold_time: tc.peer.min_hold_time,
             send_hold_time: Some(tc.peer.send_hold_time),

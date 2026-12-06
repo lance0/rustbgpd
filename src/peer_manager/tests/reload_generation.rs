@@ -8507,3 +8507,60 @@ async fn commit_keeps_the_crash_replacement_held_until_bfd_up() {
 mod dataset_export_marker;
 mod native_batches;
 mod scoped_honor_isolation;
+
+/// The reload prior restore: a generation whose member replacement landed
+/// and whose later addition fails replays the member's prior, and that puts
+/// back the countdown the replacement canceled, with its original generation
+/// and deadline.
+#[tokio::test(start_paused = true)]
+async fn failed_generation_restores_a_replaced_members_restart_countdown() {
+    let fixture = RsFixture::new();
+    let base = fixture.base_toml().replace(
+        "max_prefixes = 1000\n",
+        "max_prefixes = 1000\nmax_prefix_restart_seconds = 30\n",
+    );
+    fixture.write_toml(&base);
+    let prior = fixture.load();
+    let mut harness = GenerationHarness::new(&prior);
+    let member = key("10.0.0.2".parse().unwrap());
+    harness.mgr.peers.get_mut(&member).unwrap().enabled = false;
+    assert!(harness.mgr.install_max_prefix_latch(
+        member.clone(),
+        0,
+        "max-prefix".to_string(),
+        Some(30)
+    ));
+    let generation = harness.mgr.max_prefix_latches[&member].generation;
+    let deadline = harness.mgr.max_prefix_latches[&member].deadline.unwrap();
+    // The member's own session-bound edit replaces it (disabled, so it does
+    // not start); the added neighbor's session then fails to start.
+    fixture.write_toml(&format!(
+        "{}\n[[neighbors]]\naddress = \"10.0.0.50\"\nremote_asn = 65050\n",
+        base.replace("remote_asn = 65002", "remote_asn = 65012")
+    ));
+    let candidate = fixture.load();
+    harness.mgr.fail_next_peer_start = true;
+
+    let outcome = harness.apply(&candidate).await;
+    let ReloadGenerationOutcome::FullyCompensated(error) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(error.contains("add 10.0.0.50"), "{error}");
+
+    assert_eq!(harness.mgr.peers[&member].remote_asn, 65002);
+    assert!(!harness.mgr.peers[&member].enabled);
+    let latch = &harness.mgr.max_prefix_latches[&member];
+    assert_eq!(latch.generation, generation, "{error}");
+    assert_eq!(latch.deadline, Some(deadline), "{error}");
+    tokio::time::advance(deadline - Duration::from_millis(1) - tokio::time::Instant::now()).await;
+    harness.mgr.handle_due_max_prefix_restarts().await;
+    assert!(
+        !harness.mgr.peers[&member].enabled,
+        "fired before its deadline"
+    );
+    tokio::time::advance(Duration::from_millis(1)).await;
+    harness.mgr.handle_due_max_prefix_restarts().await;
+    assert!(harness.mgr.peers[&member].enabled);
+    assert!(!harness.mgr.max_prefix_latches.contains_key(&member));
+    harness.shutdown().await;
+}

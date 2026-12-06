@@ -2438,3 +2438,169 @@ async fn a_neighbor_keeps_its_rib_identity_across_reconfigure_and_loses_it_on_de
     drop(rib_tx);
     rib.await.unwrap();
 }
+
+/// A manager with a disabled peer at `addr`, max-prefix latched with an armed
+/// 30 s restart countdown. Returns the latch's generation and deadline.
+async fn latched_peer_with_countdown(
+    mgr: &mut PeerManager,
+    addr: IpAddr,
+) -> (u64, tokio::time::Instant) {
+    let mut initial = make_config(addr, 65002);
+    initial.max_prefix_restart_seconds = Some(30);
+    mgr.add_peer(initial, false).await.unwrap();
+    mgr.disable_peer(key(addr), None).await.unwrap();
+    assert!(mgr.install_max_prefix_latch(key(addr), 0, "max-prefix".to_string(), Some(30)));
+    let latch = &mgr.max_prefix_latches[&key(addr)];
+    (latch.generation, latch.deadline.unwrap())
+}
+
+fn countdown_manager() -> (PeerManager, mpsc::Receiver<RibUpdate>) {
+    let (_tx, rx) = mpsc::channel(16);
+    let (rib_tx, rib_rx) = mpsc::channel(64);
+    let mgr = PeerManager::new(
+        rx,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx,
+        None,
+    );
+    (mgr, rib_rx)
+}
+
+fn reshaped(addr: IpAddr) -> PeerManagerNeighborConfig {
+    let mut target = make_config(addr, 65002);
+    target.hold_time = Some(45);
+    target.max_prefix_restart_seconds = Some(30);
+    target
+}
+
+/// The restart fires exactly at `deadline`, not 1 ms before.
+async fn assert_restart_fires_at(
+    mgr: &mut PeerManager,
+    addr: IpAddr,
+    deadline: tokio::time::Instant,
+) {
+    tokio::time::advance(deadline - Duration::from_millis(1) - tokio::time::Instant::now()).await;
+    mgr.handle_due_max_prefix_restarts().await;
+    assert!(!mgr.peers[&key(addr)].enabled, "fired before its deadline");
+    tokio::time::advance(Duration::from_millis(1)).await;
+    mgr.handle_due_max_prefix_restarts().await;
+    assert!(
+        mgr.peers[&key(addr)].enabled,
+        "the restored countdown did not fire"
+    );
+    assert!(!mgr.max_prefix_latches.contains_key(&key(addr)));
+}
+
+/// The config-transaction rollback replays a reshape's priors as a second
+/// reshape. The forward replacement cancels the latched peer's countdown;
+/// replaying the prior puts it back with its original generation and
+/// deadline, and the automatic restart fires at that deadline.
+#[tokio::test(start_paused = true)]
+async fn reshape_rollback_restores_the_canceled_restart_countdown() {
+    let (mut mgr, _rib_rx) = countdown_manager();
+    let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 91));
+    let (generation, deadline) = latched_peer_with_countdown(&mut mgr, addr).await;
+
+    let priors = mgr
+        .apply_peer_reshape_snapshot(vec![reshaped(addr)])
+        .await
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    assert_eq!(mgr.max_prefix_latches[&key(addr)].deadline, None);
+    mgr.apply_peer_reshape_snapshot(priors)
+        .await
+        .unwrap_or_else(|error| panic!("{error:?}"));
+
+    assert_eq!(mgr.peers[&key(addr)].hold_time, Some(90));
+    let latch = &mgr.max_prefix_latches[&key(addr)];
+    assert_eq!(latch.generation, generation);
+    assert_eq!(latch.deadline, Some(deadline));
+    assert_eq!(mgr.next_max_prefix_restart_deadline, Some(deadline));
+    assert_restart_fires_at(&mut mgr, addr, deadline).await;
+}
+
+/// An operator disable between the replacement and the rollback moves the
+/// latch on, so replaying the prior does not put the countdown back: an
+/// automatic restart must never overtake an explicit disable.
+#[tokio::test(start_paused = true)]
+async fn reshape_rollback_after_a_disable_keeps_the_countdown_canceled() {
+    let (mut mgr, _rib_rx) = countdown_manager();
+    let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 92));
+    let (_, deadline) = latched_peer_with_countdown(&mut mgr, addr).await;
+
+    let priors = mgr
+        .apply_peer_reshape_snapshot(vec![reshaped(addr)])
+        .await
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    mgr.disable_peer(key(addr), None).await.unwrap();
+    mgr.apply_peer_reshape_snapshot(priors)
+        .await
+        .unwrap_or_else(|error| panic!("{error:?}"));
+
+    assert_eq!(mgr.max_prefix_latches[&key(addr)].deadline, None);
+    tokio::time::advance(deadline + Duration::from_secs(1) - tokio::time::Instant::now()).await;
+    mgr.handle_due_max_prefix_restarts().await;
+    assert!(!mgr.peers[&key(addr)].enabled);
+}
+
+/// A reshape whose second target fails restores the first through its prior
+/// in the same command; that restore puts the first target's countdown back.
+#[tokio::test(start_paused = true)]
+async fn failed_cohort_reshape_restores_an_earlier_targets_countdown() {
+    use rustbgpd_api::peer_types::PeerReconfigureError;
+    let (mut mgr, _rib_rx) = countdown_manager();
+    let first = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 93));
+    let second = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 94));
+    let (generation, deadline) = latched_peer_with_countdown(&mut mgr, first).await;
+    mgr.add_peer(make_config(second, 65002), false)
+        .await
+        .unwrap();
+    mgr.inject_reconfigure_failures.insert(key(second), 0);
+
+    let error = mgr
+        .apply_peer_reshape_snapshot(vec![reshaped(first), reshaped(second)])
+        .await
+        .err()
+        .expect("the second target's reconfigure fails");
+
+    assert!(
+        matches!(error, PeerReconfigureError::FullyCompensated(_)),
+        "{error:?}"
+    );
+    let latch = &mgr.max_prefix_latches[&key(first)];
+    assert_eq!(latch.generation, generation);
+    assert_eq!(latch.deadline, Some(deadline));
+    assert_restart_fires_at(&mut mgr, first, deadline).await;
+}
+
+/// Reload's changed-peer replacement follows the runtime reconfigure rule:
+/// the replacement does not inherit the old incident's countdown.
+#[tokio::test(start_paused = true)]
+async fn reload_replacement_cancels_the_restart_countdown() {
+    let (mut mgr, _rib_rx) = countdown_manager();
+    let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 95));
+    let (generation, deadline) = latched_peer_with_countdown(&mut mgr, addr).await;
+
+    let outcome = mgr
+        .reconcile_peers(Vec::new(), Vec::new(), vec![reshaped(addr)])
+        .await;
+
+    assert_eq!(
+        outcome.effects,
+        vec![rustbgpd_api::peer_types::PeerReconcileEffect::Replaced(
+            key(addr)
+        )],
+        "{:?}",
+        outcome.failures
+    );
+    let latch = &mgr.max_prefix_latches[&key(addr)];
+    assert_eq!(latch.deadline, None);
+    assert_ne!(latch.generation, generation);
+    tokio::time::advance(deadline + Duration::from_secs(1) - tokio::time::Instant::now()).await;
+    mgr.handle_due_max_prefix_restarts().await;
+    assert!(!mgr.peers[&key(addr)].enabled);
+    assert!(mgr.max_prefix_latches.contains_key(&key(addr)));
+}

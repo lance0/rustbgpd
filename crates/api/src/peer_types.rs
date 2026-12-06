@@ -2220,6 +2220,19 @@ pub struct PresenceAwareNeighborCreate {
     pub add_path: Option<NeighborCreateAddPath>,
 }
 
+/// An armed max-prefix restart countdown that a replacement canceled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RestoreMaxPrefixCountdown {
+    /// The latch generation the countdown had before the replacement.
+    pub generation: u64,
+    /// The countdown's original deadline.
+    pub deadline: tokio::time::Instant,
+    /// The latch generation the replacement's cancel left. A restore applies
+    /// only while the latch still has it, so an enable, a disable or a new
+    /// incident in between wins.
+    pub canceled_generation: u64,
+}
+
 /// Configuration for adding a peer dynamically.
 #[derive(Clone)]
 #[expect(
@@ -2257,6 +2270,12 @@ pub struct PeerManagerNeighborConfig {
     /// with that intent, so a compensated delete leaves a drained peer
     /// drained.
     pub restore_graceful_shutdown: bool,
+    /// Set only on a prior returned by a successful replacement that canceled
+    /// the peer's armed max-prefix restart countdown. Replaying the prior puts
+    /// that countdown back as it was, unless the latch changed in between.
+    /// Boxed: most configs never carry one, and a wider config enlarges
+    /// every reload future that holds several.
+    pub restore_max_prefix_countdown: Option<Box<RestoreMaxPrefixCountdown>>,
     /// Override hold time (None = use default).
     pub hold_time: Option<u16>,
     /// Minimum hold time accepted from the peer.

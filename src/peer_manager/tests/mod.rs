@@ -70,6 +70,7 @@ pub(super) fn make_config(addr: IpAddr, asn: u32) -> PeerManagerNeighborConfig {
         admin_down: None,
         restore_admin_enabled: None,
         restore_graceful_shutdown: false,
+        restore_max_prefix_countdown: None,
         min_hold_time: None,
         address: addr,
         interface: None,
