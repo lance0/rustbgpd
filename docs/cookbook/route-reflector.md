@@ -186,8 +186,9 @@ The [runnable v0.75.0-to-pinned-main upgrade trial](../../tests/interop/scripts/
 demonstrates equality and a configured CLUSTER_LIST difference using the
 existing comparator between two rustbgpd versions. A
 [vJunos-router 25.4R1.12 comparison](../artifacts/interop/rr-vjunos-bmp-20261205T210759Z/README.md)
-runs the same workflow against a Junos incumbent on 300 IPv4 and IPv6
-unicast prefixes with contested best-path selection; its receipt states the
+and a [cJunos Evolved 25.2R1.8-EVO comparison](../artifacts/interop/rr-evo-bmp-20261206T012938Z/README.md)
+run the same workflow against a Junos incumbent on 300 IPv4 and IPv6
+unicast prefixes with contested best-path selection; each receipt states its
 scope.
 
 ## Watch

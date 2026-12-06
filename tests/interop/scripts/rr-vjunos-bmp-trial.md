@@ -1,20 +1,22 @@
-# vJunos-router RR comparison trial
+# Junos RR comparison trial
 
-This local trial compares the post-policy Adj-RIB-Out BMP feeds of a
-vJunos-router route reflector and rustbgpd main toward the same observer, with
-`rbgp diff snapshots`. It is operator-run and never part of CI: the vJunos
-image is not redistributed, and the VM needs KVM.
+This local trial compares the post-policy Adj-RIB-Out BMP feeds of a Junos
+route reflector, vJunos-router or cJunos Evolved, and rustbgpd main toward
+the same observer, with `rbgp diff snapshots`. It is operator-run and never
+part of CI: the Junos images are not redistributed, and both need KVM.
 
 ## Shape
 
-- [Topology](../rr-vjunos-bmp-trial.clab.yml): one vJunos-router incumbent,
+- [Topology](../rr-vjunos-bmp-trial.clab.yml): one Junos incumbent,
   rustbgpd main, two GoBGP 4.10.0 originators, one GoBGP observer and the M81
-  raw BMP sink on a Linux bridge (10.97.0.0/24 and 2001:db8:97::/64). vJunos
-  runs BGP and BMP on `ge-0/0/0`, not on its management interface.
+  raw BMP sink on a Linux bridge (10.97.0.0/24 and 2001:db8:97::/64). The
+  incumbent runs BGP and BMP on a data port, not on its management
+  interface: `ge-0/0/0` on vJunos, `et-0/0/0` on cJunos Evolved.
 - Both reflectors use AS 65001, cluster ID 192.0.2.1, distinct router IDs,
   IPv4 and IPv6 unicast over IPv4 sessions, and no Add-Path. They do not peer
-  with each other. The incumbent's [startup configuration](../configs/vjunos-rr-bmp.conf)
-  exports `route-monitoring { rib-out { post-policy; } }`; rustbgpd's
+  with each other. The incumbent's startup configuration, for
+  [vJunos](../configs/vjunos-rr-bmp.conf) or
+  [cJunos Evolved](../configs/evo-rr-bmp.conf), exports `route-monitoring { rib-out { post-policy; } }`; rustbgpd's
   [configuration](../configs/rustbgpd-rr-vjunos-bmp.toml) uses
   `monitor = ["rib_out_post"]`.
 - The [checker](check-rr-vjunos-bmp-trial.py) generates the route set: 200
@@ -31,14 +33,15 @@ image is not redistributed, and the VM needs KVM.
   would leave the reflectors only one candidate. Before each comparison, the
   driver checks that every announcement of both originators, with its
   AS_PATH, MED and LOCAL_PREF, is in each reflector's input: the originators'
-  Adj-RIB-Out toward vJunos and rustbgpd's Adj-RIB-In (`rbgp rib received`).
+  Adj-RIB-Out toward the incumbent and rustbgpd's Adj-RIB-In
+  (`rbgp rib received`).
 
 ## Modes
 
 `probe` boots the lab, waits for every session, announces the route set,
 captures two minutes of BMP and reports the incumbent's message shapes: types,
 per-peer O/L flags, OPENs in each Peer Up and End-of-RIB per family. It then
-runs `rbgp diff snapshot from-bmp` on the vJunos capture.
+runs `rbgp diff snapshot from-bmp` on the incumbent capture.
 
 `full` runs three comparisons, restarting only rustbgpd between them:
 
@@ -52,17 +55,22 @@ Any other difference fails the phase; the driver keeps the diff for analysis.
 
 ## Prerequisites
 
-- Linux amd64 with KVM and nested virtualization. vJunos-router cannot run
-  inside another VM. Budget 5 GiB RAM and 4 vCPUs for the VM and about 2 GiB
-  for the containers. Do not overlap timing-sensitive measurements.
+- Linux amd64 with KVM. vJunos-router also needs nested virtualization and
+  cannot run inside another VM. Budget 5 GiB RAM and 4 vCPUs for vJunos, or
+  8 GiB and 4 vCPUs for cJunos Evolved, and about 2 GiB for the containers. Do not overlap timing-sensitive measurements.
 - Docker, containerlab, grpcurl, jq and Python 3. The driver copies `rbgp`
   out of the rustbgpd image, so the host needs a Debian 12 compatible glibc.
 - `gobgp:v4.10.0-m76` and `bmpsink:m81`, as in the other interop legs.
 - A dev image built from this checkout under an owned alias, for example
   `docker build --target dev -t rustbgpd:rr-vjunos-<short-sha> .`. The driver
   compares its source ID with the checkout.
-- A vJunos-router image built with [vrnetlab](https://github.com/srl-labs/vrnetlab)
+- For vJunos, an image built with [vrnetlab](https://github.com/srl-labs/vrnetlab)
   from Juniper's free vJunos-router qcow2. Supply its tag as `VJUNOS_IMAGE`.
+- For cJunos Evolved, Juniper's container image, loaded with
+  `docker load`. It needs no license. Supply its tag as `EVO_IMAGE` and set
+  `INCUMBENT=evo`. Containerlab runs it as `juniper_cjunosevolved` in the
+  PTX10002-36QDD (BX) mode; its first data port, `et-0/0/0`, is container
+  interface `eth4`.
 
 ### AMD hosts
 
@@ -80,6 +88,8 @@ virt-cat -a vJunos-router-<version>.qcow2 /home/pfe/junos/start-junos.sh | grep 
 
 The second command must print `CPU_FLAG=$(grep -ciE "vmx|svm" /proc/cpuinfo)`.
 The host must have nested virtualization enabled (`kvm_amd nested=1`).
+cJunos Evolved needs no such change: its image booted unmodified on the same
+AMD host.
 
 ## Running
 
@@ -87,16 +97,19 @@ From the repository root:
 
 ```bash
 export VJUNOS_IMAGE=<vrnetlab vJunos-router tag>
-export RR_MAIN_IMAGE_ALIAS=rustbgpd:rr-vjunos-<short-sha>
+export RR_MAIN_IMAGE_ALIAS=rustbgpd:rr-<short-sha>
 ARTIFACT_DIR=<new empty directory> bash tests/interop/scripts/test-rr-vjunos-bmp-trial.sh probe
 ARTIFACT_DIR=<another new empty directory> bash tests/interop/scripts/test-rr-vjunos-bmp-trial.sh full
 ```
 
+For cJunos Evolved, also export `INCUMBENT=evo` and
+`EVO_IMAGE=<cJunos Evolved tag>`; `VJUNOS_IMAGE` is then not needed.
+
 The driver deploys the topology and destroys it on exit (`CLEANUP=0` keeps
-it). It waits up to 20 minutes for the vJunos BMP Initiation, which shows that
-Junos booted, loaded its configuration and reached the data bridge.
+it). It waits up to 20 minutes for the incumbent's BMP Initiation, which shows
+that Junos booted, loaded its configuration and reached the data bridge.
 `driver.exit` records the trial and `cleanup.exit` the teardown. The evidence
-directory holds versions, configurations, daemon logs, the vJunos console,
+directory holds versions, configurations, daemon logs, the incumbent console,
 raw BMP JSONL, reconstructed BMP streams, snapshots, observer views, the
 candidate checks, and each comparison with its exit status.
 
@@ -111,11 +124,11 @@ python3 tests/interop/scripts/check-rr-upgrade-bmp-trial.py --self-test
 
 ## Scope
 
-A passing run shows that one vJunos-router release and rustbgpd main, given
-the same settled iBGP input, advertise the same best path with the same
-attributes for this route set, and that the comparison detects a one-attribute
-change on every route. It does not cover other Junos releases or platforms,
-Add-Path, ORR, VPN or EVPN families, route churn, withdrawals, scale, or
-non-client peers. The
-[2026-12-05 receipt](../../../docs/artifacts/interop/rr-vjunos-bmp-20261205T210759Z/README.md)
-records one passing run.
+A passing run shows that one Junos release and rustbgpd main, given the same
+settled iBGP input, advertise the same best path with the same attributes for
+this route set, and that the comparison detects a one-attribute change on
+every route. It does not cover other Junos releases or platforms, Add-Path,
+ORR, VPN or EVPN families, route churn, withdrawals, scale, or non-client
+peers. Two receipts record one passing run each:
+[vJunos-router 25.4R1.12](../../../docs/artifacts/interop/rr-vjunos-bmp-20261205T210759Z/README.md)
+and [cJunos Evolved 25.2R1.8-EVO](../../../docs/artifacts/interop/rr-evo-bmp-20261206T012938Z/README.md).

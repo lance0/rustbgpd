@@ -499,17 +499,18 @@ query runs before the transport adds the reflection attributes. The offline
 command uses the existing RPC-independent comparison engine and snapshot
 schema.
 
-**One vendor incumbent is recorded.** A
+**Two Junos incumbents are recorded.** A
 [vJunos-router 25.4R1.12 receipt](../artifacts/interop/rr-vjunos-bmp-20261205T210759Z/README.md)
 compares Junos `route-monitoring rib-out post-policy` with rustbgpd 0.85.0
 on 300 IPv4 and IPv6 unicast prefixes from two reflector clients, a quarter
 of them contested, with both candidates of every contested prefix in each
 reflector's input. The equal run is in sync; changing only the cluster ID,
 or adding one export community, changes only that attribute on every route.
-It does not cover other Junos releases or platforms, Add-Path, non-client
-peers, VPN families, churn or scale. The
-[vJunos trial guide](../../tests/interop/scripts/rr-vjunos-bmp-trial.md)
-repeats it with an operator-supplied image.
+A [cJunos Evolved 25.2R1.8-EVO receipt](../artifacts/interop/rr-evo-bmp-20261206T012938Z/README.md)
+repeats the same comparison with the same results. Neither covers other Junos
+releases or platforms, Add-Path, non-client peers, VPN families, churn or
+scale. The [Junos trial guide](../../tests/interop/scripts/rr-vjunos-bmp-trial.md)
+repeats either with an operator-supplied image.
 
 The pinned FRR 10.7.1 and GoBGP 4.10.0 BMP exporters cannot act as the
 incumbent: they provide received-route pre/post-policy views and a local-RIB
