@@ -1,0 +1,528 @@
+{
+  "schema": "rr-vjunos-bmp-trial/1",
+  "full_run_started_utc": "2026-12-06T01:29:38Z",
+  "probe_run_started_utc": "20261206T012137Z",
+  "harness_commit": "3cdfe1a63739bdbe3a6b55df4164c2e95e406f94",
+  "rustbgpd": {
+    "version": "0.85.0",
+    "base_commit": "521efd5ff92c2bfb9b5a6d43e5a5730d8775977d",
+    "source_id": "7386071c52a28d7e43307d95abc54de81327714edc526e4afad68fcbb19d1cb4",
+    "image": "sha256:0a67c3923279d3186be708d902c9d9987245cd3245403620ac381e91516ce5f2",
+    "daemon_sha256": "caa645988e1ee91d023c0c50993d9a774ba8bb9c8ead052f95bf1c51bf32bb52",
+    "rbgp_sha256": "acbd2b2e8ab6e74921f43709b8de47ae769e1be6762e3adb2d4da48c136583d6"
+  },
+  "incumbent": {
+    "product": "cJunos Evolved 25.2R1.8-EVO (ptx10002-36qdd, CPTX_COSIM=BX)",
+    "bmp_initiation": {
+      "sys_descr": "Juniper Networks, Inc. ptx10002-36qdd internet router, kernel Linux 5.15.164-10.22.33.18-yocto-standard-juniper-16986-g445edc512bb4, Build date: 2025-06-24 16:55:10 UTC Copyright (c) 1996-2025 Juniper Networks, Inc.",
+      "sys_name": "incumbent"
+    },
+    "image": "sha256:74a663962c58f4000032ba81e59fb013a34a6319de0722eaf592c18dee48c154",
+    "image_note": "vendor container image loaded unmodified with docker load; containerlab kind juniper_cjunosevolved",
+    "license_note": "show bgp summary prints \"License key missing; requires 'BGP' license\"; sessions, reflection and BMP ran regardless",
+    "boot_seconds_deploy_to_bmp_initiation": {
+      "probe": 220,
+      "full": 216
+    },
+    "config": "tests/interop/configs/evo-rr-bmp.conf"
+  },
+  "clients": {
+    "gobgp": "4.10.0",
+    "originators": 2,
+    "observer": "10.97.0.30",
+    "originator_import_policy": "reject every route from both reflectors"
+  },
+  "shape": {
+    "families": [
+      "ipv4_unicast",
+      "ipv6_unicast"
+    ],
+    "prefixes": {
+      "ipv4_unicast": 200,
+      "ipv6_unicast": 100
+    },
+    "announcements": 375,
+    "contested_prefixes": 75,
+    "contested_decision_steps": [
+      "local_pref",
+      "as_path_length",
+      "med_same_neighbor_as",
+      "lowest_bgp_identifier"
+    ],
+    "cluster_id": "192.0.2.1",
+    "add_path": false
+  },
+  "probe": {
+    "driver_exit": 0,
+    "cleanup_exit": 0,
+    "harness_note": "run before the harness commit with the same driver and topology changes; the EVO config lacked only system services ssh",
+    "incumbent_bmp_types": {
+      "initiation": 1,
+      "peer_up": 3,
+      "statistics": 3,
+      "route_monitoring": 720
+    },
+    "incumbent_peers": {
+      "10.97.0.20": {
+        "peer_type": 0,
+        "peer_up_opens": [
+          2
+        ],
+        "peer_down": 0,
+        "route_monitoring": {
+          "flags=0x50 O=1 L=1 eor": 2,
+          "flags=0x50 O=1 L=1 announce": 113
+        },
+        "end_of_rib": {
+          "flags=0x50 O=1 L=1 ipv4-unicast": 1,
+          "flags=0x50 O=1 L=1 afi-2-safi-1": 1
+        }
+      },
+      "10.97.0.21": {
+        "peer_type": 0,
+        "peer_up_opens": [
+          2
+        ],
+        "peer_down": 0,
+        "route_monitoring": {
+          "flags=0x50 O=1 L=1 eor": 2,
+          "flags=0x50 O=1 L=1 announce": 225,
+          "flags=0x50 O=1 L=1 withdraw": 38
+        },
+        "end_of_rib": {
+          "flags=0x50 O=1 L=1 ipv4-unicast": 1,
+          "flags=0x50 O=1 L=1 afi-2-safi-1": 1
+        }
+      },
+      "10.97.0.30": {
+        "peer_type": 0,
+        "peer_up_opens": [
+          2
+        ],
+        "peer_down": 0,
+        "route_monitoring": {
+          "flags=0x50 O=1 L=1 eor": 2,
+          "flags=0x50 O=1 L=1 announce": 338
+        },
+        "end_of_rib": {
+          "flags=0x50 O=1 L=1 ipv4-unicast": 1,
+          "flags=0x50 O=1 L=1 afi-2-safi-1": 1
+        }
+      }
+    },
+    "negotiated_families_from_peer_up": {
+      "10.97.0.20": [
+        "ipv4-unicast",
+        "ipv6-unicast"
+      ],
+      "10.97.0.21": [
+        "ipv4-unicast",
+        "ipv6-unicast"
+      ],
+      "10.97.0.30": [
+        "ipv4-unicast",
+        "ipv6-unicast"
+      ]
+    },
+    "check_exits": {
+      "incumbent-from-bmp": 0,
+      "incumbent-strict-capture": 0,
+      "incumbent-snapshot": 0,
+      "incumbent-observer": 0,
+      "candidates": 0
+    },
+    "candidates": {
+      "incumbent_from_originator_1": {
+        "originator": 1,
+        "routes": 225,
+        "contested": 75
+      },
+      "incumbent_from_originator_2": {
+        "originator": 2,
+        "routes": 150,
+        "contested": 75
+      },
+      "main_from_originator_1": {
+        "originator": 1,
+        "routes": 225,
+        "contested": 75
+      },
+      "main_from_originator_2": {
+        "originator": 2,
+        "routes": 150,
+        "contested": 75
+      }
+    }
+  },
+  "full": {
+    "driver_exit": 0,
+    "cleanup_exit": 0,
+    "phases": {
+      "equal": {
+        "rbgp_exit": 0,
+        "result": {
+          "verdict": "in_sync",
+          "matched": 300,
+          "incumbent_only": 0,
+          "rustbgpd_only": 0,
+          "attribute_changed": 0,
+          "multiplicity_changed": 0
+        },
+        "summaries": [
+          {
+            "attribute_changed": 0,
+            "family": {
+              "afi": 1,
+              "safi": 1
+            },
+            "incumbent_only": 0,
+            "matched": 200,
+            "multiplicity_changed": 0,
+            "peer": {
+              "address": "10.97.0.30",
+              "asn": 65001,
+              "distinguisher": null
+            },
+            "rustbgpd_only": 0
+          },
+          {
+            "attribute_changed": 0,
+            "family": {
+              "afi": 2,
+              "safi": 1
+            },
+            "incumbent_only": 0,
+            "matched": 100,
+            "multiplicity_changed": 0,
+            "peer": {
+              "address": "10.97.0.30",
+              "asn": 65001,
+              "distinguisher": null
+            },
+            "rustbgpd_only": 0
+          }
+        ],
+        "first_entry": null,
+        "candidates": {
+          "incumbent_from_originator_1": {
+            "originator": 1,
+            "routes": 225,
+            "contested": 75
+          },
+          "incumbent_from_originator_2": {
+            "originator": 2,
+            "routes": 150,
+            "contested": 75
+          },
+          "main_from_originator_1": {
+            "originator": 1,
+            "routes": 225,
+            "contested": 75
+          },
+          "main_from_originator_2": {
+            "originator": 2,
+            "routes": 150,
+            "contested": 75
+          }
+        },
+        "incumbent_capture": {
+          "connection": 0,
+          "messages": 688,
+          "observer_updates": {
+            "eor": 2,
+            "announce": 325
+          }
+        },
+        "rustbgpd_capture": {
+          "connection": 0,
+          "messages": 724,
+          "observer_updates": {
+            "eor": 2,
+            "announce": 338
+          }
+        },
+        "incumbent_snapshot": {
+          "routes": 300,
+          "cluster_list": [
+            "192.0.2.1"
+          ]
+        },
+        "rustbgpd_snapshot": {
+          "routes": 300,
+          "cluster_list": [
+            "192.0.2.1"
+          ]
+        }
+      },
+      "cluster": {
+        "rbgp_exit": 1,
+        "result": {
+          "verdict": "divergent",
+          "matched": 0,
+          "incumbent_only": 0,
+          "rustbgpd_only": 0,
+          "attribute_changed": 300,
+          "multiplicity_changed": 0
+        },
+        "summaries": [
+          {
+            "attribute_changed": 200,
+            "family": {
+              "afi": 1,
+              "safi": 1
+            },
+            "incumbent_only": 0,
+            "matched": 0,
+            "multiplicity_changed": 0,
+            "peer": {
+              "address": "10.97.0.30",
+              "asn": 65001,
+              "distinguisher": null
+            },
+            "rustbgpd_only": 0
+          },
+          {
+            "attribute_changed": 100,
+            "family": {
+              "afi": 2,
+              "safi": 1
+            },
+            "incumbent_only": 0,
+            "matched": 0,
+            "multiplicity_changed": 0,
+            "peer": {
+              "address": "10.97.0.30",
+              "asn": 65001,
+              "distinguisher": null
+            },
+            "rustbgpd_only": 0
+          }
+        ],
+        "first_entry": {
+          "nlri": {
+            "addr": "198.18.0.0",
+            "len": 24,
+            "type": "prefix"
+          },
+          "class": "attribute_changed",
+          "attribute_deltas": [
+            {
+              "attribute": "unknown",
+              "incumbent": [
+                {
+                  "flags": 128,
+                  "type_code": 9,
+                  "value": [
+                    192,
+                    0,
+                    2,
+                    21
+                  ]
+                },
+                {
+                  "flags": 128,
+                  "type_code": 10,
+                  "value": [
+                    192,
+                    0,
+                    2,
+                    1
+                  ]
+                }
+              ],
+              "rustbgpd": [
+                {
+                  "flags": 128,
+                  "type_code": 9,
+                  "value": [
+                    192,
+                    0,
+                    2,
+                    21
+                  ]
+                },
+                {
+                  "flags": 128,
+                  "type_code": 10,
+                  "value": [
+                    192,
+                    0,
+                    2,
+                    2
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        "candidates": {
+          "incumbent_from_originator_1": {
+            "originator": 1,
+            "routes": 225,
+            "contested": 75
+          },
+          "incumbent_from_originator_2": {
+            "originator": 2,
+            "routes": 150,
+            "contested": 75
+          },
+          "main_from_originator_1": {
+            "originator": 1,
+            "routes": 225,
+            "contested": 75
+          },
+          "main_from_originator_2": {
+            "originator": 2,
+            "routes": 150,
+            "contested": 75
+          }
+        },
+        "incumbent_capture": {
+          "connection": 0,
+          "messages": 688,
+          "observer_updates": {
+            "eor": 2,
+            "announce": 325
+          }
+        },
+        "rustbgpd_capture": {
+          "connection": 1,
+          "messages": 690,
+          "observer_updates": {
+            "announce": 338,
+            "eor": 2
+          }
+        },
+        "incumbent_snapshot": {
+          "routes": 300,
+          "cluster_list": [
+            "192.0.2.1"
+          ]
+        },
+        "rustbgpd_snapshot": {
+          "routes": 300,
+          "cluster_list": [
+            "192.0.2.2"
+          ]
+        }
+      },
+      "community": {
+        "rbgp_exit": 1,
+        "result": {
+          "verdict": "divergent",
+          "matched": 0,
+          "incumbent_only": 0,
+          "rustbgpd_only": 0,
+          "attribute_changed": 300,
+          "multiplicity_changed": 0
+        },
+        "summaries": [
+          {
+            "attribute_changed": 200,
+            "family": {
+              "afi": 1,
+              "safi": 1
+            },
+            "incumbent_only": 0,
+            "matched": 0,
+            "multiplicity_changed": 0,
+            "peer": {
+              "address": "10.97.0.30",
+              "asn": 65001,
+              "distinguisher": null
+            },
+            "rustbgpd_only": 0
+          },
+          {
+            "attribute_changed": 100,
+            "family": {
+              "afi": 2,
+              "safi": 1
+            },
+            "incumbent_only": 0,
+            "matched": 0,
+            "multiplicity_changed": 0,
+            "peer": {
+              "address": "10.97.0.30",
+              "asn": 65001,
+              "distinguisher": null
+            },
+            "rustbgpd_only": 0
+          }
+        ],
+        "first_entry": {
+          "nlri": {
+            "addr": "198.18.0.0",
+            "len": 24,
+            "type": "prefix"
+          },
+          "class": "attribute_changed",
+          "attribute_deltas": [
+            {
+              "attribute": "communities",
+              "incumbent": [
+                4259840000,
+                4259841002
+              ],
+              "rustbgpd": [
+                4259840000,
+                4259841002,
+                4259849999
+              ]
+            }
+          ]
+        },
+        "candidates": {
+          "incumbent_from_originator_1": {
+            "originator": 1,
+            "routes": 225,
+            "contested": 75
+          },
+          "incumbent_from_originator_2": {
+            "originator": 2,
+            "routes": 150,
+            "contested": 75
+          },
+          "main_from_originator_1": {
+            "originator": 1,
+            "routes": 225,
+            "contested": 75
+          },
+          "main_from_originator_2": {
+            "originator": 2,
+            "routes": 150,
+            "contested": 75
+          }
+        },
+        "incumbent_capture": {
+          "connection": 0,
+          "messages": 688,
+          "observer_updates": {
+            "eor": 2,
+            "announce": 325
+          }
+        },
+        "rustbgpd_capture": {
+          "connection": 2,
+          "messages": 659,
+          "observer_updates": {
+            "announce": 300,
+            "eor": 2
+          }
+        },
+        "incumbent_snapshot": {
+          "routes": 300,
+          "cluster_list": [
+            "192.0.2.1"
+          ]
+        },
+        "rustbgpd_snapshot": {
+          "routes": 300,
+          "cluster_list": [
+            "192.0.2.1"
+          ]
+        }
+      }
+    }
+  }
+}

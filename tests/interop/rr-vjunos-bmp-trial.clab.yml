@@ -1,12 +1,14 @@
-# vJunos-router incumbent RR versus rustbgpd main: a local, operator-run
-# shadow trial, never in CI. See scripts/rr-vjunos-bmp-trial.md. The vJunos
-# image is not redistributed: build it locally with vrnetlab and supply its
-# tag as VJUNOS_IMAGE (AMD hosts need the boot-check edit described there).
-# RR_MAIN_IMAGE_ALIAS is an owned alias of a dev image built from this
-# checkout. scripts/test-rr-vjunos-bmp-trial.sh deploys and destroys the lab.
+# Junos incumbent RR versus rustbgpd main: a local, operator-run shadow
+# trial, never in CI. See scripts/rr-vjunos-bmp-trial.md. The incumbent is
+# vJunos-router or cJunos Evolved; scripts/test-rr-vjunos-bmp-trial.sh sets
+# the INCUMBENT_* variables below from its INCUMBENT selection, then deploys
+# and destroys the lab. Junos images are not redistributed: supply a local
+# image. RR_MAIN_IMAGE_ALIAS is an owned alias of a dev image built from this
+# checkout.
 #
 # Every BGP session and both BMP streams use the 10.97.0.0/24 data bridge, so
-# vJunos runs BGP on ge-0/0/0 (containerlab eth1), not on fxp0 management.
+# the incumbent runs BGP on a data port, not on its management interface:
+# vJunos ge-0/0/0 is containerlab eth1, cJunos Evolved et-0/0/0 is eth4.
 # Both RRs see the same originator and observer addresses. Host numbers
 # repeat in 2001:db8:97::/64 for the IPv6 next hops.
 #   incumbent  10.97.0.10   main      10.97.0.11
@@ -36,9 +38,12 @@ topology:
         - ip link set eth6 up
         - ip link set br0 up
     incumbent:
-      kind: juniper_vjunosrouter
-      image: ${VJUNOS_IMAGE}
-      startup-config: ./configs/vjunos-rr-bmp.conf
+      kind: ${INCUMBENT_KIND}
+      image: ${INCUMBENT_IMAGE}
+      startup-config: ${INCUMBENT_CONFIG}
+      env:
+        # cJunos Evolved emulates a PTX10002-36QDD; vJunos ignores this.
+        CPTX_COSIM: BX
     main:
       kind: linux
       image: ${RR_MAIN_IMAGE_ALIAS}
@@ -87,8 +92,8 @@ topology:
         - ip link set eth1 up
 
   links:
-    # incumbent eth1 is ge-0/0/0 inside the vJunos VM.
-    - endpoints: ["switch:eth1", "incumbent:eth1"]
+    # The incumbent's first data port: vJunos ge-0/0/0 or cJunos Evolved et-0/0/0.
+    - endpoints: ["switch:eth1", "incumbent:${INCUMBENT_PORT}"]
     - endpoints: ["switch:eth2", "main:eth1"]
     - endpoints: ["switch:eth3", "originator:eth1"]
     - endpoints: ["switch:eth4", "observer:eth1"]
