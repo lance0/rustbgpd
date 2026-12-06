@@ -108,10 +108,7 @@ fn prefix_predicate_does_not_match_prefixless_context() {
         med: None,
     };
 
-    assert_eq!(
-        super::super::evaluate_policy(Some(&pl), &ctx).action,
-        PolicyAction::Deny
-    );
+    assert_eq!(eval(&pl, &ctx).action, PolicyAction::Deny);
 }
 
 #[test]

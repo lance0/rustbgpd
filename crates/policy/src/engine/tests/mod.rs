@@ -65,6 +65,14 @@ fn ctx<'a>(
     }
 }
 
+/// Evaluate `policy` the way the daemon does: as a one-policy
+/// [`PolicyChain`] through the compiled IR.
+fn eval(policy: &Policy, ctx: &RouteContext<'_>) -> PolicyResult {
+    PolicyChain::new(vec![policy.clone()]).evaluate(ctx)
+}
+
+/// [`eval`] for an optional policy over a route built from these
+/// dimensions; `None` permits, like an absent chain.
 #[expect(
     clippy::too_many_arguments,
     reason = "test helper exposes the RouteContext dimensions each case varies"
@@ -79,8 +87,9 @@ fn evaluate_policy(
     as_path_len: usize,
     validation_state: RpkiValidation,
 ) -> PolicyResult {
-    super::evaluate_policy(
-        policy,
+    let chain = policy.map(|policy| PolicyChain::new(vec![policy.clone()]));
+    super::evaluate_chain(
+        chain.as_ref(),
         &ctx(
             prefix,
             extended_communities,

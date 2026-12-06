@@ -30,7 +30,7 @@ pub use engine::{
     RouteExtendedCommunityAdmin, RouteExtendedCommunityKind, RouteFamily, RouteModifications,
     RouteType, TermHitRow, apply_modifications, chain_default_permit_label,
     encode_route_extended_community, evaluate_chain, evaluate_chain_with_attribution,
-    evaluate_policy, is_rfc8212_reserved_policy_name, parse_community_match,
+    is_rfc8212_reserved_policy_name, parse_community_match,
 };
 pub use eval::{
     DatasetPins, EvalError, EvalErrorKind, PinnedFrame, PolicyHitCounters, PolicyTermLabels,

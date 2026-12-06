@@ -53,20 +53,11 @@ fn evpn_route_type_filters_by_type() {
     };
 
     // Type 2 (MAC/IP) matches the deny clause.
-    assert_eq!(
-        crate::evaluate_policy(Some(&pl), &make_ctx(Some(2))).action,
-        PolicyAction::Deny
-    );
+    assert_eq!(eval(&pl, &make_ctx(Some(2))).action, PolicyAction::Deny);
     // Type 5 (IP Prefix) does NOT match — falls through to default permit.
-    assert_eq!(
-        crate::evaluate_policy(Some(&pl), &make_ctx(Some(5))).action,
-        PolicyAction::Permit
-    );
+    assert_eq!(eval(&pl, &make_ctx(Some(5))).action, PolicyAction::Permit);
     // Non-EVPN route (`evpn_route_type: None`) never matches — falls through.
-    assert_eq!(
-        crate::evaluate_policy(Some(&pl), &make_ctx(None)).action,
-        PolicyAction::Permit
-    );
+    assert_eq!(eval(&pl, &make_ctx(None)).action, PolicyAction::Permit);
 }
 
 /// `match_evpn_route_type = None` is the no-constraint case: every EVPN
@@ -123,8 +114,5 @@ fn evpn_route_type_unset_matches_all() {
     // The next-hop clause won't match (no next_hop on the route), so the
     // statement falls through and the default permit fires — proving the
     // unset evpn-type clause has no effect.
-    assert_eq!(
-        crate::evaluate_policy(Some(&pl), &ctx).action,
-        PolicyAction::Permit
-    );
+    assert_eq!(eval(&pl, &ctx).action, PolicyAction::Permit);
 }

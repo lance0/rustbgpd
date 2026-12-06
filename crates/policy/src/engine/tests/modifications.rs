@@ -826,11 +826,6 @@ fn set_next_hop_applies_by_family() {
             expected,
             "chain {family:?} {action:?}"
         );
-        assert_eq!(
-            policy.evaluate(&route).modifications.set_next_hop,
-            expected,
-            "policy {family:?} {action:?}"
-        );
     }
 }
 
