@@ -1948,14 +1948,6 @@ async fn orr_topology_pages_walk_every_element_once_through_the_real_rib() {
         .filter(|(local, remote)| local == &nodes[0] && remote == &nodes[2])
         .count();
     assert_eq!(parallel, 2);
-
-    let legacy = service
-        .list_topology_links(Request::new(proto::ListTopologyLinksRequest {}))
-        .await
-        .unwrap()
-        .into_inner()
-        .links;
-    assert_eq!(legacy.len(), links.len());
     drop((service, tx));
     actor.await.unwrap();
 }

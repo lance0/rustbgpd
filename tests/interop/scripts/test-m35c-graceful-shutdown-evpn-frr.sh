@@ -244,9 +244,8 @@ dump_state_on_failure() {
     frr_evpn_detail >&2 || true
     echo "===== FRR EVPN Type 2 JSON =====" >&2
     frr_evpn_macip_json | jq . >&2 || true
-    echo "===== rustbgpd ListEvpnRoutes =====" >&2
-    grpcurl_call \
-        -d '{}' "$GRPC_ADDR" rustbgpd.v1.RibService/ListEvpnRoutes 2>&1 \
+    echo "===== rustbgpd ListBestEvpnRoutes =====" >&2
+    list_best_evpn_routes "$GRPC_ADDR" 2>&1 \
         | head -80 >&2 || true
     echo "===== rustbgpd NeighborState 10.0.0.2 =====" >&2
     grpcurl_call \

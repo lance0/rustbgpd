@@ -95,7 +95,7 @@ and RPCs in it stay alpha; the
 | `NeighborService` | `AddNeighbor`, `DeleteNeighbor`, `ListNeighbors`, `GetNeighborState`, `EnableNeighbor`, `DisableNeighbor`, `SoftResetIn`, `RefreshOutbound`, `ReplayOutbound`, `ResetNeighbor`, `SetGracefulShutdown`, `AddDynamicNeighbor`, `DeleteDynamicNeighbor`, `ListDynamicNeighbors` | Peer lifecycle, inbound soft reset, single-peer outbound re-advertisement, administrative session reset, RFC 8326 graceful-shutdown toggle, and dynamic-neighbor CRUD — `AddDynamicNeighbor` / `DeleteDynamicNeighbor` add and remove `[[dynamic_neighbors]]` prefix ranges at runtime (queued to the config file), `ListDynamicNeighbors` for visibility |
 | `PolicyService` | `ListPolicies`, `GetPolicy`, `SetPolicy`, `DeletePolicy`, `ListNeighborSets`, `GetNeighborSet`, `SetNeighborSet`, `DeleteNeighborSet`, `GetGlobalPolicyChains`, `GetNeighborPolicyChains`, `SetGlobalImportChain`, `SetGlobalExportChain`, `ClearGlobalImportChain`, `ClearGlobalExportChain`, `SetNeighborImportChain`, `SetNeighborExportChain`, `ClearNeighborImportChain`, `ClearNeighborExportChain`, `ExplainImportPolicy`, `ListRejectedRoutes`, `TestPolicy`, `ComparePolicy`, `GetPolicyStats`, `GetValidationPolicyPosture`, `ListConditionalAdvertisements` | Named policy CRUD, neighbor sets, global/per-neighbor chain attachment, import-policy diagnostics, read-only candidate-policy dry runs, live counters, bounded invalid-validation disposition posture, and conditional-advertisement state |
 | `PeerGroupService` | `ListPeerGroups`, `GetPeerGroup`, `SetPeerGroup`, `DeletePeerGroup`, `SetNeighborPeerGroup`, `ClearNeighborPeerGroup` | Peer-group CRUD and neighbor membership assignment |
-| `RibService` | `ListReceivedRoutes`, `ListBestRoutes`, `ListAdvertisedRoutes`, `ExplainAdvertisedRoute`, `ExplainBestPath`, `LookupBestPath`, `ListFlowSpecRoutes`, `ListEvpnRoutes`, `ListReceivedEvpnRoutes`, `ListAdvertisedEvpnRoutes`, `ExplainEvpnRoute`, `ListBgpLsRoutes`, `ListTopologyNodes`, `ListTopologyLinks`, `ListOrrTopologyNodes`, `ListOrrTopologyLinks`, `ListOrrStatus`, `ListVpnRoutes`, `ListRtcRoutes`, `ListLabeledRoutes`, `ListVpnRibRoutes`, `ListLabeledRibRoutes`, `ListRtcRibRoutes`, `ListBgpLsRibRoutes`, `ListBestEvpnRoutes`, `ListBlackholeDiscards`, `ListFibRoutes`, `ListFibTables`, `SetFibTable`, `DeleteFibTable`, `ListRouteEvents` | Query-only RIB route surfaces (incl. EVPN, BGP-LS, VPNv4/v6, RT-Constrain, and labeled-unicast), the RFC 9107 ORR / BGP-LS topology read surface (`ListTopologyNodes` / `ListTopologyLinks` / `ListOrrStatus`), BLACKHOLE discard status, paginated FIB status, runtime FIB-table CRUD, exact explain plus outside-v1 global LPM, and recent route-event history; live route streaming is owned by `EventService.WatchEvents` |
+| `RibService` | `ListReceivedRoutes`, `ListBestRoutes`, `ListAdvertisedRoutes`, `ExplainAdvertisedRoute`, `ExplainBestPath`, `LookupBestPath`, `ListFlowSpecRoutes`, `ListReceivedEvpnRoutes`, `ListAdvertisedEvpnRoutes`, `ExplainEvpnRoute`, `ListOrrTopologyNodes`, `ListOrrTopologyLinks`, `ListOrrStatus`, `ListVpnRibRoutes`, `ListLabeledRibRoutes`, `ListRtcRibRoutes`, `ListBgpLsRibRoutes`, `ListBestEvpnRoutes`, `ListBlackholeDiscards`, `ListFibRoutes`, `ListFibTables`, `SetFibTable`, `DeleteFibTable`, `ListRouteEvents` | Query-only RIB route surfaces (incl. EVPN, BGP-LS, VPNv4/v6, RT-Constrain, and labeled-unicast), the RFC 9107 ORR / BGP-LS topology read surface (`ListOrrTopologyNodes` / `ListOrrTopologyLinks` / `ListOrrStatus`), BLACKHOLE discard status, paginated FIB status, runtime FIB-table CRUD, exact explain plus outside-v1 global LPM, and recent route-event history; live route streaming is owned by `EventService.WatchEvents` |
 | `BfdService` | `GetBfdSessions` | BFD session inspection (single-hop and multihop) for configured static neighbors, interface-only bindings and dynamic-range sessions |
 | `RpkiService` | `ValidateRouteOrigin`, `ListCaches`, `LookupAspa`, `VerifyAsPath` | Bounded point validation and configured RTR-cache accepted-epoch inventory, plus the outside-v1 ASPA diagnostics: a bounded merged-provider lookup for one customer ASN and a literal AS_PATH verification with an explicit local role and neighbor ASN |
 | `EventService` | `WatchEvents`, `ListEvpnEvents`, `ListSessionEvents`, `ListPolicyEvents` | Unified live stream for route, session lifecycle, BGP NOTIFICATION metadata, policy mutation, EVPN route events, BFD session events, and FIB / BLACKHOLE dataplane status-row summary events, with `stream_lagged` warnings for bounded-source backpressure; plus bounded after-the-fact EVPN, session-lifecycle, and policy-mutation history. Per-MAC EVPN dataplane categories remain follow-up work |
@@ -1951,21 +1951,14 @@ route changes through `EventService.WatchEvents`.
 | `ExplainBestPath` | Show all candidates for a prefix with decisive comparison reasons; optional `peer_address` field scopes to that peer's Add-Path send view |
 | `LookupBestPath` | Outside-v1 global-only LPM: bounded ancestor probes return the closest installed Loc-RIB winner plus every alternative for that one matched prefix from one actor turn; old daemons fail with `UNIMPLEMENTED` |
 | `ListFlowSpecRoutes` | FlowSpec selected Loc-RIB, local-intent reconciliation, or per-peer committed advertised Adj-RIB-Out within the scoped controller contract; remote received-candidate diagnostics remain alpha |
-| `ListEvpnRoutes` | Deprecated whole-table EVPN Loc-RIB view, outside v1; use `ListBestEvpnRoutes` for bounded best pages |
 | `ListReceivedEvpnRoutes` | Bounded accepted post-policy EVPN Adj-RIB-In for one source neighbor, filterable by type / RD |
 | `ListAdvertisedEvpnRoutes` | Bounded committed EVPN Adj-RIB-Out for one destination neighbor, filterable by type / RD |
 | `ExplainEvpnRoute` | Exact typed EVPN candidate selection, optional destination export trace and caller-selected SRv6 Argument pair inspection, with installed and committed state kept distinct |
-| `ListBgpLsRoutes` | Deprecated whole-table selected BGP-LS / BGP-LS VPN view, outside v1; use `ListBgpLsRibRoutes` with `view = BEST` |
-| `ListVpnRoutes` | Deprecated whole-table selected VPNv4/VPNv6 view, outside v1; use `ListVpnRibRoutes` with `view = BEST` |
-| `ListLabeledRoutes` | Deprecated whole-table selected labeled-unicast view, outside v1; use `ListLabeledRibRoutes` with `view = BEST` |
-| `ListRtcRoutes` | Deprecated whole-table selected RT-Constrain view, outside v1; use `ListRtcRibRoutes` with `view = BEST` |
 | `ListVpnRibRoutes` | Scoped RR-only L3VPN: bounded best/received/advertised pages with typed family, prefix, RD and peer filters |
 | `ListLabeledRibRoutes` | Scoped RR-only labeled-unicast: bounded best/received/advertised pages with typed family, prefix and peer filters |
 | `ListRtcRibRoutes` | Scoped RR-only RT-Constrain: bounded best/received/advertised pages with membership and peer filters |
 | `ListBgpLsRibRoutes` | Scoped RR-only BGP-LS / BGP-LS VPN (RFC 9552): bounded best/received/advertised pages of opaque NLRI/TLV bytes with family, NLRI type and peer filters |
 | `ListBestEvpnRoutes` | Bounded selected EVPN best pages with source/RD/MAC/ESI/VNI filters; scoped RR-only for Types 1–5, with all-types and Type 6 calls outside v1 |
-| `ListTopologyNodes` | Deprecated whole-graph RFC 9107 ORR node view, outside v1; use `ListOrrTopologyNodes` |
-| `ListTopologyLinks` | Deprecated whole-graph RFC 9107 ORR link view, outside v1; use `ListOrrTopologyLinks` |
 | `ListOrrTopologyNodes` | Scoped RR-only: bounded pages of RFC 9107 ORR topology nodes built from the BGP-LS Adj-RIB-In union |
 | `ListOrrTopologyLinks` | Scoped RR-only: bounded pages of RFC 9107 ORR topology links — IGP adjacencies, link addresses, and metrics (the SPF input) |
 | `ListOrrStatus` | RFC 9107 ORR per-vantage status — configured vantages, their resolved topology nodes, and the peers bound to them |
@@ -2241,8 +2234,7 @@ no retained candidates still returns `NOT_FOUND`. `only_path` means one
 eligible candidate, even if other retained candidates are ineligible. EVPN
 received views and exact explain likewise retain the received route and its
 eligibility reason. Use `ListVpnRibRoutes` for bounded selected, received and
-advertised VPN pages. The deprecated `ListVpnRoutes` retains only the
-whole-table selected view outside v1.
+advertised VPN pages.
 
 ### Longest-prefix lookup in the global Loc-RIB
 
@@ -2277,11 +2269,9 @@ unicast families). Route watch events include the address family of each route
 change. FlowSpec routes use `ListFlowSpecRoutes` with
 `IPV4_FLOWSPEC` (3), `IPV6_FLOWSPEC` (4), or unspecified (0). EVPN routes
 use the bounded `ListBestEvpnRoutes`, `ListReceivedEvpnRoutes` and
-`ListAdvertisedEvpnRoutes` with EVPN-specific filters; the deprecated
-`ListEvpnRoutes` retains its whole-table view outside v1. BGP-LS routes use
+`ListAdvertisedEvpnRoutes` with EVPN-specific filters. BGP-LS routes use
 the bounded `ListBgpLsRibRoutes` with `ADDRESS_FAMILY_BGP_LS` (6),
-`ADDRESS_FAMILY_BGP_LS_VPN` (7), or unspecified (0); the deprecated
-`ListBgpLsRoutes` retains its whole-table view outside v1.
+`ADDRESS_FAMILY_BGP_LS_VPN` (7), or unspecified (0).
 
 ### Pagination
 
@@ -2294,8 +2284,7 @@ filtered FIB status snapshot. The bounded family reads are described in
 `ListFlowSpecRoutes` pages like those family reads when `page_size > 0`; as
 with `ListFibRoutes`, `page_size = 0` returns the whole view (see
 [Paging FlowSpec listings](#paging-flowspec-listings)).
-`ListBlackholeDiscards` and the deprecated `ListBgpLsRoutes` do not support
-pagination.
+`ListBlackholeDiscards` does not support pagination.
 
 Their shared `ListRoutesRequest` also accepts optional recorded-route
 predicates: typed `rpki_validation` (`VALID`, `INVALID`, or `NOT_FOUND`), typed
@@ -2780,13 +2769,14 @@ MAC/ESI/VNI filters remain explicitly unstable. Authorization is unchanged:
 all five methods require `sensitive_read`.
 
 The whole-table `ListVpnRoutes`, `ListLabeledRoutes`, `ListRtcRoutes`,
-`ListBgpLsRoutes` and `ListEvpnRoutes` methods are deprecated and outside v1.
-Their replacements are `ListVpnRibRoutes`, `ListLabeledRibRoutes`,
+`ListBgpLsRoutes` and `ListEvpnRoutes` methods have been removed. Their
+replacements are `ListVpnRibRoutes`, `ListLabeledRibRoutes`,
 `ListRtcRibRoutes`, `ListBgpLsRibRoutes` with `view = BEST`, and
-`ListBestEvpnRoutes`, respectively. Existing methods retain
-their signatures and behavior; this change removes none. Older servers return
-`UNIMPLEMENTED` for the bounded methods: do not silently fall back when a
-caller requires bounded pages or peer views.
+`ListBestEvpnRoutes`, respectively; the
+[upgrade note](../how-to/deployment.md#bounded-family-reads) maps each request.
+A current daemon returns `UNIMPLEMENTED` for a removed method, and an older
+daemon returns `UNIMPLEMENTED` for a bounded one: do not fall back to a
+whole-table read when a caller requires bounded pages or peer views.
 
 ```bash
 rbgp rib vpn received 192.0.2.1 --rd 65000:100 --prefix 10.0.0.0/24 --limit 100
@@ -2825,8 +2815,7 @@ New EVPN event envelopes and payloads use the same lossless spelling.
 
 ### List EVPN routes
 
-The deprecated `ListEvpnRoutes` retains its existing unpaginated best-route
-view outside v1; use `ListBestEvpnRoutes` for bounded best pages. The
+Use `ListBestEvpnRoutes` for bounded best pages. The
 `ListReceivedEvpnRoutes` and `ListAdvertisedEvpnRoutes` methods require
 `neighbor_address` and accept `route_type_filter` (0 or 1–6), `rd_filter`,
 `page_size`, and `page_token`. They also accept the explicitly unstable
@@ -2911,8 +2900,8 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
   localhost:50051 rustbgpd.v1.RibService/ListBestEvpnRoutes
 ```
 
-For the deprecated `ListEvpnRoutes`, `route_type_filter` accepts 0 (no filter)
-or `1..=6` matching the EVPN route type numbers (RFC 7432, RFC 9136, and RFC 9251 Type 6). `peer_filter`
+For `ListBestEvpnRoutes`, `route_type_filter` accepts 0 (no filter)
+or `1..=6` matching the EVPN route type numbers (RFC 7432, RFC 9136, and RFC 9251 Type 6). `source_peer_filter`
 is an optional typed IP-address match (for example, expanded and compressed IPv6 spellings are equivalent); `rd_filter`
 is an optional typed route-distinguisher match using the shared
 [RD input grammar](#route-distinguisher-identity), including raw hexadecimal
@@ -3097,9 +3086,7 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
 `ListBgpLsRibRoutes` is the ADR-0077 controller-facing BGP-LS surface; see
 [bounded pages](#bounded-vpn-labeled-rtc-bgp-ls-and-evpn-best-pages) for its
 views, paging and errors. `rbgp rib bgpls` walks every page and prints one
-JSON array. The deprecated whole-table `ListBgpLsRoutes` remains outside v1
-with its original `afi_safi`, `peer_filter` and `nlri_type_filter` request. It
-preserves BGP-LS routes as opaque RFC 9552 objects: raw Route Distinguisher
+JSON array. It preserves BGP-LS routes as opaque RFC 9552 objects: raw Route Distinguisher
 bytes for BGP-LS VPN, raw NLRI descriptor/payload bytes, and raw BGP-LS
 Attribute (type 29) bytes when present. Negotiated BGP-LS routes can also be
 reflected to eligible peers through the normal route-reflector pipeline and feed
@@ -3138,8 +3125,7 @@ A link token carries its Link NLRI bytes, so it can be larger than other
 family tokens. `rbgp topology nodes` and `rbgp topology links` walk every
 page and keep their JSON arrays. Both methods require `sensitive_read`.
 
-The whole-graph `ListTopologyNodes` and `ListTopologyLinks` remain functional,
-with unchanged signatures and behavior, but are deprecated and outside v1.
+The whole-graph `ListTopologyNodes` and `ListTopologyLinks` have been removed.
 `ListOrrStatus` stays unpaged: configured vantages bound its size.
 
 ### List BLACKHOLE discard status
@@ -3478,7 +3464,7 @@ The peer filter matches both the current and previous best-path peer so
 withdrawals and best-path moves away from a peer remain visible to
 peer-scoped dashboards. `route_type_filter` accepts EVPN route types 1 through 6
 (RFC 7432 / RFC 9136 / RFC 9251), and `rd_filter` uses the same display format as
-`ListEvpnRoutes`. The history ring holds at most 4096 events, is process-local,
+`ListBestEvpnRoutes`. The history ring holds at most 4096 events, is process-local,
 and resets on daemon restart.
 
 Slow live-stream consumers do not block the daemon. If a `WatchEvents`

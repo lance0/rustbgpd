@@ -1011,7 +1011,7 @@ impl RibManager {
             // remaining candidate or be removed from the Loc-RIB (and withdrawn
             // downstream by the distribution step). Without this the entries
             // would strand in `loc_rib.bgpls_routes` until process restart and
-            // surface through `ListBgpLsRoutes` as if still live.
+            // surface through `ListBgpLsRibRoutes` as if still live.
             if !bgpls_affected.is_empty() {
                 manager.recompute_bgpls_keys(&bgpls_affected);
             }

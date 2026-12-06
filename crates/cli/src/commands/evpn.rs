@@ -2881,10 +2881,6 @@ mod tests {
             },
             crate::proto::EvpnRouteEntry::default(),
         ];
-        let response = crate::proto::ListEvpnResponse {
-            routes: routes.into(),
-        };
-        let routes = response.routes;
         let rows = super::routes_to_json(&routes);
         assert_eq!(
             crate::test_support::extended_community_strings(&serde_json::Value::Array(
@@ -2987,7 +2983,6 @@ mod tests {
         assert_eq!(request.source_peer_filter, "fe80:0:0:0:0:0:0:2%eth0");
         assert_eq!(request.route_type_filter, 2);
         assert_eq!(request.page_size, crate::commands::rib::ROUTE_PAGE_SIZE);
-        assert!(server.state.last_list_evpn.lock().await.is_none());
     }
 
     #[tokio::test]
@@ -3032,7 +3027,6 @@ mod tests {
             assert_eq!(request.rd_filter, "65000:100");
             assert_eq!(request.page_size, 25);
             assert_eq!(request.page_token, "previous-page");
-            assert!(server.state.last_list_evpn.lock().await.is_none());
         }
     }
 

@@ -17,7 +17,7 @@
 # timing it happens to produce is meaningless and is not reported.
 #
 # The target list comes from `cargo metadata`, so a bench target is covered the
-# day it lands rather than when someone remembers to register it here. Four
+# day it lands rather than when someone remembers to register it here. Two
 # custom harnesses with separate CI smoke steps are excluded by package/target
 # key; renaming one drops its exclusion and this script then fails loudly
 # instead of skipping it silently.
@@ -79,21 +79,17 @@ done
 #                        50 timed repetitions per cell took 4-18 minutes in an
 #                        unoptimized build, so it runs each cell once.
 #
-# The remaining four are excluded here because CI executes their native smoke
+# The remaining two are excluded here because CI executes their native smoke
 # contracts separately:
 #
 #   snapshot_allocation  needs a `timing|diagnostic` mode plus --commit and
 #                        --output. CI smokes both modes separately through the
 #                        harness's own `--smoke` bound.
-#   vpn_query_*          are one-cell timing/allocation executables. CI runs
-#                        their exact 256-route smoke separately.
 #   selection_deferral_release
 #                        fixed-fleet receipt harness with its own CLI and
 #                        bounded self-test, which CI runs separately.
 EXCLUDED=(
   rustbgpd-mrt/snapshot_allocation
-  rustbgpd-api/vpn_query_timing
-  rustbgpd-api/vpn_query_allocation
   rustbgpd-rib/selection_deferral_release
 )
 

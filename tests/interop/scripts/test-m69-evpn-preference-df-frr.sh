@@ -41,9 +41,7 @@ wait_grpc_ready() {
 }
 
 grpc_list_type4() {
-    grpcurl_call \
-        -d '{"route_type_filter": 4}' \
-        "$GRPC_ADDR" rustbgpd.v1.RibService/ListEvpnRoutes 2>/dev/null
+    list_best_evpn_routes "$GRPC_ADDR" '{"route_type_filter": 4}' 2>/dev/null
 }
 
 type4_route_count() {

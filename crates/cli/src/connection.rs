@@ -1460,9 +1460,7 @@ mod tests {
     // RPC invocation must be reachable only through the bounded
     // constructor: adding a new listing call on a raw generated client,
     // or reverting an inventoried command to one, changes a count and
-    // fails here. Counts cover non-test code only. The whole-table family
-    // RPCs stay in the list so a call that returns is counted; the crate's
-    // `deny(deprecated)` already refuses to compile one.
+    // fails here. Counts cover non-test code only.
     #[test]
     fn listing_surface_inventory_uses_bounded_client() {
         const LISTING_RPCS: &[&str] = &[
@@ -1471,19 +1469,12 @@ mod tests {
             ".list_rtc_rib_routes(",
             ".list_bgp_ls_rib_routes(",
             ".list_best_evpn_routes(",
-            ".list_evpn_routes(",
             ".list_received_evpn_routes(",
             ".list_advertised_evpn_routes(",
             ".explain_evpn_route(",
-            ".list_bgp_ls_routes(",
-            ".list_vpn_routes(",
-            ".list_labeled_routes(",
-            ".list_rtc_routes(",
             ".list_flow_spec_routes(",
             ".list_blackhole_discards(",
             ".list_fib_routes(",
-            ".list_topology_nodes(",
-            ".list_topology_links(",
             ".list_orr_topology_nodes(",
             ".list_orr_topology_links(",
             ".list_orr_status(",

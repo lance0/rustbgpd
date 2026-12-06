@@ -3,7 +3,7 @@
 #
 # Phase 1 scope: control-plane sanity. Validates that:
 #   1. FRR 10.x reaches Established with L2VPN/EVPN capability negotiated.
-#   2. rustbgpd's gRPC ListEvpnRoutes RPC returns a well-formed response.
+#   2. rustbgpd's gRPC ListBestEvpnRoutes RPC returns a well-formed response.
 #   3. Capability negotiation state on the rustbgpd side shows EVPN.
 #   4. Session flaps cleanly on restart (no stale state).
 #
@@ -35,12 +35,8 @@ grpc_list_neighbors() {
 }
 
 grpc_list_evpn() {
-    # Capture stderr so a grpcurl failure can be distinguished from an
-    # empty proto3 response in the test below. Stdout is the JSON body
-    # (possibly empty); stderr is the diagnostic.
-    grpcurl_call \
-        -d '{}' \
-        "$GRPC_ADDR" rustbgpd.v1.RibService/ListEvpnRoutes
+    # Stdout is one {"routes": [...]} document; stderr is the diagnostic.
+    list_best_evpn_routes "$GRPC_ADDR"
 }
 
 # ---------------------------------------------------------------------------
@@ -116,32 +112,18 @@ else
     echo "$neighbors" >&2
 fi
 
-# Test 4: ListEvpnRoutes RPC works (may be empty — FRR won't advertise
-# without configured VNIs/bridges, which Phase 1 doesn't set up).
-# Distinguish "grpcurl exited successfully with empty body" (proto3
-# omits empty repeated fields, valid) from "grpcurl errored" (RPC
-# failure, invalid). Without the rc check, an OK status is reported
-# whenever the body happens to be empty, including on transport errors.
-log "[test 4/4] ListEvpnRoutes RPC returns a well-formed response"
+# Test 4: ListBestEvpnRoutes works (may be empty — FRR won't advertise
+# without configured VNIs/bridges, which Phase 1 doesn't set up). The
+# helper fails on any RPC error, so an empty table cannot hide one.
+log "[test 4/4] ListBestEvpnRoutes returns a well-formed response"
 evpn_err=$(mktemp)
-evpn_routes=$(grpc_list_evpn 2>"$evpn_err")
-evpn_rc=$?
-if [ "$evpn_rc" -ne 0 ]; then
-    fail "ListEvpnRoutes RPC failed (exit ${evpn_rc})"
-    cat "$evpn_err" >&2
-elif echo "$evpn_routes" | grep -q 'routes'; then
-    ok "ListEvpnRoutes returned a valid response"
+if evpn_routes=$(grpc_list_evpn 2>"$evpn_err") \
+    && echo "$evpn_routes" | jq -e '.routes | type == "array"' >/dev/null; then
+    ok "ListBestEvpnRoutes returned a valid response"
 else
-    # Empty proto3 body — grpcurl renders this as either a literal
-    # empty string or `{}` depending on version. Both mean "RPC
-    # succeeded, repeated `routes` field elided per proto3 default."
-    trimmed=$(echo "$evpn_routes" | tr -d '[:space:]')
-    if [ -z "$trimmed" ] || [ "$trimmed" = "{}" ]; then
-        ok "ListEvpnRoutes returned (empty response body, RPC succeeded)"
-    else
-        fail "ListEvpnRoutes returned unexpected output"
-        echo "$evpn_routes" >&2
-    fi
+    fail "ListBestEvpnRoutes failed or returned unexpected output"
+    cat "$evpn_err" >&2
+    echo "${evpn_routes:-}" >&2
 fi
 rm -f "$evpn_err"
 

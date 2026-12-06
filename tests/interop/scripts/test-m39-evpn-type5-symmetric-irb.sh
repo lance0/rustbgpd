@@ -82,9 +82,7 @@ PE1_ROUTER_MAC="02:00:00:00:01:01"
 # ---------------------------------------------------------------------------
 
 grpc_list_evpn() {
-    grpcurl_call \
-        -d '{}' \
-        "$GRPC_ADDR" rustbgpd.v1.RibService/ListEvpnRoutes 2>/dev/null
+    list_best_evpn_routes "$GRPC_ADDR" 2>/dev/null
 }
 
 # Poll FRR's L2VPN/EVPN RIB for a Type 5 entry containing the
@@ -104,7 +102,7 @@ wait_frr_sees_type5() {
     return 1
 }
 
-# Poll rustbgpd's ListEvpnRoutes for a Type 5 entry for the given
+# Poll rustbgpd's ListBestEvpnRoutes for a Type 5 entry for the given
 # prefix. Returns 0 on success.
 wait_rustbgpd_sees_type5() {
     local prefix=$1
@@ -231,7 +229,7 @@ fi
 # Test 3: rustbgpd receives FRR's Type 5 origination.
 log "[test 3] rustbgpd sees PE2's Type 5 for $PE2_ORIGINATED_PREFIX"
 if wait_rustbgpd_sees_type5 "$PE2_ORIGINATED_PREFIX" 90; then
-    ok "rustbgpd's ListEvpnRoutes contains Type 5 from PE2"
+    ok "rustbgpd's ListBestEvpnRoutes contains Type 5 from PE2"
 else
     fail "rustbgpd never received PE2's Type 5 within 90s"
     grpc_list_evpn | jq -c '.routes[]? | select(.routeType == 5)' >&2 || true

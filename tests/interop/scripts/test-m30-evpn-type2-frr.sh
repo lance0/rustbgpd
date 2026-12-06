@@ -10,7 +10,7 @@
 #   4. The reflected Type 2 UPDATE at VTEP-B carries ORIGINATOR_ID ==
 #      VTEP-A's router-id and CLUSTER_LIST containing the RR's
 #      cluster-id (RFC 4456 reflection semantics).
-#   5. rustbgpd's gRPC ListEvpnRoutes surfaces the Type 2 route with
+#   5. rustbgpd's gRPC ListBestEvpnRoutes surfaces the Type 2 route with
 #      next_hop = VTEP-A, route_type = 2, VNI encoded in the label.
 #   6. Withdrawing the FDB entry on VTEP-A propagates through the RR:
 #      VTEP-B's 'show evpn mac vni 100' drops the MAC within a few
@@ -48,9 +48,7 @@ grpc_list_neighbors() {
 }
 
 grpc_list_evpn() {
-    grpcurl_call \
-        -d '{}' \
-        "$GRPC_ADDR" rustbgpd.v1.RibService/ListEvpnRoutes 2>/dev/null
+    list_best_evpn_routes "$GRPC_ADDR" 2>/dev/null
 }
 
 # ---------------------------------------------------------------------------
@@ -177,14 +175,14 @@ else
     fail "VTEP-B's MAC/IP route detail doesn't contain $TEST_MAC"
 fi
 
-# Test 6: rustbgpd's gRPC ListEvpnRoutes surfaces the Type 2 route
-log "[test] rustbgpd ListEvpnRoutes shows the Type 2 route"
+# Test 6: rustbgpd's gRPC ListBestEvpnRoutes surfaces the Type 2 route
+log "[test] rustbgpd ListBestEvpnRoutes shows the Type 2 route"
 evpn_json=$(grpc_list_evpn)
 if echo "$evpn_json" | grep -q "\"routeType\": 2"; then
     if echo "$evpn_json" | grep -q "\"$TEST_MAC\""; then
-        ok "ListEvpnRoutes includes the injected MAC as a Type 2 route"
+        ok "ListBestEvpnRoutes includes the injected MAC as a Type 2 route"
     else
-        fail "ListEvpnRoutes has a Type 2 route but wrong MAC"
+        fail "ListBestEvpnRoutes has a Type 2 route but wrong MAC"
         echo "$evpn_json" | head -40 >&2
     fi
     # Strict JSON match: scope to the entry containing the test MAC and
@@ -219,7 +217,7 @@ if echo "$evpn_json" | grep -q "\"routeType\": 2"; then
         fi
     fi
 else
-    fail "ListEvpnRoutes has no Type 2 route"
+    fail "ListBestEvpnRoutes has no Type 2 route"
     echo "$evpn_json" | head -40 >&2
 fi
 

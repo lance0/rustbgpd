@@ -7,12 +7,12 @@
 #      and rustbgpd RR.
 #   2. FRR originates the tenant prefix (192.0.2.1/32 in vrf1) as a
 #      Type 5 EVPN NLRI with RD 65000:100.
-#   3. rustbgpd's gRPC ListEvpnRoutes surfaces the Type 5 route with
+#   3. rustbgpd's gRPC ListBestEvpnRoutes surfaces the Type 5 route with
 #      the expected prefix, RD, next-hop, label/VNI, and tunnel_type.
 #   4. The Route Target extended community (65000:100) is preserved on
 #      the RR side, plus the BGP Encapsulation community (VXLAN, 8).
 #   5. Withdrawing the tenant prefix on FRR (ip addr del) propagates
-#      to the RR — ListEvpnRoutes drops the entry within a few seconds.
+#      to the RR — ListBestEvpnRoutes drops the entry within a few seconds.
 #
 # Prerequisites:
 #   - containerlab deploy -t tests/interop/m30b-evpn-type5-frr.clab.yml
@@ -46,9 +46,7 @@ EXPECTED_RT_U64="842122827661412"
 # ---------------------------------------------------------------------------
 
 grpc_list_evpn() {
-    grpcurl_call \
-        -d '{}' \
-        "$GRPC_ADDR" rustbgpd.v1.RibService/ListEvpnRoutes 2>/dev/null
+    list_best_evpn_routes "$GRPC_ADDR" 2>/dev/null
 }
 
 # Poll FRR's L2VPN/EVPN RIB for a Type 5 entry containing $TENANT_HOST.
@@ -67,7 +65,7 @@ wait_frr_type5_originated() {
     return 1
 }
 
-# Poll rustbgpd's ListEvpnRoutes until a Type 5 entry for $TENANT_PREFIX
+# Poll rustbgpd's ListBestEvpnRoutes until a Type 5 entry for $TENANT_PREFIX
 # is present. Returns 0 on success, 1 on timeout.
 wait_rustbgpd_type5_present() {
     local timeout=${1:-30}
@@ -84,7 +82,7 @@ wait_rustbgpd_type5_present() {
     return 1
 }
 
-# Poll rustbgpd's ListEvpnRoutes until a Type 5 entry for $TENANT_PREFIX
+# Poll rustbgpd's ListBestEvpnRoutes until a Type 5 entry for $TENANT_PREFIX
 # is absent. Returns 0 on success, 1 on timeout.
 wait_rustbgpd_type5_withdrawn() {
     local timeout=${1:-30}
@@ -128,7 +126,7 @@ else
 fi
 
 # Test 3: rustbgpd surfaces the Type 5 with expected fields
-log "[test] rustbgpd ListEvpnRoutes shows the Type 5 with expected fields"
+log "[test] rustbgpd ListBestEvpnRoutes shows the Type 5 with expected fields"
 # The route reaches the RR a couple of seconds after FRR originates it, so
 # wait for it rather than sampling once. A genuine timeout leaves the entry
 # absent and falls through to the failure below.

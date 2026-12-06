@@ -85,14 +85,32 @@ async fn selected(tx: &mpsc::Sender<RibUpdate>, safi: Safi, source: PeerId) -> (
             };
             (row.peer_router_id, row.is_stale)
         }};
+        (page $query:ident) => {{
+            let (reply, result) = oneshot::channel();
+            tx.send(RibUpdate::$query {
+                scope: rustbgpd_rib::RouteQueryScope::Best,
+                filter: Some(Box::new(move |route| route.peer == source)),
+                after: None,
+                expected_version: None,
+                page_size: 2,
+                reply,
+            })
+            .await
+            .unwrap();
+            let rows = result.await.unwrap().unwrap().routes;
+            let [row] = rows.as_slice() else {
+                panic!("{safi:?}: expected one selected row, got {}", rows.len());
+            };
+            (row.peer_router_id, row.is_stale)
+        }};
     }
     match safi {
         Safi::FlowSpec => row!(QueryFlowSpecRoutes),
         Safi::Evpn => row!(QueryEvpnRoutes),
-        Safi::MplsVpn => row!(QueryVpnRoutes),
-        Safi::LabeledUnicast => row!(QueryLabeledRoutes),
-        Safi::BgpLs | Safi::BgpLsVpn => row!(QueryBgpLsRoutes),
-        Safi::RtConstrain => row!(QueryRtcRoutes),
+        Safi::MplsVpn => row!(page QueryVpnRoutesPage),
+        Safi::LabeledUnicast => row!(page QueryLabeledRoutesPage),
+        Safi::BgpLs | Safi::BgpLsVpn => row!(page QueryBgpLsRoutesPage),
+        Safi::RtConstrain => row!(page QueryRtcRoutesPage),
         _ => panic!("unsupported fixture family {safi:?}"),
     }
 }

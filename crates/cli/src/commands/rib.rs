@@ -3138,9 +3138,6 @@ mod tests {
                 rtc.encode_to_vec()
             );
         }
-        assert!(server.state.last_list_vpn.lock().await.is_none());
-        assert!(server.state.last_list_labeled.lock().await.is_none());
-        assert!(server.state.last_list_rtc.lock().await.is_none());
     }
 
     fn json_lines_records(bytes: &[u8]) -> Vec<serde_json::Value> {
@@ -4012,7 +4009,6 @@ mod tests {
         assert_eq!(req.source_peer_filter, "fe80::1%eth0");
         assert_eq!(req.nlri_type_filter, 1);
         assert_eq!(req.page_size, ROUTE_PAGE_SIZE);
-        assert!(server.state.last_list_bgpls.lock().await.is_none());
     }
 
     #[tokio::test]
@@ -4047,7 +4043,6 @@ mod tests {
             }
             .encode_to_vec()
         );
-        assert!(server.state.last_list_labeled.lock().await.is_none());
     }
 
     #[test]
@@ -4101,7 +4096,6 @@ mod tests {
             }
             .encode_to_vec()
         );
-        assert!(server.state.last_list_vpn.lock().await.is_none());
     }
 
     #[tokio::test]
@@ -4130,7 +4124,6 @@ mod tests {
             }
             .encode_to_vec()
         );
-        assert!(server.state.last_list_rtc.lock().await.is_none());
 
         // Row rendering: the default row shows `default` and the locally
         // originated entry (peer 0.0.0.0) renders FROM-PEER as `local`.
@@ -4605,11 +4598,8 @@ mod tests {
         for key in ["path_id", "stale", "llgr_stale"] {
             expected.as_object_mut().unwrap().remove(key);
         }
-        let response = crate::proto::ListBgpLsResponse {
-            routes: vec![route],
-        };
         assert_eq!(
-            serde_json::to_value(JsonBgpLsRoutes(&response.routes)).unwrap(),
+            serde_json::to_value(JsonBgpLsRoutes(&[route])).unwrap(),
             serde_json::json!([expected])
         );
         assert_eq!(
@@ -4663,11 +4653,8 @@ mod tests {
         for key in ["prefix_sid", "path_id", "stale", "llgr_stale"] {
             expected.as_object_mut().unwrap().remove(key);
         }
-        let response = crate::proto::ListVpnRoutesResponse {
-            routes: vec![route],
-        };
         assert_eq!(
-            serde_json::to_value(JsonVpnRoutes(&response.routes)).unwrap(),
+            serde_json::to_value(JsonVpnRoutes(&[route])).unwrap(),
             serde_json::json!([expected])
         );
         assert_eq!(
@@ -4707,11 +4694,8 @@ mod tests {
         for key in ["path_id", "stale", "llgr_stale"] {
             expected.as_object_mut().unwrap().remove(key);
         }
-        let response = crate::proto::ListLabeledRoutesResponse {
-            routes: vec![route],
-        };
         assert_eq!(
-            serde_json::to_value(JsonLabeledRoutes(&response.routes)).unwrap(),
+            serde_json::to_value(JsonLabeledRoutes(&[route])).unwrap(),
             serde_json::json!([expected])
         );
         assert_eq!(
@@ -4752,11 +4736,8 @@ mod tests {
         for key in ["path_id", "stale", "llgr_stale"] {
             expected.as_object_mut().unwrap().remove(key);
         }
-        let response = crate::proto::ListRtcRoutesResponse {
-            routes: vec![route],
-        };
         assert_eq!(
-            serde_json::to_value(JsonRtcRoutes(&response.routes)).unwrap(),
+            serde_json::to_value(JsonRtcRoutes(&[route])).unwrap(),
             serde_json::json!([expected])
         );
         assert_eq!(

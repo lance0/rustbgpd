@@ -77,7 +77,6 @@ async fn evpn_explain_stops_at_response_deadline() {
     .await;
     assert_read_timeout(&output, "ExplainEvpnRoute");
     assert!(server.state.last_explain_evpn.lock().await.is_some());
-    assert!(server.state.last_list_evpn.lock().await.is_none());
 }
 
 #[tokio::test]

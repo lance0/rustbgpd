@@ -5,8 +5,8 @@
 //! next-hop cost resolution. The manager holds a cached [`OrrState`]
 //! (rebuilt by `RibManager::recompute_orr` at every BGP-LS mutation
 //! seam once any `orr_vantage` is configured) and falls back to an
-//! on-demand topology build for the read-only API
-//! (`RibUpdate::QueryOrrTopology`) when none is.
+//! on-demand topology build for the bounded topology pages
+//! (`RibUpdate::QueryOrrTopologyNodesPage` and `…LinksPage`) when none is.
 //!
 //! Design points (ADR-0095):
 //! - Node identity is the canonical descriptor-byte
@@ -1203,7 +1203,8 @@ impl OrrTopology {
         retire_prefix_map(prefix_v6, checkpoint);
     }
 
-    /// Serializable snapshot for the read-only topology API.
+    /// Whole-topology snapshot, the oracle for the graph tests.
+    #[cfg(test)]
     #[must_use]
     pub fn snapshot(&self) -> OrrTopologySnapshot {
         let nodes = self.render_nodes(&self.node_keys);
@@ -1305,7 +1306,8 @@ impl SpfResult {
     }
 }
 
-/// Serializable topology snapshot for the whole-graph `ListTopologyNodes`/`ListTopologyLinks`.
+/// Whole-topology snapshot, the oracle for the graph tests.
+#[cfg(test)]
 #[derive(Debug, Clone, Default)]
 pub struct OrrTopologySnapshot {
     /// Interned nodes in index order.
@@ -1351,6 +1353,7 @@ pub struct OrrLinkSnapshot {
 }
 
 /// One Prefix NLRI reachability entry, display-ready.
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct OrrPrefixSnapshot {
     /// Advertised prefix in CIDR form.

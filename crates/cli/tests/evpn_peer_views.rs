@@ -100,7 +100,6 @@ async fn peer_evpn_output_and_rpc_errors() {
         assert!(output.stdout.is_empty());
         assert!(String::from_utf8(output.stderr).unwrap().contains(prefix));
     }
-    assert!(server.state.last_list_evpn.lock().await.is_none());
 }
 
 #[test]

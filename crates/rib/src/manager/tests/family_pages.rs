@@ -723,7 +723,7 @@ fn bgpls_page(
     rx.try_recv().unwrap()
 }
 
-fn bgpls_query_key(route: &BgpLsRibRoute) -> crate::update::BgpLsRouteQueryKey {
+pub(super) fn bgpls_query_key(route: &BgpLsRibRoute) -> crate::update::BgpLsRouteQueryKey {
     (
         route.family,
         route.nlri.nlri_type.as_u16(),

@@ -14,7 +14,7 @@
 #      VTEP-C (originated by FRR once the bond ES is bound to the EVI).
 #   4. RFC 4456 attributes (ORIGINATOR_ID, CLUSTER_LIST) are set
 #      correctly on each reflected ES route.
-#   5. rustbgpd's gRPC ListEvpnRoutes surfaces both Type 4 routes.
+#   5. rustbgpd's gRPC ListBestEvpnRoutes surfaces both Type 4 routes.
 #   6. VTEP-B's `show evpn es` lists both VTEPs for the shared ESI.
 #
 # Prerequisites:
@@ -38,9 +38,7 @@ RR_CLUSTER_ID="10.0.0.100"
 ES_SYS_MAC="aa:bb:cc:dd:ee:ff"
 
 grpc_list_evpn() {
-    grpcurl_call \
-        -d '{}' \
-        "$GRPC_ADDR" rustbgpd.v1.RibService/ListEvpnRoutes 2>/dev/null
+    list_best_evpn_routes "$GRPC_ADDR" 2>/dev/null
 }
 
 # ---------------------------------------------------------------------------
@@ -121,18 +119,18 @@ fi
 
 # Test: rustbgpd's gRPC shows Type 4 ES routes (gated) plus Type 1
 # EAD count (advisory — see EAD note above).
-log "[test] rustbgpd ListEvpnRoutes shows Type 4 ES routes"
+log "[test] rustbgpd ListBestEvpnRoutes shows Type 4 ES routes"
 evpn_json=$(grpc_list_evpn)
 type1_count=$(echo "$evpn_json" | grep -c "\"routeType\": 1" || true)
 type4_count=$(echo "$evpn_json" | grep -c "\"routeType\": 4" || true)
 if [ "$type4_count" -ge 2 ]; then
-    ok "ListEvpnRoutes has $type4_count Type 4 ES routes (one per sharing VTEP)"
+    ok "ListBestEvpnRoutes has $type4_count Type 4 ES routes (one per sharing VTEP)"
 else
     fail "Expected >= 2 Type 4 ES routes; got $type4_count"
     echo "$evpn_json" | head -40 >&2
 fi
 if [ "$type1_count" -ge 2 ]; then
-    ok "ListEvpnRoutes has $type1_count Type 1 EAD routes"
+    ok "ListBestEvpnRoutes has $type1_count Type 1 EAD routes"
 else
     fail "Expected >= 2 Type 1 EAD routes; got $type1_count"
     echo "$evpn_json" | head -40 >&2

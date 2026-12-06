@@ -49,12 +49,10 @@ fi
 # ---------------------------------------------------------------------------
 
 grpc_list_evpn() {
-    grpcurl_call \
-        -d '{}' \
-        "$GRPC_ADDR" rustbgpd.v1.RibService/ListEvpnRoutes 2>/dev/null || true
+    list_best_evpn_routes "$GRPC_ADDR" 2>/dev/null || true
 }
 
-# True if the ListEvpnRoutes JSON in $1 contains a route of EVPN type $2.
+# True if the ListBestEvpnRoutes JSON in $1 contains a route of EVPN type $2.
 # Parses with jq (any `routeType` field anywhere in the document) so the
 # check is robust to grpcurl formatting and the response wrapper shape.
 evpn_has_route_type() {
@@ -127,18 +125,18 @@ else
 fi
 
 # Test 3: rustbgpd's own RIB holds the locally-originated Type 3 + Type 4.
-log "[test] rustbgpd ListEvpnRoutes shows the tenant's Type 3 + Type 4"
+log "[test] rustbgpd ListBestEvpnRoutes shows the tenant's Type 3 + Type 4"
 evpn_json=$(grpc_list_evpn)
 if evpn_has_route_type "$evpn_json" 3; then
-    ok "ListEvpnRoutes includes the L2VNI Type 3 (IMET)"
+    ok "ListBestEvpnRoutes includes the L2VNI Type 3 (IMET)"
 else
-    fail "ListEvpnRoutes missing the L2VNI Type 3 (IMET)"
+    fail "ListBestEvpnRoutes missing the L2VNI Type 3 (IMET)"
     echo "$evpn_json" | head -60 >&2
 fi
 if evpn_has_route_type "$evpn_json" 4; then
-    ok "ListEvpnRoutes includes the Ethernet Segment Type 4"
+    ok "ListBestEvpnRoutes includes the Ethernet Segment Type 4"
 else
-    fail "ListEvpnRoutes missing the Ethernet Segment Type 4"
+    fail "ListBestEvpnRoutes missing the Ethernet Segment Type 4"
     echo "$evpn_json" | head -60 >&2
 fi
 
@@ -179,13 +177,13 @@ else
 fi
 
 # Test 6: rustbgpd's RIB no longer holds the tenant's Type 3 / Type 4.
-log "[test] rustbgpd ListEvpnRoutes drained the tenant routes"
+log "[test] rustbgpd ListBestEvpnRoutes drained the tenant routes"
 evpn_json=$(grpc_list_evpn)
 if evpn_has_route_type "$evpn_json" 3 || evpn_has_route_type "$evpn_json" 4; then
-    fail "ListEvpnRoutes still shows tenant Type 3/4 after teardown"
+    fail "ListBestEvpnRoutes still shows tenant Type 3/4 after teardown"
     echo "$evpn_json" | head -60 >&2
 else
-    ok "ListEvpnRoutes no longer shows the tenant's Type 3 / Type 4"
+    ok "ListBestEvpnRoutes no longer shows the tenant's Type 3 / Type 4"
 fi
 
 print_summary

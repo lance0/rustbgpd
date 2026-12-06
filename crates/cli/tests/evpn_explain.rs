@@ -159,7 +159,6 @@ async fn exact_selectors_forward_typed_keys_without_fallback() {
             .unwrap()
             .contains("not supported by this daemon")
     );
-    assert!(server.state.last_list_evpn.lock().await.is_none());
     assert!(server.state.last_explain_best_path.lock().await.is_none());
     assert!(server.state.last_explain_advertised.lock().await.is_none());
 }
@@ -485,7 +484,6 @@ async fn argument_pair_fails_when_older_daemon_ignores_request_field() {
             .srv6_argument_companion
             .is_some()
     );
-    assert!(server.state.last_list_evpn.lock().await.is_none());
 }
 
 #[test]

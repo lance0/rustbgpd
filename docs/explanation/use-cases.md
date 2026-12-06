@@ -690,8 +690,8 @@ capacity for thousands of VTEPs. See the
   routes flow through the same reflection pipeline as iBGP-learned
   ones. CLI: `rbgp evpn add-mac-ip / add-imet / add-ip-prefix /
   delete-mac-ip / delete-imet / delete-ip-prefix`.
-- **gRPC observability** — `ListEvpnRoutes(route_type, peer, rd)` for
-  filtered EVPN RIB queries; Prometheus metrics per peer include
+- **gRPC observability** — bounded `ListBestEvpnRoutes` pages filtered by
+  route type, source peer, RD, MAC, ESI or VNI; Prometheus metrics per peer include
   `bgp_rib_adj_out_prefixes{family="l2vpn_evpn"}`. Max-prefix accounting counts
   EVPN keys alongside unicast prefixes.
 - **RT-based policy** — existing `match_community` against Route Target

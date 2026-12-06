@@ -167,10 +167,6 @@ async fn family_pages_preserve_output_and_source_identity_and_send_filters() {
     assert_eq!(request.rd_filter, "0x00020000fde80064");
     assert_eq!(request.page_size, 1);
     assert_eq!(request.page_token, "before");
-    assert!(
-        server.state.last_list_vpn.lock().await.is_none(),
-        "paged query must not call legacy whole-table RPC"
-    );
 
     let output = run(
         &server.addr,
@@ -208,7 +204,6 @@ async fn family_pages_preserve_output_and_source_identity_and_send_filters() {
     assert!(!request.longer_prefixes);
     assert_eq!(request.page_size, 100);
     assert_eq!(request.view, proto::FamilyRouteView::Received as i32);
-    assert!(server.state.last_list_labeled.lock().await.is_none());
 
     let output = run(
         &server.addr,
@@ -282,7 +277,6 @@ async fn family_pages_preserve_output_and_source_identity_and_send_filters() {
     assert_eq!(request.mac_filter, "00:11:22:33:44:55");
     assert_eq!(request.esi_filter, "00:01:02:03:04:05:06:07:08:09");
     assert_eq!(request.page_size, 100);
-    assert!(server.state.last_list_evpn.lock().await.is_none());
 
     let output = run(
         &server.addr,
@@ -440,9 +434,6 @@ async fn family_best_pages_send_source_filters_and_typed_exact_or_longer_prefixe
     assert!(request.neighbor_address.is_empty());
     assert_eq!(request.source_peer_filter, "192.0.2.1");
     assert_eq!(request.afi_safi, proto::AddressFamily::Unspecified as i32);
-    assert!(server.state.last_list_vpn.lock().await.is_none());
-    assert!(server.state.last_list_labeled.lock().await.is_none());
-    assert!(server.state.last_list_rtc.lock().await.is_none());
 }
 
 // Plain listings (`rib vpn|labeled|rtc`, `evpn`) and `evpn diagnose` over the
@@ -679,7 +670,6 @@ async fn plain_vpn_listing_walks_every_page_with_its_filters() {
             ..Default::default()
         }
     );
-    assert!(server.state.last_list_vpn.lock().await.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -707,7 +697,6 @@ async fn plain_labeled_listing_walks_every_page_with_its_filters() {
             ..Default::default()
         }
     );
-    assert!(server.state.last_list_labeled.lock().await.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -734,7 +723,6 @@ async fn plain_rtc_listing_walks_every_page_with_its_filters() {
             ..Default::default()
         }
     );
-    assert!(server.state.last_list_rtc.lock().await.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -768,7 +756,6 @@ async fn plain_evpn_listing_walks_every_page_with_its_filters() {
             ..Default::default()
         }
     );
-    assert!(server.state.last_list_evpn.lock().await.is_none());
 }
 
 /// `evpn diagnose` asks for one smallest page per route type and follows no
@@ -786,7 +773,6 @@ async fn evpn_diagnose_reads_each_count_from_one_smallest_page() {
         *server.state.evpn_page_requests.lock().await,
         [type_count(2), type_count(3)]
     );
-    assert!(server.state.last_list_evpn.lock().await.is_none());
 }
 
 /// A table that changes between two pages fails the listing with the
@@ -938,7 +924,6 @@ async fn evpn_peer_pages_forward_raw_rd_and_mac_esi_vni_without_changing_json() 
         assert_eq!(request.vni_filter, Some(100));
         assert_eq!(request.page_size, 1);
         assert_eq!(request.page_token, "previous");
-        assert!(server.state.last_list_evpn.lock().await.is_none());
         assert!(server.state.last_list_evpn_page.lock().await.is_none());
     }
 }
@@ -970,10 +955,6 @@ async fn family_page_rpc_errors_do_not_fall_back_to_best_or_print_rows() {
             );
             assert!(!output.stderr.is_empty());
         }
-        assert!(server.state.last_list_vpn.lock().await.is_none());
-        assert!(server.state.last_list_labeled.lock().await.is_none());
-        assert!(server.state.last_list_rtc.lock().await.is_none());
-        assert!(server.state.last_list_evpn.lock().await.is_none());
     }
 }
 

@@ -2018,7 +2018,7 @@ the peer via MP-BGP capabilities. Supported values:
 - `"ipv4_flowspec"` — IPv4 FlowSpec (AFI 1, SAFI 133, RFC 8955)
 - `"ipv6_flowspec"` — IPv6 FlowSpec (AFI 2, SAFI 133, RFC 8956)
 - `"linkstate"` — BGP-LS (AFI 16388, SAFI 71, RFC 9552). Learned BGP-LS
-  routes are stored in the RIB, exposed through `RibService.ListBgpLsRoutes` /
+  routes are stored in the RIB, exposed through `RibService.ListBgpLsRibRoutes` /
   `rbgp rib bgpls`, reflected to eligible negotiated peers, and can feed RFC
   9107 ORR topology. rustbgpd does not originate local BGP-LS objects or
   negotiate BGP-LS Add-Path. GR / LLGR stale preservation for BGP-LS and
@@ -5736,7 +5736,7 @@ duplicate_mac_detection = { action = "suppress_local", window_seconds = 180, thr
 ```
 
 This first action slice is intentionally local-origin scoped. The EVPN
-Loc-RIB, route-reflector behavior, `ListEvpnRoutes`, and receive-side
+Loc-RIB, route-reflector behavior, `ListBestEvpnRoutes`, and receive-side
 dataplane projection remain visible/unchanged; full remote-route
 processing suppression and dataplane loop-protection are tracked as
 follow-up work.

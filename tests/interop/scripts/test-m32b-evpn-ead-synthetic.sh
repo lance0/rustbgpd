@@ -15,7 +15,7 @@
 # Assertions:
 #   1. tester + monitor reach Established on L2VPN/EVPN.
 #   2. Monitor reaches `expect` Type 1 EAD-per-EVI keys within timeout.
-#   3. rustbgpd ListEvpnRoutes reports `expect` Type 1 routes.
+#   3. rustbgpd ListBestEvpnRoutes reports `expect` Type 1 routes.
 #   4. RR gRPC stays healthy throughout.
 #
 # Prerequisites:
@@ -38,10 +38,7 @@ CONVERGE_TIMEOUT=60
 TESTER_LINGER=120
 
 grpc_list_evpn() {
-    grpcurl_call \
-        -max-msg-sz 16777216 \
-        -d '{}' \
-        "$GRPC_ADDR" rustbgpd.v1.RibService/ListEvpnRoutes 2>/dev/null || true
+    list_best_evpn_routes "$GRPC_ADDR" 2>/dev/null || true
 }
 
 # ---------------------------------------------------------------------------
@@ -124,13 +121,13 @@ else
     fail "expected ${EAD_COUNT} Type 1 EAD-per-EVI keys; got ${final_count}"
 fi
 
-log "[check] rustbgpd ListEvpnRoutes shows the EAD-per-EVI routes"
+log "[check] rustbgpd ListBestEvpnRoutes shows the EAD-per-EVI routes"
 evpn_json=$(grpc_list_evpn)
 type1_count=$(echo "$evpn_json" | grep -c '"routeType": 1' || true)
 if [ "$type1_count" -ge "$EAD_COUNT" ]; then
-    ok "ListEvpnRoutes returned ${type1_count} Type 1 routes (>= monitor's ${EAD_COUNT})"
+    ok "ListBestEvpnRoutes returned ${type1_count} Type 1 routes (>= monitor's ${EAD_COUNT})"
 else
-    fail "ListEvpnRoutes returned only ${type1_count} Type 1 routes (< ${EAD_COUNT})"
+    fail "ListBestEvpnRoutes returned only ${type1_count} Type 1 routes (< ${EAD_COUNT})"
 fi
 
 log "[check] tester peer stayed Established"

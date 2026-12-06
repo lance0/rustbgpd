@@ -2417,7 +2417,7 @@ or finite.
   third observing VTEP. Gated assertions cover that both ESI-sharing
   peers' Type 1 EAD + Type 4 ES routes reach the observer with
   correct `ORIGINATOR_ID` + `CLUSTER_LIST` and that gRPC
-  `ListEvpnRoutes` surfaces both Route Type 1 and Route Type 4
+  `ListBestEvpnRoutes` surfaces both Route Type 1 and Route Type 4
   entries. DF election itself runs on the VTEPs; the RR is
   path-transparent.
 - See ADR-0050.

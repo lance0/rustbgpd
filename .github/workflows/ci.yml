@@ -351,8 +351,6 @@ jobs:
       - run: cargo check --locked -p rustbgpd-transport --features bench-internals --benches
       # The ignored shared-stream retention probe is compiled only by its own feature.
       - run: cargo check --locked -p rustbgpd-transport --features retention-probe --tests
-      # API owns the feature-gated VPN query benches.
-      - run: cargo check --locked -p rustbgpd-api --features bench-internals --benches
       # Same class of gap for the root crate: `bench-internals` exposes
       # `pub mod config` (and its EVPN reload-diff dependencies) in the
       # lib, a surface the default `--all-targets` clippy never compiles.
@@ -636,9 +634,6 @@ jobs:
           bash -n bench/tests/test-route-server-1000-receipt.sh
           bash -n bench/tests/test-scale-host-quiet.sh
           bash -n bench/tests/test-cgroup-memory-stat.sh
-          bash -n bench/tests/test-vpn-query-receipt.sh
-          bash -n bench/tests/test-vpn-query-campaign.sh
-          bash -n bench/run-vpn-query-campaign.sh
           for f in bench/netns-calibration/run-vm.sh \
             bench/netns-calibration/guest-smoke.sh \
             bench/tests/test-netns-calibration-vm.sh; do
@@ -662,17 +657,12 @@ jobs:
             bench/scale/compare-rrharness.sh \
             bench/scale/compare-cold-join-churn.sh \
             bench/tests/test-cold-join-churn-verdict.sh
-          shellcheck bench/tests/test-vpn-query-receipt.sh
-          shellcheck bench/tests/test-vpn-query-campaign.sh \
-            bench/run-vpn-query-campaign.sh
           shellcheck -x bench/netns-calibration/run-vm.sh \
             bench/netns-calibration/guest-smoke.sh \
             bench/tests/test-netns-calibration-vm.sh
           bash bench/tests/test-route-server-1000-receipt.sh
           bash bench/tests/test-scale-host-quiet.sh
           bash bench/tests/test-cgroup-memory-stat.sh
-          bash bench/tests/test-vpn-query-receipt.sh
-          bash bench/tests/test-vpn-query-campaign.sh
           bash bench/tests/test-compare-criterion-harness.sh
           bash bench/tests/test-rib-memory-comparator.sh
           bash bench/tests/test-route-paging-driver.sh

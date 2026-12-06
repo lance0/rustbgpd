@@ -19,7 +19,7 @@
 #      withdrawals — i.e., churn was actually exercised, not just
 #      announced (gates against a regression that drops withdrawals
 #      and lets the live set ride at 50k forever).
-#   5. rustbgpd ListEvpnRoutes reports >= 50,000 Type 2 routes (RR's
+#   5. rustbgpd ListBestEvpnRoutes total_count reports >= 50,000 Type 2 routes (RR's
 #      own view matches what the monitor received).
 #   6. The two TESTER peers stay Established throughout (the monitor's
 #      session is observation-only; we do not gate on its liveness).
@@ -57,12 +57,12 @@ CONVERGE_TIMEOUT=120
 # torn-down one where all routes have been withdrawn due to peer-down.
 TESTER_LINGER=240
 
-grpc_list_evpn() {
-    # 50k EVPN routes blow past grpcurl's default 4 MiB message size.
-    grpcurl_call \
-        -max-msg-sz 134217728 \
-        -d '{}' \
-        "$GRPC_ADDR" rustbgpd.v1.RibService/ListEvpnRoutes 2>/dev/null || true
+# Loc-RIB Type 2 count from one page's total_count; no route rows needed.
+# proto3 JSON renders uint64 as a string and omits it when zero.
+grpc_type2_count() {
+    grpcurl_call -d '{"route_type_filter": 2, "page_size": 1}' \
+        "$GRPC_ADDR" rustbgpd.v1.RibService/ListBestEvpnRoutes 2>/dev/null \
+        | jq -r '.totalCount // "0" | tonumber' || echo 0
 }
 
 # ---------------------------------------------------------------------------
@@ -219,15 +219,14 @@ else
     log "monitor observed ${total_withdrawals:-0} withdrawals (no churn — gate skipped)"
 fi
 
-log "[check] rustbgpd ListEvpnRoutes matches the monitor's view"
-evpn_json=$(grpc_list_evpn)
-type2_count=$(echo "$evpn_json" | grep -c '"routeType": 2' || true)
+log "[check] rustbgpd ListBestEvpnRoutes total_count matches the monitor's view"
+type2_count=$(grpc_type2_count)
 # RR should hold at least the full monitor-visible set. It may briefly
 # exceed it during churn windows, but must not fall below.
 if [ "$type2_count" -ge "$TOTAL_COUNT" ]; then
-    ok "ListEvpnRoutes returned ${type2_count} Type 2 routes (>= monitor's ${TOTAL_COUNT})"
+    ok "ListBestEvpnRoutes counted ${type2_count} Type 2 routes (>= monitor's ${TOTAL_COUNT})"
 else
-    fail "ListEvpnRoutes returned only ${type2_count} Type 2 routes (< monitor's ${TOTAL_COUNT})"
+    fail "ListBestEvpnRoutes counted only ${type2_count} Type 2 routes (< monitor's ${TOTAL_COUNT})"
 fi
 
 log "[check] tester peers stayed Established without mid-run flaps"

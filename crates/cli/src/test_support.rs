@@ -296,7 +296,6 @@ pub(crate) struct MockState {
     pub(crate) list_dynamic_neighbors_response: Mutex<Vec<server_proto::DynamicNeighborRange>>,
     pub(crate) list_dynamic_neighbors_error: Mutex<Option<(Code, String)>>,
     pub(crate) last_list_fib: Mutex<Option<server_proto::ListFibRoutesRequest>>,
-    pub(crate) last_list_bgpls: Mutex<Option<server_proto::ListBgpLsRequest>>,
     // Every ListBgpLsRibRoutes request, in order; canned pages are served by
     // request index, and an empty list serves one sample row.
     pub(crate) bgpls_page_requests: Mutex<Vec<server_proto::ListBgpLsRibRoutesRequest>>,
@@ -328,9 +327,6 @@ pub(crate) struct MockState {
     pub(crate) list_rtc_page_response: Mutex<server_proto::ListRtcRibRoutesResponse>,
     pub(crate) last_list_evpn_page: Mutex<Option<server_proto::ListBestEvpnRoutesRequest>>,
     pub(crate) list_evpn_page_response: Mutex<server_proto::ListBestEvpnRoutesResponse>,
-    pub(crate) last_list_vpn: Mutex<Option<server_proto::ListVpnRoutesRequest>>,
-    pub(crate) last_list_labeled: Mutex<Option<server_proto::ListLabeledRoutesRequest>>,
-    pub(crate) last_list_rtc: Mutex<Option<server_proto::ListRtcRoutesRequest>>,
     pub(crate) list_flowspec_response: Mutex<server_proto::ListFlowSpecResponse>,
     // Later FlowSpec pages, served by the request's page_token.
     pub(crate) list_flowspec_continuations:
@@ -359,7 +355,6 @@ pub(crate) struct MockState {
     pub(crate) last_add_flowspec: Mutex<Option<server_proto::AddFlowSpecRequest>>,
     pub(crate) last_delete_flowspec: Mutex<Option<server_proto::DeleteFlowSpecRequest>>,
     pub(crate) last_list_flowspec: Mutex<Option<server_proto::ListFlowSpecRequest>>,
-    pub(crate) last_list_evpn: Mutex<Option<server_proto::ListEvpnRequest>>,
     pub(crate) last_list_received_evpn: Mutex<Option<server_proto::ListPeerEvpnRoutesRequest>>,
     pub(crate) last_list_advertised_evpn: Mutex<Option<server_proto::ListPeerEvpnRoutesRequest>>,
     pub(crate) list_peer_evpn_response: Mutex<server_proto::ListPeerEvpnRoutesResponse>,
@@ -370,8 +365,6 @@ pub(crate) struct MockState {
     pub(crate) explain_evpn_error: Mutex<Option<(Code, String)>>,
     pub(crate) explain_evpn_read_stall: AtomicBool,
     pub(crate) last_list_rejected: Mutex<Option<server_proto::ListRejectedRoutesRequest>>,
-    pub(crate) last_list_topology_nodes: Mutex<Option<server_proto::ListTopologyNodesRequest>>,
-    pub(crate) last_list_topology_links: Mutex<Option<server_proto::ListTopologyLinksRequest>>,
     // Paged topology requests in order; canned pages are served by request
     // index, and an empty list serves the sample row as one page.
     pub(crate) orr_node_page_requests: Mutex<Vec<server_proto::ListOrrTopologyNodesRequest>>,
@@ -2511,17 +2504,6 @@ impl rustbgpd_api::proto::rib_service_server::RibService for MockRibService {
         }))
     }
 
-    async fn list_bgp_ls_routes(
-        &self,
-        request: Request<server_proto::ListBgpLsRequest>,
-    ) -> Result<Response<server_proto::ListBgpLsResponse>, Status> {
-        let request = request.into_inner();
-        *self.state.last_list_bgpls.lock().await = Some(request.clone());
-        Ok(Response::new(server_proto::ListBgpLsResponse {
-            routes: vec![sample_bgpls_route(&request.peer_filter)],
-        }))
-    }
-
     async fn list_bgp_ls_rib_routes(
         &self,
         request: Request<server_proto::ListBgpLsRibRoutesRequest>,
@@ -2542,123 +2524,6 @@ impl rustbgpd_api::proto::rib_service_server::RibService for MockRibService {
             .cloned()
             .map(Response::new)
             .ok_or_else(|| Status::invalid_argument("unexpected BGP-LS page request"))
-    }
-
-    async fn list_vpn_routes(
-        &self,
-        request: Request<server_proto::ListVpnRoutesRequest>,
-    ) -> Result<Response<server_proto::ListVpnRoutesResponse>, Status> {
-        let request = request.into_inner();
-        *self.state.last_list_vpn.lock().await = Some(request.clone());
-        let table = self.state.vpn_table.lock().await.clone();
-        if !table.is_empty() {
-            return Ok(Response::new(server_proto::ListVpnRoutesResponse {
-                routes: table,
-            }));
-        }
-        Ok(Response::new(server_proto::ListVpnRoutesResponse {
-            routes: vec![server_proto::VpnRouteEntry {
-                afi_safi: "l3vpn_ipv4_unicast".to_string(),
-                route_distinguisher: vec![0, 0, 0xfd, 0xe8, 0, 0, 0, 1],
-                route_distinguisher_str: "65000:1".to_string(),
-                prefix: "10.1.0.0/24".to_string(),
-                labels: vec![24017],
-                next_hop: "192.0.2.1".to_string(),
-                peer_address: if request.peer_filter.is_empty() {
-                    "198.51.100.1".to_string()
-                } else {
-                    canonical_ip_or_original(&request.peer_filter)
-                },
-                as_path: vec![64512],
-                communities: vec![],
-                extended_communities: vec!["RT:65000:1".to_string()],
-                stale: false,
-                llgr_stale: false,
-                path_id: 0,
-                prefix_sid: None,
-            }],
-        }))
-    }
-
-    async fn list_labeled_routes(
-        &self,
-        request: Request<server_proto::ListLabeledRoutesRequest>,
-    ) -> Result<Response<server_proto::ListLabeledRoutesResponse>, Status> {
-        let request = request.into_inner();
-        *self.state.last_list_labeled.lock().await = Some(request.clone());
-        let table = self.state.labeled_table.lock().await.clone();
-        if !table.is_empty() {
-            return Ok(Response::new(server_proto::ListLabeledRoutesResponse {
-                routes: table,
-            }));
-        }
-        Ok(Response::new(server_proto::ListLabeledRoutesResponse {
-            routes: vec![server_proto::LabeledRouteEntry {
-                afi_safi: "ipv4_labeled_unicast".to_string(),
-                prefix: "10.1.0.0/24".to_string(),
-                labels: vec![100],
-                next_hop: "192.0.2.1".to_string(),
-                peer_address: if request.peer_filter.is_empty() {
-                    "198.51.100.1".to_string()
-                } else {
-                    canonical_ip_or_original(&request.peer_filter)
-                },
-                as_path: vec![64512],
-                communities: vec![],
-                extended_communities: vec![],
-                stale: false,
-                llgr_stale: false,
-                path_id: 0,
-            }],
-        }))
-    }
-
-    async fn list_rtc_routes(
-        &self,
-        request: Request<server_proto::ListRtcRoutesRequest>,
-    ) -> Result<Response<server_proto::ListRtcRoutesResponse>, Status> {
-        let request = request.into_inner();
-        *self.state.last_list_rtc.lock().await = Some(request.clone());
-        let table = self.state.rtc_table.lock().await.clone();
-        if !table.is_empty() {
-            return Ok(Response::new(server_proto::ListRtcRoutesResponse {
-                routes: table,
-            }));
-        }
-        Ok(Response::new(server_proto::ListRtcRoutesResponse {
-            routes: vec![
-                server_proto::RtcRouteEntry {
-                    is_default: true,
-                    origin_as: 0,
-                    route_target: String::new(),
-                    prefix_len: 0,
-                    next_hop: "0.0.0.0".to_string(),
-                    peer_address: "0.0.0.0".to_string(),
-                    as_path: vec![],
-                    communities: vec![],
-                    stale: false,
-                    llgr_stale: false,
-                    path_id: 0,
-                },
-                server_proto::RtcRouteEntry {
-                    is_default: false,
-                    origin_as: 65001,
-                    route_target: "RT:65001:100".to_string(),
-                    prefix_len: 96,
-                    next_hop: "192.0.2.1".to_string(),
-                    peer_address: if request.peer_filter.is_empty() {
-                        "198.51.100.1".to_string()
-                    } else {
-                        canonical_ip_or_original(&request.peer_filter)
-                    },
-                    as_path: vec![64512],
-                    communities: vec![],
-                    stale: false,
-                    llgr_stale: false,
-                    path_id: 0,
-                },
-            ],
-        }))
     }
 
     async fn list_vpn_rib_routes(
@@ -2783,16 +2648,6 @@ impl rustbgpd_api::proto::rib_service_server::RibService for MockRibService {
         ))
     }
 
-    async fn list_topology_nodes(
-        &self,
-        request: Request<server_proto::ListTopologyNodesRequest>,
-    ) -> Result<Response<server_proto::ListTopologyNodesResponse>, Status> {
-        *self.state.last_list_topology_nodes.lock().await = Some(request.into_inner());
-        Ok(Response::new(server_proto::ListTopologyNodesResponse {
-            nodes: vec![sample_topology_node()],
-        }))
-    }
-
     async fn list_orr_topology_nodes(
         &self,
         request: Request<server_proto::ListOrrTopologyNodesRequest>,
@@ -2812,16 +2667,6 @@ impl rustbgpd_api::proto::rib_service_server::RibService for MockRibService {
             .cloned()
             .map(Response::new)
             .ok_or_else(|| Status::invalid_argument("unexpected topology node page request"))
-    }
-
-    async fn list_topology_links(
-        &self,
-        request: Request<server_proto::ListTopologyLinksRequest>,
-    ) -> Result<Response<server_proto::ListTopologyLinksResponse>, Status> {
-        *self.state.last_list_topology_links.lock().await = Some(request.into_inner());
-        Ok(Response::new(server_proto::ListTopologyLinksResponse {
-            links: vec![sample_topology_link()],
-        }))
     }
 
     async fn list_orr_topology_links(
@@ -2985,36 +2830,6 @@ impl rustbgpd_api::proto::rib_service_server::RibService for MockRibService {
         Ok(Response::new(response))
     }
 
-    async fn list_evpn_routes(
-        &self,
-        request: Request<server_proto::ListEvpnRequest>,
-    ) -> Result<Response<server_proto::ListEvpnResponse>, Status> {
-        let request = request.into_inner();
-        *self.state.last_list_evpn.lock().await = Some(request.clone());
-        let filter = request.route_type_filter;
-        let mut table = self.state.evpn_table.lock().await.clone();
-        if !table.is_empty() {
-            table.retain(|route| filter == 0 || route.route_type == filter);
-            return Ok(Response::new(server_proto::ListEvpnResponse {
-                routes: table,
-            }));
-        }
-        let mut routes = Vec::new();
-        if filter == 0 || filter == 2 {
-            routes.push(mock_evpn_route(2));
-        }
-        if filter == 0 || filter == 3 {
-            routes.push(mock_evpn_route(3));
-        }
-        if !request.peer_filter.is_empty() {
-            let peer = canonical_ip_or_original(&request.peer_filter);
-            for route in &mut routes {
-                route.peer_address.clone_from(&peer);
-            }
-        }
-        Ok(Response::new(server_proto::ListEvpnResponse { routes }))
-    }
-
     async fn set_fib_table(
         &self,
         request: Request<server_proto::SetFibTableRequest>,
@@ -3062,37 +2877,6 @@ fn mock_fib_table() -> server_proto::FibTableConfig {
         maximum_paths: None,
         maximum_paths_ebgp: None,
         maximum_paths_ibgp: None,
-    }
-}
-
-fn mock_evpn_route(route_type: u32) -> server_proto::EvpnRouteEntry {
-    server_proto::EvpnRouteEntry {
-        route_type,
-        rd: "65000:100".to_string(),
-        esi: String::new(),
-        ethernet_tag: "0".to_string(),
-        mac: if route_type == 2 {
-            "02:aa:bb:cc:dd:01".to_string()
-        } else {
-            String::new()
-        },
-        ip: if route_type == 3 {
-            "10.0.0.1".to_string()
-        } else {
-            String::new()
-        },
-        prefix: String::new(),
-        gateway: String::new(),
-        label: 100,
-        label2: 0,
-        next_hop: "10.0.0.1".to_string(),
-        peer_address: "10.0.0.2".to_string(),
-        as_path: vec![],
-        communities: vec![],
-        extended_communities: vec![],
-        tunnel_type: 8,
-        prefix_sid: None,
-        smet: None,
     }
 }
 

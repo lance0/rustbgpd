@@ -1553,10 +1553,6 @@ pub struct RibManager {
     /// Test/benchmark-only evidence from the authoritative outbound commit.
     #[cfg(any(test, feature = "bench-internals"))]
     adj_rib_out_commit_stats: AdjRibOutCommitStats,
-    #[cfg(feature = "bench-internals")]
-    vpn_query_bench_receipts: Option<mpsc::Sender<(u64, usize, usize, u64)>>,
-    #[cfg(feature = "bench-internals")]
-    vpn_query_bench_dispatches: u64,
 }
 
 /// Bound on `live_sessions` entries per peer address. The RFC 4271 §6.8
@@ -3514,10 +3510,6 @@ impl RibManager {
             authoritative_transition_receipts: Vec::new(),
             #[cfg(any(test, feature = "bench-internals"))]
             adj_rib_out_commit_stats: AdjRibOutCommitStats::default(),
-            #[cfg(feature = "bench-internals")]
-            vpn_query_bench_receipts: None,
-            #[cfg(feature = "bench-internals")]
-            vpn_query_bench_dispatches: 0,
             vrp_table: None,
             aspa_table: None,
             route_events_tx,
@@ -3609,17 +3601,6 @@ impl RibManager {
             self.loc_rib.enable_dataplane_prefix_index(),
             "eager dataplane prefix indexing requires pristine index state"
         );
-        self
-    }
-
-    /// Arm bounded benchmark receipts for the real VPN snapshot query arm.
-    #[cfg(feature = "bench-internals")]
-    #[must_use]
-    pub fn with_vpn_query_bench_receipts(
-        mut self,
-        receipts: mpsc::Sender<(u64, usize, usize, u64)>,
-    ) -> Self {
-        self.vpn_query_bench_receipts = Some(receipts);
         self
     }
 
@@ -4616,13 +4597,9 @@ impl RibManager {
             | RibUpdate::QueryEvpnDataplaneRoutes { .. }
             | RibUpdate::QueryEvpnSessionsSynced { .. }
             | RibUpdate::QueryEvpnEsSnapshot { .. }
-            | RibUpdate::QueryBgpLsRoutes { .. }
             | RibUpdate::QueryBgpLsRoutesPage { .. }
-            | RibUpdate::QueryRtcRoutes { .. }
             | RibUpdate::QueryRtcRoutesPage { .. }
-            | RibUpdate::QueryVpnRoutes { .. }
             | RibUpdate::QueryVpnRoutesPage { .. }
-            | RibUpdate::QueryLabeledRoutes { .. }
             | RibUpdate::QueryLabeledRoutesPage { .. } => false,
             // Everything else reads primary state. The import-rollback
             // confirmation is handled at admission by `handle_update`: it is
@@ -7295,58 +7272,6 @@ impl RibManager {
                     generation: self.evpn_dataplane_generation,
                     routes,
                 });
-            }
-            RibUpdate::QueryBgpLsRoutes { filter, reply } => {
-                queries::send_filtered_rows(self.loc_rib.iter_bgpls(), filter.as_ref(), reply);
-            }
-            RibUpdate::QueryLabeledRoutes { filter, reply } => {
-                queries::send_filtered_rows(self.loc_rib.iter_labeled(), filter.as_ref(), reply);
-            }
-            RibUpdate::QueryVpnRoutes { filter, reply } => {
-                if reply.is_closed() {
-                    debug!("VPN route listing canceled before materialization");
-                    return;
-                }
-                #[cfg(feature = "bench-internals")]
-                let started = std::time::Instant::now();
-                let routes = queries::filter_rows(self.loc_rib.iter_vpn(), filter.as_ref());
-                #[cfg(feature = "bench-internals")]
-                let (rows, capacity) = (routes.len(), routes.capacity());
-                // The handler duration must be captured BEFORE the reply is
-                // sent: once the reply lands, the service task can finish the
-                // whole RPC while this thread is preempted, and a
-                // capture-after-send handler time can exceed the caller's
-                // wall-clock measurement (the vpn_query bench subtracts the
-                // two and relies on strict nesting).
-                #[cfg(feature = "bench-internals")]
-                let handler_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                let _ = reply.send(routes);
-                #[cfg(feature = "bench-internals")]
-                if let Some(receipts) = &self.vpn_query_bench_receipts {
-                    self.vpn_query_bench_dispatches =
-                        self.vpn_query_bench_dispatches.saturating_add(1);
-                    let _ = receipts.try_send((
-                        handler_ns,
-                        rows,
-                        capacity,
-                        self.vpn_query_bench_dispatches,
-                    ));
-                }
-            }
-            RibUpdate::QueryRtcRoutes { filter, reply } => {
-                queries::send_filtered_rows(self.loc_rib.iter_rtc(), filter.as_ref(), reply);
-            }
-            RibUpdate::QueryOrrTopology { reply } => {
-                // With vantages configured the cached topology is fresh
-                // by construction (rebuilt at every BGP-LS mutation
-                // seam); without them the cache is intentionally empty,
-                // so build on demand as before.
-                let snapshot = if self.peer_orr_vantage.is_empty() {
-                    self.build_orr_topology().snapshot()
-                } else {
-                    self.orr.topology.snapshot()
-                };
-                let _ = reply.send(snapshot);
             }
             RibUpdate::QueryOrrTopologyNodesPage {
                 after,

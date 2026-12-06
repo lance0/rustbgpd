@@ -73,8 +73,8 @@ An offline test or a reduced smoke does not replace a measured run.
 ## Loose scripts
 
 - **Timing and query comparisons:** `compare-criterion.sh`,
-  `compare-route-paging.sh`, `run-vpn-query-campaign.sh`, and
-  `scale/compare-rrharness.sh`; use the recipes below.
+  `compare-route-paging.sh`, and `scale/compare-rrharness.sh`; use the
+  recipes below.
   `scale/compare-cold-join-churn.sh` runs the cold-join churn cells; see
   [its recipe](scale/rrharness/README.md#cold-join-with-churn).
 - **Memory and recovery:** `compare-rib-memory.sh`,
@@ -83,8 +83,8 @@ An offline test or a reduced smoke does not replace a measured run.
 - **Kernel and MRT experiments:** `run-fib-kernel-dump.py` compares global and
   table-filtered IPv4 netlink dumps in an isolated namespace;
   `run-mrt-attribute-scratch-campaign.py` runs its frozen MRT scratch A/B.
-- **Receipt verification:** `verify-vpn-query-campaign.py`,
-  `verify-mrt-growth-campaign.py`, and `verify-mrt-attribute-scratch-campaign.py`
+- **Receipt verification:** `verify-mrt-growth-campaign.py` and
+  `verify-mrt-attribute-scratch-campaign.py`
   check existing results; `tests/` contains their guard and fixture tests.
 - **Shared support:** `scale/host-quiet.sh`, `scale/provenance.sh`, and
   `scale/cgroup-memory.sh` supply admission, source and memory checks.
@@ -119,7 +119,6 @@ lock, quiet gates, provenance, and thresholds, and a lock or quiet-gate exit
 | `just bench-enhanced-route-refresh` | `scale/enhanced-route-refresh/run-receipt.sh` |
 | `just bench-irr-reload [cells]` | `scale/irrreload/run-irr-reload.sh` (`SMOKE=1` for its pipeline check) |
 | `just bench-rpki-cell <out-dir> <base> <head>` | `scale/rpki-cell/run-rpki-cell.sh`: the reloadstall convergence cell, base against head, with a StayRTR-served VRP table (`DAEMON_CPUS` and `RTR_CPUS` required) |
-| `just bench-vpn-query <output> [--smoke] [--retry]` | `run-vpn-query-campaign.sh`, with `--cpu $RUSTBGPD_BENCH_CORE` unless `--cpu` is given |
 | `just bench-converged-rejoin <out-dir> <base> <head>` | `scale/reloadstall/run-converged-rejoin.sh`: the GR-helper converged-rejoin flapstorm, base against head at a low and a high K (`DAEMON_CPUS` and `ENGINE_CPUS` required; `SMOKE=1` and `DRY_RUN=1` supported) |
 | `just bench-headline <out-dir> <label>=<ref>...` | `scale/headline/run-campaign.sh`: the headline matrix, IRR, and RR1000 cells across several arms, in rotated order |
 | `just bench-headline-summary <dir> [--out DIR]` | `scale/headline/summarize.py`: re-extraction of a campaign or receipt bundle, no measurement |
@@ -405,26 +404,6 @@ A published receipt follows the
 [receipt convention](../docs/perf/README.md#writing-a-receipt): predeclared
 bars, a curated comparison JSON, an artifacts README with one hash per stored
 file, and `PASS` / `FAIL` / `INVALID` verdicts with a one-line reason.
-
-## VPN query campaign
-
-`run-vpn-query-campaign.sh` drives the retained VPN query benchmark
-campaign: a CPU-pinned (`--cpu`, `taskset`-verified) run behind the
-shared host fence, refusing existing output directories so every
-campaign lands in a fresh artifact tree. `--smoke` is the reduced CI
-invocation; `--retry` allows a second attempt. Its paired verifier,
-`verify-vpn-query-campaign.py`, is a fail-closed classifier for the
-retained receipts: it pins the expected sizes, case matrix, and
-workload checksums, and rejects any missing, malformed, or
-inconsistent row. Direct verifier use remains advisory for every valid
-classification; `--fail-on-regression` emits the same JSON first, then exits
-zero only for `no_redesign` and exits 2 for every retained follow-up or
-unusable classification. The full runner enables that gate at each of its
-three completion paths and rechecks provenance before returning the captured
-status. Guard tests live in
-`bench/tests/test-vpn-query-campaign.sh`,
-`bench/tests/test-vpn-query-receipt.sh`, and
-`bench/tests/test_verify_vpn_query_campaign.py`.
 
 ## MRT growth campaign verifier
 

@@ -254,7 +254,7 @@ event. One-off increments can be normal during planned host moves. While
 not originate local Type 2 routes for that key, and it filters the
 quarantined `(VNI, MAC)` out of the remote-FDB dataplane intent (so Linux
 FDB / NHG state stops programming forwarding for it); Loc-RIB, RR
-reflection, and `ListEvpnRoutes` visibility are preserved. Quarantine
+reflection, and `ListBestEvpnRoutes` visibility are preserved. Quarantine
 clears automatically after `recovery_seconds`, or immediately via
 `rbgp evpn clear-duplicate-mac --vni <VNI> --mac <MAC>`.
 

@@ -103,14 +103,14 @@ dump_state() {
     pe1_neigh >&2
     echo "--- PE1: bridge fdb show dev $PE1_L3VXLAN ---" >&2
     pe1_fdb >&2
-    echo "--- PE1: ListEvpnRoutes (type 5) ---" >&2
+    echo "--- PE1: ListBestEvpnRoutes (type 5) ---" >&2
     rb_evpn_json 2>/dev/null | jq -c '.routes[]? | select(.routeType == 5)' >&2 || true
     echo "--- PE2: show bgp l2vpn evpn route type prefix ---" >&2
     docker exec "$PE2" vtysh -c "show bgp l2vpn evpn route type prefix" 2>/dev/null >&2 || true
 }
 
 rb_evpn_json() {
-    grpcurl_call -d '{}' "$GRPC_ADDR" rustbgpd.v1.RibService/ListEvpnRoutes 2>/dev/null
+    list_best_evpn_routes "$GRPC_ADDR" 2>/dev/null
 }
 
 # Next hop of the Type 5 route for a prefix as rustbgpd decoded it.
