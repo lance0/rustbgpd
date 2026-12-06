@@ -1382,41 +1382,6 @@ pub struct Policy {
     pub default_action: PolicyAction,
 }
 
-impl Policy {
-    /// Evaluate a route against this policy. First matching entry wins.
-    #[must_use]
-    pub fn evaluate(&self, ctx: &RouteContext<'_>) -> PolicyResult {
-        for entry in &self.entries {
-            if entry.matches(ctx) {
-                return match entry.action {
-                    PolicyAction::Permit => {
-                        let mut modifications = RouteModifications::default();
-                        modifications.merge_applicable(entry.modifications.clone(), ctx);
-                        PolicyResult {
-                            action: PolicyAction::Permit,
-                            modifications,
-                        }
-                    }
-                    PolicyAction::Deny => PolicyResult::deny(),
-                };
-            }
-        }
-        PolicyResult {
-            action: self.default_action,
-            modifications: RouteModifications::default(),
-        }
-    }
-}
-
-/// Convenience: evaluate an optional policy. Returns `Permit` with no modifications if no policy.
-#[must_use]
-pub fn evaluate_policy(policy: Option<&Policy>, ctx: &RouteContext<'_>) -> PolicyResult {
-    match policy {
-        Some(p) => p.evaluate(ctx),
-        None => PolicyResult::permit(),
-    }
-}
-
 /// A `Policy` carried alongside its optional configured name.
 ///
 /// The name lives at the chain level — not on `Policy` itself — so the

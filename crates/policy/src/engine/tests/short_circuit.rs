@@ -73,7 +73,7 @@ fn all_predicates_set_and_matching_still_matches() {
     let route_ctx = matching_ctx(&communities);
     // Every configured predicate matches → the statement's Deny action wins
     // over the default Permit.
-    assert_eq!(pl.evaluate(&route_ctx).action, PolicyAction::Deny);
+    assert_eq!(eval(&pl, &route_ctx).action, PolicyAction::Deny);
 }
 
 #[test]
@@ -89,5 +89,5 @@ fn cheap_predicate_miss_short_circuits_before_expensive_match() {
     // miss decides the outcome first — the statement must not match, so the
     // chain's default Permit applies.
     route_ctx.route_type = Some(RouteType::Internal);
-    assert_eq!(pl.evaluate(&route_ctx).action, PolicyAction::Permit);
+    assert_eq!(eval(&pl, &route_ctx).action, PolicyAction::Permit);
 }

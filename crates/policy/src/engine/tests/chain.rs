@@ -313,15 +313,18 @@ fn deny_statement_discards_modifications() {
         default_action: PolicyAction::Permit,
     };
 
-    let result = policy.evaluate(&ctx(
-        v4_prefix([10, 0, 0, 0], 8),
-        &[],
-        &[],
-        &[],
-        "",
-        0,
-        RpkiValidation::NotFound,
-    ));
+    let result = eval(
+        &policy,
+        &ctx(
+            v4_prefix([10, 0, 0, 0], 8),
+            &[],
+            &[],
+            &[],
+            "",
+            0,
+            RpkiValidation::NotFound,
+        ),
+    );
 
     assert_eq!(result, PolicyResult::deny());
 }

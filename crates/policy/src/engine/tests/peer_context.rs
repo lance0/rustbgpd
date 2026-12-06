@@ -25,10 +25,10 @@ fn neighbor_set_matches_peer_address() {
         RpkiValidation::NotFound,
     );
     route_ctx.peer_address = Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
-    assert_eq!(policy.evaluate(&route_ctx).action, PolicyAction::Deny);
+    assert_eq!(eval(&policy, &route_ctx).action, PolicyAction::Deny);
 
     route_ctx.peer_address = Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)));
-    assert_eq!(policy.evaluate(&route_ctx).action, PolicyAction::Permit);
+    assert_eq!(eval(&policy, &route_ctx).action, PolicyAction::Permit);
 }
 
 #[test]
@@ -54,14 +54,14 @@ fn neighbor_set_matches_peer_group_or_asn() {
         RpkiValidation::NotFound,
     );
     route_ctx.peer_group = Some("ix-rs");
-    assert_eq!(policy.evaluate(&route_ctx).action, PolicyAction::Deny);
+    assert_eq!(eval(&policy, &route_ctx).action, PolicyAction::Deny);
 
     route_ctx.peer_group = None;
     route_ctx.peer_asn = Some(65020);
-    assert_eq!(policy.evaluate(&route_ctx).action, PolicyAction::Deny);
+    assert_eq!(eval(&policy, &route_ctx).action, PolicyAction::Deny);
 
     route_ctx.peer_asn = Some(65030);
-    assert_eq!(policy.evaluate(&route_ctx).action, PolicyAction::Permit);
+    assert_eq!(eval(&policy, &route_ctx).action, PolicyAction::Permit);
 }
 
 #[test]
@@ -83,13 +83,13 @@ fn route_type_match_distinguishes_local_internal_external() {
         RpkiValidation::NotFound,
     );
     route_ctx.route_type = Some(RouteType::External);
-    assert_eq!(policy.evaluate(&route_ctx).action, PolicyAction::Deny);
+    assert_eq!(eval(&policy, &route_ctx).action, PolicyAction::Deny);
 
     route_ctx.route_type = Some(RouteType::Internal);
-    assert_eq!(policy.evaluate(&route_ctx).action, PolicyAction::Permit);
+    assert_eq!(eval(&policy, &route_ctx).action, PolicyAction::Permit);
 
     route_ctx.route_type = Some(RouteType::Local);
-    assert_eq!(policy.evaluate(&route_ctx).action, PolicyAction::Permit);
+    assert_eq!(eval(&policy, &route_ctx).action, PolicyAction::Permit);
 }
 
 #[test]
@@ -118,7 +118,7 @@ fn local_pref_and_med_comparisons_use_rfc_implicit_defaults() {
         RpkiValidation::NotFound,
     );
     assert_eq!(
-        policy_above_default.evaluate(&route_ctx_no_lp).action,
+        eval(&policy_above_default, &route_ctx_no_lp).action,
         PolicyAction::Permit,
         "implicit LOCAL_PREF=100 must not satisfy ge=200"
     );
@@ -130,7 +130,7 @@ fn local_pref_and_med_comparisons_use_rfc_implicit_defaults() {
         default_action: PolicyAction::Permit,
     };
     assert_eq!(
-        policy_ge_100.evaluate(&route_ctx_no_lp).action,
+        eval(&policy_ge_100, &route_ctx_no_lp).action,
         PolicyAction::Deny,
         "implicit LOCAL_PREF=100 must satisfy ge=100"
     );
@@ -142,7 +142,7 @@ fn local_pref_and_med_comparisons_use_rfc_implicit_defaults() {
         default_action: PolicyAction::Permit,
     };
     assert_eq!(
-        policy_ge_50.evaluate(&route_ctx_no_lp).action,
+        eval(&policy_ge_50, &route_ctx_no_lp).action,
         PolicyAction::Deny,
         "implicit LOCAL_PREF=100 must satisfy ge=50"
     );
@@ -154,7 +154,7 @@ fn local_pref_and_med_comparisons_use_rfc_implicit_defaults() {
         default_action: PolicyAction::Permit,
     };
     assert_eq!(
-        policy_at_default.evaluate(&route_ctx_no_lp).action,
+        eval(&policy_at_default, &route_ctx_no_lp).action,
         PolicyAction::Deny,
         "implicit LOCAL_PREF=100 must satisfy le=100"
     );
@@ -163,7 +163,7 @@ fn local_pref_and_med_comparisons_use_rfc_implicit_defaults() {
     let mut route_ctx_lp_200 = route_ctx_no_lp;
     route_ctx_lp_200.local_pref = Some(200);
     assert_eq!(
-        policy_above_default.evaluate(&route_ctx_lp_200).action,
+        eval(&policy_above_default, &route_ctx_lp_200).action,
         PolicyAction::Deny,
         "explicit LOCAL_PREF=200 must satisfy ge=200"
     );
@@ -177,7 +177,7 @@ fn local_pref_and_med_comparisons_use_rfc_implicit_defaults() {
         default_action: PolicyAction::Permit,
     };
     assert_eq!(
-        p_med_le_0.evaluate(&route_ctx_no_lp).action,
+        eval(&p_med_le_0, &route_ctx_no_lp).action,
         PolicyAction::Deny,
         "implicit MED=0 must satisfy le=0"
     );
@@ -189,7 +189,7 @@ fn local_pref_and_med_comparisons_use_rfc_implicit_defaults() {
         default_action: PolicyAction::Permit,
     };
     assert_eq!(
-        policy_med_floor.evaluate(&route_ctx_no_lp).action,
+        eval(&policy_med_floor, &route_ctx_no_lp).action,
         PolicyAction::Deny,
         "implicit MED=0 must satisfy ge=0"
     );
@@ -201,7 +201,7 @@ fn local_pref_and_med_comparisons_use_rfc_implicit_defaults() {
         default_action: PolicyAction::Permit,
     };
     assert_eq!(
-        p_med_ge_50.evaluate(&route_ctx_no_lp).action,
+        eval(&p_med_ge_50, &route_ctx_no_lp).action,
         PolicyAction::Permit,
         "implicit MED=0 must not satisfy ge=50"
     );
@@ -210,7 +210,7 @@ fn local_pref_and_med_comparisons_use_rfc_implicit_defaults() {
     let mut route_ctx_med_60 = route_ctx_no_lp;
     route_ctx_med_60.med = Some(60);
     assert_eq!(
-        p_med_ge_50.evaluate(&route_ctx_med_60).action,
+        eval(&p_med_ge_50, &route_ctx_med_60).action,
         PolicyAction::Deny,
         "explicit MED=60 must satisfy ge=50"
     );
@@ -234,13 +234,13 @@ fn next_hop_match_requires_exact_address() {
         0,
         RpkiValidation::NotFound,
     );
-    assert_eq!(policy.evaluate(&route_ctx).action, PolicyAction::Permit);
+    assert_eq!(eval(&policy, &route_ctx).action, PolicyAction::Permit);
 
     route_ctx.next_hop = Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
-    assert_eq!(policy.evaluate(&route_ctx).action, PolicyAction::Deny);
+    assert_eq!(eval(&policy, &route_ctx).action, PolicyAction::Deny);
 
     route_ctx.next_hop = Some(IpAddr::V6(Ipv6Addr::LOCALHOST));
-    assert_eq!(policy.evaluate(&route_ctx).action, PolicyAction::Permit);
+    assert_eq!(eval(&policy, &route_ctx).action, PolicyAction::Permit);
 }
 
 // --- requires_peer_context (update-group fingerprinting) ---

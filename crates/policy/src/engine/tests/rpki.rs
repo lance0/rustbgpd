@@ -28,7 +28,7 @@ fn evaluate_policy_with_validation_states(
         local_pref: None,
         med: None,
     };
-    super::super::evaluate_policy(policy, &context)
+    policy.map_or_else(PolicyResult::permit, |policy| eval(policy, &context))
 }
 
 #[test]
