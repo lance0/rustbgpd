@@ -1148,7 +1148,10 @@ withholds headroom because its zero count is only a placeholder.
 a hold-down countdown is armed reschedules that one pending attempt to
 `now + new duration`; removing it cancels the countdown. Adding a duration to
 an already-indefinite latch, or editing it after a `Start` delivery failure
-consumed its one chance, does not retroactively arm another attempt. Before an
+consumed its one chance, does not retroactively arm another attempt. A change
+that replaces the session (a runtime neighbor change or a reload) cancels an
+armed countdown and leaves the peer latched until an explicit enable; a
+rolled-back change puts the countdown back with its original deadline. Before an
 explicit enable, inspect `rbgp neighbor <addr>`:
 `Max-Prefix Action: restart` plus
 `Max-Prefix Hold-Down: ... remaining` means the countdown is active. JSON
