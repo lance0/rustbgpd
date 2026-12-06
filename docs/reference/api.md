@@ -2034,13 +2034,15 @@ within its read deadline, and `GetPolicyStats` sees every configured neighbor
 at once when registration ends. `/readyz` and systemd `READY=1` are reported
 only after the roster is installed.
 
-A peer-scoped continuation token does not outlive its peer. Once the
-neighbor is removed, a continuation of a unicast, EVPN or other family view
-scoped to it returns `INVALID_ARGUMENT` before the RIB is read, because the
-token names a peer the roster no longer has; restart with an empty token. A
-best-view or all-peers walk continues: an EVPN or other family walk returns
-only the rows still retained past its cursor, and a unicast walk returns
-`ABORTED` because removing the peer changed the table. Restarting from an
+A continuation token that names a peer does not outlive it. Once the
+neighbor is removed, any continuation whose token names it returns
+`INVALID_ARGUMENT` before the RIB is read, because the roster no longer has
+that peer: a unicast, EVPN or other family view scoped to the neighbor, and a
+best view filtered by `source_peer_filter` on it. Restart with an empty
+token. An unfiltered best or all-peers walk continues: an EVPN or other
+family walk returns only the rows still retained past its cursor, and a
+unicast walk returns `ABORTED` because removing the peer changed the table.
+Restarting from an
 empty token returns `NOT_FOUND` only once the address is neither managed nor
 retaining stale routes; while its Adj-RIB-In still retains Graceful Restart or
 LLGR stale routes, the restart returns `OK` with those rows.

@@ -2041,10 +2041,11 @@ async fn orr_topology_page_tokens_reject_forgery_and_foreign_queries() {
     );
 }
 
-/// A peer-scoped continuation for a neighbor deleted after its first page
+/// A continuation whose token names a neighbor deleted after its first page
 /// is refused before the RIB is queried: the roster no longer resolves the
-/// address to the token's peer handle, so the token's scope does not match.
-/// Unicast received pages and both EVPN peer pages answer alike.
+/// address to the token's peer handle, so the token's scope or filter
+/// identity does not match. Unicast received pages, both EVPN peer pages and
+/// source-filtered EVPN and VPN best pages answer alike.
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
@@ -2063,7 +2064,7 @@ async fn peer_scoped_continuation_for_removed_neighbor_is_invalid_argument() {
         }],
         Vec::new(),
     );
-    let (evpn, ..) = non_unicast_routes(address);
+    let (evpn, _, vpn, ..) = non_unicast_routes(address);
     let mut unicast = test_route(
         Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24)),
         Vec::new(),
@@ -2086,6 +2087,15 @@ async fn peer_scoped_continuation_for_removed_neighbor_is_invalid_argument() {
                         has_more: true,
                         version,
                         ..Default::default()
+                    }))
+                    .unwrap(),
+                RibUpdate::QueryVpnRoutesPage { reply, .. } => reply
+                    .send(Ok(rustbgpd_rib::RibRowsPage {
+                        routes: vec![vpn.clone()],
+                        total: 2,
+                        has_more: true,
+                        version,
+                        peer_scope: rustbgpd_rib::PeerScope::default(),
                     }))
                     .unwrap(),
                 RibUpdate::QueryEvpnRoutesPage { reply, .. } => reply
@@ -2144,7 +2154,42 @@ async fn peer_scoped_continuation_for_removed_neighbor_is_invalid_argument() {
         .unwrap()
         .into_inner()
         .next_page_token;
-    for token in [&unicast_token, &received_token, &advertised_token] {
+    let best_evpn_request = |page_token: String| {
+        Request::new(proto::ListBestEvpnRoutesRequest {
+            source_peer_filter: address.to_string(),
+            page_size: 1,
+            page_token,
+            ..Default::default()
+        })
+    };
+    let source_filtered_vpn_request = |page_token: String| {
+        Request::new(proto::ListVpnRibRoutesRequest {
+            view: proto::FamilyRouteView::Best as i32,
+            source_peer_filter: address.to_string(),
+            page_size: 1,
+            page_token,
+            ..Default::default()
+        })
+    };
+    let best_evpn_token = service
+        .list_best_evpn_routes(best_evpn_request(String::new()))
+        .await
+        .unwrap()
+        .into_inner()
+        .next_page_token;
+    let source_filtered_vpn_token = service
+        .list_vpn_rib_routes(source_filtered_vpn_request(String::new()))
+        .await
+        .unwrap()
+        .into_inner()
+        .next_page_token;
+    for token in [
+        &unicast_token,
+        &received_token,
+        &advertised_token,
+        &best_evpn_token,
+        &source_filtered_vpn_token,
+    ] {
         assert_ne!(token, "");
     }
 
@@ -2162,13 +2207,21 @@ async fn peer_scoped_continuation_for_removed_neighbor_is_invalid_argument() {
             .list_advertised_evpn_routes(evpn_request(advertised_token))
             .await
             .unwrap_err(),
+        service
+            .list_best_evpn_routes(best_evpn_request(best_evpn_token))
+            .await
+            .unwrap_err(),
+        service
+            .list_vpn_rib_routes(source_filtered_vpn_request(source_filtered_vpn_token))
+            .await
+            .unwrap_err(),
     ] {
         assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
     }
     drop(service);
     assert_eq!(
         actor.await.unwrap(),
-        3,
+        5,
         "refused continuations never reach the RIB"
     );
 }
