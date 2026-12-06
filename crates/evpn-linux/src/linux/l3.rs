@@ -317,8 +317,7 @@ fn build_ip_route_ecmp_message(
 /// the EVPN kernel baseline we test, but fail-soft). Subsequent
 /// installs skip the stamp for the rest of the run; under the
 /// ADR-0082 strict rule such unstamped rows cannot be adopted after
-/// a crash restart (the legacy escape hatch was removed once the
-/// v0.38.0 migration window closed — the warn below says so once).
+/// a crash restart (the warn below says so once).
 /// Process-global on purpose: the capability is a
 /// property of the running kernel, not of any one actor.
 static L3_NEIGHBOR_STAMP_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
