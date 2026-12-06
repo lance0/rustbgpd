@@ -42,7 +42,7 @@ use super::{
     PolicyFilteredRouteKey, RibManager, UnicastPrefixPeers,
 };
 use crate::adj_rib_in::AdjRibIn;
-use crate::adj_rib_out::{AdjRibOut, LocalExportSource};
+use crate::adj_rib_out::{AdjRibOut, LocalExportSource, is_unicast_host};
 use crate::event::{RouteEvent, RouteEventType};
 use crate::fast_hash::{FastMap, FastSet};
 use crate::loc_rib::LocRib;
@@ -4644,7 +4644,9 @@ impl RibManager {
         self.replacement_checkpoint(false);
 
         // Positions hold for the payload as it arrived, before any gate.
-        let fresh_unicast = batch
+        // A proofless partial admission below narrows the batch, so its
+        // positions no longer describe the payload and it retires them.
+        let mut fresh_unicast = batch
             .fresh_unicast
             .take()
             .filter(|_| batch.vpn_announce.is_empty() && batch.vpn_withdraw.is_empty())
@@ -4975,9 +4977,14 @@ impl RibManager {
         // keeps ordinary rows frozen. Reserve before another family advances
         // its admission; the later reservation only sees a filtered subset.
         let mut held_proof_reserved = false;
-        let mut refused_withdrawal_counts = None;
-        let mut refused_withdrawal_prefixes = Vec::new();
-        let mut refused_withdrawals = false;
+        // A proofless partial admission: only the rows this witness proves
+        // are committed, and everything else stays owed. `covered` is true
+        // only when the whole refused envelope was proven already applied or
+        // absent, so no duty was left behind.
+        let mut held_admission_partial = false;
+        let mut held_admission_covered = false;
+        let mut held_admission_new_keys: Option<crate::fast_hash::FastSet<(Prefix, u32)>> = None;
+        let mut held_admission_expected: Option<crate::fast_hash::FastSet<(Prefix, u32)>> = None;
         if self.selection_resync_held(peer)
             && !batch.held_policy_release_page
             && (self.grouped_member_of(peer).is_some()
@@ -5153,26 +5160,107 @@ impl RibManager {
                 }
                 super::retire_hash_set(&mut moved, &mut || self.replacement_checkpoint(false));
                 super::retire_hash_set(&mut seen, &mut || self.replacement_checkpoint(false));
-                if withdraw.is_empty() {
-                    super::retire_vec(&mut withdraw, &mut || self.replacement_checkpoint(false));
-                    batch.retire_with(
-                        &mut || self.replacement_checkpoint(false),
-                        #[cfg(test)]
-                        retirement_observer.as_deref(),
-                    );
-                    super::retire_hash_set(&mut group_prior, &mut || {
+                // A family this resync itself holds may admit a key the
+                // refused proof cannot name. The witness is O(1) per
+                // candidate and never scans the peer's other rows: a
+                // positive is exact current-writer provenance, and a
+                // negative is either the family's whole admitted receipt
+                // equal to its local provenance or its host receipt equal
+                // to the local host provenance. Anything else is unknown
+                // and stays owed.
+                let held_families = self.held_admission_unicast_families(peer);
+                let mut admitted_announce = Vec::new();
+                let mut admitted_actions = Vec::new();
+                let mut admitted_new_keys = crate::fast_hash::FastSet::default();
+                let mut admitted_expected = crate::fast_hash::FastSet::default();
+                let mut candidate_refused = false;
+                if held_families[0] || held_families[1] {
+                    for (route, action) in batch
+                        .unicast
+                        .announce
+                        .iter()
+                        .zip(batch.unicast.next_hop_override.iter())
+                    {
                         self.replacement_checkpoint(false);
-                    });
-                    return self.outbound_commit_failed(
-                        peer,
-                        OutboundCommitFailure::Refused(OutboundCommitRefusal::SelectionGate),
-                    );
-                }
-                (refused_withdrawal_counts, refused_withdrawal_prefixes) =
-                    self.removed_rtbh_withdrawal_counts(peer, &withdraw);
-                if self.initial_group_admitted_counts(peer).is_some()
-                    && refused_withdrawal_counts.is_none()
+                        if batch.announce_source_exclusion == Some(route.peer) {
+                            continue;
+                        }
+                        let slot = usize::from(matches!(route.prefix, Prefix::V6(_)));
+                        if !held_families[slot] {
+                            candidate_refused = true;
+                            continue;
+                        }
+                        #[cfg(test)]
+                        super::slice_timing::record_work("held_admission_witness_key", 1);
+                        match self.refusal_unicast_key_admitted(peer, route.prefix, route.path_id) {
+                            Some(false) => {
+                                admitted_new_keys.insert((route.prefix, route.path_id));
+                            }
+                            Some(true) => {
+                                if !self.refusal_present_update_needed(peer, route, action.as_ref())
+                                {
+                                    // The exact private body and action already
+                                    // on this writer's wire: no re-announcement.
+                                    continue;
+                                }
+                            }
+                            None => {
+                                candidate_refused = true;
+                                continue;
+                            }
+                        }
+                        if !admitted_expected.insert((route.prefix, route.path_id)) {
+                            // One envelope names each key once.
+                            continue;
+                        }
+                        admitted_announce.push(route.clone());
+                        admitted_actions.push(action.clone());
+                    }
+                } else if !batch.unicast.announce.is_empty()
+                    || !batch.unicast_withdrawals().is_empty()
                 {
+                    // The batch carries unicast the resync does not hold:
+                    // proving absence at this seam would bypass the ordinary
+                    // admission path for a family that was never parked.
+                    candidate_refused = true;
+                }
+                // A same-key announcement wins over a withdrawal in one
+                // envelope: a backstop or overlay withdrawal must not strand
+                // the blackhole this commit re-announces.
+                if !admitted_expected.is_empty() {
+                    withdraw.retain(|(prefix, path_id)| {
+                        self.replacement_checkpoint(false);
+                        !admitted_expected.contains(&(*prefix, *path_id))
+                    });
+                }
+                // Every other duty of the refused envelope stays owed: an
+                // unchanged proof is required for markers and other families.
+                let other_duty = !batch.vpn_announce.is_empty()
+                    || !batch.vpn_withdraw.is_empty()
+                    || !batch.flowspec_announce.is_empty()
+                    || !batch.flowspec_withdraw.is_empty()
+                    || batch.departure_withdrawals.is_some()
+                    || !batch.evpn_announce.is_empty()
+                    || !batch.evpn_withdraw.is_empty()
+                    || batch.evpn_complete_feed.is_some()
+                    || !batch.bgpls_announce.is_empty()
+                    || !batch.bgpls_withdraw.is_empty()
+                    || !batch.labeled_announce.is_empty()
+                    || !batch.labeled_withdraw.is_empty()
+                    || !batch.rtc_announce.is_empty()
+                    || !batch.rtc_withdraw.is_empty()
+                    || !batch.end_of_rib.is_empty()
+                    || !batch.refresh_markers.is_empty();
+                let salvaged: HashSet<_> = withdraw.iter().copied().collect();
+                let unproven_withdrawal = batch.unicast_withdrawals().iter().any(|key| {
+                    self.replacement_checkpoint(false);
+                    !salvaged.contains(key) && !admitted_expected.contains(key)
+                });
+                let fully_covered = !candidate_refused
+                    && !other_duty
+                    && !unproven_withdrawal
+                    && self.initial_group_admitted_counts(peer).is_some();
+                if admitted_announce.is_empty() && withdraw.is_empty() {
                     super::retire_vec(&mut withdraw, &mut || self.replacement_checkpoint(false));
                     batch.retire_with(
                         &mut || self.replacement_checkpoint(false),
@@ -5182,16 +5270,65 @@ impl RibManager {
                     super::retire_hash_set(&mut group_prior, &mut || {
                         self.replacement_checkpoint(false);
                     });
+                    if fully_covered {
+                        // Nothing this envelope owed is left unapplied, so the
+                        // caller may settle the resync it could not prove.
+                        if eligible_was_caught_up && self.selection_resync_held(peer) {
+                            self.set_selection_partial_caught_up(peer, true);
+                        }
+                        return Ok(false);
+                    }
                     return self.outbound_commit_failed(
                         peer,
                         OutboundCommitFailure::Refused(OutboundCommitRefusal::SelectionGate),
                     );
                 }
-                // Actual local provenance proves these removals. The refused
-                // batch's new admission and completion duties remain pending.
+                // Commit only the proven rows and salvaged withdrawals.
+                // Unknown rows, unproven withdrawals, markers and other
+                // families stay owed by the refused batch.
+                if !admitted_new_keys.is_empty()
+                    && self.initial_group_admitted_counts(peer).is_none()
+                {
+                    // The final receipt advances from this captured count
+                    // set. Refuse before the limiter or wire state moves
+                    // when new keys were admitted without one.
+                    super::retire_vec(&mut withdraw, &mut || {
+                        self.replacement_checkpoint(false);
+                    });
+                    batch.retire_with(
+                        &mut || self.replacement_checkpoint(false),
+                        #[cfg(test)]
+                        retirement_observer.as_deref(),
+                    );
+                    super::retire_hash_set(&mut group_prior, &mut || {
+                        self.replacement_checkpoint(false);
+                    });
+                    super::retire_hash_set(&mut admitted_new_keys, &mut || {
+                        self.replacement_checkpoint(false);
+                    });
+                    super::retire_hash_set(&mut admitted_expected, &mut || {
+                        self.replacement_checkpoint(false);
+                    });
+                    return self.outbound_commit_failed(
+                        peer,
+                        OutboundCommitFailure::Refused(OutboundCommitRefusal::SelectionGate),
+                    );
+                }
+                let local_sources = batch
+                    .local_sources
+                    .iter()
+                    .filter(|(key, _)| admitted_expected.contains(key))
+                    .map(|(key, source)| (*key, *source))
+                    .collect();
                 let mut refused = std::mem::replace(
                     &mut batch,
                     OutboundCommitBatch {
+                        unicast: AlignedUnicastPayload {
+                            announce: admitted_announce.into(),
+                            next_hop_override: admitted_actions.into(),
+                        },
+                        local_sources,
+                        announce_source_exclusion: None,
                         withdraw,
                         ..OutboundCommitBatch::default()
                     },
@@ -5202,7 +5339,11 @@ impl RibManager {
                     retirement_observer.as_deref(),
                 );
                 shared_unicast_precommit = None;
-                refused_withdrawals = true;
+                fresh_unicast = None;
+                held_admission_partial = true;
+                held_admission_covered = fully_covered;
+                held_admission_new_keys = Some(admitted_new_keys);
+                held_admission_expected = Some(admitted_expected);
             }
         }
         // The basis of a clean regroup's seal, which stands in for a proof.
@@ -5222,9 +5363,6 @@ impl RibManager {
                 retirement_observer.as_deref(),
             );
             super::retire_hash_set(&mut group_prior, &mut || self.replacement_checkpoint(false));
-            super::retire_vec(&mut refused_withdrawal_prefixes, &mut || {
-                self.replacement_checkpoint(false);
-            });
             return self.outbound_commit_failed(
                 peer,
                 OutboundCommitFailure::Refused(OutboundCommitRefusal::EvpnRecovery),
@@ -6176,9 +6314,6 @@ impl RibManager {
                 if let Some(observer) = &retirement_observer {
                     observer("evpn_count_candidate_retirement_after");
                 }
-                super::retire_vec(&mut refused_withdrawal_prefixes, &mut || {
-                    self.replacement_checkpoint(false);
-                });
                 return self.outbound_commit_failed(
                     peer,
                     OutboundCommitFailure::Refused(OutboundCommitRefusal::EvpnRecovery),
@@ -6227,9 +6362,6 @@ impl RibManager {
             if let Some(observer) = &retirement_observer {
                 observer("evpn_admission_candidate_retirement_after");
             }
-            super::retire_vec(&mut refused_withdrawal_prefixes, &mut || {
-                self.replacement_checkpoint(false);
-            });
             return self.outbound_commit_failed(
                 peer,
                 OutboundCommitFailure::Refused(OutboundCommitRefusal::EvpnRecovery),
@@ -6532,45 +6664,43 @@ impl RibManager {
             super::retire_hash_set(&mut vpn_seen, &mut || self.replacement_checkpoint(false));
         }
         let limited = self.outbound_prefix_limits.contains_key(&peer);
-        let capacity_filtered = if refused_withdrawals {
-            let update = |limits: &mut super::outbound_prefix_limits::OutboundPrefixLimits,
-                          live| {
-                let mut checkpoint =
-                    || super::checkpoint_with_summary_reader(&readiness, None, false, live);
-                for prefix in &refused_withdrawal_prefixes {
-                    checkpoint();
-                    limits.grouped_remove(prefix);
-                }
-                if let Some(counts) = refused_withdrawal_counts {
-                    for (slot, afi) in [Afi::Ipv4, Afi::Ipv6].into_iter().enumerate() {
-                        if counts[slot] == 0 {
-                            limits.grouped_clear_with_checkpoint(afi, &mut checkpoint);
-                        }
-                    }
-                }
-            };
-            if self.can_detach_summary_peer(peer) {
-                if let Some(mut limits) = self.outbound_prefix_limits.remove(&peer) {
-                    update(&mut limits, Some(self));
-                    self.outbound_prefix_limits.insert(peer, limits);
-                }
-            } else if let Some(limits) = self.outbound_prefix_limits.get_mut(&peer) {
-                update(limits, None);
-            }
-            false
-        } else {
-            self.enforce_outbound_prefix_limits(
-                peer,
-                grouped_unicast_count.is_some() || self.private_unicast_admission_incomplete(peer),
-                announce_source_exclusion,
-                &mut announce,
-                &mut next_hop_override,
-                &withdraw,
-            )
-        };
-        super::retire_vec(&mut refused_withdrawal_prefixes, &mut || {
-            self.replacement_checkpoint(false);
-        });
+        // A backstop can synthesize a withdrawal for a key this envelope
+        // also announces. Same-key ANN-wins again, now that every synthesis
+        // seam has run, so no withdrawal can strand the re-announced row.
+        if held_admission_partial {
+            let announced: FastSet<(Prefix, u32)> = announce
+                .iter()
+                .filter(|route| announce_source_exclusion != Some(route.peer))
+                .map(|route| (route.prefix, route.path_id))
+                .collect();
+            withdraw.to_mut().retain(|key| {
+                self.replacement_checkpoint(false);
+                !announced.contains(key)
+            });
+        }
+        // A proofless page may own removals the limiter's grouped state can
+        // only free with a proof. The shared removal plan over this batch's
+        // proven withdrawals proves the last path; hand that evidence to the
+        // limiter's own free path.
+        let proofless_freed =
+            (held_admission_partial && limited && !withdraw.is_empty()).then(|| {
+                self.held_admission_pre_limiter_freed(
+                    peer,
+                    &withdraw,
+                    &announce,
+                    announce_source_exclusion,
+                    held_admission_new_keys.as_ref(),
+                )
+            });
+        let capacity_filtered = self.enforce_outbound_prefix_limits(
+            peer,
+            grouped_unicast_count.is_some() || self.private_unicast_admission_incomplete(peer),
+            announce_source_exclusion,
+            &mut announce,
+            &mut next_hop_override,
+            &withdraw,
+            proofless_freed.as_ref(),
+        );
         #[cfg(test)]
         if let Some(observer) = &retirement_observer {
             observer("common_candidate_retirement_before");
@@ -6611,8 +6741,28 @@ impl RibManager {
         // A held initial join's group may contain rows this receiver has
         // never seen. Plan its actual counts from final batch identities,
         // without walking either the group or the retained proof universe.
-        let mut initial_admitted_counts = if refused_withdrawals {
-            refused_withdrawal_counts
+        let mut initial_admitted_counts = if held_admission_partial {
+            // One receipt from the final accepted identities. The writer,
+            // ledger, provenance and private bodies have not committed yet,
+            // so the captured count set is still the pre-send truth.
+            let final_keys: crate::fast_hash::FastSet<_> = announce
+                .iter()
+                .filter(|route| announce_source_exclusion != Some(route.peer))
+                .map(|route| (route.prefix, route.path_id))
+                .collect();
+            if let Some(expected) = held_admission_expected.as_ref()
+                && expected.iter().any(|key| !final_keys.contains(key))
+            {
+                // A proven row was filtered after admission; its duty is
+                // not settled by this commit.
+                held_admission_covered = false;
+            }
+            self.held_admission_final_counts(
+                peer,
+                &final_keys,
+                &withdraw,
+                held_admission_new_keys.as_ref(),
+            )
         } else {
             // Rows the member holds none of are counted without a lookup,
             // while no gate above filtered them or added a withdrawal.
@@ -7076,6 +7226,8 @@ impl RibManager {
                 lens.vpn[1],
                 rib.unicast_prefix_count(Afi::Ipv4),
                 rib.unicast_prefix_count(Afi::Ipv6),
+                rib.unicast_host_key_count(Afi::Ipv4),
+                rib.unicast_host_key_count(Afi::Ipv6),
             ]);
         }
 
@@ -7118,9 +7270,6 @@ impl RibManager {
         }
         if let Some(counts) = initial_admitted_counts {
             self.set_initial_group_admitted_counts(peer, counts);
-        }
-        if refused_withdrawals {
-            self.recover_outbound_limit_headroom(peer);
         }
 
         // ADR-0113 capacity gauges publish the committed admitted truth, so
@@ -7395,7 +7544,7 @@ impl RibManager {
         if let Some(observer) = &retirement_observer {
             observer("group_prior_retirement_after");
         }
-        if refused_withdrawals {
+        if held_admission_partial && !held_admission_covered {
             return self.outbound_commit_failed(
                 peer,
                 OutboundCommitFailure::Refused(OutboundCommitRefusal::SelectionGate),
@@ -10885,11 +11034,16 @@ impl RibManager {
         &self,
         peer: PeerId,
         withdraw: &[(Prefix, u32)],
-    ) -> (Option<[usize; 6]>, Vec<Prefix>) {
+    ) -> (Option<[usize; 8]>, Vec<Prefix>) {
         let Some(mut counts) = self.initial_group_admitted_counts(peer) else {
             return (None, Vec::new());
         };
-        let one_path_per_prefix = [counts[0] == counts[4], counts[1] == counts[5]];
+        // Any negotiated Add-Path send family, including a limit of one,
+        // carries nonzero wire path IDs. Equal path and prefix counts are
+        // then incidental; only an unnegotiated family is single-path.
+        let add_path_send = [Afi::Ipv4, Afi::Ipv6]
+            .map(|afi| self.add_path_send_max_for_family(peer, (afi, Safi::Unicast)) > 0);
+        let one_path_per_prefix = [!add_path_send[0], !add_path_send[1]];
         let private = self.adj_ribs_out.get(&peer);
         let private_lens = private.map(AdjRibOut::family_lens);
         let private_complete = [0, 1].map(|slot| {
@@ -10899,6 +11053,7 @@ impl RibManager {
         for (slot, afi) in [Afi::Ipv4, Afi::Ipv6].into_iter().enumerate() {
             if private_complete[slot] {
                 counts[4 + slot] = private.map_or(0, |rib| rib.unicast_prefix_count(afi));
+                counts[6 + slot] = private.map_or(0, |rib| rib.unicast_host_key_count(afi));
             }
         }
         self.replacement_checkpoint(true);
@@ -10910,6 +11065,9 @@ impl RibManager {
                 self.replacement_checkpoint(false);
                 let slot = usize::from(matches!(prefix, Prefix::V6(_)));
                 counts[slot] = counts[slot].checked_sub(1)?;
+                if is_unicast_host(&prefix) && counts[6 + slot] != usize::MAX {
+                    counts[6 + slot] = counts[6 + slot].checked_sub(1)?;
+                }
                 *removed.entry(prefix).or_default() += 1;
             }
             for (&prefix, &removed) in &removed {
@@ -10934,6 +11092,7 @@ impl RibManager {
                 }
                 if counts[slot] == 0 {
                     counts[4 + slot] = 0;
+                    counts[6 + slot] = 0;
                 }
             }
             Some(counts)
@@ -10945,6 +11104,236 @@ impl RibManager {
             super::retire_vec(&mut freed, &mut || self.replacement_checkpoint(false));
         }
         (planned, freed)
+    }
+
+    /// The exact refusal episode the helper-stale flush and the proofless
+    /// admission ladder share: the peer's selection resync is still held,
+    /// its proof capture or reservation was refused for an allocation or
+    /// budget cause, and no full admitted-key proof exists for the current
+    /// writer. Outside it, presence comes from the ordinary proof readers.
+    pub(in crate::manager) fn held_admission_proof_refused(&self, peer: PeerId) -> bool {
+        if !self.selection_resync_held(peer) {
+            return false;
+        }
+        if !matches!(
+            self.group_recovery_fallback(peer),
+            Some(
+                super::update_groups::RecoveryFallbackCause::PeerLimit
+                    | super::update_groups::RecoveryFallbackCause::DaemonLimit
+                    | super::update_groups::RecoveryFallbackCause::AllocationFailure
+            )
+        ) {
+            return false;
+        }
+        self.initial_group_admitted(peer).is_none()
+    }
+
+    /// Unicast families whose own resync is parked for this writer: pending
+    /// and still gated. A family the hold never parked is never admitted
+    /// through the refused-proof witness.
+    fn held_admission_unicast_families(&self, peer: PeerId) -> [bool; 2] {
+        let (Some(session), Some(outbound)) = (
+            self.outbound_session_ids.get(&peer),
+            self.outbound_peers.get(&peer),
+        ) else {
+            return [false; 2];
+        };
+        let Some(record) = self.live_sessions.get(&peer).and_then(|records| {
+            records.iter().find(|record| {
+                record.session_id == *session && record.outbound_tx.same_channel(outbound)
+            })
+        }) else {
+            return [false; 2];
+        };
+        [Afi::Ipv4, Afi::Ipv6].map(|afi| {
+            let index = usize::from(afi == Afi::Ipv6);
+            record.selection_partial_pending[index] && self.selection_deferred((afi, Safi::Unicast))
+        })
+    }
+
+    /// Whether this writer's wire still holds `prefix`/`path_id`, under the
+    /// active refused-proof episode. `Some(true)` is exact current-writer
+    /// local provenance (or an exact private body); `Some(false)` is a
+    /// negative the family receipt proves; `None` is unknown and callers
+    /// must keep the key owed. Add-Path negatives need exact private bodies:
+    /// count equality is not used to infer them.
+    pub(in crate::manager) fn refusal_unicast_key_admitted(
+        &self,
+        peer: PeerId,
+        prefix: Prefix,
+        path_id: u32,
+    ) -> Option<bool> {
+        if !self.held_admission_proof_refused(peer) {
+            return None;
+        }
+        let counts = self.initial_group_admitted_counts(peer)?;
+        let slot = usize::from(matches!(prefix, Prefix::V6(_)));
+        let rib = self.adj_ribs_out.get(&peer);
+        if self.grouped_member_of(peer).is_none() {
+            let rib = rib?;
+            if rib.family_lens().unicast[slot] == counts[slot] {
+                // A complete private table is exact per key, Add-Path
+                // included: every admitted row has its body here.
+                return Some(rib.get(&prefix, path_id).is_some());
+            }
+        }
+        if rib.is_some_and(|rib| rib.local_export_source(&prefix, path_id).is_some()) {
+            return Some(true);
+        }
+        let family = prefix_family(&prefix);
+        if self
+            .peer_add_path_send_families
+            .get(&peer)
+            .is_some_and(|families| families.contains(&family))
+        {
+            return None;
+        }
+        let rib = rib?;
+        let afi = if slot == 0 { Afi::Ipv4 } else { Afi::Ipv6 };
+        if counts[slot] != usize::MAX && counts[slot] == rib.local_unicast_key_count(afi) {
+            // Every admitted key in this family is this writer's local
+            // provenance, so a missed exact key is absent from the wire.
+            return Some(false);
+        }
+        if path_id == 0
+            && crate::adj_rib_out::is_unicast_host(&prefix)
+            && counts[6 + slot] != usize::MAX
+            && counts[6 + slot] == rib.local_unicast_host_key_count(afi)
+        {
+            // Unrelated aggregates stay outside the host receipt; a missed
+            // host key is absent while the host counts agree.
+            return Some(false);
+        }
+        None
+    }
+
+    /// Whether a key proven present must be re-announced. Only an exact
+    /// private body and action prove this writer's wire already carries the
+    /// exact row. A dirty grouped row has no actual-body proof: its grouped
+    /// prior is the desired table, not what was sent, so a same-key
+    /// re-announcement is the safe answer. It is count-neutral (the key and
+    /// prefix are already admitted), and it keeps a body change right before
+    /// coverage is reported.
+    fn refusal_present_update_needed(
+        &self,
+        peer: PeerId,
+        route: &crate::route::Route,
+        action: Option<&rustbgpd_policy::NextHopAction>,
+    ) -> bool {
+        if self.grouped_member_of(peer).is_some() {
+            return true;
+        }
+        self.adj_ribs_out.get(&peer).is_none_or(|rib| {
+            rib.get(&route.prefix, route.path_id).is_none_or(|stored| {
+                !super::helpers::unicast_routes_equal(
+                    stored,
+                    rib.next_hop_override(&route.prefix, route.path_id),
+                    route,
+                    action,
+                )
+            })
+        })
+    }
+
+    /// A wire debit needs evidence on this writer, not just an intention
+    /// to withdraw. Count a key once even if two backstops supplied it.
+    fn held_withdrawal_receipt(
+        &self,
+        peer: PeerId,
+        withdraw: &[(Prefix, u32)],
+        excluded: Option<&FastSet<(Prefix, u32)>>,
+    ) -> (Option<[usize; 8]>, Vec<Prefix>) {
+        let rib = self.adj_ribs_out.get(&peer);
+        let mut seen = FastSet::default();
+        let proven: Vec<_> = withdraw
+            .iter()
+            .copied()
+            .filter(|key| {
+                self.replacement_checkpoint(false);
+                !excluded.is_some_and(|keys| keys.contains(key))
+                    && rib.is_some_and(|rib| rib.local_export_source(&key.0, key.1).is_some())
+                    && seen.insert(*key)
+            })
+            .collect();
+        self.removed_rtbh_withdrawal_counts(peer, &proven)
+    }
+
+    /// The receipt after a proofless partial admission, computed once from
+    /// the final accepted identities. The writer, ledger, provenance and
+    /// private bodies have not committed yet, so the captured count set is
+    /// still the pre-send truth. Proven removals reuse the shared RTBH
+    /// withdrawal plan (deduplicated, each subtracted once); each proven new
+    /// final key adds one key and host slot, and its distinct prefix adds
+    /// once only when it is actually missing.
+    fn held_admission_final_counts(
+        &self,
+        peer: PeerId,
+        final_keys: &FastSet<(Prefix, u32)>,
+        withdraw: &[(Prefix, u32)],
+        new_keys: Option<&FastSet<(Prefix, u32)>>,
+    ) -> Option<[usize; 8]> {
+        let rib = self.adj_ribs_out.get(&peer);
+        let (counts, freed) = self.held_withdrawal_receipt(peer, withdraw, Some(final_keys));
+        let Some(mut counts) = counts else {
+            // A withdrawal-only page may predate the first receipt. A
+            // witnessed new key cannot: its negative came from that receipt.
+            debug_assert!(self.initial_group_admitted_counts(peer).is_none());
+            debug_assert!(new_keys.is_none_or(FastSet::is_empty));
+            return None;
+        };
+        let freed: FastSet<Prefix> = freed.into_iter().collect();
+        let mut new_prefixes: FastSet<Prefix> = FastSet::default();
+        if let Some(new_keys) = new_keys {
+            for key in final_keys {
+                self.replacement_checkpoint(false);
+                if !new_keys.contains(key) {
+                    continue;
+                }
+                let slot = usize::from(matches!(key.0, Prefix::V6(_)));
+                counts[slot] = counts[slot].saturating_add(1);
+                if is_unicast_host(&key.0) {
+                    counts[6 + slot] = counts[6 + slot].saturating_add(1);
+                }
+                if !new_prefixes.insert(key.0) {
+                    continue;
+                }
+                // Missing before this commit: the receipt already removed the
+                // prefix's last path, or no body holds the prefix. A complete
+                // private Add-Path table counts its surviving paths here; an
+                // incomplete one never admitted a new key.
+                let absent_before = self.add_path_send_max_for_prefix(peer, &key.0) == 0
+                    || freed.contains(&key.0)
+                    || rib.is_none_or(|rib| rib.iter_prefix(&key.0).next().is_none());
+                if absent_before {
+                    counts[4 + slot] = counts[4 + slot].saturating_add(1);
+                }
+            }
+        }
+        Some(counts)
+    }
+
+    /// The prefixes a proofless page provably removes last, for the
+    /// limiter's own free path: the shared removal plan over the pre-limiter
+    /// proven withdrawals, minus prefixes this batch reannounces. Linear in
+    /// the current batch.
+    fn held_admission_pre_limiter_freed(
+        &self,
+        peer: PeerId,
+        withdraw: &[(Prefix, u32)],
+        announce: &[crate::route::Route],
+        source_exclusion: Option<PeerId>,
+        new_keys: Option<&FastSet<(Prefix, u32)>>,
+    ) -> FastSet<Prefix> {
+        let announced_prefixes: FastSet<Prefix> = announce
+            .iter()
+            .filter(|route| source_exclusion != Some(route.peer))
+            .map(|route| route.prefix)
+            .collect();
+        let (_, freed) = self.held_withdrawal_receipt(peer, withdraw, new_keys);
+        freed
+            .into_iter()
+            .filter(|prefix| !announced_prefixes.contains(prefix))
+            .collect()
     }
 
     /// Partial recovery exports local RTBH while ordinary admitted rows stay frozen.
@@ -15045,5 +15434,15 @@ impl RibManager {
         let applied =
             self.apply_batched_group_transition(source, destination, members, &mut receipt);
         (applied, receipt.destination_ensures)
+    }
+
+    /// Drive the private RTBH withdrawal plan against a synthetic receipt,
+    /// without widening the production seam's visibility.
+    pub(in crate::manager) fn removed_rtbh_withdrawal_counts_for_test(
+        &self,
+        peer: PeerId,
+        withdraw: &[(Prefix, u32)],
+    ) -> (Option<[usize; 8]>, Vec<Prefix>) {
+        self.removed_rtbh_withdrawal_counts(peer, withdraw)
     }
 }

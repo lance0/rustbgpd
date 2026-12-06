@@ -101,7 +101,7 @@ use payload::{
 
 use super::helpers::{LOCAL_PEER, routes_equal, vpn_routes_equal_for_target};
 use super::{PolicyFilteredRouteKey, RibManager, RtcMembership};
-use crate::adj_rib_out::AdjRibOut;
+use crate::adj_rib_out::{AdjRibOut, is_unicast_host};
 use crate::route::{EvpnRibRoute, Route, VpnRibRoute, VpnRibRouteKey};
 use crate::update::{
     DatasetSwap, ExactExportKey, RibCommandError, RouteQueryKey, UpdateGroupClassification,
@@ -3531,7 +3531,7 @@ impl RibManager {
             .flatten()
     }
 
-    pub(super) fn initial_group_admitted_counts(&self, peer: PeerId) -> Option<[usize; 6]> {
+    pub(super) fn initial_group_admitted_counts(&self, peer: PeerId) -> Option<[usize; 8]> {
         if !self.retain_initial_group_admitted(peer) {
             return None;
         }
@@ -3553,29 +3553,34 @@ impl RibManager {
         if self.initial_group_admitted(peer).is_none() {
             return;
         }
-        let mut counts = [0; 6];
+        let mut counts = [0; 8];
         let mut previous_prefix = None;
         if let Some(admitted) = self.initial_group_admitted(peer) {
             for key in admitted.iter_with_checkpoint(|force| self.replacement_checkpoint(force)) {
-                let slot = match key {
+                let (slot, host) = match key {
                     ExactExportKey::Unicast(prefix, _) => {
                         let slot = usize::from(matches!(prefix, Prefix::V6(_)));
                         if previous_prefix != Some(prefix) {
                             counts[4 + slot] += 1;
                             previous_prefix = Some(prefix);
                         }
-                        slot
+                        (slot, is_unicast_host(&prefix))
                     }
-                    ExactExportKey::Vpn(key) => 2 + usize::from(key.afi_safi().0 == Afi::Ipv6),
+                    ExactExportKey::Vpn(key) => {
+                        (2 + usize::from(key.afi_safi().0 == Afi::Ipv6), false)
+                    }
                     _ => continue,
                 };
                 counts[slot] += 1;
+                if host {
+                    counts[6 + slot] += 1;
+                }
             }
         }
         self.set_initial_group_admitted_counts(peer, counts);
     }
 
-    pub(super) fn set_initial_group_admitted_counts(&mut self, peer: PeerId, counts: [usize; 6]) {
+    pub(super) fn set_initial_group_admitted_counts(&mut self, peer: PeerId, counts: [usize; 8]) {
         if let Some(session) = self.outbound_session_ids.get(&peer).copied()
             && let Some(record) = self.newest_live_session_mut(peer, session)
         {
@@ -3594,7 +3599,7 @@ impl RibManager {
         peer: PeerId,
         announce: &[Route],
         source_exclusion: Option<PeerId>,
-    ) -> Option<[usize; 6]> {
+    ) -> Option<[usize; 8]> {
         let mut counts = self.initial_group_admitted_counts(peer)?;
         #[cfg(test)]
         if let Some(admitted) = self.initial_group_admitted(peer) {
@@ -3618,6 +3623,9 @@ impl RibManager {
             let slot = usize::from(matches!(route.prefix, Prefix::V6(_)));
             counts[slot] = counts[slot].checked_add(1)?;
             counts[4 + slot] = counts[4 + slot].checked_add(1)?;
+            if is_unicast_host(&route.prefix) && counts[6 + slot] != usize::MAX {
+                counts[6 + slot] = counts[6 + slot].checked_add(1)?;
+            }
         }
         Some(counts)
     }
@@ -3632,7 +3640,7 @@ impl RibManager {
         source_exclusion: Option<PeerId>,
         vpn_announce: &[VpnRibRoute],
         vpn_withdraw: &[VpnRibRouteKey],
-    ) -> Option<[usize; 6]> {
+    ) -> Option<[usize; 8]> {
         let mut counts = self.initial_group_admitted_counts(peer)?;
         let admitted = self.initial_group_admitted(peer)?;
         let mut prefixes: crate::fast_hash::FastMap<Prefix, (usize, usize)> =
@@ -3645,6 +3653,9 @@ impl RibManager {
             if admitted.contains(&ExactExportKey::Unicast(prefix, path_id)) {
                 let slot = usize::from(matches!(prefix, Prefix::V6(_)));
                 counts[slot] = counts[slot].checked_sub(1)?;
+                if is_unicast_host(&prefix) && counts[6 + slot] != usize::MAX {
+                    counts[6 + slot] = counts[6 + slot].checked_sub(1)?;
+                }
                 let entry = prefixes.entry(prefix).or_insert_with(|| {
                     let old = admitted
                         .unicast_prefix_paths(prefix, &mut |_| self.replacement_checkpoint(false));
@@ -3671,6 +3682,9 @@ impl RibManager {
             {
                 let slot = usize::from(matches!(route.prefix, Prefix::V6(_)));
                 counts[slot] = counts[slot].checked_add(1)?;
+                if is_unicast_host(&route.prefix) && counts[6 + slot] != usize::MAX {
+                    counts[6 + slot] = counts[6 + slot].checked_add(1)?;
+                }
                 let entry = prefixes.entry(route.prefix).or_insert_with(|| {
                     let old = admitted.unicast_prefix_paths(route.prefix, &mut |_| {
                         self.replacement_checkpoint(false);
@@ -3737,6 +3751,11 @@ impl RibManager {
                     &mut |path_id| any |= changed(prefix, path_id),
                 );
                 if any {
+                    return true;
+                }
+            } else if self.add_path_send_max_for_prefix(peer, &prefix) == 0 {
+                // A keys-only handoff keeps writer provenance, not bodies.
+                if changed(prefix, 0) {
                     return true;
                 }
             } else if out.iter_prefix(&prefix).any(|route| {
@@ -3904,11 +3923,27 @@ impl RibManager {
                             lens.vpn[1],
                             rib.unicast_prefix_count(Afi::Ipv4),
                             rib.unicast_prefix_count(Afi::Ipv6),
+                            rib.unicast_host_key_count(Afi::Ipv4),
+                            rib.unicast_host_key_count(Afi::Ipv6),
                         ])
                     } else {
                         let uc = self.grouped_advertised_unicast_lens(peer)?;
                         let vpn = self.grouped_vpn_advertised_lens(peer).unwrap_or([0; 2]);
-                        Some([uc[0], uc[1], vpn[0], vpn[1], uc[0], uc[1]])
+                        // A grouped member's advertised host keys depend on its
+                        // own-source split, its exact-export rejections and lane
+                        // substitutions, so they are not derivable without a
+                        // full advertised-view walk. Leave them unknown rather
+                        // than infer zero.
+                        Some([
+                            uc[0],
+                            uc[1],
+                            vpn[0],
+                            vpn[1],
+                            uc[0],
+                            uc[1],
+                            usize::MAX,
+                            usize::MAX,
+                        ])
                     }
                 })
                 .flatten()
@@ -3925,7 +3960,29 @@ impl RibManager {
             }
             if self.initial_group_admitted(peer).is_some() {
                 self.seed_initial_group_admitted_counts(peer);
-            } else if let Some(previous) = previous {
+            } else if let Some(mut previous) = previous {
+                // The bounded capture refused, so this clean member has no
+                // receipt. No mutating work was admitted since the hook and a
+                // failed capture publishes no Complete proof, so the group
+                // table still projects the pre-capture member view. Count its
+                // host keys once, through the existing checkpointed
+                // advertised-view iterator (split horizon, exact-export
+                // rejections, outbound maxima, PCB and rs-control included).
+                // The common capture-success path seeds from the proof and
+                // never pays this walk.
+                if self.grouped_member_of(peer).is_some()
+                    && (previous[6] == usize::MAX || previous[7] == usize::MAX)
+                    && let Some(routes) = self.grouped_advertised_routes_iter(peer)
+                {
+                    let mut hosts = [0_usize; 2];
+                    for route in routes {
+                        if is_unicast_host(&route.prefix) {
+                            hosts[usize::from(matches!(route.prefix, Prefix::V6(_)))] += 1;
+                        }
+                    }
+                    previous[6] = hosts[0];
+                    previous[7] = hosts[1];
+                }
                 self.set_initial_group_admitted_counts(peer, previous);
             }
         }
@@ -3963,7 +4020,7 @@ impl RibManager {
             record.selection_initial_pending = false;
             record.selection_partial_pending = [false; 4];
             record.selection_partial_caught_up = false;
-            record.selection_initial_admitted = [0; 6];
+            record.selection_initial_admitted = [0; 8];
             record.selection_initial_admitted_valid = false;
         }
     }

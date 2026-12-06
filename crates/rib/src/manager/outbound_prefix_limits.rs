@@ -582,6 +582,7 @@ impl RibManager {
         announce_source_exclusion: Option<PeerId>,
         announce: &[crate::route::Route],
         withdraw: &[(Prefix, u32)],
+        proofless_freed: Option<&crate::fast_hash::FastSet<Prefix>>,
     ) -> Vec<FamilyVerdict> {
         let Some(limits) = self.outbound_prefix_limits.get(&peer) else {
             return Vec::new();
@@ -626,26 +627,31 @@ impl RibManager {
             self.replacement_checkpoint(true);
             for (prefix, (_, mut path_ids)) in withdrawn.drain() {
                 self.replacement_checkpoint(false);
+                // A proofless page proves its last-path removals with the
+                // capture receipt and the final batch; no admitted-key proof
+                // exists for the keys-only or ungrouped branch.
+                let receipt_freed = proofless_freed.is_some_and(|freed| freed.contains(&prefix));
                 let frees_prefix = if grouped && self.grouped_member_of(peer).is_some() {
-                    is_admitted(&prefix)
+                    is_admitted(&prefix) || receipt_freed
                 } else if grouped {
                     // A keys-only private handoff can still own several
                     // actual Add-Path ranks for this prefix. The bounded
                     // proof, rather than its incomplete body, proves the last
                     // path left; an unavailable proof never frees capacity.
-                    self.initial_group_admitted(peer).is_some_and(|proof| {
-                        let mut found = false;
-                        let mut retained = false;
-                        proof.visit_unicast_prefix_paths(
-                            prefix,
-                            &mut |force| self.replacement_checkpoint(force),
-                            &mut |path_id| {
-                                found = true;
-                                retained |= !path_ids.contains(&path_id);
-                            },
-                        );
-                        found && !retained
-                    })
+                    receipt_freed
+                        || self.initial_group_admitted(peer).is_some_and(|proof| {
+                            let mut found = false;
+                            let mut retained = false;
+                            proof.visit_unicast_prefix_paths(
+                                prefix,
+                                &mut |force| self.replacement_checkpoint(force),
+                                &mut |path_id| {
+                                    found = true;
+                                    retained |= !path_ids.contains(&path_id);
+                                },
+                            );
+                            found && !retained
+                        })
                 } else {
                     rib_out.is_some_and(|rib| {
                         // Borrow each path so a large Add-Path inventory stays checkpointed.
@@ -739,7 +745,8 @@ impl RibManager {
     /// Returns immediately for a peer with no configured limit.
     #[expect(
         clippy::too_many_lines,
-        reason = "prefix-limit commit keeps aligned filtering, admission ownership, and checkpointed cleanup together"
+        clippy::too_many_arguments,
+        reason = "prefix-limit commit keeps aligned filtering, admission ownership, proofless free evidence and checkpointed cleanup together"
     )]
     pub(super) fn enforce_outbound_prefix_limits(
         &mut self,
@@ -749,6 +756,7 @@ impl RibManager {
         announce: &mut Arc<Vec<crate::route::Route>>,
         next_hop_override: &mut Arc<Vec<Option<rustbgpd_policy::NextHopAction>>>,
         withdraw: &[(Prefix, u32)],
+        proofless_freed: Option<&crate::fast_hash::FastSet<Prefix>>,
     ) -> bool {
         let mut verdicts = self.outbound_limit_verdicts(
             peer,
@@ -756,6 +764,7 @@ impl RibManager {
             announce_source_exclusion,
             announce,
             withdraw,
+            proofless_freed,
         );
         if verdicts.is_empty() {
             return false;

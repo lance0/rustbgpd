@@ -5,6 +5,7 @@ use super::{
     OutboundCommitBatch, OutboundRouteUpdate, PacedFallbackCause, PeerId, Prefix, RibManager, Safi,
     UnicastDistributionResult, prefix_family, rs_control,
 };
+use crate::adj_rib_out::is_unicast_host;
 use crate::manager::update_groups::{
     BatchedMemberSupplement, BatchedTransitionInventory, admitted_recovery::Key,
 };
@@ -272,6 +273,9 @@ impl RibManager {
                                 self.replacement_checkpoint(false);
                             }) == 1,
                         );
+                        if is_unicast_host(&p) && counts[6 + afi] != usize::MAX {
+                            counts[6 + afi] -= 1;
+                        }
                     }
                 }
                 for row in u
@@ -290,6 +294,9 @@ impl RibManager {
                                 self.replacement_checkpoint(false);
                             }) == 0,
                         );
+                        if is_unicast_host(&row.prefix) && counts[6 + afi] != usize::MAX {
+                            counts[6 + afi] += 1;
+                        }
                     }
                 }
             }
