@@ -164,6 +164,25 @@ fn family_page_rows_and_cursors_keep_the_endpoint_of_their_page() {
             .peer_address,
         "fe80::1"
     );
+    // A received row converts once and still equals the selected-row
+    // conversion under the page's scope plus the received-row fields.
+    let mut infeasible = received.clone();
+    infeasible.route.path_id = 7;
+    infeasible.route.attributes = AttrSet::new(vec![
+        PathAttribute::Origin(rustbgpd_wire::Origin::Igp),
+        PathAttribute::Communities(vec![0xFFFF_0001]),
+    ]);
+    infeasible.selected = false;
+    infeasible.validation = FlowSpecValidationStatus::Infeasible;
+    infeasible.reason = Some("unknown_neighbor_as");
+    infeasible.pending = true;
+    for row in [&received, &infeasible] {
+        let expected = proto::ReceivedFlowSpecRouteEntry {
+            route: Some(flowspec_route_to_proto_in(&row.route, &peers)),
+            ..received_flowspec_route_to_proto(row)
+        };
+        assert_eq!(received_flowspec_route_to_proto_in(row, &peers), expected);
+    }
     assert!(
         encode_flowspec_page_key(&flowspec, &peers)
             .unwrap()
