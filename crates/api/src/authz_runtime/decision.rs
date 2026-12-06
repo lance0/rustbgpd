@@ -5,7 +5,7 @@ use tonic::codegen::http;
 use tracing::{debug, info, warn};
 
 use crate::audit::GrpcRequestSummary;
-use crate::authz::{AuthTier, GrpcMethodAuthz, PrincipalRole, method_authz};
+use crate::authz::{AuthTier, GrpcMethodAuthz, PrincipalRole, RETIRED_METHOD_PATHS, method_authz};
 
 use super::context::GrpcAuthAuditContext;
 
@@ -87,6 +87,13 @@ pub(super) fn audit_lookup_for_path(path: &str) -> GrpcAuthAuditLookup {
         GrpcAuthAuditDecision {
             tier: method.tier,
             known_method: true,
+        }
+    } else if RETIRED_METHOD_PATHS.contains(&path) {
+        // A removed RPC discloses nothing, so any caller may reach the
+        // server's UNIMPLEMENTED rather than a misleading tier denial.
+        GrpcAuthAuditDecision {
+            tier: AuthTier::Read,
+            known_method: false,
         }
     } else {
         GrpcAuthAuditDecision {

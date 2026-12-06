@@ -62,6 +62,23 @@ impl Service<Request<Body>> for InvalidArgumentService {
 }
 
 #[derive(Clone)]
+struct UnimplementedService;
+
+impl Service<Request<Body>> for UnimplementedService {
+    type Response = Response<Body>;
+    type Error = Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _req: Request<Body>) -> Self::Future {
+        Box::pin(async { Ok(Status::unimplemented("").into_http::<Body>()) })
+    }
+}
+
+#[derive(Clone)]
 struct SummaryService;
 
 impl Service<Request<Body>> for SummaryService {
@@ -276,6 +293,63 @@ fn audit_decision_treats_unknown_as_operator_only() {
     let decision = audit_decision_for_path("/rustbgpd.v1.Unknown/Nope");
     assert_eq!(decision.tier, AuthTier::OperatorOnly);
     assert!(!decision.known_method);
+}
+
+async fn retired_call(context: GrpcAuthAuditContext, bearer: Option<&str>) -> tonic::Code {
+    let layer = GrpcAuthzLayer::new(context, BgpMetrics::new());
+    let mut service = layer.layer(UnimplementedService);
+    let mut request = Request::builder().uri("/rustbgpd.v1.RibService/ListVpnRoutes");
+    if let Some(token) = bearer {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    let response = service
+        .call(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    tonic::Status::from_header_map(response.headers())
+        .unwrap()
+        .code()
+}
+
+/// Mutation proof: without the retired-path case in
+/// `audit_lookup_for_path`, the observer and the capped listener get
+/// `PermissionDenied` here.
+#[tokio::test]
+async fn retired_paths_reach_unimplemented_for_any_authenticated_caller() {
+    let observer = tier_test_context(
+        "tcp://127.0.0.1:50051",
+        AuthTier::OperatorOnly,
+        GrpcAuthnKind::BearerToken,
+        "observer.example",
+        PrincipalRole::Observer,
+    )
+    .with_bearer_token(Some("secret"));
+    assert_eq!(
+        retired_call(observer.clone(), Some("secret")).await,
+        tonic::Code::Unimplemented
+    );
+    let read_only_listener = tier_test_context(
+        "tcp://127.0.0.1:50052",
+        AuthTier::Read,
+        GrpcAuthnKind::BearerToken,
+        "operator.example",
+        PrincipalRole::Operator,
+    )
+    .with_bearer_token(Some("secret"));
+    assert_eq!(
+        retired_call(read_only_listener, Some("secret")).await,
+        tonic::Code::Unimplemented
+    );
+    assert_eq!(
+        retired_call(observer, None).await,
+        tonic::Code::Unauthenticated
+    );
+
+    let retired = audit_decision_for_path("/rustbgpd.v1.RibService/ListEvpnRoutes");
+    assert_eq!(retired.tier, AuthTier::Read);
+    assert!(!retired.known_method);
+    let unknown = audit_decision_for_path("/rustbgpd.v1.RibService/ListVpnRoutesV2");
+    assert_eq!(unknown.tier, AuthTier::OperatorOnly);
 }
 
 #[tokio::test]

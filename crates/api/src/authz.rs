@@ -944,6 +944,22 @@ pub const METHODS: &[GrpcMethodAuthz] = &[
     ),
 ];
 
+/// Paths of removed RPCs, matching `grpc.retired_methods` in
+/// `docs/reference/v1-stable-surface.json`. They are not in [`METHODS`], so
+/// without this list the layer would rank them `operator_only` and an
+/// observer or capped listener would see `PERMISSION_DENIED` instead of the
+/// server's `UNIMPLEMENTED`. The layer lets any authenticated, mapped caller
+/// through; every other unknown path stays `operator_only`.
+pub const RETIRED_METHOD_PATHS: [&str; 7] = [
+    "/rustbgpd.v1.RibService/ListBgpLsRoutes",
+    "/rustbgpd.v1.RibService/ListEvpnRoutes",
+    "/rustbgpd.v1.RibService/ListLabeledRoutes",
+    "/rustbgpd.v1.RibService/ListRtcRoutes",
+    "/rustbgpd.v1.RibService/ListTopologyLinks",
+    "/rustbgpd.v1.RibService/ListTopologyNodes",
+    "/rustbgpd.v1.RibService/ListVpnRoutes",
+];
+
 /// Find authorization metadata by full tonic method path.
 #[must_use]
 pub fn method_authz(path: &str) -> Option<&'static GrpcMethodAuthz> {
@@ -960,7 +976,7 @@ pub fn method_count_by_tier(tier: AuthTier) -> usize {
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use super::{AuthTier, METHODS, method_authz, method_count_by_tier};
+    use super::{AuthTier, METHODS, RETIRED_METHOD_PATHS, method_authz, method_count_by_tier};
     use serde_json::json;
 
     const RUSTBGPD_PROTO: &str = include_str!("../../../proto/rustbgpd.proto");
@@ -968,6 +984,8 @@ mod tests {
         include_str!("../../../proto/github.com/openconfig/gnmi/proto/gnmi/gnmi.proto");
     const INVENTORY_JSON: &str = include_str!("../../../docs/reference/grpc-method-inventory.json");
     const INVENTORY_MD: &str = include_str!("../../../docs/reference/grpc-method-inventory.md");
+    const STABLE_SURFACE_JSON: &str =
+        include_str!("../../../docs/reference/v1-stable-surface.json");
     const READ_TOTAL: &str = "| `read` | 1 | 0.8% |";
     const SENSITIVE_TOTAL: &str = "| `sensitive_read` | 77 | 58.3% |";
     const AUTHZ_SOURCE_PATH: &str = "crates/api/src/authz.rs";
@@ -1244,6 +1262,22 @@ mod tests {
                 method.service,
                 method.method
             );
+        }
+    }
+
+    #[test]
+    fn retired_paths_match_the_inventory_and_left_the_matrix() {
+        let surface = serde_json::from_str::<serde_json::Value>(STABLE_SURFACE_JSON)
+            .expect("stable surface parses");
+        let listed = surface["grpc"]["retired_methods"]
+            .as_array()
+            .expect("grpc.retired_methods")
+            .iter()
+            .map(|name| format!("/rustbgpd.v1.{}", name.as_str().unwrap().replace('.', "/")))
+            .collect::<Vec<_>>();
+        assert_eq!(listed, RETIRED_METHOD_PATHS);
+        for path in RETIRED_METHOD_PATHS {
+            assert!(method_authz(path).is_none(), "{path} is still served");
         }
     }
 
