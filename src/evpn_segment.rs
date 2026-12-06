@@ -872,7 +872,7 @@ fn build_segment_state(
     };
     let es_origin = LocalEsOriginator::new(rd, seg.esi, seg.originator_ip);
     let ead_per_es = LocalEadPerEsOriginator::new(rd, seg.esi, esi_label);
-    let mut ead_per_evi = LocalEadPerEviOriginator::new(rd, seg.esi);
+    let mut ead_per_evi = LocalEadPerEviOriginator::new(seg.esi);
     let labels: BTreeMap<EvpnInstanceId, MplsLabel> = seg
         .member_vnis
         .iter()
@@ -2609,7 +2609,11 @@ mod tests {
             config,
             es_origin: LocalEsOriginator::new(rd(65000, 100), id, ipa("10.0.0.1")),
             ead_per_es: LocalEadPerEsOriginator::new(rd(65000, 100), id, MplsLabel::new(123)),
-            ead_per_evi: LocalEadPerEviOriginator::new(rd(65000, 100), id),
+            ead_per_evi: {
+                let mut ead = LocalEadPerEviOriginator::new(id);
+                ead.set_rds(BTreeMap::from([(vni(100), rd(65000, 100))]));
+                ead
+            },
             election: DfElection::new(id, member_vnis),
             last_roles: BTreeMap::new(),
             reference_instance_id: vni(100),
