@@ -387,7 +387,8 @@ pub fn json_accepted_dynamic_range(
 }
 
 /// Describe whether a live peer was statically configured or dynamically
-/// accepted, retaining an explicit rolling-upgrade fallback for older daemons.
+/// accepted. A dynamic peer always carries its accepted range; a row without
+/// one renders as plain `dynamic`.
 pub fn neighbor_source_label(neighbor: &proto::NeighborState) -> String {
     if neighbor.retention_only == Some(true) {
         "retention only (no session or configuration)".to_string()
@@ -396,7 +397,7 @@ pub fn neighbor_source_label(neighbor: &proto::NeighborState) -> String {
     } else if let Some(range) = neighbor.accepted_dynamic_range.as_ref() {
         format!("dynamic ({}, group {})", range.prefix, range.peer_group)
     } else {
-        "dynamic (range unavailable)".to_string()
+        "dynamic".to_string()
     }
 }
 
@@ -2651,7 +2652,7 @@ mod tests {
     /// synthesizing a range from current config, or collapsing absent
     /// provenance into `static` changes one of these exact labels.
     #[test]
-    fn neighbor_source_label_distinguishes_static_captured_and_unavailable() {
+    fn neighbor_source_label_distinguishes_static_captured_and_bare_dynamic() {
         let static_peer = proto::NeighborState::default();
         assert_eq!(neighbor_source_label(&static_peer), "static");
 
@@ -2668,14 +2669,11 @@ mod tests {
             "dynamic (10.0.0.0/24, group ix-members)"
         );
 
-        let older_daemon = proto::NeighborState {
+        let no_range = proto::NeighborState {
             is_dynamic: true,
             ..Default::default()
         };
-        assert_eq!(
-            neighbor_source_label(&older_daemon),
-            "dynamic (range unavailable)"
-        );
+        assert_eq!(neighbor_source_label(&no_range), "dynamic");
 
         let retention_only = proto::NeighborState {
             retention_only: Some(true),

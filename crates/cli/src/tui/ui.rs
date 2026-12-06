@@ -450,7 +450,7 @@ fn draw_peer_detail(f: &mut Frame, app: &mut App, address: &str, theme: &Theme) 
     let rr_client = if neighbor.route_reflector_client {
         "true"
     } else {
-        "false (not configured or not exposed by older daemon)"
+        "false (not configured)"
     };
     let route_server_client = cfg.map_or_else(
         || "unknown".to_string(),
@@ -459,7 +459,7 @@ fn draw_peer_detail(f: &mut Frame, app: &mut App, address: &str, theme: &Theme) 
     let slow_peer = if neighbor.slow_peer {
         "true (queue backlog signal; not a session-health verdict)"
     } else {
-        "false (not flagged or not exposed by older daemon; not a session-health verdict)"
+        "false (not flagged; not a session-health verdict)"
     };
 
     let row = |label: &str, value: String, value_style: Style| {
@@ -1743,16 +1743,12 @@ mod tests {
         ] {
             assert_detail_row(&rendered, label, "unknown (not exposed by daemon)");
         }
-        assert_detail_row(
-            &rendered,
-            "RR Client:",
-            "false (not configured or not exposed by older daemon)",
-        );
+        assert_detail_row(&rendered, "RR Client:", "false (not configured)");
         assert_detail_row(&rendered, "Route Server Client:", "false");
         assert_detail_row(
             &rendered,
             "Slow Peer:",
-            "false (not flagged or not exposed by older daemon; not a session-health verdict)",
+            "false (not flagged; not a session-health verdict)",
         );
         assert_detail_row(&rendered, "Import:", "unknown");
         assert_detail_row(&rendered, "Export:", "unknown");

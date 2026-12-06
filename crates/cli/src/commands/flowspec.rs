@@ -497,10 +497,9 @@ pub async fn delete(
         }))
     } else {
         output::print_line(match outcome {
-            "deleted" => "FlowSpec rule deleted",
             "not_present" => "FlowSpec rule not present",
-            // An older daemon returns OK only after removing a local rule.
-            _ => "FlowSpec rule deleted (the daemon did not report an outcome)",
+            // `deleted`, or no outcome: OK without `not_present` means removed.
+            _ => "FlowSpec rule deleted",
         })
     }
 }

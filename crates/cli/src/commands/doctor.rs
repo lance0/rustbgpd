@@ -344,8 +344,8 @@ struct BfdSnapshot {
     state: String,
     diagnostic: String,
     strict: bool,
-    /// `None` is serialized as JSON null so a bundle from an older daemon does
-    /// not silently conflate unknown with a known non-AdminDown cause.
+    /// `None` is serialized as JSON null so a bundle never silently conflates
+    /// an unknown cause with a known non-AdminDown cause.
     remote_administrative_down: Option<bool>,
 }
 
@@ -560,7 +560,7 @@ fn bfd_check(session: &BfdSnapshot) -> Check {
         "down" if session.remote_administrative_down.is_none() => (
             CheckStatus::Fail,
             format!(
-                "BFD session is Down ({}) and the remote AdminDown cause is unknown; serving daemon predates field 5",
+                "BFD session is Down ({}) and the remote AdminDown cause is unknown",
                 session.diagnostic
             ),
         ),
@@ -1379,44 +1379,32 @@ fn inbound_prefix_bound_check(
     {
         return None;
     }
+    // An Established session always reports at least one negotiated family:
+    // the FSM refuses an OPEN whose family intersection is empty.
     let negotiated = neighbor
         .negotiated_session
         .as_ref()
         .map_or(&[][..], |session| session.families.as_slice());
-    let detail = if negotiated.is_empty() {
-        // No negotiated-family evidence (an older daemon): any unicast bound
-        // satisfies the check, as before per-family coverage existed.
-        if ["ipv4_unicast", "ipv6_unicast"]
-            .into_iter()
-            .any(|family| family_bounded(neighbor, family))
-        {
-            return None;
-        }
-        format!(
-            "peer {identity} is Established eBGP with no effective inbound prefix bound; configure max_prefixes, max_prefixes_ipv4_unicast, max_prefixes_ipv6_unicast, max_prefixes_received_ipv4_unicast, or max_prefixes_received_ipv6_unicast on the neighbor or its peer group"
-        )
-    } else {
-        let unbounded: Vec<String> = negotiated
-            .iter()
-            // Received VPN FlowSpec is discarded before the Adj-RIB-In
-            // (ADR-0146 §5): no route accumulates, so nothing needs a bound.
-            .filter(|family| {
-                !matches!(
-                    family.as_str(),
-                    "l3vpn_ipv4_flowspec" | "l3vpn_ipv6_flowspec"
-                )
-            })
-            .filter(|family| !family_bounded(neighbor, family))
-            .map(|family| format!("{family} ({})", family_bound_keys(family)))
-            .collect();
-        if unbounded.is_empty() {
-            return None;
-        }
-        format!(
-            "peer {identity} is Established eBGP with no effective inbound prefix bound for negotiated families {}; configure the listed key or the aggregate max_prefixes on the neighbor or its peer group",
-            unbounded.join(", ")
-        )
-    };
+    let unbounded: Vec<String> = negotiated
+        .iter()
+        // Received VPN FlowSpec is discarded before the Adj-RIB-In
+        // (ADR-0146 §5): no route accumulates, so nothing needs a bound.
+        .filter(|family| {
+            !matches!(
+                family.as_str(),
+                "l3vpn_ipv4_flowspec" | "l3vpn_ipv6_flowspec"
+            )
+        })
+        .filter(|family| !family_bounded(neighbor, family))
+        .map(|family| format!("{family} ({})", family_bound_keys(family)))
+        .collect();
+    if unbounded.is_empty() {
+        return None;
+    }
+    let detail = format!(
+        "peer {identity} is Established eBGP with no effective inbound prefix bound for negotiated families {}; configure the listed key or the aggregate max_prefixes on the neighbor or its peer group",
+        unbounded.join(", ")
+    );
     Some(Check {
         name: format!("peer.{identity}.inbound_prefix_bound"),
         status: CheckStatus::Warn,
@@ -5531,8 +5519,8 @@ address = "192.0.2.1"
 
     /// Load-bearing proof: removing the remote-AdminDown branch makes the
     /// permitted warning red; defaulting absent presence to false makes the
-    /// older-daemon Down assertion red; requiring field presence while Up
-    /// makes the healthy rolling-upgrade assertion red.
+    /// unknown-cause Down assertion red; requiring field presence while Up
+    /// makes the healthy assertion red.
     #[test]
     fn bfd_checks_distinguish_remote_admin_down_and_unknown_presence() {
         assert_eq!(
@@ -5555,25 +5543,27 @@ address = "192.0.2.1"
         assert_eq!(check.status, CheckStatus::Warn);
         assert!(check.detail.contains("BGP is permitted"));
 
-        let old_daemon = BfdSnapshot {
+        let unknown_cause = BfdSnapshot {
             remote_administrative_down: None,
             ..remote_disabled
         };
-        let check = bfd_check(&old_daemon);
+        let check = bfd_check(&unknown_cause);
         assert_eq!(check.status, CheckStatus::Fail);
-        assert!(check.detail.contains("cause is unknown"));
-        assert!(check.detail.contains("predates field 5"));
+        assert_eq!(
+            check.detail,
+            "neighbor 192.0.2.1: BFD session is Down (none) and the remote AdminDown cause is unknown"
+        );
 
-        let old_healthy = BfdSnapshot {
+        let unknown_healthy = BfdSnapshot {
             state: "up".to_string(),
             diagnostic: "none".to_string(),
-            ..old_daemon
+            ..unknown_cause
         };
-        assert_eq!(bfd_check(&old_healthy).status, CheckStatus::Ok);
+        assert_eq!(bfd_check(&unknown_healthy).status, CheckStatus::Ok);
 
         let impossible_healthy = BfdSnapshot {
             remote_administrative_down: Some(true),
-            ..old_healthy
+            ..unknown_healthy
         };
         assert_eq!(bfd_check(&impossible_healthy).status, CheckStatus::Warn);
     }
@@ -6022,26 +6012,23 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
 
     #[test]
     fn inbound_prefix_bound_requires_fresh_established_ebgp_evidence() {
-        let peer = crate::proto::NeighborState {
-            config: Some(crate::proto::NeighborConfig {
-                remote_asn: 65002,
-                ..Default::default()
-            }),
-            state: crate::proto::SessionState::Established as i32,
-            ..Default::default()
-        };
+        let peer = bound_peer(&DUAL_STACK_PEER, &[]);
         let check = inbound_prefix_bound_check("fe80::1%eth0", &peer, Some(65001)).unwrap();
         assert_eq!(check.name, "peer.fe80::1%eth0.inbound_prefix_bound");
         assert_eq!(check.status, CheckStatus::Warn);
-        for key in [
-            "max_prefixes",
-            "max_prefixes_ipv4_unicast",
-            "max_prefixes_ipv6_unicast",
-            "max_prefixes_received_ipv4_unicast",
-            "max_prefixes_received_ipv6_unicast",
-        ] {
-            assert!(check.detail.contains(key), "{}", check.detail);
-        }
+        assert_eq!(
+            check.detail,
+            "peer fe80::1%eth0 is Established eBGP with no effective inbound prefix bound for \
+             negotiated families ipv4_unicast (max_prefixes_ipv4_unicast or \
+             max_prefixes_received_ipv4_unicast), ipv6_unicast (max_prefixes_ipv6_unicast or \
+             max_prefixes_received_ipv6_unicast); configure the listed key or the aggregate \
+             max_prefixes on the neighbor or its peer group"
+        );
+        // An Established session always negotiates a family; a row with none
+        // has no family to bound.
+        let mut no_families = peer.clone();
+        no_families.negotiated_session = None;
+        assert!(inbound_prefix_bound_check("fe80::1%eth0", &no_families, Some(65001)).is_none());
         let json = json_report(
             Path::new("bundle.tar.gz"),
             false,
@@ -6090,43 +6077,23 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
 
     #[test]
     fn inbound_prefix_bound_accepts_every_effective_limit() {
-        let peer = crate::proto::NeighborState {
-            config: Some(crate::proto::NeighborConfig {
-                remote_asn: 65002,
-                ..Default::default()
-            }),
-            state: crate::proto::SessionState::Established as i32,
-            ..Default::default()
-        };
-        for (family, stage) in [
-            ("aggregate", "accepted"),
-            ("ipv4_unicast", "accepted"),
-            ("ipv6_unicast", "accepted"),
-            ("ipv4_unicast", "received"),
-            ("ipv6_unicast", "received"),
+        for (negotiated, family, stage) in [
+            ("ipv4_unicast", "aggregate", "accepted"),
+            ("ipv4_unicast", "ipv4_unicast", "accepted"),
+            ("ipv6_unicast", "ipv6_unicast", "accepted"),
+            ("ipv4_unicast", "ipv4_unicast", "received"),
+            ("ipv6_unicast", "ipv6_unicast", "received"),
         ] {
-            let mut bounded = peer.clone();
-            bounded.inbound_prefix_limits = vec![crate::proto::InboundPrefixLimitState {
-                family: family.to_string(),
-                stage: stage.to_string(),
-                limit: 100,
-                ..Default::default()
-            }];
+            let bounded = bound_peer(&[negotiated], &[(family, stage)]);
             assert!(inbound_prefix_bound_check("10.0.0.2", &bounded, Some(65001)).is_none());
         }
-        // A non-unicast family bound (for example `max_prefixes_rtc`) leaves
-        // the unicast feed and the aggregate unbounded: the warning stays.
-        let mut family_only = peer.clone();
-        family_only.inbound_prefix_limits = vec![crate::proto::InboundPrefixLimitState {
-            family: "rtc".to_string(),
-            stage: "accepted".to_string(),
-            limit: 10,
-            ..Default::default()
-        }];
+        // A bound on a family the session did not negotiate (for example
+        // `max_prefixes_rtc`) leaves the unicast feed unbounded.
+        let family_only = bound_peer(&["ipv4_unicast"], &[("rtc", "accepted")]);
         let check = inbound_prefix_bound_check("10.0.0.2", &family_only, Some(65001))
             .expect("a family-only bound must not satisfy the unicast check");
         assert_eq!(check.status, CheckStatus::Warn);
-        let mut configured = peer.clone();
+        let mut configured = bound_peer(&DUAL_STACK_PEER, &[]);
         configured.config.as_mut().unwrap().max_prefixes = 100;
         assert!(inbound_prefix_bound_check("10.0.0.2", &configured, Some(65001)).is_none());
     }
@@ -9531,6 +9498,11 @@ paths = ["x"]
         peers[4].config.as_mut().unwrap().remote_asn = 65001;
         for peer in &mut peers {
             peer.update_group = "group:1".to_string();
+            // An Established session always reports its negotiated families.
+            peer.negotiated_session = Some(rustbgpd_api::proto::NegotiatedSessionState {
+                families: vec!["ipv4_unicast".to_string()],
+                ..Default::default()
+            });
         }
         *server.state.list_neighbors_response.lock().await = peers;
         let output_dir = tempfile::tempdir().unwrap();
