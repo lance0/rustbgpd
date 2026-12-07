@@ -2934,6 +2934,13 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
          reconcile round under await_session_sweep",
     ),
     (
+        "unnumbered.rs::query_peer_retention_until",
+        1,
+        "an owned round future: RibRegistrationState::delivered (scanned because handle.rs \
+         defines it) waits for a held session end inside the round's timeout_at deadline, \
+         and reconcile_unnumbered polls it under await_session_sweep beside all other targets",
+    ),
+    (
         "unnumbered.rs::shutdown",
         1,
         "not a session: stops the discovery actor at daemon shutdown",

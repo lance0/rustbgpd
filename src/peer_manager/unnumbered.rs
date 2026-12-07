@@ -40,6 +40,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use futures::StreamExt as _;
 use rustbgpd_api::peer_types::{PeerKey, PeerLifecycleError};
 use rustbgpd_fsm::SessionState;
+use rustbgpd_transport::handle::RibRegistrationState;
 use rustbgpd_transport::{PeerCommandError, PeerHandle, StateQueryOutcome};
 use tracing::{debug, error, info, warn};
 
@@ -145,6 +146,7 @@ impl PortSessionChecks {
         deadline_at: tokio::time::Instant,
         rib_tx: tokio::sync::mpsc::Sender<rustbgpd_rib::RibUpdate>,
         rib_peer: rustbgpd_rib::PeerId,
+        registration: Option<RibRegistrationState>,
     ) -> Self {
         match request {
             PortSessionRequest::State => {
@@ -172,7 +174,8 @@ impl PortSessionChecks {
                 });
             }
             PortSessionRequest::Retention { after_shutdown } => {
-                let retention = query_peer_retention_until(rib_tx, rib_peer, deadline_at).await;
+                let retention =
+                    query_peer_retention_until(rib_tx, rib_peer, registration, deadline_at).await;
                 if after_shutdown {
                     self.retention_after = Some(retention);
                 } else {
@@ -187,22 +190,34 @@ impl PortSessionChecks {
     }
 }
 
+/// Ask the RIB what it retains for `peer` once the bound session's
+/// registration, which carries any predecessor's inherited one, has queued
+/// every session end its hand-off still delivers. `None` when the RIB lane
+/// is full or nothing answers by `deadline_at`.
 pub(super) async fn query_peer_retention_until(
     rib_tx: tokio::sync::mpsc::Sender<rustbgpd_rib::RibUpdate>,
     peer: rustbgpd_rib::PeerId,
+    registration: Option<RibRegistrationState>,
     deadline_at: tokio::time::Instant,
 ) -> Option<rustbgpd_rib::PeerRetention> {
     if deadline_at <= tokio::time::Instant::now() {
         return None;
     }
-    let (reply, response) = tokio::sync::oneshot::channel();
-    rib_tx
-        .try_send(rustbgpd_rib::RibUpdate::QueryPeerRetention { peer, reply })
-        .ok()?;
-    tokio::time::timeout_at(deadline_at, response)
-        .await
-        .ok()?
-        .ok()
+    tokio::time::timeout_at(deadline_at, async move {
+        // Asked ahead of a restart end still held for fleet rows, the RIB
+        // would report nothing retained.
+        if let Some(registration) = registration {
+            registration.delivered().await;
+        }
+        let (reply, response) = tokio::sync::oneshot::channel();
+        rib_tx
+            .try_send(rustbgpd_rib::RibUpdate::QueryPeerRetention { peer, reply })
+            .ok()?;
+        response.await.ok()
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// The discovery actor, its events, and one entry per interface-only
@@ -1362,12 +1377,21 @@ impl PeerManager {
                     let managed = self.peers.get(&key);
                     let id = managed.map(super::ManagedPeer::session_id);
                     let commands = managed.map(|managed| managed.handle().commands_sender());
+                    let registration =
+                        managed.map(|managed| managed.handle().rib_registration_state());
                     let rib_tx = self.rib_tx.clone();
                     let rib_peer = self.rib_peer_of(&key);
                     super::notifications::start_round_wait(
                         async move {
                             let checks = checks
-                                .wait(request, commands, deadline_at, rib_tx, rib_peer)
+                                .wait(
+                                    request,
+                                    commands,
+                                    deadline_at,
+                                    rib_tx,
+                                    rib_peer,
+                                    registration,
+                                )
                                 .await;
                             PortRoundCompletion::Check {
                                 name,
@@ -1988,7 +2012,10 @@ impl PeerManager {
                 // or PeerDown still waits in its own backlog for fleet rows,
                 // so this query can miss the retention that teardown leaves.
                 // That is harmless: the shutdown below is refused while the
-                // backlog holds anything, and the check runs again.
+                // backlog holds anything, and the check runs again. A
+                // predecessor's end still held after its task was aborted is
+                // in no backlog the shutdown sees; the query waits for it on
+                // the registration this session inherited.
                 if self.retained_until_next_check(name, key, checks, false)? {
                     return Ok(());
                 }
