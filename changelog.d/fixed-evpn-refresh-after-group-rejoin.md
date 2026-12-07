@@ -1,9 +1,9 @@
 ### Fixed
 
-- An EVPN ROUTE-REFRESH from a member that had just rejoined an update group
-  could reset its session. A member that was flagged slow, left its group for
-  the private path, and rejoined while a whole-table update was still queued
-  kept its private hand-off record; a refresh that arrived after the update
-  drained and before the next resync was refused for lack of a private feed,
-  and the session was reset with a Cease (Administrative Reset). The refresh
-  is now answered from the group's table.
+- An EVPN ROUTE-REFRESH could reset the requesting session with a Cease
+  (Administrative Reset). This happened when, with `slow_peer_isolation`
+  enabled, the peer was flagged slow and then rejoined its update group while
+  a whole-table update was still queued, and the refresh arrived after that
+  update drained but before the next resync. A refresh that arrived while an
+  initial EVPN End-of-RIB was still owed was deferred and not affected. The
+  refresh is now answered from the group's table.

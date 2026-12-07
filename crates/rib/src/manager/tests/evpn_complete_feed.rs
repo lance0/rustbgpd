@@ -879,6 +879,7 @@ fn grouped_refresh_with_a_stale_private_handoff_receipt_answers_without_reset() 
     assert_eq!(manager.evpn_grouped_member_of(peer), Some(destination));
     assert!(manager.has_private_evpn_handoff(peer));
     assert!(manager.outbound_operation_live(peer));
+    assert!(manager.dirty_peers.contains(&peer));
     assert_eq!(resets.load(Ordering::SeqCst), 0);
 
     drop(queued);
@@ -895,6 +896,10 @@ fn grouped_refresh_with_a_stale_private_handoff_receipt_answers_without_reset() 
     );
     assert_eq!(data.evpn_announce.len(), 1);
     assert_eq!(data.evpn_announce[0].key(), route.key());
+    assert!(
+        !manager.has_private_evpn_handoff(peer),
+        "the admitted answer moves the receipt to the group"
+    );
     let mut rest = Vec::new();
     for _ in 0..4 {
         rest.extend(std::iter::from_fn(|| output.try_recv().ok().map(delivered)));
