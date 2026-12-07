@@ -481,6 +481,25 @@ async fn required_family_rejection_reports_descriptive_sent_notification() {
     let mut config = PeerConfig::new(65001, 65002, Ipv4Addr::new(10, 0, 0, 1));
     config.families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
     config.required_families = vec![(Afi::Ipv6, Safi::Unicast)];
+    assert_open_family_refusal(
+        config,
+        Capability::MultiProtocol {
+            afi: Afi::BgpLs,
+            safi: Safi::BgpLs,
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn unmodeled_mp_only_reports_unsupported_capability() {
+    let mut config = PeerConfig::new(65001, 65002, Ipv4Addr::new(10, 0, 0, 1));
+    config.families = vec![(Afi::Ipv4, Safi::Unicast)];
+    let mp = Capability::decode(&mut &[1, 4, 0, 1, 0, 73][..]).unwrap();
+    assert_open_family_refusal(config, mp).await;
+}
+
+async fn assert_open_family_refusal(config: PeerConfig, mp: Capability) {
     let mut session = make_test_session_with_peer_config(config);
     let (client, _server) = connected_stream_pair().await;
     session.test_install_stream(client);
@@ -491,10 +510,7 @@ async fn required_family_rejection_reports_descriptive_sent_notification() {
             my_as: 65002,
             hold_time: 90,
             bgp_identifier: Ipv4Addr::new(10, 0, 0, 2),
-            capabilities: vec![Capability::MultiProtocol {
-                afi: Afi::BgpLs,
-                safi: Safi::BgpLs,
-            }],
+            capabilities: vec![mp],
         }))
         .await;
 
