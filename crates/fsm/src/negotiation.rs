@@ -164,11 +164,9 @@ pub fn validate_open(
     // No common address family: nothing could ever be exchanged on this
     // session. Reject with OPEN error / Unsupported Capability, matching
     // FRR's "Configured AFI/SAFIs do not overlap with received MP
-    // capabilities" behavior. Without `disable_ipv4_unicast` this is
-    // unreachable — the RFC 4760 §8 implicit-IPv4 fallback guarantees a
-    // non-empty intersection. Per RFC 5492 §5 the Data field lists the
-    // capabilities that caused the rejection — the MultiProtocol
-    // capabilities this speaker required and the peer did not offer.
+    // capabilities" behavior. Per RFC 5492 §5 the Data field lists the
+    // Multiprotocol capabilities this speaker required and the peer did
+    // not offer.
     if negotiated_families.is_empty() {
         let mut data = bytes::BytesMut::new();
         for (afi, safi) in config.effective_families() {
@@ -541,10 +539,9 @@ fn negotiate_hold_time(local: u16, peer: u16) -> u16 {
 /// negotiated.
 ///
 /// RFC 4760 §8 backward compatibility: IPv4 unicast is implicit only for a
-/// **capability-less legacy peer** (one that advertised no `MultiProtocol`
-/// capability at all), and only when the local family set includes it. A
-/// peer that advertised any explicit MP set has stated its complete family
-/// list — nothing is added behind its back.
+/// peer that advertised no Multiprotocol capability at all, and only
+/// when the local family set includes IPv4 unicast. A peer that advertised
+/// any MP family, supported or not, explicitly stated its family list.
 ///
 /// **IPv6-only peering:** when the peer is configured with
 /// `disable_ipv4_unicast`, the implicit IPv4 fallback is suppressed and
@@ -582,9 +579,11 @@ fn intersect_families(config: &PeerConfig, peer_caps: &[Capability]) -> Vec<(Afi
     // our own OPEN. GoBGP/FRR/BIRD all implement these semantics.
     let ipv4_unicast = (Afi::Ipv4, Safi::Unicast);
     if !result.contains(&ipv4_unicast) {
+        // A valid but unmodeled family is decoded as `Unknown` with code 1.
+        // `validate_open` has already rejected malformed MP lengths.
         let peer_advertised_any_mp = peer_caps
             .iter()
-            .any(|c| matches!(c, Capability::MultiProtocol { .. }));
+            .any(|c| c.code() == capability_code::MULTI_PROTOCOL);
         let local_advertises_mp_ipv4 = local_families.contains(&ipv4_unicast);
 
         if !peer_advertised_any_mp && local_advertises_mp_ipv4 {
@@ -1229,6 +1228,43 @@ mod tests {
             ],
         };
         assert!(validate_open(&open, &cfg).is_err());
+    }
+
+    fn assert_unmodeled_only_mp_is_a_family_mismatch(value: [u8; 4]) {
+        let mut cfg = test_config();
+        cfg.families = vec![(Afi::Ipv4, Safi::Unicast)];
+        let [hi, lo, reserved, safi] = value;
+        let tlv = [capability_code::MULTI_PROTOCOL, 4, hi, lo, reserved, safi];
+        let mut open = peer_open();
+        open.capabilities = vec![Capability::decode(&mut tlv.as_slice()).unwrap()];
+        let err = validate_open(&open, &cfg).expect_err("no advertised family overlaps");
+        assert_eq!(err.code, NotificationCode::OpenMessage);
+        assert_eq!(err.subcode, open_subcode::UNSUPPORTED_CAPABILITY);
+        // The missing local capability, not the peer's unmodeled tuple.
+        assert_eq!(
+            &err.data[..],
+            &[capability_code::MULTI_PROTOCOL, 4, 0, 1, 0, 1]
+        );
+    }
+
+    #[test]
+    fn unmodeled_mp_sr_policy_only_is_a_family_mismatch() {
+        assert_unmodeled_only_mp_is_a_family_mismatch([0, 1, 0, 73]);
+    }
+
+    #[test]
+    fn unmodeled_mp_unknown_afi_only_is_a_family_mismatch() {
+        assert_unmodeled_only_mp_is_a_family_mismatch([0, 99, 0, 1]);
+    }
+
+    #[test]
+    fn unmodeled_mp_alongside_ipv4_keeps_only_the_common_family() {
+        let mut open = peer_open();
+        let tlv = [capability_code::MULTI_PROTOCOL, 4, 0, 1, 0, 73];
+        open.capabilities
+            .push(Capability::decode(&mut tlv.as_slice()).unwrap());
+        let negotiated = validate_open(&open, &test_config()).unwrap();
+        assert_eq!(negotiated.negotiated_families, [(Afi::Ipv4, Safi::Unicast)]);
     }
 
     #[test]

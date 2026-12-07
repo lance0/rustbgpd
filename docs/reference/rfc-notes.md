@@ -1109,9 +1109,10 @@ every [IANA AFI/SAFI assignment](https://www.iana.org/assignments/address-family
   families (from `PeerConfig.families`) and the peer's advertised
   `MultiProtocol` capabilities. Only negotiated families are processed.
 - Result stored in `NegotiatedSession.negotiated_families`.
-- If neither side advertises IPv4 unicast MP-BGP capability, IPv4 unicast
-  is still implicitly supported (RFC 4760 §8 backward compat: body NLRI
-  is always IPv4).
+- IPv4 unicast is implicit only when the peer advertises no Multiprotocol
+  capability and the local configuration includes IPv4 unicast. A well-formed
+  Multiprotocol capability counts even if its AFI or SAFI is unsupported. If
+  no advertised family overlaps, the OPEN is refused with Unsupported Capability.
 
 ### IPv6 NLRI Encoding
 
@@ -1714,8 +1715,9 @@ covers Multiprotocol (length other than 4), Four-Octet AS (length other than
 4, which would leave the peer's four-octet `AS_PATH` parsed as two-octet),
 Graceful Restart (not 2 + 4n), Long-Lived Graceful Restart (not a multiple of
 7), Extended Next Hop (not a multiple of 6) and Paths-Limit (not a multiple of
-5). A well-sized value that names only unmodeled families is ignored, not
-refused.
+5). A well-sized tuple for an unsupported family is not malformed. It adds
+no negotiated family; for Multiprotocol its presence still disables implicit
+IPv4 unicast.
 
 By design the refusal is blanket. It also covers a malformed Graceful Restart
 instance followed by a well-formed one, although RFC 4724 §3 uses only the

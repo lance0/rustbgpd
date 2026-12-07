@@ -3,6 +3,13 @@
 This changelog covers the independently published `rustbgpd-fsm` crate. Daemon
 and workspace changes remain in the repository-level `CHANGELOG.md`.
 
+**[Unreleased]**
+
+- `validate_open` no longer negotiates implicit IPv4 unicast when the peer
+  advertises Multiprotocol only for unsupported families. It returns OPEN
+  Message Error / Unsupported Capability, as for any other empty family
+  intersection. Peers that omit Multiprotocol are unaffected.
+
 ## 0.15.1 - 2026-11-15
 
 - A `ConnectRetryTimerExpires` in Connect, a dial that got no answer, now
