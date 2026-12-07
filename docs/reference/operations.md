@@ -278,9 +278,16 @@ these are things to look at, not failures. These conditions are counted today:
 5. a gRPC token or TLS private key file readable beyond the daemon; see
    [credential file permissions](configuration.md#grpc-credential-file-permissions);
 6. `ipv6_unicast` configured toward eBGP neighbors on IPv4 transport with no
-   `local_ipv6_nexthop`, so IPv6 unicast export to them is withheld;
-7. a static neighbor whose effective `gr_eor_grace_time` exceeds 240 seconds,
-   longer than common helper stale-route defaults;
+   `local_ipv6_nexthop`, so IPv6 unicast export to them is withheld. Two
+   kinds of neighbor are exempt: route-server clients, which keep the
+   received IPv6 next hop, and neighbors whose export chain denies every
+   route (a TOML policy member whose default and every entry are `deny`, as
+   for a route collector);
+7. a static neighbor whose effective `gr_eor_grace_time` exceeds the
+   conservative ceiling of 240 seconds: the lower of two common helper
+   stale-route defaults (300 s on Junos, 360 s on FRR) less 60 seconds of
+   margin. It is a heuristic, because the upstream's actual limit is local
+   configuration that the GR capability does not carry;
 8. on Linux, a host IPv6 prerequisite on the `interface` of a neighbor that
    sets one: `ipv6_disabled`, `link_local_missing`, `link_local_tentative`,
    `link_local_dad_failed`, `ra_default_route` (Router Advertisements can
