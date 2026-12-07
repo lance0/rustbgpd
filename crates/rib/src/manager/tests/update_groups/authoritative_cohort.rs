@@ -848,6 +848,114 @@ fn rs_count_carry_covers_both_families_and_recounts_both_on_a_mismatch() {
     }
 }
 
+#[test]
+fn authoritative_move_drops_the_correction_for_a_source_only_key() {
+    let (mut manager, peers, mut receivers, mut views) =
+        both_families_fleet(&community_chain(0xFDE8_0001));
+    let v6 = Prefix::V6(Ipv6Prefix::new("2001:db8:1::".parse().unwrap(), 48));
+    let source = manager.grouped_member_of(peers[0]).unwrap();
+    for peer in &peers {
+        assert_eq!(
+            manager.group_ribs[&source].rs_count_adjust_for_test(*peer),
+            [-1, 0]
+        );
+    }
+
+    // The destination walk sees only matching keys. Its missing v4 row
+    // contributed -1 in OLD and must no longer count against NEW.
+    manager
+        .apply_export_policy_replacements_synchronously(batch_replacements(
+            &peers,
+            &prefix_only_chain(v6),
+        ))
+        .unwrap();
+    assert_eq!(
+        manager
+            .policy_transition_stats
+            .batched_authoritative_shared_members,
+        peers.len()
+    );
+    for (index, peer) in peers.iter().enumerate() {
+        let group = &manager.group_ribs[&manager.grouped_member_of(*peer).unwrap()];
+        assert_eq!(
+            group.rs_count_adjust_for_test(*peer),
+            [0, 0],
+            "member {index} adjust"
+        );
+        assert_eq!(
+            group.family_counts_for(*peer),
+            vec![((Afi::Ipv6, Safi::Unicast), 1)]
+        );
+        absorb(&mut receivers[index], &mut views[index]);
+        assert_eq!(views[index], BTreeSet::from([v6]));
+    }
+}
+
+#[test]
+fn authoritative_move_recounts_when_the_suppressed_winner_changes_peer() {
+    let (mut manager, peers, mut receivers) = direct_clean_transition_fixture(
+        &community_chain(0xFDE8_0001),
+        2,
+        0,
+        None,
+        Some(CONTROL_ASN),
+    );
+    let prefix = fixture_prefix(0);
+    let IpAddr::V4(own) = peers[0].addr() else {
+        unreachable!("IPv4 fixture")
+    };
+    let route = |sender| tagged(make_route_with_lp(prefix, sender, 100), 65_000);
+    manager.handle_update(super::super::lifecycle::test_routes_received(
+        peers[0],
+        vec![route(own)],
+    ));
+    while manager.process_next_route_chunk() {}
+    let source = manager.grouped_member_of(peers[0]).unwrap();
+    assert_eq!(
+        manager.group_ribs[&source].rs_count_adjust_for_test(peers[0]),
+        [0, 0]
+    );
+    let mut view = wire_view(&mut receivers[0]);
+    assert!(
+        view.is_empty(),
+        "split horizon excludes the receiver's own route"
+    );
+
+    // Exercise different winners in two coherent group tables: keep OLD's
+    // installed row, then build NEW from the newly selected Loc-RIB winner.
+    let replacement = route(OVERLAP_SOURCE);
+    assert!(
+        manager
+            .loc_rib
+            .recompute(Prefix::V4(prefix), std::iter::once(&replacement))
+    );
+    manager
+        .apply_export_policy_replacements_synchronously(batch_replacements(
+            &peers,
+            &community_chain(0xFDE8_0002),
+        ))
+        .unwrap();
+    assert_eq!(
+        manager
+            .policy_transition_stats
+            .batched_authoritative_shared_members,
+        peers.len()
+    );
+    let group = &manager.group_ribs[&manager.grouped_member_of(peers[0]).unwrap()];
+    assert_eq!(
+        group.table.get(&Prefix::V4(prefix), 0).unwrap().peer,
+        replacement.peer
+    );
+    assert_eq!(
+        group.rs_count_adjust_for_test(peers[0]),
+        [-1, 0],
+        "NEW needs the suppression correction"
+    );
+    assert_eq!(group.family_counts_for(peers[0]), Vec::new());
+    absorb(&mut receivers[0], &mut view);
+    assert!(view.is_empty(), "the replacement winner is suppressed");
+}
+
 /// A full writer does not hold the membership move: both members install
 /// into the destination. Only the refused emitter is marked dirty and takes
 /// the exact recount; the qualified peer still carries its count.
