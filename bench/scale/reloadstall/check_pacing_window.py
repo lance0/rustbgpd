@@ -28,14 +28,17 @@ JOBS = PRE_AUTHORITATIVE_COHORT_JOBS + ("authoritative_cohort",)
 PRE_RS_CONTROL_CAUSES = LEGACY_CAUSES + ("inventory_missing", "inventory_incomplete", "inventory_rejected",
                                         "dirty_proof_retired", "exact_export", "small_departure",
                                         "outbound_credit")
-CAUSES = PRE_RS_CONTROL_CAUSES + ("rs_control_changed",)
+PRE_RS_CONTROL_MEMBER_CAUSES = PRE_RS_CONTROL_CAUSES + ("rs_control_changed",)
+CAUSES = PRE_RS_CONTROL_MEMBER_CAUSES + ("rs_control_member",)
 LEGACY_FALLBACKS = {f"{job}/{cause}" for job in LEGACY_JOBS for cause in LEGACY_CAUSES}
 PRE_RELEASE_SELECTION_FALLBACKS = {f"{job}/{cause}" for job in PRE_RELEASE_SELECTION_JOBS
                                    for cause in PRE_RS_CONTROL_CAUSES}
 PRE_RS_CONTROL_FALLBACKS = {f"{job}/{cause}" for job in PRE_AUTHORITATIVE_COHORT_JOBS
                             for cause in PRE_RS_CONTROL_CAUSES}
 PRE_AUTHORITATIVE_COHORT_FALLBACKS = {f"{job}/{cause}" for job in PRE_AUTHORITATIVE_COHORT_JOBS
-                                     for cause in CAUSES}
+                                     for cause in PRE_RS_CONTROL_MEMBER_CAUSES}
+PRE_RS_CONTROL_MEMBER_FALLBACKS = {f"{job}/{cause}" for job in JOBS
+                                   for cause in PRE_RS_CONTROL_MEMBER_CAUSES}
 LABELS = {"fallbacks": {f"{job}/{cause}" for job in JOBS for cause in CAUSES},
           "transitions": {"committed", "fallback_handoff", "fallback_cleanup_error"}}
 MATRIX = Path(__file__).resolve().parent.parent / "matrix" / "verify-provenance.py"
@@ -432,7 +435,8 @@ def counter_delta(row, key):
     require(labels == LABELS[key]
             or (key == "fallbacks"
                 and labels in (LEGACY_FALLBACKS, PRE_RELEASE_SELECTION_FALLBACKS,
-                               PRE_RS_CONTROL_FALLBACKS, PRE_AUTHORITATIVE_COHORT_FALLBACKS)),
+                               PRE_RS_CONTROL_FALLBACKS, PRE_AUTHORITATIVE_COHORT_FALLBACKS,
+                               PRE_RS_CONTROL_MEMBER_FALLBACKS)),
             f"wrong {key} label roster")
     for label in values:
         integer(values, label)

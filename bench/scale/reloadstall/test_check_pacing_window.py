@@ -1,5 +1,6 @@
 import copy
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -382,7 +383,9 @@ class PairedCells(unittest.TestCase):
                                     (checker.PRE_RELEASE_SELECTION_FALLBACKS, 432, "release_selection/lag"),
                                     (checker.PRE_RS_CONTROL_FALLBACKS, 468, "clean_transition/rs_control_changed"),
                                     (checker.PRE_AUTHORITATIVE_COHORT_FALLBACKS, 481,
-                                     "authoritative_cohort/inventory_rejected")):
+                                     "authoritative_cohort/inventory_rejected"),
+                                    (checker.PRE_RS_CONTROL_MEMBER_FALLBACKS, 518,
+                                     "authoritative_cohort/rs_control_member")):
             with self.subTest(size=size):
                 old = dict.fromkeys(roster, 0)
                 self.assertEqual(len(old), size)
@@ -399,8 +402,19 @@ class PairedCells(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "roster"):
                     checker.counter_delta({"fallbacks": old}, "fallbacks")
 
+    def test_fallback_roster_matches_telemetry_labels(self):
+        source = (Path(__file__).resolve().parents[3] / "crates/telemetry/src/reason_labels.rs").read_text()
+
+        def labels(enum):
+            body = source.split(f"\nimpl {enum} {{", 1)[1].split("\nimpl ", 1)[0]
+            return set(re.findall(r'Self::\w+ => "(\w+)"', body))
+
+        # The grader compares sets; the checker's tuples append in history order.
+        self.assertEqual(labels("PacedJob"), set(checker.JOBS))
+        self.assertEqual(labels("PacedFallbackCause"), set(checker.CAUSES))
+
     def test_rejects_extra_fallback_series_on_both_legs(self):
-        self.assertEqual(len(checker.LABELS["fallbacks"]), 518)
+        self.assertEqual(len(checker.LABELS["fallbacks"]), 532)
         for jobs in (checker.JOBS[:1], checker.JOBS):
             with self.subTest(jobs=jobs):
                 windows = copy.deepcopy(self.windows)
