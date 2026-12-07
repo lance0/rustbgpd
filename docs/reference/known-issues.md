@@ -847,11 +847,14 @@ resolved.
   exact-match rows recorded in `fib-owned.json` (see the ADR-0061 entry
   above), and other crash-left rows are reported as foreign rather than
   adopted.
-- **Graceful Restart: a family added during the restart window is not
-  deferred.** After a planned restart, the selection-deferral and End-of-RIB
-  grace gates cover only the families configured at startup. A family added to
-  a roster neighbor by a reload inside the restart window is selected and
-  advertised at once, and its End-of-RIB may precede the peer's. The peer did
+- **Graceful Restart: the restart-window gates do not wait for a family
+  added during the window.** After a planned restart, selection-deferral
+  waiters and End-of-RIB grace holds cover only the families configured at
+  startup. A family added to a roster neighbor by a reload inside the restart
+  window is selected and advertised at once when no gate exists for it, and
+  its End-of-RIB may precede the peer's; when another neighbor's gate for it is
+  active, the gate holds it but releases without the added peer's
+  End-of-RIB. The peer did
   not have that family before the restart, so nothing stale is lost; the cost
   is transient churn. Make family edits after the window (the largest
   `gr_restart_time`) if that matters. See

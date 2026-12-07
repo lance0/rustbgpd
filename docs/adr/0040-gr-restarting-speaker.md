@@ -118,11 +118,13 @@ Known limit of the frozen roster in Decision item 6: the per-family
 selection-deferral gates and End-of-RIB grace holds are built once, at
 startup, from the families each roster peer has configured at that moment.
 A reload (SIGHUP, config transaction or gRPC) that adds a family to a roster
-peer inside the restart window keeps the peer in the roster but creates no
-gate or hold for the new family. That family is selected and advertised at
-once, and rustbgpd's End-of-RIB for it can reach the peer before the peer's
-own End-of-RIB for it. If another roster peer already gates that family, the
-existing gate does not wait for the newly added peer either.
+peer inside the restart window keeps the peer in the roster but makes it no
+waiter for the new family and gives it no End-of-RIB grace hold there. If no
+gate exists for that family, it is selected and advertised at once, and
+rustbgpd's End-of-RIB for it can reach the peer before the peer's own
+End-of-RIB. If another roster peer's gate for that family is active, the
+gate's family-wide hold still applies to the added peer, but the gate does not
+wait for it and can release before its End-of-RIB arrives.
 
 This is accepted rather than fixed. The peer did not negotiate the family
 with rustbgpd before the restart, so it holds no stale routes from us in that
