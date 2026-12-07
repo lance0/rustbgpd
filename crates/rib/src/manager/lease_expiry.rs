@@ -355,6 +355,7 @@ impl RibManager {
         }
         let unicast_lens = rib.unicast_lens();
         if !unicast.is_empty() {
+            self.stamp_received_write(LOCAL_PEER);
             self.finish_local_unicast_withdrawals(&unicast, unicast_lens);
         }
         if !flowspec.is_empty() {

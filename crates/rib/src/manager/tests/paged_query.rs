@@ -14,6 +14,8 @@ use crate::update::{
     route_query_key,
 };
 
+mod received_fence;
+
 async fn query_page(
     tx: &mpsc::Sender<RibUpdate>,
     scope: RouteQueryScope,
@@ -2495,6 +2497,8 @@ fn typed_route_pages_match_full_scan_with_scoped_add_path_and_family_boundaries(
                 outbound.insert(route);
             }
         }
+        // Stamped as a production writer leaves a filled source.
+        inbound.last_unicast_write = manager.route_page_table_version;
         manager.ribs.insert(peer, inbound);
     }
     manager.adj_ribs_out.insert(target, outbound);

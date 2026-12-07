@@ -1368,6 +1368,37 @@ impl RibManager {
         }
     }
 
+    /// Whether `peer`'s received view still reads as it did at `anchor`, the
+    /// shared table version its walk's first page reported. The anchor must
+    /// come from the current epoch and not be newer than `now`; the source
+    /// must still hold unicast rows, the last of its writes must be no newer
+    /// than the anchor, and so must every release edge of a family the reply
+    /// shows. A removed or emptied source refuses the walk; one rebuilt
+    /// afterwards carries a newer stamp from the writes that refilled it.
+    fn received_anchor_current(
+        &self,
+        peer: PeerId,
+        anchor: RoutePageVersion,
+        now: RoutePageVersion,
+        filter: Option<&RouteQueryFilter>,
+    ) -> bool {
+        let after_anchor = |stamp: RoutePageVersion| {
+            (stamp.epoch, stamp.generation) > (anchor.epoch, anchor.generation)
+        };
+        let visible = filter
+            .and_then(crate::update::route_query_family)
+            .map_or([true; 2], |afi| [afi == Afi::Ipv4, afi == Afi::Ipv6]);
+        anchor.epoch == now.epoch
+            && anchor.generation <= now.generation
+            && self.ribs.get(&peer).is_some_and(|rib| {
+                !rib.is_empty() && rib.last_unicast_write.is_some_and(|w| !after_anchor(w))
+            })
+            && !visible
+                .into_iter()
+                .zip(self.unicast_release_edges)
+                .any(|(shown, edge)| shown && edge.is_some_and(after_anchor))
+    }
+
     /// One bounded page of a version-fenced route listing; see
     /// [`Self::handle_query_routes_page_in_mode`].
     #[cfg(any(test, feature = "bench-internals"))]
@@ -1432,10 +1463,24 @@ impl RibManager {
             let _ = reply.send(Err(RoutePageError::Invalidated));
             return;
         }
-        if !live && expected_version.is_some_and(|expected| expected != version) {
-            let _ = reply.send(Err(RoutePageError::Invalidated));
-            return;
-        }
+        // A fenced walk of one source's received view is refused only by a
+        // change to that source's rows or a visible release edge after its
+        // anchor, and keeps reporting the anchor. Every other fenced view
+        // needs the shared version unchanged.
+        let version = match (live, scope, expected_version) {
+            (false, RouteQueryScope::Received { peer: Some(peer) }, Some(anchor)) => {
+                if !self.received_anchor_current(peer, anchor, version, filter) {
+                    let _ = reply.send(Err(RoutePageError::Invalidated));
+                    return;
+                }
+                anchor
+            }
+            (false, _, Some(expected)) if expected != version => {
+                let _ = reply.send(Err(RoutePageError::Invalidated));
+                return;
+            }
+            _ => version,
+        };
         // A grouped member that missed delivery lists what it admitted, the
         // same state unicast export explain reads: its regroup baseline, or
         // a refusal when no admitted record exists.

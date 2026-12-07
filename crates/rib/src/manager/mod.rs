@@ -1398,6 +1398,10 @@ pub struct RibManager {
     /// version; no server-side snapshots are retained.
     route_page_table_version: Option<RoutePageVersion>,
     route_page_advertised_version: Option<RoutePageVersion>,
+    /// The table version published with the last unicast selection-release
+    /// start or finish, IPv4 then IPv6. Either edge changes a received
+    /// page's `releasing` flags without touching its rows.
+    unicast_release_edges: [Option<RoutePageVersion>; 2],
     /// `FlowSpec`'s own pair: rule churn must not abort unicast or other
     /// family walks, nor unicast churn a `FlowSpec` walk. Peer, policy and
     /// group events advance both pairs.
@@ -3573,6 +3577,7 @@ impl RibManager {
             orr_rebuild_owed_updates: 0,
             route_page_table_version: Some(initial_route_page_version()),
             route_page_advertised_version: Some(initial_route_page_version()),
+            unicast_release_edges: [None; 2],
             flowspec_page_table_version: Some(initial_route_page_version()),
             flowspec_page_advertised_version: Some(initial_route_page_version()),
             test_ingest_stall,
@@ -4354,6 +4359,23 @@ impl RibManager {
         }
     }
 
+    /// Record a change to `peer`'s unicast received rows. Call it after the
+    /// turn advanced the table version, so the stamp is newer than the
+    /// anchor of every page already served; see
+    /// [`Self::received_anchor_current`].
+    pub(super) fn stamp_received_write(&mut self, peer: PeerId) {
+        let now = self.route_page_table_version;
+        if let Some(rib) = self.ribs.get_mut(&peer) {
+            rib.last_unicast_write = now;
+        }
+    }
+
+    /// Record a unicast selection-release start or finish for `afi`, after
+    /// the turn advanced the table version.
+    pub(super) fn stamp_release_edge(&mut self, afi: Afi) {
+        self.unicast_release_edges[usize::from(afi == Afi::Ipv6)] = self.route_page_table_version;
+    }
+
     /// Received and best views of every family, `FlowSpec` included.
     fn advance_table_pages(&mut self) {
         self.advance_table_pages_except_flowspec();
@@ -4438,8 +4460,16 @@ impl RibManager {
     }
 
     /// Advance every version the handled event left untouched; inner
-    /// selection and distribution may already have advanced some.
-    fn ensure_all_route_pages_advanced(&mut self, snapshot: [Option<RoutePageVersion>; 4]) {
+    /// selection and distribution may already have advanced some. Then
+    /// restamp `peer`, the event's source: a write the handler made to its
+    /// rows (stale sweeps, retention, an unlisted family removed at
+    /// failback) took the table version before this advance, which a
+    /// served anchor may equal.
+    fn ensure_all_route_pages_advanced(
+        &mut self,
+        peer: PeerId,
+        snapshot: [Option<RoutePageVersion>; 4],
+    ) {
         if self.route_page_table_version == snapshot[0] {
             self.advance_table_pages_except_flowspec();
         }
@@ -4452,6 +4482,7 @@ impl RibManager {
         if self.flowspec_page_advertised_version == snapshot[3] {
             self.advance_flowspec_advertised_pages();
         }
+        self.stamp_received_write(peer);
     }
 
     fn route_page_version(
@@ -6073,7 +6104,7 @@ impl RibManager {
                 match self.handle_peer_down(peer, session_id) {
                     SessionTeardownDisposition::DiscardStale => {}
                     SessionTeardownDisposition::FailOver => {
-                        self.ensure_all_route_pages_advanced(page_versions);
+                        self.ensure_all_route_pages_advanced(peer, page_versions);
                     }
                     SessionTeardownDisposition::NoRegistration
                     | SessionTeardownDisposition::TeardownActive => {
@@ -6084,7 +6115,7 @@ impl RibManager {
                         {
                             self.prune_exact_export_rejections();
                         }
-                        self.ensure_all_route_pages_advanced(page_versions);
+                        self.ensure_all_route_pages_advanced(peer, page_versions);
                     }
                 }
             }
@@ -7010,7 +7041,7 @@ impl RibManager {
                     peer_llgr_families,
                     llgr_stale_time,
                 ) {
-                    self.ensure_all_route_pages_advanced(page_versions);
+                    self.ensure_all_route_pages_advanced(peer, page_versions);
                 }
             }
             RibUpdate::RpkiCacheUpdate {

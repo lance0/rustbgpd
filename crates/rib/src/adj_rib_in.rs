@@ -879,6 +879,10 @@ pub struct AdjRibIn {
     /// RTC route keys where `LLGR_STALE` was injected locally (see
     /// `evpn_llgr_stale_local_tags`).
     rtc_llgr_stale_local_tags: ShardedMap<RtcRibRouteKey, ()>,
+    /// The shared route-page clock published with the last change to this
+    /// source's unicast rows; `None` until the first one. A fenced
+    /// peer-scoped received continuation anchored before it is refused.
+    pub(crate) last_unicast_write: Option<crate::update::RoutePageVersion>,
 }
 
 impl AdjRibIn {
@@ -1018,6 +1022,7 @@ impl AdjRibIn {
             vpn_llgr_stale_local_tags: ShardedMap::default(),
             labeled_llgr_stale_local_tags: ShardedMap::default(),
             rtc_llgr_stale_local_tags: ShardedMap::default(),
+            last_unicast_write: None,
         }
     }
 

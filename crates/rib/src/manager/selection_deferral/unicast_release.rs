@@ -574,8 +574,12 @@ impl RibManager {
             if !self.unicast_release_partial() {
                 self.release_readiness_count = Some(self.loc_rib.len());
             }
+            let opened = !self.owed_release_open(family);
             self.set_owed_release_open(family, true);
             self.advance_all_route_pages_except_flowspec();
+            if opened {
+                self.stamp_release_edge(afi);
+            }
             self.selection_readiness_checkpoint();
             self.release_conditional_advertisement_family(family);
             Phase::Enroll(None)
@@ -696,6 +700,7 @@ impl RibManager {
                 self.begin_release_markers(job.afi, reason, job.reason);
                 job.phase = Phase::Markers;
             }
+            let closed = self.owed_release_open(family);
             self.set_owed_release_open(family, false);
             if ![Afi::Ipv4, Afi::Ipv6]
                 .into_iter()
@@ -706,6 +711,9 @@ impl RibManager {
             self.selection_readiness_checkpoint();
             self.publish_unicast_selection_counts();
             self.advance_all_route_pages_except_flowspec();
+            if closed {
+                self.stamp_release_edge(job.afi);
+            }
             if job.terminal.is_none() {
                 return;
             }

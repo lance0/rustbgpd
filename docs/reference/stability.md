@@ -36,7 +36,9 @@ In particular:
   multi-homing, and every Linux dataplane behavior remain alpha.
 - The unicast `ListReceivedRoutes`, `ListBestRoutes` and
   `ListAdvertisedRoutes` pages keep their version fence by default: a table
-  change between pages returns `ABORTED`, which snapshot consumers rely on. The
+  change between pages returns `ABORTED`, which snapshot consumers rely on. A
+  walk of one peer's received routes is fenced on that peer's routes and on
+  release edges of the families it shows, not on other peers' changes. The
   additive `live_paging` request field opts into a live walk that finishes
   under churn (see [Pagination](api.md#pagination)). Human `rbgp rib` listings
   set it; `--json` and `--json-lines` keep the fence.
