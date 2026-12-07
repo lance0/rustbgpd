@@ -3560,6 +3560,16 @@ the table is rebuilt. A zero advertised-count for a peer whose received-count
 is still high is the expected shape of a restart in progress, not a lost
 table.
 
+The roster and its family gates are fixed at startup. A family added to a
+roster peer by a reload (SIGHUP, config transaction or gRPC) during the
+restart window is neither selection-deferred nor End-of-RIB-grace-held: it is
+selected and advertised at once, its End-of-RIB can go out before the peer's,
+and an existing gate for that family does not wait for that peer. The peer
+never negotiated the family before the restart, so no stale routes are lost;
+expect only the churn of a new family coming up. To avoid it, make family
+edits after the window closes (the largest `gr_restart_time` among
+planned-restart neighbors, from process start).
+
 For active gates, `rbgp neighbor <address>` and
 `NeighborService.GetNeighborState` also show the peer's waiter state, stamped
 session, blocking-waiter count, and remaining time. A released row retains its
