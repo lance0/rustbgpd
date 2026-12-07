@@ -402,6 +402,42 @@ fn non_helper_reconnect_keeps_the_immediate_orf_eor() {
     assert_eq!(manager.next_eor_hold_deadline(), None);
 }
 
+/// Refusing the first IMMEDIATE changes neither the family's outbound table
+/// nor when the peer gets its initial End-of-RIB.
+#[tokio::test(start_paused = true)]
+async fn first_immediate_capacity_refusal_keeps_the_gate_and_initial_eor_schedule() {
+    for old in [Open::NoGr, Open::HelperOnly, Open::Gr { restarting: false }] {
+        let mut manager = manager();
+        let (mut out_rx, mut rib) = flapped(&mut manager, old);
+        let peer = peer_v4(OBSERVER);
+        let ordinary = old == Open::NoGr;
+        let expected: &[&str] = if ordinary { &["eor"] } else { &[] };
+        assert_eq!(apply(&mut out_rx, &mut rib), expected, "at PeerUp");
+
+        super::orf::refuse_first_immediate(&mut manager, peer, 182);
+        manager.distribute_resync_request();
+        assert!(queued(&manager.peer_orf_pending, peer));
+        assert!(matches!(
+            out_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        tokio::time::advance(ORF_EOR_HOLD_CAP.saturating_sub(Duration::from_millis(1))).await;
+        manager.expire_eor_holds(tokio::time::Instant::now());
+        assert!(matches!(
+            out_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        manager.expire_eor_holds(tokio::time::Instant::now());
+        let expected: &[&str] = if ordinary { &[] } else { &["eor"] };
+        assert_eq!(apply(&mut out_rx, &mut rib), expected, "at the cap");
+        assert!(rib.is_empty());
+        assert_eq!(manager.next_eor_hold_deadline(), None);
+        assert!(queued(&manager.peer_orf_pending, peer));
+    }
+}
+
 /// The held End-of-RIB and its timer belong to the session: a session end
 /// drops both, so no cap fires into the next session, and a peer delete
 /// forgets that the peer may hold our routes. Red proof: keeping the hold

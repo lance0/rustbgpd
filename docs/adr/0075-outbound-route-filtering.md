@@ -131,3 +131,11 @@ rejection or a missing reply: the reply deadline does not cancel the work.
 Decision 7's reset and resync therefore preserve a closed gate even under
 backlog or reply timeout. A subsequent plain ROUTE-REFRESH from the peer
 still requests the family's routes with the installed filters.
+
+If the RIB refuses the entire first IMMEDIATE request for capacity, the
+family stays gated. Previously the client received the unfiltered table.
+It now receives End-of-RIB at PeerUp (at the 60-second cap for a GR
+restarter or stale-holding helper), but no routes until it sends a plain
+ROUTE-REFRESH or an accepted IMMEDIATE filter within the 4096-entry limit.
+The daemon logs the entry-limit warning and increments
+`bgp_orf_capacity_rejections_total` for the peer and family.

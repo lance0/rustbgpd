@@ -1,5 +1,9 @@
 ### Fixed
 
-- A peer whose outbound route filter is refused for exceeding the entry limit
-  no longer receives an unsolicited plain re-advertisement. A later plain
-  ROUTE-REFRESH from the peer still uses the installed filter.
+- If the RIB refuses a peer's entire first IMMEDIATE outbound route filter
+  for exceeding the 4096-entry limit, the family stays gated. Previously
+  the peer received the unfiltered table. It now gets only End-of-RIB (at
+  PeerUp, or at the 60-second cap for a GR restarter or stale-holding helper).
+  A plain ROUTE-REFRESH or an accepted IMMEDIATE filter within the limit
+  releases the routes. Look for the entry-limit warning and
+  `bgp_orf_capacity_rejections_total`.

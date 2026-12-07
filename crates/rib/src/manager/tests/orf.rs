@@ -1898,6 +1898,25 @@ fn push_session_orf(
     response.try_recv().expect("synchronous ORF reply")
 }
 
+pub(super) fn refuse_first_immediate(manager: &mut RibManager, peer: PeerId, session_id: u64) {
+    let cap = u32::try_from(crate::orf::MAX_ORF_ENTRIES).unwrap();
+    let prefix = Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0);
+    let entries = (0..=cap)
+        .map(|seq| orf_permit(seq, 0, 32, prefix))
+        .collect();
+    assert!(!manager.peer_orf_filters.contains_key(&peer));
+    let err = push_session_orf(
+        manager,
+        peer,
+        session_id,
+        WhenToRefresh::Immediate,
+        vec![entries],
+    )
+    .expect_err("the complete group exceeds the entry limit");
+    assert!(err.contains("entry limit"), "{err}");
+    assert!(!manager.peer_orf_filters.contains_key(&peer));
+}
+
 fn permit_only(
     manager: &mut RibManager,
     peer: PeerId,
