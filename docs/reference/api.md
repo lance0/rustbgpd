@@ -2319,10 +2319,23 @@ neighbor, route scope, and semantically equivalent route filters. Changing a
 scope or filter returns gRPC `INVALID_ARGUMENT`; changing only `page_size` is
 safe. Tokens are process-local and, by default, mutation-fenced: Received and Best share one
 conservative table generation, while Advertised has an independent generation.
-Any mutation in that class makes the next request fail with gRPC `ABORTED`; a peer-specific
-listing can therefore restart after an unrelated peer in the same class
-changes. The server retains no route snapshot or cursor registry. `page_size`
-is capped server-side at 1000 rows per page (0 = default of 100).
+Any mutation in that class makes the next request fail with gRPC `ABORTED`, with
+one exception. A walk of one peer's received routes (`ListReceivedRoutes` with
+a `neighbor_address`, `0.0.0.0` for local routes included) is fenced on that
+peer's routes only. Its continuation returns `ABORTED` when those routes
+changed after its first page (an UPDATE, a local route added, withdrawn,
+expired or moved to a new lease generation, graceful-restart stale marking or
+sweeps, Route Refresh completion, or a changed RPKI or ASPA verdict), when the
+peer's routes were cleared, and when startup selection release started or
+finished for an address family the response shows. Another peer's changes do
+not abort it. Every page of such a walk, the last included, reports the first
+page's `page_version` and `total_count`. A local route's `lease_remaining_ms`
+counts down between pages, and renewing a lease does not abort the walk. An
+unscoped `ListReceivedRoutes`, `ListBestRoutes` and `ListAdvertisedRoutes`
+keep the class-wide fence, so an advertised listing for one peer can still
+restart after an unrelated change. The server retains no route snapshot or
+cursor registry. `page_size` is capped server-side at 1000 rows per page
+(0 = default of 100).
 
 On a busy table a fenced walk of many pages may never finish. Set
 `live_paging` to walk the live table instead, with the cursor semantics of the
@@ -2346,7 +2359,10 @@ Every `ListRoutesResponse`, including an empty or terminal page, carries a
 `page_version` message with an `epoch` and `generation`. The pair exposes the
 same process-local consistency fence used by continuation tokens. A client may
 compare the complete pair across Received and Best pages in one logical
-capture; a changed value means the entire capture must be discarded. The
+capture; a changed value means the entire capture must be discarded. A walk of
+one peer's received routes reports its first page's pair on every page, so it
+matches a Best walk's pair only when no table change came between the two
+first pages. The
 values are opaque, may repeat after daemon restart, and are not a RIB snapshot
 generation. In particular, `page_version.generation` must never be compared
 with or substituted for a producer-local `rbgp-ribsnap/2` header generation.
@@ -2359,7 +2375,10 @@ and final pages. A present `selection_release` with no families means that
 none of the requested families was releasing when the actor answered. An
 absent message means the daemon did not report its release state.
 A zero count therefore means that no matching rows are visible yet. Release
-batches invalidate continuations through the usual scope generations. Clients
+batches invalidate continuations through the usual scope generations. A walk of
+one peer's received routes is refused after a release start or finish of a
+family the response shows, even when both happened between two of its pages,
+and continues across one of a family it does not show. Clients
 that omit the opt-in receive their page after release. Older daemons ignore the
 opt-in and finish the synchronous release before answering.
 

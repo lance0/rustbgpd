@@ -435,6 +435,10 @@ impl RibManager {
         // sweeps removed and the clear mutated: every other retained route
         // was recomputed when it was re-advertised (which cleared its stale
         // flag), and the peer's other families are untouched.
+        if !unicast_changed.is_empty() {
+            // `EndOfRib` and `PeerUp` advanced the table version first.
+            self.stamp_received_write(peer);
+        }
         let mut affected: HashSet<Prefix> = HashSet::with_capacity(unicast_changed.len());
         inventory();
         for prefix in unicast_changed {
@@ -2980,6 +2984,10 @@ impl RibManager {
                 if rib.withdraw(&prefix, path_id) {
                     affected.insert(prefix);
                 }
+            }
+            if !affected.is_empty() {
+                // `finish_route_refresh` advanced the table version first.
+                rib.last_unicast_write = self.route_page_table_version;
             }
             for key in stale_flowspec_keys.drain(..).inspect(|_| sweep()) {
                 if rib.withdraw_flowspec(&key) {

@@ -15,7 +15,9 @@ use crate::peer_types::PeerKey;
 use crate::proto;
 use crate::route_distinguisher::{format_rd, parse_family_rd, parse_rd};
 use rustbgpd_rib::manager::ROUTE_QUERY_MAX_PAGE_SIZE;
-use rustbgpd_rib::update::{ordered_route_query_filter, prefix_route_query_filter};
+use rustbgpd_rib::update::{
+    family_route_query_filter, ordered_route_query_filter, prefix_route_query_filter,
+};
 use rustbgpd_rib::{
     BgpLsFamily, BgpLsRibRoute, EvpnRibRoute, EvpnRouteQueryKey, ExplainAdvertisedRoute,
     ExplainAdvertisedRouteError, ExplainBestPath, ExplainDecision, ExportGateVerdict,
@@ -2482,11 +2484,24 @@ fn build_route_query_filter(
         return Some(ordered_route_query_filter(Some(family), known_total));
     }
     let prefix = filters.prefix.filter(|_| !filters.longer);
+    // The family whose `releasing` flag the reply shows, as
+    // `query_routes_page` masks it.
+    let family = if afi_safi == proto::AddressFamily::Ipv4Unicast as i32 {
+        Some(Afi::Ipv4)
+    } else if afi_safi == proto::AddressFamily::Ipv6Unicast as i32 {
+        Some(Afi::Ipv6)
+    } else {
+        filters.prefix.map(|prefix| match prefix {
+            Prefix::V4(_) => Afi::Ipv4,
+            Prefix::V6(_) => Afi::Ipv6,
+        })
+    };
     let matches =
         move |route: &Route| route_matches_family(route, afi_safi) && filters.matches(route);
-    Some(match prefix {
-        Some(prefix) => prefix_route_query_filter(prefix, matches),
-        None => Box::new(matches),
+    Some(match (prefix, family) {
+        (Some(prefix), _) => prefix_route_query_filter(prefix, matches),
+        (None, Some(family)) => family_route_query_filter(family, matches),
+        (None, None) => Box::new(matches),
     })
 }
 

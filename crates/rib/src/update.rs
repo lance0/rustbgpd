@@ -2212,6 +2212,8 @@ type OrderedRouteQuery = (Option<Afi>, Option<u64>);
 enum RouteQueryPlan {
     Ordered(OrderedRouteQuery),
     Prefix(Prefix),
+    /// An opaque filter that matches only this unicast family.
+    Family(Afi),
 }
 
 static ROUTE_QUERY_PLANS: OnceLock<Mutex<HashMap<usize, RouteQueryPlan>>> = OnceLock::new();
@@ -2269,6 +2271,18 @@ pub fn prefix_route_query_filter(
     )
 }
 
+/// Mark an opaque paged-query filter as matching only `family`, so a fenced
+/// continuation ignores the other family's selection-release edges, as the
+/// reply's `releasing` flags do.
+#[doc(hidden)]
+#[must_use = "the filter must be passed to a paged route query"]
+pub fn family_route_query_filter(
+    family: Afi,
+    filter: impl Fn(&Route) -> bool + Send + Sync + 'static,
+) -> RouteQueryFilter {
+    registered_route_query_filter(filter, RouteQueryPlan::Family(family))
+}
+
 fn registered_route_query_filter(
     matches: impl Fn(&Route) -> bool + Send + Sync + 'static,
     plan: RouteQueryPlan,
@@ -2309,14 +2323,25 @@ fn route_query_plan(filter: &RouteQueryFilter) -> Option<RouteQueryPlan> {
 pub(crate) fn ordered_route_query(filter: &RouteQueryFilter) -> Option<OrderedRouteQuery> {
     match route_query_plan(filter)? {
         RouteQueryPlan::Ordered(query) => Some(query),
-        RouteQueryPlan::Prefix(_) => None,
+        RouteQueryPlan::Prefix(_) | RouteQueryPlan::Family(_) => None,
     }
 }
 
 pub(crate) fn prefix_route_query(filter: &RouteQueryFilter) -> Option<Prefix> {
     match route_query_plan(filter)? {
         RouteQueryPlan::Prefix(prefix) => Some(prefix),
-        RouteQueryPlan::Ordered(_) => None,
+        RouteQueryPlan::Ordered(_) | RouteQueryPlan::Family(_) => None,
+    }
+}
+
+/// The one unicast family a paged query's filter can match, when its
+/// builder registered one; `None` when it may match both.
+pub(crate) fn route_query_family(filter: &RouteQueryFilter) -> Option<Afi> {
+    match route_query_plan(filter)? {
+        RouteQueryPlan::Ordered((family, _)) => family,
+        RouteQueryPlan::Prefix(Prefix::V4(_)) => Some(Afi::Ipv4),
+        RouteQueryPlan::Prefix(Prefix::V6(_)) => Some(Afi::Ipv6),
+        RouteQueryPlan::Family(family) => Some(family),
     }
 }
 
@@ -2360,6 +2385,27 @@ mod ordered_route_query_filter_tests {
         assert_eq!(prefix_route_query(&ordinary), None);
     }
 
+    /// The family a fenced received walk masks release edges by.
+    #[test]
+    fn each_plan_names_the_family_its_filter_can_match() {
+        let v6 = Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(
+            std::net::Ipv6Addr::UNSPECIFIED,
+            0,
+        ));
+        let opaque = family_route_query_filter(Afi::Ipv6, |_| true);
+        assert_eq!(route_query_family(&opaque), Some(Afi::Ipv6));
+        assert_eq!(ordered_route_query(&opaque), None);
+        assert_eq!(prefix_route_query(&opaque), None);
+        let exact = prefix_route_query_filter(v6, |_| true);
+        assert_eq!(route_query_family(&exact), Some(Afi::Ipv6));
+        let ordered = ordered_route_query_filter(Some(Afi::Ipv4), None);
+        assert_eq!(route_query_family(&ordered), Some(Afi::Ipv4));
+        let both = ordered_route_query_filter(None, None);
+        assert_eq!(route_query_family(&both), None);
+        let unregistered: RouteQueryFilter = Box::new(|_: &Route| true);
+        assert_eq!(route_query_family(&unregistered), None);
+    }
+
     #[test]
     fn registration_drop_removes_its_registry_entry() {
         let identity = usize::MAX;
@@ -2396,11 +2442,14 @@ mod ordered_route_query_filter_tests {
 pub type RibRowFilter<T> = Box<dyn Fn(&T) -> bool + Send + Sync>;
 
 /// Process-local scope-class mutation version bound into an opaque route-page
-/// token. The manager owns one conservative version each for Received, Best,
-/// and Advertised views, so a peer-specific walk may also be invalidated by an
-/// unrelated mutation in the same class. `epoch` advances when the generation
-/// counter rolls over; exhausting both words disables continuation rather than
-/// silently reusing a version.
+/// token. The manager owns one conservative version for the Received and Best
+/// views and one for Advertised views, so a walk of one of those views may be
+/// invalidated by an unrelated mutation in the same class. A fenced walk of
+/// one source's unicast Received view is the exception: its pages report the
+/// first page's version, and only a change to that source's rows or a
+/// visible selection-release edge after it refuses the walk. `epoch` advances
+/// when the generation counter rolls over; exhausting both words disables
+/// continuation rather than silently reusing a version.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RoutePageVersion {
     pub epoch: u64,

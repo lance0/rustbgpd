@@ -755,6 +755,12 @@ impl RibManager {
             crate::orr::rebuild_growth::record(name, reserved, capacity);
         }
 
+        if !affected.is_empty() {
+            // Retained rows turned stale or others were withdrawn. A
+            // `PeerUp` advanced the versions first; `PeerGracefulRestart`
+            // stamps again after its deferred advance.
+            self.stamp_received_write(peer);
+        }
         let mut changed = self.recompute_best(&affected);
         self.distribute_changes(&changed, &affected);
         super::retire_hash_set(&mut changed, &mut inventory);
@@ -839,6 +845,9 @@ impl RibManager {
         let mut affected = HashSet::new();
         let mut routes_revalidated = 0_u64;
         let mut changed_routes = 0_u64;
+        // Dispatch advanced the table version for this update: a source
+        // whose stored verdicts change takes it as its write stamp.
+        let now = self.route_page_table_version;
         if let Some(delta) = delta {
             // A route's RFC 6811 outcome depends only on the VRPs covering
             // its prefix, and coverage is by VRP prefix length (max_len only
@@ -852,6 +861,7 @@ impl RibManager {
             // routes revisited shrinks. Overlapping delta entries may visit
             // a route twice; revalidation is idempotent.
             for rib in self.ribs.values_mut() {
+                let changed_before = changed_routes;
                 for entry in &delta {
                     let Some(covering) = super::helpers::vrp_covering_prefix(entry) else {
                         continue;
@@ -865,9 +875,13 @@ impl RibManager {
                         },
                     );
                 }
+                if changed_routes > changed_before {
+                    rib.last_unicast_write = now;
+                }
             }
         } else {
             for rib in self.ribs.values_mut() {
+                let changed_before = changed_routes;
                 routes_revalidated += rib.revalidate_rpki_all(
                     |route| validate_route_rpki(route, &table),
                     |prefix| {
@@ -875,6 +889,9 @@ impl RibManager {
                         affected.insert(prefix);
                     },
                 );
+                if changed_routes > changed_before {
+                    rib.last_unicast_write = now;
+                }
             }
         }
 
@@ -921,7 +938,11 @@ impl RibManager {
         let mut changed_routes = 0_u64;
         let mut invalid_hops = AspaInvalidHopSummary::default();
         let contexts = crate::route::AspaContextId::snapshot();
+        // Dispatch advanced the table version for this update: a source
+        // whose stored verdicts change takes it as its write stamp.
+        let now = self.route_page_table_version;
         for rib in self.ribs.values_mut() {
+            let changed_before = changed_routes;
             rib.for_each_route_mut_accounting_rpki(|route| {
                 routes_scanned += 1;
                 // A table update can affect a verdict only when its customer
@@ -945,6 +966,9 @@ impl RibManager {
                     affected.insert(route.prefix);
                 }
             });
+            if changed_routes > changed_before {
+                rib.last_unicast_write = now;
+            }
         }
 
         if !affected.is_empty() {
@@ -1194,6 +1218,7 @@ impl RibManager {
             || had_rtc_swept;
         if !affected.is_empty() {
             info!(%peer, count = affected.len(), "swept stale routes");
+            self.stamp_received_write(peer);
             if let Some(peer_label) = &peer_label {
                 crate::manager::helpers::set_rib_prefixes(
                     &self.metrics,
@@ -1497,6 +1522,7 @@ impl RibManager {
         }
         if !affected.is_empty() {
             info!(%peer, count = affected.len(), "promoted routes to LLGR stale");
+            self.stamp_received_write(peer);
             let mut changed = self.recompute_best(&affected);
             self.distribute_changes(&changed, &affected);
             super::retire_hash_set(&mut changed, &mut checkpoint);
@@ -1816,6 +1842,7 @@ impl RibManager {
             || had_rtc_swept;
         if !affected.is_empty() {
             info!(%peer, count = affected.len(), "swept LLGR-stale routes");
+            self.stamp_received_write(peer);
             if let Some(peer_label) = &peer_label {
                 crate::manager::helpers::set_rib_prefixes(
                     &self.metrics,

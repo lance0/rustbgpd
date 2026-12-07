@@ -2802,8 +2802,11 @@ enum RouteAspaValidation {
 // Process-local consistency fence for one route-page response. Both values
 // are opaque to clients: compare the pair only for equality across one
 // logical capture. Received and Best share one table-mutation generation;
-// Advertised is independent. Never treat this as a producer snapshot version.
-// Either value may repeat after a daemon restart.
+// Advertised is independent. A unicast walk of one peer's received routes
+// reports its first page's pair on every page and is aborted only by a change
+// to that peer's routes or a startup selection-release start or finish of an
+// address family the response shows. Never treat this as a producer snapshot
+// version. Either value may repeat after a daemon restart.
 //
 // VPN, labeled, RTC, BGP-LS, EVPN and ORR topology pages report the version
 // but are not fenced by it. Their continuation is a live walk: it returns

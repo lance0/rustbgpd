@@ -247,3 +247,106 @@ async fn a_live_walk_reports_the_current_total() {
         "the page still reports the changed version"
     );
 }
+
+/// Another peer announces host route `n` of 203.0.113.0/24; returns once
+/// the RIB holds `n` of its routes, so the change lands between two pages.
+async fn announce_from(svc: &RibService, tx: &mpsc::Sender<RibUpdate>, peer: PeerId, n: u8) {
+    let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, n), 32));
+    tx.send(RibUpdate::RoutesReceived {
+        session_id: 1,
+        peer,
+        announced: vec![Route {
+            peer,
+            ..test_route(prefix, vec![])
+        }],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    })
+    .await
+    .unwrap();
+    let request = proto::ListRoutesRequest {
+        neighbor_address: peer.addr().to_string(),
+        page_size: 1,
+        ..Default::default()
+    };
+    for _ in 0..1_000 {
+        if page(svc, Rpc::Received, request.clone())
+            .await
+            .unwrap()
+            .total_count
+            == u64::from(n)
+        {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("the RIB never applied the other peer's UPDATE");
+}
+
+/// prefixd's read of local intent (`0.0.0.0`, page size 100, no
+/// `live_paging`) is fenced on local intent only: it finishes in three
+/// requests per family, with one version and total per walk, while another
+/// peer's UPDATE lands before every continuation. A change to local intent
+/// still aborts it.
+#[tokio::test]
+async fn prefixd_read_of_local_intent_finishes_under_another_peers_churn() {
+    let (svc, tx) = local_table().await;
+    let other = PeerId::from_addr("192.0.2.9".parse().unwrap());
+    let _outbound = super::family_pages::register_peer(&tx, other, 1).await;
+    let mut announced = 0;
+    for family in [
+        proto::AddressFamily::Ipv4Unicast,
+        proto::AddressFamily::Ipv6Unicast,
+    ] {
+        let mut req = prefixd_request(family);
+        let mut requests = 0;
+        let mut rows = BTreeSet::new();
+        let mut pair = None;
+        loop {
+            let response = page(&svc, Rpc::Received, req.clone())
+                .await
+                .unwrap_or_else(|error| panic!("{family:?} page {requests}: {error}"));
+            requests += 1;
+            let observed = (
+                response.page_version.map(|v| (v.epoch, v.generation)),
+                response.total_count,
+            );
+            assert_eq!(*pair.get_or_insert(observed), observed, "{family:?}");
+            for route in response.routes {
+                assert!(rows.insert(format!("{}/{}", route.prefix, route.prefix_length)));
+            }
+            if response.next_page_token.is_empty() {
+                break;
+            }
+            announced += 1;
+            announce_from(&svc, &tx, other, announced).await;
+            req.page_token = response.next_page_token;
+        }
+        assert_eq!(
+            (requests, rows.len()),
+            (3, usize::from(ROWS_PER_FAMILY)),
+            "{family:?}"
+        );
+    }
+
+    let family = proto::AddressFamily::Ipv4Unicast;
+    let first = page(&svc, Rpc::Received, prefixd_request(family))
+        .await
+        .unwrap();
+    inject(&tx, prefix(family, ROWS_PER_FAMILY)).await;
+    let error = page(
+        &svc,
+        Rpc::Received,
+        proto::ListRoutesRequest {
+            page_token: first.next_page_token,
+            ..prefixd_request(family)
+        },
+    )
+    .await
+    .expect_err("a change to local intent aborts the read");
+    assert_eq!(error.code(), tonic::Code::Aborted);
+}

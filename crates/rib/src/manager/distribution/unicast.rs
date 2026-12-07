@@ -1846,6 +1846,8 @@ impl RibManager {
         }
         self.update_peer_refresh_metrics(peer);
         if !affected.is_empty() {
+            // The chunk's caller advanced the table version before it.
+            self.stamp_received_write(peer);
             // Recompute Loc-RIB now — best-path, route events, and
             // partial-progress queries stay live mid-batch — but accumulate
             // the distribution and flush it once when the batch drains, so a
@@ -1972,6 +1974,8 @@ impl RibManager {
         }
         self.update_peer_refresh_metrics(peer);
         if !affected.is_empty() {
+            // The chunk's caller advanced the table version before it.
+            self.stamp_received_write(peer);
             // Every inserted prefix registers in the announcing-peers
             // reverse index BEFORE recompute — the index must never
             // under-count (see the `UnicastPrefixPeers` contract).
@@ -2046,6 +2050,7 @@ impl RibManager {
             .ribs
             .get(&LOCAL_PEER)
             .is_some_and(|rib| rib.get(&prefix, route.path_id).is_some());
+        let previous_tag = self.injected_owners.get(&key).cloned();
         // Ownership and capacity are decided before anything changes, so a
         // refused add leaves the RIB, the lease table and the attribute
         // intern table as they were.
@@ -2089,6 +2094,10 @@ impl RibManager {
             Some(_) => InjectOutcome::Replaced,
         };
         if outcome == InjectOutcome::Unchanged {
+            // A new generation or owner retags the row a page lists.
+            if self.injected_owners.get(&key) != previous_tag.as_ref() {
+                self.stamp_received_write(LOCAL_PEER);
+            }
             debug!(%prefix, ?outcome, "injected local route");
             log_started();
             return Ok((outcome, generation));
@@ -2096,6 +2105,7 @@ impl RibManager {
         let replaced = rib.insert(route);
         debug!(%prefix, ?outcome, "injected local route");
         let rib_len = rib.unicast_lens();
+        self.stamp_received_write(LOCAL_PEER);
         self.register_unicast_announcer(LOCAL_PEER, prefix);
         crate::manager::helpers::set_rib_prefixes(
             &self.metrics,
@@ -2143,6 +2153,7 @@ impl RibManager {
             .or_insert_with(|| AdjRibIn::new(LOCAL_PEER));
         if rib.withdraw(&prefix, path_id) {
             let unicast_lens = rib.unicast_lens();
+            self.stamp_received_write(LOCAL_PEER);
             let tag = self.forget_injected(&key);
             debug!(%prefix, "withdrawn injected route");
             self.finish_local_unicast_withdrawals(&HashSet::from([prefix]), unicast_lens);
