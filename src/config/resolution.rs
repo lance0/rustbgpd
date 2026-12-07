@@ -838,6 +838,13 @@ impl Config {
         if !neighbor.families.is_empty() {
             return parse_families(&neighbor.families);
         }
+        Self::group_families_for_address(group, peer_addr)
+    }
+
+    pub(super) fn group_families_for_address(
+        group: Option<&PeerGroupConfig>,
+        peer_addr: IpAddr,
+    ) -> Result<Vec<(Afi, Safi)>, ConfigError> {
         if let Some(group) = group
             && !group.families.is_empty()
         {
