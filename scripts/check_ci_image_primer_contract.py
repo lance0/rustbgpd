@@ -14,7 +14,7 @@ goes red when the rule is removed or weakened.
    take bytes from the artifact service.
 2. Build inputs. Every external `uses:` is a full commit SHA with a version
    comment, and external Dockerfile bases and workflow containers use digests.
-3. Permissions. Token scopes stay read-only apart from reviewed grants, and no
+3. Permissions. Token scopes stay read-only apart from reviewed per-job grants, and no
    workflow runs on pull_request_target.
 4. Lab wiring. Every lab job needs prime_dev_image, and each run-interop-test
    call's topology and script belong to its label and to the job's name. A
@@ -39,7 +39,6 @@ import re
 import sys
 from pathlib import Path
 
-WORKFLOWS = ("ci.yml", "audit.yml", "interop.yml", "kernel-dataplane.yml")
 LAB_WORKFLOWS = ("interop.yml", "kernel-dataplane.yml")
 # A multi-scenario job (named `m36_m37_...`) keeps running after a failed
 # scenario. Its run and teardown steps carry exactly this guard, naming the
@@ -65,8 +64,17 @@ ACTIONS = frozenset(
 COMMIT_REF = re.compile(r"[^@\s]+@[0-9a-f]{40}$")
 VERSION_TAG = re.compile(r"v\d+(?:\.\d+){0,2}$")
 IMAGE_DIGEST = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}$")
-# rustsec/audit-check posts its findings as a check-run.
-WRITE_GRANTS = {"audit.yml": {"checks"}}
+# Reviewed write grants, keyed by (workflow, job); everything else is read-only.
+WRITE_GRANTS = {
+    # rustsec/audit-check posts its findings as a check-run.
+    ("audit.yml", "audit"): {"checks"},
+    # Each platform build pushes its image to GHCR by digest.
+    ("container.yml", "build"): {"packages"},
+    # The multi-platform manifest list and its tags are pushed to GHCR.
+    ("container.yml", "publish-manifest"): {"packages"},
+    # softprops/action-gh-release creates the tagged GitHub release.
+    ("release.yml", "release"): {"contents"},
+}
 
 # A digest right after `sha256:` is an image or manifest reference, not an
 # archive checksum; an all-zero digest is a self-test's deliberate mismatch.
@@ -436,8 +444,10 @@ def _check_permissions(name: str, text: str, errors: list[str]) -> None:
         errors.append(f"{name}: no top-level permissions block")
     if "pull_request_target" in text:
         errors.append(f"{name}: runs on pull_request_target")
-    allowed = WRITE_GRANTS.get(name, set())
     for match in re.finditer(r"(?m)^( *)permissions:(.*)\n((?:\1  .*\n)*)", text):
+        # A job-level block belongs to the last job key above it.
+        jobs = re.findall(r"(?m)^  ([\w-]+):", text[: match.start()]) if match.group(1) else []
+        allowed = WRITE_GRANTS.get((name, jobs[-1] if jobs else ""), set())
         if "write" in match.group(2):
             errors.append(f"{name}: grants {match.group(2).strip()}")
         for scope, access in re.findall(r"(?m)^ *([\w-]+): *(\w+)", match.group(3)):
@@ -449,8 +459,8 @@ def check(root: Path) -> list[str]:
     errors: list[str] = []
     _check_build_inputs(root, errors)
     texts = {
-        f".github/workflows/{name}": (root / ".github/workflows" / name).read_text()
-        for name in WORKFLOWS
+        path.relative_to(root).as_posix(): path.read_text()
+        for path in sorted((root / ".github/workflows").glob("*.y*ml"))
     }
     # Every local action and installer script the workflows reach.
     pending = list(texts.values())

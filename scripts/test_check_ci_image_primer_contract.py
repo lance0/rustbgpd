@@ -444,6 +444,20 @@ class PrimerContractTests(unittest.TestCase):
                 ),
             )
 
+    def test_every_workflow_fetch_verifies_its_archive(self):
+        for relative, verify in (
+            (".github/workflows/alert-rules.yml", '"${SHA256}  prometheus.tar.gz" | sha256sum -c -'),
+            (".github/workflows/release.yml", '/tmp/nfpm.tgz" | sha256sum -c'),
+            (".github/workflows/release-install-contract.yml", '/tmp/nfpm.tgz" | sha256sum -c'),
+        ):
+            with self.subTest(relative):
+                errors = self.mutated_errors((relative, verify, verify.replace("sha256sum -c", "cat")))
+                self.assertTrue(
+                    any(e.startswith(f"{relative}:") and e.endswith(": fetches without verifying a SHA-256")
+                        for e in errors),
+                    errors,
+                )
+
     def test_nothing_streams_network_bytes_into_tar(self):
         streamed = (
             "      - name: Fetch a tool\n"
@@ -861,6 +875,26 @@ class PrimerContractTests(unittest.TestCase):
                 "runs on pull_request_target",
             ),
             ("ci.yml", (".github/workflows/ci.yml", top, ""), "no top-level permissions block"),
+            (
+                "docs-links.yml",
+                (".github/workflows/docs-links.yml", "  pull_request:\n", "  pull_request_target:\n"),
+                "runs on pull_request_target",
+            ),
+            (
+                "docs-links.yml",
+                (".github/workflows/docs-links.yml", top, "permissions:\n  contents: write\n"),
+                "grants contents: write",
+            ),
+            (
+                # A reviewed grant belongs to its job, not to the whole workflow.
+                "container.yml",
+                (
+                    ".github/workflows/container.yml",
+                    "  test:\n    runs-on: ubuntu-24.04\n",
+                    "  test:\n    runs-on: ubuntu-24.04\n    permissions:\n      packages: write\n",
+                ),
+                "grants packages: write",
+            ),
         ):
             with self.subTest(expect=expect):
                 self.assert_red(f"{name}: {expect}", edit)
