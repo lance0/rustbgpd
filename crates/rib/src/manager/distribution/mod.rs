@@ -10278,9 +10278,16 @@ impl RibManager {
         match self.begin_policy_transition_group(destination, peer, export_policy) {
             PolicyTransitionGroupStart::Maintained => {
                 self.begin_prestaged_transition_inventory(source, destination);
-                self.prestaged_inventory
-                    .as_ref()
-                    .map(|_| PrestageTable::Borrowed)
+                if self.prestaged_inventory.is_some() {
+                    Some(PrestageTable::Borrowed)
+                } else {
+                    self.note_paced_fallback(
+                        PacedJob::DestinationPrestage,
+                        PacedFallbackCause::InventoryRejected,
+                        peer,
+                    );
+                    None
+                }
             }
             PolicyTransitionGroupStart::Created => {
                 self.group_ribs

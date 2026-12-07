@@ -565,10 +565,23 @@ impl RibManager {
         job.prepare_source = prepare_source;
     }
 
+    /// A staged destination owns a private table and the Loc-RIB discovery
+    /// cursor only while it builds one. A Borrowed walk against an occupied
+    /// destination derives its proof from the incumbents' maintained table
+    /// and logs: it starts no discovery scan, so a cold first-member build
+    /// or a reload build can run beside it. An inventory-only retirement
+    /// still holds the slot: it clears the first-group commit frontier when
+    /// it drains and orders intake behind it.
+    fn destination_prestage_holds_build_slot(&self) -> bool {
+        self.pending_destination_prestage
+            .as_ref()
+            .is_some_and(|prestage| prestage.owned_destination().is_some())
+    }
+
     pub(super) fn first_group_slot_available(&self) -> bool {
         self.first_group_build.is_none()
             && self.paced_policy_destination.is_none()
-            && self.pending_destination_prestage.is_none()
+            && !self.destination_prestage_holds_build_slot()
             && !self.optional_destination_retirement_active()
             && self.completed_memberless_optional().is_none()
     }
@@ -604,7 +617,7 @@ impl RibManager {
         }
         if let Some(prepared) = self.completed_memberless_optional()
             && Some(prepared) != gid
-            && self.pending_destination_prestage.is_none()
+            && !self.destination_prestage_holds_build_slot()
             && self.first_group_build.is_none()
             && !self.optional_destination_retirement_active()
         {

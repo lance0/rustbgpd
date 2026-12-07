@@ -716,6 +716,11 @@ impl RibManager {
         };
         let start = prestaged.cursor;
         let Some(complete) = self.walk_prestaged_transition_slice(&mut prestaged) else {
+            self.note_paced_fallback(
+                PacedJob::DestinationPrestage,
+                PacedFallbackCause::GroupChanged,
+                None,
+            );
             self.prestaged_inventory = Some(prestaged);
             self.retire_prestaged_transition_inventory();
             return true;

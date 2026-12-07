@@ -1,6 +1,8 @@
 use super::commit_source_retirement::{commit_fenced, drain_retirement};
 use super::*;
 
+mod borrowed_slot;
+
 const ROWS: u32 = 2_050;
 
 fn seed_cancelled_walk(
@@ -445,9 +447,12 @@ fn occupied_inventory_cancel_keeps_the_incumbent_wire_exact() {
 
 /// A missing log invalidates the proof, not the clean operation: the clean
 /// path must rebuild under the fence and deliver the current rows instead.
+/// Intact logs must instead reconcile the same changes without a fenced scan.
 #[test]
 fn stale_occupied_inventory_is_not_taken_after_a_log_disappears() {
-    for recreate_destination in [false, true] {
+    for scenario in ["intact", "missing_log", "recreated_destination"] {
+        let intact = scenario == "intact";
+        let recreate_destination = scenario == "recreated_destination";
         let (mut manager, peers, mut receivers) = occupied_fixture(4);
         let (source, destination, policy, mut view) =
             occupy_destination(&mut manager, &peers, &mut receivers);
@@ -486,26 +491,30 @@ fn stale_occupied_inventory_is_not_taken_after_a_log_disappears() {
                 });
             }
             assert!(!manager.group_ribs.contains_key(&destination));
-        } else {
+        } else if !intact {
             manager.group_ribs.get_mut(&source).unwrap().inventory_log = None;
         }
 
         for receiver in &mut receivers[2..] {
             while receiver.try_recv().map(delivered).is_ok() {}
         }
-        let incomplete = |manager: &RibManager| {
+        let fallback = |manager: &RibManager, cause| {
             counter_metric_value(
                 &manager.metrics,
                 "bgp_rib_paced_fallback_total",
-                &[
-                    ("job", "policy_inventory"),
-                    ("cause", "inventory_incomplete"),
-                ],
+                &[("job", "policy_inventory"), ("cause", cause)],
             )
         };
-        let before = incomplete(&manager);
+        let missing = fallback(&manager, "inventory_missing");
+        let incomplete = fallback(&manager, "inventory_incomplete");
         commit_fenced(&mut manager, &peers[2..], &policy);
-        assert_eq!(incomplete(&manager) - before, 1.0);
+        // commit_fenced rejects a degraded transition. Its other alternative
+        // to a Ready take is a full scan (missing or incomplete inventory).
+        assert_eq!(fallback(&manager, "inventory_missing"), missing);
+        assert_eq!(
+            fallback(&manager, "inventory_incomplete") - incomplete,
+            if intact { 0.0 } else { 1.0 }
+        );
         assert!(manager.prestaged_inventory.is_none());
         assert!(
             manager
@@ -525,7 +534,32 @@ fn stale_occupied_inventory_is_not_taken_after_a_log_disappears() {
         for receiver in &mut receivers[2..] {
             let mut moved = BTreeMap::new();
             absorb_wire(receiver, &mut moved, &mut Vec::new());
-            assert_eq!(moved, view, "recreate={recreate_destination}");
+            assert_eq!(moved, view, "scenario={scenario}");
         }
+    }
+}
+
+/// A stale settlement must not retire the next batch's borrowed proof.
+#[test]
+fn stale_settlement_of_a_superseded_preparation_keeps_the_new_proof() {
+    let (mut manager, peers, mut receivers) = occupied_fixture(4);
+    let (_, _, policy, _) = occupy_destination(&mut manager, &peers, &mut receivers);
+    let first = std::num::NonZeroU64::new(1).unwrap();
+    let second = std::num::NonZeroU64::new(2).unwrap();
+    for batch in [first, second] {
+        let (reply, mut prepared) = oneshot::channel();
+        manager.prepare_export_policy_destination(Some(batch), peers[2], Some(&policy), reply);
+        if batch == second {
+            manager.settle_prepared_clean_batch(first);
+            assert!(
+                manager.prestaged_inventory.is_some(),
+                "stale settle took the new proof"
+            );
+        }
+        while manager.pending_destination_prestage.is_some() {
+            manager.advance_destination_prestage();
+        }
+        assert_eq!(prepared.try_recv().unwrap(), Ok(()));
+        assert_eq!(manager.prepared_clean_batch, Some(batch));
     }
 }
