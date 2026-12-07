@@ -80,7 +80,7 @@ fn take<T, E: std::fmt::Debug>(mut response: oneshot::Receiver<Result<T, E>>) ->
 
 /// Drive the parked transition to its commit, retire its inputs, and send the
 /// typed terminal reply. A handoff or a deferred member fails the cell.
-fn settle(manager: &mut RibManager, peers: &[PeerId]) -> Result<(), String> {
+pub(super) fn settle(manager: &mut RibManager, peers: &[PeerId]) -> Result<(), String> {
     let mut done = loop {
         let Some(pending) = manager.pending_clean_policy_transition.take() else {
             return Err("command parked no clean transition".into());

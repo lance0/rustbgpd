@@ -1,7 +1,7 @@
 //! A small amount of churn after Prepare must not revisit the whole payload.
 use super::*;
 use crate::manager::slice_timing::group_work;
-use commit_source_retirement::{RS_ASN, drain_retirement};
+use commit_source_retirement::{RS_ASN, commit_fenced, drain_retirement};
 
 fn visits() -> usize {
     group_work()
@@ -416,4 +416,82 @@ fn modified_tail_length_follows_the_row_through_an_interior_removal() {
     assert_eq!(rows.announce[index].local_pref(), 500);
     assert!(rows.announce[index].communities().contains(&0xFDE8_0002));
     assert!(rows.announce.iter().all(|route| route.prefix != removed));
+}
+
+/// One unfenced Prepare walk, then the clean Restore's take; never a fenced rebuild.
+#[test]
+fn occupied_destination_prepare_walks_once_and_the_clean_restore_takes_it() {
+    let old = community_chain(0xFDE8_2101);
+    let new = community_chain(0xFDE8_2102);
+    for members in [8usize, 32] {
+        let (mut manager, peers, _feeds) =
+            direct_clean_transition_fixture(&old, members * 2, 0, None, None);
+        churn_fixture_source(
+            &mut manager,
+            (0..64)
+                .map(|index| make_route_with_lp(overlap_prefix(index), OVERLAP_SOURCE, 100))
+                .collect(),
+            vec![],
+        );
+        let (incumbents, movers) = peers.split_at(members);
+        // Occupy the destination through the ordinary memberless prestage.
+        let (_, destination) = complete_prestage(&mut manager, incumbents[0], &new);
+        let _ = commit_fenced(&mut manager, incumbents, &new);
+        let slots = manager.group_ribs[&destination].table.unicast_slot_count();
+        assert_eq!(slots, 64, "dense quiet destination");
+        let before = shared_inventory_visits();
+        prepare_walk(&mut manager, movers[0], &new);
+        let prepare_visits = shared_inventory_visits() - before;
+        assert_eq!(
+            prepare_visits, slots,
+            "members={members}: one unfenced walk over every destination slot"
+        );
+
+        let before = shared_inventory_visits();
+        let fenced = visits();
+        let (reply, _response) = oneshot::channel();
+        manager.handle_update(RibUpdate::RestorePeerExportPolicies {
+            replacements: batch_replacements(movers, &new),
+            reply,
+        });
+        super::posting_visits::settle(&mut manager, movers).expect("clean restore commits");
+        let fenced_visits = shared_inventory_visits() - before;
+        assert!(
+            fenced_visits <= 1,
+            "members={members}: {fenced_visits} fenced inventory checkpoints over {slots} slots"
+        );
+        assert_eq!(visits(), fenced, "no fenced row compaction");
+        assert_eq!(
+            inventory_missing(&manager),
+            0.0,
+            "members={members}: a proven take records no inventory_missing"
+        );
+        eprintln!(
+            "members={members} slots={slots} prepare={prepare_visits} fenced={fenced_visits}"
+        );
+    }
+}
+
+fn shared_inventory_visits() -> usize {
+    crate::manager::slice_timing::checkpoints()
+        .get("shared_inventory")
+        .copied()
+        .unwrap_or(0)
+}
+
+fn inventory_missing(manager: &RibManager) -> f64 {
+    counter_metric_value(
+        &manager.metrics,
+        "bgp_rib_paced_fallback_total",
+        &[("job", "policy_inventory"), ("cause", "inventory_missing")],
+    )
+}
+
+fn prepare_walk(manager: &mut RibManager, peer: PeerId, policy: &PolicyChain) {
+    let (reply, mut response) = oneshot::channel();
+    manager.begin_destination_prestage(peer, Some(policy), reply);
+    while manager.pending_destination_prestage.is_some() {
+        manager.advance_destination_prestage();
+    }
+    assert_eq!(response.try_recv().unwrap(), Ok(()));
 }

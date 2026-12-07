@@ -5759,9 +5759,11 @@ impl RibManager {
         if let Some(pending) = &self.pending_clean_policy_transition {
             groups.extend(pending.registry_group_ids());
         }
-        if let Some(prestage) = &self.pending_destination_prestage {
-            groups.insert(prestage.destination);
-        }
+        groups.extend(
+            self.pending_destination_prestage
+                .as_ref()
+                .and_then(super::distribution::DestinationPrestage::owned_destination),
+        );
         groups.extend(self.first_group_build.as_ref().map(|job| job.gid));
         groups.extend(self.prepared_destination);
         self.replacement_checkpoint(true);
@@ -5770,7 +5772,7 @@ impl RibManager {
         let optional = self
             .pending_destination_prestage
             .as_ref()
-            .map(|prestage| prestage.destination)
+            .and_then(super::distribution::DestinationPrestage::owned_destination)
             .or(self.prepared_destination)
             .filter(|gid| {
                 self.group_ribs

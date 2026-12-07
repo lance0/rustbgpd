@@ -157,6 +157,8 @@ struct InventoryBlock {
 pub(in crate::manager) struct PrestagedTransitionInventory {
     source: usize,
     destination: usize,
+    /// True only when the walk can also build the memberless table's RS index.
+    pub(in crate::manager) memberless: bool,
     /// Every distinct RS ASN configured when the walk began; `rules` are
     /// relative to this set.
     rs_asns: Vec<u32>,
@@ -306,6 +308,7 @@ impl OptionalInventoryRetirement {
         let PrestagedTransitionInventory {
             source: _,
             destination: _,
+            memberless: _,
             rs_asns,
             cursor: _,
             initial_slots: _,
@@ -659,6 +662,7 @@ impl RibManager {
             return;
         }
         let initial_slots = new.table.unicast_slot_count();
+        let memberless = new.members.is_empty();
         let mut rs_asns = self.peer_rs_control.values().copied().collect::<Vec<_>>();
         rs_asns.sort_unstable();
         rs_asns.dedup();
@@ -673,7 +677,7 @@ impl RibManager {
         // With any rs-control peer configured, the walk also builds the
         // memberless destination's control index, so its first rs-control
         // member does not build it under the fence.
-        if !rs_asns.is_empty() {
+        if memberless && !rs_asns.is_empty() {
             let readiness = &self.replacement_readiness;
             if let Some(group) = self.group_ribs.get_mut(&destination)
                 && group.rs_members.is_empty()
@@ -686,6 +690,7 @@ impl RibManager {
         self.prestaged_inventory = Some(PrestagedTransitionInventory {
             source,
             destination,
+            memberless,
             rs_asns,
             cursor: 0,
             initial_slots,
@@ -711,11 +716,16 @@ impl RibManager {
         };
         let start = prestaged.cursor;
         let Some(complete) = self.walk_prestaged_transition_slice(&mut prestaged) else {
+            self.note_paced_fallback(
+                PacedJob::DestinationPrestage,
+                PacedFallbackCause::GroupChanged,
+                None,
+            );
             self.prestaged_inventory = Some(prestaged);
             self.retire_prestaged_transition_inventory();
             return true;
         };
-        if !prestaged.rs_asns.is_empty() {
+        if prestaged.memberless && !prestaged.rs_asns.is_empty() {
             let readiness = &self.replacement_readiness;
             if let Some(group) = self.group_ribs.get_mut(&prestaged.destination)
                 && group.rs_members.is_empty()
@@ -857,6 +867,7 @@ impl RibManager {
         // The walk indexed the original slots. This includes every later write
         // to an original or appended slot when sealing the RS-control index.
         let mut rs_logged = (matches!(outcome, PrestagedInventoryOutcome::Ready(..))
+            && prestaged.memberless
             && !prestaged.rs_asns.is_empty())
         .then(|| {
             dirty
@@ -1138,6 +1149,7 @@ impl RibManager {
         if let Some(group) = self
             .prestaged_inventory
             .as_ref()
+            .filter(|state| state.memberless)
             .and_then(|state| self.group_ribs.get_mut(&state.destination))
         {
             group.invalidate_prestaged_rs_index();
