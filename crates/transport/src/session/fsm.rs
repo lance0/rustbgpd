@@ -1268,6 +1268,8 @@ impl PeerSession {
                 }
                 Action::SessionEstablished(legacy_negotiated) => {
                     // The new session takes over from any GR-retained one.
+                    self.inherited_stale_replay = self.gr_retained_connection.get().is_some()
+                        || self.local_gr_restart_active();
                     self.gr_retained_connection.set(None);
                     let negotiated = if let Some(shared) = self.fsm.negotiated_shared() {
                         debug_assert_eq!(shared.as_ref(), legacy_negotiated.as_ref());

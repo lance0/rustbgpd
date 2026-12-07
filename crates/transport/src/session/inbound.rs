@@ -1984,6 +1984,50 @@ impl PeerSession {
         });
         (received_first_as != Some(neighbor_asn)).then_some((received_first_as, neighbor_asn))
     }
+
+    /// The RIB, not this TCP session, owns routes retained from the old
+    /// connection. Its `PeerUp` keeps listed GR/LLGR families until their
+    /// End-of-RIB. A retained connection can reconnect with the R-bit clear.
+    fn rib_may_retain(&self, family: (Afi, Safi)) -> bool {
+        !self.received_eor_families.contains(&family)
+            && self.negotiated.as_ref().is_some_and(|n| {
+                (self.inherited_stale_replay || n.peer_restart_state)
+                    && (n.peer_gr_families.iter().any(|f| (f.afi, f.safi) == family)
+                        || (n.peer_llgr_capable
+                            && n.peer_llgr_families
+                                .iter()
+                                .any(|f| (f.afi, f.safi) == family)))
+            })
+    }
+
+    /// Preserve the explicit withdrawals at the head of the batch. Normally
+    /// removing the live key also deduplicates it. Only an untracked key in
+    /// an open replay window needs a batch-local overlap check.
+    fn withdraw_rejected<K: Clone + Eq + std::hash::Hash>(
+        &mut self,
+        withdrawn: &mut Vec<K>,
+        rejected: impl IntoIterator<Item = K>,
+        family: impl Fn(&K) -> (Afi, Safi),
+        mut forget: impl FnMut(&mut Self, &K) -> bool,
+    ) {
+        let mut seen: Option<std::collections::HashSet<K>> = None;
+        for key in rejected {
+            let known = forget(self, &key);
+            if !known && !self.rib_may_retain(family(&key)) {
+                continue;
+            }
+            if (!known || seen.is_some())
+                && !withdrawn.is_empty()
+                && !seen
+                    .get_or_insert_with(|| withdrawn.iter().cloned().collect())
+                    .insert(key.clone())
+            {
+                continue;
+            }
+            withdrawn.push(key);
+        }
+    }
+
     /// RFC 7606 treat-as-withdraw primitive: drop every announcement carried
     /// in the UPDATE, withdraw any previously accepted route those
     /// announcements replace, process the explicit withdrawals normally
@@ -2078,8 +2122,6 @@ impl PeerSession {
                     path_id: 0,
                 }));
             }
-            // A loop-rejected announcement replaces only an exact route
-            // that this session previously accepted.
             if let PathAttribute::MpReachNlri(mp) = attr
                 && mp.safi == Safi::MplsVpn
                 && self.negotiated_families().contains(&(mp.afi, mp.safi))
@@ -2146,12 +2188,16 @@ impl PeerSession {
                 admission.permits(self, prefix, path_id, self.tracks_received(prefix))
             });
         }
-        for &(prefix, path_id) in &rejected_unicast {
-            if self.forget_known_path(prefix, path_id) {
-                loop_withdrawn.push((prefix, path_id));
-            }
-            self.remember_rejected_path(prefix, path_id);
-        }
+        self.withdraw_rejected(
+            &mut loop_withdrawn,
+            rejected_unicast.iter().copied(),
+            |&(p, _)| (super::prefix_afi(p), Safi::Unicast),
+            |session, &(p, id)| {
+                let known = session.forget_known_path(p, id);
+                session.remember_rejected_path(p, id);
+                known
+            },
+        );
         if self.import_explain_enabled {
             for &(prefix, path_id) in &loop_withdrawn {
                 let afi = match prefix {
@@ -2199,51 +2245,57 @@ impl PeerSession {
         for rule in &loop_fs_withdrawn {
             self.forget_flowspec(rule);
         }
-        for rule in loop_fs_rejected {
-            if self.forget_flowspec(&rule) {
-                loop_fs_withdrawn.push(rule);
-            }
-        }
+        self.withdraw_rejected(
+            &mut loop_fs_withdrawn,
+            loop_fs_rejected,
+            FlowSpecKey::family,
+            Self::forget_flowspec,
+        );
         for key in &loop_evpn_withdrawn {
             self.known_evpn.remove(key);
         }
-        for key in loop_evpn_rejected {
-            if self.known_evpn.remove(&key) {
-                loop_evpn_withdrawn.push(key);
-            }
-        }
+        self.withdraw_rejected(
+            &mut loop_evpn_withdrawn,
+            loop_evpn_rejected,
+            |_| (Afi::L2Vpn, Safi::Evpn),
+            |s, k| s.known_evpn.remove(k),
+        );
         for key in &loop_bgpls_withdrawn {
             self.known_bgpls.remove(key);
         }
-        for key in loop_bgpls_rejected {
-            if self.known_bgpls.remove(&key) {
-                loop_bgpls_withdrawn.push(key);
-            }
-        }
+        self.withdraw_rejected(
+            &mut loop_bgpls_withdrawn,
+            loop_bgpls_rejected,
+            |k| k.family.to_afi_safi(),
+            |s, k| s.known_bgpls.remove(k),
+        );
         for key in &loop_l3vpn_withdrawn {
             self.forget_vpn(key);
         }
-        for key in loop_l3vpn_rejected {
-            if self.forget_vpn(&key) {
-                loop_l3vpn_withdrawn.push(key);
-            }
-        }
+        self.withdraw_rejected(
+            &mut loop_l3vpn_withdrawn,
+            loop_l3vpn_rejected,
+            VpnRibRouteKey::afi_safi,
+            Self::forget_vpn,
+        );
         for key in &loop_labeled_withdrawn {
             self.forget_labeled(key);
         }
-        for key in loop_labeled_rejected {
-            if self.forget_labeled(&key) {
-                loop_labeled_withdrawn.push(key);
-            }
-        }
+        self.withdraw_rejected(
+            &mut loop_labeled_withdrawn,
+            loop_labeled_rejected,
+            LabeledRibRouteKey::afi_safi,
+            Self::forget_labeled,
+        );
         for key in &loop_rtc_withdrawn {
             self.known_rtc.remove(key);
         }
-        for key in loop_rtc_rejected {
-            if self.known_rtc.remove(&key) {
-                loop_rtc_withdrawn.push(key);
-            }
-        }
+        self.withdraw_rejected(
+            &mut loop_rtc_withdrawn,
+            loop_rtc_rejected,
+            |_| (Afi::Ipv4, Safi::RtConstrain),
+            |s, k| s.known_rtc.remove(k),
+        );
         // This RFC 7606/loop-rejection path only removes accepted routes, but
         // every rejected announcement still counts toward a configured
         // pre-policy received bound, so enforce (which also publishes the
@@ -2462,7 +2514,7 @@ impl PeerSession {
         clippy::too_many_lines,
         reason = "UPDATE handling keeps validation, import policy, RIB enqueue, and FSM side effects ordered"
     )]
-    async fn process_decoded_update(
+    pub(super) async fn process_decoded_update(
         &mut self,
         update: Option<&rustbgpd_wire::UpdateMessage>,
         revised: rustbgpd_wire::RevisedParsedUpdate,
@@ -4283,60 +4335,35 @@ impl PeerSession {
                 }
             }
         }
-        // A pre-policy safety rejection replaces any prior accepted route
-        // under the same wire identity. Explicit withdrawals above win on
-        // overlap; first-seen rejected announcements remain silent.
-        for (prefix, path_id) in otc_rejected_unicast {
-            self.remember_rejected_path(prefix, path_id);
-            if self.forget_known_path(prefix, path_id) {
-                withdrawn.push((prefix, path_id));
-                if explain_enabled {
-                    let afi = match prefix {
-                        Prefix::V4(_) => Afi::Ipv4,
-                        Prefix::V6(_) => Afi::Ipv6,
-                    };
-                    self.import_decision_cache
-                        .mark_withdrawn(&ImportDecisionKey {
-                            afi,
-                            safi: Safi::Unicast,
-                            prefix,
-                            path_id,
-                        });
-                }
+        // OTC and next-hop ownership rejections are disjoint; both mark
+        // withdrawn decisions. Import-policy denies keep their own decision.
+        let unicast_family =
+            |&(prefix, _): &(Prefix, u32)| (super::prefix_afi(prefix), Safi::Unicast);
+        let forget = |session: &mut Self, &(prefix, id): &(Prefix, u32)| {
+            session.remember_rejected_path(prefix, id);
+            session.forget_known_path(prefix, id)
+        };
+        let explicit = withdrawn.len();
+        self.withdraw_rejected(
+            &mut withdrawn,
+            otc_rejected_unicast
+                .into_iter()
+                .chain(ownership_rejected_unicast),
+            unicast_family,
+            forget,
+        );
+        if explain_enabled {
+            for &(prefix, path_id) in &withdrawn[explicit..] {
+                self.import_decision_cache
+                    .mark_withdrawn(&ImportDecisionKey {
+                        afi: super::prefix_afi(prefix),
+                        safi: Safi::Unicast,
+                        prefix,
+                        path_id,
+                    });
             }
         }
-        // ADR-0107 §3: identical replacement semantics for the ownership
-        // gate — retire only the exact prior accepted (prefix, path_id)
-        // identity; a first-seen rejection emits no withdrawal. Disjoint
-        // from the OTC set by construction (the ownership check is
-        // skipped when OTC already dropped this UPDATE).
-        for (prefix, path_id) in ownership_rejected_unicast {
-            self.remember_rejected_path(prefix, path_id);
-            if self.forget_known_path(prefix, path_id) {
-                withdrawn.push((prefix, path_id));
-                if explain_enabled {
-                    let afi = match prefix {
-                        Prefix::V4(_) => Afi::Ipv4,
-                        Prefix::V6(_) => Afi::Ipv6,
-                    };
-                    self.import_decision_cache
-                        .mark_withdrawn(&ImportDecisionKey {
-                            afi,
-                            safi: Safi::Unicast,
-                            prefix,
-                            path_id,
-                        });
-                }
-            }
-        }
-        // `forget_known_path` gates first-seen denies and also deduplicates an
-        // explicit withdrawal for the same identity in this UPDATE.
-        for (prefix, path_id) in denied_unicast {
-            self.remember_rejected_path(prefix, path_id);
-            if self.forget_known_path(prefix, path_id) {
-                withdrawn.push((prefix, path_id));
-            }
-        }
+        self.withdraw_rejected(&mut withdrawn, denied_unicast, unicast_family, forget);
         // Retain the policy denies (body + MP unicast), clear any stale
         // reject for identities accepted this UPDATE, then refresh the
         // gauge once. Empty when retention is disabled. Runs before
@@ -4407,11 +4434,12 @@ impl PeerSession {
         for key in &flowspec_withdrawn {
             self.forget_flowspec(key);
         }
-        for key in denied_flowspec {
-            if self.forget_flowspec(&key) {
-                flowspec_withdrawn.push(key);
-            }
-        }
+        self.withdraw_rejected(
+            &mut flowspec_withdrawn,
+            denied_flowspec,
+            FlowSpecKey::family,
+            Self::forget_flowspec,
+        );
         self.block_over_limit_flowspec(&mut flowspec_announced);
         for route in &flowspec_announced {
             self.remember_flowspec(route.selection_key());
@@ -4419,11 +4447,12 @@ impl PeerSession {
         for key in &evpn_withdrawn {
             self.known_evpn.remove(key);
         }
-        for key in policy_denied_evpn {
-            if self.known_evpn.remove(&key) {
-                evpn_withdrawn.push(key);
-            }
-        }
+        self.withdraw_rejected(
+            &mut evpn_withdrawn,
+            policy_denied_evpn,
+            |_| (Afi::L2Vpn, Safi::Evpn),
+            |s, k| s.known_evpn.remove(k),
+        );
         self.block_over_limit_evpn(&mut evpn_announced);
         for route in &evpn_announced {
             self.known_evpn.insert(route.key());
@@ -4431,22 +4460,24 @@ impl PeerSession {
         for key in &bgpls_withdrawn {
             self.known_bgpls.remove(key);
         }
-        for key in denied_bgpls {
-            if self.known_bgpls.remove(&key) {
-                bgpls_withdrawn.push(key);
-            }
-        }
+        self.withdraw_rejected(
+            &mut bgpls_withdrawn,
+            denied_bgpls,
+            |k| k.family.to_afi_safi(),
+            |s, k| s.known_bgpls.remove(k),
+        );
         for route in &bgpls_announced {
             self.known_bgpls.insert(route.key());
         }
         for key in &vpn_withdrawn {
             self.forget_vpn(key);
         }
-        for key in denied_vpn {
-            if self.forget_vpn(&key) {
-                vpn_withdrawn.push(key);
-            }
-        }
+        self.withdraw_rejected(
+            &mut vpn_withdrawn,
+            denied_vpn,
+            VpnRibRouteKey::afi_safi,
+            Self::forget_vpn,
+        );
         let mut vpn_labeled_exceeded = Vec::new();
         self.withhold_excess_vpn_paths(&mut vpn_announced, &mut vpn_labeled_exceeded);
         self.block_over_limit_vpn(&mut vpn_announced);
@@ -4461,11 +4492,12 @@ impl PeerSession {
         for key in &labeled_withdrawn {
             self.forget_labeled(key);
         }
-        for key in denied_labeled {
-            if self.forget_labeled(&key) {
-                labeled_withdrawn.push(key);
-            }
-        }
+        self.withdraw_rejected(
+            &mut labeled_withdrawn,
+            denied_labeled,
+            LabeledRibRouteKey::afi_safi,
+            Self::forget_labeled,
+        );
         self.withhold_excess_labeled_paths(&mut labeled_announced, &mut vpn_labeled_exceeded);
         self.block_over_limit_labeled(&mut labeled_announced);
         for route in &labeled_announced {
@@ -4478,11 +4510,12 @@ impl PeerSession {
         for key in &rtc_withdrawn {
             self.known_rtc.remove(key);
         }
-        for key in denied_rtc {
-            if self.known_rtc.remove(&key) {
-                rtc_withdrawn.push(key);
-            }
-        }
+        self.withdraw_rejected(
+            &mut rtc_withdrawn,
+            denied_rtc,
+            |_| (Afi::Ipv4, Safi::RtConstrain),
+            |s, k| s.known_rtc.remove(k),
+        );
         self.block_over_limit_rtc(&mut rtc_announced);
         for route in &rtc_announced {
             self.known_rtc.insert(route.key());
