@@ -29,9 +29,11 @@ use crate::update::RibUpdate;
 /// log at half and dips under it every few turns. Separate bursts within one
 /// attempt therefore add up. A larger budget lets a longer burst from
 /// another peer pass without holding the other peers' input for the rest of
-/// the build or discarding the founder's pages (the largest UPDATE, 16
-/// chunks, keeps the log past half for 13 turns; four of them back to back
-/// fit the budget, five spend it). A smaller one replays the session end or
+/// the build or discarding the founder's pages (an UPDATE of 16,378 routes,
+/// 16 chunks, keeps the log past half for 13 turns; four of them back to back
+/// fit the budget, five spend it). An Extended Message can withdraw enough
+/// distinct prefixes for 22 chunks, which keeps the log past half for longer;
+/// that shape is not measured. A smaller one replays the session end or
 /// the waiting command sooner under input that does not stop.
 pub(super) const BEHIND_TURNS_BEFORE_SEAL: u16 = 64;
 

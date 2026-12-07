@@ -59,10 +59,12 @@ resolved.
   such a turn runs, every peer's updates wait behind it.
   - Selection release, v0.83.0 and earlier: an RFC 4724 selection release
     toward private receivers ran as one RIB turn that grew with receivers ×
-    rows, 86–94 s at 150 receivers × 150,000 rows in the transport harness
+    rows: 94 s for unicast and 86 s for EVPN at 150 receivers × 150,000
+    rows, each receiver carrying one family, in the transport harness
     (production RIB and transport, in-process, over loopback). Fixed in
-    v0.84.0 for that shape: the longest gap seen by an unrelated peer
-    was 0.38–0.52 s, at the cost of a 9.7% higher memory peak for unicast.
+    v0.84.0 for that shape: the longest gap seen by an unrelated peer was
+    0.46–0.52 s for unicast and 0.38–0.40 s for EVPN, at the cost of a 9.7%
+    higher memory peak for unicast.
   - Other End-of-RIB hold releases, v0.83.0 and earlier: replay grace
     window expiry and replay-complete, route-target-membership releases and
     the ORF cap sent each private receiver's owed families inside the

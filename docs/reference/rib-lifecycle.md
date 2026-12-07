@@ -41,7 +41,7 @@ finishes the unit it is in, and one unit can be a whole table.
 
 | Shape | [Session comes up](#session-comes-up) | [Steady state](#steady-state) | [Receiver falls behind](#receiver-falls-behind) | [Refresh, ORF, RTC](#refresh-orf-and-rt-constrain) | [Policy change](#policy-or-config-change) | [Restart](#restart) | [Session ends](#session-ends) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Plain unicast, grouped | Table build **paced** ([receipt](../perf/first-group-build-registration-2026-11.md)); initial table **paced** from 10,000 routes | **paced** by read gate and window | Resync **paced** from 10,000 routes | **one turn** per request; queued requests share it | Nothing filtered: **bounded turns**, updates held until commit. Otherwise one shared turn | **paced** between batches; input held inside a batch | Selection **one turn**. Large fanout **paced** |
+| Plain unicast, grouped | Table build **paced** ([receipt](../perf/first-group-build-registration-2026-11.md)); initial table **paced** from 10,000 routes | Read gate and window bound the input ahead of another peer's update, not one pass | Resync **paced** from 10,000 routes | **one turn** per request; queued requests share it | Nothing filtered: **bounded turns**, updates held until commit. Otherwise one shared turn | **paced** between batches; input held inside a batch | Selection **one turn**. Large fanout **paced** |
 | Group-shareable export policy | Single-best unicast table build and initial table **paced** | As plain | As plain | As plain | As plain | As plain; not measured with policy | As plain. Policy shape not measured |
 | Route-server control, single best | Table build **one turn**, with the first client's control index; initial table **paced** from 10,000 routes, also for each client of a rejoining cohort | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured |
 | Configured role | Table build and initial table together in **one turn**; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain if nothing is OTC-blocked; not measured | As plain; not measured | As plain. Role shape not measured |
@@ -108,7 +108,8 @@ What backs each **paced** and **bounded turns** mark:
   uses the work-count and synchronous-result tests described below.
 - *Steady state.* The read-gate test named under
   [Steady state](#steady-state) and the window thresholds. It bounds the
-  input ahead of another peer's update, not the cost of one pass.
+  input ahead of another peer's update, not the cost of one pass, so the
+  cell is not marked paced.
 - *Falls behind, row cursor.* `a_whole_family_debt_drains_in_bounded_steps`,
   `a_step_is_at_most_one_chunk_of_keys` and
   `a_cursor_drain_is_charged_and_takes_no_operation` in
@@ -141,8 +142,9 @@ What backs each **paced** and **bounded turns** mark:
   [Restart](#restart). Work counts; no public timing.
 - *Restart, private receivers.* The selection-release entry in
   [known issues](known-issues.md): 150 private receivers, 150,000 rows, in
-  the transport harness; the longest unrelated-peer gap was 0.38–0.52 s
-  (86–94 s for one turn before the fix).
+  the transport harness, each receiver carrying one family; the longest
+  unrelated-peer gap was 0.46–0.52 s for unicast and 0.38–0.40 s for EVPN
+  (94 s and 86 s for one turn before the fix).
 - *Session ends.* The [departure tests](../../crates/rib/src/manager/tests/source_departure.rs)
   admit an independent UPDATE between pages for grouped unicast, private
   unicast and FlowSpec. The [departure receipt](https://github.com/lance0/rustbgpd/pull/3933)
@@ -652,12 +654,14 @@ receiver is marked as owing and the resync tick retries it
 The writer's queued bytes are bounded
 ([receipt](../perf/writer-byte-budget-2026-11-07.md)).
 
-What "paced by read gate and window" in the matrix rests on: the read gate
-test above and the window thresholds. No public receipt times an unrelated
-peer's wait at a stated receiver count on main. The read gate and window
-thresholds do not bound the time of one pass or of one table-growth step.
-The bulk-input wait in [known issues](known-issues.md) comes from five
-timed runs at one shape and is over the 50 ms target.
+What the steady-state cell in the matrix rests on: the read gate test above
+and the window thresholds. They bound the input queued ahead of another
+peer's update. They do not bound the time of one pass or of one
+table-growth step, so the cell is not marked paced. No public receipt
+times an unrelated peer's wait for the plain grouped shape. The bulk-input
+wait in [known issues](known-issues.md) comes from timed runs at one
+route-server shape (700 clients with export policy, 400,400 IPv4
+prefixes) and is over the 50 ms target.
 
 ## Receiver falls behind
 
@@ -1068,10 +1072,12 @@ Adj-RIB-Out is owed the family whole instead of being staged in the
 release, so its rows go out from the resync tick: by row cursor for
 unicast, labeled unicast, VPN and EVPN, and as one operation per receiver
 for FlowSpec, BGP-LS and RT-Constrain
-([Receiver falls behind](#receiver-falls-behind)). Measured for unicast:
-150 private receivers, 150,000 rows, in the transport harness, with a longest
-unrelated-peer gap of 0.38–0.52 s (86–94 s for one turn before the fix; the
-selection-release entry in [known issues](known-issues.md)).
+([Receiver falls behind](#receiver-falls-behind)). Measured for unicast
+and EVPN: 150 private receivers, 150,000 rows, each receiver carrying one
+family, in the transport harness. The longest unrelated-peer gap was
+0.46–0.52 s for unicast and 0.38–0.40 s for EVPN (94 s and 86 s for one
+turn before the fix; the selection-release entry in
+[known issues](known-issues.md)).
 
 **Other families.** Labeled unicast, VPN, EVPN, FlowSpec, BGP-LS and
 RT-Constrain release in one turn per family: the release recomputes the
