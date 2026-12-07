@@ -791,11 +791,11 @@ resolved.
   Targets are preserved verbatim; no VRF import, no MPLS FIB install;
   Add-Path per RFC 7911 is supported for SAFI 128), and
   RT-Constrain (AFI 1, SAFI 132) per RFC 4684 (strict per-peer VPN and
-  EVPN reflection filtering with self-originated default membership; §3.2(ii)
-  non-client attribute-swap, the §6 60-second EoR delay, eBGP RTC
-  subtleties, and Add-Path remain deferred — see the ADR-0077
-  amendment). IPv4/IPv6 labeled-unicast (AFI 1/2, SAFI 4) per RFC 8277 is
-  implemented RR-only — the label and next-hop are preserved
+  EVPN reflection filtering with self-originated default membership, and
+  the §6 End-of-RIB hold for VPN and EVPN, capped at 60 seconds; §3.2(ii)
+  non-client attribute-swap, eBGP RTC subtleties, and Add-Path remain
+  deferred — see the ADR-0077 amendment). IPv4/IPv6 labeled-unicast
+  (AFI 1/2, SAFI 4) per RFC 8277 is implemented RR-only — the label and next-hop are preserved
   verbatim, no label allocation, rewrite, or MPLS FIB install; a
   multi-label stack is stored but withheld from every peer, since
   rustbgpd does not advertise the Multiple Labels Capability
@@ -814,8 +814,10 @@ resolved.
   the RFC 9494 §4.3 export restriction (LLGR-stale routes are withheld
   from eBGP peers that didn't advertise the LLGR capability; non-LLGR
   iBGP peers receive them per the §4.6 intra-AS exception with NO_EXPORT
-  and LOCAL_PREF 0, LLGR_STALE community intact). Other families such
-  as VPN FlowSpec (AFI 1/2, SAFI 134) are not implemented.
+  and LOCAL_PREF 0, LLGR_STALE community intact). IPv4/IPv6 VPN FlowSpec
+  (AFI 1/2, SAFI 134) is opt-in controller origination only (ADR-0146):
+  received VPN FlowSpec rules are decoded, counted, and discarded, never
+  stored or reflected. Other families are not implemented.
 - **Graceful Restart: no kernel forwarding-state preservation.** RFC 4724 is
   implemented as helper (receiving speaker) plus minimal restarting speaker
   (`R=1` after coordinated restart via marker file, ADR-0040). However,

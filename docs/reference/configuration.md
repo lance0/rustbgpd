@@ -2302,8 +2302,12 @@ Dynamic peers:
   however, is persisted to `[[dynamic_neighbors]]` when added at runtime — see
   "Runtime management" below)
 - the ephemeral peer is removed automatically when its session returns to Idle
-  (the range itself persists)
-- count against `global.dynamic_neighbor_limit`
+  (the range itself persists), unless graceful restart retention may still
+  hold routes on either side: then the idle peer keeps its identity, and its
+  slot, until that retention lapses (see `dynamic_neighbor_limit` under
+  [`[global]`](#global))
+- count against `global.dynamic_neighbor_limit`, including idle peers kept
+  for graceful restart retention
 
 | Field         | Type   | Required | Default | Description |
 |---------------|--------|----------|---------|-------------|
@@ -4642,17 +4646,23 @@ For each neighbor, import and export policies are resolved independently:
    `export_policy_chain`), that chain is used.
 2. If the neighbor has per-neighbor **inline policy** (`[[neighbors.import_policy]]`
    or `[[neighbors.export_policy]]`), those are wrapped in a single-element chain.
-3. Otherwise, the global **chain** (`import_chain` / `export_chain`) is used.
-4. If none of the above exist, the direction has no operator policy. iBGP
+3. If the neighbor belongs to a peer group, the group's `import_policy_chain` /
+   `export_policy_chain` is used, or the group's inline `import_policy` /
+   `export_policy` when the group has no chain for that direction.
+4. Otherwise, the global **chain** (`import_chain` / `export_chain`) is used.
+5. If none of the above exist, the direction has no operator policy. iBGP
    sessions, and eBGP sessions with RFC 8212 enforcement off, permit all
    routes. eBGP sessions with enforcement effective
    (`[global].ebgp_requires_policy = true`, or `config_epoch = 2` with the key
    omitted) run the reserved deny-all chain for that direction instead; see
    [`ebgp_requires_policy`](#ebgp_requires_policy--rfc-8212-explicit-policy-on-ebgp).
 
-Per-neighbor policy completely replaces the global policy for that direction --
-the two are never merged. Inline and chain on the same neighbor/direction is a
-config error.
+The first level with a policy for a direction replaces every level below it --
+levels are never merged. Neighbor policy replaces the peer group's, and a peer
+group's policy replaces the global chain for its members, so a group member
+does not run the global chain once its group sets a policy for that direction.
+Inline and chain on the same neighbor or peer group and direction is a config
+error.
 
 ---
 
@@ -5516,7 +5526,7 @@ local_vtep_ip = "10.0.0.1"
 bridge = "br100"                       # Linux bridge name (optional — RR-only deployments omit)
 bridge_vlan = 100                      # local Linux VLAN selector for ADR-0089 VLAN-aware bridge attribution
 advertise_svi_mac = false              # originate Type 2 for the bridge's own MAC (RFC 9135 §6.1)
-sticky_macs = ["aa:bb:cc:dd:ee:01"]    # MACs to originate with RFC 7432 §15.4 sticky bit (ADR-0056)
+sticky_macs = ["aa:bb:cc:dd:ee:01"]    # set the RFC 7432 §15.4 sticky bit on these MACs once learned locally (ADR-0056)
 ip_vrf = "vrf1"                        # link this L2VNI to a declared [[evpn_ip_vrfs]] entry (Gate 9 / ADR-0058)
 apply_aliasing_ecmp = true             # program FDB nexthop groups for multi-homed Type 2 (ADR-0059)
 duplicate_mac_detection = { action = "detect", window_seconds = 180, threshold = 5, recovery_seconds = 540 }
@@ -5534,7 +5544,7 @@ duplicate_mac_detection = { action = "detect", window_seconds = 180, threshold =
 | `bridge`              | string   | no       | --      | Linux bridge name for kernel reconciliation. Omit for RR-only deployments. Without `bridge_vlan`, a `Ready` L2VNI requires a non-VLAN-aware bridge with exactly one VXLAN port carrying `nolearning`; with `bridge_vlan`, it requires a traditional `vlan_filtering=1` bridge whose matching VXLAN member carries the configured VLAN |
 | `bridge_vlan`         | u32      | no       | --      | Local Linux bridge VLAN selector (`1..=4094`) for ADR-0089 VLAN-aware bridge attribution. Valid only with `bridge`; this is **not** an EVPN Ethernet Tag (routes use `ethernet_tag`, `0` for `vlan_based` rows), and FDB writes plus AF_BRIDGE local-MAC observations for this instance are scoped with `NDA_VLAN` |
 | `advertise_svi_mac`   | bool     | no       | `false` | Originate a Type 2 route for the bridge's own MAC (RFC 9135 §6.1) when the instance has a Ready bridge report |
-| `sticky_macs`         | string[] | no       | `[]`    | MAC addresses to originate with the RFC 7432 §15.4 sticky bit; SVI MAC origination honors the same list (ADR-0056) |
+| `sticky_macs`         | string[] | no       | `[]`    | MAC addresses whose Type 2 routes carry the RFC 7432 §15.4 sticky bit when they are originated: MACs the local kernel learns, and the SVI MAC under `advertise_svi_mac`. This is not a static FDB and originates nothing by itself; a listed MAC that is never learned locally (and is not the SVI MAC) has no effect (ADR-0056) |
 | `ip_vrf`              | string   | no       | --      | Name of an `[[evpn_ip_vrfs]]` entry to link this L2VNI to (Gate 9 IRB binding) |
 | `apply_aliasing_ecmp` | bool     | no       | `true`  | Program ADR-0059 FDB nexthop groups for multi-homed Type 2 routes (aliasing-ECMP via `NDA_NH_ID` + `NHA_FDB`). Flip to `false` to roll this L2VNI back to single-dst FDB rows at the primary VTEP. Single-homed Type 2 entries are unaffected |
 | `duplicate_mac_detection` | table | no | `{ action = "detect", window_seconds = 180, threshold = 5, recovery_seconds = 540 }` | RFC 7432 §15.1 duplicate-MAC M/N detector. `action = "detect"` records threshold crossings only; `action = "suppress_local"` additionally withdraws/suppresses locally-originated Type 2 MAC-only and MAC+IP routes for the offending `(VNI, MAC)` until `recovery_seconds` elapses |
@@ -6319,7 +6329,22 @@ Any `[managed_netdevs]` add/remove/change is restart-required in this
 tranche for SIGHUP, config transactions, gNMI Set, and
 `EvpnService.ApplyEvpnRuntime`.
 
+SVD VXLAN and VLAN upper rows depend on `[[evpn_instances]]`: an SVD row needs
+at least one instance with the same `bridge` and a `bridge_vlan`, and a VLAN
+upper row needs an instance whose `bridge` and `bridge_vlan` equal its
+`bridge` and `vlan`. The example therefore includes that instance. Its VNI
+(`100`) is the L2VNI the SVD row maps VLAN `10` to, so the fixed-VNI VXLAN and
+the L3VXLAN rows use different VNIs.
+
 ```toml
+[[evpn_instances]]
+vni = 100
+rd = "10.0.0.1:100"
+route_targets = ["65000:100"]
+local_vtep_ip = "10.0.0.1"
+bridge = "br100"                   # SVD and VLAN upper rows below need this bridge
+bridge_vlan = 10                   # ... and this bridge VLAN
+
 [managed_netdevs]
 owner_token = "leaf-1"             # ASCII letters/digits/_/./-, <= 63 bytes
 
@@ -6328,8 +6353,8 @@ name = "br100"                     # Linux ifname, <= 15 bytes
 vlan_filtering = true              # protected bridge attribute
 
 [[managed_netdevs.vxlans]]
-name = "vxlan100"                  # Linux ifname, <= 15 bytes
-vni = 100                          # fixed VNI, 1..=16_777_215
+name = "vxlan200"                  # Linux ifname, <= 15 bytes
+vni = 200                          # fixed VNI, 1..=16_777_215; not an SVD-derived VNI
 local = "10.0.0.1"                 # VXLAN local source IP
 dstport = 4789                     # optional; defaults to IANA VXLAN port
 bridge = "br100"                   # desired bridge master
@@ -6348,15 +6373,15 @@ bridge = "br100"                   # parent bridge
 vlan = 10                          # VLAN id, 1..=4094
 
 [[managed_netdevs.vrfs]]
-name = "vrf100"                    # Linux ifname, <= 15 bytes
-table_id = 100                     # Linux VRF table id, non-zero
+name = "vrf5000"                   # Linux ifname, <= 15 bytes
+table_id = 5000                    # Linux VRF table id, non-zero
 
 [[managed_netdevs.l3vxlans]]
-name = "l3vxlan100"                # Linux ifname, <= 15 bytes
-vni = 100                          # L3VNI, 1..=16_777_215
+name = "l3vxlan5000"               # Linux ifname, <= 15 bytes
+vni = 5000                         # L3VNI, 1..=16_777_215; distinct from every L2VNI
 local = "10.0.0.1"                 # VXLAN local source IP
 dstport = 4789                     # optional; defaults to IANA VXLAN port
-vrf = "vrf100"                     # desired VRF master
+vrf = "vrf5000"                    # desired VRF master
 router_mac = "02:00:00:00:00:01"   # non-zero unicast Router MAC
 learning = false                   # optional default; true is rejected
 ```
@@ -6407,9 +6432,12 @@ validation rejects invalid VNIs, duplicate managed L3VXLAN VNIs, `dstport = 0`,
 `learning = true`, a `vrf` value that does not reference a configured
 `[[managed_netdevs.vrfs]]` row, a missing, multicast, or all-zero
 `router_mac`, and an L3VXLAN `vni` (L3VNI) that equals any
-`[[managed_netdevs.vxlans]]` `vni` (L2VNI) — the L3VNI and L2VNI must be
-distinct. If a managed VRF name matches an `[[evpn_ip_vrfs]].vrf_device`, the
-managed `table_id` must equal that IP-VRF's table id. If a managed L3VXLAN name
+`[[managed_netdevs.vxlans]]` `vni` or SVD-derived VNI (L2VNI) — the L3VNI and
+L2VNI must be distinct. An SVD-derived VNI that equals a
+`[[managed_netdevs.vxlans]]` `vni` is also rejected, because one L2VNI cannot
+be managed by both lifecycle paths. If a managed VRF name matches an
+`[[evpn_ip_vrfs]].vrf_device`, the managed `table_id` must equal that IP-VRF's
+table id. If a managed L3VXLAN name
 matches an `[[evpn_ip_vrfs]].l3vxlan_device`, the managed `vni`, `local`, and
 `router_mac` must equal the IP-VRF's L3VNI, local VTEP IP, and Router MAC.
 

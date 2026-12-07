@@ -260,7 +260,7 @@ Prints rustc-style diagnostics on error, or `config OK` on success.
 A valid config can still be worth flagging. When it is, the summary reads
 `config VALID, <n> WARNINGS — NOT a clean check` instead of `config OK`,
 the warnings are framed on stderr above it, and the exit code stays 0 —
-these are things to look at, not failures. Four conditions are counted today:
+these are things to look at, not failures. These conditions are counted today:
 
 1. a configured eBGP neighbor or dynamic range with no explicit policy in a
    direction — unfiltered with `[global] ebgp_requires_policy` off, carrying no
@@ -274,7 +274,28 @@ these are things to look at, not failures. Four conditions are counted today:
 4. a native gRPC TLS certificate (`server_leaf`, `server_bundle_min` or
    `client_ca_bundle_min`) whose `notAfter`, including a past date, falls
    within a positive `tls_expiry_warning_seconds` window. The window is `0`
-   (off) by default; see [Native gRPC certificate expiry](#native-grpc-certificate-expiry).
+   (off) by default; see [Native gRPC certificate expiry](#native-grpc-certificate-expiry);
+5. a gRPC token or TLS private key file readable beyond the daemon; see
+   [credential file permissions](configuration.md#grpc-credential-file-permissions);
+6. `ipv6_unicast` configured toward eBGP neighbors on IPv4 transport with no
+   `local_ipv6_nexthop`, so IPv6 unicast export to them is withheld. Two
+   kinds of neighbor are exempt: route-server clients, which keep the
+   received IPv6 next hop, and neighbors whose export chain denies every
+   route (a TOML policy member whose default and every entry are `deny`, as
+   for a route collector);
+7. a static neighbor whose effective `gr_eor_grace_time` exceeds the
+   conservative ceiling of 240 seconds: the lower of two common helper
+   stale-route defaults (300 s on Junos, 360 s on FRR) less 60 seconds of
+   margin. It is a heuristic, because the upstream's actual limit is local
+   configuration that the GR capability does not carry;
+8. on Linux, a host IPv6 prerequisite on the `interface` of a neighbor that
+   sets one: `ipv6_disabled`, `link_local_missing`, `link_local_tentative`,
+   `link_local_dad_failed`, `ra_default_route` (Router Advertisements can
+   install a default route outside BGP), or `ipv6_state_unavailable`.
+
+`<n>` counts one warning per eBGP boundary in condition 1, per certificate in
+condition 4, per file in condition 5 and per interface finding in condition 8;
+conditions 2, 3, 6 and 7 count once each, however many neighbors they name.
 
 All are legitimate configurations and none is rejected; none should reach
 production unnoticed.
@@ -2614,7 +2635,7 @@ families:
 | `bgp_unnumbered_peer_address_info` | gauge | `peer`, `interface`, `address` | Always 1; one series while an address is bound, naming it. Absent while the neighbor is unbound |
 | `bgp_unnumbered_address_changes_total` | counter | `peer` | Times the neighbor was bound to a different peer address than the one it last used |
 | `bgp_unnumbered_ra_conflicts_total` | counter | `peer` | A second router seen on the link: an address other than the Established peer's, or, with no Established peer, than the bound address, from a Router Advertisement or an inbound connection (`multiple_routers_on_link` in the log) |
-| `bgp_unnumbered_ra_dropped_total` | counter | `reason` | Router Solicitations and Advertisements discarded by discovery: `hop_limit`, `source_not_link_local`, `non_zero_code`, `too_short`, `malformed_option`, `unspecified_source_with_link_layer_address`, `unexpected_type`, `own_address`, `candidate_limit`, `stale_link`, `address_inventory_unavailable` |
+| `bgp_unnumbered_ra_dropped_total` | counter | `reason` | Router Solicitations and Advertisements discarded by discovery: `hop_limit`, `source_not_link_local`, `non_zero_code`, `too_short`, `malformed_option`, `unspecified_source_with_lladdr`, `unexpected_type`, `own_address`, `candidate_limit`, `stale_link`, `address_inventory_unavailable` |
 | `bgp_unnumbered_ra_socket_open_failures_total` | counter | — | Failed opens of an interface's raw ICMPv6 discovery socket; each is retried with backoff up to 60 s |
 
 Join the learned address onto any per-peer family with
