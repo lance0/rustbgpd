@@ -275,6 +275,9 @@ pub(crate) struct MockState {
     // Empty = every call returns an empty final page.
     pub(crate) list_route_pages: Mutex<Vec<server_proto::ListRoutesResponse>>,
     pub(crate) list_route_continuation_error: Mutex<Option<(Code, String)>>,
+    // The table changed after the walk's first page: like the daemon, a
+    // fenced continuation is ABORTED and a `live_paging` one is served.
+    pub(crate) list_route_table_changed: AtomicBool,
     pub(crate) list_route_requests: Mutex<Vec<server_proto::ListRoutesRequest>>,
     pub(crate) list_best_route_calls: AtomicUsize,
     pub(crate) list_received_route_calls: AtomicUsize,
@@ -1893,7 +1896,13 @@ impl MockRibService {
         request: server_proto::ListRoutesRequest,
     ) -> Result<server_proto::ListRoutesResponse, Status> {
         let continuation = !request.page_token.is_empty();
+        let fenced = !request.live_paging;
         self.state.list_route_requests.lock().await.push(request);
+        if continuation && fenced && self.state.list_route_table_changed.load(Ordering::SeqCst) {
+            return Err(Status::aborted(
+                "route table changed during pagination; restart with an empty page_token",
+            ));
+        }
         if continuation
             && let Some((code, message)) = self
                 .state

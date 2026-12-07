@@ -2352,8 +2352,8 @@ of `accept_releasing`, and the Advertised resynchronization and readiness
 checks apply in both modes. The default stays fenced, because snapshot
 consumers depend on it: `rbgp diff`, the `TestPolicy` and `ComparePolicy` dry
 runs, and clients that compare `page_version` across pages. Human-output
-`rbgp rib` listings set `live_paging`. Older daemons ignore the field and keep
-the fence.
+`rbgp rib` listings and the `rbgp top` route explorer set `live_paging`. Older
+daemons ignore the field and keep the fence.
 
 Every `ListRoutesResponse`, including an empty or terminal page, carries a
 `page_version` message with an `epoch` and `generation`. The pair exposes the

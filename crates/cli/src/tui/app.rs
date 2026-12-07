@@ -1618,6 +1618,104 @@ mod tests {
         assert!(!app.route_events_visible());
     }
 
+    /// Send the explorer's pending query through the real RIB lane and apply
+    /// the result, as the TUI loop does.
+    async fn pump(
+        app: &mut App,
+        lane: &super::super::data::RibQueryHandle,
+        results: &mut tokio::sync::mpsc::UnboundedReceiver<RibQueryResult>,
+    ) {
+        let Some(RibIntent::Query {
+            view_id,
+            peer_address,
+            query,
+        }) = app.take_rib_intent()
+        else {
+            panic!("expected a RIB query")
+        };
+        let request_id = lane
+            .query(view_id, peer_address.clone(), query.clone())
+            .unwrap();
+        app.record_rib_request(RibQueryIdentity {
+            request_id,
+            view_id,
+            peer_address,
+            query,
+        });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), results.recv())
+            .await
+            .expect("RIB query result timed out")
+            .expect("RIB query lane closed");
+        app.on_rib_result(result);
+    }
+
+    fn shown_prefix(app: &App) -> &str {
+        match &app.rib_page {
+            Some(RibPageState::Ready(page)) => &page.routes[0].prefix,
+            other => panic!("expected a route page, got {other:?}"),
+        }
+    }
+
+    /// On a busy table the explorer keeps paging forward after the table
+    /// changes, and `p` goes back with the token from the same live walk.
+    /// Mutation-red: without `live_paging` the daemon fences the walk and the
+    /// second `n` restarts at page 1.
+    #[tokio::test]
+    async fn explorer_pages_and_goes_back_across_a_table_change() {
+        let served = |prefix: &str, next: &str| rustbgpd_api::proto::ListRoutesResponse {
+            routes: vec![rustbgpd_api::proto::Route {
+                prefix: prefix.into(),
+                prefix_length: 24,
+                ..Default::default()
+            }],
+            next_page_token: next.into(),
+            total_count: 3,
+            ..Default::default()
+        };
+        let server = crate::test_support::spawn_mock_server(None).await;
+        *server.state.list_route_pages.lock().await = vec![
+            served("203.0.113.0", "t2"),
+            served("203.0.114.0", "t3"),
+            served("203.0.115.0", ""),
+            served("203.0.114.0", "t3"),
+        ];
+        let connection = crate::connection::connect(&server.addr, None)
+            .await
+            .unwrap();
+        let (lane, mut results) = super::super::data::spawn_rib_query_lane(connection);
+        let mut app = App::new();
+        app.on_data(snapshot(vec![neighbor("198.51.100.1", 10)]));
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        pump(&mut app, &lane, &mut results).await;
+        assert_eq!(shown_prefix(&app), "203.0.113.0");
+
+        app.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        pump(&mut app, &lane, &mut results).await;
+        assert_eq!(shown_prefix(&app), "203.0.114.0");
+
+        server
+            .state
+            .list_route_table_changed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        app.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        pump(&mut app, &lane, &mut results).await;
+        assert_eq!(shown_prefix(&app), "203.0.115.0");
+        assert_eq!(app.rib_notice, None, "no page-1 restart");
+        assert_eq!(app.rib_previous_tokens, vec![String::new(), "t2".into()]);
+
+        app.on_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        pump(&mut app, &lane, &mut results).await;
+        assert_eq!(shown_prefix(&app), "203.0.114.0");
+        assert_eq!(app.rib_page_token, "t2");
+        assert_eq!(app.rib_previous_tokens, vec![String::new()]);
+
+        let requests = server.state.list_route_requests.lock().await;
+        let tokens: Vec<_> = requests.iter().map(|r| r.page_token.as_str()).collect();
+        assert_eq!(tokens, ["", "t2", "t3", "t2"]);
+        assert!(requests.iter().all(|request| request.live_paging));
+    }
+
     #[test]
     fn stale_results_fail_every_identity_and_view_guard() {
         let mut app = App::new();

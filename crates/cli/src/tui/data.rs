@@ -285,6 +285,10 @@ async fn run_rib_query(
                     prefix_filter: filter.map(|f| f.addr.to_string()).unwrap_or_default(),
                     prefix_filter_length: filter.map_or(0, |f| f.len),
                     longer_prefixes: filter.is_some_and(|f| f.longer),
+                    // Keypress paging outlives the version fence on a busy
+                    // table. Every page, including `p`, uses this mode, so a
+                    // stored token always continues in the mode it records.
+                    live_paging: true,
                     ..Default::default()
                 };
                 let peer = view.peer_scoped().then_some(identity.peer_address.as_str());
@@ -889,6 +893,7 @@ mod tests {
                 afi_safi: rustbgpd_api::proto::AddressFamily::Ipv4Unicast as i32,
                 page_size: 100,
                 page_token: "opaque-in\0token".into(),
+                live_paging: true,
                 ..Default::default()
             }
         );
@@ -944,6 +949,7 @@ mod tests {
             prefix_filter: "2001:db8::".into(),
             prefix_filter_length: 32,
             longer_prefixes: true,
+            live_paging: true,
             ..Default::default()
         };
         let requests = server.state.list_route_requests.lock().await;

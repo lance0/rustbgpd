@@ -722,12 +722,12 @@ fn draw_route_explorer(f: &mut Frame, app: &mut App, peer: &str, theme: &Theme) 
         ),
         Some(RibPageState::Ready(page)) => {
             let status = format!(
-                "row {row}/{} | server page {} | total {} | snapshot {}{notice}",
+                "row {row}/{} | server page {} | table now {} | version {}{notice}",
                 page.routes.len(),
                 app.rib_previous_tokens.len() + 1,
                 page.total_count,
                 page.page_version.as_ref().map_or_else(
-                    || "unfenced".to_string(),
+                    || "unreported".to_string(),
                     |version| format!("{}.{}", version.epoch, version.generation)
                 ),
             );
@@ -2081,8 +2081,8 @@ mod tests {
             "filter 2001:db8::/32 +longer",
             "row 1/1",
             "server page 3",
-            "total 42",
-            "snapshot 7.77",
+            "table now 42",
+            "version 7.77",
             RIB_RESTART_NOTICE,
             "Space/PgDn screen",
             "n/p server page",

@@ -4678,8 +4678,9 @@ point-in-time server page (100 routes) of one unicast table at a time:
 - `r` re-runs page 1 of the current table.
 
 The title and status line expose the table, peer scope (or `global` for Best),
-family, active filter, server page index, exact server `total_count`, and
-snapshot fence (`page_version`).
+family, active filter, server page index, the table's current size when the
+page was served (`table now`, the server `total_count`), and the page's
+`page_version`.
 
 Best, Received, and Advertised pass the family and prefix filter to the
 daemon's `ListBestRoutes`, `ListReceivedRoutes`, and `ListAdvertisedRoutes`
@@ -4692,9 +4693,13 @@ The explorer does not poll the RIB, walk pages automatically, or retry general
 failures. Changing the table, family, filter, or peer, leaving the view, or
 removal of the selected peer on a fresh snapshot cancels the in-flight request
 and discards any late result for the previous scope; every such change
-restarts at page 1 with an empty token stack. Continuation tokens and their
-`page_version` fence stay authoritative, so pages are never stitched across
-generations. If a token becomes stale and the daemon returns `ABORTED`, the
+restarts at page 1 with an empty token stack. The explorer pages the live
+table (the API's [`live_paging`](api.md#pagination)), so routes changing
+between keypresses do not stop `n` or `p`: a row present throughout appears on
+one page, a removed row stops appearing, and an added row appears only if it
+sorts after the current page. Each page is a fresh read, not one snapshot, so
+`table now` can change from page to page. A daemon that predates live paging
+keeps the version fence: if it returns `ABORTED` for a stale token, the
 explorer restarts at page 1 once and names it in the status line (`table
 changed — refreshed at page 1`); a second `ABORTED` in the same scope is shown
 as an error. All four listing RPCs and the export-explain request use the
