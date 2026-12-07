@@ -4691,7 +4691,7 @@ impl RibManager {
         let mut counts: crate::update::AdjRibOutCounts = self
             .adj_ribs_out
             .iter()
-            .map(|(peer, rib)| (*peer, rib.family_counts()))
+            .map(|(peer, rib)| (*peer, rib.maintained_family_counts()))
             .collect();
         // Grouped members hold no per-peer unicast entries: synthesize
         // their unicast family counts from the group tables (BMP RFC

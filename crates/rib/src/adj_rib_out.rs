@@ -1891,11 +1891,52 @@ impl AdjRibOut {
     /// Per-AFI/SAFI advertised-route counts across every family map —
     /// the source for RFC 8671 BMP stat type 17 (post-policy
     /// Adj-RIB-Out per AFI/SAFI). Families with zero advertised routes
-    /// are omitted.
-    ///
-    /// The mixed-family maps (unicast, `FlowSpec`, VPN, labeled) are
-    /// bucketed by iterating their keys — O(total advertised routes),
-    /// paid once per peer per BMP stats tick (60s).
+    /// are omitted. O(1): built from [`Self::family_lens`] and the EVPN
+    /// and RTC table lengths. Order is unspecified.
+    #[must_use]
+    pub fn maintained_family_counts(&self) -> Vec<((Afi, Safi), u64)> {
+        let lens = self.family_lens();
+        let pairs = [
+            (
+                lens.unicast,
+                [Afi::Ipv4, Afi::Ipv6].map(|afi| (afi, Safi::Unicast)),
+            ),
+            (
+                lens.flowspec,
+                [Afi::Ipv4, Afi::Ipv6].map(|afi| (afi, Safi::FlowSpec)),
+            ),
+            (
+                lens.flowspec_vpn,
+                [Afi::Ipv4, Afi::Ipv6].map(|afi| (afi, Safi::FlowSpecVpn)),
+            ),
+            (
+                lens.vpn,
+                [Afi::Ipv4, Afi::Ipv6].map(|afi| (afi, Safi::MplsVpn)),
+            ),
+            (
+                lens.labeled,
+                [Afi::Ipv4, Afi::Ipv6].map(|afi| (afi, Safi::LabeledUnicast)),
+            ),
+            (
+                lens.bgpls,
+                [(Afi::BgpLs, Safi::BgpLs), (Afi::BgpLs, Safi::BgpLsVpn)],
+            ),
+        ];
+        pairs
+            .into_iter()
+            .flat_map(|(counts, families)| families.into_iter().zip(counts))
+            .chain([
+                ((Afi::L2Vpn, Safi::Evpn), self.evpn_bodies.len()),
+                ((Afi::Ipv4, Safi::RtConstrain), self.rtc_routes.len()),
+            ])
+            .filter(|(_, count)| *count != 0)
+            .map(|(family, count)| (family, count as u64))
+            .collect()
+    }
+
+    /// The same counts as [`Self::maintained_family_counts`], found by
+    /// walking every key of the mixed-family maps — O(total advertised
+    /// routes). Kept as the oracle for the maintained counters.
     #[must_use]
     pub fn family_counts(&self) -> Vec<((Afi, Safi), u64)> {
         #[cfg(test)]
@@ -4120,5 +4161,14 @@ mod tests {
             "empty families are omitted"
         );
         assert_eq!(counts.len(), 3);
+        let sorted = |mut counts: Vec<((Afi, Safi), u64)>| {
+            counts.sort_unstable_by_key(|((afi, safi), _)| (*afi as u16, *safi as u8));
+            counts
+        };
+        assert_eq!(
+            sorted(rib.maintained_family_counts()),
+            sorted(counts),
+            "the maintained counters agree with the walk"
+        );
     }
 }

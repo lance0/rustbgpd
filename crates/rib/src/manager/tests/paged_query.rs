@@ -2680,6 +2680,61 @@ fn ungrouped_advertised_family_total_reads_counters_not_other_family_tables() {
     assert_totals(&mut manager, [2, 1]);
 }
 
+/// BMP stat 17 for an ungrouped peer reads the maintained per-family
+/// counters: the periodic stats query must not walk every advertised row,
+/// and its reply must still equal the walked per-family counts.
+#[test]
+fn bmp_peer_stats_read_family_counters_not_advertised_rows() {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let source = Ipv4Addr::new(192, 0, 2, 1);
+    let target = peer_v4(Ipv4Addr::new(192, 0, 2, 2));
+    let empty = peer_v4(Ipv4Addr::new(192, 0, 2, 3));
+    let mut outbound = AdjRibOut::new(target);
+    for path_id in [0, 7] {
+        let mut route = make_route(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 1), 32), source);
+        route.path_id = path_id;
+        outbound.insert(route);
+    }
+    let mut route = make_route(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0), source);
+    route.prefix = Prefix::V6(Ipv6Prefix::new(Ipv6Addr::LOCALHOST, 128));
+    outbound.insert(route);
+    for octet in 0..3 {
+        outbound.insert_vpn(make_vpn_rib_route(source, octet, 100, 100));
+    }
+    outbound.insert_labeled(make_labeled_rib_route(source, 1, 100, 100));
+    let mut flowspec = crate::test_support::make_flowspec_route(source);
+    outbound.insert_flowspec(flowspec.clone());
+    flowspec.rd = Some(rustbgpd_wire::RouteDistinguisher([
+        0, 0, 0xFD, 0xE8, 0, 0, 0, 1,
+    ]));
+    outbound.insert_flowspec(flowspec);
+    outbound.insert_rtc(make_rtc_rib_route(source, 1, 100));
+    manager.adj_ribs_out.insert(target, outbound);
+    manager.adj_ribs_out.insert(empty, AdjRibOut::new(empty));
+    assert!(manager.grouped_member_of(target).is_none());
+
+    let sorted = |mut counts: Vec<((Afi, Safi), u64)>| {
+        counts.sort_unstable_by_key(|((afi, safi), _)| (*afi as u16, *safi as u8));
+        counts
+    };
+    let walked = sorted(manager.adj_ribs_out[&target].family_counts());
+    assert_eq!(walked.len(), 7, "the fixture covers seven families");
+
+    crate::adj_rib_out::FAMILY_COUNT_WALKS.with(|walks| walks.set(0));
+    let (reply, mut stats) = oneshot::channel();
+    manager.handle_update(RibUpdate::QueryBmpPeerStats { reply });
+    let mut stats = stats.try_recv().unwrap().adj_rib_out_post;
+    assert_eq!(
+        crate::adj_rib_out::FAMILY_COUNT_WALKS.with(std::cell::Cell::get),
+        0,
+        "BMP peer stats walked every advertised family table"
+    );
+    assert_eq!(sorted(stats.remove(&target).unwrap()), walked);
+    assert_eq!(stats.remove(&empty), Some(Vec::new()));
+    assert!(stats.is_empty());
+}
+
 fn live_page(
     manager: &mut RibManager,
     scope: RouteQueryScope,
