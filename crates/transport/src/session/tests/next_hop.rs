@@ -1682,6 +1682,70 @@ async fn extended_nexthop_ipv6_next_hop_still_uses_mp_reach() {
     assert_eq!(mp.next_hop, IpAddr::V6("2001:db8::2".parse().unwrap()));
 }
 
+/// eBGP over IPv4 with both unicast families and Extended Next Hop for IPv4,
+/// but no `local_ipv6_nexthop`: IPv4 routes fall back to the local IPv4
+/// address as classic `NEXT_HOP` instead of being refused for lack of an
+/// IPv6 next hop. A scoped link-local session still refuses.
+#[tokio::test]
+async fn ebgp_extended_nexthop_without_ipv6_next_hop_sends_ipv4_body() {
+    for scoped in [false, true] {
+        let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+        if scoped {
+            configure_scoped_link_local_peer(&mut session);
+        }
+        let (client, mut server) = connected_stream_pair().await;
+        let local = match client.local_addr().unwrap().ip() {
+            IpAddr::V4(local) => local,
+            IpAddr::V6(_) => unreachable!("IPv4 loopback stream"),
+        };
+        session.test_install_stream(client);
+        let mut negotiated = negotiated_session(65002, true);
+        negotiated.negotiated_families =
+            vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+        session.negotiated = Some(Arc::new(negotiated));
+        let profile = session.publish_export_profile();
+        let route = make_route(100);
+        let prepared = profile.prepare_unicast_candidate(&route, None);
+        let probe = profile.probe_announcement(ExportCandidate::Unicast {
+            route: &route,
+            next_hop_override: None,
+        });
+        if scoped {
+            assert_eq!(prepared.err(), Some(ExportProbeError::MissingIpv6NextHop));
+            assert_eq!(probe.err(), Some(ExportProbeError::MissingIpv6NextHop));
+            continue;
+        }
+        let Ok(export::PreparedUnicastCandidate::Ipv4Body { attrs, .. }) = prepared else {
+            panic!("IPv4 route must prepare as body NLRI: {:?}", prepared.err());
+        };
+        let next_hops: Vec<_> = attrs
+            .iter()
+            .filter(|attr| matches!(attr, PathAttribute::NextHop(_)))
+            .collect();
+        assert_eq!(next_hops, [&PathAttribute::NextHop(local)]);
+        assert_eq!(probe.err(), None, "preflight must agree");
+
+        let mut update = empty_outbound_update();
+        update.exact_export_snapshot = Some(profile);
+        update.next_hop_override = vec![None].into();
+        update.announce = vec![route].into();
+        session.send_route_update(update);
+        let Message::Update(msg) = read_single_bgp_message(&mut server).await else {
+            panic!("expected UPDATE");
+        };
+        assert_eq!(&msg.nlri[..], &[24, 10, 0, 0], "10.0.0.0/24 in body NLRI");
+        let codes = attribute_type_codes(&msg.path_attributes);
+        assert!(!codes.contains(&14), "no MP_REACH_NLRI: {codes:?}");
+        let octets = local.octets();
+        assert!(
+            msg.path_attributes
+                .windows(7)
+                .any(|w| w == [0x40, 3, 4, octets[0], octets[1], octets[2], octets[3]]),
+            "classic NEXT_HOP {local} expected"
+        );
+    }
+}
+
 #[tokio::test]
 async fn scoped_extended_nexthop_ipv4_withdrawal_stays_mp_unreach() {
     // Unnumbered receivers ignore IPv4 body NLRI, so the MP form stays.
