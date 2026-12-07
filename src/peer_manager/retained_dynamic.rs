@@ -14,6 +14,8 @@
 //! a hand-off delivers after the session's task ended, and its answer is
 //! handled as its own run-loop event.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rustbgpd_api::peer_types::PeerKey;
@@ -21,7 +23,7 @@ use rustbgpd_rib::{PeerId, PeerRetention, RibUpdate};
 use rustbgpd_transport::handle::RibRegistrationState;
 use rustbgpd_transport::{NeighborCounters, RibPeerSlot, SessionEndRetention};
 use tokio::time::Instant;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::ManagedPeerState;
 use super::PeerManager;
@@ -121,6 +123,9 @@ pub(super) struct OrphanSlot {
 pub(super) struct RetentionPass {
     pub(super) peers: Vec<(PeerKey, Instant)>,
     pub(super) answer: tokio::task::JoinHandle<Option<Vec<PeerRetention>>>,
+    /// Set once every retired session's hand-off is delivered, as the query
+    /// goes to the RIB: unset, an unanswered pass ran out waiting for one.
+    pub(super) asked: Arc<AtomicBool>,
 }
 
 impl PeerManager {
@@ -542,6 +547,8 @@ impl PeerManager {
             })
             .collect();
         let rib_tx = self.rib_tx.clone();
+        let asked = Arc::new(AtomicBool::new(false));
+        let sent = Arc::clone(&asked);
         let answer = tokio::spawn(async move {
             let (reply, response) = tokio::sync::oneshot::channel();
             let request = RibUpdate::QueryPeerRetentions {
@@ -554,6 +561,7 @@ impl PeerManager {
                 for registration in &retired {
                     registration.delivered().await;
                 }
+                sent.store(true, Ordering::Release);
                 rib_tx.send(request).await.ok()?;
                 response.await.ok()
             })
@@ -561,7 +569,11 @@ impl PeerManager {
             .ok()
             .flatten()
         });
-        self.retention.pass = Some(RetentionPass { peers: ask, answer });
+        self.retention.pass = Some(RetentionPass {
+            peers: ask,
+            answer,
+            asked,
+        });
     }
 
     pub(super) async fn receive_retention_pass(
@@ -584,11 +596,19 @@ impl PeerManager {
         let Some(answer) = answer.filter(|answer| answer.len() == pass.peers.len()) else {
             let retry = self.retention.backoff;
             self.retention.backoff = (retry * 2).min(RETENTION_RECHECK);
-            warn!(
-                neighbors = pass.peers.len(),
-                retry_secs = retry.as_secs(),
-                "the RIB did not answer a retained dynamic neighbor check; retrying"
-            );
+            if pass.asked.load(Ordering::Acquire) {
+                warn!(
+                    neighbors = pass.peers.len(),
+                    retry_secs = retry.as_secs(),
+                    "the RIB did not answer a retained dynamic neighbor check; retrying"
+                );
+            } else {
+                debug!(
+                    neighbors = pass.peers.len(),
+                    retry_secs = retry.as_secs(),
+                    "a retired session's hand-off is still waiting for fleet rows; retrying the retained dynamic neighbor check"
+                );
+            }
             for (peer, retained_at) in pass.peers {
                 if self.retained_dynamic.get(&peer).is_some_and(|retained| {
                     retained.check_at.is_some() && retained.retained_at == retained_at

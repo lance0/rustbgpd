@@ -1135,11 +1135,16 @@ async fn retention_check_waits_for_the_last_sessions_held_end() {
     let pass = mgr.retention.pass.as_mut().expect("the member is checked");
     let answer = (&mut pass.answer).await.unwrap();
     let read = format!("{answer:?}");
+    let asked = pass.asked.load(std::sync::atomic::Ordering::Acquire);
     mgr.finish_retention_pass(answer);
     let retained = &mgr.retained_dynamic[&key(MEMBER)];
     assert!(
         retained.theirs,
         "the check read the routes before the held end retained them: {read}"
+    );
+    assert!(
+        !asked,
+        "its bound ran out waiting for the hand-off, not the RIB"
     );
     assert!(
         !mgr.has_evictable_retained_dynamic(),

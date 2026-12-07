@@ -1555,8 +1555,9 @@ struct RibRegistrationPublication {
     rollback: Mutex<crate::import_rollback::RollbackEpoch>,
     /// Gate held while a session's RIB-bound messages are still delivered
     /// after its task ended: this session's own hand-off, else the one it
-    /// inherited. A successor's `PeerUp` waits for the gate's permit, so it
-    /// never reaches the RIB ahead of the session end it follows.
+    /// inherited. A successor's `PeerUp` and a retained dynamic neighbor's
+    /// retention check wait for the gate's permit, so neither reaches the
+    /// RIB ahead of the session end it follows.
     tail: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
 
