@@ -938,6 +938,10 @@ struct FakePeerCounters {
     /// session reads it, as a session busy past the caller's deadline would.
     hold_retirement: std::sync::atomic::AtomicBool,
     release_retirement: tokio::sync::Notify,
+    /// A held conditional collision dump reached the session and parked.
+    retirement_started: tokio::sync::Notify,
+    /// A held conditional collision dump claimed its ticket and replied.
+    retirement_answered: tokio::sync::Notify,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1181,7 +1185,9 @@ fn fake_peer_handle_with_route_refresh_reply(
                     break;
                 }
                 PeerCommand::CollisionDumpUnlessEstablished { reply, ticket } => {
-                    if counters.hold_retirement.load(Ordering::SeqCst) {
+                    let held = counters.hold_retirement.load(Ordering::SeqCst);
+                    if held {
+                        counters.retirement_started.notify_one();
                         counters.release_retirement.notified().await;
                     }
                     // As the session does: a withdrawn command is a no-op.
@@ -1191,6 +1197,9 @@ fn fake_peer_handle_with_route_refresh_reply(
                     let dumped = state != SessionState::Established
                         && !counters.established_before_dump.load(Ordering::SeqCst);
                     let _ = reply.send(Ok(dumped));
+                    if held {
+                        counters.retirement_answered.notify_one();
+                    }
                     if dumped {
                         counters.collision_dump.fetch_add(1, Ordering::SeqCst);
                         break;

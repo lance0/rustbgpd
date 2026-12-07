@@ -1550,6 +1550,8 @@ pub struct RibRegistrationState(Arc<RibRegistrationPublication>);
 struct RibRegistrationPublication {
     /// The RIB channel admitted a `PeerUp` from this session. Never cleared.
     registered: AtomicBool,
+    /// The manager retired the predecessor and installed its state on this candidate.
+    promotion_committed: AtomicBool,
     /// Zero means no predecessor. Updated before starting or promoting a successor.
     supersedes: AtomicU64,
     rollback: Mutex<crate::import_rollback::RollbackEpoch>,
@@ -1565,10 +1567,24 @@ impl RibRegistrationState {
     fn new(supersedes: Option<u64>) -> Self {
         Self(Arc::new(RibRegistrationPublication {
             registered: AtomicBool::new(false),
+            promotion_committed: AtomicBool::new(false),
             supersedes: AtomicU64::new(supersedes.unwrap_or(0)),
             rollback: Mutex::default(),
             tail: Mutex::default(),
         }))
+    }
+
+    /// Allow this claimed candidate to complete promotion if activation is lost.
+    /// Publish only after the predecessor's retention and registration were inherited.
+    pub fn commit_collision_promotion(&self) {
+        self.0.promotion_committed.store(true, Ordering::Release);
+    }
+
+    /// Whether the manager finished inheriting this candidate's predecessor state.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn promotion_committed(&self) -> bool {
+        self.0.promotion_committed.load(Ordering::Acquire)
     }
 
     fn tail(&self) -> std::sync::MutexGuard<'_, Option<Arc<tokio::sync::Semaphore>>> {
@@ -2436,8 +2452,8 @@ impl PeerHandle {
         self.gr_retained_connection.clone()
     }
 
-    /// Seed provenance after the old actor has stopped, preserving any
-    /// retention state this actor already wrote while promotion was delayed.
+    /// Seed retention from the stopped predecessor before promotion commits.
+    /// Reapplying the handoff does not overwrite the successor's own state.
     #[doc(hidden)]
     pub fn inherit_retained_connection(&self, previous: &RetainedConnectionState) {
         self.gr_retained_connection.inherit(previous);

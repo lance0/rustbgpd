@@ -2060,6 +2060,93 @@ async fn a_timed_out_collision_dump_never_ends_the_kept_primary() {
     );
 }
 
+/// The manager stops polling after the claim but before the primary answers
+/// the conditional dump. The candidate must close without registering.
+#[tokio::test]
+async fn uncommitted_claimed_candidate_does_not_establish_while_primary_retirement_stalls() {
+    let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+    let (rib_tx, mut rib_rx) = mpsc::channel(64);
+    let mut mgr = PeerManager::new(
+        cmd_rx,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx,
+        None,
+    );
+    let peer_addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let _ = mgr.allocate_session_id();
+    let primary = Arc::new(FakePeerCounters::default());
+    primary
+        .established_before_dump
+        .store(true, Ordering::SeqCst);
+    primary.hold_retirement.store(true, Ordering::SeqCst);
+    insert_test_managed_peer_with_asn(
+        &mut mgr,
+        peer_addr,
+        65002,
+        fake_peer_handle(
+            peer_addr,
+            SessionState::OpenConfirm,
+            Some(Ipv4Addr::new(10, 0, 0, 2)),
+            primary.clone(),
+        ),
+        false,
+    );
+
+    let mut client = accept_real_candidate(&mut mgr, peer_addr).await;
+    let candidate_id = mgr.peers[&key(peer_addr)]
+        .pending_inbound
+        .as_ref()
+        .expect("candidate pending")
+        .session_id;
+    let mut buf = BytesMut::with_capacity(4096);
+    let notification = candidate_open_exchange(&mut mgr, &mut client, &mut buf).await;
+
+    tokio::time::pause();
+    let mut promotion = Box::pin(mgr.handle_session_notification(notification));
+    tokio::select! {
+        () = primary.retirement_started.notified() => {}
+        () = &mut promotion => panic!("promotion finished before the primary answered"),
+    }
+
+    // Advance only the session task; leave the manager's reply wait unpolled.
+    tokio::time::advance(Duration::from_secs(10)).await;
+    tokio::time::resume();
+    let wire = tokio::time::timeout(
+        Duration::from_secs(2),
+        read_bgp_message(&mut client, &mut buf),
+    )
+    .await
+    .expect("the claimed candidate must decide its expired verdict");
+    assert!(
+        matches!(&wire, Message::Notification(n)
+            if n.code == rustbgpd_wire::notification::NotificationCode::HoldTimerExpired),
+        "uncommitted candidate sent {wire:?}"
+    );
+
+    // The fake answers `Ok(false)` before the manager polls its timeout again,
+    // so the manager consumes the reply rather than withdrawing the command.
+    primary.release_retirement.notify_one();
+    primary.retirement_answered.notified().await;
+    promotion.await;
+
+    while let Ok(update) = rib_rx.try_recv() {
+        assert!(
+            !matches!(update, RibUpdate::PeerUp { session_id, .. } if session_id == candidate_id),
+            "candidate registered before promotion"
+        );
+    }
+    let managed = &mgr.peers[&key(peer_addr)];
+    assert_eq!(managed.session_id(), 1);
+    assert!(managed.pending_inbound.is_none());
+    assert!(!managed.handle().is_finished());
+    assert_eq!(primary.shutdown.load(Ordering::SeqCst), 0);
+    assert_eq!(primary.collision_dump.load(Ordering::SeqCst), 0);
+}
+
 /// Accept a real inbound connection for `peer_addr` (loopback) and return the
 /// remote end after the manager has started it as a live collision candidate.
 async fn accept_real_candidate(mgr: &mut PeerManager, peer_addr: IpAddr) -> TcpStream {
@@ -2177,6 +2264,13 @@ async fn inbound_candidate_held_while_primary_active_is_promoted() {
     assert!(matches!(msg, Message::Keepalive));
     let managed = &mgr.peers[&key(peer_addr)];
     assert!(managed.pending_inbound.is_none() && managed.session_id() != 1);
+    assert!(
+        managed
+            .handle()
+            .rib_registration_state()
+            .promotion_committed(),
+        "promotion must publish the handoff even when activation succeeds"
+    );
     assert_eq!(
         managed.handle().query_state().await.unwrap().fsm_state,
         SessionState::Established,

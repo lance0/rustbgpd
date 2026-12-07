@@ -205,19 +205,21 @@ async fn claim(candidate: &mut PeerSession) -> bool {
     claimed.await.unwrap()
 }
 
-/// The claim reserves the candidate while the manager retires the primary:
-/// the KEEPALIVE stays held until activation, and the verdict timer no longer
-/// closes it.
+/// If promotion commits but activation is lost, the timer releases the winner.
 #[tokio::test]
-async fn claimed_candidate_holds_until_activation_and_is_not_closed_by_verdict_timer() {
+async fn committed_candidate_completes_promotion_without_activation() {
     let (mut candidate, mut rib_rx, mut remote) = candidate_waiting_for_verdict().await;
     assert!(claim(&mut candidate).await);
     assert!(candidate.collision_verdict_pending(), "still holding");
     assert_eq!(candidate.fsm.state(), SessionState::OpenConfirm);
     assert!(rib_rx.try_recv().is_err());
 
-    // Activation never arrives: the timer releases the winner, not closes it.
+    // The manager finished inheriting the predecessor's state.
     assert!(candidate.collision_verdict_timer.is_some());
+    candidate
+        .established
+        .registration()
+        .commit_collision_promotion();
     candidate.expire_collision_verdict_wait().await;
     assert!(matches!(
         read_single_bgp_message(&mut remote).await,
@@ -250,6 +252,7 @@ struct RunningCandidate {
     rib_rx: mpsc::Receiver<RibUpdate>,
     remote: TcpStream,
     session: tokio::task::JoinHandle<Result<(), TransportError>>,
+    registration: crate::handle::RibRegistrationState,
 }
 
 impl RunningCandidate {
@@ -282,6 +285,7 @@ impl RunningCandidate {
             None,
             crate::TcpAoRotationGeneration::STARTUP,
         );
+        let registration = candidate.established.registration().clone();
         let session = tokio::spawn(async move { candidate.run().await });
         commands.send(PeerCommand::Start).await.unwrap();
         assert!(matches!(
@@ -294,6 +298,7 @@ impl RunningCandidate {
             rib_rx,
             remote,
             session,
+            registration,
         }
     }
 
@@ -358,6 +363,36 @@ async fn candidate_redialed_after_idle_refuses_promotion_claim() {
     candidate.shutdown().await;
 }
 
+/// A claimed candidate whose promotion never committed inherits no
+/// registration: when the verdict timer fires it must close like an unclaimed
+/// candidate, not release itself as a second live writer beside the primary.
+#[tokio::test(start_paused = true)]
+async fn claimed_uncommitted_candidate_closes_on_verdict_timeout() {
+    let mut candidate = RunningCandidate::start("127.0.0.1:1".parse().unwrap()).await;
+    assert!(candidate.claim().await);
+    candidate.peer_open().await;
+
+    tokio::time::advance(fsm::COLLISION_VERDICT_TIMEOUT).await;
+    let message = read_single_bgp_message(&mut candidate.remote).await;
+    assert!(
+        matches!(
+            &message,
+            Message::Notification(notification)
+                if notification.code == NotificationCode::HoldTimerExpired
+        ),
+        "an uncommitted claimed candidate must close: {message:?}"
+    );
+    assert!(matches!(
+        candidate.notify_rx.recv().await.unwrap(),
+        SessionNotification::BackToIdle { session_id: 7, .. }
+    ));
+    assert!(
+        candidate.rib_rx.try_recv().is_err(),
+        "an uncommitted candidate must never report PeerUp"
+    );
+    candidate.shutdown().await;
+}
+
 /// A candidate promoted before the peer's OPEN (the primary fell to Idle
 /// first) is released by activation, so its later OPEN runs the normal FSM.
 #[tokio::test(start_paused = true)]
@@ -387,13 +422,12 @@ async fn candidate_promoted_before_open_is_not_held_after_activation() {
     candidate.shutdown().await;
 }
 
-/// A candidate claimed before the peer's OPEN whose activation is lost: the
-/// OPEN still waits for activation (the old primary may not have quiesced),
-/// but the verdict timer then releases the winner rather than closing it.
+/// A candidate promoted before OPEN still completes if activation is lost.
 #[tokio::test(start_paused = true)]
 async fn candidate_claimed_before_open_is_released_without_activation() {
     let mut candidate = RunningCandidate::start("127.0.0.1:1".parse().unwrap()).await;
     assert!(candidate.claim().await);
+    candidate.registration.commit_collision_promotion();
 
     candidate.peer_open().await;
     tokio::time::advance(fsm::COLLISION_VERDICT_TIMEOUT).await;
