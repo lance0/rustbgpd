@@ -515,6 +515,32 @@ impl Config {
         }
     }
 
+    /// Check a dynamic range's effective families: the group's families (or
+    /// the default for the range's address family) after `disable_ipv4_unicast`,
+    /// which must stay non-empty and cover the group's `required_families`.
+    /// Shared by config validation and runtime range admission before mutation.
+    pub(crate) fn validate_dynamic_range_families(
+        addr: IpAddr,
+        group: &PeerGroupConfig,
+    ) -> Result<(), String> {
+        let disable_ipv4_unicast = group.disable_ipv4_unicast.unwrap_or(false);
+        if !disable_ipv4_unicast && group.required_families.is_empty() {
+            return Ok(());
+        }
+        let required = parse_families(&group.required_families)
+            .map_err(|err| format!("invalid required_families: {err}"))?;
+        let mut effective =
+            Self::group_families_for_address(Some(group), addr).map_err(|err| err.to_string())?;
+        apply_ipv4_unicast_setting(&mut effective, disable_ipv4_unicast)?;
+        if let Some(missing) = required.iter().find(|family| !effective.contains(family)) {
+            return Err(format!(
+                "required family {:?}/{:?} is not in the effective configured family set",
+                missing.0, missing.1
+            ));
+        }
+        Ok(())
+    }
+
     /// One IPv6 link-local address may name a neighbor on each of several
     /// interfaces: the RIB keys every neighbor by its own identity. A few
     /// features still key their state by bare address, so a neighbor that
@@ -1732,28 +1758,8 @@ impl Config {
                 });
             }
 
-            let disable_ipv4_unicast = group.disable_ipv4_unicast.unwrap_or(false);
-            if disable_ipv4_unicast || !group.required_families.is_empty() {
-                let required = parse_families(&group.required_families).map_err(|err| {
-                    ConfigError::InvalidDynamicNeighbor {
-                        reason: format!(
-                            "dynamic_neighbors[{i}]: peer_group {:?} has invalid required_families: {err}",
-                            dn.peer_group
-                        ),
-                    }
-                })?;
-                let mut effective = Self::group_families_for_address(Some(group), addr)?;
-                apply_ipv4_unicast_setting(&mut effective, disable_ipv4_unicast)
-                    .map_err(|reason| dynamic_family_error(i, dn, reason))?;
-                if let Some(missing) = required.iter().find(|family| !effective.contains(family)) {
-                    return Err(ConfigError::InvalidDynamicNeighbor {
-                        reason: format!(
-                            "dynamic_neighbors[{i}]: required family {:?}/{:?} from peer_group {:?} is not in the effective configured family set",
-                            missing.0, missing.1, dn.peer_group
-                        ),
-                    });
-                }
-            }
+            Self::validate_dynamic_range_families(addr, group)
+                .map_err(|reason| dynamic_family_error(i, dn, &reason))?;
 
             // A range configures its own BFD and never inherits the group's: a
             // range whose peer group enables BFD would otherwise look

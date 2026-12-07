@@ -89,6 +89,41 @@ fn add_dynamic_range_refuses_effective_dampening_before_mutation() {
 }
 
 #[test]
+fn add_dynamic_range_rejects_empty_effective_families_before_mutation() {
+    // Load-bearing: without the runtime family check, an IPv4 range under a
+    // group whose only default family is disabled is persisted, and the next
+    // config load rejects it.
+    let mut mgr = dynamic_test_manager();
+    mgr.current_config.peer_groups.insert(
+        "no-v4".to_string(),
+        crate::config::PeerGroupConfig {
+            disable_ipv4_unicast: Some(true),
+            ..Default::default()
+        },
+    );
+    let before = mgr.dynamic_ranges.len();
+    let cfg_before = mgr.current_config.dynamic_neighbors.len();
+    let err = mgr
+        .add_dynamic_range("10.9.0.0/24".into(), "no-v4".into(), 65002, None)
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            rustbgpd_api::peer_types::DynamicRangeError::Invalid(reason)
+                if reason.contains("no-v4") && reason.contains("disable_ipv4_unicast")
+        ),
+        "{err}"
+    );
+    assert_eq!(mgr.dynamic_ranges.len(), before);
+    assert_eq!(mgr.current_config.dynamic_neighbors.len(), cfg_before);
+
+    mgr.add_dynamic_range("2001:db8:9::/64".into(), "no-v4".into(), 65002, None)
+        .expect("the IPv6 range keeps its IPv6 default family");
+    assert_eq!(mgr.dynamic_ranges.len(), before + 1);
+    assert_eq!(mgr.current_config.dynamic_neighbors.len(), cfg_before + 1);
+}
+
+#[test]
 fn add_dynamic_range_rejects_duplicate_effective_prefix() {
     let mut mgr = dynamic_test_manager();
     mgr.add_dynamic_range("10.0.0.0/24".into(), "ix-members".into(), 0, None)
