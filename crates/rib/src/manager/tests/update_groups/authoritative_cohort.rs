@@ -1,6 +1,7 @@
 //! `bgp_rib_paced_fallback_total{job="authoritative_cohort"}`: a refused
 //! shared cohort is attributed once, to the guarded input that stopped it.
 
+use super::commit_source_retirement::one_prefix_chain;
 use super::*;
 use crate::manager::initial_member_replay::PacedFallbackCause;
 
@@ -542,4 +543,376 @@ fn a_speculative_destination_keeps_each_guarded_cause() {
         "the speculative lookup must refuse before ensuring a destination"
     );
     assert!(manager.paced_policy_destination.is_none());
+}
+
+/// A winner flip and an OTC pass/block change with identical bodies keep
+/// the accepted authoritative wire delta but turn `rs_count_equivalent`
+/// off. Changed source control is already pinned as `rs_control_changed`
+/// by `a_changed_source_control_set_counts_rs_control_changed`; an
+/// equal-size key replacement is pinned end-to-end by the both-family test.
+#[test]
+fn rs_count_equivalent_accepts_the_delta_but_rejects_unequal_pairs() {
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        WinnerFlip,
+        OtcBackstop,
+    }
+
+    for case in [Case::WinnerFlip, Case::OtcBackstop] {
+        let old = community_chain(0xFDE8_0001);
+        // The OTC case needs equal staged bodies on both sides, so its
+        // destination chain removes an absent community instead of adding a
+        // different tag.
+        let new = if matches!(case, Case::OtcBackstop) {
+            same_body_chain(0xFDE8_0001, 0xDEAD)
+        } else {
+            community_chain(0xFDE8_0002)
+        };
+        let (mut manager, peers, _receivers) =
+            direct_clean_transition_fixture(&old, 3, 4, None, Some(CONTROL_ASN));
+        let (source, destination) = complete_prestage(&mut manager, peers[0], &new);
+        assert_ne!(source, destination, "{case:?}: the chains form two groups");
+        let key = {
+            let route = manager.group_ribs[&destination]
+                .table
+                .iter()
+                .next()
+                .unwrap();
+            (route.prefix, route.path_id)
+        };
+        match case {
+            Case::WinnerFlip => {
+                let mut row = manager.group_ribs[&destination]
+                    .table
+                    .get(&key.0, key.1)
+                    .unwrap()
+                    .clone();
+                crate::test_support::set_peer(&mut row, peer_v4(Ipv4Addr::new(10, 42, 0, 200)));
+                manager
+                    .group_ribs
+                    .get_mut(&destination)
+                    .unwrap()
+                    .table
+                    .insert(row);
+            }
+            Case::OtcBackstop => {
+                // Equal bodies, unchanged rows: only the OTC egress verdict
+                // differs, so the proof must read the backstop on both sides.
+                for gid in [source, destination] {
+                    let mut route = manager.group_ribs[&gid]
+                        .table
+                        .get(&key.0, key.1)
+                        .unwrap()
+                        .clone();
+                    AttrSet::edit(&mut route.attributes, |attrs| {
+                        attrs.push(PathAttribute::OnlyToCustomer(CONTROL_ASN));
+                    });
+                    manager
+                        .group_ribs
+                        .get_mut(&gid)
+                        .unwrap()
+                        .table
+                        .insert(route);
+                }
+                manager.group_ribs.get_mut(&destination).unwrap().local_role =
+                    Some(rustbgpd_wire::BgpRole::Customer);
+            }
+        }
+        let inventory = RibManager::batched_transition_inventory(
+            &manager.group_ribs[&source],
+            &manager.group_ribs[&destination],
+            &[CONTROL_ASN],
+            false,
+            |_| {},
+            &mut |_| {},
+        )
+        .unwrap_or_else(|(cause, _)| panic!("{case:?}: accepted delta, got {cause:?}"));
+        assert!(
+            !inventory.rs_count_equivalent,
+            "{case:?}: the pair cannot carry its counts"
+        );
+        if matches!(case, Case::WinnerFlip) {
+            assert!(
+                inventory
+                    .announce
+                    .iter()
+                    .any(|route| route.prefix == key.0 && route.path_id == key.1),
+                "{case:?}: the winner change rides the shared announce"
+            );
+        }
+    }
+}
+
+fn tagged(route: Route, community: u32) -> Route {
+    let mut route = route;
+    AttrSet::edit(&mut route.attributes, |attrs| {
+        attrs.push(PathAttribute::Communities(vec![community]));
+    });
+    route
+}
+
+fn prefix_only_chain(prefix: Prefix) -> PolicyChain {
+    let mut allow = deny_statement(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
+    allow.prefix = Some(prefix);
+    allow.action = PolicyAction::Permit;
+    let mut deny = deny_statement(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
+    deny.prefix = None;
+    deny.action = PolicyAction::Deny;
+    PolicyChain::new(vec![Policy {
+        entries: vec![allow, deny],
+        default_action: PolicyAction::Deny,
+    }])
+}
+
+/// `community_chain(community)` plus a removal that matches nothing, so the
+/// staged route body is identical while the chain still differs.
+fn same_body_chain(community: u32, absent: u32) -> PolicyChain {
+    let mut statement = deny_statement(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
+    statement.prefix = None;
+    statement.action = PolicyAction::Permit;
+    statement.modifications.communities_add.push(community);
+    statement.modifications.communities_remove.push(absent);
+    PolicyChain::new(vec![Policy {
+        entries: vec![statement],
+        default_action: PolicyAction::Deny,
+    }])
+}
+
+/// Stage the destination group and return the pair, without requiring a
+/// clean inventory: a deliberately unequal key set has a destination but no
+/// prestaged proof to seal.
+fn stage_destination(
+    manager: &mut RibManager,
+    peer: PeerId,
+    policy: &PolicyChain,
+) -> (usize, usize) {
+    let source = manager.grouped_member_of(peer).unwrap();
+    let (reply, mut response) = oneshot::channel();
+    manager.begin_destination_prestage(peer, Some(policy), reply);
+    let destination = manager
+        .pending_destination_prestage
+        .as_ref()
+        .unwrap()
+        .destination;
+    while manager.pending_destination_prestage.is_some() {
+        manager.advance_destination_prestage();
+    }
+    response.try_recv().unwrap().unwrap();
+    (source, destination)
+}
+
+/// A two-member fleet that sends both unicast families: one suppressed v4
+/// row toward the shared AS 65000 and one v6 row from a v6 source.
+fn both_families_fleet(old_policy: &PolicyChain) -> FleetWithViews {
+    let (mut manager, peers, mut receivers) = direct_clean_transition_fixture_with_families(
+        old_policy,
+        2,
+        0,
+        None,
+        Some(CONTROL_ASN),
+        &[(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)],
+    );
+    let v4_source = Ipv4Addr::new(192, 0, 2, 42);
+    manager.handle_update(super::super::lifecycle::test_routes_received(
+        peer_v4(v4_source),
+        vec![tagged(
+            make_route_with_lp(fixture_prefix(0), v4_source, 100),
+            65_000,
+        )],
+    ));
+    let v6 = Ipv6Prefix::new("2001:db8:1::".parse().unwrap(), 48);
+    let v6_next_hop = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+    let v6_source = PeerId::from_addr(IpAddr::V6(v6_next_hop));
+    crate::manager::tests::register_test_peer(&mut manager, v6_source, 0);
+    let mut v6_route = crate::test_support::make_v6_route(v6, v6_next_hop);
+    AttrSet::edit(&mut v6_route.attributes, |attrs| {
+        attrs.push(PathAttribute::LargeCommunities(vec![
+            rustbgpd_wire::LargeCommunity {
+                global_admin: CONTROL_ASN,
+                local_data1: 0,
+                local_data2: 0,
+            },
+            rustbgpd_wire::LargeCommunity {
+                global_admin: CONTROL_ASN,
+                local_data1: 1,
+                local_data2: 65_000,
+            },
+        ]));
+    });
+    manager.handle_update(super::super::lifecycle::test_routes_received(
+        v6_source,
+        vec![v6_route],
+    ));
+    while manager.process_next_route_chunk() {}
+    let initial = receivers.iter_mut().map(wire_view).collect();
+    (manager, peers, receivers, initial)
+}
+
+fn recount_visits() -> usize {
+    crate::manager::slice_timing::group_work()
+        .get("rs_member_install")
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Both families are covered by one pair-level proof: fully equal groups
+/// carry both family corrections, while an equal-size key replacement
+/// (v4 in the source, v6 in the destination) keeps the accepted wire delta
+/// but forces the exact recount of both families.
+#[test]
+fn rs_count_carry_covers_both_families_and_recounts_both_on_a_mismatch() {
+    // Equivalent pair: both rows stay staged, the v4 row is suppressed
+    // toward every member, and the v6 row reaches each one.
+    let (mut manager, peers, mut receivers, initial) =
+        both_families_fleet(&community_chain(0xFDE8_0001));
+    let new = community_chain(0xFDE8_0002);
+    let (source, destination) = stage_destination(&mut manager, peers[0], &new);
+    let inventory = RibManager::batched_transition_inventory(
+        &manager.group_ribs[&source],
+        &manager.group_ribs[&destination],
+        &[CONTROL_ASN],
+        false,
+        |_| {},
+        &mut |_| {},
+    )
+    .unwrap_or_else(|(cause, _)| panic!("equivalent pair: accepted delta, got {cause:?}"));
+    assert!(
+        inventory.rs_count_equivalent,
+        "equal pair carries both families"
+    );
+    manager
+        .apply_export_policy_replacements_synchronously(batch_replacements(&peers, &new))
+        .unwrap();
+    for (index, peer) in peers.iter().enumerate() {
+        let group = &manager.group_ribs[&destination];
+        assert_eq!(
+            group.family_counts_for(*peer),
+            vec![((Afi::Ipv6, Safi::Unicast), 1)],
+            "member {index}: only the unsuppressed v6 row"
+        );
+        let mut view = initial[index].clone();
+        absorb(&mut receivers[index], &mut view);
+        assert_eq!(
+            view,
+            BTreeSet::from([Prefix::V6(Ipv6Prefix::new(
+                "2001:db8:1::".parse().unwrap(),
+                48
+            ))]),
+            "member {index} final view"
+        );
+    }
+
+    // Equal size, different keys: OLD stages the suppressed v4 row, NEW the
+    // v6 row. The authoritative delta is accepted with the proof off, and
+    // both family corrections are recounted.
+    let v4_only = prefix_only_chain(Prefix::V4(fixture_prefix(0)));
+    let v6 = Ipv6Prefix::new("2001:db8:1::".parse().unwrap(), 48);
+    let v6_only = prefix_only_chain(Prefix::V6(v6));
+    let (mut manager, peers, mut receivers, initial) = both_families_fleet(&v4_only);
+    let (source, destination) = stage_destination(&mut manager, peers[0], &v6_only);
+    let inventory = RibManager::batched_transition_inventory(
+        &manager.group_ribs[&source],
+        &manager.group_ribs[&destination],
+        &[CONTROL_ASN],
+        false,
+        |_| {},
+        &mut |_| {},
+    )
+    .unwrap_or_else(|(cause, _)| panic!("key replacement: accepted delta, got {cause:?}"));
+    assert!(
+        !inventory.rs_count_equivalent,
+        "different keys cannot carry either family"
+    );
+    let before = recount_visits();
+    manager
+        .apply_export_policy_replacements_synchronously(batch_replacements(&peers, &v6_only))
+        .unwrap();
+    assert!(
+        recount_visits() > before,
+        "a false pair proof must recount both families"
+    );
+    for (index, peer) in peers.iter().enumerate() {
+        let group = &manager.group_ribs[&destination];
+        assert_eq!(
+            group.family_counts_for(*peer),
+            vec![((Afi::Ipv6, Safi::Unicast), 1)],
+            "member {index}: the replacement v6 row only"
+        );
+        let mut view = initial[index].clone();
+        absorb(&mut receivers[index], &mut view);
+        assert_eq!(
+            view,
+            BTreeSet::from([Prefix::V6(v6)]),
+            "member {index} final view"
+        );
+    }
+}
+
+/// A full writer does not hold the membership move: both members install
+/// into the destination. Only the refused emitter is marked dirty and takes
+/// the exact recount; the qualified peer still carries its count.
+#[test]
+fn held_writer_mover_recounts_in_the_destination() {
+    let old = one_prefix_chain(0xFDE8_2101);
+    let new = one_prefix_chain(0xFDE8_2102);
+    let (mut manager, peers, mut receivers) =
+        direct_clean_transition_fixture(&old, 2, 4, None, Some(CONTROL_ASN));
+    // Old and new chains change only prefix 0; one row is suppressed toward
+    // the members' shared AS 65000, so the exact count is non-trivial.
+    churn_fixture_source(
+        &mut manager,
+        vec![tagged(
+            make_route_with_lp(fixture_prefix(1), Ipv4Addr::new(192, 0, 2, 42), 100),
+            65_000,
+        )],
+        vec![],
+    );
+    for receiver in &mut receivers {
+        while receiver.try_recv().map(delivered).is_ok() {}
+    }
+    let full = manager.outbound_peers[&peers[0]].clone();
+    while full.try_send(OutboundRouteUpdate::default()).is_ok() {}
+    let before = recount_visits();
+    manager
+        .apply_export_policy_replacements_synchronously(batch_replacements(&peers, &new))
+        .unwrap();
+    let receipt = manager.authoritative_transition_receipts.last().unwrap();
+    assert_eq!(
+        (receipt.emits_succeeded, receipt.emits_degraded),
+        (1, 1),
+        "one emitter is refused"
+    );
+    let destination = manager.grouped_member_of(peers[0]).unwrap();
+    for peer in &peers {
+        assert_eq!(
+            manager.grouped_member_of(*peer),
+            Some(destination),
+            "a refused emitter still moves"
+        );
+    }
+    assert!(
+        manager.dirty_peers.contains(&peers[0])
+            && manager.group_ribs[&destination]
+                .dirty_members
+                .contains(&peers[0]),
+        "the refused peer keeps its dirty duty in the destination"
+    );
+    let recount = recount_visits() - before;
+    assert_eq!(
+        recount, 2,
+        "exactly the refused peer's one tagged install (posting + adjust)"
+    );
+    let group = &manager.group_ribs[&destination];
+    for peer in &peers {
+        assert_eq!(
+            group.family_counts_for(*peer),
+            vec![((Afi::Ipv4, Safi::Unicast), 3)],
+            "the suppression is counted in the destination"
+        );
+    }
+    assert_eq!(
+        wire_view(&mut receivers[1]),
+        BTreeSet::from([Prefix::V4(fixture_prefix(0))]),
+        "the accepted peer receives only the changed row"
+    );
 }

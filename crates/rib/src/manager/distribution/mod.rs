@@ -3502,6 +3502,7 @@ impl RibManager {
                                 return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::InventoryRejected);
                             };
                             manager.note_paced_fallback(PacedJob::PolicyInventory, cause, None);
+                            inventory.opt_in_rs_count_proof(&rs_asns, snapshot.len());
                             keys = Some(snapshot);
                             pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory {
                                 source,
@@ -4029,17 +4030,24 @@ impl RibManager {
                     // index. A member with no install work costs nothing.
                     let mut batch = 0;
                     let mut charged = 0_usize;
+                    let mut corrections = [None; super::COMMIT_MEMBERS_PER_POLL];
                     for member in prepared.iter().take(super::COMMIT_MEMBERS_PER_POLL) {
                         checkpoint();
+                        if let Some(ctx) = manager.rs_control_context(member.peer) {
+                            if inventory.rs_count_equivalent {
+                                corrections[batch] = manager.group_ribs[&source]
+                                    .registered_rs_adjust(member.peer, ctx);
+                            }
+                            charged += manager.group_ribs[&destination].rs_member_visits(
+                                member.peer, ctx, corrections[batch].is_some(),
+                            );
+                        }
                         batch += 1;
-                        charged += manager.rs_control_context(member.peer).map_or(0, |rs_control| {
-                            manager.group_ribs[&destination].rs_member_visits(member.peer, rs_control)
-                        });
                         if charged >= super::POLICY_TRANSITION_ROUTE_SLICE {
                             break;
                         }
                     }
-                    for member in prepared.drain(..batch) {
+                    for (member, carried) in prepared.drain(..batch).zip(corrections) {
                         checkpoint();
                         manager.commit_clean_policy_transition_member(
                             member.peer,
@@ -4047,6 +4055,7 @@ impl RibManager {
                             destination,
                             page_source,
                             pending.source_batch,
+                            carried,
                         );
                         manager.commit_clean_policy_transition_verdicts(member.peer, &inventory, destination);
                         if let Some(permit) = member.permit {
@@ -9511,6 +9520,19 @@ impl RibManager {
                 );
                 self.pending_extra_withdraws.insert(peer, extras);
             }
+            // A degraded or held member moves too, but its reserved delta
+            // did not prove an ordinary clean handoff. Check before clearing
+            // any refusals: their removal is not evidence of prior admission.
+            let carried = if inventory.rs_count_equivalent
+                && prepared.contains_key(&peer)
+                && self.clean_policy_transition_peer_ready(peer)
+                && self.clean_admission_complete(peer)
+            {
+                self.rs_control_context(peer)
+                    .and_then(|ctx| self.group_ribs[&source].registered_rs_adjust(peer, ctx))
+            } else {
+                None
+            };
             if !self.peer_unexportable.is_empty() && prepared.contains_key(&peer) {
                 if let Some(&slot) = held_peers.get(&peer)
                     && !proof_refusals.contains(&peer)
@@ -9530,6 +9552,7 @@ impl RibManager {
                 destination,
                 page_source,
                 source_batch,
+                carried,
             );
             receipt.membership_moves += 1;
             if lagging.contains(&peer) {
