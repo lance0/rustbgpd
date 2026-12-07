@@ -1035,11 +1035,36 @@ fn outbound_resync_check(identity: &str, n: &crate::proto::NeighborState) -> Opt
         .outbound_dirty_seconds
         .map_or_else(|| "an unknown time".to_string(), output::format_duration);
     let (status, detail) = if !cause.is_empty() {
+        // A refused recovery proof inside deferred selection can only prove
+        // a new RTBH row absent from admitted-key counts; the shapes those
+        // counts cannot decide wait for the release. Deferral rows are
+        // daemon-wide, and `active` is the armed gate, which can outlast
+        // deferred selection after a collision failback, so the note is
+        // conditional and only an active unicast family this peer
+        // negotiated can hold its resync.
+        let negotiated = n
+            .negotiated_session
+            .as_ref()
+            .map_or(&[][..], |session| session.families.as_slice());
+        let held_rtbh = matches!(cause, "peer_limit" | "daemon_limit" | "allocation_failure")
+            && n.selection_deferral.iter().any(|row| {
+                let family = match (row.afi, row.safi) {
+                    (1, 1) => "ipv4_unicast",
+                    (2, 1) => "ipv6_unicast",
+                    _ => return false,
+                };
+                row.active && negotiated.iter().any(|f| f == family)
+            });
         (
             CheckStatus::Warn,
             format!(
-                "peer {identity} is in update-group recovery fallback (cause {cause}); its resync withdraws every candidate prefix it may have advertised, then re-announces the current table; outbound resync pending: {}. For a limit cause, the daemon warning log names the limiting_peer",
-                if pending { age.as_str() } else { "no" }
+                "peer {identity} is in update-group recovery fallback (cause {cause}); its resync withdraws every candidate prefix it may have advertised, then re-announces the current table; outbound resync pending: {}. For a limit cause, the daemon warning log names the limiting_peer{}",
+                if pending { age.as_str() } else { "no" },
+                if held_rtbh {
+                    ". The selection-deferral gate is active in a unicast family this peer negotiated. While selection there is still deferred and this peer's resync is held, only route counts can prove a new RTBH route absent: if this daemon has advertised this peer routes learned from other neighbors in that family, a new non-host RTBH route may not be sent to it until the deferral releases, nor a new host RTBH route when one of those routes is a host route"
+                } else {
+                    ""
+                }
             ),
         )
     } else if n.outbound_dirty_seconds.unwrap_or(0) >= OUTBOUND_RESYNC_WARN_SECS {
@@ -7530,7 +7555,8 @@ paths = ["x"]
     }
 
     /// Red proofs: inverting the threshold comparison, dropping the cause
-    /// branch, or emitting a row for a settled peer fails below.
+    /// branch, emitting a row for a settled peer, or dropping or widening the
+    /// held-RTBH note fails below.
     #[test]
     fn outbound_resync_check_warns_on_fallback_or_long_dirty_window() {
         let mut n = crate::proto::NeighborState {
@@ -7594,6 +7620,67 @@ paths = ["x"]
         let fallback = outbound_resync_check("10.0.0.1", &n).unwrap();
         assert_eq!(fallback.status, CheckStatus::Warn);
         assert!(fallback.detail.contains("cause peer_limit"));
+        assert!(!fallback.detail.contains("RTBH"), "{}", fallback.detail);
+
+        // A refused proof inside active selection deferral names the RTBH
+        // rows that wait for its release; a released family, a missing_proof
+        // cause, or an active row the peer's unicast resync cannot be held
+        // by (deferral rows are daemon-wide) does not.
+        let deferral =
+            |afi: u32, safi: u32, active: bool| crate::proto::SelectionDeferralFamilyState {
+                afi,
+                safi,
+                active,
+                ..Default::default()
+            };
+        n.negotiated_session = Some(crate::proto::NegotiatedSessionState {
+            families: vec!["ipv4_unicast".to_string(), "l3vpn_ipv4_unicast".to_string()],
+            ..Default::default()
+        });
+        n.selection_deferral = vec![deferral(1, 1, false)];
+        let released = outbound_resync_check("10.0.0.1", &n).unwrap();
+        assert!(!released.detail.contains("RTBH"), "{}", released.detail);
+        n.selection_deferral = vec![deferral(1, 1, false), deferral(2, 1, true)];
+        let unnegotiated = outbound_resync_check("10.0.0.1", &n).unwrap();
+        assert!(
+            !unnegotiated.detail.contains("RTBH"),
+            "{}",
+            unnegotiated.detail
+        );
+        n.selection_deferral = vec![deferral(1, 1, false), deferral(1, 128, true)];
+        let vpn = outbound_resync_check("10.0.0.1", &n).unwrap();
+        assert!(!vpn.detail.contains("RTBH"), "{}", vpn.detail);
+        // Each refusal cause in each negotiated unicast family names both
+        // RTBH cases, conditional on selection still being deferred.
+        for cause in ["peer_limit", "daemon_limit", "allocation_failure"] {
+            for (afi, family) in [(1, "ipv4_unicast"), (2, "ipv6_unicast")] {
+                n.update_group_recovery_fallback = cause.to_string();
+                n.negotiated_session = Some(crate::proto::NegotiatedSessionState {
+                    families: vec![family.to_string()],
+                    ..Default::default()
+                });
+                n.selection_deferral = vec![deferral(afi, 1, true)];
+                let held = outbound_resync_check("10.0.0.1", &n).unwrap();
+                assert_eq!(held.status, CheckStatus::Warn);
+                for clause in [
+                    "While selection there is still deferred and this peer's resync is held",
+                    "a new non-host RTBH route may not be sent to it until the deferral releases",
+                    "nor a new host RTBH route when one of those routes is a host route",
+                ] {
+                    assert!(
+                        held.detail.contains(clause),
+                        "{cause} {family}: {}",
+                        held.detail
+                    );
+                }
+            }
+        }
+        n.update_group_recovery_fallback = "missing_proof".to_string();
+        let missing = outbound_resync_check("10.0.0.1", &n).unwrap();
+        assert!(!missing.detail.contains("RTBH"), "{}", missing.detail);
+        n.update_group_recovery_fallback = "peer_limit".to_string();
+        n.selection_deferral.clear();
+        n.negotiated_session = None;
 
         // The cause outlives the dirty window until the member resyncs.
         n.outbound_resync_pending = Some(false);

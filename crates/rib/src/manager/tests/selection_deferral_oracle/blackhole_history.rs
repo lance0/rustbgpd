@@ -1,24 +1,25 @@
 //! Deterministic regressions for the oracle's continuous, writer-local
-//! blackhole history and for LAN-3706's allowance at the ordinary gate.
+//! blackhole history and for the accepted held RTBH remainder at the
+//! ordinary gate.
 //!
 //! The express lane only records an exempt row while it is continuously on
 //! the current writer session. A legitimate withdrawal or a session flap
 //! retires that history, so a later injection is the new-key remainder
 //! again; an interrupted replacement keeps it, so a refused known key is
-//! never excused. `ORACLE_STRICT=LAN-3706` disables the remainder's
-//! allowance; `ORACLE_STRICT=LAN-3692` leaves it enabled.
+//! never excused. The remainder is accepted behavior, so `ORACLE_STRICT`
+//! does not change it.
 
 use std::rc::Rc;
 
 use super::*;
 
-/// The minimized LAN-3706 case through the ordinary oracle, with no
+/// The minimized non-host remainder through the ordinary oracle, with no
 /// `Require::absent` bypass: a received 203.0.113.0/24, a local host, a
-/// proof refusal, then a local BLACKHOLE at the same /24. The allowance
-/// explains the missing row under `ORACLE_STRICT=LAN-3692`; disabling it
-/// with `ORACLE_STRICT=LAN-3706` leaves I1 red.
+/// proof refusal, then a local BLACKHOLE at the same /24. The accepted
+/// held RTBH remainder explains the missing row; narrowing it below this
+/// shape leaves I1 red.
 #[test]
-fn lan3706_minimized_case_uses_the_ordinary_oracle() {
+fn minimized_non_host_remainder_uses_the_ordinary_oracle() {
     let setup = [Op::Receive {
         prefix: 2,
         path: 0,
@@ -36,16 +37,16 @@ fn lan3706_minimized_case_uses_the_ordinary_oracle() {
         Op::Drain,
     ];
     if let Some(reason) = failure(refusal_config(false, false), &setup, &hold) {
-        panic!("LAN-3706's allowance does not explain the minimized case: {reason}");
+        panic!("the held RTBH remainder does not explain the minimized case: {reason}");
     }
-    eprintln!("LAN-3706 fixed case ok: minimized case through the ordinary oracle");
+    eprintln!("held RTBH remainder case ok: minimized case through the ordinary oracle");
 }
 
 /// A delivered host the operator deletes, whose withdrawal leaves the wire,
 /// and later injects again is a new key. A received host in the same family
 /// leaves the receipt unable to prove the new row absent, so the fail-closed
 /// remainder is the honest outcome and I1 must not report a lost known row.
-/// The ordinary gate proves the allowance applies; the absent-row run proves
+/// The ordinary gate proves the accepted remainder applies; the absent-row run proves
 /// the row still waits for release.
 #[test]
 fn deleted_then_reinjected_host_is_the_ambiguous_remainder() {
@@ -90,7 +91,7 @@ fn deleted_then_reinjected_host_is_the_ambiguous_remainder() {
     if let Some(reason) = failure_required(refusal_config(false, false), &setup, &hold, require) {
         panic!("the reinjected row must fail closed until release: {reason}");
     }
-    eprintln!("LAN-3706 fixed case ok: delete and reinject is the ambiguous remainder");
+    eprintln!("held RTBH remainder case ok: delete and reinject is the ambiguous remainder");
 }
 
 /// The history follows the current writer: delivery admits the key, an
@@ -153,10 +154,10 @@ fn history_is_writer_local_and_continuous() {
 /// the wire while the source restarts and a fresh local host is injected
 /// under a refused admission proof. The received row proves I1 safety but
 /// not that a local candidate was admitted, so the host receipt cannot
-/// prove the new local key absent: its live row is LAN-3706's new-key
-/// remainder, not a known-key replacement.
+/// prove the new local key absent: its live row is the held RTBH
+/// remainder's new key, not a known-key replacement.
 #[test]
-fn lan3706_received_blackhole_then_a_local_host_at_the_same_prefix() {
+fn received_blackhole_then_a_local_host_at_the_same_prefix() {
     let setup = [
         Op::Receive {
             prefix: 0,
@@ -183,7 +184,7 @@ fn lan3706_received_blackhole_then_a_local_host_at_the_same_prefix() {
     ];
     if let Some(reason) = failure(refusal_config(false, false), &setup, &hold) {
         panic!(
-            "LAN-3706 does not explain the received blackhole at the new host's prefix: {reason}"
+            "the held RTBH remainder does not explain the received blackhole at the new host's prefix: {reason}"
         );
     }
     // The row really waits for release: it is absent at the settled drain
@@ -195,7 +196,7 @@ fn lan3706_received_blackhole_then_a_local_host_at_the_same_prefix() {
     if let Some(reason) = failure_required(refusal_config(false, false), &setup, &hold, require) {
         panic!("the live host row must fail closed until release: {reason}");
     }
-    eprintln!("LAN-3706 fixed case ok: received blackhole before a local host");
+    eprintln!("held RTBH remainder case ok: received blackhole before a local host");
 }
 
 /// The local key history is writer-local and locally admitted: a received
