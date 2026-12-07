@@ -1767,8 +1767,8 @@ impl Drop for EstablishedPublisher {
 
 /// Handle for controlling a spawned peer session.
 ///
-/// Dropping the handle does not stop the session — call [`shutdown`](Self::shutdown)
-/// for a clean teardown.
+/// The session exits when its last command sender is dropped. Use
+/// [`shutdown`](Self::shutdown) to request shutdown and wait for the task.
 pub struct PeerHandle {
     commands: mpsc::Sender<PeerCommand>,
     task: JoinHandle<Result<(), TransportError>>,

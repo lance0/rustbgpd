@@ -83,24 +83,154 @@ async fn inbound_orf_malformed_group_resets_via_remove_all() {
 }
 
 #[tokio::test]
-async fn inbound_orf_rejected_by_rib_falls_through_to_plain_refresh() {
-    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+async fn inbound_orf_not_submitted_when_rib_is_gone() {
+    let (mut session, inbox) = make_test_session_with_rib(65001, 65002);
+    drop(inbox);
     let mut neg = negotiated_session(65002, false);
     neg.negotiated_orf_recv = vec![(Afi::Ipv4, Safi::Unicast)];
     session.negotiated = Some(Arc::new(neg));
     let rr = orf_rr(OrfType::AddressPrefix, one_permit_entry());
-    let (handled, update) = drive_inbound_orf_with_reply(
-        &mut session,
-        &mut rib_rx,
-        &rr,
-        Err("stale ORF update".to_string()),
-    )
-    .await;
     assert!(
-        !handled,
-        "RIB rejection must not silently suppress plain Route Refresh fallback"
+        !session
+            .process_inbound_orf(Afi::Ipv4, Safi::Unicast, &rr)
+            .await
     );
-    assert_eq!((update.afi, update.safi), (Afi::Ipv4, Safi::Unicast));
+}
+
+enum RibReply {
+    Reject(String),
+    Drop,
+    Hold,
+}
+
+/// Observe the caller's RIB queue, not just `process_inbound_orf`'s return.
+async fn assert_one_orf_command(outcome: RibReply) {
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    let mut neg = negotiated_session(65002, false);
+    neg.peer_route_refresh = true;
+    neg.negotiated_orf_recv = vec![(Afi::Ipv4, Safi::Unicast)];
+    install_test_negotiated_session(&mut session, neg);
+    enter_test_fsm_established(&mut session);
+    let rr = orf_rr(OrfType::AddressPrefix, one_permit_entry());
+    let frame = rustbgpd_wire::encode_message(&Message::RouteRefresh(rr)).unwrap();
+    session.read_buf.buf.extend_from_slice(&frame);
+    let process = session.process_read_buffer();
+    tokio::pin!(process);
+    let msg = tokio::select! {
+        msg = rib_rx.recv() => msg.unwrap(),
+        () = &mut process => panic!("ORF did not wait for the RIB"),
+    };
+    let RibUpdate::PeerOrfUpdate { reply, .. } = msg else {
+        panic!("expected PeerOrfUpdate");
+    };
+    let held_reply = match outcome {
+        RibReply::Reject(err) => {
+            reply.send(Err(err)).unwrap();
+            None
+        }
+        RibReply::Drop => {
+            drop(reply);
+            None
+        }
+        RibReply::Hold => Some(reply),
+    };
+    process.await;
+    drop(held_reply);
+    assert!(
+        matches!(rib_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+        "submitted ORF queued a second RIB command"
+    );
+}
+
+/// Rejecting work from an old session is a RIB decision, not a request to replay.
+#[tokio::test]
+async fn inbound_orf_rejection_queues_no_plain_refresh() {
+    assert_one_orf_command(RibReply::Reject("stale ORF update".to_owned())).await;
+}
+
+/// A capacity refusal may deliberately leave the initial advertisement gate closed.
+#[tokio::test]
+async fn inbound_orf_capacity_refusal_queues_no_plain_refresh() {
+    let family = (Afi::Ipv4, Safi::Unicast);
+    let (mut registered, inbox) = make_test_session_with_rib(65001, 65002);
+    let (_queries, query_rx) = mpsc::channel(8);
+    let actor = tokio::spawn(
+        rustbgpd_rib::RibManager::new(inbox, query_rx, None, None, BgpMetrics::new()).run(),
+    );
+    let mut neg = negotiated_session(65002, false);
+    neg.negotiated_orf_recv = vec![family];
+    registered
+        .execute_actions(vec![Action::SessionEstablished(Box::new(neg))])
+        .await;
+    let OrfEntries::AddressPrefix(template) = one_permit_entry() else {
+        unreachable!()
+    };
+    let (reply, result) = oneshot::channel();
+    registered
+        .rib_tx
+        .send(RibUpdate::PeerOrfUpdate {
+            peer: registered.rib_peer(),
+            session_id: registered.session_identity.id,
+            afi: family.0,
+            safi: family.1,
+            when: WhenToRefresh::Immediate,
+            groups: vec![
+                (0..=4096)
+                    .map(|sequence| AddressPrefixOrf {
+                        sequence,
+                        ..template[0]
+                    })
+                    .collect(),
+            ],
+            reply,
+        })
+        .await
+        .unwrap();
+    let reason = result.await.unwrap().unwrap_err();
+    assert!(
+        reason.contains("entry limit") && reason.contains("retained"),
+        "{reason}"
+    );
+    actor.abort();
+    assert!(actor.await.unwrap_err().is_cancelled());
+
+    assert_one_orf_command(RibReply::Reject(reason)).await;
+}
+
+#[tokio::test]
+async fn inbound_orf_backlogged_unknown_when_leaves_reset_to_the_rib() {
+    let (mut session, _inbox, _) = backpressure_test_session(1);
+    let mut neg = negotiated_session(65002, false);
+    neg.negotiated_orf_recv = vec![(Afi::Ipv4, Safi::Unicast)];
+    session.negotiated = Some(Arc::new(neg));
+    session
+        .rib_tx
+        .try_send(placeholder_routes_received())
+        .unwrap();
+    session.send_to_rib(placeholder_routes_received()).unwrap();
+    assert!(!session.rib_backlog.is_empty());
+    let rr = orf_rr_with_when(
+        WhenToRefresh::Unknown(3),
+        OrfType::AddressPrefix,
+        one_permit_entry(),
+    );
+    let handled = session
+        .process_inbound_orf(Afi::Ipv4, Safi::Unicast, &rr)
+        .await;
+    assert!(matches!(
+        session.rib_backlog.back(),
+        Some((
+            RibUpdate::PeerOrfUpdate {
+                when: WhenToRefresh::Unknown(3),
+                ..
+            },
+            _
+        ))
+    ));
+    assert!(
+        handled,
+        "session requested a plain refresh while the reset was still queued"
+    );
 }
 
 fn permit_group(sequence: u32) -> OrfEntryGroup {
@@ -189,7 +319,7 @@ async fn inbound_orf_group_count_does_not_multiply_commands_or_reply_wait() {
                 handled = &mut process => break handled,
             }
         };
-        assert!(!handled, "an unanswered ORF falls back to plain refresh");
+        assert!(handled, "the RIB still owns the unanswered request");
         assert_eq!(
             (commands.len(), started.elapsed()),
             (1, Duration::from_millis(500)),
@@ -198,54 +328,16 @@ async fn inbound_orf_group_count_does_not_multiply_commands_or_reply_wait() {
     }
 }
 
+/// Losing the reply does not undo a filter install or a replay already started by the RIB.
 #[tokio::test]
-async fn inbound_orf_dropped_rib_reply_falls_through_to_plain_refresh() {
-    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
-    let mut neg = negotiated_session(65002, false);
-    neg.negotiated_orf_recv = vec![(Afi::Ipv4, Safi::Unicast)];
-    session.negotiated = Some(Arc::new(neg));
-    let rr = orf_rr(OrfType::AddressPrefix, one_permit_entry());
-    let process = session.process_inbound_orf(Afi::Ipv4, Safi::Unicast, &rr);
-    tokio::pin!(process);
-    let msg = tokio::select! {
-        msg = rib_rx.recv() => msg.expect("PeerOrfUpdate should be emitted"),
-        handled = &mut process => panic!("process_inbound_orf returned before RIB reply: {handled}"),
-    };
-    let RibUpdate::PeerOrfUpdate { reply, .. } = msg else {
-        panic!("expected RibUpdate::PeerOrfUpdate");
-    };
-    drop(reply);
-    let handled = process.await;
-    assert!(
-        !handled,
-        "dropped RIB reply must not silently suppress plain Route Refresh fallback"
-    );
+async fn inbound_orf_dropped_reply_queues_no_plain_refresh() {
+    assert_one_orf_command(RibReply::Drop).await;
 }
 
-#[tokio::test]
-async fn inbound_orf_rib_reply_timeout_falls_through_to_plain_refresh() {
-    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
-    let mut neg = negotiated_session(65002, false);
-    neg.negotiated_orf_recv = vec![(Afi::Ipv4, Safi::Unicast)];
-    session.negotiated = Some(Arc::new(neg));
-    let rr = orf_rr(OrfType::AddressPrefix, one_permit_entry());
-    let process = session.process_inbound_orf(Afi::Ipv4, Safi::Unicast, &rr);
-    tokio::pin!(process);
-    let msg = tokio::select! {
-        msg = rib_rx.recv() => msg.expect("PeerOrfUpdate should be emitted"),
-        handled = &mut process => panic!("process_inbound_orf returned before RIB reply: {handled}"),
-    };
-    let RibUpdate::PeerOrfUpdate { reply, .. } = msg else {
-        panic!("expected RibUpdate::PeerOrfUpdate");
-    };
-    let _keep_reply_open = reply;
-    let handled = tokio::time::timeout(Duration::from_secs(1), process)
-        .await
-        .expect("ORF reply wait should be bounded");
-    assert!(
-        !handled,
-        "RIB reply timeout must not silently suppress plain Route Refresh fallback"
-    );
+/// The bounded reply wait can expire before the original ORF is processed.
+#[tokio::test(start_paused = true)]
+async fn inbound_orf_reply_timeout_queues_no_plain_refresh() {
+    assert_one_orf_command(RibReply::Hold).await;
 }
 
 /// RFC 5291: an unanswered DEFER update is still applied in order by the RIB

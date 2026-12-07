@@ -1001,9 +1001,8 @@ async fn rib_park_holds_a_defer_orf_update_without_a_plain_refresh() {
 }
 
 /// An ORF ROUTE-REFRESH that meets a full mailbox is held in session order
-/// like peer input, with its plain-refresh fallback behind it, instead of
-/// waiting for capacity: a mutation and a Stop sent meanwhile are observed,
-/// and the RIB later receives every message in its original order.
+/// without a second refresh. A mutation and Stop are observed while the
+/// mailbox is full; the RIB sees the ORF before the session ends.
 #[tokio::test]
 async fn rib_park_holds_orf_update_and_observes_following_stop() {
     let RibPark {
@@ -1022,12 +1021,9 @@ async fn rib_park_holds_orf_update_and_observes_following_stop() {
                 .iter()
                 .map(|(update, _)| update)
                 .collect::<Vec<_>>()[..],
-            [
-                RibUpdate::PeerOrfUpdate { .. },
-                RibUpdate::RouteRefreshRequest { .. }
-            ]
+            [RibUpdate::PeerOrfUpdate { .. }]
         ),
-        "the ORF update and its fallback are held in order"
+        "the held ORF must not acquire a plain refresh behind it"
     );
 
     let (reply, mut accepted) = oneshot::channel();
@@ -1069,10 +1065,6 @@ async fn rib_park_holds_orf_update_and_observes_following_stop() {
         assert!(matches!(
             rib_rx.recv().await.unwrap(),
             RibUpdate::PeerOrfUpdate { .. }
-        ));
-        assert!(matches!(
-            rib_rx.recv().await.unwrap(),
-            RibUpdate::RouteRefreshRequest { .. }
         ));
         assert!(matches!(
             rib_rx.recv().await.unwrap(),
