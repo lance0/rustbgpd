@@ -1490,6 +1490,10 @@ impl PeerManager {
             managed
                 .handle()
                 .inherit_rib_registration(&registration, old_session_id);
+            managed
+                .handle()
+                .rib_registration_state()
+                .commit_collision_promotion();
         }
         self.activate_promoted_max_prefix_metrics(
             peer_key,

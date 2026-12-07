@@ -85,9 +85,8 @@ pub(super) enum CollisionHold {
     /// An unpromoted candidate in `OpenConfirm` waiting for the verdict. Holds
     /// the deferred KEEPALIVE and keepalive-timer actions.
     Waiting(Vec<Action>),
-    /// `PeerManager` reserved this candidate for promotion and is retiring
-    /// the primary. Still holds the KEEPALIVE until activation, but the
-    /// verdict timer now releases the hold instead of closing the session.
+    /// Reserved while the manager retires the primary. If activation is lost,
+    /// the verdict timer releases only a candidate whose promotion was committed.
     Claimed(Vec<Action>),
 }
 
@@ -185,11 +184,13 @@ impl PeerSession {
 
     /// No verdict arrived: end the `OpenConfirm` wait as its hold timer would.
     /// The candidate falls to Idle and `PeerManager` drops it on `BackToIdle`.
-    /// A claimed candidate already owns the peer, so a lost activation
-    /// releases it rather than closing the winner.
+    /// A reservation alone does not retire the primary. Only a committed
+    /// successor may complete its handshake without an activation command.
     pub(super) async fn expire_collision_verdict_wait(&mut self) {
         self.collision_verdict_timer = None;
-        if matches!(self.collision_hold, CollisionHold::Claimed(_)) {
+        if matches!(self.collision_hold, CollisionHold::Claimed(_))
+            && self.established.registration().promotion_committed()
+        {
             warn!(
                 peer = %self.peer_label,
                 timeout_secs = COLLISION_VERDICT_TIMEOUT.as_secs(),

@@ -611,7 +611,7 @@ async fn a_fresh_actor_preserves_the_retention_owner_until_established() {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "the claimed candidate fallback, route receipt, GR loss and delayed inheritance must be ordered in one regression"
+    reason = "promotion, route receipt, GR loss and carrier-specific purge must be ordered in one regression"
 )]
 async fn released_candidate_keeps_own_retention(previous_retains: bool) {
     let both_up = merge(healthy(), iface(7, true, true, &["127.0.0.3"]));
@@ -654,8 +654,16 @@ async fn released_candidate_keeps_own_retention(previous_retains: bool) {
         ControlFlow::Continue(())
     );
     assert!(claimed.await.unwrap());
-    // The fallback may run while the manager still retires the old actor.
-    // Expiring it explicitly orders that interleaving without a sleep.
+    // The manager finished the handoff, but its activation did not arrive.
+    handle.inherit_retained_connection(&previous);
+    candidate
+        .established
+        .registration()
+        .inherit(old.established.registration(), 17);
+    candidate
+        .established
+        .registration()
+        .commit_collision_promotion();
     candidate.expire_collision_verdict_wait().await;
     assert_eq!(candidate.fsm.state(), SessionState::Established);
     let registered = std::iter::from_fn(|| rib_rx.try_recv().ok())
