@@ -774,6 +774,7 @@ async fn unnumbered_retention_refuses_a_full_mailbox_without_waiting() {
     let query = crate::peer_manager::unnumbered::query_peer_retention_until(
         h.mgr.rib_tx.clone(),
         h.mgr.rib_peer_of(&key),
+        None,
         started + ROUND_WINDOW,
     );
     tokio::pin!(query);

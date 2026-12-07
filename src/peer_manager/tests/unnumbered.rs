@@ -1031,6 +1031,100 @@ async fn an_unbound_neighbor_without_retained_routes_is_released_at_once() {
     assert_eq!(h.peers_at(ll(2)), []);
 }
 
+/// The bound session inherited its predecessor's registration, as an
+/// inbound reconnect does, while that predecessor's restart end is still
+/// held for fleet rows after its shutdown was aborted; the new session then
+/// failed its handshake with nothing of its own held. The end, the rows and
+/// the RIB are real ([`member_with_held_end`]), and the RIB answers for
+/// that neighbor. At RA expiry the retention check waits for the end within
+/// its round and, running out, retries instead of releasing the binding;
+/// once the end lands, the routes it retains keep the binding. Red proof: a
+/// query sent without waiting reaches the RIB first, reads no retained
+/// route, and the binding is deleted.
+///
+/// [`member_with_held_end`]: super::dynamic_retention::member_with_held_end
+#[tokio::test]
+async fn retention_check_waits_for_a_predecessors_held_end() {
+    let (member_mgr, rib, rib_task, others, member) =
+        super::dynamic_retention::member_with_held_end().await;
+    let (registration, predecessor) = member_mgr.retained_dynamic
+        [&key(super::dynamic_retention::MEMBER)]
+        .retired
+        .clone();
+
+    // Only the round's own bound moves the clock from here on.
+    tokio::time::pause();
+    let mut h = harness(&["swp1"], &[("swp1", 7, true)]);
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    let (_lane, lane) = mpsc::channel(1);
+    let mut rib_rx = std::mem::replace(&mut h.rib_rx, lane);
+    tokio::spawn(async move {
+        while let Some(update) = rib_rx.recv().await {
+            if let RibUpdate::QueryPeerRetention { reply, .. } = update {
+                let query = RibUpdate::QueryPeerRetention {
+                    peer: member,
+                    reply,
+                };
+                if rib.send(query).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let key = swp1_key(2);
+    let (tx, mut rx) = mpsc::channel::<PeerCommand>(8);
+    let task = tokio::spawn(async move {
+        while let Some(command) = rx.recv().await {
+            match command {
+                PeerCommand::QueryState { reply } => {
+                    let _ = reply.send(policy_test_peer_state(
+                        IpAddr::V6(ll(2)),
+                        SessionState::Active,
+                    ));
+                }
+                PeerCommand::ShutdownUnlessConnected { reply, .. } => {
+                    let _ = reply.send(Ok(true));
+                    break;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    });
+    let session = PeerHandle::from_parts(tx, task);
+    session.inherit_rib_registration(&registration, predecessor);
+    h.replace_session(&key, session);
+
+    h.bind("swp1", None).await;
+    assert_eq!(
+        h.peers_at(ll(2)),
+        std::slice::from_ref(&key),
+        "the binding was released while the predecessor's restart end was held"
+    );
+    let retry = h
+        .mgr
+        .unnumbered_retry_at()
+        .expect("the unanswered check retries");
+
+    drop(others);
+    tokio::time::sleep_until(retry).await;
+    h.mgr.unnumbered_retry_due();
+    h.reconcile().await;
+    assert_eq!(
+        h.peers_at(ll(2)),
+        std::slice::from_ref(&key),
+        "the retained routes keep the binding"
+    );
+    assert!(
+        h.mgr
+            .unnumbered_retry_at()
+            .is_some_and(|at| at > tokio::time::Instant::now() + Duration::from_secs(60)),
+        "checked again at the RIB's restart deadline"
+    );
+    drop(member_mgr);
+    rib_task.abort();
+}
+
 #[tokio::test]
 async fn confirmed_carrier_loss_removes_the_peer_and_an_invalid_snapshot_does_nothing() {
     let mut h = harness(&["swp1"], &[("swp1", 7, true)]);

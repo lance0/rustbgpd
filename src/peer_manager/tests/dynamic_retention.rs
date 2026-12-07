@@ -14,7 +14,7 @@ use rustbgpd_rib::{PeerEndpoint, PeerId, PeerRetention, RibManager};
 use rustbgpd_transport::{SessionEndRetention, SessionRole};
 
 const FAMILY: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
-const MEMBER: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9));
+pub(super) const MEMBER: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9));
 const MEMBER_ASN: u32 = 65002;
 
 /// The session ended with GR retention of its routes.
@@ -1029,7 +1029,7 @@ const HELD_BURST: u8 = 80;
 /// runs out and aborts the session, whose hand-off still waits for fleet
 /// rows: the returned permit, which other sessions' input holds. Returns
 /// the manager, its RIB lane and task, the permit and the member's handle.
-async fn member_with_held_end() -> (
+pub(super) async fn member_with_held_end() -> (
     PeerManager,
     mpsc::Sender<RibUpdate>,
     tokio::task::JoinHandle<()>,
