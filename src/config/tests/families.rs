@@ -716,6 +716,52 @@ disable_ipv4_unicast = true
     assert!(peers[0].0.peer.disable_ipv4_unicast);
 }
 
+const DYNAMIC_WITHOUT_IPV4_UNICAST: &str = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+[global.telemetry]
+prometheus_addr = "0.0.0.0:9179"
+log_format = "json"
+[peer_groups.fabric]
+disable_ipv4_unicast = true
+"#;
+
+#[test]
+fn disable_ipv4_unicast_rejects_unused_ipv4_only_group() {
+    let config = format!("{DYNAMIC_WITHOUT_IPV4_UNICAST}families = [\"ipv4_unicast\"]");
+    let err = parse(&config).unwrap_err().to_string();
+    assert!(
+        err.contains("peer_group.fabric") && err.contains("disable_ipv4_unicast"),
+        "{err}"
+    );
+}
+
+#[test]
+fn disable_ipv4_unicast_rejects_empty_dynamic_range() {
+    for families in ["", "families = [\"ipv4_unicast\"]"] {
+        let config = format!(
+            "{DYNAMIC_WITHOUT_IPV4_UNICAST}{families}\n[[dynamic_neighbors]]\nprefix = \"192.0.2.0/24\"\npeer_group = \"fabric\""
+        );
+        let err = parse(&config).unwrap_err().to_string();
+        assert!(
+            err.contains("192.0.2.0/24")
+                && err.contains("fabric")
+                && err.contains("disable_ipv4_unicast"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn disable_ipv4_unicast_keeps_ipv6_dynamic_default() {
+    let config = format!(
+        "{DYNAMIC_WITHOUT_IPV4_UNICAST}\n[[dynamic_neighbors]]\nprefix = \"2001:db8::/64\"\npeer_group = \"fabric\""
+    );
+    parse(&config).expect("the IPv6 prefix supplies a surviving IPv6 family");
+}
+
 #[test]
 fn required_families_inherit_and_neighbor_nonempty_override_is_validated() {
     // Load-bearing: changing resolution to union/group-first makes the first

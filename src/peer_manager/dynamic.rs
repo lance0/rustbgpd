@@ -197,6 +197,11 @@ impl PeerManager {
                     "route_flap_dampening via peer_group {peer_group:?}: {reason}"
                 ))
             })?;
+        crate::config::Config::validate_dynamic_range_families(addr, group).map_err(|reason| {
+            DynamicRangeError::Invalid(format!(
+                "dynamic range {prefix:?} via peer_group {peer_group:?}: {reason}"
+            ))
+        })?;
         if group.bfd.as_ref().is_some_and(|b| b.enabled) {
             return Err(DynamicRangeError::Invalid(format!(
                 "peer_group {peer_group:?} enables BFD, but dynamic ranges do not inherit \

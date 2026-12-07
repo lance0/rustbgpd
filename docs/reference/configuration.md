@@ -2136,11 +2136,13 @@ families = ["ipv6_unicast"]
 disable_ipv4_unicast = true
 ```
 
-Config validation rejects `disable_ipv4_unicast = true` when the
-neighbor's effective `families` resolve to `ipv4_unicast` only — that
-combination could never negotiate anything. The knob is off by default;
-existing configs behave identically. It controls capability negotiation
-only: RFC 8950 extended-next-hop and unnumbered peering are unaffected.
+With `disable_ipv4_unicast = true`, at least one other family must remain.
+Validation checks static neighbors, each dynamic range and any peer group
+with explicit `families`, even if unused. When a group omits `families`, the
+peer address or range prefix determines its defaults: an IPv4 range would
+have no family left and is rejected; an IPv6 range keeps `ipv6_unicast`.
+The setting controls capability negotiation only: RFC 8950 extended-next-hop
+and unnumbered peering are unaffected.
 
 ### Peer groups
 
@@ -6720,7 +6722,7 @@ quoting it:
 | Inline policy and policy chain cannot both be set for the same neighbor/direction | `mutually exclusive` |
 | `route_server_client` is only valid on eBGP neighbors | `route_server_client requires eBGP` |
 | `per_client_best` requires `route_server_client = true` | `per_client_best on neighbor ... requires route_server_client = true` |
-| `disable_ipv4_unicast = true` requires at least one non-`ipv4_unicast` effective family | `invalid neighbor config` |
+| `disable_ipv4_unicast = true` requires a non-`ipv4_unicast` family on neighbors, dynamic ranges and groups with explicit families | `invalid neighbor config` / `invalid dynamic neighbor` |
 | `link_local_next_hop = true` requires an interface-bound IPv6 link-local neighbor; a `[[dynamic_neighbors]]` peer group must not enable it | `invalid neighbor config` / `invalid dynamic neighbor` |
 | `role` is only valid on eBGP neighbors; `strict_role = true` requires `role` | `invalid neighbor config` |
 | `remove_private_as` must be `"remove"`, `"all"`, or `"replace"` (eBGP only) | `invalid remove_private_as` |
