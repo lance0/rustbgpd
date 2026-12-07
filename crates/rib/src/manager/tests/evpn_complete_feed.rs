@@ -832,6 +832,85 @@ fn private_handoff_keeps_held_eor_and_eorr_then_rejoins_without_inherited_debt()
     }
 }
 
+/// A member that leaves for the private path and rejoins an owned group
+/// while its whole-table operation is live keeps the private hand-off
+/// receipt: no grouped feed was admitted. An EVPN refresh after the
+/// operation drains answers from the grouped feed. Red with the refresh
+/// checking the receipt for a grouped member: no private seal exists, so
+/// recovery fails admission and requests a session reset.
+#[test]
+fn grouped_refresh_with_a_stale_private_handoff_receipt_answers_without_reset() {
+    let (mut manager, peer, gid, mut output) = fixture();
+    let route = received(100);
+    admit_converged_owned(&mut manager, peer, gid, &mut output, &route);
+    // An earlier refresh answer is the live whole-table operation; no
+    // End-of-RIB is owed, so a later refresh is not deferred behind one.
+    manager.send_route_refresh_response(peer, EVPN.0, EVPN.1);
+    let queued: Vec<_> = std::iter::from_fn(|| output.try_recv().ok()).collect();
+    assert!(queued.iter().any(|update| update.latch.is_some()));
+    assert!(manager.outbound_operation_live(peer));
+    assert!(!manager.eor_pending(peer).contains(&EVPN));
+    let resets = count_reset_attempts(&mut manager);
+    manager.handle_update(RibUpdate::PeerSlowState {
+        peer,
+        session_id: 7,
+        slow: true,
+    });
+    assert!(manager.grouped_member_of(peer).is_none());
+    assert!(manager.has_private_evpn_handoff(peer));
+
+    let keeper = PeerId::from_addr(Ipv4Addr::new(192, 0, 2, 31).into());
+    let (sender, mut keeper_output) = mpsc::channel(8);
+    register(&mut manager, keeper, sender);
+    while keeper_output.try_recv().is_ok() {}
+    let destination = manager.grouped_member_of(keeper).unwrap();
+    manager
+        .group_ribs
+        .get_mut(&destination)
+        .unwrap()
+        .set_evpn_ownership_for_test(true);
+    stage(&mut manager, destination, &route);
+    manager.handle_update(RibUpdate::PeerSlowState {
+        peer,
+        session_id: 7,
+        slow: false,
+    });
+    // The precondition: grouped, yet still holding the private receipt.
+    assert_eq!(manager.evpn_grouped_member_of(peer), Some(destination));
+    assert!(manager.has_private_evpn_handoff(peer));
+    assert!(manager.outbound_operation_live(peer));
+    assert_eq!(resets.load(Ordering::SeqCst), 0);
+
+    drop(queued);
+    while output.try_recv().is_ok() {}
+    assert!(!manager.outbound_operation_live(peer));
+    manager.send_route_refresh_response(peer, EVPN.0, EVPN.1);
+    assert_eq!(resets.load(Ordering::SeqCst), 0, "no session reset");
+    assert!(!manager.evpn_recovery_reset_pending(peer));
+    // Answered now, before any resync tick: BoRR with the group's route.
+    let data = output.try_recv().map(delivered).unwrap();
+    assert_eq!(
+        data.refresh_markers,
+        [(EVPN.0, EVPN.1, RouteRefreshSubtype::BoRR)]
+    );
+    assert_eq!(data.evpn_announce.len(), 1);
+    assert_eq!(data.evpn_announce[0].key(), route.key());
+    let mut rest = Vec::new();
+    for _ in 0..4 {
+        rest.extend(std::iter::from_fn(|| output.try_recv().ok().map(delivered)));
+        manager.resync_dirty_peers_bounded();
+    }
+    assert!(
+        rest.iter().any(|update| update.refresh_markers.contains(&(
+            EVPN.0,
+            EVPN.1,
+            RouteRefreshSubtype::EoRR
+        ))),
+        "the answer closes with EoRR"
+    );
+    assert_eq!(resets.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 #[expect(
     clippy::too_many_lines,

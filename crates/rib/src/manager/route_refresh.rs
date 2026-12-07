@@ -1330,7 +1330,10 @@ impl RibManager {
         } else {
             None
         };
+        // A grouped member answers from its owned feed above, even while a
+        // private hand-off receipt from before its rejoin is still held.
         let private_evpn_recovery = (family == (Afi::L2Vpn, Safi::Evpn)
+            && owned_evpn.is_none()
             && self.has_private_evpn_handoff(peer))
         .then(|| self.evpn_recovery_handle(peer))
         .flatten();
