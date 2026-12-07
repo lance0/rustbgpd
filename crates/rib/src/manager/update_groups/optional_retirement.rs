@@ -454,7 +454,7 @@ mod tests {
         let mut scratch =
             RibManager::batched_transition_inventory(&old, &new, &[], true, |_| {}, &mut |_| {})
                 .err()
-                .flatten()
+                .and_then(|(_, scratch)| scratch)
                 .expect("the last action-only row refuses");
         drop(old);
         assert_eq!(scratch.announce.len(), rows);

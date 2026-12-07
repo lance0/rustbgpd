@@ -276,6 +276,10 @@ pub enum PacedFallbackCause {
     /// A changed key's source RFC 7947 control communities differ between
     /// the current and destination groups.
     RsControlChanged,
+    /// A route-server member held by selection deferral, or holding an
+    /// exact-export refusal, could not take rule-class rows from a shared
+    /// move and resynced alone.
+    RsControlMember,
     /// A dirty prestaged export proof could no longer certify the payload.
     DirtyProofRetired,
     /// An exact export probe or encoded length rejected a route.
@@ -288,7 +292,7 @@ pub enum PacedFallbackCause {
 
 impl PacedFallbackCause {
     /// Every bounded fallback cause.
-    pub const ALL: [Self; 37] = [
+    pub const ALL: [Self; 38] = [
         Self::GroupChanged,
         Self::AlreadyDirty,
         Self::ScanRepairLimit,
@@ -322,6 +326,7 @@ impl PacedFallbackCause {
         Self::InventoryIncomplete,
         Self::InventoryRejected,
         Self::RsControlChanged,
+        Self::RsControlMember,
         Self::DirtyProofRetired,
         Self::ExactExport,
         Self::SmallDeparture,
@@ -365,6 +370,7 @@ impl PacedFallbackCause {
             Self::InventoryIncomplete => "inventory_incomplete",
             Self::InventoryRejected => "inventory_rejected",
             Self::RsControlChanged => "rs_control_changed",
+            Self::RsControlMember => "rs_control_member",
             Self::DirtyProofRetired => "dirty_proof_retired",
             Self::ExactExport => "exact_export",
             Self::SmallDeparture => "small_departure",

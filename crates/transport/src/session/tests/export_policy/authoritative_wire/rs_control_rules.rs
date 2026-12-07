@@ -1,7 +1,8 @@
-//! A clean reload carries RFC 7947 control-tagged rows to route-server
-//! clients through rule classes. Every member's UPDATEs must equal what the
-//! authoritative per-peer apply puts on its socket: the same suppressions,
-//! the same scrub, the same prepends, split horizon, and a stable denial.
+//! A clean reload and the authoritative batch carry RFC 7947 control-tagged
+//! rows to route-server clients through rule classes. Every member's UPDATEs
+//! must equal what the authoritative per-peer apply puts on its socket: the
+//! same suppressions, the same scrub, the same prepends, split horizon, and a
+//! stable denial.
 use super::*;
 use rustbgpd_wire::LargeCommunity;
 
@@ -263,7 +264,17 @@ async fn capture(members: &mut [Member], tag: u32) -> Vec<Delta> {
     deltas
 }
 
-async fn rules_wire(clean: bool) -> Vec<Vec<Delta>> {
+/// How the cohort's reload reaches the RIB.
+#[derive(Clone, Copy)]
+enum Reload {
+    /// One `ReplacePeerExportPolicy` per member: the reference.
+    PerMember,
+    Clean,
+    /// The authoritative batch, which must move every member together.
+    Batch,
+}
+
+async fn rules_wire(reload: Reload) -> Vec<Vec<Delta>> {
     let (primary, rx) = mpsc::channel(64);
     let (query, queries) = mpsc::channel(8);
     let actor = tokio::spawn(
@@ -287,7 +298,7 @@ async fn rules_wire(clean: bool) -> Vec<Vec<Delta>> {
             export_policy: Some(rules_policy(NEW)),
         })
         .into();
-    if clean {
+    if let Reload::Clean = reload {
         let (reply, result) = oneshot::channel();
         primary
             .send(RibUpdate::PrepareExportPolicyDestination {
@@ -312,9 +323,21 @@ async fn rules_wire(clean: bool) -> Vec<Vec<Delta>> {
             result.await.unwrap().unwrap(),
             rustbgpd_rib::ExportPolicyCohortOutcome::Committed
         );
+    } else if let Reload::Batch = reload {
+        let (reply, result) = oneshot::channel();
+        primary
+            .send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                replacements,
+                reply,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            result.await.unwrap().unwrap(),
+            Vec::<PeerId>::new(),
+            "no member handed back"
+        );
     } else {
-        // The authoritative batch still hands a tagged cohort back; apply
-        // each member on its own, as the peer manager does.
         drop(replacements);
         for peer in peers {
             let (reply, result) = oneshot::channel();
@@ -338,7 +361,14 @@ async fn rules_wire(clean: bool) -> Vec<Vec<Delta>> {
 
 #[tokio::test]
 async fn rs_control_rules_reload_matches_authoritative_receiver_wire() {
-    let authoritative = Box::pin(rules_wire(false)).await;
-    let clean = Box::pin(rules_wire(true)).await;
+    let authoritative = Box::pin(rules_wire(Reload::PerMember)).await;
+    let clean = Box::pin(rules_wire(Reload::Clean)).await;
     assert_eq!(clean, authoritative, "every member's UPDATEs");
+}
+
+#[tokio::test]
+async fn rs_control_rules_batch_matches_authoritative_receiver_wire() {
+    let authoritative = Box::pin(rules_wire(Reload::PerMember)).await;
+    let batch = Box::pin(rules_wire(Reload::Batch)).await;
+    assert_eq!(batch, authoritative, "every member's UPDATEs");
 }

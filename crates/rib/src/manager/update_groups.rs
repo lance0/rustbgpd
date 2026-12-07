@@ -1654,6 +1654,11 @@ impl GroupRibOut {
                 keys.push(*key);
             }
         }
+        #[cfg(test)]
+        crate::manager::slice_timing::record_work(
+            "rs_member_install",
+            self.rs_all.len() + by_member.len() + by_rs.len() + keys.len(),
+        );
         let mut adjust = [0_i64; 2];
         for key in keys {
             checkpoint();

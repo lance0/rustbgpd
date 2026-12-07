@@ -838,57 +838,58 @@ impl Role {
         }
     }
 
-    /// The peer manager's paced walk after a fallback: one envelope with
-    /// the receiver's whole table under NEW.
+    /// The authoritative batch after a fallback, which moves the cohort
+    /// together under rule classes: the untagged rows, then the RS ASN's
+    /// rewritten tagged rows minus the rules the receiver excludes, then its
+    /// private rows. The member without control takes every row as is.
     fn walk(self) -> Vec<String> {
-        let row: &str = match self {
-            Self::AlreadySent => {
+        const RAW: &str = "+10.1.0.7/32{as64500,new} +10.1.0.8/32{as64500,new} \
+                           +10.1.0.9/32{as64500,new} +10.9.0.2/32{as65101,new}";
+        let rows: &[&str] = match self {
+            Self::AlreadySent => &[
+                RAW,
                 "+10.1.0.1/32{as64500,new} +10.1.0.3/32{as64500_64500,new} \
                  +10.1.0.4/32{as64500_64500,new} +10.1.0.5/32{as64500,new} \
-                 +10.1.0.6/32{as64500,new} +10.1.0.7/32{as64500,new} \
-                 +10.1.0.8/32{as64500,new} +10.1.0.9/32{as64500,new} \
-                 +10.9.0.2/32{as65101,new}"
-            }
-            Self::Sender => {
+                 +10.1.0.6/32{as64500,new}",
+            ],
+            Self::Sender => &[
+                "+10.1.0.7/32{as64500,new} +10.1.0.8/32{as64500,new} \
+                 +10.1.0.9/32{as64500,new}",
                 "+10.1.0.0/32{as64500,new} +10.1.0.3/32{as64500_64500,new} \
                  +10.1.0.4/32{as64500_64500,new} +10.1.0.5/32{as64500,new} \
-                 +10.1.0.6/32{as64500,new} +10.1.0.7/32{as64500,new} \
-                 +10.1.0.8/32{as64500,new} +10.1.0.9/32{as64500,new}"
-            }
-            Self::NewlyAllowed => {
+                 +10.1.0.6/32{as64500,new}",
+            ],
+            Self::NewlyAllowed => &[
+                RAW,
                 "+10.1.0.0/32{as64500,new} +10.1.0.1/32{as64500,new} \
                  +10.1.0.2/32{as64500,new} +10.1.0.3/32{as64500_64500,new} \
                  +10.1.0.4/32{as64500_64500,new} +10.1.0.5/32{as64500,new} \
-                 +10.1.0.6/32{as64500,new} +10.1.0.7/32{as64500,new} \
-                 +10.1.0.8/32{as64500,new} +10.1.0.9/32{as64500,new} \
-                 +10.9.0.2/32{as65101,new}"
-            }
-            Self::NewlySuppressed => {
+                 +10.1.0.6/32{as64500,new}",
+            ],
+            Self::NewlySuppressed => &[
+                RAW,
                 "+10.1.0.0/32{as64500,new} +10.1.0.1/32{as64500,new} \
                  +10.1.0.3/32{as64500_64500,new} +10.1.0.4/32{as64500_64500,new} \
-                 +10.1.0.5/32{as64500,new} +10.1.0.6/32{as64500,new} \
-                 +10.1.0.7/32{as64500,new} +10.1.0.8/32{as64500,new} \
-                 +10.1.0.9/32{as64500,new} +10.9.0.2/32{as65101,new}"
-            }
-            Self::PrivateRows => {
+                 +10.1.0.5/32{as64500,new} +10.1.0.6/32{as64500,new}",
+            ],
+            Self::PrivateRows => &[
+                RAW,
                 "+10.1.0.0/32{as64500,new} +10.1.0.1/32{as64500,new} \
-                 +10.1.0.3/32{as64500_64500,new} \
-                 +10.1.0.4/32{as64500_64500_64500_64500,new} +10.1.0.5/32{as64500,new} \
-                 +10.1.0.6/32{as64500,new} +10.1.0.7/32{as64500,new} \
-                 +10.1.0.8/32{as64500,new} +10.1.0.9/32{as64500,new} \
-                 +10.9.0.2/32{as65101,new}"
-            }
-            Self::ControlOff => {
+                 +10.1.0.3/32{as64500_64500,new} +10.1.0.5/32{as64500,new} \
+                 +10.1.0.6/32{as64500,new}",
+                "+10.1.0.4/32{as64500_64500_64500_64500,new}",
+            ],
+            Self::ControlOff => &[
                 "+10.1.0.0/32{as64500,0:65100,new} +10.1.0.1/32{as64500,L0:65101,new} \
                  +10.1.0.2/32{as64500,L0:0,L1:65102,new} +10.1.0.3/32{as64500,L101:0,new} \
                  +10.1.0.4/32{as64500,L101:0,L103:65104,new} \
                  +10.1.0.5/32{as64500,65000:65105,new} +10.1.0.6/32{as64500,0:65106,new} \
                  +10.1.0.7/32{as64500,new} +10.1.0.8/32{as64500,new} \
-                 +10.1.0.9/32{as64500,new} +10.9.0.2/32{as65101,new}"
-            }
-            Self::NonMover | Self::Outside => return vec![],
+                 +10.1.0.9/32{as64500,new} +10.9.0.2/32{as65101,new}",
+            ],
+            Self::NonMover | Self::Outside => &[],
         };
-        vec![row.to_string()]
+        rows.iter().map(ToString::to_string).collect()
     }
 
     /// The receiver's whole pinned sequence for one run shape. With
