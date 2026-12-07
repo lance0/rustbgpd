@@ -225,7 +225,7 @@ async fn orf_filter_constrains_advertised_set() {
 }
 
 #[tokio::test]
-async fn orf_capacity_rejection_keeps_filter_through_plain_refresh_fallback() {
+async fn orf_capacity_rejection_keeps_filter_for_a_later_plain_refresh() {
     let (tx, handle, target, mut out_rx) = orf_setup().await;
     let cap = u32::try_from(crate::orf::MAX_ORF_ENTRIES).unwrap();
     let permitted = Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 8);
@@ -260,7 +260,7 @@ async fn orf_capacity_rejection_keeps_filter_through_plain_refresh_fallback() {
     .await
     .unwrap();
     assert!(response.await.unwrap().is_err());
-    // This is the transport's existing rejection fallback, through the actor.
+    // A subsequent plain refresh from the peer uses the retained filter.
     tx.send(RibUpdate::RouteRefreshRequest {
         queued: Arc::default(),
         peer: target,
@@ -2395,8 +2395,7 @@ fn orf_malformed_group_resets_and_later_groups_still_apply() {
 }
 
 /// A group over the entry limit is refused whole; the groups around it
-/// install, and the reply reports the refusal so the session falls back to
-/// a plain refresh.
+/// install. Even with an Err reply, the RIB resyncs the accepted changes once.
 #[test]
 fn orf_capacity_rejected_group_keeps_the_other_groups_of_the_message() {
     let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 2));

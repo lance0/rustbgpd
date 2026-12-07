@@ -121,3 +121,13 @@ closed, so the hold stays. When `ORF_EOR_HOLD_CAP` (60 seconds) expires,
 are still gated and have no refresh response queued; a refused response keeps
 its End-of-RIB behind the table past the cap, and it is sent once after the
 table. Decision 7 is unchanged.
+
+### 2026-12-07 — The RIB owns the outcome of a submitted ORF
+
+Once transport submits a negotiated ORF or queues it for ordered RIB
+admission, the RIB decides whether to change the list, open the gate, resync
+routes or send End-of-RIB. Transport does not add a plain ROUTE-REFRESH on
+rejection or a missing reply: the reply deadline does not cancel the work.
+Decision 7's reset and resync therefore preserve a closed gate even under
+backlog or reply timeout. A subsequent plain ROUTE-REFRESH from the peer
+still requests the family's routes with the installed filters.

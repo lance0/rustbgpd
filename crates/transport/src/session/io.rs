@@ -107,16 +107,10 @@ impl PeerSession {
 
     /// Handle the ORF section of an inbound ROUTE-REFRESH (RFC 5291/5292).
     ///
-    /// Returns `true` if every emitted Address-Prefix ORF group of a negotiated
-    /// type was accepted by the RIB — its `PeerOrfUpdate` handler installs the
-    /// filter, lifts the §6 initial-advertisement gate, and re-floods. Returns
-    /// `false` for a plain refresh, an ORF whose groups are all un-negotiated
-    /// types (incl. the legacy type 128, which rustbgpd never advertises), or
-    /// any RIB-side rejection/drop/timeout, or an update held for RIB
-    /// admission; the caller then takes the normal re-advertise path. A
-    /// DEFER update never takes that path: it returns `true` once sent. Only
-    /// an update the mailbox takes at once waits for its reply, for at most
-    /// `ORF_RIB_REPLY_TIMEOUT`.
+    /// Returns `true` once a negotiated ORF is submitted or queued for ordered
+    /// RIB admission. The RIB owns the filter, gate, resync and End-of-RIB.
+    /// A missing reply is not cancellation: a second, plain refresh would
+    /// make a new gate decision rather than finish the first request.
     pub(super) async fn process_inbound_orf(
         &mut self,
         afi: rustbgpd_wire::Afi,
@@ -187,28 +181,25 @@ impl PeerSession {
             })
             .is_err()
         {
+            // Nothing was submitted. The ordinary refresh path cannot
+            // enqueue work either once the RIB channel has closed.
             warn!(peer = %self.peer_label, "RIB manager unavailable — ORF update dropped");
             return false;
         }
-        // RFC 5291: DEFER asks us to hold re-advertisement until the peer's
-        // own later ROUTE-REFRESH, so an unknown or failed outcome never
-        // turns it into a plain refresh, which would lift the §6 gate early.
-        let defer = orf.when_to_refresh == rustbgpd_wire::WhenToRefresh::Defer;
         if !self.rib_backlog.is_empty() {
             // Held behind a full mailbox like peer input, so the run loop
             // keeps reading commands. The RIB applies it in session order.
-            // As for a reply timeout, the outcome is unknown here.
             debug!(peer = %self.peer_label, ?afi, ?safi, "ORF update held for RIB admission");
-            return defer;
+            return true;
         }
         match tokio::time::timeout(ORF_RIB_REPLY_TIMEOUT, rx).await {
-            Ok(Ok(Ok(()))) => return true,
+            Ok(Ok(Ok(()))) => {}
             Ok(Ok(Err(err))) => {
                 warn!(
                     peer = %self.peer_label,
                     ?afi, ?safi,
                     error = %err,
-                    plain_refresh_fallback = !defer,
+                    plain_refresh_fallback = false,
                     "RIB rejected ORF update"
                 );
             }
@@ -216,7 +207,7 @@ impl PeerSession {
                 warn!(
                     peer = %self.peer_label,
                     ?afi, ?safi,
-                    plain_refresh_fallback = !defer,
+                    plain_refresh_fallback = false,
                     "RIB dropped ORF update reply"
                 );
             }
@@ -225,12 +216,12 @@ impl PeerSession {
                     peer = %self.peer_label,
                     ?afi, ?safi,
                     timeout_ms = %ORF_RIB_REPLY_TIMEOUT.as_millis(),
-                    plain_refresh_fallback = !defer,
+                    plain_refresh_fallback = false,
                     "RIB ORF update reply timed out"
                 );
             }
         }
-        defer
+        true
     }
 
     /// Encode `msg` and enqueue it on the writer's **priority** channel
@@ -1191,15 +1182,9 @@ impl PeerSession {
                                         has_orf = rr.orf.is_some(),
                                         "received ROUTE-REFRESH"
                                     );
-                                    // RFC 5291: an ORF-carrying refresh installs
-                                    // the peer's prefix filter (which also lifts
-                                    // the §6 initial-advert gate and re-floods).
-                                    // A plain refresh, or an ORF for an
-                                    // un-negotiated family/type, falls through to
-                                    // the normal re-advertise path.
-                                    let handled_orf =
-                                        self.process_inbound_orf(afi, safi, &rr).await;
-                                    if !handled_orf {
+                                    // Only a refresh not submitted as an ORF
+                                    // takes the plain re-advertisement path.
+                                    if !self.process_inbound_orf(afi, safi, &rr).await {
                                         self.queue_route_refresh_request(afi, safi);
                                     }
                                 }
