@@ -2328,8 +2328,12 @@ fn check_required(
             prefix(index),
             show(&harness.wire)
         );
+        // A received host row alone satisfies the host shape, so the case
+        // must also want a local RTBH there that is not on the wire.
         prop_assert!(
-            harness.accepted_held_rtbh_refusal(index),
+            harness.wanted_blackholes().contains(&index)
+                && !harness.local_row_on_wire(index)
+                && harness.accepted_held_rtbh_refusal(index),
             "{}'s fail-closed row is outside the accepted held RTBH remainder; wire {}",
             prefix(index),
             show(&harness.wire)
@@ -4861,7 +4865,11 @@ fn held_non_host_remainder_does_not_excuse_a_provable_host() {
             required: true,
             cause: RefusalCause::Allocation,
         },
+        // The refusal frees the writer; refill it so the host waits behind
+        // it whatever the recovery retry does.
+        Op::Backpressure(true),
         injected(1, false),
+        Op::Backpressure(false),
         Op::Drain,
     ];
     let mut harness = Harness::new(refusal_config(false, false));
@@ -4883,8 +4891,11 @@ fn held_non_host_remainder_does_not_excuse_a_provable_host() {
         );
         // Inject the host behind the full writer: it is wanted but not yet
         // on the wire, the state a widened contract would excuse.
-        harness.apply(&hold[3]);
-        harness.observe().unwrap();
+        for op in &hold[3..5] {
+            harness.apply(op);
+            harness.observe().unwrap();
+        }
+        assert!(!harness.occupied.is_empty(), "the writer is full");
         assert!(
             harness
                 .local
