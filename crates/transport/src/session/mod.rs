@@ -402,6 +402,10 @@ pub(crate) struct PeerSession {
     /// Reset per session epoch so a request left from a torn-down session
     /// cannot suppress the next session's first refresh.
     route_refresh_queued: HashMap<(Afi, Safi), Arc<std::sync::atomic::AtomicBool>>,
+    /// A previous connection supplied retained routes, or this speaker
+    /// reconnected during its local restart. Captured at Established before
+    /// the link-retention handoff is cleared; not a prefix inventory.
+    inherited_stale_replay: bool,
     /// Families whose End-of-RIB marker has been received on this session.
     /// RFC 7313 requires a GR-capable peer's `BoRR` to be ignored until the
     /// corresponding initial GR replay has completed.
@@ -2236,6 +2240,7 @@ impl PeerSession {
         self.vpn_counts.clear();
         self.labeled_counts.clear();
         self.flowspec_counts = [0; 2];
+        self.inherited_stale_replay = false;
         self.received_eor_families.clear();
         self.clear_refresh_accounting();
     }
@@ -2585,6 +2590,7 @@ impl PeerSession {
             aspa_context_id,
             add_path_receive_families: Vec::new(),
             ipv6_unicast_withheld: false,
+            inherited_stale_replay: false,
             received_eor_families: HashSet::new(),
             route_refresh_queued: HashMap::new(),
             stop_requested: false,

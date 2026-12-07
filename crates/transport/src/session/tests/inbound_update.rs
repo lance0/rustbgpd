@@ -1702,6 +1702,17 @@ async fn rr_client(
     identifier: Ipv4Addr,
     add_path: bool,
 ) -> (PeerSession, TcpStream) {
+    rr_client_after(tx, address, session_id, identifier, add_path, None).await
+}
+
+async fn rr_client_after(
+    tx: &mpsc::Sender<RibUpdate>,
+    address: Ipv4Addr,
+    session_id: u64,
+    identifier: Ipv4Addr,
+    add_path: bool,
+    prior: Option<&PeerSession>,
+) -> (PeerSession, TcpStream) {
     // The FSM negotiates from the configuration it was built with.
     let mut client = if add_path {
         let mut peer = PeerConfig::new(65001, 65001, Ipv4Addr::new(10, 0, 0, 1));
@@ -1712,6 +1723,13 @@ async fn rr_client(
     } else {
         make_test_session_with_rib(65001, 65001).0
     };
+    if let Some(prior) = prior {
+        let retained = prior
+            .gr_retained_connection
+            .get()
+            .expect("GR retained the previous connection");
+        client.gr_retained_connection.set(Some(retained));
+    }
     client.peer_ip = address.into();
     client.rib_tx = tx.clone();
     client.session_identity = SessionIdentity::primary(session_id);
@@ -1931,6 +1949,187 @@ async fn reconnect_reflected_source(private: bool, add_path: bool) {
         );
         task.abort();
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ReplayOutcome {
+    InvalidOrigin,
+    ImportDeny,
+    ImportDenyWithoutRestartBit,
+    Otc,
+    Withdraw,
+}
+
+async fn check_rejected_gr_replay(outcome: ReplayOutcome) {
+    let (tx, rx) = mpsc::channel(64);
+    let (_query_tx, query_rx) = mpsc::channel(4);
+    let manager = rustbgpd_rib::RibManager::new(rx, query_rx, None, None, BgpMetrics::new());
+    let task = tokio::spawn(manager.run());
+    let addr = Ipv4Addr::new(10, 0, 0, 2);
+    let announce = || rr_attribute_update(65001, vec![]);
+    let (mut first, _first_wire) = rr_client(&tx, addr, 1, addr, false).await;
+    first.process_update(announce()).await;
+    assert!(!selected_source_row(&tx).await.is_stale);
+    first.drive_fsm(Event::TcpConnectionFails).await;
+    let (mut second, _second_wire) =
+        if matches!(outcome, ReplayOutcome::ImportDenyWithoutRestartBit) {
+            rr_client_after(&tx, addr, 3, addr, false, Some(&first)).await
+        } else {
+            rr_client(&tx, addr, 2, addr, false).await
+        };
+    let retained = selected_source_row(&tx).await;
+    assert!(retained.is_stale);
+    assert!(!second.has_accepted_identity(retained.prefix));
+    match outcome {
+        ReplayOutcome::InvalidOrigin => {
+            // Exercise the session's RFC 7606 disposition, independently of
+            // the wire decoder's tests for a malformed ORIGIN.
+            let frame = announce();
+            let mut parsed = frame.parse(true, false, &[]).unwrap();
+            parsed
+                .attributes
+                .retain(|a| !matches!(a, PathAttribute::Origin(_)));
+            let decoded = rustbgpd_wire::RevisedParsedUpdate {
+                update: parsed,
+                malformed: vec![rustbgpd_wire::MalformedAttribute {
+                    type_code: rustbgpd_wire::constants::attr_type::ORIGIN,
+                    disposition: rustbgpd_wire::ErrorDisposition::TreatAsWithdraw,
+                    error: rustbgpd_wire::DecodeError::UpdateAttributeError {
+                        subcode: rustbgpd_wire::notification::update_subcode::INVALID_ORIGIN,
+                        data: vec![],
+                        detail: "invalid ORIGIN".to_string(),
+                    },
+                }],
+                coalesced_duplicates: 0,
+            };
+            second
+                .process_decoded_update(Some(&frame), decoded, vec![], false)
+                .await;
+        }
+        ReplayOutcome::ImportDeny | ReplayOutcome::ImportDenyWithoutRestartBit => {
+            second.install_import_policy(Some(PolicyChain::new(vec![Policy {
+                entries: vec![],
+                default_action: PolicyAction::Deny,
+            }])));
+            second.process_update(announce()).await;
+        }
+        ReplayOutcome::Otc => {
+            second.config.peer.local_role = Some(rustbgpd_wire::BgpRole::Provider);
+            second
+                .process_update(rr_attribute_update(
+                    65001,
+                    vec![PathAttribute::OnlyToCustomer(65001)],
+                ))
+                .await;
+        }
+        ReplayOutcome::Withdraw => {
+            let Prefix::V4(prefix) = retained.prefix else {
+                unreachable!()
+            };
+            second.process_update(ipv4_withdraw(prefix, 0, false)).await;
+        }
+    }
+    assert!(second.received_eor_families.is_empty());
+    assert_eq!(second.fsm.state(), SessionState::Established);
+    let (reply, done) = oneshot::channel();
+    tx.send(RibUpdate::QueryBestRoutes {
+        deadline: tokio::time::Instant::now() + Duration::from_secs(3),
+        reply,
+    })
+    .await
+    .unwrap();
+    assert!(
+        done.await.unwrap().is_empty(),
+        "{outcome:?}: stale route still selected before EoR"
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn gr_replay_retained_connection_with_clear_r_bit_withdraws_denied_route() {
+    Box::pin(check_rejected_gr_replay(
+        ReplayOutcome::ImportDenyWithoutRestartBit,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn gr_replay_llgr_only_family_stops_withdrawing_unknown_keys_at_its_eor() {
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.peer_llgr_capable = true;
+    negotiated.peer_restart_state = true;
+    negotiated.peer_llgr_families.push(LlgrFamily {
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+        forwarding_preserved: false,
+        stale_time: 360,
+    });
+    install_test_negotiated_session(&mut session, negotiated);
+    enter_test_fsm_established(&mut session);
+    session.install_import_policy(Some(PolicyChain::new(vec![Policy {
+        entries: vec![],
+        default_action: PolicyAction::Deny,
+    }])));
+    session
+        .received_eor_families
+        .insert((Afi::Ipv6, Safi::Unicast));
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let other = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let mut mixed = ipv4_announce(prefix, 0, false);
+    let mut nlri = Vec::new();
+    rustbgpd_wire::nlri::encode_nlri(&[prefix, other, other], &mut nlri);
+    mixed.nlri = nlri.into();
+    mixed.withdrawn_routes = ipv4_withdraw(prefix, 0, false).withdrawn_routes;
+    session.process_update(mixed).await;
+    let RibUpdate::RoutesReceived { withdrawn, .. } = rib_rx.try_recv().unwrap() else {
+        panic!("expected withdrawals on the pre-EoR family");
+    };
+    assert_eq!(withdrawn, [(Prefix::V4(prefix), 0), (Prefix::V4(other), 0)]);
+    assert_eq!(session.known_unicast_v4, 0);
+    session
+        .process_update(UpdateMessage::build(
+            &[],
+            &[],
+            &[],
+            true,
+            false,
+            Ipv4UnicastMode::Body,
+        ))
+        .await;
+    assert!(matches!(
+        rib_rx.try_recv(),
+        Ok(RibUpdate::EndOfRib {
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+            ..
+        })
+    ));
+    session.process_update(ipv4_announce(other, 0, false)).await;
+    assert!(matches!(
+        rib_rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
+async fn gr_replay_invalid_origin_removes_stale_route() {
+    Box::pin(check_rejected_gr_replay(ReplayOutcome::InvalidOrigin)).await;
+}
+
+#[tokio::test]
+async fn gr_replay_import_deny_removes_stale_route() {
+    Box::pin(check_rejected_gr_replay(ReplayOutcome::ImportDeny)).await;
+}
+
+#[tokio::test]
+async fn gr_replay_otc_reject_removes_stale_route() {
+    Box::pin(check_rejected_gr_replay(ReplayOutcome::Otc)).await;
+}
+
+#[tokio::test]
+async fn gr_replay_explicit_withdraw_removes_stale_route() {
+    Box::pin(check_rejected_gr_replay(ReplayOutcome::Withdraw)).await;
 }
 
 #[tokio::test]
