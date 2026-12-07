@@ -308,7 +308,8 @@ selected unicast best routes into explicit non-reserved kernel tables.
 - Customer cancels → automation calls `DeletePath` → prefix is withdrawn
 - Injected routes are process-local: re-drive `AddPath` from provisioning after
   a rustbgpd restart (neighbor and policy mutations do persist to TOML)
-- RPKI validation prevents announcing prefixes you don't own
+- RPKI validation marks each route's origin validation state; an import or
+  export policy that matches it decides what is rejected
 - Audit trail via BMP export to your collector
 - No config file edits, no SIGHUP, no restart
 
@@ -341,7 +342,8 @@ log_format = "json"
 # provisioning-system = "operator"
 # use-case-remote-tcp:end
 
-# RPKI validation — don't announce prefixes we can't prove we hold
+# RPKI validation: marks each route's origin validation state (route.rpki).
+# It rejects nothing by itself; enforce it with an import or export policy.
 [rpki]
 [[rpki.cache_servers]]
 address = "127.0.0.1:3323"
