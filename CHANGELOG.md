@@ -11,6 +11,538 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- Update `serde_json` to 1.0.157 for RUSTSEC-2026-0650, where parsing a
+  `Value` from untrusted input could overflow the stack, and RUSTSEC-2026-0649,
+  where deserializing a `RawValue` from a map skipped JSON validation.
+
+### Added
+
+- `RibService.ListFlowSpecRoutes` pages its selected, received and advertised
+  views. `page_size > 0` returns at most that many rules (clamped to 1000) in
+  AFI, RD, rule, source and path order, with `next_page_token`,
+  `total_count` and `page_version`; the signed token refuses a changed view
+  or family with `INVALID_ARGUMENT` and any rule change between pages with
+  `ABORTED`, as the family route pages do. FlowSpec walks keep their own
+  versions: unicast churn does not end them unless `rfc9117` validation
+  re-checks a rule whose destination the change covers, and FlowSpec churn
+  does not end unicast or family walks. `page_size = 0` keeps the whole-view answer;
+  no default page applies. `rbgp flowspec` now fetches every page and
+  restarts a walk that a rule change aborts, at most three walks in all. See
+  [Paging FlowSpec listings](docs/reference/api.md#paging-flowspec-listings).
+- `ListReceivedRoutes`, `ListBestRoutes` and `ListAdvertisedRoutes` accept
+  `live_paging`. With it, a continuation returns the rows after its cursor in
+  the table as it is now, so a walk of a busy table finishes instead of
+  returning `ABORTED` after any change: a row present for the whole walk
+  appears once, a row removed mid-walk stops appearing, and a row added
+  behind the cursor is missed. The default stays version-fenced for snapshot
+  consumers. The page token records the mode, and continuing it in the other
+  mode returns `INVALID_ARGUMENT`. See
+  [Pagination](docs/reference/api.md#pagination).
+
+### Changed
+
+- A failed export-policy reload now restores a cohort of two or more members
+  through the same bounded clean transition the forward reload commits in,
+  including RFC 7947 route-server control communities. A route-server cohort
+  whose changed routes carry control communities is restored in one RIB
+  command instead of one whole-table resync per member. If the clean restore
+  hands the cohort back, which it does before moving any member, the rollback
+  sends the authoritative restore once, and the handoff counts its cause
+  under `bgp_rib_paced_fallback_total{job="clean_transition"}`. A clean
+  restore that fails leaves the rollback ambiguous, as a failed
+  authoritative restore does.
+- During a clean export-policy reload of a route-server cohort, an unrelated
+  unicast UPDATE no longer waits for the whole transition. Once the reload's
+  inventory is sealed, the RIB admits it between transition polls: Loc-RIB,
+  reads and every peer outside the reloading groups get it at once, and the
+  members of those two groups get it after their commit envelopes, or before
+  the handoff if the reload falls back, as before. Session ends, route
+  refreshes, End-of-RIB and policy or prefix-limit commands still wait for
+  the reload. When more than 1,024 prefixes would be owed to the reloading
+  groups, later UPDATEs wait as before and
+  `bgp_rib_paced_fallback_total{job="clean_transition",cause="scan_repair_limit"}`
+  counts once.
+- `rbgp` no longer names old daemon releases in its output. A dynamic neighbor without a range reads plain `dynamic`, an unknown BFD AdminDown cause and a delete without an outcome render without a version hint, and `doctor`'s inbound prefix bound check covers exactly the negotiated families.
+- `bgp_rib_paced_fallback_total` now counts why an authoritative export-policy
+  change or rollback could not move a cohort together. A refused cohort counts
+  once per batch command, not once per peer or once for the entire reload.
+  Policy and route handling are unchanged.
+- `rbgp` JSON output prints extended communities as strings instead of raw
+  64-bit integers, which JavaScript, Go generic decoding and jq before 1.7
+  round above 2^53. Every output `rbgp` formats itself uses one lossless
+  form: `OV_VALID`, `OV_NOT_FOUND` and `OV_INVALID`; `RT:`/`RO:` with an ASN or IPv4 address
+  for the transitive route target and route origin encodings a policy `set`
+  of the same text produces; otherwise `0x` and 16 hex digits, as in
+  `0x030c000000000008` for VXLAN encapsulation. It applies to unicast, BGP-LS,
+  EVPN, FlowSpec, VPN and labeled-unicast route rows, `rbgp-rib/1.1`
+  records, the EVPN peer pages, policy and advertised-route explain
+  modifications, `rbgp watch` events and `rbgp-ribdiff/1` reports.
+  `rbgp diff snapshot` now writes `rbgp-ribsnap/2`, which carries the same
+  strings; `rbgp diff` still reads `rbgp-ribsnap/1`. The daemon now formats
+  the gRPC VPN and labeled-unicast `extended_communities` strings and the
+  RT-Constrain `route_target` string in the same form, so those values parse
+  back exactly too. See
+  [Extended communities in JSON](crates/cli/README.md#extended-communities-in-json).
+- `GetPolicyStats` names the sessions a partial read skipped in
+  `incomplete_peers`, one `peer_address` and `peer_interface` pair per
+  neighbor, replacing the bare address list. Two link-local neighbors with
+  the same address on different interfaces are now listed separately, and
+  `rbgp policy stats --allow-partial` prints such a neighbor scoped, as
+  `fe80::1%eth0`.
+- `rbgp policy explain --direction import` JSON uses the same encoding as
+  `--direction export`: `afi_safi` is `ipv4_unicast` or `ipv6_unicast`,
+  standard communities are strings such as `"65001:100"` or `"NO_EXPORT"`,
+  and an unset `set_local_pref`, `set_med` or `set_next_hop`, or an empty
+  `as_path_prepend`, is omitted rather than printed as `null` or `[]`.
+- The v1 stable surface now covers the `interface` selector of
+  `DeleteNeighbor` and `GetNeighborState`, like the other neighbor RPCs, and
+  the `neighbor-detail-v1` JSON floor requires `remote_asn_mode` beside
+  `remote_asn`. `ExplainAdvertisedRouteResponse.update_group_id`, a
+  process-local identifier, is explicitly unstable. See the
+  [v1 stable contract](docs/reference/v1-stable-contract.md).
+- The RPKI VRP gauge is now `bgp_rpki_vrps`, replacing `bgp_rpki_vrp_count`,
+  whose `_count` suffix Prometheus reserves for histogram and summary
+  samples.
+- EVPN route rows in `rbgp` JSON name their source `peer_address`, like
+  every other route row, instead of `peer`.
+- Guarded FlowSpec requests take the admission revision as
+  `admission_revision`, the name `FlowSpecRouteEntry` and `LeasedKey` already
+  return it under.
+- `rbgp config diff` follows `diff`(1), like `rbgp diff advertised` and
+  `rustbgpd --diff`: 0 no changes, 1 changes, 2 an error. Every `rbgp diff`
+  error, including argument validation after parsing, exits 2. The v1
+  exit-code inventory now also pins `diff advertised`.
+- The v1 stable surface covers `NeighborConfig.interface` as a read: a
+  listed or fetched neighbor reports its interface there. Configuring an
+  interface-only neighbor and Router Advertisement discovery stay alpha. See
+  the [v1 stable contract](docs/reference/v1-stable-contract.md).
+- Human `rbgp rib`, `rbgp rib received` and `rbgp rib advertised` listings
+  walk the live table, so a listing of a busy table finishes instead of
+  aborting on the first change. `--json` and `--json-lines` keep the fenced
+  walk, so their `complete` still means one consistent table. When a fenced
+  walk stops because the table changed, the error now says so and suggests
+  `--limit` or a narrower filter. A `--page-token` from one output mode does
+  not continue in the other.
+- A default (fenced) `ListReceivedRoutes` walk of one peer, `0.0.0.0` for
+  local routes included, is now aborted only by a change to that peer's
+  routes, a reset of its session, or a startup selection-release start or
+  finish of an address family the response shows. Before, any UPDATE from any
+  peer aborted it, so a large read of local intent could fail on a route
+  server under steady churn. Every page of such a walk now reports its first
+  page's `page_version` and `total_count`. Unscoped `ListReceivedRoutes`,
+  `ListBestRoutes` and `ListAdvertisedRoutes` keep the class-wide fence. See
+  [Pagination](docs/reference/api.md#pagination).
+- The authoritative export-policy batch, which applies a cohort after a clean
+  transition hands off and every cohort a reload does not offer to the clean
+  transition, now moves a route-server cohort together when changed routes
+  carry RFC 7947 route-server control communities. It previously applied
+  every member of such a cohort with its own whole-table resync. Each client
+  keeps its suppression, prepends and community scrub. If a route's control
+  communities differ between the current and destination groups, the batch
+  applies the cohort per member and counts
+  `bgp_rib_paced_fallback_total{job="authoritative_cohort",cause="rs_control_changed"}`.
+  A route-server member held by selection deferral, or holding an
+  exact-export refusal, still takes its own whole-table resync during such a
+  move; each one counts
+  `bgp_rib_paced_fallback_total{job="authoritative_cohort",cause="rs_control_member"}`.
+- An export-policy reload of a route-server cohort no longer falls back to
+  per-member resyncs when a changed route carries RFC 7947 route-server
+  control communities, standard or large. The clean transition carries those
+  routes through shared rules and keeps each client's suppression, prepends
+  and community scrub, so tagged routes no longer force a whole-table resync
+  per client. If a route's control communities differ between the current
+  and destination groups, the reload hands off before anything is sent and
+  counts
+  `bgp_rib_paced_fallback_total{job="clean_transition",cause="rs_control_changed"}`.
+- A peer can keep up to two small UPDATEs (16 routes or fewer) queued for
+  the RIB without waiting for other peers. Further small UPDATEs share the
+  fleet budget in units of at least 16 routes, limiting how many can queue
+  ahead of another peer's UPDATE during a refresh burst.
+- A group of single-best unicast peers can share a clean export-policy reload
+  when its export denials do not change. A group in a normal table can keep
+  at most 56 stable denials this way. Larger sets take the authoritative
+  path. Denial tables don't shrink, but the check reads the smaller of the
+  current and destination tables, so a reload hands off for size only when
+  both groups' denial tables once held more than 56. Each denial must keep its
+  prefix, source, path ID and policy label, and each peer's filtered-route
+  history must match. Split horizon, denial events and per-policy counters
+  are unchanged. Every other reload with export denials still takes the
+  authoritative path.
+
+### Removed
+
+- `rbgp` accepts one spelling per enum value: the spelling that output, JSON,
+  the proto and the config echo back. That is snake_case everywhere except
+  `diff snapshot from-mrt --view`, which keeps kebab-case. The other case
+  spelling of each value is removed. This covers the hidden
+  `--rpki-state not-found`, the kebab-case event `--type` names, the kebab
+  `--ignore-attribute` names, `--view adj_rib_out_capture`, the
+  `rpki verify-path --role` spellings `route-server`,
+  `route-server-client` and `rs_client`, and the kebab-case `--family`
+  labels. A removed spelling is a usage error (exit 64) that names the
+  accepted one. The short names `ipv4`, `ipv6`, `bgpls`, `linkstate`,
+  `vpnv4`, `labeled-v4`, `rs` and `rs-client` are unchanged.
+- `rbgp policy check -j` no longer emits the `diagnostics` string array,
+  which only repeated the compile-error messages that `findings` carries with
+  their locations. The document is now `rbgp-policy-check/2.0`.
+- `rbgp events watch --type` and the other `rbgp events` `--type` filters no
+  longer accept the undocumented synonyms `dataplane_changed`, `fib_installed`,
+  `fib_withdrawn`, `fib_failed` and `lagged`. A removed name fails with an
+  error that names its replacement. `rbgp watch` is unchanged.
+- `rbgp` no longer accepts the `--peer`, `--asn` and `--peer-asn` flag
+  aliases. Each flag now has one spelling: `--neighbor` selects a peer,
+  `--remote-asn` sets the remote AS on `neighbor add` and
+  `dynamic-neighbor add`, and `--neighbor-asn` names the peer AS on
+  `diff snapshot from-mrt`. A removed spelling is a usage error (exit 64)
+  whose tip names the replacement. Shell completions are regenerated. The
+  standalone `scripts/ribsnap/` converters keep their own `--peer` and
+  `--peer-asn` flags.
+- `rbgp` no longer accepts four spellings that were kept after a rename: the
+  hidden `--address` alias on `events` and its views, the hidden
+  `--page-size` alias on `rib fib`, the EVPN peer views and the
+  `rib vpn|labeled|rtc|bgpls` pages, the `neighbor <addr> softreset`
+  subcommand, and the `--nexthop` alias on `rib add`. A removed spelling is
+  a usage error (exit 64) whose tip names the replacement. Shell completions
+  are regenerated.
+- The `bgp_dynamic_neighbor_limit_rejections_total` counter is gone. It
+  duplicated `bgp_inbound_connections_dropped_total{reason="dynamic_limit"}`,
+  which counts the same dynamic-neighbor slot-limit drops. The shipped
+  [alert rules](examples/prometheus/rustbgpd-alerts.yml),
+  [Grafana dashboard](docs/grafana/rustbgpd-overview.json) and the
+  `rbgp doctor` `dynamic_neighbors.retained` check read the labeled series.
+- The daemon no longer refuses to boot when
+  `RUSTBGPD_EVPN_ADOPTION_ACCEPT_LEGACY` is set. The escape hatch itself
+  was removed in v0.50.0 and has had no effect since; a leftover variable
+  is now ignored like any other unknown environment variable.
+- The migration message for `[security.grpc] enforcement = "legacy"` is
+  gone. That value has not booted since v0.63.0; a config that still sets
+  it now fails with the ordinary unknown-variant error at boot, `--check`
+  and reload. `rbgp doctor` no longer has a dedicated legacy-mode arm and
+  reports the value as an unrecognized enforcement mode.
+- Two superseded receive-only proto members are reserved.
+  `CONFIG_HISTORY_PROVENANCE_STATUS_LEGACY_TOML_ONLY` (value 2), not
+  emitted since v0.65, is gone; `rbgp config history` renders a value 2
+  from an older daemon as `unknown`.
+  `ConditionalAdvertisementStatus.attached_peers` (field 11), superseded by
+  `attached_neighbors` since v0.80, is no longer sent, and
+  `rbgp policy conditional-advertisements --json` drops its
+  `attached_peers` key. Human output no longer falls back to bare addresses
+  for daemons older than v0.80.
+- The whole-table `RibService` reads `ListVpnRoutes`, `ListLabeledRoutes`,
+  `ListRtcRoutes`, `ListBgpLsRoutes`, `ListEvpnRoutes`, `ListTopologyNodes`
+  and `ListTopologyLinks` are removed; a call returns `UNIMPLEMENTED`. Each
+  scanned and cloned a whole table in one actor turn, and each has a bounded
+  replacement. This reverses the earlier note that these deprecated methods
+  would not be removed, and waives the 90-day half of their deprecation
+  notice: they had been deprecated for four minor releases but not 90 days.
+  The stable-surface inventory lists the names as retired, and its checker
+  refuses a `RibService` that defines one again. The VPN query benchmark and
+  campaign that measured `ListVpnRoutes` are retired with them.
+
+### Fixed
+
+- `ApplyConfigTransaction`, `RollbackConfigTransaction`,
+  `AbortConfigTransaction` and gNMI `Set` now add the
+  `rustbgpd-runtime-config-outcome: fully-compensated` trailer and message
+  prefix when a transaction fails after a change a peer or the kernel could
+  see and every such change was undone, as neighbor, peer-group and policy
+  edits already did. Previously a static-neighbor delete that sent a Cease,
+  then failed to publish and re-added the peer, returned a bare
+  `FAILED_PRECONDITION`, which reads as safe to retry. A peer-group reshape or
+  static-neighbor modify whose own session restore failed now fences as
+  `known_divergence` instead of reporting a clean failure. See the
+  [error taxonomy](docs/reference/api.md#error-taxonomy).
+- A config transaction that deletes a static neighbor and then rolls the
+  delete back now restores the peer's graceful-shutdown (RFC 8326) state; the
+  re-added peer previously came back without it.
+- Paged VPN, labeled-unicast, RT-Constrain, BGP-LS, EVPN and ORR topology
+  listings no longer fail with `ABORTED` when the table changes between
+  pages. Previously any accepted route change, including a unicast UPDATE
+  from an unrelated peer, aborted the next page, so on a busy route reflector
+  or route server `rbgp evpn`, `rbgp rib vpn|labeled|rtc` and large API walks
+  could fail every time. These pages now walk the live table, not a snapshot:
+  a continuation returns the rows after its cursor in the table as it is now.
+  A row present for the whole walk appears exactly once, a row removed
+  mid-walk stops appearing (a destination session that drops mid-walk ends
+  its advertised walk with an empty page), and a row added mid-walk may or
+  may not appear, depending on where it sorts relative to the cursor. A walk
+  is not bounded by its first page count while new rows keep landing ahead
+  of the cursor. `page_version` is still reported on every page; the same
+  value on every page means the view did not change during the walk. Unicast
+  route pages and `ListFlowSpecRoutes` keep their version fence. See
+  [the RibService notes](docs/reference/api.md#ribservice).
+- A graceful-restart peer that reconnected while its previous session's
+  received routes were still waiting for the daemon-wide ingest bound no
+  longer loses its retained routes. This includes a dynamic neighbor whose
+  identity was retained after its session went idle. When the old
+  session's shutdown ran out its deadline, the replacement's registration
+  could reach the RIB ahead of the old session's held routes and its
+  restart end, so the RIB reset the old session's routes instead of
+  keeping them stale, and every receiver withdrew them until the peer
+  re-advertised them. The replacement now registers only after the old
+  session's held messages are delivered. Peers without graceful restart
+  are still withdrawn as before.
+- A peer that reconnects during graceful-restart selection deferral no longer
+  misses received routes at release if its admission proof was refused and
+  slow-peer isolation moved it out of its update group. This also applies if
+  the peer rejoined the group before release.
+- During graceful-restart selection deferral, a receiver that misses an
+  update can now receive a locally injected blackhole host route without
+  waiting for the hold to end when the RIB can prove the receiver's prior
+  admission for that key. This also applies after a move out of an update
+  group; frozen ordinary routes and outbound prefix limits still apply.
+- An ordinary non-GR departure releases private advertised routes, the pending
+  regroup baseline and export-policy denial history in pages, so the RIB can
+  apply unrelated updates between pages. The new `source_departure_private`
+  label of `bgp_rib_actor_work_duration_seconds` measures each page.
+- A neighbor reconfigure that fails with no effect, or whose failure is
+  fully compensated, no longer cancels the peer's armed max-prefix restart
+  countdown. Previously a peer latched down by max-prefix with an automatic
+  restart stayed down until an explicit enable, while the failed
+  reconfigure reported that nothing had changed. A successful reconfigure
+  still cancels the old countdown, and so does a failure whose
+  compensation is ambiguous.
+- A per-peer receiver that rejoins its update group while it still owes
+  outbound updates, such as a session held off its group by a conditional
+  advertisement or a peer-context export policy whose writer was full, now
+  carries its exact per-peer advertised set into the group as admission
+  proof instead of falling back to conservative recovery. Inside a
+  graceful-restart selection hold, that fallback refused the receiver's
+  whole resync while it held back a withdrawal it could not prove, so new
+  RTBH routes were not sent and a deleted RTBH route the peer retained as
+  stale stayed installed until the hold released.
+- During an export-policy reload or rollback, one peer still receiving its
+  initial routes, or a paced resend of its table, no longer makes the RIB
+  build the whole new table in the actor turn that moves the other peers.
+  When those peers are eligible for the paged build and at least one of
+  them without an outbound prefix limit is ready, it runs as it does
+  without that peer, and the peer is handed back to its own command, as
+  before, even if its routes finish during the build. If none of those
+  peers is still ready at the commit, the RIB abandons the paged build and
+  moves the batch in one turn.
+  Until the commit, neighbor listings and detail reads keep that peer's
+  route count from when the build started. This covers only the policies
+  and update groups that the paged build already accepts. The turn that
+  moves the other peers still scans the old and new tables, a reload that
+  tries the clean transition first still builds the table twice, and the
+  handed-back peer's move can still release the old table in one turn.
+  With no such peer ready, the build is not paged.
+- A rolled-back change that had replaced a max-prefix latched neighbor now
+  puts back that neighbor's automatic restart countdown, with its original
+  deadline. This covers a multi-neighbor change that fails on a later
+  neighbor, a config transaction that fails after its sessions were
+  replaced, and a reload that fails after its replacements. Previously the
+  neighbor stayed down until an explicit enable while the change reported
+  that it had been undone. An enable, disable or new max-prefix incident
+  between the change and its rollback still wins.
+- A reload on the sequential route, one that also changes a family the
+  generation route cannot carry, now cancels the old incident's restart
+  countdown when it replaces a max-prefix latched neighbor, as a runtime
+  neighbor change and a generation-route reload already did; the neighbor
+  stays down until an explicit enable.
+- A ROUTE-REFRESH request to a session that is encoding a shared update-group
+  table is now sent and acknowledged between encode slices instead of after
+  the whole table. A reload that changes import policy sends each affected
+  member this request after the RIB commit and bounds the reply at 500 ms;
+  on a large table the encode could outlast that bound, so the reload was
+  rejected as `policy_route_refresh_rejected` and rolled back. A request
+  queued behind another held command still waits for that command.
+- During a graceful restart with route-selection deferral, a peer that had
+  already sent its RT-Constrain End-of-RIB no longer receives an empty
+  VPN/EVPN End-of-RIB at the 60-second RT-Constrain hold cap while our
+  RT-Constrain selection is still deferred. A GR helper peer treated that
+  marker as the end of our table and removed the VPN/EVPN routes it had kept
+  from us until the deferral released. The marker now follows the routes the
+  released RT-Constrain selection admits; the Selection_Deferral_Timer still
+  bounds the wait, and a peer that never sends its RT-Constrain End-of-RIB is
+  still released at the cap.
+- When all unicast routes retained from a disconnected peer expire together,
+  the RIB can withdraw them in pages rather than processing the whole table in
+  one turn. Deleting a peer, moving it to a new endpoint, or replacing or
+  failing back a session whose previous session no longer has an outbound
+  writer uses the same pages. Paging does not shorten a grace period or
+  discard routes refreshed before expiry. A deletion, endpoint change or new
+  session takes effect only after the last withdrawal of the old routes.
+
+### Documentation
+
+- Record a route-reflector shadow comparison against cJunos Evolved
+  25.2R1.8-EVO with the same harness as the vJunos-router run: 300 IPv4 and
+  IPv6 unicast prefixes from two clients compare in sync, and changing one
+  rustbgpd setting changes only that attribute
+  ([receipt](docs/artifacts/interop/rr-evo-bmp-20261206T012938Z/README.md)).
+  The trial driver selects the incumbent with `INCUMBENT=vjunos|evo`.
+- Record a route-reflector shadow comparison against vJunos-router
+  25.4R1.12: 300 IPv4 and IPv6 unicast prefixes from two clients compare in
+  sync, and changing one rustbgpd setting changes only that attribute
+  ([receipt](docs/artifacts/interop/rr-vjunos-bmp-20261205T210759Z/README.md),
+  [RR shadow-trial guidance](docs/cookbook/route-server-migration.md#route-reflector-snapshot-comparison)).
+
+### Upgrade notes
+
+- Scripts that pass `rbgp` the other case spelling of a value now fail with
+  exit 64. Use the accepted spelling; behavior is unchanged:
+
+  | Flag | Removed | Use |
+  | --- | --- | --- |
+  | `rib --rpki-state` | `not-found` | `not_found` |
+  | `events ... --type` | kebab-case names such as `best-changed` | `best_changed` |
+  | `diff ... --ignore-attribute` | kebab-case names such as `as-path` | `as_path` |
+  | `diff snapshot from-mrt --view` | `adj_rib_out_capture`, `loc_rib`, `adj_rib_in` | `adj-rib-out-capture`, `loc-rib`, `adj-rib-in` |
+  | `rpki verify-path --role` | `route-server` | `route_server` or `rs` |
+  | `rpki verify-path --role` | `route-server-client`, `rs_client` | `route_server_client` or `rs-client` |
+  | `--family` | `ipv4-unicast`, `ipv6-unicast` | `ipv4_unicast`, `ipv6_unicast` |
+  | `--family` | `ipv4-flowspec`, `ipv6-flowspec` | `ipv4_flowspec`, `ipv6_flowspec` |
+  | `--family` | `l3vpn-ipv4-flowspec`, `l3vpn-ipv6-flowspec` | `l3vpn_ipv4_flowspec`, `l3vpn_ipv6_flowspec` |
+  | `--family` | `bgp-ls` | `linkstate`, `bgpls` or `bgp_ls` |
+  | `--family` | `linkstate-vpn`, `bgpls-vpn`, `bgp-ls-vpn` | `linkstate_vpn`, `bgpls_vpn` or `bgp_ls_vpn` |
+  | `rib vpn --family` | `vpn-ipv4`, `vpn-ipv6` | `vpnv4`, `vpnv6`, `vpn_ipv4` or `vpn_ipv6` |
+  | `rib labeled --family` | `labeled_v4`, `labeled_v6` | `labeled-v4`, `labeled-v6` |
+- `rbgp policy check -j` consumers read compile errors from `findings`
+  (entries with `severity: "error"`) instead of `diagnostics`, and expect
+  `format_version` `2.0`. A consumer that checks the major version, as the
+  format contract asks, sees the change.
+- Event `--type` filters use the documented names:
+
+  | Removed | Use |
+  | --- | --- |
+  | `dataplane_changed` | `dataplane_status_changed` |
+  | `fib_installed` | `dataplane_route_installed` |
+  | `fib_withdrawn` | `dataplane_route_withdrawn` |
+  | `fib_failed` | `dataplane_route_failed` |
+  | `lagged` | `stream_lagged` |
+- Scripts that call `rbgp` with a removed flag alias now fail with exit 64.
+  Rename the flag; the value is unchanged:
+
+  | Removed | Use |
+  | --- | --- |
+  | `--peer ADDR` | `--neighbor ADDR` |
+  | `--asn ASN` | `--remote-asn ASN` |
+  | `--peer-asn ASN` | `--neighbor-asn ASN` |
+
+  The `--peer` and `--peer-asn` flags of the `scripts/ribsnap/` converters
+  are not `rbgp` flags and do not change.
+- Scripts that call `rbgp` with a removed spelling now fail with exit 64.
+  Rename it; values and behavior are unchanged:
+
+  | Removed | Use |
+  | --- | --- |
+  | `events [watch\|sessions\|policy\|evpn] --address ADDR` | `--neighbor ADDR` |
+  | `--page-size N` | `--limit N` |
+  | `neighbor ADDR softreset` | `neighbor ADDR refresh-in` |
+  | `rib add PREFIX --nexthop IP` | `rib add PREFIX --next-hop IP` |
+- Replace `bgp_dynamic_neighbor_limit_rejections_total` in PromQL,
+  recording rules and alerts with
+  `bgp_inbound_connections_dropped_total{reason="dynamic_limit"}`. The
+  values match; for example,
+  `increase(bgp_dynamic_neighbor_limit_rejections_total[10m]) > 0` becomes
+  `increase(bgp_inbound_connections_dropped_total{reason="dynamic_limit"}[10m]) > 0`.
+  The shipped `BgpDynamicNeighborLimitRejected` alert now carries a
+  `reason="dynamic_limit"` label. The labeled series has been exported since
+  v0.62.0, so a newer `rbgp doctor` still reads it from older daemons.
+- Scripts that read `extended_communities`, `extended_communities_add` or
+  `extended_communities_remove` from `rbgp` JSON now get strings such as
+  `RT:65001:100` or `0x030c000000000008` instead of integers. The field
+  types change in place in `rbgp-rib/1.1`, `rbgp-json/1.5`, the EVPN peer
+  pages and `rbgp-ribdiff/1`, without a format version bump, because v1 has
+  not been released. Decode them with the table in
+  [Extended communities in JSON](crates/cli/README.md#extended-communities-in-json),
+  or read the gRPC API, which keeps raw `uint64` values. VPN and
+  labeled-unicast rows already carried daemon-formatted strings, and
+  RT-Constrain rows a `route_target` string; in `rbgp` JSON and in the gRPC
+  `VpnRouteEntry`, `LabeledRouteEntry` and `RtcRouteEntry` alike, only route
+  targets and route origins whose `RT:`/`RO:` text named a different
+  encoding change: the four-octet-AS type (`0x02`) with an ASN up to 65535,
+  and the non-transitive types `0x40`, `0x41` and `0x42`. They now print as
+  `0x` plus 16 hex digits; for example `RT:65001:9` for
+  `0x02020000fde90009` becomes `0x02020000fde90009`. Other values print as
+  before, and VPN FlowSpec `route_targets` keep their `0.65000:777` form.
+  The snapshot converters now write `rbgp-ribsnap/2`; snapshots that tools
+  wrote with an `rbgp-ribsnap/1` header and integer extended communities
+  still compare unchanged, and the "From another rustbgpd" recipe in the
+  [route-table diff guide](docs/how-to/ribdiff.md) passes the strings
+  through with an `rbgp-ribsnap/2` header.
+- A large FlowSpec rule set can exceed a client's default 4 MiB gRPC message
+  limit when `ListFlowSpecRoutes` returns it whole; set `page_size` and
+  follow `next_page_token`. A daemon that predates paging ignores
+  `page_size` and answers whole with an empty token, so a paging client
+  works against it.
+- A config that still sets `[security.grpc] enforcement = "legacy"` now
+  fails with a generic `unknown variant` error instead of the migration
+  steps. Delete the whole `[security.grpc]` block only when the sole gRPC
+  listener is an owner-only UDS socket (no group or world mode bits) without
+  an explicit `grpc_uds.principal`, and no TCP listener is enabled; those
+  clients are the implicit `local-operator`. Otherwise set
+  `enforcement = "tier"` and keep or add a `[security.grpc.roles]` entry for
+  each listener principal. See
+  [`[security.grpc]`](docs/reference/configuration.md).
+- On v0.61.0 through v0.84.x, an export-policy reload could leave an IPv4-
+  or IPv6-unicast client with an outbound maximum, served through a shared
+  update group, holding a dead route or missing an allowed one. v0.85.0
+  stops new damage but does not rewrite a table that is already wrong. For
+  a client without graceful restart, the session reset from restarting into
+  v0.85.0 or later repairs the table, as does
+  `rbgp neighbor <addr> reset` on an affected release; `refresh-out` does
+  not. See
+  [Repair after v0.61–v0.84 export-policy reloads](docs/reference/configuration.md#repair-after-v061v084-export-policy-reloads)
+  to check a client, including one with graceful restart.
+- gRPC clients of `GetPolicyStats` with `allow_partial` read
+  `incomplete_peers` (field 4, `peer_address` and `peer_interface`) instead
+  of `incomplete_peer_addresses`, whose field number 3 and name are now
+  reserved. A client built against the old schema sees an empty list from a
+  new daemon.
+- Scripts that read `rbgp policy explain --direction import` JSON match
+  `afi_safi` against `ipv4_unicast` or `ipv6_unicast` instead of the kebab
+  spellings, read standard communities as `"high:low"` strings or
+  well-known names instead of numbers, and treat an absent
+  `set_local_pref`, `set_med`, `set_next_hop` or `as_path_prepend` as unset.
+- Pre-v1 renames and exit-code changes, old to new. Update scripts,
+  dashboards and clients together with the daemon and `rbgp`:
+  - Metric `bgp_rpki_vrp_count` → `bgp_rpki_vrps` (same `afi` label and
+    values). Replace it in PromQL, recording rules and alerts; the shipped
+    [alert rules](examples/prometheus/rustbgpd-alerts.yml) and
+    [Grafana dashboard](docs/grafana/rustbgpd-overview.json) already use
+    the new name. A newer `rbgp doctor` or `rbgp top` reads only the new
+    name, so against an older daemon it shows no VRP count.
+  - EVPN route-row JSON key `peer` → `peer_address` in `rbgp evpn`,
+    `rbgp evpn received`, `rbgp evpn advertised` (`evpn-peer-page-v1`),
+    `rbgp evpn explain` and the `route` and `previous_route` objects of EVPN
+    events from `rbgp watch` and `rbgp events`.
+  - gRPC `AddGuardedFlowSpecRequest.revision` and
+    `DeleteGuardedFlowSpecRequest.revision` → `admission_revision`
+    (ProtoJSON `admissionRevision`). The field number stays 4, so a binary
+    client built against the old schema keeps working. ProtoJSON and grpcurl
+    clients must send `admission_revision` (or `admissionRevision`); a JSON
+    request that still names `revision` fails with an unknown-field error.
+  - `rbgp config diff <candidate>` exit codes: changes present 2 → 1, and
+    any error 1 → 2. `config diff --history N` exits 1 for a committable
+    preview (was 2) and 2 for an error (was 1); 3 still means rejected.
+    `rbgp diff` subcommands now also exit 2, not 1, for an argument error
+    found after parsing. `rbgp config plan` keeps 0 / 1 error / 2 changes /
+    3 rejected. Upgrade `rs-config-render` with `rbgp`: its activation and
+    recovery checks read the new `config diff` codes.
+- Consumers of `rbgp policy conditional-advertisements --json` or of
+  `ListConditionalAdvertisements` that read `attached_peers` must read
+  `attached_neighbors` instead: one object per attached neighbor with
+  `peer_address` and, for a link-local neighbor, `peer_interface`. Two
+  neighbors on one link-local address are two entries, as before.
+- Replace the removed whole-table family reads with their bounded
+  pages: `ListVpnRoutes`, `ListLabeledRoutes`, `ListRtcRoutes` and
+  `ListBgpLsRoutes` with `ListVpnRibRoutes`, `ListLabeledRibRoutes`,
+  `ListRtcRibRoutes` and `ListBgpLsRibRoutes` with `view = BEST`;
+  `ListEvpnRoutes` with `ListBestEvpnRoutes`; and `ListTopologyNodes` and
+  `ListTopologyLinks` with `ListOrrTopologyNodes` and
+  `ListOrrTopologyLinks`. Each old `peer_filter` becomes
+  `source_peer_filter`, and the VPN and labeled string `afi_safi` becomes
+  the typed `AddressFamily`. Follow `next_page_token` until it is empty. The
+  removal waives the 90-day half of the deprecation notice and reverses its
+  "no removal" note. Use `rbgp` v0.83.0 or later against this daemon:
+  older binaries call the removed methods and get `UNIMPLEMENTED` for
+  `rbgp evpn`, `rbgp rib vpn|labeled|rtc|bgpls` and `rbgp topology`. See the
+  [upgrade note](docs/how-to/deployment.md#bounded-family-reads).
+
 ## [0.85.0] — 2026-12-04
 
 ### Added
