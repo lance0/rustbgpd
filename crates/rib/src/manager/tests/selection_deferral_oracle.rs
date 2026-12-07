@@ -4881,6 +4881,23 @@ fn held_non_host_remainder_does_not_excuse_a_provable_host() {
             !harness.accepted_held_rtbh_refusal(1),
             "a host the host-key counts prove absent is outside the accepted remainder"
         );
+        // Inject the host behind the full writer: it is wanted but not yet
+        // on the wire, the state a widened contract would excuse.
+        harness.apply(&hold[3]);
+        harness.observe().unwrap();
+        assert!(
+            harness
+                .local
+                .iter()
+                .any(|(&(i, _), &id)| i == 1 && harness.injections[id].live)
+                && !harness.local_row_on_wire(1),
+            "the host is wanted but still behind the full writer; wire {}",
+            show(&harness.wire)
+        );
+        assert!(
+            !harness.accepted_held_rtbh_refusal(1),
+            "a pending host the host-key counts prove absent is outside the accepted remainder"
+        );
     }
     let require = Require {
         absent: Some(2),

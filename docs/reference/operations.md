@@ -2139,19 +2139,27 @@ exit status 0.
 **A new RTBH route during selection deferral.** While RFC 4724 selection
 deferral is active, API-injected RTBH routes still go out to receivers (see
 [Graceful Restart](configuration.md#graceful-restart-rfc-4724)). A member in
-fallback with a `peer_limit`, `daemon_limit` or `allocation_failure` cause has
-no admitted-key proof, so the RIB can send it a new RTBH route only when it can
-show from per-family host-route counts that the peer does not already hold a
-route at that prefix. Two cases cannot be shown that way: a non-host RTBH
-prefix, such as a /24 tagged BLACKHOLE, when the peer also receives routes from
-other neighbors in that address family; and a /32 or /128 RTBH route when the peer also
-receives a host route from another neighbor in that family. In those cases the
-RIB holds the new RTBH route for that peer until selection deferral releases,
-then sends it. The peer never receives a wrong route; it receives the RTBH
-route late. Changes to an RTBH route the peer already received are not held.
-The wait ends with selection deferral, which `gr_restart_time` bounds. The
+fallback with a `peer_limit`, `daemon_limit` or `allocation_failure` cause,
+whose resync is held in an IPv4 or IPv6 unicast family it negotiated, has no
+admitted-key proof. The RIB can then send it a new RTBH route in that family
+only when counts of what this daemon has advertised to the peer show that the
+peer does not already hold a route at that prefix. It checks two counts. If
+every route advertised to the peer in the family was injected locally, an RTBH
+prefix of any length that is not among them is absent. Otherwise, for a /32 or
+/128 RTBH route only, it is absent if every host route advertised in the family
+was injected locally. Two cases fail both checks: a non-host RTBH prefix, such
+as a /24 tagged BLACKHOLE, after this daemon has advertised the peer routes
+learned from other neighbors in that address family; and a /32 or /128 RTBH
+route after this daemon has advertised the peer a host route learned from
+another neighbor in that family. Routes the peer learns over its other BGP
+sessions play no part. In those cases the RIB holds the new RTBH route for that
+peer until selection deferral releases, then sends it with the peer's resync.
+The peer never receives a wrong route; it receives the RTBH route late. Changes
+to an RTBH route the peer already received are not held. `gr_restart_time`
+bounds selection deferral, not the resync that follows. The
 `peer.<scoped-address>.outbound_resync` doctor warning names these cases while
-the fallback and an active selection deferral coincide.
+the fallback and an active selection deferral in a unicast family the peer
+negotiated coincide.
 
 Two shipped alerts cover the same state. `BgpUpdateGroupRecoveryLimited`
 (warning) fires while a limit cause increased in the last 15 minutes.

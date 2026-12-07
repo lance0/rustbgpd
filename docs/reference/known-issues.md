@@ -559,17 +559,19 @@ resolved.
 
 ## Limitations (by design, not bugs)
 
-- **A new RTBH route can reach a peer in recovery fallback only at the end
-  of selection deferral.** This needs an active RFC 4724 selection deferral,
-  a peer in update-group recovery fallback with a `peer_limit`,
-  `daemon_limit` or `allocation_failure` cause, and a new RTBH route that is
-  either a non-host prefix while the peer also receives routes from other
-  neighbors in that family, or a host route while the peer also receives a
-  host route from another neighbor in that family. The RIB cannot prove the
-  peer does not already hold a route at that prefix, so it waits for the
-  release rather than risk a wrong update; the RTBH route arrives late, never
-  wrong. `rbgp doctor` names the case on the peer's `outbound_resync` check.
-  See [update-group recovery fallback](operations.md#update-group-recovery-fallback).
+- **A new RTBH route can reach a peer in recovery fallback only at the end of
+  selection deferral.** This needs an active RFC 4724 selection deferral in
+  an IPv4 or IPv6 unicast family the peer negotiated, a peer in update-group
+  recovery fallback with a `peer_limit`, `daemon_limit` or
+  `allocation_failure` cause, and a new RTBH route in that family that is
+  either a non-host prefix after this daemon has advertised the peer routes
+  learned from other neighbors in that family, or a host route after this
+  daemon has advertised the peer a host route learned from another neighbor
+  in that family. The RIB cannot prove the peer does not already hold a route
+  at that prefix, so it waits for the release rather than risk a wrong
+  update; the RTBH route arrives late, never wrong. `rbgp doctor` names the
+  case on the peer's `outbound_resync` check. See [update-group recovery
+  fallback](operations.md#update-group-recovery-fallback).
 
 - **Required-family enforcement is local.** `required_families` lets rustbgpd
   require selected AFI/SAFIs from a peer's OPEN, but BGP has no symmetric
