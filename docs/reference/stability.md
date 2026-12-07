@@ -41,7 +41,8 @@ In particular:
   release edges of the families it shows, not on other peers' changes. The
   additive `live_paging` request field opts into a live walk that finishes
   under churn (see [Pagination](api.md#pagination)). Human `rbgp rib` listings
-  set it; `--json` and `--json-lines` keep the fence.
+  and the `rbgp top` route explorer set it; `--json` and `--json-lines` keep
+  the fence.
 - The scoped L3VPN, labeled-unicast, RT-Constrain and BGP-LS roles inventory
   the bounded `ListVpnRibRoutes`, `ListLabeledRibRoutes`, `ListRtcRibRoutes`
   and `ListBgpLsRibRoutes` queries, with explicit best/received/advertised
