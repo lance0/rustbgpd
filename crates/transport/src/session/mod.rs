@@ -343,7 +343,8 @@ pub(crate) struct PeerSession {
     /// `rib_backlog` exactly as for channel room, so session order holds.
     fleet_ingest: rustbgpd_rib::ingest_budget::FleetIngest,
     /// Fleet rows the head of `rib_backlog` waits for. It keeps its place in
-    /// the fleet's FIFO of waiting sessions across run-loop turns.
+    /// the fleet's FIFO of waiting sessions across run-loop turns. A held
+    /// `PeerUp` waits here instead for the replaced session's late delivery.
     fleet_acquire: Option<rustbgpd_rib::ingest_budget::FleetAcquire>,
     /// The RIB peer of an Established epoch whose `PeerUp` this session
     /// emitted and whose `PeerDown` or `PeerGracefulRestart` it has not. A
