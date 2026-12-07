@@ -236,7 +236,10 @@ pub(super) struct EorObligations {
     /// at `PeerUp` when the session starts with an empty membership; a peer
     /// with the Restart State bit set is never held.
     rt_membership: BTreeMap<PeerId, RtMembershipHold>,
-    /// Removing a completed peer must not rescan the other peers for the next cap.
+    /// Caps of the holds still waiting for the peer's RT-Constrain
+    /// End-of-RIB: a completion recorded while RT-Constrain selection is
+    /// deferred leaves this index. Removing a completed peer must not
+    /// rescan the other peers for the next cap.
     rt_membership_caps: BTreeSet<(tokio::time::Instant, PeerId)>,
     /// Held peers whose RT-Constrain End-of-RIB arrived while RT-Constrain
     /// selection was deferred: membership is rebuilt when that deferral is
@@ -586,7 +589,9 @@ impl RibManager {
 
     /// `peer`'s RT membership is complete on the wire, but RT-Constrain
     /// selection is still deferred: the hold ends when that deferral is
-    /// staged or released ([`Self::publish_rebuilt_rt_memberships`]).
+    /// staged or released ([`Self::publish_rebuilt_rt_memberships`]), not at
+    /// the cap. The RFC 4684 §6 wait for the peer's End-of-RIB is over; the
+    /// `Selection_Deferral_Timer` bounds the rest.
     pub(super) fn rt_membership_completed_while_deferred(&mut self, peer: PeerId) {
         if let Some(hold) = self.eor.rt_membership.get_mut(&peer)
             && hold.completion_epoch.is_none()
@@ -594,6 +599,7 @@ impl RibManager {
             let epoch = self.eor.rt_membership_epoch;
             hold.completion_epoch = Some(epoch);
             self.eor.rt_membership_complete.insert((epoch, peer));
+            self.eor.rt_membership_caps.remove(&(hold.cap, peer));
         }
     }
 
