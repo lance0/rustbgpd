@@ -1131,6 +1131,9 @@ semantics for both newly created and already-maintained destinations.
   dependent, a single-cohort partition, and a sequential authoritative
   remainder. The member commit/flush loop itself is bounded to eight members
   per poll.
+  *Note (2026-11-29):* the `CommitMembers` amendment above supersedes this
+  bound: one poll now commits batches of eight members until its flush
+  budget is spent.
 - The measured completion win is retained together with its measured delivery-
   gap regression. Neither the ADR nor the microbenchmark receipts turn that
   regression into a success claim.
