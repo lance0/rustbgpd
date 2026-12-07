@@ -2865,6 +2865,13 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
         PREDATES_SESSION_INVENTORY,
     ),
     (
+        "retained_dynamic.rs::check_due_retained_dynamic",
+        1,
+        "never awaited by the actor: RibRegistrationState::delivered (scanned because \
+         handle.rs defines it) waits for a retired session's held hand-off inside the \
+         spawned retention-query task, bounded by RETENTION_QUERY_TIMEOUT (5 s)",
+    ),
+    (
         "rotation.rs::apply_to_session",
         1,
         PREDATES_SESSION_INVENTORY,

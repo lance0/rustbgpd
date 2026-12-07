@@ -1020,25 +1020,27 @@ async fn until_retention(
     reached.unwrap_or_else(|_| panic!("the RIB never reached the expected state: {last:?}"))
 }
 
-/// A graceful-restart member's next routes wait for the fleet-wide ingest
-/// bound when its transport fails, so its restart end is held behind them.
-/// The idle retirement's bounded shutdown runs out and aborts the session,
-/// whose hand-off still waits for fleet rows. The member reconnects from
-/// the same AS before the rows return: the reconnect inherits the retired
-/// session's registration, so its `PeerUp` follows the held end, and the
-/// first route and the held burst are retained as stale instead of reset.
-/// Red proof: with the reconnect naming its predecessor only by id, its
-/// `PeerUp` resets the member's routes ahead of the end, which is then
-/// discarded, and nothing is ever retained.
-#[tokio::test]
-async fn retained_reconnect_waits_for_the_last_sessions_held_end() {
-    const ROWS: usize = 2 * rustbgpd_rib::ingest_budget::FLEET_BYPASS_ROWS;
-    const BURST: u8 = 80;
+const HELD_ROWS: usize = 2 * rustbgpd_rib::ingest_budget::FLEET_BYPASS_ROWS;
+const HELD_BURST: u8 = 80;
+
+/// A graceful-restart member with one route installed whose next routes
+/// wait for the fleet-wide ingest bound when its transport fails, so its
+/// restart end is held behind them. The idle retirement's bounded shutdown
+/// runs out and aborts the session, whose hand-off still waits for fleet
+/// rows: the returned permit, which other sessions' input holds. Returns
+/// the manager, its RIB lane and task, the permit and the member's handle.
+async fn member_with_held_end() -> (
+    PeerManager,
+    mpsc::Sender<RibUpdate>,
+    tokio::task::JoinHandle<()>,
+    tokio::sync::OwnedSemaphorePermit,
+    PeerId,
+) {
     let (rib_tx, rib_rx) = mpsc::channel(64);
     let (_query_tx, query_rx) = mpsc::channel(4);
     let rib_task =
         tokio::spawn(RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new()).run());
-    let fleet = rustbgpd_rib::ingest_budget::FleetIngest::with_rows(ROWS);
+    let fleet = rustbgpd_rib::ingest_budget::FleetIngest::with_rows(HELD_ROWS);
     let mut mgr = manager_on(rib_tx.clone()).with_fleet_ingest(fleet.clone());
     let mut client = accept(&mut mgr).await;
     establish_restarting(&mut mgr, &mut client).await;
@@ -1051,8 +1053,11 @@ async fn retained_reconnect_waits_for_the_last_sessions_held_end() {
     until_retention(&rib_tx, peer, |installed, _| installed == 1).await;
 
     // Other sessions' input holds every fleet row.
-    let others = fleet.acquire(u32::try_from(ROWS).unwrap()).await.unwrap();
-    announce_burst(&mut client, 1, BURST).await;
+    let others = fleet
+        .acquire(u32::try_from(HELD_ROWS).unwrap())
+        .await
+        .unwrap();
+    announce_burst(&mut client, 1, HELD_BURST).await;
     // The session decoded the burst, so it now holds it for fleet rows and
     // reads nothing more: the transport loss is found by its hold timer.
     let counters = mgr.peers[&key(MEMBER)]
@@ -1071,12 +1076,26 @@ async fn retained_reconnect_waits_for_the_last_sessions_held_end() {
         mgr.retained_dynamic[&key(MEMBER)].theirs,
         "the session ended under graceful restart"
     );
+    (mgr, rib_tx, rib_task, others, peer)
+}
+
+/// A graceful-restart member's restart end is held behind routes waiting
+/// for fleet rows when its session is aborted ([`member_with_held_end`]).
+/// The member reconnects from the same AS before the rows return: the
+/// reconnect inherits the retired session's registration, so its `PeerUp`
+/// follows the held end, and the first route and the held burst are
+/// retained as stale instead of reset. Red proof: with the reconnect naming
+/// its predecessor only by id, its `PeerUp` resets the member's routes
+/// ahead of the end, which is then discarded, and nothing is ever retained.
+#[tokio::test]
+async fn retained_reconnect_waits_for_the_last_sessions_held_end() {
+    let (mut mgr, rib_tx, rib_task, others, peer) = member_with_held_end().await;
 
     let mut client = accept(&mut mgr).await;
     establish_restarting(&mut mgr, &mut client).await;
     let second = mgr.peers[&key(MEMBER)].session_id();
     drop(others);
-    let all = 1 + usize::from(BURST);
+    let all = 1 + usize::from(HELD_BURST);
     let (installed, retained) = until_retention(&rib_tx, peer, |installed, retention| {
         installed == all && retention.stale_routes == all
     })
@@ -1094,6 +1113,57 @@ async fn retained_reconnect_waits_for_the_last_sessions_held_end() {
     .await
     .expect("the reconnect registers once the held end is delivered");
     drop(client);
+    rib_task.abort();
+}
+
+/// The retention check due at once after the member above goes idle runs
+/// while its restart end is still held ([`member_with_held_end`]). The
+/// check waits for the retired session's hand-off within its own bound, so
+/// it never reads the member's routes as unretained before the end that
+/// retains them; one that runs out backs off and keeps the retention.
+/// Once the rows return, the RIB retains every route under the same
+/// identity and the next check finds them. Red proof: a query sent without
+/// waiting reaches the RIB first, reads no retained route, and clears the
+/// retention, which leaves the member evictable.
+#[tokio::test]
+async fn retention_check_waits_for_the_last_sessions_held_end() {
+    let (mut mgr, rib_tx, rib_task, others, peer) = member_with_held_end().await;
+
+    // Only the check's own bound moves the clock from here on.
+    tokio::time::pause();
+    mgr.check_due_retained_dynamic();
+    let pass = mgr.retention.pass.as_mut().expect("the member is checked");
+    let answer = (&mut pass.answer).await.unwrap();
+    let read = format!("{answer:?}");
+    let asked = pass.asked.load(std::sync::atomic::Ordering::Acquire);
+    mgr.finish_retention_pass(answer);
+    let retained = &mgr.retained_dynamic[&key(MEMBER)];
+    assert!(
+        retained.theirs,
+        "the check read the routes before the held end retained them: {read}"
+    );
+    assert!(
+        !asked,
+        "its bound ran out waiting for the hand-off, not the RIB"
+    );
+    assert!(
+        !mgr.has_evictable_retained_dynamic(),
+        "a member whose routes may be retained keeps its slot"
+    );
+    let retry = retained.check_at.expect("the unanswered check backs off");
+
+    drop(others);
+    let all = 1 + usize::from(HELD_BURST);
+    until_retention(&rib_tx, peer, |installed, retention| {
+        installed == all && retention.stale_routes == all
+    })
+    .await;
+    tokio::time::sleep_until(retry).await;
+    settle(&mut mgr).await;
+    let retained = &mgr.retained_dynamic[&key(MEMBER)];
+    assert!(retained.theirs, "the next check finds the retained routes");
+    assert!(retained.theirs_until.is_some());
+    assert_eq!(retained.slot.get(), Some(peer), "under the same identity");
     rib_task.abort();
 }
 

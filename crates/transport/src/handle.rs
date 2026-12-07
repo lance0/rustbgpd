@@ -1555,8 +1555,9 @@ struct RibRegistrationPublication {
     rollback: Mutex<crate::import_rollback::RollbackEpoch>,
     /// Gate held while a session's RIB-bound messages are still delivered
     /// after its task ended: this session's own hand-off, else the one it
-    /// inherited. A successor's `PeerUp` waits for the gate's permit, so it
-    /// never reaches the RIB ahead of the session end it follows.
+    /// inherited. A successor's `PeerUp` and a retained dynamic neighbor's
+    /// retention check wait for the gate's permit, so neither reaches the
+    /// RIB ahead of the session end it follows.
     tail: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
 
@@ -1580,6 +1581,17 @@ impl RibRegistrationState {
         self.tail()
             .clone()
             .filter(|gate| gate.available_permits() == 0)
+    }
+
+    /// Wait until the session end this registration covers has queued for
+    /// the RIB everything its hand-off still delivers, such as a restart end
+    /// held for fleet rows. A message sent to the RIB afterwards is handled
+    /// after them. Returns at once when nothing is pending.
+    #[doc(hidden)]
+    pub async fn delivered(&self) {
+        if let Some(gate) = self.pending_tail() {
+            let _ = gate.acquire().await;
+        }
     }
 
     /// Publish this session's own late delivery. The returned permit is

@@ -1984,9 +1984,11 @@ impl PeerManager {
                 if !self.bound_session_quiet(name, key, checks)? {
                     return Ok(());
                 }
-                // The session answered the read only after sending its
-                // teardown's GR or PeerDown to the RIB, so this query, queued
-                // behind it, sees the retention that teardown left.
+                // The session may answer the read while its teardown's GR
+                // or PeerDown still waits in its own backlog for fleet rows,
+                // so this query can miss the retention that teardown leaves.
+                // That is harmless: the shutdown below is refused while the
+                // backlog holds anything, and the check runs again.
                 if self.retained_until_next_check(name, key, checks, false)? {
                     return Ok(());
                 }
