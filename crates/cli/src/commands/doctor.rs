@@ -112,7 +112,7 @@ const PROBE_TIMEOUT_SECS: u64 = 2;
 const HEALTH_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Free-space thresholds for `runtime_state_dir`: below WARN the check is
-/// yellow, below FAIL it is red (journal/MRT/crash writes
+/// yellow, below FAIL it is red (journal and crash-report writes
 /// are about to start failing).
 const STATE_DIR_DISK_WARN_BYTES: u64 = 1024 * 1024 * 1024;
 const STATE_DIR_DISK_FAIL_BYTES: u64 = 100 * 1024 * 1024;
@@ -2985,8 +2985,8 @@ fn state_dir_checks(dir: &Path) -> Vec<Check> {
             name: "state_dir.writable".to_string(),
             status: CheckStatus::Fail,
             detail: format!(
-                "runtime state dir {} is not writable by this user — commit-confirm journal, \
-                 MRT dumps, and crash reports fail without it; check \
+                "runtime state dir {} is not writable by this user — commit-confirm journal \
+                 and crash reports fail without it; check \
                  ownership (and ReadWritePaths= under systemd)",
                 dir.display()
             ),
@@ -3008,7 +3008,7 @@ fn state_dir_checks(dir: &Path) -> Vec<Check> {
             } else if free < STATE_DIR_DISK_WARN_BYTES {
                 (
                     CheckStatus::Warn,
-                    "low — journal, MRT dumps, and crash reports write here",
+                    "low — the journal and crash reports write here",
                 )
             } else {
                 (CheckStatus::Ok, "ok")
@@ -3171,14 +3171,24 @@ fn parse_proc_status_identity(status: &str) -> Option<crate::credential_file::Da
 }
 
 /// Config-file path from a daemon's `/proc/<pid>/cmdline`: the first
-/// non-flag argument after argv0, mirroring the daemon's own CLI.
+/// non-flag argument after argv0 that is not the value of a flag, mirroring
+/// the daemon's own CLI (`--runtime-state-dir`, `--diff` and `--init-config`
+/// each consume the next argument).
 fn parse_cmdline_config_path(cmdline: &[u8]) -> Option<String> {
-    cmdline
+    let mut args = cmdline
         .split(|b| *b == 0)
         .skip(1)
-        .filter(|arg| !arg.is_empty())
-        .map(|arg| String::from_utf8_lossy(arg).to_string())
-        .find(|arg| !arg.starts_with('-'))
+        .filter(|arg| !arg.is_empty());
+    while let Some(arg) = args.next() {
+        match arg {
+            b"--runtime-state-dir" | b"--diff" | b"--init-config" => {
+                args.next();
+            }
+            _ if arg.starts_with(b"-") => {}
+            _ => return Some(String::from_utf8_lossy(arg).to_string()),
+        }
+    }
+    None
 }
 
 fn proc_cmdline_config_path(process: LocalProcess) -> Option<PathBuf> {
@@ -4006,6 +4016,7 @@ async fn run_with_deadlines(
     };
     let mut bundle = Bundle { files: Vec::new() };
     let mut sections: BTreeMap<&'static str, String> = BTreeMap::new();
+    let daemon_local = local_daemon(opts.daemon_address);
     let mut daemon_version: Option<String> = None;
     let mut local_asn = None;
     let mut state_dir: Option<String> = None;
@@ -4794,9 +4805,11 @@ async fn run_with_deadlines(
                 if state_dir.is_none() {
                     state_dir = config_state_dir(document);
                 }
-                let dir = PathBuf::from(state_dir.as_deref().unwrap_or(DEFAULT_STATE_DIR));
-                for check in state_dir_checks(&dir) {
-                    reporter.record(check.name, check.status, check.detail)?;
+                if daemon_local {
+                    let dir = PathBuf::from(state_dir.as_deref().unwrap_or(DEFAULT_STATE_DIR));
+                    for check in state_dir_checks(&dir) {
+                        reporter.record(check.name, check.status, check.detail)?;
+                    }
                 }
                 if opts.daemon_address.starts_with("unix://") {
                     let process = local_connection
@@ -4885,9 +4898,28 @@ async fn run_with_deadlines(
     }
 
     // ---- crashes/ ------------------------------------------------------
+    // The state dir lives on the daemon host; a remote daemon's crash reports
+    // and state-dir health cannot be read from this one.
     let crash_dir = PathBuf::from(state_dir.as_deref().unwrap_or(DEFAULT_STATE_DIR)).join("crash");
-    let crash_reports = sweep_crash_reports(&crash_dir, &mut bundle);
-    if crash_reports.is_empty() {
+    let crash_reports = if daemon_local {
+        sweep_crash_reports(&crash_dir, &mut bundle)
+    } else {
+        Vec::new()
+    };
+    if !daemon_local {
+        if !opts.json {
+            outln!(
+                "skip  state-dir and crash checks: the daemon is remote; run doctor on the \
+                 daemon host"
+            )?;
+        }
+        sections.insert(
+            "crashes",
+            "skipped: remote daemon; run doctor on the daemon host for state-dir and crash \
+             checks"
+                .to_string(),
+        );
+    } else if crash_reports.is_empty() {
         reporter.record(
             "crashes.recent",
             CheckStatus::Ok,
@@ -8384,6 +8416,26 @@ paths = ["x"]
         assert_eq!(parse_cmdline_config_path(b"rustbgpd\0"), None);
     }
 
+    /// The packaged systemd unit puts `--runtime-state-dir DIR` before the
+    /// config path; the flag's value is not the config file.
+    #[test]
+    fn cmdline_config_path_skips_flag_values() {
+        assert_eq!(
+            parse_cmdline_config_path(
+                b"rustbgpd\0--runtime-state-dir\0/var/lib/rustbgpd\0/etc/rustbgpd/config.toml\0"
+            ),
+            Some("/etc/rustbgpd/config.toml".to_string())
+        );
+        assert_eq!(
+            parse_cmdline_config_path(b"rustbgpd\0--runtime-state-dir\0/var/lib/rustbgpd\0"),
+            None
+        );
+        assert_eq!(
+            parse_cmdline_config_path(b"rustbgpd\0--check\0--diff\0/old.toml\0/new.toml\0"),
+            Some("/new.toml".to_string())
+        );
+    }
+
     #[test]
     fn proc_start_time_parses_stat_field_22_past_comm_spaces() {
         // comm with spaces and parens: fields resume after the last ')'.
@@ -10256,6 +10308,58 @@ paths = ["x"]
         assert_eq!(events["session"][0]["summary"], "session evidence survives");
     }
 
+    /// The runtime state dir and its crash reports live on the daemon host:
+    /// a remote TCP daemon gets no state-dir or crash checks from the CLI
+    /// host's disk, while a Unix socket or loopback address keeps them.
+    #[tokio::test]
+    async fn doctor_state_dir_and_crash_checks_are_local_only() {
+        let server = spawn_mock_server(None).await;
+        let state_dir = tempfile::tempdir().unwrap();
+        *server.state.config_effective_toml.lock().await = Some(format!(
+            "[global]\nasn = 65000\nruntime_state_dir = \"{}\"\n",
+            state_dir.path().display()
+        ));
+        for (address, local) in [
+            ("unix:///run/rustbgpd/grpc.sock", true),
+            ("http://127.0.0.1:50051", true),
+            ("http://[::1]:50051", true),
+            ("http://198.51.100.9:50051", false),
+        ] {
+            let bundle_path = state_dir.path().join("bundle.tar.gz");
+            run(
+                connect(&server.addr, None).await,
+                &DoctorOptions {
+                    output: Some(&bundle_path),
+                    log_file: None,
+                    daemon_address: address,
+                    token_file_configured: false,
+                    json: true,
+                    pre_upgrade: None,
+                },
+            )
+            .await
+            .unwrap();
+            let files = extract_bundle(&bundle_path);
+            let manifest: serde_json::Value =
+                serde_json::from_str(find(&files, "manifest.json")).unwrap();
+            let names: Vec<&str> = manifest["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|check| check["name"].as_str().unwrap())
+                .collect();
+            for name in ["state_dir.writable", "state_dir.disk", "crashes.recent"] {
+                assert_eq!(names.contains(&name), local, "{address}: {name}");
+            }
+            let crashes = manifest["sections"]["crashes"].as_str().unwrap();
+            assert_eq!(
+                crashes.starts_with("skipped: remote daemon"),
+                !local,
+                "{address}: {crashes}"
+            );
+        }
+    }
+
     /// A remote-daemon run proves dependency connects describe the rbgp
     /// process's network vantage, not daemon-side reachability. Restoring
     /// `Fail` for a refused dependency makes the exit-code assertion red;
@@ -10356,9 +10460,7 @@ paths = ["x"]
             "warn"
         );
         assert_eq!(status_of("gnmi_dialout.central.reachable_from_cli"), "warn");
-        assert_eq!(status_of("state_dir.writable"), "ok");
         assert_eq!(status_of("host.run_context"), "ok");
-        assert_ne!(status_of("state_dir.disk"), "fail");
         assert_eq!(
             detail_of(&format!("rpki.cache.{dead}.reachable_from_cli")),
             format!(
