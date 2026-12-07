@@ -256,6 +256,40 @@ async fn seed_first_route_page(server: &test_support::MockServerHandle) {
 }
 
 #[tokio::test]
+async fn only_large_unbounded_human_walks_offer_the_streaming_hint_once() {
+    for (args, total_count, expect_hint) in [
+        (&["rib"][..], 100_001, true),
+        (&["rib"][..], 100_000, false),
+        (&["rib", "--limit", "1"][..], 100_001, false),
+        (&["--json", "rib"][..], 100_001, false),
+        (&["--json-lines", "rib"][..], 100_001, false),
+    ] {
+        let server = test_support::spawn_mock_server(None).await;
+        for token in ["next", ""] {
+            server
+                .state
+                .list_route_pages
+                .lock()
+                .await
+                .push(proto::ListRoutesResponse {
+                    total_count,
+                    next_page_token: token.into(),
+                    ..Default::default()
+                });
+        }
+        let output = finish(start(&server.addr, args)).await;
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let tips = stderr
+            .lines()
+            .filter(|line| line.contains("--json-lines") && line.contains("--limit"))
+            .count();
+        assert_eq!(tips, usize::from(expect_hint), "{args:?}: {stderr}");
+        assert!(!String::from_utf8(output.stdout).unwrap().contains("tip:"));
+    }
+}
+
+#[tokio::test]
 async fn json_lines_emits_route_before_stalled_page_and_omits_end_on_timeout() {
     let server = test_support::spawn_mock_server(None).await;
     seed_first_route_page(&server).await;

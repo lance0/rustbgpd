@@ -86,11 +86,14 @@ rbgp top          # live terminal dashboard
 
 Lightweight one-shot reads have a 30-second deadline for the complete RPC
 response, including its body, on TCP and Unix sockets. Each automatically
-fetched RIB page gets its own deadline. Human and ordinary JSON listings print
-nothing if a later page fails; explicit `--json-lines` output retains emitted
-routes but omits the terminal end record. Timeout errors name the RPC
+fetched RIB page gets its own deadline. Human and ordinary JSON listings write
+no routes to stdout if a later page fails; explicit `--json-lines` output retains
+emitted routes but omits the terminal end record. Timeout errors name the RPC
 and its budget. Config status and history are lightweight snapshots with the
 same limit. The CLI does not retry these reads automatically.
+An unbounded human `rib`, `rib received`, or `rib advertised` listing prints a
+hint on stderr when a page reports more than 100,000 matching routes. Use
+`--json-lines` to stream routes as pages arrive or `--limit 1000` to fetch one page.
 
 Doctor keeps successfully collected evidence when a read times out and marks
 the affected bundle section incomplete. Its effective-config export has a
@@ -961,7 +964,12 @@ a non-TTY.
 
 | FRR / BIRD mental model | `rbgp` command |
 |-------------------------|----------------|
-| Neighbor summary | `rbgp summary` or `rbgp neighbor` |
+| Show a neighbor summary (`show bgp summary`) | `rbgp summary` or `rbgp neighbor` |
+| Show the routing table (`show route`) | `rbgp rib` |
+| Monitor or watch route updates | `rbgp watch` |
+| Show recent events or follow live events | `rbgp events` or `rbgp events watch` |
+| Enable a neighbor | `rbgp neighbor <peer> enable` |
+| Disable a neighbor | `rbgp neighbor <peer> disable --reason maintenance` |
 | Received routes | `rbgp rib received <peer>` or `rbgp rib recv <peer>` |
 | Advertised routes | `rbgp rib advertised <peer>` or `rbgp rib sent <peer>` |
 | Count matching best/received/advertised routes | add `--count` to the corresponding command |
