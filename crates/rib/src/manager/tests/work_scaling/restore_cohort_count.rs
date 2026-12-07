@@ -12,8 +12,11 @@
 //!
 //! The paced boundary is forced with the command's own turn budget injected
 //! as elapsed time, so no wall clock decides how many members a command
-//! applies. The restore always ends on the exact OLD chain and wire, and
-//! member 0 never receives a row that names it.
+//! applies. Nor does one split a poll: the counting tests run on paused
+//! Tokio time and an unreachable flush poll budget, so a slow poll never
+//! ends a clean-transition stride early. The restore always ends on the
+//! exact OLD chain and wire, and member 0 never receives a row that names
+//! it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::{Future, poll_fn};
@@ -248,6 +251,12 @@ async fn restore_walk(
 /// the restore cost; it does not pin today's walk shape.
 async fn restore_cohort(size: usize) -> Observation {
     let (tx, mut manager) = manager();
+    // A clean-transition stride ends when its poll has run the flush budget
+    // (a std clock) or the actor's service deadline passes (Tokio time), so
+    // a slow poll would split a phase into extra polls. With this budget and
+    // the callers' paused Tokio time, neither clock ends a stride and the
+    // poll count depends only on the input.
+    manager.flush_poll_budget = Duration::from_secs(3600);
     let old = super::super::update_groups::community_chain(OLD);
     let new = super::super::update_groups::community_chain(NEW);
     let mut receivers = members(&mut manager, size, true, Some(&new));
@@ -353,7 +362,7 @@ async fn restore_cohort(size: usize) -> Observation {
 /// Active fixture proof: one cohort, the real restore variants, and the exact
 /// OLD policy and export witness. Prints the baseline counts the red probe
 /// uses; it makes no claim about today's walk cost.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn tagged_restore_cohort_restores_exact_old_policy_and_wire() {
     for size in [SMALL, LARGE] {
         let run = Box::pin(restore_cohort(size)).await;
@@ -375,7 +384,7 @@ async fn tagged_restore_cohort_restores_exact_old_policy_and_wire() {
 /// Restoring one cohort costs flat logical commands, physical actor polls
 /// and checkpoints, not one command per moved member. Red on the parent,
 /// whose batch refused the tagged cohort: 9/33 commands and 20/68 polls.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn tagged_restore_cohort_command_and_poll_counts_are_flat_in_members() {
     const SLACK: usize = 4;
     let small = Box::pin(restore_cohort(SMALL)).await;
