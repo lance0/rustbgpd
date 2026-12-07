@@ -719,16 +719,18 @@ resolved.
   (`grpc_uds`) shape has the same restart-required semantics.
 
 - **SIGHUP rollback covers only the generation route.** A candidate
-  whose changes are static `[[neighbors]]`, `[peer_groups]`, inline
-  policy, `.rpol` content, or `[policy.datasets]` contents or bindings
-  settles as one runtime generation: a later failure restores the prior
+  whose changes are static or interface-only `[[neighbors]]`,
+  `[peer_groups]`, BFD member attachments, inline policy, conditional
+  advertisements, `.rpol` content, `[policy.datasets]` contents or
+  bindings, or outbound prefix maxima settles as one runtime generation: a later failure restores the prior
   config, policies, datasets, and sessions and rejects the reload with no
   partial result (a restore that cannot be proven recovery-fences the
   daemon). Sequential-route candidates — those without generation-class
   changes (for example `[[dynamic_neighbors]]`, EVPN runtime tables,
   `[[fib_tables]]`, or the honor knobs alone), and generation-class
   changes combined with TCP-AO rotation or an MD5/GTSM edit to a neighbor
-  that stays configured while dataset contents are unchanged — still halt at the
+  that stays configured while dataset contents, dataset bindings, and BFD
+  attachments are unchanged — still halt at the
   first step failure with an authoritative known-partial receipt; the
   operator fixes the TOML and reloads again, and reverse replay of the
   successful steps is not implemented. Generation-class or dataset changes

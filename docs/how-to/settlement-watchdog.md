@@ -409,9 +409,12 @@ The mutation that fenced may or may not have landed. Establish which:
   ```
 
   Exit 0 means no differences — the fenced mutation completed and the
-  candidate is live. Exit 2 means differences remain — it did not
+  candidate is live. Exit 1 means differences remain — it did not
   land (or landed partially in a `known_divergence` case); the diff
-  output is exactly what a fresh apply would change. This
+  output is exactly what a fresh apply would change. Exit 2 means the
+  diff itself failed (for example, the daemon was unreachable) and
+  says nothing about the mutation; fix the error and run the diff
+  again. This
   re-plan-and-compare step is the supported recovery for an Apply
   whose response was lost; there is no per-operation status record to
   query for ordinary applies. Do not re-issue the mutation until the
@@ -543,7 +546,7 @@ detached), with a few semantics of its own:
   coordinator, so a long-running owned transaction delays it.
 - **Preflight rejections stay cheap.** A pending commit-confirm, a
   parse or dataset load failure, an outbound prefix-limit preflight
-  rejection, a family combination the route classifier rejects
+  rejection on the generation route, a family combination the route classifier rejects
   (`SIGHUP reload route: rejected` in `rustbgpd --diff`) — all
   reject before ownership does any work: clean no-effect, old config
   keeps running, fix and re-signal. The
@@ -551,9 +554,13 @@ detached), with a few semantics of its own:
   reload can apply at all.
 - **Partial convergence depends on the reload route.** On the
   sequential route, a reload that halts at a step failure produces an
-  authoritative *known-partial* receipt: the runtime snapshot, config
-  bridge/persister, tracing, and gNMI dial-out targets all adopt the
-  same partial authority, the owner settles, and the daemon logs
+  authoritative *known-partial* receipt. The peer manager's runtime
+  snapshot and the gNMI dial-out targets adopt the partial runtime (the
+  steps that applied). The config bridge and persister adopt the full
+  candidate as read from disk, so the next gRPC mutation applies to the
+  file's contents rather than to the partial runtime, and per-peer
+  `log_level` values are reloaded from that candidate too, because they
+  are live fields. Then the owner settles and the daemon logs
   `SIGHUP settled with an authoritative partial runtime receipt`. On
   the generation route, a failure restores the prior generation and
   reports a clean rejection (`reload generation failed; the peer
