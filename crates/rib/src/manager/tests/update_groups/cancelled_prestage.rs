@@ -445,6 +445,157 @@ fn occupied_inventory_cancel_keeps_the_incumbent_wire_exact() {
     );
 }
 
+/// The incumbent's control index equals a fresh build and names exactly the
+/// tagged rows; its counts, advertised routes and wire view omit them.
+fn check_control_view(
+    manager: &mut RibManager,
+    (destination, member): (usize, PeerId),
+    view: &BTreeMap<Prefix, WireRow>,
+    tagged: &BTreeSet<u32>,
+    stage: &str,
+) {
+    let group = &manager.group_ribs[&destination];
+    let index = group.rs_index_rows();
+    assert_eq!(index, group.fresh_rs_index_rows(), "{stage}: stale index");
+    let indexed: BTreeSet<Prefix> = index.iter().map(|((prefix, _), _, _)| *prefix).collect();
+    let expected: BTreeSet<Prefix> = tagged
+        .iter()
+        .map(|&index| Prefix::V4(overlap_prefix(index)))
+        .collect();
+    assert_eq!(indexed, expected, "{stage}: index keys");
+    let eligible = ROWS as usize - tagged.len();
+    assert_eq!(group.advertised_count_for(member), eligible, "{stage}");
+    let (reply, mut count) = oneshot::channel();
+    manager.handle_update(RibUpdate::QueryAdvertisedCount {
+        peer: member,
+        reply,
+    });
+    assert_eq!(count.try_recv().unwrap(), eligible, "{stage}: query count");
+    let advertised: BTreeSet<Prefix> = manager
+        .grouped_advertised_routes(member)
+        .unwrap()
+        .iter()
+        .map(|route| route.prefix)
+        .collect();
+    let wire: BTreeSet<Prefix> = view.keys().copied().collect();
+    assert_eq!(advertised, wire, "{stage}: advertised routes vs wire");
+    assert!(
+        wire.is_disjoint(&expected),
+        "{stage}: tagged row on the wire"
+    );
+    assert_eq!(wire.len(), eligible, "{stage}: wire rows");
+}
+
+/// The same cancel with route-server-control incumbents. The walk records
+/// control verdicts but never owns the incumbents' control index, so canceling
+/// it must leave the index, the filtered wire view and the advertised count
+/// exact across later control-tag changes.
+#[test]
+fn occupied_inventory_cancel_keeps_the_incumbent_control_index() {
+    const RS_ASN: u32 = 64_512;
+    // 0:65000, do not announce to the members' ASN (every fixture member).
+    const DO_NOT_ANNOUNCE: u32 = 65_000;
+    let route = |index: u32, tagged: bool| {
+        let mut route = make_route_with_lp(overlap_prefix(index), OVERLAP_SOURCE, index + 100);
+        if tagged {
+            AttrSet::edit(&mut route.attributes, |attributes| {
+                attributes.push(PathAttribute::Communities(vec![DO_NOT_ANNOUNCE]));
+            });
+        }
+        route
+    };
+    let (mut manager, peers, mut receivers) =
+        direct_clean_transition_fixture(&community_chain(OVERLAP_TAG), 3, 0, None, Some(RS_ASN));
+    manager.outbound_row_credit_override = None;
+    seed_cancelled_walk(&mut manager, &mut receivers);
+    let mut tagged: BTreeSet<u32> = (0..ROWS).step_by(10).collect();
+    churn_fixture_source(
+        &mut manager,
+        tagged.iter().map(|&index| route(index, true)).collect(),
+        vec![],
+    );
+    for receiver in &mut receivers {
+        while receiver.try_recv().map(delivered).is_ok() {}
+    }
+    let (source, destination, policy, mut view) =
+        occupy_destination(&mut manager, &peers, &mut receivers);
+    assert!(manager.group_ribs[&destination].rs_member_installed_for_test(peers[0]));
+
+    check_control_view(
+        &mut manager,
+        (destination, peers[0]),
+        &view,
+        &tagged,
+        "occupied",
+    );
+
+    let (reply, _response) = oneshot::channel();
+    manager.begin_destination_prestage(peers[2], Some(&policy), reply);
+    let mut mid_walk = false;
+    for _ in 0..64 {
+        if manager
+            .prestaged_inventory
+            .as_ref()
+            .is_some_and(|state| !state.announce.is_empty() && state.probe.is_none())
+        {
+            mid_walk = true;
+            break;
+        }
+        manager.advance_destination_prestage();
+    }
+    assert!(
+        mid_walk,
+        "an occupied rs-control destination builds a proof"
+    );
+    assert!(manager.group_ribs[&source].inventory_log.is_some());
+    assert!(manager.group_ribs[&destination].inventory_log.is_some());
+    manager.handle_update(RibUpdate::DiscardPreparedExportPolicyDestination {
+        prepared_batch: None,
+        peer: peers[2],
+        export_policy: Some(policy.clone()),
+    });
+    drain_retirement(&mut manager);
+    assert!(manager.prestaged_inventory.is_none());
+    assert!(receivers[0].try_recv().is_err(), "cancel must not emit");
+    check_control_view(
+        &mut manager,
+        (destination, peers[0]),
+        &view,
+        &tagged,
+        "canceled",
+    );
+
+    // Tag two eligible rows and untag one suppressed row.
+    let mut withdrawals = Vec::new();
+    churn_fixture_source(
+        &mut manager,
+        vec![route(1, true), route(2, true), route(0, false)],
+        vec![],
+    );
+    absorb_wire(&mut receivers[0], &mut view, &mut withdrawals);
+    withdrawals.sort_unstable();
+    assert_eq!(
+        withdrawals,
+        vec![
+            (Prefix::V4(overlap_prefix(1)), 0),
+            (Prefix::V4(overlap_prefix(2)), 0)
+        ]
+    );
+    assert_eq!(
+        view[&Prefix::V4(overlap_prefix(0))],
+        (peer_v4(OVERLAP_SOURCE), 100, vec![OCCUPIED_NEW_TAG])
+    );
+    tagged.extend([1, 2]);
+    tagged.remove(&0);
+    check_control_view(
+        &mut manager,
+        (destination, peers[0]),
+        &view,
+        &tagged,
+        "retagged",
+    );
+}
+
 /// A missing log invalidates the proof, not the clean operation: the clean
 /// path must rebuild under the fence and deliver the current rows instead.
 /// Intact logs must instead reconcile the same changes without a fenced scan.
