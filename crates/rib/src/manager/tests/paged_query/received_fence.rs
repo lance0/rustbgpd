@@ -1012,8 +1012,8 @@ fn release_page(
     response
 }
 
-fn cursor(page: &RoutePage) -> Option<(RouteQueryKey, RoutePageVersion)> {
-    Some((route_query_key(page.routes.last().unwrap()), page.version))
+fn cursor(page: &RoutePage) -> (RouteQueryKey, RoutePageVersion) {
+    (route_query_key(page.routes.last().unwrap()), page.version)
 }
 
 /// A held IPv4 release source and an ordinary source B with rows in both
@@ -1090,7 +1090,7 @@ fn a_release_start_fences_walks_that_show_the_family() {
     assert_eq!(shown.releasing, [false, false]);
     start_release(&mut manager, source);
     assert!(matches!(
-        release_page(&mut manager, b, true, None, cursor(&shown)).try_recv(),
+        release_page(&mut manager, b, true, None, Some(cursor(&shown))).try_recv(),
         Ok(Err(RoutePageError::Invalidated))
     ));
     assert_eq!(
@@ -1105,7 +1105,7 @@ fn a_release_start_fences_walks_that_show_the_family() {
         .unwrap()
         .unwrap();
     assert_eq!(during.releasing, [true, false]);
-    let next = release_page(&mut manager, b, true, None, cursor(&during))
+    let next = release_page(&mut manager, b, true, None, Some(cursor(&during)))
         .try_recv()
         .unwrap()
         .unwrap();
@@ -1132,7 +1132,7 @@ fn a_release_finish_fences_walks_that_show_the_family() {
     assert_eq!(during.releasing, [true, false]);
     finish_release(&mut manager);
     assert!(matches!(
-        release_page(&mut manager, b, true, None, cursor(&during)).try_recv(),
+        release_page(&mut manager, b, true, None, Some(cursor(&during))).try_recv(),
         Ok(Err(RoutePageError::Invalidated))
     ));
     assert_eq!(
@@ -1176,7 +1176,7 @@ async fn a_held_continuation_waits_for_the_release_then_restarts() {
         .unwrap()
         .unwrap();
     start_release(&mut manager, source);
-    let mut held = release_page(&mut manager, b, false, None, cursor(&first));
+    let mut held = release_page(&mut manager, b, false, None, Some(cursor(&first)));
     assert!(matches!(
         held.try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
