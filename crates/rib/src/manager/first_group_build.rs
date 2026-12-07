@@ -586,9 +586,12 @@ impl RibManager {
             .prepared_clean_batch
             .take_if(|owner| *owner == batch)
             .is_some()
-            && let Some(gid) = self.completed_memberless_optional()
         {
-            self.retire_memberless_destination(gid, None);
+            if let Some(gid) = self.completed_memberless_optional() {
+                self.retire_memberless_destination(gid, None);
+            } else {
+                self.retire_borrowed_destination_inventory();
+            }
         }
     }
 
@@ -785,6 +788,33 @@ impl RibManager {
             inventory,
             detached: None,
         }));
+    }
+
+    /// Unlink only the proof and its two live logs. Never claim the incumbent
+    /// table, even if its original group disappeared while Prepare was pending.
+    pub(super) fn retire_borrowed_destination_inventory(&mut self) -> bool {
+        if self
+            .prestaged_inventory
+            .as_ref()
+            .is_none_or(|state| state.memberless)
+        {
+            return false;
+        }
+        if self.first_group_build.is_none() && !self.optional_destination_retirement_active() {
+            self.optional_destination_retirement = Some(Box::new(OptionalDestinationRetirement {
+                inventory: self.take_optional_inventory_retirement(),
+                detached: None,
+            }));
+        } else {
+            // Do not displace another retirement or its builder.
+            self.note_paced_fallback(
+                PacedJob::DestinationPrestage,
+                PacedFallbackCause::SlotBusy,
+                None,
+            );
+            self.retire_prestaged_transition_inventory();
+        }
+        true
     }
 
     pub(super) fn retire_cancelled_optional_destination(

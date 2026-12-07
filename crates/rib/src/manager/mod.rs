@@ -1320,9 +1320,8 @@ pub struct RibManager {
     prepared_destination: Option<usize>,
     /// Identifies a completed preparation still available to an all-deferred clean batch.
     prepared_clean_batch: Option<std::num::NonZeroU64>,
-    /// The clean-transition inventory walked unfenced after the prestage
-    /// that staged `prepared_destination`; consumed (re-checked against
-    /// the churned keys only) by the fenced `BuildInventory`.
+    /// Inventory walked unfenced against a staged or already occupied destination.
+    /// Fenced `BuildInventory` validates both live write logs before using it.
     prestaged_inventory: Option<update_groups::PrestagedTransitionInventory>,
     /// Withdrawn NLRI identities accumulated across the current distribution
     /// window. Retired only after distribution so the exact overlay can

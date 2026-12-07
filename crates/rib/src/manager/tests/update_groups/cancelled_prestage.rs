@@ -1,3 +1,4 @@
+use super::commit_source_retirement::{commit_fenced, drain_retirement};
 use super::*;
 
 const ROWS: u32 = 2_050;
@@ -304,4 +305,227 @@ async fn same_policy_registration_waits_for_a_closed_legacy_preparation_below_th
     let manager = actor.await.unwrap();
     let gid = manager.grouped_member_of(newcomer).unwrap();
     assert_eq!(manager.group_ribs[&gid].table.len(), 4);
+}
+
+const OCCUPIED_NEW_TAG: u32 = 0xFDE8_2102;
+
+/// The wire state the incumbent actually received: every accepted announce,
+/// keyed by prefix, with the attributes that key now carries.
+type WireRow = (PeerId, u32, Vec<u32>);
+
+fn absorb_wire(
+    receiver: &mut mpsc::Receiver<OutboundRouteUpdate>,
+    view: &mut BTreeMap<Prefix, WireRow>,
+    withdrawals: &mut Vec<(Prefix, u32)>,
+) {
+    while let Ok(update) = receiver.try_recv().map(delivered) {
+        for (index, row) in update.announce.iter().enumerate() {
+            if update.announces(index) {
+                view.insert(
+                    row.prefix,
+                    (row.peer, row.local_pref(), row.communities().to_vec()),
+                );
+            }
+        }
+        for &(prefix, path_id) in update.unicast_withdrawals() {
+            view.remove(&prefix);
+            withdrawals.push((prefix, path_id));
+        }
+    }
+}
+
+fn occupied_fixture(
+    members: usize,
+) -> (
+    RibManager,
+    Vec<PeerId>,
+    Vec<mpsc::Receiver<OutboundRouteUpdate>>,
+) {
+    let old = community_chain(OVERLAP_TAG);
+    let (mut manager, peers, mut receivers) =
+        direct_clean_transition_fixture(&old, members, 0, None, None);
+    manager.outbound_row_credit_override = None;
+    seed_cancelled_walk(&mut manager, &mut receivers);
+    (manager, peers, receivers)
+}
+
+/// Two movers (the clean cohort minimum) leave an occupied destination and a
+/// distinct source. Returns `(source, destination, new chain, incumbent wire)`.
+fn occupy_destination(
+    manager: &mut RibManager,
+    peers: &[PeerId],
+    receivers: &mut [mpsc::Receiver<OutboundRouteUpdate>],
+) -> (usize, usize, PolicyChain, BTreeMap<Prefix, WireRow>) {
+    let candidate = community_chain(OCCUPIED_NEW_TAG);
+    commit_fenced(manager, &peers[..2], &candidate);
+    let destination = manager.grouped_member_of(peers[0]).unwrap();
+    let source = manager.grouped_member_of(peers[2]).unwrap();
+    assert_ne!(source, destination);
+    let policy = manager.group_ribs[&destination]
+        .export_chain
+        .clone()
+        .expect("occupied destination chain");
+    let mut view = BTreeMap::new();
+    let mut ignored = Vec::new();
+    absorb_wire(&mut receivers[0], &mut view, &mut ignored);
+    (source, destination, policy, view)
+}
+
+/// A Prepare against an occupied destination builds only an inventory proof.
+/// Canceling mid-walk retires the proof and both live write logs, never the
+/// incumbent table, and the incumbent's wire view stays exact across a
+/// withdraw/reannounce of an existing prefix.
+#[test]
+fn occupied_inventory_cancel_keeps_the_incumbent_wire_exact() {
+    let (mut manager, peers, mut receivers) = occupied_fixture(3);
+    let (source, destination, policy, mut view) =
+        occupy_destination(&mut manager, &peers, &mut receivers);
+    assert_eq!(view.len(), ROWS as usize);
+
+    let (reply, _response) = oneshot::channel();
+    manager.begin_destination_prestage(peers[2], Some(&policy), reply);
+    let mut mid_walk = false;
+    for _ in 0..64 {
+        if manager
+            .prestaged_inventory
+            .as_ref()
+            .is_some_and(|state| !state.announce.is_empty() && state.probe.is_none())
+        {
+            mid_walk = true;
+            break;
+        }
+        manager.advance_destination_prestage();
+    }
+    assert!(
+        mid_walk,
+        "an occupied destination builds an inventory proof"
+    );
+    assert!(manager.group_ribs[&source].inventory_log.is_some());
+    assert!(manager.group_ribs[&destination].inventory_log.is_some());
+    assert_eq!(manager.group_ribs[&destination].table.len(), ROWS as usize);
+    assert!(receivers[0].try_recv().is_err(), "prepare must not emit");
+
+    manager.handle_update(RibUpdate::DiscardPreparedExportPolicyDestination {
+        prepared_batch: None,
+        peer: peers[2],
+        export_policy: Some(policy.clone()),
+    });
+    drain_retirement(&mut manager);
+    assert!(manager.prestaged_inventory.is_none());
+    assert!(manager.group_ribs[&source].inventory_log.is_none());
+    assert!(manager.group_ribs[&destination].inventory_log.is_none());
+    assert!(manager.group_ribs.contains_key(&destination));
+    assert_eq!(manager.group_ribs[&destination].table.len(), ROWS as usize);
+    assert!(manager.group_ribs[&destination].members.contains(&peers[0]));
+    assert!(receivers[0].try_recv().is_err(), "cancel must not emit");
+
+    let marker = overlap_prefix(ROWS - 1);
+    let mut withdrawals = Vec::new();
+    churn_fixture_source(&mut manager, vec![], vec![Prefix::V4(marker)]);
+    absorb_wire(&mut receivers[0], &mut view, &mut withdrawals);
+    assert_eq!(withdrawals, vec![(Prefix::V4(marker), 0)]);
+    assert!(!view.contains_key(&Prefix::V4(marker)));
+
+    churn_fixture_source(
+        &mut manager,
+        vec![make_route_with_lp(marker, OVERLAP_SOURCE, 250)],
+        vec![],
+    );
+    absorb_wire(&mut receivers[0], &mut view, &mut withdrawals);
+    assert_eq!(view.len(), ROWS as usize);
+    assert_eq!(
+        view[&Prefix::V4(marker)],
+        (peer_v4(OVERLAP_SOURCE), 250, vec![OCCUPIED_NEW_TAG])
+    );
+    assert_eq!(
+        view[&Prefix::V4(overlap_prefix(0))],
+        (peer_v4(OVERLAP_SOURCE), 100, vec![OCCUPIED_NEW_TAG])
+    );
+}
+
+/// A missing log invalidates the proof, not the clean operation: the clean
+/// path must rebuild under the fence and deliver the current rows instead.
+#[test]
+fn stale_occupied_inventory_is_not_taken_after_a_log_disappears() {
+    for recreate_destination in [false, true] {
+        let (mut manager, peers, mut receivers) = occupied_fixture(4);
+        let (source, destination, policy, mut view) =
+            occupy_destination(&mut manager, &peers, &mut receivers);
+        let (prepared_source, prepared_destination) =
+            complete_prestage(&mut manager, peers[2], &policy);
+        assert_eq!(
+            (prepared_source, prepared_destination),
+            (source, destination)
+        );
+        assert!(manager.group_ribs[&source].inventory_log.is_some());
+        assert!(manager.group_ribs[&destination].inventory_log.is_some());
+
+        // Change the truth after the proof, so a stale take would announce the
+        // old local preference.
+        let marker = overlap_prefix(ROWS - 1);
+        let mut withdrawals = Vec::new();
+        churn_fixture_source(&mut manager, vec![], vec![Prefix::V4(marker)]);
+        absorb_wire(&mut receivers[0], &mut view, &mut withdrawals);
+        assert_eq!(withdrawals, vec![(Prefix::V4(marker), 0)]);
+        churn_fixture_source(
+            &mut manager,
+            vec![make_route_with_lp(marker, OVERLAP_SOURCE, 250)],
+            vec![],
+        );
+        absorb_wire(&mut receivers[0], &mut view, &mut withdrawals);
+        assert_eq!(
+            view[&Prefix::V4(marker)],
+            (peer_v4(OVERLAP_SOURCE), 250, vec![OCCUPIED_NEW_TAG])
+        );
+
+        if recreate_destination {
+            for peer in &peers[..2] {
+                manager.handle_update(RibUpdate::PeerDown {
+                    peer: *peer,
+                    session_id: 0,
+                });
+            }
+            assert!(!manager.group_ribs.contains_key(&destination));
+        } else {
+            manager.group_ribs.get_mut(&source).unwrap().inventory_log = None;
+        }
+
+        for receiver in &mut receivers[2..] {
+            while receiver.try_recv().map(delivered).is_ok() {}
+        }
+        let incomplete = |manager: &RibManager| {
+            counter_metric_value(
+                &manager.metrics,
+                "bgp_rib_paced_fallback_total",
+                &[
+                    ("job", "policy_inventory"),
+                    ("cause", "inventory_incomplete"),
+                ],
+            )
+        };
+        let before = incomplete(&manager);
+        commit_fenced(&mut manager, &peers[2..], &policy);
+        assert_eq!(incomplete(&manager) - before, 1.0);
+        assert!(manager.prestaged_inventory.is_none());
+        assert!(
+            manager
+                .group_ribs
+                .values()
+                .all(|group| group.inventory_log.is_none())
+        );
+
+        let destination = manager.grouped_member_of(peers[2]).unwrap();
+        assert_eq!(manager.grouped_member_of(peers[3]), Some(destination));
+        assert!(manager.group_ribs[&destination].members.contains(&peers[2]));
+        assert!(manager.group_ribs[&destination].members.contains(&peers[3]));
+        if !recreate_destination {
+            assert_eq!(manager.group_ribs[&destination].members.len(), 4);
+            assert!(receivers[0].try_recv().is_err(), "no incumbent emission");
+        }
+        for receiver in &mut receivers[2..] {
+            let mut moved = BTreeMap::new();
+            absorb_wire(receiver, &mut moved, &mut Vec::new());
+            assert_eq!(moved, view, "recreate={recreate_destination}");
+        }
+    }
 }

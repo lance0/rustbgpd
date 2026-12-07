@@ -1338,9 +1338,7 @@ pub(super) struct DestinationPrestage {
     pub(super) destination: usize,
     /// The current group of the preparing peer: the transition's source.
     source: usize,
-    /// The staging walk is done and the prestaged inventory walk
-    /// ([`RibManager::extend_prestaged_transition_inventory`]) runs.
-    staged: bool,
+    table: PrestageTable,
     pub(super) inventory_complete: bool,
     peer: PeerId,
     prefixes: Vec<Prefix>,
@@ -1349,7 +1347,19 @@ pub(super) struct DestinationPrestage {
     reply: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrestageTable {
+    Building,
+    Built,
+    /// Incumbents own the maintained table. Prepare owns only the inventory and logs.
+    Borrowed,
+}
+
 impl DestinationPrestage {
+    pub(super) fn owned_destination(&self) -> Option<usize> {
+        (self.table != PrestageTable::Borrowed).then_some(self.destination)
+    }
+
     #[cfg(test)]
     pub(super) fn buffered_prefixes(&self) -> usize {
         self.prefixes.len()
@@ -3322,6 +3332,9 @@ impl RibManager {
                         checkpoint();
                     }
                     if pending.replacements.is_empty() {
+                        // Deferred peers may still need a memberless table. None
+                        // can consume a proof borrowed from a live destination.
+                        manager.retire_borrowed_destination_inventory();
                         super::retire_hash_set(&mut seen, &mut || checkpoint());
                         return CleanPolicyTransitionAdvance::Committed(pending);
                     }
@@ -7863,7 +7876,9 @@ impl RibManager {
                     manager.note_paced_fallback(PacedJob::DestinationPrestage, PacedFallbackCause::CleanTransition, prestage.peer);
                 }
                 manager.retire_prestaged_transition_inventory();
-                let _ = manager.discard_uncommitted_policy_transition_group(prestage.destination);
+                if let Some(gid) = prestage.owned_destination() {
+                    let _ = manager.discard_uncommitted_policy_transition_group(gid);
+                }
                 #[cfg(feature = "bench-internals")]
                 prestage.memo.record_replacement_capacities(manager);
                 prestage.retire_with(&mut || checkpoint());
@@ -8569,7 +8584,9 @@ impl RibManager {
                     prestage.peer,
                 );
             }
-            let _ = self.discard_uncommitted_policy_transition_group(prestage.destination);
+            if let Some(gid) = prestage.owned_destination() {
+                let _ = self.discard_uncommitted_policy_transition_group(gid);
+            }
             #[cfg(feature = "bench-internals")]
             prestage.memo.record_replacement_capacities(self);
             prestage.retire_with(&mut || self.replacement_checkpoint(false));
@@ -10208,11 +10225,11 @@ impl RibManager {
             {
                 let _ = manager.discard_uncommitted_policy_transition_group(stale);
             }
+            manager.prepared_clean_batch = None;
             manager.retire_prestaged_transition_inventory();
             if handed_off {
                 // The private builder already reconciled this complete destination.
-                // Match an occupied destination's fast path, retaining the memberless
-                // table for the cohort or an explicit discard.
+                // Retain the memberless table for the cohort or an explicit discard.
                 manager.prepared_clean_batch = preparation;
                 manager.prepared_destination = Some(destination);
                 manager.reclaim_unused_update_group_policies();
@@ -10221,25 +10238,17 @@ impl RibManager {
                 }
                 return None;
             }
-            // A leftover memberless table from an aborted legacy walk may be partial.
-            // An occupied group is already maintained and stays available to its members.
-            let _ = manager.discard_uncommitted_policy_transition_group(destination);
-            if let super::update_groups::PolicyTransitionGroupStart::Maintained =
-                manager.begin_policy_transition_group(destination, peer, export_policy)
-            {
+            let Some(table) =
+                manager.begin_prestage_table(source, destination, peer, export_policy)
+            else {
                 manager.reclaim_unused_update_group_policies();
                 return Some((reply, Ok(())));
-            }
-            manager
-                .group_ribs
-                .get_mut(&destination)
-                .expect("created optional destination")
-                .prepare_optional_retirement();
+            };
             manager.pending_destination_prestage = Some(DestinationPrestage {
                 preparation,
                 destination,
                 source,
-                staged: false,
+                table,
                 inventory_complete: false,
                 peer,
                 prefixes: Vec::new(),
@@ -10255,10 +10264,39 @@ impl RibManager {
         }
     }
 
+    /// A leftover memberless table can be partial. Incumbents, on the other
+    /// hand, own a live table: prepare only the proof if the pair qualifies.
+    fn begin_prestage_table(
+        &mut self,
+        source: usize,
+        destination: usize,
+        peer: PeerId,
+        export_policy: Option<&PolicyChain>,
+    ) -> Option<PrestageTable> {
+        use super::update_groups::PolicyTransitionGroupStart;
+        let _ = self.discard_uncommitted_policy_transition_group(destination);
+        match self.begin_policy_transition_group(destination, peer, export_policy) {
+            PolicyTransitionGroupStart::Maintained => {
+                self.begin_prestaged_transition_inventory(source, destination);
+                self.prestaged_inventory
+                    .as_ref()
+                    .map(|_| PrestageTable::Borrowed)
+            }
+            PolicyTransitionGroupStart::Created => {
+                self.group_ribs
+                    .get_mut(&destination)
+                    .expect("created optional destination")
+                    .prepare_optional_retirement();
+                Some(PrestageTable::Building)
+            }
+        }
+    }
+
     pub(super) fn prestaging_destination(&self, gid: usize) -> bool {
         self.pending_destination_prestage
             .as_ref()
-            .is_some_and(|job| job.destination == gid)
+            .and_then(DestinationPrestage::owned_destination)
+            == Some(gid)
     }
 
     /// Discard a mid-walk destination prestage that a membership event is
@@ -10271,7 +10309,7 @@ impl RibManager {
     pub(super) fn discard_destination_prestage_on_membership(&mut self, gid: usize) {
         let Some(mut prestage) = self
             .pending_destination_prestage
-            .take_if(|prestage| prestage.destination == gid)
+            .take_if(|prestage| prestage.owned_destination() == Some(gid))
         else {
             return;
         };
@@ -10362,7 +10400,7 @@ impl RibManager {
             return;
         }
         if let Some(prestage) = &mut self.pending_destination_prestage
-            && !prestage.staged
+            && prestage.table == PrestageTable::Building
             && self.loc_rib.registration_scan_rewinds()
                 >= super::first_group_build::BEHIND_TURNS_BEFORE_SEAL
         {
@@ -10389,7 +10427,7 @@ impl RibManager {
             let poll_start = std::time::Instant::now();
             loop {
                 checkpoint();
-                if !prestage.staged {
+                if prestage.table == PrestageTable::Building {
                     if !manager.stage_policy_destination_page(
                         prestage.destination,
                         &mut prestage.prefixes,
@@ -10401,7 +10439,7 @@ impl RibManager {
                     }
                     // Staged: release the walk's buffers, then build the
                     // transition inventory in the same unfenced slices.
-                    prestage.staged = true;
+                    prestage.table = PrestageTable::Built;
                     #[cfg(feature = "bench-internals")]
                     prestage.memo.record_replacement_capacities(manager);
                     prestage.retire_with(&mut || checkpoint());
@@ -10421,7 +10459,7 @@ impl RibManager {
                     // committing cohort's adopt-or-discard decision) keys off
                     // this, never a re-derivation from current attributes.
                     manager.prepared_clean_batch = prestage.preparation;
-                    manager.prepared_destination = Some(prestage.destination);
+                    manager.prepared_destination = prestage.owned_destination();
                     manager.replacement_checkpoint(true);
                     return prestage.reply.take();
                 }
@@ -10563,13 +10601,25 @@ impl RibManager {
     /// adopted destination has members and stays.
     pub(super) fn discard_prepared_export_destination(&mut self) {
         let reply = self.with_replacement_readiness(|manager| {
+            if manager.retire_borrowed_destination_inventory()
+                || manager
+                    .pending_destination_prestage
+                    .as_ref()
+                    .is_some_and(|walk| walk.table == PrestageTable::Borrowed)
+            {
+                // No discovery cursor or table belongs to this preparation.
+                return manager
+                    .pending_destination_prestage
+                    .take()
+                    .and_then(|walk| walk.reply);
+            }
             let reply = manager
                 .pending_destination_prestage
                 .take()
                 .and_then(|mut walk| {
                     // An incoming member takes the membership-cancellation path
                     // before it can bind to a partial destination.
-                    let staging = (!walk.staged)
+                    let staging = (walk.table == PrestageTable::Building)
                         .then(|| Box::new(CancelledPrestage::new(walk.prefixes, walk.memo)));
                     manager.loc_rib.stop_policy_discovery(walk.destination);
                     manager.retire_cancelled_optional_destination(walk.destination, staging);
