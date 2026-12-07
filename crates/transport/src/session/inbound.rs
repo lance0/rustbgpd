@@ -1523,7 +1523,8 @@ impl PeerSession {
         self.admit_fleet_head(acquired);
     }
 
-    /// A `PeerUp` waits, as for fleet rows, while the session it replaces
+    /// A `PeerUp` and the registration context staged ahead of it wait, as
+    /// for fleet rows, while the session it replaces
     /// still delivers its held messages from its own hand-off: admitted
     /// first, it would reset that session's state before its end arrived,
     /// clearing routes graceful restart retains, and the end would then be
@@ -1532,7 +1533,9 @@ impl PeerSession {
         &self,
         update: &RibUpdate,
     ) -> Option<rustbgpd_rib::ingest_budget::FleetAcquire> {
-        if !matches!(update, RibUpdate::PeerUp { .. }) {
+        // The registration context staged ahead of the `PeerUp` waits with
+        // it, so an abort while waiting discards the whole registration.
+        if !matches!(update, RibUpdate::PeerUp { .. }) && !is_registration_context(update) {
             return None;
         }
         let tail = self.established.registration().pending_tail()?;
@@ -1673,11 +1676,7 @@ impl PeerSession {
         let mut armed = self.fleet_acquire.take();
         // Published before the task ends, so the manager's replacement,
         // started after the join, inherits it.
-        let tail = if backlog.is_empty() {
-            None
-        } else {
-            self.established.registration().hold_tail()
-        };
+        let tail = (!backlog.is_empty()).then(|| self.established.registration().hold_tail());
         tokio::spawn(async move {
             for (update, _) in backlog {
                 let mut update = late_session_end(update);
@@ -1699,7 +1698,9 @@ impl PeerSession {
                 }
             }
             // A successor need not wait for the rollback read.
-            drop(tail);
+            if let Some(tail) = tail {
+                tail.release().await;
+            }
             if let Some(read) = rollback_read {
                 read.finish(&mut reserve).await;
             }
@@ -4644,6 +4645,23 @@ fn late_session_end(update: RibUpdate) -> RibUpdate {
             RibUpdate::LateSessionEnd(Box::new(update))
         }
         update => update,
+    }
+}
+
+/// A session's late delivery as successors see it: `held` until its last
+/// message is sent, and until the inherited gate `behind` it opens.
+pub(crate) struct HeldTail {
+    pub(crate) held: Option<tokio::sync::OwnedSemaphorePermit>,
+    pub(crate) behind: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+impl HeldTail {
+    /// Open the gate once every delivery it covers has ended.
+    async fn release(self) {
+        if let Some(behind) = self.behind {
+            let _ = behind.acquire().await;
+        }
+        drop(self.held);
     }
 }
 

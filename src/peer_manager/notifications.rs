@@ -73,6 +73,9 @@ struct DynamicRetirement {
     managed: ManagedPeerState,
     end_retention: rustbgpd_transport::SessionEndRetention,
     primary_id: u64,
+    /// The primary's RIB registration, final once its task is joined. A
+    /// retained neighbor's reconnect inherits it.
+    registration: rustbgpd_transport::handle::RibRegistrationState,
 }
 
 struct SettledNotificationRetirement {
@@ -1562,6 +1565,7 @@ impl PeerManager {
         let managed = self.peers.remove(peer)?;
         let (primary, primary_id, mut managed) = managed.into_parts();
         let end_retention = primary.session_end_retention();
+        let registration = primary.rib_registration_state();
         let mut sessions = Vec::new();
         if let Some(pending) = managed.pending_inbound.take() {
             sessions.push((
@@ -1583,6 +1587,7 @@ impl PeerManager {
                 managed,
                 end_retention,
                 primary_id,
+                registration,
             })),
         })
     }
@@ -1597,7 +1602,8 @@ impl PeerManager {
         let DynamicRetirement {
             mut managed,
             end_retention,
-            primary_id: _,
+            primary_id,
+            registration,
         } = retirement;
         let peer_addr = peer_key.address;
         if barrier_failed {
@@ -1647,7 +1653,13 @@ impl PeerManager {
         } else if self.resume_retained_dynamic(peer_key, end_retention) {
             // A reconnect that never reached Established: the
             // retention it waited on stands, unchanged.
-        } else if self.retain_dynamic_identity(peer_key, &managed, superseded, end_retention) {
+        } else if self.retain_dynamic_identity(
+            peer_key,
+            &managed,
+            superseded,
+            end_retention,
+            (registration, primary_id),
+        ) {
             // Graceful restart may still hold routes on either
             // side: the RIB's for the peer, or the peer's of
             // ours. Its identity stays until both lapse, so a

@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use rustbgpd_api::peer_types::PeerKey;
 use rustbgpd_rib::{PeerId, PeerRetention, RibUpdate};
+use rustbgpd_transport::handle::RibRegistrationState;
 use rustbgpd_transport::{NeighborCounters, RibPeerSlot, SessionEndRetention};
 use tokio::time::Instant;
 use tracing::{info, warn};
@@ -41,6 +42,11 @@ pub(super) struct RetainedDynamicPeer {
     /// The last session of the neighbor that registered with the RIB, which
     /// its reconnect names as superseded when it registers in turn.
     pub(super) last_session: Option<u64>,
+    /// The retired primary's RIB registration and session id. The reconnect
+    /// inherits it, so its `PeerUp` also waits for anything that session
+    /// still delivers to the RIB after its task ended, such as its
+    /// graceful-restart end.
+    pub(super) retired: (RibRegistrationState, u64),
     /// The neighbor's counter block. A reconnect counts in a fresh block,
     /// which continues this one only once it proves the same neighbor.
     pub(super) counters: NeighborCounters,
@@ -128,6 +134,7 @@ impl PeerManager {
         managed: &ManagedPeerState,
         last_session: Option<u64>,
         end: SessionEndRetention,
+        retired: (RibRegistrationState, u64),
     ) -> bool {
         let Some(accepted) = managed.accepted_dynamic_range.clone() else {
             return false;
@@ -150,6 +157,7 @@ impl PeerManager {
         let mut retained = RetainedDynamicPeer {
             slot: managed.transport_config.rib_peer.clone(),
             last_session,
+            retired,
             counters: managed.transport_config.neighbor_counters.clone(),
             accepted,
             remote_asn: managed.remote_asn,

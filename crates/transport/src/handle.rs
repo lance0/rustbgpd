@@ -1582,13 +1582,16 @@ impl RibRegistrationState {
             .filter(|gate| gate.available_permits() == 0)
     }
 
-    /// Publish this session's own late delivery; the returned permit is
-    /// held until its last session message is sent.
-    pub(crate) fn hold_tail(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    /// Publish this session's own late delivery. The returned permit is
+    /// held until its last session message is sent and, when it replaces
+    /// an inherited gate still held, until that gate's delivery ends too:
+    /// the gates chain, so a successor follows every pending tail.
+    pub(crate) fn hold_tail(&self) -> crate::session::inbound::HeldTail {
         let gate = Arc::new(tokio::sync::Semaphore::new(1));
         let held = Arc::clone(&gate).try_acquire_owned().ok();
+        let behind = self.pending_tail();
         *self.tail() = Some(gate);
-        held
+        crate::session::inbound::HeldTail { held, behind }
     }
 
     fn rollback(&self) -> std::sync::MutexGuard<'_, crate::import_rollback::RollbackEpoch> {
