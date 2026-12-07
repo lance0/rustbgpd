@@ -449,3 +449,36 @@ async fn neighbor_rows_report_the_owner_of_an_administrative_hold() {
     mgr.enable_peer(key(latched)).await.unwrap();
     assert_eq!(reason(&mgr, latched).await, (true, None, String::new()));
 }
+
+/// An enable refused after earlier steps of a hot update may have applied is
+/// not a no-effect refusal: clearing `admin_down` on a retained dynamic peer
+/// no range admits any more reports `Internal`, never `Precondition`, so no
+/// caller classifies the update as rejected without effect.
+#[tokio::test]
+async fn hot_update_enable_refusal_is_not_a_no_effect_precondition() {
+    let mut mgr = dynamic_test_manager();
+    let addr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+    let (handle, _starts, _stops) = recording_admin_handle();
+    insert_test_dynamic_managed_peer(
+        &mut mgr,
+        addr,
+        7,
+        handle,
+        false,
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 0)),
+        24,
+        "retired-range",
+    );
+    mgr.peers.get_mut(&key(addr)).unwrap().admin_down = Some("maintenance".to_string());
+    let mut config = forward_config(&mgr, addr);
+    config.admin_down = None;
+
+    let error = mgr
+        .hot_update_peer_in_place(config, rustbgpd_transport::ImportPolicyInstall::Change)
+        .await
+        .expect_err("no configured range admits the peer");
+    let rustbgpd_api::peer_types::PeerLifecycleError::Internal(message) = error else {
+        panic!("a late enable refusal must not read as no effect: {error:?}");
+    };
+    assert!(message.contains("dynamic-neighbor range"), "{message}");
+}

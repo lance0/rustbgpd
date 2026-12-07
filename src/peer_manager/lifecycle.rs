@@ -564,6 +564,26 @@ impl PeerManager {
         }
     }
 
+    /// Put back `peer`'s latch as captured before a hot update that a
+    /// successful restore has just undone. Re-applying the prior duration
+    /// alone cannot: a removed duration left no countdown to reschedule, and
+    /// a kept one would restart at now + prior instead of the original
+    /// deadline. The update and its restore run in one actor operation, so
+    /// no restart wake can have consumed the captured countdown in between.
+    /// A latch the update cleared (an enable) is not resurrected.
+    pub(super) fn restore_max_prefix_latch(
+        &mut self,
+        peer: &PeerKey,
+        captured: Option<super::MaxPrefixLatch>,
+    ) {
+        if let Some(captured) = captured
+            && let Some(latch) = self.max_prefix_latches.get_mut(peer)
+        {
+            *latch = captured;
+            self.recompute_next_max_prefix_restart_deadline();
+        }
+    }
+
     pub(super) fn remove_max_prefix_latch(&mut self, peer: &PeerKey) {
         if self.max_prefix_latches.remove(peer).is_some() {
             self.publish_max_prefix_latched_metric(peer, false);

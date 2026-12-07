@@ -1276,6 +1276,75 @@ async fn peer_group_hot_apply_failed_restore_stays_ambiguous() {
     };
     assert!(message.contains("rollback failed for 1 of 1"), "{message}");
     assert!(message.contains("10.0.0.2"), "{message}");
+    assert!(
+        mgr.current_config.peer_groups["edge"]
+            .max_prefixes
+            .is_none(),
+        "an ambiguous hot apply must leave the group definition unchanged"
+    );
+}
+
+/// A restore puts back an earlier member's max-prefix countdown exactly.
+///
+/// Load-bearing: re-applying the prior restart duration alone cannot. The
+/// forward apply removed the duration and cancelled the countdown, which a
+/// reschedule never re-arms, so the member stayed latched with no automatic
+/// restart while the edit reported full compensation.
+#[tokio::test]
+async fn peer_group_hot_compensation_restores_an_armed_max_prefix_countdown() {
+    let config = load_test_config(&EDGE_GROUP_TOML.replace(
+        "hold_time = 90\n",
+        "hold_time = 90\nmax_prefixes = 100\nmax_prefix_restart_seconds = 30\n",
+    ));
+    let mut mgr = peer_group_reshape_manager(config.clone());
+    for resolved in config.resolved_neighbors().unwrap() {
+        mgr.add_peer(
+            PeerManager::peer_manager_config_from_resolved(resolved, false),
+            false,
+        )
+        .await
+        .unwrap();
+    }
+    let latched = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let refusing = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
+    assert!(mgr.install_max_prefix_latch(key(latched), 1, "max-prefix".to_string(), Some(30)));
+    let before = mgr.max_prefix_latches[&key(latched)].clone();
+    assert!(before.deadline.is_some());
+    mgr.inject_hot_update_refusals.insert(key(refusing));
+
+    let mut definition = edge_group_definition(Some(90));
+    definition.max_prefixes = Some(100);
+    let outcome = mgr
+        .apply_peer_group_change_owned(
+            rustbgpd_api::peer_types::ConfigEvent::SetPeerGroup {
+                name: "edge".to_string(),
+                definition,
+                ack: None,
+            },
+            keys([latched, refusing]),
+        )
+        .await;
+
+    let OwnedCatalogMutationOutcome::FullyCompensated(CatalogMutationError::FailedPrecondition(
+        message,
+    )) = outcome
+    else {
+        panic!("a restored later-member refusal must be fully compensated: {outcome:?}");
+    };
+    let after = &mgr.max_prefix_latches[&key(latched)];
+    assert_eq!(after.deadline, before.deadline, "{message}");
+    assert_eq!(after.generation, before.generation, "{message}");
+    assert_eq!(mgr.next_max_prefix_restart_deadline, before.deadline);
+    assert_eq!(
+        mgr.peers[&key(latched)].max_prefix_restart_seconds,
+        Some(30)
+    );
+    assert_eq!(
+        mgr.current_config.peer_groups["edge"]
+            .max_prefix_restart_seconds
+            .map(std::num::NonZero::get),
+        Some(30)
+    );
 }
 
 /// Dynamic inheritors are part of the hot cohort: ADR-0081 decision 4
@@ -1667,8 +1736,8 @@ async fn peer_group_hot_import_edit_leaves_a_member_without_route_refresh_untouc
     let mut definition = edge_group_definition(Some(90));
     definition.max_prefixes = Some(5_000);
     definition.import_policy_chain = vec!["deny-import".to_string()];
-    let error = mgr
-        .apply_peer_group_change(
+    let outcome = mgr
+        .apply_peer_group_change_owned(
             rustbgpd_api::peer_types::ConfigEvent::SetPeerGroup {
                 name: "edge".to_string(),
                 definition,
@@ -1676,10 +1745,13 @@ async fn peer_group_hot_import_edit_leaves_a_member_without_route_refresh_untouc
             },
             keys([capable, incapable]),
         )
-        .await
-        .expect_err("the incapable member refuses the import change");
-
-    let message = error.to_string();
+        .await;
+    let OwnedCatalogMutationOutcome::FullyCompensated(CatalogMutationError::FailedPrecondition(
+        message,
+    )) = outcome
+    else {
+        panic!("the incapable member's refusal must be fully compensated: {outcome:?}");
+    };
     assert_eq!(
         logs[1].lock().unwrap().len(),
         0,
@@ -1748,8 +1820,8 @@ async fn peer_group_hot_compensation_restores_a_member_that_lost_route_refresh()
     let mut definition = edge_group_definition(Some(90));
     definition.max_prefixes = Some(5_000);
     definition.import_policy_chain = vec!["deny-import".to_string()];
-    let error = mgr
-        .apply_peer_group_change(
+    let outcome = mgr
+        .apply_peer_group_change_owned(
             rustbgpd_api::peer_types::ConfigEvent::SetPeerGroup {
                 name: "edge".to_string(),
                 definition,
@@ -1757,8 +1829,15 @@ async fn peer_group_hot_compensation_restores_a_member_that_lost_route_refresh()
             },
             keys([earlier, failing]),
         )
-        .await
-        .expect_err("the later member refuses the import change");
+        .await;
+    // The later member's session refused the change, so with the earlier
+    // member restored the edit is fully compensated, not ambiguous.
+    let OwnedCatalogMutationOutcome::FullyCompensated(CatalogMutationError::FailedPrecondition(
+        error,
+    )) = outcome
+    else {
+        panic!("the later member's refusal must be fully compensated: {outcome:?}");
+    };
     session_drained(&mgr, earlier).await;
 
     let earlier_installs = logs[0].0.lock().unwrap().clone();
@@ -1775,10 +1854,7 @@ async fn peer_group_hot_compensation_restores_a_member_that_lost_route_refresh()
         vec![earlier_installs.len()],
         "{error}"
     );
-    assert!(
-        error.to_string().contains("prior peers restored"),
-        "{error}"
-    );
+    assert!(error.contains("prior peers restored"), "{error}");
     assert_eq!(mgr.peers[&key(earlier)].import_policy, None);
     assert!(!mgr.peers[&key(earlier)].pending_refresh, "{error}");
     assert_eq!(logs[1].0.lock().unwrap().len(), 0);

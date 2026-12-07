@@ -8,3 +8,8 @@
   [fully-compensated marker](../docs/reference/api.md#error-taxonomy). Only a
   failed restore, or a member failure that may have partly applied, still
   fences.
+- A rolled-back in-place `SetPeerGroup` edit or reload now puts back a restored
+  member's max-prefix restart countdown with its original deadline. Before, a
+  rolled-back edit that removed `max_prefix_restart_seconds` left a latched
+  member with no automatic restart, and one that changed the duration
+  restarted the countdown from the rollback.

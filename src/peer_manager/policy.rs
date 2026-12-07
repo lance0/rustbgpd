@@ -7834,28 +7834,30 @@ impl PeerManager {
             Err(error) => return OwnedCatalogMutationOutcome::RejectedNoEffect(error),
         };
         let members = cohort.len();
-        let mut applied: Vec<PeerManagerNeighborConfig> = Vec::new();
+        let mut applied = Vec::new();
         for (next, prior) in cohort {
             let peer = PeerKey::new(next.address, next.interface.clone());
+            let latch = self.max_prefix_latches.get(&peer).cloned();
             let Err(error) = self
                 .hot_update_peer_in_place(next, rustbgpd_transport::ImportPolicyInstall::Change)
                 .await
             else {
-                applied.push(prior);
+                applied.push((prior, latch));
                 continue;
             };
             let total = applied.len();
             let mut failures = Vec::new();
-            for prior in applied.into_iter().rev() {
+            for (prior, latch) in applied.into_iter().rev() {
                 let restored = PeerKey::new(prior.address, prior.interface.clone());
-                if let Err(restore_error) = self
+                match self
                     .hot_update_peer_in_place(
                         prior,
                         rustbgpd_transport::ImportPolicyInstall::Restore,
                     )
                     .await
                 {
-                    failures.push(format!("{restored}: {restore_error}"));
+                    Ok(()) => self.restore_max_prefix_latch(&restored, latch),
+                    Err(restore_error) => failures.push(format!("{restored}: {restore_error}")),
                 }
             }
             if !failures.is_empty() {
