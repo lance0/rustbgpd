@@ -1746,6 +1746,39 @@ async fn ebgp_extended_nexthop_without_ipv6_next_hop_sends_ipv4_body() {
     }
 }
 
+/// With `local_ipv6_nexthop` set, an eBGP Extended Next Hop session sends
+/// IPv4 routes in `MP_REACH_NLRI` with that IPv6 next hop, not in the body.
+#[tokio::test]
+async fn ebgp_extended_nexthop_prefers_configured_ipv6_next_hop() {
+    let msg = send_unicast_update(
+        true,
+        false,
+        false,
+        vec![make_route(100)],
+        vec![None],
+        vec![],
+    )
+    .await;
+    assert!(msg.nlri.is_empty(), "IPv4 NLRI must stay in MP_REACH_NLRI");
+    let parsed = msg.parse(true, false, &[]).unwrap();
+    assert!(
+        !parsed
+            .attributes
+            .iter()
+            .any(|attr| matches!(attr, PathAttribute::NextHop(_)))
+    );
+    let mp = parsed
+        .attributes
+        .iter()
+        .find_map(|attr| match attr {
+            PathAttribute::MpReachNlri(mp) => Some(mp),
+            _ => None,
+        })
+        .expect("MP_REACH_NLRI");
+    assert_eq!((mp.afi, mp.safi), (Afi::Ipv4, Safi::Unicast));
+    assert_eq!(mp.next_hop, IpAddr::V6("2001:db8::1".parse().unwrap()));
+}
+
 #[tokio::test]
 async fn scoped_extended_nexthop_ipv4_withdrawal_stays_mp_unreach() {
     // Unnumbered receivers ignore IPv4 body NLRI, so the MP form stays.
@@ -2598,6 +2631,27 @@ async fn ipv6_unlock_keeps_refresh_for_sendable_scoped_ipv4_extended_next_hop() 
 
     // IPv4's existing MP_REACH next hop also changes to the configured
     // global IPv6 address, so the manager must still force a refresh.
+    assert!(
+        !hot_apply_local_ipv6_nexthop(&mut session, Some("2001:db8::1".parse().unwrap())).await
+    );
+    assert_eq!(
+        drain_family_sendable(&mut rib_rx),
+        vec![((Afi::Ipv6, Safi::Unicast), None)]
+    );
+}
+
+/// A non-scoped eBGP session sends IPv4 Extended Next Hop routes in the body
+/// with the local IPv4 next hop until an IPv6 next hop exists; the reload
+/// that adds one moves them to `MP_REACH_NLRI`, so it must force a refresh.
+#[tokio::test]
+async fn ipv6_unlock_keeps_refresh_for_sendable_ipv4_extended_next_hop() {
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    let mut neg = negotiated_session(65002, true);
+    neg.negotiated_families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+    let families = establish_with(&mut session, &mut rib_rx, neg).await;
+    assert!(families.contains(&(Afi::Ipv4, Safi::Unicast)));
+    assert!(!families.contains(&(Afi::Ipv6, Safi::Unicast)));
+
     assert!(
         !hot_apply_local_ipv6_nexthop(&mut session, Some("2001:db8::1".parse().unwrap())).await
     );
