@@ -283,6 +283,10 @@ async fn rtc_deferral_outlasting_the_hold_cap(release: RtcRelease) {
         "the cap sent a VPN End-of-RIB to a peer whose RT-Constrain End-of-RIB \
          already arrived, before RT-Constrain selection released"
     );
+    // `OTHER`'s hold expired at the cap; `HELPER`'s completed hold left the
+    // cap index when its End-of-RIB arrived, so no expired cap stays behind
+    // to re-arm the hold timer on every turn.
+    assert_eq!(manager.eor.next_rt_membership_cap(), None);
 
     match release {
         RtcRelease::OtherEor => eor(&mut manager, OTHER, OTHER_SESSION, RTC),
@@ -295,6 +299,13 @@ async fn rtc_deferral_outlasting_the_hold_cap(release: RtcRelease) {
     manager.distribute_resync_request();
     assert_eq!(vpn_output(&mut helper_rx), (vec![key], 1));
     assert!(!manager.eor.rt_membership_held(peer_v4(HELPER)));
+    manager.expire_eor_holds(tokio::time::Instant::now());
+    manager.distribute_resync_request();
+    assert_eq!(
+        vpn_output(&mut helper_rx),
+        (vec![], 0),
+        "the released hold sends no second End-of-RIB"
+    );
 }
 
 #[tokio::test(start_paused = true)]
