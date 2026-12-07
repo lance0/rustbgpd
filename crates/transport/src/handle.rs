@@ -1582,6 +1582,17 @@ impl RibRegistrationState {
             .filter(|gate| gate.available_permits() == 0)
     }
 
+    /// Wait until the session end this registration covers has queued for
+    /// the RIB everything its hand-off still delivers, such as a restart end
+    /// held for fleet rows. A message sent to the RIB afterwards is handled
+    /// after them. Returns at once when nothing is pending.
+    #[doc(hidden)]
+    pub async fn delivered(&self) {
+        if let Some(gate) = self.pending_tail() {
+            let _ = gate.acquire().await;
+        }
+    }
+
     /// Publish this session's own late delivery. The returned permit is
     /// held until its last session message is sent and, when it replaces
     /// an inherited gate still held, until that gate's delivery ends too:

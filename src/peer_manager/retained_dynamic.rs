@@ -9,9 +9,10 @@
 //! kept only for the window in which it may hold our routes gives way to a
 //! new address at the limit; one whose routes the RIB retains never does.
 //! Checks never wait in the actor: due members whose routes the RIB may
-//! retain share one batched query on the RIB's primary lane, which is
-//! ordered behind the ended sessions' teardown, and its answer is handled
-//! as its own run-loop event.
+//! retain share one batched query on the RIB's primary lane. It is sent
+//! once the ended sessions have queued their teardown there, including what
+//! a hand-off delivers after the session's task ended, and its answer is
+//! handled as its own run-loop event.
 
 use std::time::Duration;
 
@@ -529,6 +530,10 @@ impl PeerManager {
             .iter()
             .map(|peer| self.retained_dynamic[peer].slot.current(peer.address))
             .collect();
+        let retired: Vec<RibRegistrationState> = ask
+            .iter()
+            .map(|peer| self.retained_dynamic[peer].retired.0.clone())
+            .collect();
         let ask = ask
             .into_iter()
             .map(|peer| {
@@ -544,6 +549,11 @@ impl PeerManager {
                 reply,
             };
             tokio::time::timeout(RETENTION_QUERY_TIMEOUT, async move {
+                // Asked ahead of a restart end still held, the RIB would
+                // report nothing retained.
+                for registration in &retired {
+                    registration.delivered().await;
+                }
                 rib_tx.send(request).await.ok()?;
                 response.await.ok()
             })
