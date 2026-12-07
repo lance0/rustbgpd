@@ -117,9 +117,12 @@ boundaries; each finding carries its error message.
     token, so `64496 .. 64511` is a parse error.
   - Strings (AS-path regexes, peer-group names): `"..."` with `\"`
     and `\\` escapes.
-- **Statement separators**: `;` between statements is conventional
-  but optional (the grammar is unambiguous without it); the idiomatic
-  style semicolon-terminates everything except a final verdict.
+- **Statement separators**: `;` may follow a `let` binding, an `apply`
+  call, a `default-action` or an action, and is optional there (the
+  grammar is unambiguous without it). An `if` or `for` block takes no
+  `;`, so `if ... { reject };` is a parse error. The idiomatic style
+  semicolon-terminates every statement that accepts one except a final
+  verdict.
 
 ## Types
 
@@ -1895,8 +1898,9 @@ Computed prepend operands resolve
 during evaluation, so the assertion states the **resolved** ASN:
 `peer { asn 65010 }` + `prepend as peer 3` asserts as
 `with prepend as 65010 3`. `peer { local-as N }` supplies the value
-`prepend as self` resolves to (omitted ⇒ it fails closed and the
-expectation is a `reject`).
+`prepend as self` resolves to (omitted ⇒ the action fails closed with an
+`absent-prepend-operand` evaluation error, which a test pins with
+`expect ... == error absent-prepend-operand`).
 
 **Errors are not verdicts.** An evaluation error (an action that needs
 a value it cannot compute, or budget exhaustion — the ADR-0103 Decision 4

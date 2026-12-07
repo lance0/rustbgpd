@@ -50,7 +50,8 @@ log_format = "json"
 #   rbgp rib fib
 #   rbgp -j rib fib
 
-# RPKI validation — don't announce prefixes we can't prove we hold
+# RPKI validation: marks each route's origin validation state (route.rpki).
+# It rejects nothing by itself; enforce it with an import or export policy.
 [rpki]
 [[rpki.cache_servers]]
 address = "127.0.0.1:3323"
