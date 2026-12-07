@@ -9,7 +9,7 @@ use std::time::Instant;
 use rustbgpd_api::peer_types::{
     CatalogMutationError, ConfigEvent, DynamicRangeTarget, HonorKnobPartial,
     ImportValidationDependency, OwnedCatalogMutationOutcome, PeerGroupDefinition, PeerKey,
-    PeerManagerNeighborConfig, PolicySnapshotApplyError, ResolvedPeerPolicy,
+    PeerLifecycleError, PeerManagerNeighborConfig, PolicySnapshotApplyError, ResolvedPeerPolicy,
     RestoredPolicySnapshot,
 };
 use rustbgpd_api::runtime_config_settlement::RuntimeConfigPolicyFailureCode;
@@ -7646,15 +7646,9 @@ impl PeerManager {
                 Ok(priors) => priors,
                 Err(failure) => return failure.into_owned_outcome(),
             };
-            // The hot cohort's own restore is best-effort, so its failure is
-            // ambiguous.
-            let outcome = match self
+            let outcome = self
                 .apply_peer_group_hot_change(event, next_config, &name, affected_peers)
-                .await
-            {
-                Ok(()) => OwnedCatalogMutationOutcome::Success,
-                Err(error) => OwnedCatalogMutationOutcome::CompensationAmbiguous(error),
-            };
+                .await;
             return self
                 .settle_interface_only_policies(policy_priors, outcome)
                 .await;
@@ -7816,7 +7810,10 @@ impl PeerManager {
     /// with zero peers touched. Phase 2 applies the cohort one member at a
     /// time; a mid-cohort failure replays the captured priors in reverse
     /// order (best-effort, so one stuck member cannot strand the rest) and
-    /// surfaces a compound error naming the members left advanced.
+    /// surfaces a compound error naming the members left advanced. A
+    /// member's refused policy step had no effect, so with every prior
+    /// restored the edit is rejected without effect (first member) or fully
+    /// compensated (later member); any other outcome is ambiguous.
     /// `current_config` — and with it the stored group definition —
     /// advances only after the whole cohort succeeded.
     ///
@@ -7831,8 +7828,11 @@ impl PeerManager {
         next_config: Config,
         group: &str,
         affected_peers: Vec<PeerKey>,
-    ) -> Result<(), CatalogMutationError> {
-        let cohort = self.peer_group_hot_cohort(&next_config, group, &affected_peers)?;
+    ) -> OwnedCatalogMutationOutcome {
+        let cohort = match self.peer_group_hot_cohort(&next_config, group, &affected_peers) {
+            Ok(cohort) => cohort,
+            Err(error) => return OwnedCatalogMutationOutcome::RejectedNoEffect(error),
+        };
         let members = cohort.len();
         let mut applied: Vec<PeerManagerNeighborConfig> = Vec::new();
         for (next, prior) in cohort {
@@ -7858,21 +7858,38 @@ impl PeerManager {
                     failures.push(format!("{restored}: {restore_error}"));
                 }
             }
-            return Err(CatalogMutationError::internal(if failures.is_empty() {
-                format!(
-                    "failed to hot-apply the peer-group change to {peer}: {error}; \
-                     prior peers restored"
-                )
-            } else {
-                format!(
-                    "failed to hot-apply the peer-group change to {peer}: {error}; \
-                     peer-group hot-apply rollback failed for {} of {total} prior peers \
-                     (unnamed priors were restored; each named member's state is described \
-                     by its error): {}",
-                    failures.len(),
-                    failures.join("; ")
-                )
-            }));
+            if !failures.is_empty() {
+                return OwnedCatalogMutationOutcome::CompensationAmbiguous(
+                    CatalogMutationError::internal(format!(
+                        "failed to hot-apply the peer-group change to {peer}: {error}; \
+                         peer-group hot-apply rollback failed for {} of {total} prior peers \
+                         (unnamed priors were restored; each named member's state is described \
+                         by its error): {}",
+                        failures.len(),
+                        failures.join("; ")
+                    )),
+                );
+            }
+            let refused = format!("failed to hot-apply the peer-group change to {peer}: {error}");
+            let message = format!("{refused}; prior peers restored");
+            // As in the single-peer wrapper, only a refused policy step is
+            // proven to have left the failing member untouched; any other
+            // error may have applied part of its update.
+            return match error {
+                PeerLifecycleError::Precondition(_) if total == 0 => {
+                    OwnedCatalogMutationOutcome::RejectedNoEffect(
+                        CatalogMutationError::failed_precondition(refused),
+                    )
+                }
+                PeerLifecycleError::Precondition(_) => {
+                    OwnedCatalogMutationOutcome::FullyCompensated(
+                        CatalogMutationError::failed_precondition(message),
+                    )
+                }
+                _ => OwnedCatalogMutationOutcome::CompensationAmbiguous(
+                    CatalogMutationError::internal(message),
+                ),
+            };
         }
 
         self.replace_current_config(next_config);
@@ -7883,7 +7900,7 @@ impl PeerManager {
             group,
             members, "hot-applied peer-group change in place (no session reshape)"
         );
-        Ok(())
+        OwnedCatalogMutationOutcome::Success
     }
 
     /// Phase 1 of [`Self::apply_peer_group_hot_change`]: every inheriting

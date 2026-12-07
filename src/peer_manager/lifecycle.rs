@@ -1827,6 +1827,12 @@ impl PeerManager {
     ) -> Result<(), PeerLifecycleError> {
         let peer = PeerKey::new(config.address, config.interface.clone());
         #[cfg(test)]
+        if self.inject_hot_update_refusals.remove(&peer) {
+            return Err(PeerLifecycleError::Precondition(format!(
+                "injected hot update refusal for {peer}"
+            )));
+        }
+        #[cfg(test)]
         if let Some(remaining) = self.inject_hot_update_failures.get_mut(&peer) {
             if *remaining == 0 {
                 return Err(PeerLifecycleError::Internal(format!(
@@ -2019,7 +2025,19 @@ impl PeerManager {
                 self.disable_peer(peer.clone(), admin_down_shutdown_communication(&config))
                     .await?;
             }
-            Some(true) if !enabled => self.enable_peer(peer.clone()).await?,
+            // Earlier steps may already have taken effect, so an enable
+            // refusal here is not a no-effect `Precondition`: that class is
+            // reserved for the refused policy step above.
+            Some(true) if !enabled => {
+                self.enable_peer(peer.clone())
+                    .await
+                    .map_err(|error| match error {
+                        PeerLifecycleError::Precondition(message) => {
+                            PeerLifecycleError::Internal(message)
+                        }
+                        error => error,
+                    })?;
+            }
             _ => {}
         }
 

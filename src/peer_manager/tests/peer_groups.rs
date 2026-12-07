@@ -1,4 +1,5 @@
 use super::*;
+use rustbgpd_api::peer_types::OwnedCatalogMutationOutcome;
 
 pub(super) fn edge_group_definition(
     hold_time: Option<u16>,
@@ -1005,18 +1006,23 @@ pub(super) fn edge_group_max_prefixes_event(
     }
 }
 
-async fn edge_group_manager_with_members() -> PeerManager {
-    let config = load_test_config(EDGE_GROUP_TOML);
-    let mut mgr = peer_group_reshape_manager(config.clone());
-    for resolved in config.resolved_neighbors().unwrap() {
-        mgr.add_peer(
-            PeerManager::peer_manager_config_from_resolved(resolved, false),
-            false,
-        )
-        .await
-        .unwrap();
-    }
-    mgr
+/// Boxed: the manager it holds across awaits is past clippy's future-size
+/// ceiling.
+fn edge_group_manager_with_members()
+-> std::pin::Pin<Box<impl std::future::Future<Output = PeerManager>>> {
+    Box::pin(async {
+        let config = load_test_config(EDGE_GROUP_TOML);
+        let mut mgr = peer_group_reshape_manager(config.clone());
+        for resolved in config.resolved_neighbors().unwrap() {
+            mgr.add_peer(
+                PeerManager::peer_manager_config_from_resolved(resolved, false),
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        mgr
+    })
 }
 
 /// Load-bearing: a peer-group edit whose every changed field is
@@ -1169,6 +1175,107 @@ async fn peer_group_hot_apply_mid_cohort_failure_restores_prior_members() {
             .is_none(),
         "a failed hot apply must leave the group definition unchanged"
     );
+}
+
+/// Every edge member is back on (or never left) its prior value and kept its
+/// session, and the stored group definition did not advance.
+fn assert_edge_members_unchanged(mgr: &PeerManager, sessions: &[(IpAddr, u64)]) {
+    for (addr, session_id) in sessions {
+        let managed = mgr.peers.get(&key(*addr)).expect("member");
+        assert_eq!(managed.max_prefixes, None, "{addr}");
+        assert_eq!(managed.transport_config.max_prefixes, None, "{addr}");
+        assert_eq!(managed.session_id(), *session_id, "{addr}");
+    }
+    assert!(
+        mgr.current_config.peer_groups["edge"]
+            .max_prefixes
+            .is_none(),
+        "a refused hot apply must leave the group definition unchanged"
+    );
+}
+
+fn edge_member_sessions(mgr: &PeerManager, addrs: [IpAddr; 3]) -> Vec<(IpAddr, u64)> {
+    addrs
+        .into_iter()
+        .map(|addr| (addr, mgr.peers[&key(addr)].session_id()))
+        .collect()
+}
+
+/// A first member whose policy step refuses had no effect and no member was
+/// applied before it, so the edit is rejected without effect
+/// (`FAILED_PRECONDITION`, no fence), not known divergence.
+#[tokio::test]
+async fn peer_group_hot_apply_first_member_refusal_is_rejected_without_effect() {
+    let mut mgr = edge_group_manager_with_members().await;
+    let addrs = [
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)),
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 4)),
+    ];
+    mgr.inject_hot_update_refusals.insert(key(addrs[0]));
+    let sessions = edge_member_sessions(&mgr, addrs);
+
+    let outcome = mgr
+        .apply_peer_group_change_owned(edge_group_max_prefixes_event(90, 5_000), keys(addrs))
+        .await;
+    let OwnedCatalogMutationOutcome::RejectedNoEffect(CatalogMutationError::FailedPrecondition(
+        message,
+    )) = outcome
+    else {
+        panic!("a first-member refusal must be rejected without effect: {outcome:?}");
+    };
+    assert!(message.contains("10.0.0.2"), "{message}");
+    assert_edge_members_unchanged(&mgr, &sessions);
+}
+
+/// A later member's refusal after every earlier member was restored is
+/// fully compensated: the original code with the compensated marker, not
+/// known divergence.
+#[tokio::test]
+async fn peer_group_hot_apply_later_member_refusal_is_fully_compensated() {
+    let mut mgr = edge_group_manager_with_members().await;
+    let addrs = [
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)),
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 4)),
+    ];
+    mgr.inject_hot_update_refusals.insert(key(addrs[1]));
+    let sessions = edge_member_sessions(&mgr, addrs);
+
+    let outcome = mgr
+        .apply_peer_group_change_owned(edge_group_max_prefixes_event(90, 5_000), keys(addrs))
+        .await;
+    let OwnedCatalogMutationOutcome::FullyCompensated(CatalogMutationError::FailedPrecondition(
+        message,
+    )) = outcome
+    else {
+        panic!("a restored later-member refusal must be fully compensated: {outcome:?}");
+    };
+    assert!(message.contains("prior peers restored"), "{message}");
+    assert_edge_members_unchanged(&mgr, &sessions);
+}
+
+/// A refusal whose rollback cannot restore an earlier member leaves that
+/// member's state unknown, so the edit stays ambiguous and fences.
+#[tokio::test]
+async fn peer_group_hot_apply_failed_restore_stays_ambiguous() {
+    let mut mgr = edge_group_manager_with_members().await;
+    let a1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)); // applies, then its restore fails
+    let a2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)); // refuses
+    let a3 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 4));
+    mgr.inject_hot_update_failures.insert(key(a1), 1);
+    mgr.inject_hot_update_refusals.insert(key(a2));
+
+    let outcome = mgr
+        .apply_peer_group_change_owned(edge_group_max_prefixes_event(90, 5_000), keys([a1, a2, a3]))
+        .await;
+    let OwnedCatalogMutationOutcome::CompensationAmbiguous(CatalogMutationError::Internal(message)) =
+        outcome
+    else {
+        panic!("a failed restore must stay ambiguous: {outcome:?}");
+    };
+    assert!(message.contains("rollback failed for 1 of 1"), "{message}");
+    assert!(message.contains("10.0.0.2"), "{message}");
 }
 
 /// Dynamic inheritors are part of the hot cohort: ADR-0081 decision 4
