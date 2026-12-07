@@ -95,7 +95,8 @@ struct AppliedEffects {
     policy_priors: Option<Vec<ResolvedPeerPolicy>>,
     prior_config: Option<Config>,
     conditional_prior: Option<super::conditional::ConditionalAdvertisementPrior>,
-    hot_priors: Vec<PeerManagerNeighborConfig>,
+    /// Each prior with its peer's max-prefix latch before the update.
+    hot_priors: Vec<(PeerManagerNeighborConfig, Option<super::MaxPrefixLatch>)>,
     reshape_priors: Option<Vec<PeerManagerNeighborConfig>>,
     removed: Vec<RemovedPeer>,
     added: Vec<PeerKey>,
@@ -498,8 +499,9 @@ impl PeerManager {
         // 3. Hot updates in place: knobs only, policies already match.
         for (next, prior) in resolved.hot {
             let peer = PeerKey::new(next.address, next.interface.clone());
+            let latch = self.max_prefix_latches.get(&peer).cloned();
             match self.hot_update_peer_in_place_owned(next).await {
-                OwnedHotUpdatePeerOutcome::Success => applied.hot_priors.push(prior),
+                OwnedHotUpdatePeerOutcome::Success => applied.hot_priors.push((prior, latch)),
                 OwnedHotUpdatePeerOutcome::RejectedNoEffect(error) => {
                     return self
                         .fail_reload_generation(
@@ -932,13 +934,14 @@ impl PeerManager {
         {
             failures.push(error.to_string());
         }
-        for prior in applied.hot_priors.into_iter().rev() {
+        for (prior, latch) in applied.hot_priors.into_iter().rev() {
             let peer = PeerKey::new(prior.address, prior.interface.clone());
-            if let Err(error) = self
+            match self
                 .hot_update_peer_in_place(prior, rustbgpd_transport::ImportPolicyInstall::Restore)
                 .await
             {
-                failures.push(format!("restore hot update {peer}: {error}"));
+                Ok(()) => self.restore_max_prefix_latch(&peer, latch),
+                Err(error) => failures.push(format!("restore hot update {peer}: {error}")),
             }
         }
         if let Some(priors) = applied.policy_priors

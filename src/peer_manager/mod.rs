@@ -1213,6 +1213,10 @@ pub struct PeerManager {
     /// mid-cohort failure and rollback contract can be exercised.
     #[cfg(test)]
     inject_hot_update_failures: std::collections::BTreeMap<PeerKey, u32>,
+    /// Refuse the next in-place apply for these peers before any effect, as a
+    /// session refusing the import install does.
+    #[cfg(test)]
+    inject_hot_update_refusals: BTreeSet<PeerKey>,
     /// Runs synchronously at the start of every dispatched command.
     #[cfg(test)]
     test_command_hook: Option<CommandHook>,
@@ -2360,6 +2364,8 @@ impl PeerManager {
             fail_next_peer_start: false,
             #[cfg(test)]
             inject_hot_update_failures: std::collections::BTreeMap::new(),
+            #[cfg(test)]
+            inject_hot_update_refusals: BTreeSet::new(),
             #[cfg(test)]
             test_command_hook: None,
             #[cfg(test)]
