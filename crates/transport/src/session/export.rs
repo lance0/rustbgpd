@@ -364,6 +364,19 @@ impl SessionExportProfile {
         })
     }
 
+    /// eBGP next hop for an IPv4 unicast route under Extended Next Hop: the
+    /// usable local IPv6 address, else `local_ipv4()` (the socket's
+    /// IPv4 address, or the router ID on IPv6 transport), which goes out as
+    /// classic body `NEXT_HOP`. A scoped link-local session has no fallback:
+    /// its receivers ignore body NLRI.
+    fn ebgp_extended_nexthop_ipv4(&self, local_ipv4: Ipv4Addr) -> Option<IpAddr> {
+        self.usable_ipv4_extended_nexthop_ipv6(
+            self.configured_local_ipv6_nexthop.or(self.local_ipv6()),
+        )
+        .map(IpAddr::V6)
+        .or((!self.scoped_link_local_peer).then_some(IpAddr::V4(local_ipv4)))
+    }
+
     pub(super) fn usable_ipv6_unicast_next_hop(
         candidate: Option<Ipv6Addr>,
         scoped_link_local_negotiated: bool,
@@ -1160,14 +1173,12 @@ impl SessionExportProfile {
         );
         match route.prefix {
             Prefix::V4(prefix) if self.use_extended_nexthop_ipv4() => {
-                let ebgp_ipv6 = self.usable_ipv4_extended_nexthop_ipv6(
-                    self.configured_local_ipv6_nexthop.or(self.local_ipv6()),
-                );
+                let ebgp_next_hop = self.ebgp_extended_nexthop_ipv4(local_ipv4);
                 let next_hop = match next_hop_override {
                     Some(rustbgpd_policy::NextHopAction::Specific(addr)) => *addr,
                     _ if force_self => self.local_addr.unwrap_or(IpAddr::V4(local_ipv4)),
                     _ if self.is_ebgp() && !self.route_server_client => {
-                        IpAddr::V6(ebgp_ipv6.ok_or(ExportProbeError::MissingIpv6NextHop)?)
+                        ebgp_next_hop.ok_or(ExportProbeError::MissingIpv6NextHop)?
                     }
                     _ => route.next_hop,
                 };

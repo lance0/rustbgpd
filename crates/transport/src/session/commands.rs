@@ -1994,13 +1994,13 @@ impl PeerSession {
                     && self.ipv6_unicast_withheld
                     && !self.withholds_ipv6_unicast_export(&neg)
                 {
-                    // Scoped IPv4 Extended Next Hop may already be exporting
-                    // with the socket's link-local address. The new global
+                    // IPv4 under Extended Next Hop is already exporting: in
+                    // the body with the local IPv4 next hop, or on a scoped
+                    // session with the socket's link-local address. The new
                     // IPv6 next hop changes that existing family too.
-                    let ipv4_next_hop_changes = self.is_scoped_link_local_peer()
-                        && neg
-                            .negotiated_families
-                            .contains(&(Afi::Ipv4, Safi::Unicast))
+                    let ipv4_next_hop_changes = neg
+                        .negotiated_families
+                        .contains(&(Afi::Ipv4, Safi::Unicast))
                         && neg
                             .extended_nexthop_families
                             .get(&(Afi::Ipv4, Safi::Unicast))

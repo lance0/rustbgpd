@@ -2255,7 +2255,10 @@ advertises the Extended Next Hop capability. If negotiated, IPv4 unicast
 routes may be exchanged via `MP_REACH_NLRI` / `MP_UNREACH_NLRI` using an
 IPv6 next hop. For eBGP exports, `local_ipv6_nexthop` (if configured) is
 used as the IPv6 self next-hop; otherwise the local IPv6 socket address is
-used when available. An eBGP session with neither (for example IPv6 unicast
+used when available. With neither, IPv4 unicast routes are still sent, in the
+body NLRI with the local IPv4 address as `NEXT_HOP`, except on a scoped
+link-local session; a reload that sets `local_ipv6_nexthop` moves them to the
+IPv6 next hop. An eBGP session with neither (for example IPv6 unicast
 over IPv4 transport) withholds the IPv6 unicast family from export until a
 reload supplies `local_ipv6_nexthop`, which restores the family without a
 session reset. It logs one WARN and counts the session in
