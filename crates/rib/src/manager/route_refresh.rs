@@ -436,7 +436,8 @@ impl RibManager {
         // was recomputed when it was re-advertised (which cleared its stale
         // flag), and the peer's other families are untouched.
         if !unicast_changed.is_empty() {
-            // `EndOfRib` and `PeerUp` advanced the table version first.
+            // `EndOfRib` and `PeerUp` advanced the table version first; a
+            // failback restamps after its deferred advance.
             self.stamp_received_write(peer);
         }
         let mut affected: HashSet<Prefix> = HashSet::with_capacity(unicast_changed.len());

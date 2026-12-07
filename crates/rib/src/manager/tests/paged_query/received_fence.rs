@@ -216,8 +216,21 @@ fn two_sources() -> (RibManager, PeerId, PeerId) {
         (1..=3).map(|o| row(B, o, 65002)).collect(),
         vec![],
     );
+    stamp_by_withdraw(&mut manager, a, A);
+    stamp_by_withdraw(&mut manager, b, B);
     (manager, a, b)
 }
+
+/// Leave `peer`'s last write a withdraw chunk, so a writer test that
+/// announces sees an accepted continuation, not a never-stamped source,
+/// when the announce misses its stamp.
+fn stamp_by_withdraw(manager: &mut RibManager, peer: PeerId, addr: Ipv4Addr) {
+    receive_direct(manager, peer, vec![row(addr, EXTRA, 65009)], vec![]);
+    receive_direct(manager, peer, vec![], vec![(Prefix::V4(host(EXTRA)), 0)]);
+}
+
+/// A key the fixtures add and remove again before any walk opens.
+const EXTRA: u8 = 250;
 
 fn inject(manager: &mut RibManager, route: Route) -> Result<InjectOutcome, RibCommandError> {
     let (reply, mut rx) = oneshot::channel();
@@ -259,6 +272,9 @@ fn local_and_source() -> (RibManager, PeerId) {
     for octet in 1..=3 {
         inject(&mut manager, local_route(octet)).unwrap();
     }
+    // Local intent's last write is a withdraw, as in `stamp_by_withdraw`.
+    inject(&mut manager, local_route(EXTRA)).unwrap();
+    assert!(withdraw_injected(&mut manager, EXTRA, false));
     let b = peer_v4(B);
     receive_direct(
         &mut manager,
@@ -266,6 +282,7 @@ fn local_and_source() -> (RibManager, PeerId) {
         (1..=3).map(|o| row(B, o, 65002)).collect(),
         vec![],
     );
+    stamp_by_withdraw(&mut manager, b, B);
     (manager, b)
 }
 
@@ -724,6 +741,63 @@ fn llgr_promotion_fences_only_that_source() {
     let after = fences_only(&mut manager, a, b, |manager| manager.sweep_gr_stale(a));
     assert_eq!(after.len(), 5);
     assert!(after.iter().all(|r| r.is_llgr_stale && !r.is_stale));
+}
+
+/// A live session of `peer` whose OPEN lists both families for graceful
+/// restart and `llgr` for long-lived graceful restart.
+fn llgr_session(manager: &mut RibManager, peer: PeerId, session_id: u64, llgr: &[(Afi, Safi)]) {
+    let families = || {
+        llgr.iter()
+            .map(|&(afi, safi)| rustbgpd_wire::LlgrFamily {
+                afi,
+                safi,
+                forwarding_preserved: false,
+                stale_time: 3600,
+            })
+            .collect()
+    };
+    manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+        peer,
+        session_id,
+        peer_restart_state: true,
+        peer_gr_helper: true,
+        peer_gr_families: vec![V4, V6],
+        peer_enhanced_refresh: false,
+        peer_llgr_families: families(),
+        local_llgr_stale_time: 3600,
+    });
+    let mut up = registering_peer_up(peer, session_id);
+    if let RibUpdate::PeerUp {
+        negotiated_llgr_families,
+        ..
+    } = &mut up
+    {
+        *negotiated_llgr_families = llgr.to_vec();
+    }
+    manager.handle_update(up);
+}
+
+/// The active session of a collision ends and the registration fails back to
+/// the survivor, whose OPEN does not list IPv4 for long-lived graceful
+/// restart: the IPv4 rows go at once (RFC 9494 section 4.2), the IPv6 rows
+/// stay, and the failback's version advance comes after that removal.
+#[test]
+fn a_failback_that_removes_an_unlisted_family_fences_only_that_source() {
+    let (mut manager, a, b) = llgr_source();
+    llgr_session(&mut manager, a, 2, &[V6]);
+    llgr_session(&mut manager, a, 3, &[V4, V6]);
+    assert_eq!(manager.current_session_id(a), Some(3));
+    manager.sweep_gr_stale(a);
+    assert_eq!(manager.llgr_peers[&a].len(), 2, "both families long-lived");
+    let after = fences_only(&mut manager, a, b, |manager| {
+        manager.handle_update(RibUpdate::PeerDown {
+            peer: a,
+            session_id: 3,
+        });
+    });
+    assert_eq!(manager.current_session_id(a), Some(2), "failed back");
+    assert_eq!(after.len(), 2, "only the IPv6 rows remain");
+    assert!(after.iter().all(|r| matches!(r.prefix, Prefix::V6(_))));
 }
 
 #[test]
