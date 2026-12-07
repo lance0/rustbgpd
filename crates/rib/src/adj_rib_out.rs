@@ -1891,11 +1891,52 @@ impl AdjRibOut {
     /// Per-AFI/SAFI advertised-route counts across every family map —
     /// the source for RFC 8671 BMP stat type 17 (post-policy
     /// Adj-RIB-Out per AFI/SAFI). Families with zero advertised routes
-    /// are omitted.
-    ///
-    /// The mixed-family maps (unicast, `FlowSpec`, VPN, labeled) are
-    /// bucketed by iterating their keys — O(total advertised routes),
-    /// paid once per peer per BMP stats tick (60s).
+    /// are omitted. O(1): built from [`Self::family_lens`] and the EVPN
+    /// and RTC table lengths. Order is unspecified.
+    #[must_use]
+    pub fn maintained_family_counts(&self) -> Vec<((Afi, Safi), u64)> {
+        let lens = self.family_lens();
+        let pairs = [
+            (
+                lens.unicast,
+                [Afi::Ipv4, Afi::Ipv6].map(|afi| (afi, Safi::Unicast)),
+            ),
+            (
+                lens.flowspec,
+                [Afi::Ipv4, Afi::Ipv6].map(|afi| (afi, Safi::FlowSpec)),
+            ),
+            (
+                lens.flowspec_vpn,
+                [Afi::Ipv4, Afi::Ipv6].map(|afi| (afi, Safi::FlowSpecVpn)),
+            ),
+            (
+                lens.vpn,
+                [Afi::Ipv4, Afi::Ipv6].map(|afi| (afi, Safi::MplsVpn)),
+            ),
+            (
+                lens.labeled,
+                [Afi::Ipv4, Afi::Ipv6].map(|afi| (afi, Safi::LabeledUnicast)),
+            ),
+            (
+                lens.bgpls,
+                [(Afi::BgpLs, Safi::BgpLs), (Afi::BgpLs, Safi::BgpLsVpn)],
+            ),
+        ];
+        pairs
+            .into_iter()
+            .flat_map(|(counts, families)| families.into_iter().zip(counts))
+            .chain([
+                ((Afi::L2Vpn, Safi::Evpn), self.evpn_bodies.len()),
+                ((Afi::Ipv4, Safi::RtConstrain), self.rtc_routes.len()),
+            ])
+            .filter(|(_, count)| *count != 0)
+            .map(|(family, count)| (family, count as u64))
+            .collect()
+    }
+
+    /// The same counts as [`Self::maintained_family_counts`], found by
+    /// walking every key of the mixed-family maps — O(total advertised
+    /// routes). Kept as the oracle for the maintained counters.
     #[must_use]
     pub fn family_counts(&self) -> Vec<((Afi, Safi), u64)> {
         #[cfg(test)]
@@ -4120,5 +4161,82 @@ mod tests {
             "empty families are omitted"
         );
         assert_eq!(counts.len(), 3);
+
+        // Fill every family slot with a different row count, so any slot
+        // the maintained counters map to the wrong family shows up.
+        let v6 = |i: u32| std::net::Ipv6Addr::from(0x2001_0db8_u128 << 96 | u128::from(i));
+        for i in 0..2 {
+            rib.insert_vpn(make_vpn_route(vpn_nlri([10, 0, 2, i], 32, 100), 1));
+        }
+        for i in 0..4 {
+            rib.insert(make_route(
+                Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(v6(i), 128)),
+                0,
+            ));
+        }
+        for i in 0..5 {
+            let mut nlri = vpn_nlri([10, 0, 1, 0], 24, 100);
+            nlri.prefix = VpnPrefix::v6(v6(i), 128).unwrap();
+            rib.insert_vpn(make_vpn_route(nlri, 1));
+        }
+        for i in 0..6 {
+            rib.insert_labeled(labeled_host(i));
+        }
+        for i in 0..7 {
+            let mut route = labeled_host(i);
+            route.nlri.prefix = Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(v6(i), 128));
+            rib.insert_labeled(route);
+        }
+        let rd = Some(RouteDistinguisher([0, 0, 0xFD, 0xE8, 0, 0, 0, 1]));
+        for (afi, rd, rules) in [
+            (Afi::Ipv4, None, 8),
+            (Afi::Ipv6, None, 9),
+            (Afi::Ipv4, rd, 10),
+            (Afi::Ipv6, rd, 11),
+        ] {
+            for port in 0..rules {
+                let mut route = crate::test_support::make_flowspec_route(Ipv4Addr::LOCALHOST);
+                route.afi = afi;
+                route.rd = rd;
+                route.rule.components =
+                    vec![rustbgpd_wire::FlowSpecComponent::DestinationPort(vec![
+                        rustbgpd_wire::NumericMatch {
+                            end_of_list: true,
+                            and_bit: false,
+                            lt: false,
+                            gt: false,
+                            eq: true,
+                            value: port,
+                        },
+                    ])];
+                rib.insert_flowspec(route);
+            }
+        }
+        for i in 0..12 {
+            let mut nlri = bgpls_nlri(i);
+            nlri.route_distinguisher = Some([0, 0, 0xfd, 0xe8, 0, 0, 0, 1]);
+            rib.insert_bgpls(make_bgpls_route(BgpLsFamily::LinkStateVpn, nlri, 1));
+        }
+        for i in 0..13 {
+            rib.insert_evpn(evpn_mac_ip(i));
+        }
+        for i in 0..14 {
+            rib.insert_rtc(make_rtc_route(i, 1));
+        }
+
+        let sorted = |mut counts: Vec<((Afi, Safi), u64)>| {
+            counts.sort_unstable_by_key(|((afi, safi), _)| (*afi as u16, *safi as u8));
+            counts
+        };
+        let walked = sorted(rib.family_counts());
+        assert_eq!(walked.len(), 14, "every advertised family has rows");
+        let mut sizes: Vec<u64> = walked.iter().map(|(_, count)| *count).collect();
+        sizes.sort_unstable();
+        assert_eq!(sizes, (1..=14).collect::<Vec<u64>>(), "one size per family");
+        assert_eq!(
+            sorted(rib.maintained_family_counts()),
+            walked,
+            "the maintained counters agree with the walk"
+        );
     }
 }
