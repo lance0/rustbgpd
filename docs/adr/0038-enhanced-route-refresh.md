@@ -143,3 +143,25 @@ Legacy `pending_eor` remains in place for normal `EndOfRib` retries.
   not just as trailing `EndOfRib` markers
 - ADR-0027 remains the base RFC 2918 decision, but its refresh-window
   limitation is superseded by this ADR for ERR-capable peers
+
+## Amendments
+
+### 2026-12-07 — Refresh response unit follows the initial End-of-RIB
+
+The response unit described above is not always complete. While a family's
+initial End-of-RIB is still owed to the peer (held behind an ORF table,
+selection, or backpressure), the RIB omits the BoRR and EoRR markers from the
+unit, and it omits the legacy End-of-RIB too. For EVPN with a sealed complete
+feed, the unit also omits the EVPN EoRR and End-of-RIB; `send_evpn_refresh_markers`
+in `crates/rib/src/manager/evpn_recovery.rs` sends them as a separate step
+after the flood. A refresh answer whose convergence End-of-RIB was already
+queued (`pending_refresh_suppress_eor`, set on selection release) carries no
+End-of-RIB of its own. A plain refresh after the initial End-of-RIB still
+includes the legacy End-of-RIB in its unit. Transport behavior is unchanged.
+
+### 2026-12-07 — End-of-RIB obligations live in EorObligations
+
+The retry text refers to a legacy `pending_eor`. That field no longer exists.
+Owed End-of-RIB markers are tracked per peer and family in `EorObligations`
+(`crates/rib/src/manager/eor_hold.rs`), and the functions in that module are the
+only ones that send a pending marker.

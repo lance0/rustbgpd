@@ -102,3 +102,22 @@ an inbound Route Refresh handler that installs it.
 
 See also ADR-0071 (capability negotiation patterns) and the Route Refresh codec
 (RFC 2918/7313).
+
+## Amendments
+
+### 2026-12-07 — Initial End-of-RIB can wait behind the ORF table hold
+
+Decision 5 describes the initial End-of-RIB as sent immediately behind the gate.
+Ordinary ORF-receive peers still get it immediately. For a family whose initial
+End-of-RIB is ORF-gated, the marker is also withheld behind the ORF table hold
+for three kinds of peer: graceful-restart restarters, helpers that may still
+hold our routes stale from the previous session, and peers whose selection is
+deferred (`defer_orf_initial_eor` and `orf_initial_eor_follows_table` in
+`crates/rib/src/manager/mod.rs`, applied in `peer_lifecycle.rs`). A plain
+ROUTE-REFRESH or one with When-to-refresh IMMEDIATE lifts the gate, and the
+marker follows the table; a DEFER refresh installs its filter but leaves the gate
+closed, so the hold stays. When `ORF_EOR_HOLD_CAP` (60 seconds) expires,
+`release_orf_eor_hold` in `mod.rs` releases the marker only for families that
+are still gated and have no refresh response queued; a refused response keeps
+its End-of-RIB behind the table past the cap, and it is sent once after the
+table. Decision 7 is unchanged.
