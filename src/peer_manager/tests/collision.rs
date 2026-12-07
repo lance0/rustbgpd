@@ -2264,6 +2264,13 @@ async fn inbound_candidate_held_while_primary_active_is_promoted() {
     assert!(matches!(msg, Message::Keepalive));
     let managed = &mgr.peers[&key(peer_addr)];
     assert!(managed.pending_inbound.is_none() && managed.session_id() != 1);
+    assert!(
+        managed
+            .handle()
+            .rib_registration_state()
+            .promotion_committed(),
+        "promotion must publish the handoff even when activation succeeds"
+    );
     assert_eq!(
         managed.handle().query_state().await.unwrap().fsm_state,
         SessionState::Established,

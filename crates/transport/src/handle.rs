@@ -1579,7 +1579,10 @@ impl RibRegistrationState {
         self.0.promotion_committed.store(true, Ordering::Release);
     }
 
-    pub(crate) fn promotion_committed(&self) -> bool {
+    /// Whether the manager finished inheriting this candidate's predecessor state.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn promotion_committed(&self) -> bool {
         self.0.promotion_committed.load(Ordering::Acquire)
     }
 
@@ -2437,8 +2440,8 @@ impl PeerHandle {
         self.gr_retained_connection.clone()
     }
 
-    /// Seed provenance after the old actor has stopped, preserving any
-    /// retention state this actor already wrote while promotion was delayed.
+    /// Seed retention from the stopped predecessor before promotion commits.
+    /// Reapplying the handoff does not overwrite the successor's own state.
     #[doc(hidden)]
     pub fn inherit_retained_connection(&self, previous: &RetainedConnectionState) {
         self.gr_retained_connection.inherit(previous);
