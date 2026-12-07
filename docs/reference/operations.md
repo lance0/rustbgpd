@@ -2136,6 +2136,23 @@ cap, and green otherwise; `missing_proof` alone stays green. A daemon that does
 not export the cap gauge gets the counter verdict only. Both warnings retain
 exit status 0.
 
+**A new RTBH route during selection deferral.** While RFC 4724 selection
+deferral is active, API-injected RTBH routes still go out to receivers (see
+[Graceful Restart](configuration.md#graceful-restart-rfc-4724)). A member in
+fallback with a `peer_limit`, `daemon_limit` or `allocation_failure` cause has
+no admitted-key proof, so the RIB can send it a new RTBH route only when it can
+show from per-family host-route counts that the peer does not already hold a
+route at that prefix. Two cases cannot be shown that way: a non-host RTBH
+prefix, such as a /24 tagged BLACKHOLE, when the peer also receives routes from
+other neighbors in that address family; and a /32 or /128 RTBH route when the peer also
+receives a host route from another neighbor in that family. In those cases the
+RIB holds the new RTBH route for that peer until selection deferral releases,
+then sends it. The peer never receives a wrong route; it receives the RTBH
+route late. Changes to an RTBH route the peer already received are not held.
+The wait ends with selection deferral, which `gr_restart_time` bounds. The
+`peer.<scoped-address>.outbound_resync` doctor warning names these cases while
+the fallback and an active selection deferral coincide.
+
 Two shipped alerts cover the same state. `BgpUpdateGroupRecoveryLimited`
 (warning) fires while a limit cause increased in the last 15 minutes.
 `BgpOutboundResyncStalled` (warning) fires when

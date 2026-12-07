@@ -106,7 +106,7 @@ fn fresh_writer_after_a_refused_seed_admits_a_new_host() {
     harness.observe().unwrap();
     harness.apply(&Op::Drain);
     harness.drain().unwrap();
-    harness.check_hold(true, None).unwrap();
+    harness.check_hold(true).unwrap();
     assert_eq!(
         harness.manager.initial_group_admitted_counts(observer),
         Some([1, 0, 0, 0, 1, 0, 1, 0]),
@@ -363,7 +363,7 @@ fn fresh_writer_with_room_counts_its_initial_exempt_row() {
         }
         if matches!(op, Op::Drain) {
             harness.drain().unwrap();
-            harness.check_hold(true, None).unwrap();
+            harness.check_hold(true).unwrap();
         }
     }
     assert!(

@@ -1035,11 +1035,21 @@ fn outbound_resync_check(identity: &str, n: &crate::proto::NeighborState) -> Opt
         .outbound_dirty_seconds
         .map_or_else(|| "an unknown time".to_string(), output::format_duration);
     let (status, detail) = if !cause.is_empty() {
+        // A refused recovery proof inside an active selection deferral can
+        // only prove a new RTBH row absent from host-route counts; the
+        // shapes those counts cannot decide wait for the release.
+        let held_rtbh = matches!(cause, "peer_limit" | "daemon_limit" | "allocation_failure")
+            && n.selection_deferral.iter().any(|row| row.active);
         (
             CheckStatus::Warn,
             format!(
-                "peer {identity} is in update-group recovery fallback (cause {cause}); its resync withdraws every candidate prefix it may have advertised, then re-announces the current table; outbound resync pending: {}. For a limit cause, the daemon warning log names the limiting_peer",
-                if pending { age.as_str() } else { "no" }
+                "peer {identity} is in update-group recovery fallback (cause {cause}); its resync withdraws every candidate prefix it may have advertised, then re-announces the current table; outbound resync pending: {}. For a limit cause, the daemon warning log names the limiting_peer{}",
+                if pending { age.as_str() } else { "no" },
+                if held_rtbh {
+                    ". Selection deferral is active: a new non-host RTBH route, or a new host RTBH route while this peer also receives a host route from another neighbor in that family, may not be sent to this peer until the deferral releases"
+                } else {
+                    ""
+                }
             ),
         )
     } else if n.outbound_dirty_seconds.unwrap_or(0) >= OUTBOUND_RESYNC_WARN_SECS {
@@ -7530,7 +7540,8 @@ paths = ["x"]
     }
 
     /// Red proofs: inverting the threshold comparison, dropping the cause
-    /// branch, or emitting a row for a settled peer fails below.
+    /// branch, emitting a row for a settled peer, or dropping or widening the
+    /// held-RTBH note fails below.
     #[test]
     fn outbound_resync_check_warns_on_fallback_or_long_dirty_window() {
         let mut n = crate::proto::NeighborState {
@@ -7594,6 +7605,34 @@ paths = ["x"]
         let fallback = outbound_resync_check("10.0.0.1", &n).unwrap();
         assert_eq!(fallback.status, CheckStatus::Warn);
         assert!(fallback.detail.contains("cause peer_limit"));
+        assert!(!fallback.detail.contains("RTBH"), "{}", fallback.detail);
+
+        // A refused proof inside active selection deferral names the RTBH
+        // rows that wait for its release; a released family or a
+        // missing_proof cause does not.
+        let deferral = |active: bool| crate::proto::SelectionDeferralFamilyState {
+            afi: 1,
+            safi: 1,
+            active,
+            ..Default::default()
+        };
+        n.selection_deferral = vec![deferral(false)];
+        let released = outbound_resync_check("10.0.0.1", &n).unwrap();
+        assert!(!released.detail.contains("RTBH"), "{}", released.detail);
+        n.selection_deferral = vec![deferral(true)];
+        let held = outbound_resync_check("10.0.0.1", &n).unwrap();
+        assert_eq!(held.status, CheckStatus::Warn);
+        assert!(
+            held.detail.contains("a new non-host RTBH route")
+                && held.detail.contains("until the deferral releases"),
+            "{}",
+            held.detail
+        );
+        n.update_group_recovery_fallback = "missing_proof".to_string();
+        let missing = outbound_resync_check("10.0.0.1", &n).unwrap();
+        assert!(!missing.detail.contains("RTBH"), "{}", missing.detail);
+        n.update_group_recovery_fallback = "peer_limit".to_string();
+        n.selection_deferral.clear();
 
         // The cause outlives the dirty window until the member resyncs.
         n.outbound_resync_pending = Some(false);

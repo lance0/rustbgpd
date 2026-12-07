@@ -60,7 +60,11 @@
 //! `ORACLE_TRACE` prints each operation and wire update. A failure prints a
 //! sequence minimized by one-op deletion.
 //!
-//! The LAN-3706 allowance is not a blanket refusal exemption. It covers only
+//! One refusal is accepted behavior, not an open defect, so no `allowed`
+//! tag or `ORACLE_STRICT` setting changes it: the held RTBH remainder
+//! (`accepted_held_rtbh_refusal`). A new exempt row the RIB cannot prove
+//! absent from the old wire fails closed and reaches the receiver at hold
+//! release. The contract is not a blanket refusal exemption. It covers only
 //! the two signatures the admitted-key receipt cannot prove from the
 //! receiver's observable state: a non-host exempt row keyed by a BLACKHOLE
 //! community, and a host row while a nonlocal host row from the current
@@ -1876,7 +1880,7 @@ impl Harness {
     /// row on the current writer session. A prefix enters when its local row
     /// reaches the wire and is retired once no local exempt export still
     /// wants it: then the withdrawal was legitimate and a later injection is
-    /// LAN-3706's new-key remainder. A row that is absent while its local
+    /// the held RTBH remainder's new key. A row that is absent while its local
     /// export is still wanted keeps the entry, so a refused known-key
     /// replacement is never excused. A received BLACKHOLE row keeps I1 safe
     /// but never enters or preserves the history: it does not prove a local
@@ -1904,8 +1908,7 @@ impl Harness {
     }
 
     /// `index` continuously carried a locally admitted exempt row on the
-    /// current writer session: a known key, never LAN-3706's new-key
-    /// remainder.
+    /// current writer session: a known key, never the held RTBH remainder.
     fn blackhole_admission_is_continuous(&self, index: usize) -> bool {
         self.continuous_blackhole.contains(&index)
     }
@@ -1967,45 +1970,50 @@ impl Harness {
         Ok(())
     }
 
-    /// A known open defect that explains a settled hold not carrying the
-    /// live exempt row for `index`, or `None`.
+    /// The accepted held RTBH remainder: under a refused admission proof in
+    /// the selection hold, the RIB refuses `index`'s new exempt row until
+    /// release because it cannot prove the row absent from the receiver's
+    /// old wire. This is fail-closed and accepted; any other missing row is
+    /// an I1 failure.
     ///
     /// The refusal fallback and selection hold say a proof was refused, not
     /// that this row is unprovable. The admitted-key receipt proves a
     /// single-best host key absent while every admitted host key has local
-    /// provenance, so a missing non-Add-Path host row is a defect unless a
-    /// nonlocal host row from the current session is on the wire in the same
-    /// family: then the local provenance total need not match and absence is
-    /// genuinely unknown. A non-host exempt row is keyed by its BLACKHOLE
-    /// community, which the receipt's unicast key counts do not cover; it
-    /// stays unknown only while a current-session nonlocal row in the same
-    /// family makes the totals unequal.
+    /// provenance, so the two accepted shapes are:
+    ///
+    /// - a non-host exempt row, keyed by its BLACKHOLE community, which the
+    ///   receipt's unicast key counts do not cover, while a current-session
+    ///   nonlocal row in the same family makes the totals unequal;
+    /// - a host row while a nonlocal host row from the current session is on
+    ///   the wire in the same family, so the local provenance total need
+    ///   not match.
+    ///
     /// A current writer's admitted local key remains known even when other
     /// rows make the receipt ambiguous: only a prefix whose local exempt row
-    /// history a legitimate withdrawal or a new session retired can be the
-    /// LAN-3706 new-key remainder. A received BLACKHOLE row on the wire is
-    /// I1 safety evidence, not that history. Never excuse losing a
-    /// continuously admitted local replacement.
-    fn refused_key_is_ambiguous(&self, index: usize) -> bool {
+    /// history a legitimate withdrawal or a new session retired can be this
+    /// new-key remainder. A received BLACKHOLE row on the wire is I1 safety
+    /// evidence, not that history. Never excuse losing a continuously
+    /// admitted local replacement. Add-Path receivers are outside it.
+    ///
+    /// This classifies the row's shape and state, not whether it is on the
+    /// wire. A delivered row joins the continuous history, so the contract
+    /// is pinned before the host's injection in
+    /// `held_non_host_remainder_does_not_excuse_a_provable_host`.
+    fn accepted_held_rtbh_refusal(&self, index: usize) -> bool {
         use crate::manager::update_groups::RecoveryFallbackCause as Cause;
         let observer = peer_v4(OBSERVER);
         let refused = matches!(
             self.manager.group_recovery_fallback(observer),
             Some(Cause::PeerLimit | Cause::DaemonLimit | Cause::AllocationFailure)
         );
-        if !refused || !self.manager.selection_resync_held(observer) || self.config.add_path {
-            return false;
-        }
-        let key = (prefix(index), 0);
-        if self.blackhole_admission_is_continuous(index)
-            || (!self.stale.contains(&key)
-                && self
-                    .wire
-                    .get(&key)
-                    .is_some_and(|&id| self.injections[id].local))
+        if !refused
+            || !self.manager.selection_resync_held(observer)
+            || self.config.add_path
+            || self.blackhole_admission_is_continuous(index)
         {
             return false;
         }
+        let key = (prefix(index), 0);
         let host = crate::adj_rib_out::is_unicast_host(&key.0);
         let tagged = self.local.iter().any(|(&(i, _), &id)| {
             i == index && self.injections[id].live && self.injections[id].community
@@ -2022,8 +2030,18 @@ impl Harness {
             })
     }
 
+    /// `index`'s current-session local row is on the wire.
+    fn local_row_on_wire(&self, index: usize) -> bool {
+        let key = (prefix(index), 0);
+        !self.stale.contains(&key)
+            && self
+                .wire
+                .get(&key)
+                .is_some_and(|&id| self.injections[id].local)
+    }
+
     /// I1's liveness half after a clean drain in the hold, and I5.
-    fn check_hold(&mut self, drained: bool, expected_refusal: Option<usize>) -> Checked {
+    fn check_hold(&mut self, drained: bool) -> Checked {
         if drained && self.occupied.is_empty() {
             self.check_deleted_blackholes()?;
         }
@@ -2036,8 +2054,8 @@ impl Harness {
                         .any(|&injection| self.injections[injection].live)
                 });
                 prop_assert!(
-                    live || (self.refused_key_is_ambiguous(*index)
-                        && (expected_refusal == Some(*index) || allowed("LAN-3706").is_some())),
+                    live || (!self.local_row_on_wire(*index)
+                        && self.accepted_held_rtbh_refusal(*index)),
                     "I1: settled hold does not carry {}'s live exempt row; wire {}",
                     prefix(*index),
                     show(&self.wire)
@@ -2306,7 +2324,13 @@ fn check_required(
         let row = current_exempt(harness).find(|(key, _)| key.0 == prefix(index));
         prop_assert!(
             row.is_none(),
-            "LAN-3706 remainder: {} must fail closed at the drain; wire {}",
+            "held RTBH remainder: {} must fail closed at the drain; wire {}",
+            prefix(index),
+            show(&harness.wire)
+        );
+        prop_assert!(
+            harness.accepted_held_rtbh_refusal(index),
+            "{}'s fail-closed row is outside the accepted held RTBH remainder; wire {}",
             prefix(index),
             show(&harness.wire)
         );
@@ -2340,12 +2364,10 @@ fn run(config: Config, setup: &[Op], hold: &[Op]) -> Checked {
     run_required(config, setup, hold, Require::default())
 }
 
-/// [`run`] plus the fixed case's drain-boundary assertions. The setup, hold,
-/// allowances, release and convergence are the same phase driver.
-fn run_required(config: Config, setup: &[Op], hold: &[Op], require: Require) -> Checked {
-    let mut harness = Harness::new(config);
-    let rt = Rc::clone(&harness.rt);
-    let _clock = rt.enter();
+/// Build the pre-hold table from `setup`, then start the selection hold
+/// (and, for a late receiver, its first session). The caller holds the
+/// harness clock.
+fn start_hold(harness: &mut Harness, setup: &[Op]) -> Checked {
     harness.observe()?;
     for op in setup {
         if !op.in_segment() {
@@ -2361,12 +2383,12 @@ fn run_required(config: Config, setup: &[Op], hold: &[Op], require: Require) -> 
     harness.observe()?;
     harness.drain()?;
     prop_assert!(
-        config.late
+        harness.config.late
             || harness
                 .manager
                 .grouped_member_of(peer_v4(OBSERVER))
                 .is_some()
-                == config.grouped,
+                == harness.config.grouped,
         "the configuration names the receiver's real distribution mode"
     );
     harness.blackholed = harness.exempt_rows();
@@ -2375,11 +2397,21 @@ fn run_required(config: Config, setup: &[Op], hold: &[Op], require: Require) -> 
     harness.held = true;
     prop_assert!(harness.manager.selection_deferred(FAMILY));
     harness.observe()?;
-    if config.late {
+    if harness.config.late {
         // The receiver's first session establishes inside the hold.
         harness.establish();
         harness.observe()?;
     }
+    Ok(())
+}
+
+/// [`run`] plus the fixed case's drain-boundary assertions. The setup, hold,
+/// allowances, release and convergence are the same phase driver.
+fn run_required(config: Config, setup: &[Op], hold: &[Op], require: Require) -> Checked {
+    let mut harness = Harness::new(config);
+    let rt = Rc::clone(&harness.rt);
+    let _clock = rt.enter();
+    start_hold(&mut harness, setup)?;
     let cause_before = require.cause.map(|cause| {
         counter_metric_value(
             &harness.manager.metrics,
@@ -2415,7 +2447,7 @@ fn run_required(config: Config, setup: &[Op], hold: &[Op], require: Require) -> 
             checked = true;
             check_required(&harness, require, cause_before, stale_seen)?;
         }
-        harness.check_hold(drained, require.absent)?;
+        harness.check_hold(drained)?;
     }
     harness.release()?;
     harness.check_converged()
@@ -4738,7 +4770,7 @@ fn unprovable_remainders_fail_closed_until_release() {
         require,
     ) {
         Some(reason) => failed.push(format!("{label}: {reason}")),
-        None => eprintln!("LAN-3706 remainder case ok: {label}"),
+        None => eprintln!("held RTBH remainder case ok: {label}"),
     };
     case(
         "non-host community RTBH with an admitted nonlocal",
@@ -4802,6 +4834,62 @@ fn unprovable_remainders_fail_closed_until_release() {
         Require::absent_row(2).with_cause(RefusalCause::Allocation),
     );
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The accepted remainder is per row, not per receiver: while a non-host
+/// RTBH beside a received aggregate waits for release, a new host on the
+/// same receiver is still proven absent by the host-key counts and must be
+/// sent. Once the refusal holds the non-host row, and before the host is
+/// injected (a delivered row joins the continuous history), the accepted
+/// contract covers the non-host row and not the host, so narrowing or
+/// widening it past the two shapes fails here.
+#[test]
+fn held_non_host_remainder_does_not_excuse_a_provable_host() {
+    let setup = [
+        seeded_host()[0].clone(),
+        Op::Receive {
+            prefix: 3,
+            path: 0,
+            preference: 0,
+            blackhole: false,
+        },
+    ];
+    let hold = [
+        Op::Backpressure(true),
+        injected(2, true),
+        Op::RefuseProof {
+            required: true,
+            cause: RefusalCause::Allocation,
+        },
+        injected(1, false),
+        Op::Drain,
+    ];
+    let mut harness = Harness::new(refusal_config(false, false));
+    let rt = Rc::clone(&harness.rt);
+    {
+        let _clock = rt.enter();
+        start_hold(&mut harness, &setup).unwrap();
+        for op in &hold[..3] {
+            harness.apply(op);
+            harness.observe().unwrap();
+        }
+        assert!(
+            harness.accepted_held_rtbh_refusal(2),
+            "the non-host RTBH beside a received aggregate is the accepted remainder"
+        );
+        assert!(
+            !harness.accepted_held_rtbh_refusal(1),
+            "a host the host-key counts prove absent is outside the accepted remainder"
+        );
+    }
+    let require = Require {
+        absent: Some(2),
+        ..Require::exempt_row(1).with_cause(RefusalCause::Allocation)
+    };
+    if let Some(reason) = failure_required(refusal_config(false, false), &setup, &hold, require) {
+        panic!("a provable host waited behind the non-host remainder: {reason}");
+    }
+    eprintln!("held RTBH remainder case ok: provable host beside a held non-host row");
 }
 
 /// A known-key replacement must not borrow the new-key remainder: the old
