@@ -43,6 +43,33 @@ fn parser_and_neighbor_usage_errors_exit_usage_before_transport() {
 }
 
 #[test]
+fn show_and_monitor_suggest_reads_instead_of_similar_commands() {
+    for (args, expected, misleading) in [
+        (&["show"][..], ["rbgp neighbor", "rbgp rib"], "shutdown"),
+        (
+            &["show", "bgp", "summary"][..],
+            ["rbgp neighbor", "rbgp rib"],
+            "shutdown",
+        ),
+        (
+            &["monitor"][..],
+            ["rbgp watch", "rbgp events watch"],
+            "doctor",
+        ),
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(USAGE));
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            expected.iter().all(|command| error.contains(command)),
+            "{error}"
+        );
+        assert!(!error.contains(misleading), "{error}");
+    }
+}
+
+#[test]
 fn semantic_argument_errors_keep_exit_one_before_transport() {
     for (args, message) in [
         (vec!["top", "--interval", "0"], "interval must be between"),

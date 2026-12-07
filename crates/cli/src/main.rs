@@ -3536,13 +3536,28 @@ const REMOVED_SPELLINGS: [(&str, &str); 7] = [
     ("softreset", "refresh-in"),
 ];
 
-/// Replace clap's tips with one naming the replacement when `error` rejects
-/// a removed spelling (`--peer 192.0.2.1` and `--peer=192.0.2.1` alike, or
-/// the `softreset` subcommand). Clap's own "similar argument" tip would
-/// point `--peer` at `--pager`, so it is dropped rather than shown beside
-/// the real one.
-fn with_removed_flag_tip(error: clap::Error, command: &clap::Command) -> clap::Error {
+/// Keep clap's error and usage, but replace misleading similarity suggestions
+/// for familiar commands and removed spellings.
+fn with_command_tip(mut error: clap::Error) -> clap::Error {
     use clap::error::{ContextKind, ContextValue, ErrorKind};
+    if error.kind() == ErrorKind::InvalidSubcommand {
+        let Some(ContextValue::String(name)) = error.get(ContextKind::InvalidSubcommand) else {
+            return error;
+        };
+        let tip = match name.as_str() {
+            "show" => "use `rbgp neighbor` for peers or `rbgp rib` for routes",
+            "monitor" => {
+                "use `rbgp watch` for route updates or `rbgp events watch` for live events"
+            }
+            _ => return error,
+        };
+        error.remove(ContextKind::SuggestedSubcommand);
+        error.insert(
+            ContextKind::Suggested,
+            ContextValue::StyledStrs(vec![tip.into()]),
+        );
+        return error;
+    }
     if error.kind() != ErrorKind::UnknownArgument {
         return error;
     }
@@ -3558,25 +3573,20 @@ fn with_removed_flag_tip(error: clap::Error, command: &clap::Command) -> clap::E
     else {
         return error;
     };
-    let mut replaced = clap::Error::new(ErrorKind::UnknownArgument).with_cmd(command);
-    for (kind, value) in error.context() {
-        if !matches!(kind, ContextKind::SuggestedArg | ContextKind::Suggested) {
-            replaced.insert(kind, value.clone());
-        }
-    }
+    error.remove(ContextKind::SuggestedArg);
     let tip = format!("`{removed}` was removed; use `{replacement}`");
-    replaced.insert(
+    error.insert(
         ContextKind::Suggested,
         ContextValue::StyledStrs(vec![tip.into()]),
     );
-    replaced
+    error
 }
 
 fn parse_cli(binary_name: &'static str) -> Cli {
     let mut command = cli_command(binary_name);
     command
         .try_get_matches_from_mut(std::env::args_os())
-        .map_err(|error| with_removed_flag_tip(error, &command))
+        .map_err(with_command_tip)
         .and_then(|matches| Cli::from_arg_matches(&matches))
         .unwrap_or_else(|error| {
             // `--help` and `--version` arrive here too and still exit 0.

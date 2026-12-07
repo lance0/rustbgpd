@@ -314,6 +314,8 @@ fn route_walk_error(status: tonic::Status) -> CliError {
     status.into()
 }
 
+const LARGE_ROUTE_LISTING: u64 = 100_000;
+
 /// Consume each page before requesting its continuation. A failed consumer or
 /// RPC stops the walk without retrying an opaque continuation token. Returns
 /// the total and the next-page token, which is empty once the walk is complete.
@@ -326,6 +328,9 @@ async fn walk_route_pages(
 ) -> Result<(u64, String, Option<crate::proto::SelectionReleaseState>), CliError> {
     req.page_size = limit.unwrap_or(ROUTE_PAGE_SIZE);
     let mut seen_tokens = HashSet::from([req.page_token.clone()]);
+    // Only unbounded human listings walk live pages. Tell the operator while
+    // we're still fetching, without writing partial route data to stdout.
+    let mut offer_streaming_hint = req.live_paging && limit.is_none();
     loop {
         let resp = match rpc {
             RouteListRpc::Best => {
@@ -352,6 +357,13 @@ async fn walk_route_pages(
             check_page_token(&mut seen_tokens, &resp.next_page_token)?;
         }
         let total_count = resp.total_count;
+        if offer_streaming_hint && total_count > LARGE_ROUTE_LISTING {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "tip: {total_count} matching routes; use --json-lines to stream or --limit to read one page"
+            );
+            offer_streaming_hint = false;
+        }
         let mut routes = resp.routes;
         routes.iter_mut().for_each(scope_route);
         consume(routes)?;
