@@ -1553,6 +1553,11 @@ struct RibRegistrationPublication {
     /// Zero means no predecessor. Updated before starting or promoting a successor.
     supersedes: AtomicU64,
     rollback: Mutex<crate::import_rollback::RollbackEpoch>,
+    /// Gate held while a session's RIB-bound messages are still delivered
+    /// after its task ended: this session's own hand-off, else the one it
+    /// inherited. A successor's `PeerUp` waits for the gate's permit, so it
+    /// never reaches the RIB ahead of the session end it follows.
+    tail: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
 
 impl RibRegistrationState {
@@ -1561,7 +1566,32 @@ impl RibRegistrationState {
             registered: AtomicBool::new(false),
             supersedes: AtomicU64::new(supersedes.unwrap_or(0)),
             rollback: Mutex::default(),
+            tail: Mutex::default(),
         }))
+    }
+
+    fn tail(&self) -> std::sync::MutexGuard<'_, Option<Arc<tokio::sync::Semaphore>>> {
+        self.0.tail.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The gate of a session end still being delivered that this session's
+    /// `PeerUp` must follow, if one is pending.
+    pub(crate) fn pending_tail(&self) -> Option<Arc<tokio::sync::Semaphore>> {
+        self.tail()
+            .clone()
+            .filter(|gate| gate.available_permits() == 0)
+    }
+
+    /// Publish this session's own late delivery. The returned permit is
+    /// held until its last session message is sent and, when it replaces
+    /// an inherited gate still held, until that gate's delivery ends too:
+    /// the gates chain, so a successor follows every pending tail.
+    pub(crate) fn hold_tail(&self) -> crate::session::inbound::HeldTail {
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = Arc::clone(&gate).try_acquire_owned().ok();
+        let behind = self.pending_tail();
+        *self.tail() = Some(gate);
+        crate::session::inbound::HeldTail { held, behind }
     }
 
     fn rollback(&self) -> std::sync::MutexGuard<'_, crate::import_rollback::RollbackEpoch> {
@@ -1639,11 +1669,13 @@ impl RibRegistrationState {
         }
     }
 
-    fn inherit(&self, previous: &Self, previous_session_id: u64) {
+    pub(crate) fn inherit(&self, previous: &Self, previous_session_id: u64) {
         self.0.supersedes.store(
             previous.owner(previous_session_id).unwrap_or(0),
             Ordering::Release,
         );
+        let tail = previous.tail().clone();
+        *self.tail() = tail;
     }
 }
 
@@ -1691,6 +1723,10 @@ impl EstablishedPublisher {
 
     pub(crate) fn supersedes(&self) -> Option<u64> {
         self.0.registration.supersedes()
+    }
+
+    pub(crate) fn registration(&self) -> &RibRegistrationState {
+        &self.0.registration
     }
 
     pub(crate) fn publish(&self, established: bool) {

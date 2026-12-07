@@ -178,6 +178,53 @@ async fn established_superseding(
     rib_peer: Option<PeerId>,
     supersedes: Option<u64>,
 ) -> (PeerSession, mpsc::Sender<PeerCommand>, TcpStream) {
+    established_with(rib_tx, id, rib_peer, supersedes, |_| {}, Vec::new()).await
+}
+
+/// As [`established_superseding`], with `prepare` applied before the OPEN
+/// exchange and `offered` added to the peer's OPEN.
+async fn established_with(
+    rib_tx: mpsc::Sender<RibUpdate>,
+    id: u64,
+    rib_peer: Option<PeerId>,
+    supersedes: Option<u64>,
+    prepare: impl FnOnce(&mut PeerSession),
+    offered: Vec<Capability>,
+) -> (PeerSession, mpsc::Sender<PeerCommand>, TcpStream) {
+    let (mut session, commands) = idle_session(rib_tx, id, rib_peer, supersedes);
+    prepare(&mut session);
+    let (client, server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    session.drive_fsm(Event::ManualStart).await;
+    let mut capabilities = vec![
+        Capability::MultiProtocol {
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+        },
+        Capability::FourOctetAs { asn: 65002 },
+    ];
+    capabilities.extend(offered);
+    session
+        .drive_fsm(Event::OpenReceived(rustbgpd_wire::OpenMessage {
+            version: 4,
+            my_as: 65002,
+            hold_time: 90,
+            bgp_identifier: Ipv4Addr::new(10, 0, 0, 2),
+            capabilities,
+        }))
+        .await;
+    session.drive_fsm(Event::KeepaliveReceived).await;
+    assert_eq!(session.fsm.state(), SessionState::Established);
+    (session, commands, server)
+}
+
+/// A session for the one test peer that has not connected yet.
+fn idle_session(
+    rib_tx: mpsc::Sender<RibUpdate>,
+    id: u64,
+    rib_peer: Option<PeerId>,
+    supersedes: Option<u64>,
+) -> (PeerSession, mpsc::Sender<PeerCommand>) {
     let mut peer_config = PeerConfig::new(65001, 65002, Ipv4Addr::new(10, 0, 0, 1));
     peer_config.connect_retry_secs = 30;
     peer_config.families = vec![(Afi::Ipv4, Safi::Unicast)];
@@ -188,7 +235,7 @@ async fn established_superseding(
         config.rib_peer = crate::RibPeerSlot::assigned(peer);
     }
     let (commands, command_rx) = mpsc::channel(8);
-    let mut session = PeerSession::new_with_identity_and_lifecycle(
+    let session = PeerSession::new_with_identity_and_lifecycle(
         config,
         BgpMetrics::new(),
         command_rx,
@@ -203,10 +250,7 @@ async fn established_superseding(
         false,
         SessionIdentity::primary(id),
     );
-    let (client, server) = connected_stream_pair().await;
-    session.test_install_stream(client);
-    establish_test_session(&mut session, 65002).await;
-    (session, commands, server)
+    (session, commands)
 }
 
 /// Graceful restart for IPv4 unicast with a restart time the test's clock
@@ -461,6 +505,372 @@ async fn held_graceful_restart_end_is_delivered_and_retains_the_routes() {
 
     assert_eq!(rib.ends, [("PeerGracefulRestart", 1)]);
     assert_eq!(rib.retained_stale(peer).await, 1);
+}
+
+/// What the peer's OPEN offers for retention in the reconnect fixture.
+#[derive(Clone, Copy)]
+enum Offer {
+    /// No Graceful Restart capability: the session end is a `PeerDown`.
+    Nothing,
+    /// Graceful Restart for IPv4 unicast.
+    Restart,
+    /// A Graceful Restart capability listing no family, and Long-Lived
+    /// Graceful Restart for IPv4 unicast (RFC 9494 §4.2).
+    LongLivedOnly,
+}
+
+impl Offer {
+    fn capabilities(self) -> Vec<Capability> {
+        let restart = |families| Capability::GracefulRestart {
+            restart_state: false,
+            notification: false,
+            restart_time: 120,
+            families,
+        };
+        match self {
+            Self::Nothing => Vec::new(),
+            Self::Restart => vec![restart(vec![rustbgpd_wire::GracefulRestartFamily {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+                forwarding_preserved: false,
+            }])],
+            Self::LongLivedOnly => vec![
+                restart(Vec::new()),
+                Capability::LongLivedGracefulRestart(vec![rustbgpd_wire::LlgrFamily {
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                    forwarding_preserved: false,
+                    stale_time: 3600,
+                }]),
+            ],
+        }
+    }
+}
+
+/// Fleet rows in the reconnect fixture: a full chunk of the route burst
+/// needs them all.
+const FLEET_ROWS: usize = 2 * rustbgpd_rib::ingest_budget::FLEET_BYPASS_ROWS;
+/// Routes in the burst: two chunks of [`FLEET_ROWS`], each waiting for
+/// rows, then a small one.
+const BURST: u8 = 80;
+
+/// One UPDATE of `count` /24s from 10.0.0.0, larger than a free envelope.
+fn receive_burst(session: &mut PeerSession, count: u8) {
+    let nlri: Vec<_> = (0..count)
+        .map(|index| Ipv4NlriEntry {
+            path_id: 0,
+            prefix: Ipv4Prefix::new(Ipv4Addr::new(10, 0, index, 0), 24),
+        })
+        .collect();
+    let update = UpdateMessage::build(
+        &nlri,
+        &[],
+        &[
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![65002])],
+            }),
+            PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+        ],
+        true,
+        false,
+        Ipv4UnicastMode::Body,
+    );
+    session
+        .read_buf
+        .buf
+        .extend_from_slice(&rustbgpd_wire::encode_message(&Message::Update(update)).unwrap());
+}
+
+/// Retention as both reconnect sessions are configured.
+fn retention(session: &mut PeerSession) {
+    session.config.peer.graceful_restart = true;
+    session.config.llgr_stale_time = 3600;
+}
+
+/// A session aborted with its held input and session end waiting for fleet
+/// rows in its hand-off.
+struct ParkedEnd {
+    rib: GatedRib,
+    peer: PeerId,
+    /// Every fleet row, taken by other sessions' input until dropped.
+    others: tokio::sync::OwnedSemaphorePermit,
+    /// The aborted session's RIB registration, as the peer manager keeps it
+    /// through the join.
+    registration: crate::handle::RibRegistrationState,
+}
+
+/// Session 1, whose OPEN offers `offer`, installs one route; its route
+/// burst is then parked on the fleet-wide ingest bound (the RIB channel has
+/// room) and it loses its TCP connection, so its session end queues behind
+/// the burst. The replacement path's bounded shutdown runs out and aborts
+/// it, so its held routes and end wait in the hand-off for fleet rows.
+async fn abort_with_parked_end(offer: Offer) -> ParkedEnd {
+    let mut rib = GatedRib::spawn();
+    let fleet = rustbgpd_rib::ingest_budget::FleetIngest::with_rows(FLEET_ROWS);
+    let (mut s1, s1_commands, _s1_peer) = established_with(
+        rib.relay_tx.clone(),
+        1,
+        None,
+        None,
+        retention,
+        offer.capabilities(),
+    )
+    .await;
+    let peer = s1.rib_peer();
+    s1.ingest_budget = Some(rustbgpd_rib::ingest_budget::IngestBudget::new());
+    s1.set_fleet_ingest(fleet.clone());
+    receive(&mut s1, first());
+    s1.process_read_buffer().await;
+    rib.release().await;
+    assert_eq!(rib.loc_rib_count().await, 1, "S1's route is installed");
+
+    let others = fleet
+        .acquire(u32::try_from(FLEET_ROWS).unwrap())
+        .await
+        .unwrap();
+    receive_burst(&mut s1, BURST);
+    s1.process_read_buffer().await;
+    assert!(
+        matches!(
+            s1.rib_backlog.front(),
+            Some((RibUpdate::SessionRoutes { .. }, _))
+        ) && s1.held_for_fleet_only(),
+        "the burst is held for fleet rows with room in the RIB channel"
+    );
+    let registration = s1.established.registration().clone();
+    tcp_fails(&mut s1).await;
+    shutdown_times_out(owned(s1, s1_commands)).await;
+    ParkedEnd {
+        rib,
+        peer,
+        others,
+        registration,
+    }
+}
+
+/// The replacement session `id` of `previous` (session `previous_id`),
+/// inheriting its RIB registration as the peer manager installs it before
+/// the start, established with `offer` and left running.
+async fn replacement_of(
+    rib: &GatedRib,
+    peer: PeerId,
+    id: u64,
+    previous: &crate::handle::RibRegistrationState,
+    previous_id: u64,
+    offer: Offer,
+) -> (PeerHandle, TcpStream) {
+    let (session, commands, remote) = established_with(
+        rib.relay_tx.clone(),
+        id,
+        Some(peer),
+        None,
+        |session| {
+            retention(session);
+            session
+                .established
+                .registration()
+                .inherit(previous, previous_id);
+        },
+        offer.capabilities(),
+    )
+    .await;
+    (owned(session, commands), remote)
+}
+
+/// The replacement inherits the aborted session's registration and
+/// establishes while the fleet rows are still taken; its `PeerUp` needs
+/// none. Both OPENs offer `offer`. Returns `(routes installed, retained as
+/// stale)` once the replacement established, then the same once the fleet
+/// rows return and everything is delivered, and the session messages
+/// forwarded meanwhile.
+async fn replacement_while_the_end_waits_for_fleet_rows(
+    offer: Offer,
+) -> ((usize, usize), (usize, usize), Vec<(&'static str, u64)>) {
+    let ParkedEnd {
+        mut rib,
+        peer,
+        others,
+        registration,
+    } = abort_with_parked_end(offer).await;
+    let mark = rib.forwarded.len();
+    let _s2 = replacement_of(&rib, peer, 2, &registration, 1, offer).await;
+    rib.release().await;
+    let established = (rib.loc_rib_count().await, rib.retained_stale(peer).await);
+
+    drop(others);
+    rib.release().await;
+    let delivered = (rib.loc_rib_count().await, rib.retained_stale(peer).await);
+    (established, delivered, rib.forwarded_since(mark).to_vec())
+}
+
+/// The order the RIB must see: session 1's held routes and its end, then
+/// the replacement `successor`.
+fn s1_tail_then(end: &'static str, successor: u64) -> Vec<(&'static str, u64)> {
+    vec![
+        ("RoutesReceived", 1),
+        ("RoutesReceived", 1),
+        ("RoutesReceived", 1),
+        (end, 1),
+        ("PeerUp", successor),
+    ]
+}
+
+fn s1_tail_then_s2(end: &'static str) -> Vec<(&'static str, u64)> {
+    s1_tail_then(end, 2)
+}
+
+/// RFC 4724 §4.2: the routes of a peer that advertised graceful restart
+/// are retained as stale when its connection ends. The replacement's
+/// `PeerUp` waits for the aborted session's late end, so its earlier route
+/// and the held burst are retained, not reset by the replacement.
+/// Mutation-red: with the `PeerUp` sent at once it resets S1's state
+/// ahead of the end, which is then discarded as superseded: nothing is
+/// installed or retained.
+#[tokio::test(start_paused = true)]
+async fn replacement_waits_for_the_fleet_parked_restart_end() {
+    let all = 1 + usize::from(BURST);
+    assert_eq!(
+        Box::pin(replacement_while_the_end_waits_for_fleet_rows(
+            Offer::Restart
+        ))
+        .await,
+        ((1, 0), (all, all), s1_tail_then_s2("PeerGracefulRestart")),
+        "((installed, stale) once S2 established, the same after delivery, \
+         session messages forwarded)"
+    );
+}
+
+/// The same for a peer whose family is retained only under Long-Lived
+/// Graceful Restart: the routes stay as LLGR-stale.
+#[tokio::test(start_paused = true)]
+async fn replacement_waits_for_the_fleet_parked_long_lived_end() {
+    let all = 1 + usize::from(BURST);
+    assert_eq!(
+        Box::pin(replacement_while_the_end_waits_for_fleet_rows(
+            Offer::LongLivedOnly
+        ))
+        .await,
+        ((1, 0), (all, all), s1_tail_then_s2("PeerGracefulRestart")),
+    );
+}
+
+/// Without graceful restart the late end is a `PeerDown` and the routes
+/// are still withdrawn, in the same order.
+#[tokio::test(start_paused = true)]
+async fn replacement_waits_for_the_fleet_parked_peer_down() {
+    assert_eq!(
+        Box::pin(replacement_while_the_end_waits_for_fleet_rows(
+            Offer::Nothing
+        ))
+        .await,
+        ((1, 0), (0, 0), s1_tail_then_s2("PeerDown")),
+    );
+}
+
+/// The replacement is aborted, as by its own replacement's bounded
+/// shutdown, while its registration still waits for the aborted session's
+/// late end. Its staged registration context waited with its `PeerUp`, so
+/// the hand-off discards the whole registration: the RIB is left with the
+/// first session's retained routes and nothing staged, which an import
+/// rollback's teardown check reads as rows remaining, not a session
+/// staging.
+/// Mutation-red: context sent ahead of the waiting `PeerUp` stays staged
+/// under the replacement's id, and the check reads `StagingPresent`.
+#[tokio::test(start_paused = true)]
+async fn replacement_aborted_while_it_waits_leaves_nothing_staged() {
+    let ParkedEnd {
+        mut rib,
+        peer,
+        others,
+        registration,
+    } = abort_with_parked_end(Offer::Restart).await;
+    let mark = rib.forwarded.len();
+    let (s2, _s2_peer) = replacement_of(&rib, peer, 2, &registration, 1, Offer::Restart).await;
+    shutdown_times_out(s2).await;
+
+    drop(others);
+    rib.release().await;
+    let (reply, teardown) = oneshot::channel();
+    rib.rib_tx
+        .send(RibUpdate::ConfirmImportRollbackTeardown {
+            peer,
+            session_id: 1,
+            reply,
+        })
+        .await
+        .unwrap();
+    let all = 1 + usize::from(BURST);
+    let mut families = [0; 7];
+    families[0] = all;
+    assert_eq!(
+        (
+            rib.forwarded_since(mark).to_vec(),
+            teardown.await.unwrap(),
+            rib.retained_stale(peer).await,
+        ),
+        (
+            s1_tail_then("PeerGracefulRestart", 2)[..4].to_vec(),
+            rustbgpd_rib::update::ImportRollbackTeardown::RowsRemain {
+                peer,
+                requested_session_id: 1,
+                families,
+            },
+            all,
+        ),
+        "(session messages forwarded, teardown check, retained as stale)"
+    );
+}
+
+/// Gates chain. Session 2 inherits the aborted session 1's pending end and
+/// never connects; a reload's export policy for it is held behind the full
+/// RIB mailbox when its own shutdown runs out, so its hand-off holds a gate
+/// too. Session 3 inherits session 2's registration and still waits for
+/// session 1's end, not only for session 2's held message.
+/// Mutation-red: a hand-off gate that replaces the inherited one opens
+/// with session 2's message, and session 3 resets session 1's routes.
+#[tokio::test(start_paused = true)]
+async fn replacement_follows_every_pending_end() {
+    let ParkedEnd {
+        mut rib,
+        peer,
+        others,
+        registration,
+    } = abort_with_parked_end(Offer::Restart).await;
+    let (mut s2, s2_commands) = idle_session(rib.relay_tx.clone(), 2, Some(peer), None);
+    s2.established.registration().inherit(&registration, 1);
+    rib.hold_full();
+    let (reply, _accepted) = oneshot::channel();
+    let _ = s2
+        .handle_command(PeerCommand::UpdateExportPolicy {
+            policy: None,
+            reply,
+        })
+        .await;
+    assert!(matches!(
+        s2.rib_backlog.front(),
+        Some((RibUpdate::SetPeerSessionExportPolicy { .. }, _))
+    ));
+    let s2_registration = s2.established.registration().clone();
+    shutdown_times_out(owned(s2, s2_commands)).await;
+
+    let mark = rib.forwarded.len();
+    let _s3 = replacement_of(&rib, peer, 3, &s2_registration, 2, Offer::Restart).await;
+    rib.release().await;
+    let established = (rib.loc_rib_count().await, rib.retained_stale(peer).await);
+    drop(others);
+    rib.release().await;
+    let all = 1 + usize::from(BURST);
+    assert_eq!(
+        (
+            established,
+            (rib.loc_rib_count().await, rib.retained_stale(peer).await),
+            rib.forwarded_since(mark).to_vec(),
+        ),
+        ((1, 0), (all, all), s1_tail_then("PeerGracefulRestart", 3)),
+        "((installed, stale) once S3 established, the same after delivery, \
+         session messages forwarded)"
+    );
 }
 
 /// A session that already ended in the RIB adds nothing when its task is

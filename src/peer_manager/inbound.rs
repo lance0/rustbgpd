@@ -671,6 +671,10 @@ impl PeerManager {
                     accepted_generation,
                     self.fleet_ingest.clone(),
                 );
+                if let Some(retained) = self.retained_dynamic.get(&dynamic_peer_key) {
+                    let (registration, retired_id) = &retained.retired;
+                    handle.inherit_rib_registration(registration, *retired_id);
+                }
 
                 let Ok(handle) = self
                     .provision_new_peer_session(

@@ -1395,7 +1395,8 @@ impl PeerSession {
     }
 
     /// Input is held only for the fleet-wide ingest bound: the backlog head
-    /// waits for fleet rows and the RIB channel has room. That is ordinary
+    /// waits for fleet rows, or a `PeerUp` for the replaced session's late
+    /// delivery, and the RIB channel has room. That is ordinary
     /// pacing while many peers send at once, not the full-channel overload
     /// of ADR-0078, so hold expiries follow the ingest gate's rule and a
     /// reload's policy changes still apply.
@@ -1455,6 +1456,10 @@ impl PeerSession {
     /// of `rib_backlog`, and the acquisition is armed in arrival order for
     /// the run loop.
     fn take_fleet_rows(&mut self, update: &mut RibUpdate) -> bool {
+        if let Some(tail) = self.predecessor_tail(update) {
+            self.fleet_acquire.get_or_insert(tail);
+            return false;
+        }
         let rows = self.fleet_ingest.rows_needed(update);
         if rows == 0 {
             // A message that needs no rows never waits. Any acquisition
@@ -1500,18 +1505,41 @@ impl PeerSession {
         let Some((head, _)) = self.rib_backlog.front() else {
             return;
         };
-        let rows = self.fleet_ingest.rows_needed(head);
-        if rows == 0 {
-            self.fleet_acquire = None;
-            return;
-        }
-        if self.fleet_acquire.is_none() {
-            self.fleet_acquire = Some(self.fleet_ingest.acquire(rows));
+        if let Some(tail) = self.predecessor_tail(head) {
+            self.fleet_acquire.get_or_insert(tail);
+        } else {
+            let rows = self.fleet_ingest.rows_needed(head);
+            if rows == 0 {
+                self.fleet_acquire = None;
+                return;
+            }
+            if self.fleet_acquire.is_none() {
+                self.fleet_acquire = Some(self.fleet_ingest.acquire(rows));
+            }
         }
         // Awaited in place, so a flush cancelled here keeps its place in
         // the fleet's queue.
         let acquired = poll_fleet_acquire(&mut self.fleet_acquire).await;
         self.admit_fleet_head(acquired);
+    }
+
+    /// A `PeerUp` and the registration context staged ahead of it wait, as
+    /// for fleet rows, while the session it replaces
+    /// still delivers its held messages from its own hand-off: admitted
+    /// first, it would reset that session's state before its end arrived,
+    /// clearing routes graceful restart retains, and the end would then be
+    /// discarded as superseded.
+    fn predecessor_tail(
+        &self,
+        update: &RibUpdate,
+    ) -> Option<rustbgpd_rib::ingest_budget::FleetAcquire> {
+        // The registration context staged ahead of the `PeerUp` waits with
+        // it, so an abort while waiting discards the whole registration.
+        if !matches!(update, RibUpdate::PeerUp { .. }) && !is_registration_context(update) {
+            return None;
+        }
+        let tail = self.established.registration().pending_tail()?;
+        Some(Box::pin(tail.acquire_owned()))
     }
 
     /// The RIB is gone before admitting a message: undo the local state
@@ -1597,6 +1625,10 @@ impl PeerSession {
     /// further read from this FIFO owner after the entire tail. Dropping the
     /// transaction cancels that wait; otherwise delivery ends as before.
     ///
+    /// Until the held messages are sent, a replacement that inherits this
+    /// session's registration holds its `PeerUp`
+    /// (see [`Self::predecessor_tail`]).
+    ///
     /// A `PeerUp` still held was never admitted, so the RIB never saw that
     /// epoch and has nothing of it to close. It is dropped with the
     /// registration context staged ahead of it and everything behind it:
@@ -1642,6 +1674,9 @@ impl PeerSession {
         let fleet = self.fleet_ingest.clone();
         // Armed for the first held message only; no later one reuses it.
         let mut armed = self.fleet_acquire.take();
+        // Published before the task ends, so the manager's replacement,
+        // started after the join, inherits it.
+        let tail = (!backlog.is_empty()).then(|| self.established.registration().hold_tail());
         tokio::spawn(async move {
             for (update, _) in backlog {
                 let mut update = late_session_end(update);
@@ -1661,6 +1696,10 @@ impl PeerSession {
                 if !reserved || reserve.send_item(update).is_err() {
                     return;
                 }
+            }
+            // A successor need not wait for the rollback read.
+            if let Some(tail) = tail {
+                tail.release().await;
             }
             if let Some(read) = rollback_read {
                 read.finish(&mut reserve).await;
@@ -4606,6 +4645,23 @@ fn late_session_end(update: RibUpdate) -> RibUpdate {
             RibUpdate::LateSessionEnd(Box::new(update))
         }
         update => update,
+    }
+}
+
+/// A session's late delivery as successors see it: `held` until its last
+/// message is sent, and until the inherited gate `behind` it opens.
+pub(crate) struct HeldTail {
+    pub(crate) held: Option<tokio::sync::OwnedSemaphorePermit>,
+    pub(crate) behind: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+impl HeldTail {
+    /// Open the gate once every delivery it covers has ended.
+    async fn release(self) {
+        if let Some(behind) = self.behind {
+            let _ = behind.acquire().await;
+        }
+        drop(self.held);
     }
 }
 

@@ -915,6 +915,188 @@ async fn helper_only_member_is_retained_from_its_sessions_own_end() {
     rib_task.abort();
 }
 
+/// The member's OPEN from `asn`: graceful restart for IPv4 unicast with the
+/// N bit, so its end is a restart whether its transport fails or its hold
+/// timer expires (RFC 8538), and a 3 s hold time.
+fn restarting_open(asn: u32) -> OpenMessage {
+    OpenMessage {
+        version: 4,
+        my_as: u16::try_from(asn).unwrap(),
+        hold_time: 3,
+        bgp_identifier: Ipv4Addr::new(10, 0, 0, 2),
+        capabilities: vec![
+            Capability::MultiProtocol {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+            },
+            Capability::FourOctetAs { asn },
+            Capability::GracefulRestart {
+                restart_state: false,
+                notification: true,
+                restart_time: 120,
+                families: vec![rustbgpd_wire::GracefulRestartFamily {
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                    forwarding_preserved: false,
+                }],
+            },
+        ],
+    }
+}
+
+/// Complete the member's handshake over `client` with [`restarting_open`].
+async fn establish_restarting(mgr: &mut PeerManager, client: &mut TcpStream) {
+    use super::collision::{read_bgp_message, send_bgp_message};
+    let mut buf = BytesMut::new();
+    assert!(matches!(
+        read_bgp_message(client, &mut buf).await,
+        Message::Open(_)
+    ));
+    send_bgp_message(client, &Message::Open(restarting_open(MEMBER_ASN))).await;
+    assert!(matches!(
+        read_bgp_message(client, &mut buf).await,
+        Message::Keepalive
+    ));
+    send_bgp_message(client, &Message::Keepalive).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !mgr.peers[&key(MEMBER)].handle().is_established() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the session establishes");
+    while let Ok(notification) = mgr.session_notify_rx.try_recv() {
+        mgr.handle_session_notification(notification).await;
+    }
+}
+
+/// One UPDATE from the member announcing `count` /24s from `first`.
+async fn announce_burst(client: &mut TcpStream, first: u8, count: u8) {
+    use rustbgpd_wire::{
+        AsPath, AsPathSegment, Ipv4NlriEntry, Ipv4Prefix, Ipv4UnicastMode, Origin, PathAttribute,
+        UpdateMessage,
+    };
+    let nlri: Vec<_> = (0..count)
+        .map(|index| Ipv4NlriEntry {
+            path_id: 0,
+            prefix: Ipv4Prefix::new(Ipv4Addr::new(10, first, index, 0), 24),
+        })
+        .collect();
+    let update = UpdateMessage::build(
+        &nlri,
+        &[],
+        &[
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![MEMBER_ASN])],
+            }),
+            PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+        ],
+        true,
+        false,
+        Ipv4UnicastMode::Body,
+    );
+    super::collision::send_bgp_message(client, &Message::Update(update)).await;
+}
+
+/// Wait, bounded, until the RIB reports `done` for the member.
+async fn until_retention(
+    rib_tx: &mpsc::Sender<RibUpdate>,
+    peer: PeerId,
+    done: impl Fn(usize, PeerRetention) -> bool,
+) -> (usize, PeerRetention) {
+    let mut last = None;
+    let reached = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let state = (loc_rib_count(rib_tx).await, retention(rib_tx, peer).await);
+            if done(state.0, state.1) {
+                return state;
+            }
+            last = Some(state);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    reached.unwrap_or_else(|_| panic!("the RIB never reached the expected state: {last:?}"))
+}
+
+/// A graceful-restart member's next routes wait for the fleet-wide ingest
+/// bound when its transport fails, so its restart end is held behind them.
+/// The idle retirement's bounded shutdown runs out and aborts the session,
+/// whose hand-off still waits for fleet rows. The member reconnects from
+/// the same AS before the rows return: the reconnect inherits the retired
+/// session's registration, so its `PeerUp` follows the held end, and the
+/// first route and the held burst are retained as stale instead of reset.
+/// Red proof: with the reconnect naming its predecessor only by id, its
+/// `PeerUp` resets the member's routes ahead of the end, which is then
+/// discarded, and nothing is ever retained.
+#[tokio::test]
+async fn retained_reconnect_waits_for_the_last_sessions_held_end() {
+    const ROWS: usize = 2 * rustbgpd_rib::ingest_budget::FLEET_BYPASS_ROWS;
+    const BURST: u8 = 80;
+    let (rib_tx, rib_rx) = mpsc::channel(64);
+    let (_query_tx, query_rx) = mpsc::channel(4);
+    let rib_task =
+        tokio::spawn(RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new()).run());
+    let fleet = rustbgpd_rib::ingest_budget::FleetIngest::with_rows(ROWS);
+    let mut mgr = manager_on(rib_tx.clone()).with_fleet_ingest(fleet.clone());
+    let mut client = accept(&mut mgr).await;
+    establish_restarting(&mut mgr, &mut client).await;
+    let peer = mgr.peers[&key(MEMBER)]
+        .transport_config
+        .rib_peer
+        .get()
+        .expect("the validated OPEN resolved its identity");
+    announce_burst(&mut client, 0, 1).await;
+    until_retention(&rib_tx, peer, |installed, _| installed == 1).await;
+
+    // Other sessions' input holds every fleet row.
+    let others = fleet.acquire(u32::try_from(ROWS).unwrap()).await.unwrap();
+    announce_burst(&mut client, 1, BURST).await;
+    // The session decoded the burst, so it now holds it for fleet rows and
+    // reads nothing more: the transport loss is found by its hold timer.
+    let counters = mgr.peers[&key(MEMBER)]
+        .transport_config
+        .neighbor_counters
+        .clone();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while counters.updates_received() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the session reads the burst");
+    drop_until_idle(&mut mgr, client).await;
+    assert!(
+        mgr.retained_dynamic[&key(MEMBER)].theirs,
+        "the session ended under graceful restart"
+    );
+
+    let mut client = accept(&mut mgr).await;
+    establish_restarting(&mut mgr, &mut client).await;
+    let second = mgr.peers[&key(MEMBER)].session_id();
+    drop(others);
+    let all = 1 + usize::from(BURST);
+    let (installed, retained) = until_retention(&rib_tx, peer, |installed, retention| {
+        installed == all && retention.stale_routes == all
+    })
+    .await;
+    assert_eq!((installed, retained.stale_routes), (all, all));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while mgr.peers[&key(MEMBER)]
+            .handle()
+            .rib_registration_owner(second)
+            != Some(second)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the reconnect registers once the held end is delivered");
+    drop(client);
+    rib_task.abort();
+}
+
 /// A retained member's reconnect is a replacement of its last session,
 /// which the peer manager retired when it went idle: the reconnect's
 /// `PeerUp` names it, and the member's first session names none. The
