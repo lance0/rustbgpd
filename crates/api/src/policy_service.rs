@@ -1326,6 +1326,13 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             self.import_roster.as_ref(),
         )?;
         let (address, interface) = (key.address, key.interface);
+        // An empty set would also drop the neighbor's inline import policy;
+        // removing the chain is Clear's job.
+        if req.policy_names.is_empty() {
+            return Err(Status::invalid_argument(
+                "policy_names must not be empty; use ClearNeighborImportChain",
+            ));
+        }
         let persist_permit = reserve_config_event_slot(self.config_tx.clone()).await?;
         let policy_names = req.policy_names;
         self.execute_owned_policy_mutation(
@@ -1364,6 +1371,13 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             self.import_roster.as_ref(),
         )?;
         let (address, interface) = (key.address, key.interface);
+        // An empty set would also drop the neighbor's inline export policy;
+        // removing the chain is Clear's job.
+        if req.policy_names.is_empty() {
+            return Err(Status::invalid_argument(
+                "policy_names must not be empty; use ClearNeighborExportChain",
+            ));
+        }
         let persist_permit = reserve_config_event_slot(self.config_tx.clone()).await?;
         let policy_names = req.policy_names;
         self.execute_owned_policy_mutation(
@@ -4088,6 +4102,58 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        assert!(matches!(peer_rx.try_recv(), Err(TryRecvError::Empty)));
+        assert!(matches!(config_rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    /// An empty neighbor chain would also delete the neighbor's inline policy,
+    /// so it is refused before any persistence slot or peer-manager command.
+    /// Without the guard the call waits on the unanswered actor, so the
+    /// paused-time bound turns that wait into a failure.
+    #[tokio::test(start_paused = true)]
+    async fn empty_neighbor_chain_set_is_invalid_argument() {
+        let (peer_tx, mut peer_rx) = mpsc::channel(4);
+        let (config_tx, mut config_rx) = mpsc::channel(4);
+        let svc = PolicyService::new(AuthTier::OperatorOnly, peer_tx, Some(config_tx), None);
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(1),
+            PolicyServiceRpc::set_neighbor_import_chain(
+                &svc,
+                Request::new(proto::SetNeighborImportChainRequest {
+                    address: "10.0.0.2".into(),
+                    policy_names: Vec::new(),
+                }),
+            ),
+        )
+        .await
+        .expect("an empty chain must be refused without waiting on an actor")
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            err.message(),
+            "policy_names must not be empty; use ClearNeighborImportChain"
+        );
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(1),
+            PolicyServiceRpc::set_neighbor_export_chain(
+                &svc,
+                Request::new(proto::SetNeighborExportChainRequest {
+                    address: "10.0.0.2".into(),
+                    policy_names: Vec::new(),
+                }),
+            ),
+        )
+        .await
+        .expect("an empty chain must be refused without waiting on an actor")
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            err.message(),
+            "policy_names must not be empty; use ClearNeighborExportChain"
+        );
 
         assert!(matches!(peer_rx.try_recv(), Err(TryRecvError::Empty)));
         assert!(matches!(config_rx.try_recv(), Err(TryRecvError::Empty)));
