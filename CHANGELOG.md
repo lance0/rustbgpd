@@ -11,6 +11,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.86.0] — 2026-12-07
+
 ### Security
 
 - Update `serde_json` to 1.0.157 for RUSTSEC-2026-0650, where parsing a

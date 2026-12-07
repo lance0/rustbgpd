@@ -289,6 +289,17 @@ small UPDATEs ahead of other sessions' queued session ends, and adds
 reload cases that could leave a peer under the wrong policy. It publishes no
 library crate and keeps wire 0.28.0, FSM 0.15.1 and RPKI 0.10.1. It ships on
 its per-change regression tests and main CI; no flagship receipt covers it.
+v0.86.0 (2026-12-07) is a minor release that removes the whole-table
+`RibService` family reads in favor of their paged forms, adds FlowSpec
+listing pages and opt-in live paging for interactive route listings, and
+removes old `rbgp` flag and value spellings. It restores a failed
+export-policy reload of a cohort through the bounded clean transition, keeps
+a graceful-restart peer's retained routes when it reconnects while its
+previous session's input is still queued, and stops the RT-Constrain hold
+cap from sending an early VPN End-of-RIB during selection deferral. It
+updates `serde_json` for two advisories, publishes no library crate and keeps
+wire 0.28.0, FSM 0.15.1 and RPKI 0.10.1. It ships on its per-change
+regression tests and main CI; no flagship receipt covers it.
 Under the [release checklist](release-checklist.md#flagship-operating-proof), a
 qualifying 24-hour management-load soak on the selected candidate is what a
 flagship operating claim requires; a release may ship without one when this
