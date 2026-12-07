@@ -1167,13 +1167,13 @@ mod linux {
 
         // `biased` + this arm order is the actor's starvation defense: shutdown
         // and desired-set changes always win, due timers beat pending packets
-        // (a garbage flood must not delay detection timeouts), and each receive
-        // arm reads at most `RECV_BUDGET` datagrams before the loop re-selects
+        // (a garbage flood must not delay detection timeouts), and a receive
+        // turn reads at most `RECV_BUDGET` datagrams before the loop re-selects
         // (readiness is kept when the budget ran out, so a still-loaded
-        // socket is picked up again on the very next turn).
-        // A sustained flood on an earlier rx arm can delay the later
-        // ones (biased arm order: single-hop v4, v6, then multihop v4, v6);
-        // rotate the rx arms per turn if that ever matters.
+        // socket is picked up again on the very next turn). The receive
+        // sockets share one unbiased arm (`next_readable`), so a sustained
+        // flood on one of them cannot starve the others' sessions into a
+        // Detect timeout.
         loop {
             let sleep = next_timer_sleep(&actor.timers);
             tokio::select! {
@@ -1216,19 +1216,30 @@ mod linux {
                 () = sleep => {
                     actor.fire_due_timers(metrics, status_tx).await;
                 }
-                guard = readable_or_pending(rx_v4.as_ref()) => {
-                    service_rx(&mut actor, guard, false, metrics, status_tx).await;
-                }
-                guard = readable_or_pending(rx_v6.as_ref()) => {
-                    service_rx(&mut actor, guard, false, metrics, status_tx).await;
-                }
-                guard = readable_or_pending(rx_mh_v4.as_ref()) => {
-                    service_rx(&mut actor, guard, true, metrics, status_tx).await;
-                }
-                guard = readable_or_pending(rx_mh_v6.as_ref()) => {
-                    service_rx(&mut actor, guard, true, metrics, status_tx).await;
+                (guard, multihop) = next_readable(
+                    rx_v4.as_ref(), rx_v6.as_ref(), rx_mh_v4.as_ref(), rx_mh_v6.as_ref(),
+                ) => {
+                    service_rx(&mut actor, guard, multihop, metrics, status_tx).await;
                 }
             }
+        }
+    }
+
+    /// Await whichever receive socket is readable first, with the multihop
+    /// flag of its mode. Unbiased on purpose: when several sockets are ready,
+    /// `select!` starts polling at a random arm, so each gets a fair share of
+    /// actor turns however hard any one of them is flooded.
+    async fn next_readable<'a>(
+        v4: Option<&'a UdpSocket>,
+        v6: Option<&'a UdpSocket>,
+        mh_v4: Option<&'a UdpSocket>,
+        mh_v6: Option<&'a UdpSocket>,
+    ) -> (std::io::Result<&'a UdpSocket>, bool) {
+        tokio::select! {
+            guard = readable_or_pending(v4) => (guard, false),
+            guard = readable_or_pending(v6) => (guard, false),
+            guard = readable_or_pending(mh_v4) => (guard, true),
+            guard = readable_or_pending(mh_v6) => (guard, true),
         }
     }
 
@@ -1251,13 +1262,32 @@ mod linux {
         let _ = rx.try_io(Interest::READABLE, || {
             let (read, drained) = drain_socket(rx.as_raw_fd(), RECV_BUDGET, multihop);
             pkts = read;
-            if drained {
+            if drained && !test_hold_ready(rx) {
                 Err(std::io::ErrorKind::WouldBlock.into())
             } else {
                 Ok(())
             }
         });
         pkts
+    }
+
+    /// Test seam: keep a drained receive socket bound to 0.0.0.0:3784 marked
+    /// ready, standing in for a flood that outpaces the actor's reads. Only
+    /// the flood tests bind that port in the test process, one at a time.
+    #[cfg(test)]
+    static HOLD_V4_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    #[cfg(test)]
+    fn test_hold_ready(rx: &UdpSocket) -> bool {
+        HOLD_V4_READY.load(std::sync::atomic::Ordering::Relaxed)
+            && rx
+                .local_addr()
+                .is_ok_and(|a| a.is_ipv4() && a.port() == BFD_CONTROL_PORT)
+    }
+
+    #[cfg(not(test))]
+    fn test_hold_ready(_rx: &UdpSocket) -> bool {
+        false
     }
 
     impl Actor {
@@ -3258,12 +3288,53 @@ mod linux {
         use super::super::state_change_channel;
         use super::{BfdRuntimeConfig, BfdSessionParams, prepare_runtime, spawn_prepared};
         use prometheus::Registry;
+        use rustbgpd_bfd::SessionState;
         use rustbgpd_telemetry::BgpMetrics;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
         use tokio::sync::{broadcast, watch};
         use tokio_util::sync::CancellationToken;
+
+        /// Both flood tests bind the real UDP/3784; with `SO_REUSEADDR` a
+        /// second actor would silently take the first one's datagrams.
+        static BFD_PORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+        fn session(peer: &str) -> BfdSessionParams {
+            let ip: std::net::IpAddr = peer.parse().expect("ip");
+            BfdSessionParams {
+                revision: 0,
+                peer: ip,
+                peer_label: peer.to_string(),
+                peer_interface: String::new(),
+                scope_id: None,
+                destination: std::net::SocketAddr::new(ip, 3784),
+                desired_min_tx_us: 100_000,
+                required_min_rx_us: 100_000,
+                detect_mult: 3,
+                strict: false,
+                enabled: true,
+                multihop: false,
+                source: None,
+            }
+        }
+
+        /// Blast garbage datagrams at 127.0.0.1:3784 from two blocking
+        /// threads until `stop` is set.
+        fn flood_v4(stop: &Arc<AtomicBool>) -> Vec<std::thread::JoinHandle<()>> {
+            (0..2)
+                .map(|_| {
+                    let stop = Arc::clone(stop);
+                    std::thread::spawn(move || {
+                        let s = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind flooder");
+                        let buf = [0u8; 24];
+                        while !stop.load(Ordering::Relaxed) {
+                            let _ = s.send_to(&buf, "127.0.0.1:3784");
+                        }
+                    })
+                })
+                .collect()
+        }
 
         async fn wait_status(
             rx: &mut watch::Receiver<Vec<super::super::BfdStatus>>,
@@ -3286,22 +3357,9 @@ mod linux {
 
         #[tokio::test]
         async fn shutdown_is_serviced_under_packet_flood() {
+            let _port = BFD_PORT.lock().await;
             let config = BfdRuntimeConfig {
-                sessions: vec![BfdSessionParams {
-                    revision: 0,
-                    peer: "127.0.0.9".parse().expect("ip"),
-                    peer_label: "127.0.0.9".to_string(),
-                    peer_interface: String::new(),
-                    scope_id: None,
-                    destination: "127.0.0.9:3784".parse().expect("socket address"),
-                    desired_min_tx_us: 100_000,
-                    required_min_rx_us: 100_000,
-                    detect_mult: 3,
-                    strict: false,
-                    enabled: true,
-                    multihop: false,
-                    source: None,
-                }],
+                sessions: vec![session("127.0.0.9")],
             };
             let prepared = prepare_runtime(&config).expect("actor sockets open");
             let (status_tx, mut status_rx) = watch::channel(Vec::new());
@@ -3329,18 +3387,7 @@ mod linux {
             // Blast garbage datagrams at the BFD port from blocking threads
             // for the whole shutdown window.
             let stop = Arc::new(AtomicBool::new(false));
-            let flooders: Vec<_> = (0..2)
-                .map(|_| {
-                    let stop = Arc::clone(&stop);
-                    std::thread::spawn(move || {
-                        let s = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind flooder");
-                        let buf = [0u8; 24];
-                        while !stop.load(Ordering::Relaxed) {
-                            let _ = s.send_to(&buf, "127.0.0.1:3784");
-                        }
-                    })
-                })
-                .collect();
+            let flooders = flood_v4(&stop);
             tokio::time::sleep(Duration::from_millis(200)).await;
 
             // Demand shutdown mid-flood: the drain (which clears the status)
@@ -3355,6 +3402,91 @@ mod linux {
                 drained,
                 "BFD actor failed to service shutdown under a packet flood"
             );
+            handle.shutdown().await;
+        }
+
+        /// A sustained flood on the single-hop IPv4 receive socket must not
+        /// starve the IPv6 one. The `::1` session's own control packets loop
+        /// back to the actor (no peer needed), so it holds Up exactly as long
+        /// as the IPv6 socket keeps being read; starving that socket fires its
+        /// Detect timer and takes it Down.
+        // Multi-thread: a permanently ready socket keeps the actor's task
+        // from yielding, so the test and the timer driver need another worker.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn flood_on_one_receive_socket_does_not_starve_another() {
+            if std::net::UdpSocket::bind("[::1]:0").is_err() {
+                eprintln!("skipping: host has no usable IPv6 loopback");
+                return;
+            }
+            let _port = BFD_PORT.lock().await;
+            let v6_peer: std::net::IpAddr = "::1".parse().expect("ip");
+            // The v4 session only opens the IPv4 socket, which sorts first.
+            let config = BfdRuntimeConfig {
+                sessions: vec![session("127.0.0.9"), session("::1")],
+            };
+            let prepared = prepare_runtime(&config).expect("actor sockets open");
+            let (status_tx, mut status_rx) = watch::channel(Vec::new());
+            let (event_tx, mut events) = broadcast::channel(64);
+            let (_desired_tx, desired_rx) = watch::channel(config);
+            let (state_change_tx, _state_change_rx) = state_change_channel();
+            let shutdown = CancellationToken::new();
+            let metrics = BgpMetrics::with_registry(Registry::new());
+            let handle = spawn_prepared(
+                prepared,
+                desired_rx,
+                metrics,
+                status_tx,
+                event_tx,
+                state_change_tx,
+                shutdown.clone(),
+            )
+            .expect("actor spawns with two sessions");
+
+            let v6_up = |statuses: &[super::super::BfdStatus]| {
+                statuses
+                    .iter()
+                    .any(|s| s.peer == v6_peer && s.state == SessionState::Up)
+            };
+            let came_up = tokio::time::timeout(Duration::from_secs(10), async {
+                while !v6_up(&status_rx.borrow_and_update()) {
+                    status_rx.changed().await.expect("actor alive");
+                }
+            })
+            .await
+            .is_ok();
+            assert!(came_up, "::1 BFD session never came Up over loopback");
+            while events.try_recv().is_ok() {}
+
+            // Two loopback threads do not reliably outpace the actor's reads,
+            // so also hold the IPv4 socket ready once drained: the actor then
+            // sees it permanently ready, as under a faster flood.
+            super::HOLD_V4_READY.store(true, Ordering::Relaxed);
+            let stop = Arc::new(AtomicBool::new(false));
+            let flooders = flood_v4(&stop);
+            // Three detect times. The last packet before the flood may still
+            // advertise the 1 s slow transmit rate of a session that is not yet
+            // Up (RFC 5880 §6.8.3), so detection takes up to 3 x 1 s.
+            let window = Duration::from_secs(9);
+            let flap = tokio::time::timeout(window, async {
+                loop {
+                    match events.recv().await {
+                        Ok(event) if event.peer == v6_peer => return Some(event),
+                        Ok(_) => {}
+                        Err(_) => return None,
+                    }
+                }
+            })
+            .await;
+            super::HOLD_V4_READY.store(false, Ordering::Relaxed);
+            stop.store(true, Ordering::Relaxed);
+            for f in flooders {
+                let _ = f.join();
+            }
+            assert!(
+                flap.is_err(),
+                "::1 BFD session left Up while the IPv4 socket was flooded: {flap:?}"
+            );
+            assert!(v6_up(&status_rx.borrow()), "::1 BFD session is not Up");
             handle.shutdown().await;
         }
     }
