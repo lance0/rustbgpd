@@ -231,6 +231,22 @@ fn line_mentions_secret(line: &str) -> bool {
         .any(|marker| key.contains(marker))
 }
 
+/// serde quotes the offending value in `invalid type`, `invalid value` and
+/// `unknown variant` messages (`` invalid type: integer `12345678`, expected
+/// a string ``). On a redacted line keep only the error kind and what was
+/// expected; the expectation comes from the schema, never from the input.
+fn redact_label(label: &str) -> String {
+    for kind in ["invalid type", "invalid value", "unknown variant"] {
+        if label.starts_with(kind) {
+            return match label.rsplit_once(", expected ") {
+                Some((_, expected)) => format!("{kind}: expected {expected}"),
+                None => kind.to_string(),
+            };
+        }
+    }
+    label.to_string()
+}
+
 /// Render a source snippet with an underlined span, rustc-style.
 fn render_snippet(
     source: &str,
@@ -294,7 +310,7 @@ fn render_snippet(
             out,
             "{line_num} | <line contains sensitive material, redacted>"
         );
-        let _ = write!(out, "{pad} | ^ {label}");
+        let _ = write!(out, "{pad} | ^ {}", redact_label(label));
     } else {
         let _ = writeln!(out, "{line_num} | {line_text}");
         let _ = write!(
@@ -678,6 +694,72 @@ hold_time = 90
             rendered.contains("config.toml:8:") || rendered.contains("config.toml:9:"),
             "got: {rendered}"
         );
+    }
+
+    #[test]
+    fn type_error_on_secret_key_keeps_value_out_of_label() {
+        // Every secret below sits on (or in the table opened on) line 12.
+        let neighbor = "[global]\nasn = 65000\nrouter_id = \"1.2.3.4\"\nlisten_port = 179\n\n\
+                        [global.telemetry]\nlog_format = \"json\"\n\n\
+                        [[neighbors]]\naddress = \"10.0.0.1\"\nremote_asn = 65001\n";
+        let ao = "send_id = 1, recv_id = 2, algorithm = \"hmac(sha256)\"";
+        let hex = &["0x12345678", "12345678", "305419896"][..];
+        // serde quotes the value in a plain type error, so md5_password must
+        // keep the error kind without it. TCP-AO keys go through an untagged
+        // keyring enum whose error names no value; pin that it stays so.
+        let expected = Some("^ invalid type: expected a string");
+        for (secret, forms, label) in [
+            (
+                "md5_password = 12345678\n".to_string(),
+                &["12345678"][..],
+                expected,
+            ),
+            (
+                "md5_password = 1234.5678\n".to_string(),
+                &["1234.5678", "1234", "5678"][..],
+                expected,
+            ),
+            (
+                format!(
+                    "[neighbors.tcp_ao]\nkey = 0x12345678\n{}\n",
+                    ao.replace(", ", "\n")
+                ),
+                hex,
+                None,
+            ),
+            (
+                format!("tcp_ao = {{ key = 0x12345678, {ao} }}\n"),
+                hex,
+                None,
+            ),
+        ] {
+            let source = format!("{neighbor}{secret}");
+            let rendered = super::super::Config::load_toml_with_diagnostics(&source, "config.toml")
+                .expect_err(&secret);
+            for form in forms {
+                assert!(!rendered.contains(form), "{form} leaked: {rendered}");
+            }
+            assert!(rendered.contains("redacted"), "got: {rendered}");
+            assert!(rendered.contains("--> config.toml:12:"), "got: {rendered}");
+            assert!(rendered.contains("| ^ "), "got: {rendered}");
+            if let Some(label) = label {
+                assert!(rendered.contains(label), "got: {rendered}");
+            }
+        }
+    }
+
+    #[test]
+    fn redact_label_drops_quoted_values() {
+        assert_eq!(
+            redact_label("invalid value: string \"s3cr3t, expected x\", expected a key"),
+            "invalid value: expected a key"
+        );
+        assert_eq!(
+            redact_label("unknown variant `s3cr3t`, expected `a` or `b`"),
+            "unknown variant: expected `a` or `b`"
+        );
+        assert_eq!(redact_label("invalid type: integer `1`"), "invalid type");
+        assert_eq!(redact_label("AS 0 is reserved"), "AS 0 is reserved");
     }
 
     #[test]
