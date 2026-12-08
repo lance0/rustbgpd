@@ -122,7 +122,11 @@ Preferred posture:
   path is the multi-tenant / multi-host fallback.
 - If you need to expose monitoring directly, prefer a dedicated
   `max_tier = "sensitive_read"` listener over exposing the mutating control
-  surface.
+  surface. Such a listener, and observer or automation principals, cannot
+  run `rbgp config diff` or `config plan`: those RPCs are `operator_only`
+  because they compare caller-supplied TOML with the live config, so a
+  changed/unchanged verdict on `md5_password` or `tcp_ao.key` would confirm
+  a guessed secret.
 - Listener `max_tier` is a listener-level boundary; per-client RBAC is layered on top
   via the ADR-0064 per-method tiers (`read`, `sensitive_read`, `mutating`,
   `operator_only`) cataloged in `docs/reference/grpc-method-inventory.md` and
@@ -454,10 +458,10 @@ bytes are accepted, so candidate bytes never survive at a pathname. A crash
 between exclusive creation and unlink can leave an empty owner-only stub;
 unlink failure disables that request before ingress. The RPC is
 disabled when its authority is unavailable and admits one active stream
-process-wide. If busy, one nonpreemptive operator Plan or Apply may wait under
-its original 30-minute deadline; lower roles and a second operator waiter fail
-with `RESOURCE_EXHAUSTED`, and lower roles cannot steal a released slot while
-that waiter is registered. This bounded waiter is not a general queue.
+process-wide. Both methods are `operator_only`. If busy, one nonpreemptive
+operator Plan or Apply may wait under its original 30-minute deadline; a second
+waiter fails with `RESOURCE_EXHAUSTED`. This bounded waiter is not a general
+queue.
 Listeners without mTLS/bearer or owner-only UDS authentication are rejected
 before admission or storage access. A client disconnect after handoff cannot release the admission slot or
 candidate before the existing planner replies or the original 30-minute

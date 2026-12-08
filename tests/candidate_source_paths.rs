@@ -1,10 +1,10 @@
 //! External sources named by a candidate sent through `rbgp config plan`
 //! (`StreamPlanConfigTransaction`) against a live daemon.
 //!
-//! An observer may name only files under the running config's policy
-//! directories, and an operator may name any file. Neither gets the file's
-//! text back in an error. A FIFO or a device is refused without blocking
-//! the daemon, which keeps answering other requests.
+//! Planning is operator-only, so an observer is refused before any named
+//! file is opened. An operator may name any file and gets no file text back
+//! in an error. A FIFO or a device is refused without blocking the daemon,
+//! which keeps answering other requests.
 
 #[path = "support/mod.rs"]
 mod support;
@@ -209,35 +209,34 @@ rpol_files = ["{policy}/edge.rpol"]
         }
         Some(_) => {}
     };
-    let outside = "is not a file under the accepted config's policy directories";
+    let denied =
+        "StreamPlanConfigTransaction is a operator_only RPC requiring at least role operator";
 
-    // Disclosure: the observer names the listener's own token file. An
-    // operator may name it, and still gets no file text back.
+    // Disclosure: the observer names the listener's own token file and is
+    // refused by tier. An operator may name it, and still gets no file text
+    // back.
     let disclosure = candidate(&config, &staged, "disclosure.toml", &token);
-    expect("observer disclosure", plan(&observer, &disclosure), outside);
+    expect("observer disclosure", plan(&observer, &disclosure), denied);
     expect(
         "operator disclosure",
         plan(&operator, &disclosure),
         "observer.token:1:1: ",
     );
 
-    // A FIFO inside the policy directory, from either caller.
+    // A FIFO inside the policy directory: refused by tier for the observer,
+    // and as a non-regular file for the operator.
     let piped = candidate(&config, &staged, "fifo.toml", &fifo);
-    expect(
-        "observer FIFO",
-        plan(&observer, &piped),
-        "not a regular file",
-    );
+    expect("observer FIFO", plan(&observer, &piped), denied);
     expect(
         "operator FIFO",
         plan(&operator, &piped),
         "not a regular file",
     );
 
-    // A device: outside the policy directories for the observer, and
-    // refused without an unbounded read for the operator.
+    // A device: refused by tier for the observer, and without an unbounded
+    // read for the operator.
     let zero = candidate(&config, &staged, "zero.toml", Path::new("/dev/zero"));
-    expect("observer /dev/zero", plan(&observer, &zero), outside);
+    expect("observer /dev/zero", plan(&observer, &zero), denied);
     expect(
         "operator /dev/zero",
         plan(&operator, &zero),

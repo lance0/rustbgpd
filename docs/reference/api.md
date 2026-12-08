@@ -267,7 +267,7 @@ for `grpc_authz` logs and the related Prometheus metrics live in
 | Service | Read-only RPCs | Mutating RPCs rejected on `read_only` |
 |---------|----------------|---------------------------------------|
 | `GlobalService` | `GetGlobal` | — |
-| `ConfigService` | `DiffRuntimeConfig`, `PlanConfigTransaction`, `StreamPlanConfigTransaction`, `GetConfigTransactionStatus`, `GetLastSighupReload`, `GetEffectiveConfig`, `ListConfigHistory`, `PreviewConfigRollback` | `StreamApplyConfigTransaction`, `ApplyConfigTransaction` (pure `[[fib_tables]]`, pure `[[dynamic_neighbors]]`, static `[[neighbors]]` add/delete/modify, catalog-only policy/neighbor-set/peer-group/global-chain changes, pure live policy-chain impact for static neighbors and accepted dynamic peers, or peer-group/session reshape impact for static members and live dynamic sessions; mixed or unsupported candidates rejected without mutation), `ConfirmConfigTransaction`, `AbortConfigTransaction`, `RollbackConfigTransaction` |
+| `ConfigService` | `GetConfigTransactionStatus`, `GetLastSighupReload`, `GetEffectiveConfig`, `ListConfigHistory`, `PreviewConfigRollback` | `DiffRuntimeConfig`, `PlanConfigTransaction`, `StreamPlanConfigTransaction` (operator-only: they compare candidate TOML with the live config, including its secrets), `StreamApplyConfigTransaction`, `ApplyConfigTransaction` (pure `[[fib_tables]]`, pure `[[dynamic_neighbors]]`, static `[[neighbors]]` add/delete/modify, catalog-only policy/neighbor-set/peer-group/global-chain changes, pure live policy-chain impact for static neighbors and accepted dynamic peers, or peer-group/session reshape impact for static members and live dynamic sessions; mixed or unsupported candidates rejected without mutation), `ConfirmConfigTransaction`, `AbortConfigTransaction`, `RollbackConfigTransaction` |
 | `NeighborService` | `ListNeighbors`, `GetNeighborState`, `ListDynamicNeighbors` | `AddNeighbor`, `DeleteNeighbor`, `EnableNeighbor`, `DisableNeighbor`, `SoftResetIn`, `RefreshOutbound`, `ReplayOutbound`, `ResetNeighbor`, `AddDynamicNeighbor`, `DeleteDynamicNeighbor`, `SetGracefulShutdown` |
 | `PolicyService` | `ListPolicies`, `GetPolicy`, `ListNeighborSets`, `GetNeighborSet`, `GetGlobalPolicyChains`, `GetNeighborPolicyChains`, `ExplainImportPolicy`, `ListRejectedRoutes`, `TestPolicy`, `ComparePolicy`, `GetPolicyStats`, `GetValidationPolicyPosture`, `ListConditionalAdvertisements` | `SetPolicy`, `DeletePolicy`, `SetNeighborSet`, `DeleteNeighborSet`, `SetGlobalImportChain`, `SetGlobalExportChain`, `ClearGlobalImportChain`, `ClearGlobalExportChain`, `SetNeighborImportChain`, `SetNeighborExportChain`, `ClearNeighborImportChain`, `ClearNeighborExportChain` |
 | `PeerGroupService` | `ListPeerGroups`, `GetPeerGroup` | `SetPeerGroup`, `DeletePeerGroup`, `SetNeighborPeerGroup`, `ClearNeighborPeerGroup` |
@@ -802,9 +802,9 @@ retain tonic's 4 MiB decode default.
 
 | RPC | Description |
 |-----|-------------|
-| `DiffRuntimeConfig` | Validate candidate TOML and compare it against the daemon's live runtime config snapshot |
-| `PlanConfigTransaction` | Validate candidate TOML, return a runtime snapshot token, and classify v1 transaction support without mutating daemon state |
-| `StreamPlanConfigTransaction` | Outside-v1 authenticated client stream for plan-only candidates larger than the unary ceiling; returns the unchanged plan plus an optional ephemeral plan token |
+| `DiffRuntimeConfig` | Operator-tier. Validate candidate TOML and compare it against the daemon's live runtime config snapshot |
+| `PlanConfigTransaction` | Operator-tier. Validate candidate TOML, return a runtime snapshot token, and classify v1 transaction support without mutating daemon state |
+| `StreamPlanConfigTransaction` | Outside-v1 authenticated operator stream for plan-only candidates larger than the unary ceiling; returns the unchanged plan plus an optional ephemeral plan token |
 | `StreamApplyConfigTransaction` | Outside-v1 authenticated operator stream that consumes an exact streamed-plan binding and invokes the existing transaction executor |
 | `ApplyConfigTransaction` | Operator-tier commit entry point for ADR-0076 config transactions; currently commits one pure runtime family at a time: full-set `[[fib_tables]]`, full-set `[[dynamic_neighbors]]`, static `[[neighbors]]` add/delete/modify changes, catalog-only policy/neighbor-set/peer-group/global-chain changes, pure live policy-chain impact for static neighbors and accepted dynamic peers, or peer-group/session reshape impact for static members with post-persist best-effort reset of live dynamic sessions |
 | `ConfirmConfigTransaction` | Confirm a pending confirmed transaction before its timer expires |
@@ -876,10 +876,8 @@ than 1 MiB, then one end frame carrying the exact aggregate length and raw
 384 MiB, idle input at 60 seconds, and the whole admission through planner
 reply at 30 minutes. One stream is active process-wide across all listeners.
 When it is busy, exactly one operator Plan or Apply may wait without preemption
-under that request's original 30-minute deadline. Observer/automation Plan,
-a second operator waiter, and lower-role calls while the waiter is registered
-return `RESOURCE_EXHAUSTED`; this is one bounded priority waiter, not a general
-queue. The listener must authenticate clients (mTLS, bearer token, or the
+under that request's original 30-minute deadline. A second waiter returns
+`RESOURCE_EXHAUSTED`; this is one bounded waiter, not a general queue. The listener must authenticate clients (mTLS, bearer token, or the
 owner-only UDS identity).
 The owner-only descriptor-relative spool file is unlinked immediately after
 open, before any candidate bytes are accepted, so candidate bytes never survive
@@ -887,11 +885,8 @@ at a pathname. A crash between exclusive creation and unlink can leave an empty
 owner-only stub; unlink failure rejects the request before ingress.
 A `COMMITTABLE` streamed plan additionally carries `plan_token`, a UUIDv4
 bound in memory to the runtime token, candidate digest, and length for 30
-minutes. At most 256 bindings are live. Lower-role issuance evicts the oldest
-lower-role binding and fails with `RESOURCE_EXHAUSTED` if every binding is
-operator-issued; operator issuance evicts the oldest lower-role binding first,
-then the oldest operator binding. Consumption is role-agnostic, so an operator
-may apply an exact binding issued by observer/automation Plan. `NOOP`,
+minutes. At most 256 bindings are live; a new binding evicts the oldest.
+`NOOP`,
 `REJECTED`, and failed plans never issue one. Streamed Apply
 validates all framing and Apply metadata before atomically consuming the exact
 token/runtime/digest/length binding. A mismatch preserves the token; an

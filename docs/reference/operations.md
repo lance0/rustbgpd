@@ -331,7 +331,11 @@ When the daemon is already running, compare a candidate file against the live
 runtime snapshot instead of the on-disk file, then plan/apply a supported
 transaction with an optimistic runtime snapshot token:
 
-`rbgp` is the supported CLI spelling.
+`rbgp` is the supported CLI spelling. `config diff` and `config plan` need an
+operator credential, like `config apply`: they compare the candidate with the
+live config, including its MD5 and TCP-AO secrets, so a lower-tier caller is
+refused with `PERMISSION_DENIED`. `config effective` and `config diff
+--history N` remain available to observers.
 
 > **Before the first runtime change.** Any mutation that persists rewrites the
 > config file in canonical form: comments and formatting are not preserved,

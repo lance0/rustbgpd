@@ -794,8 +794,8 @@ mod tests {
             peer_mgr_tx,
             authenticated_transport,
             None,
-            AuthTier::SensitiveRead,
-            PrincipalRole::Observer,
+            AuthTier::OperatorOnly,
+            PrincipalRole::Operator,
             AuthTier::OperatorOnly,
         )
         .await
@@ -1243,7 +1243,7 @@ mod tests {
             candidate_toml,
             expected_runtime_snapshot_token,
             verify_external_inputs: true,
-            operator_sources: false,
+            operator_sources: true,
             reply,
         } = peer_rx.recv().await.unwrap()
         else {
@@ -1267,7 +1267,7 @@ mod tests {
         let tokens = state.tokens.lock().unwrap();
         assert_eq!(tokens.len(), 1);
         assert_eq!(tokens[0].token, token);
-        assert!(!tokens[0].issuer_is_operator);
+        assert!(tokens[0].issuer_is_operator);
         assert_eq!(tokens[0].runtime_snapshot_token, "kv1:runtime:7");
         assert_eq!(tokens[0].candidate_sha256, Sha256::digest(&candidate)[..]);
         assert_eq!(tokens[0].candidate_length, candidate.len() as u64);
@@ -2151,6 +2151,9 @@ mod tests {
                 .await
         });
         yield_until(|| state.try_admit().is_err()).await;
+        // Planning is operator-only, and one operator may wait for the slot;
+        // occupy that waiter so the busy call must fail rather than queue.
+        state.operator_waiter.store(true, Ordering::Release);
         let busy = tokio::time::timeout(
             Duration::from_secs(1),
             second_listener
@@ -2162,6 +2165,7 @@ mod tests {
         .expect("busy RPC queued or reached the peer manager")
         .unwrap_err();
         assert_eq!(busy.code(), tonic::Code::ResourceExhausted);
+        state.operator_waiter.store(false, Ordering::Release);
         pre_handoff.abort();
         drop(frame_tx);
         yield_until(|| state.try_admit().is_ok()).await;
@@ -2203,7 +2207,7 @@ mod tests {
                 receive.await.unwrap()
             })
         });
-        let lower = spawn_listener(Arc::clone(&state), peer_tx.clone(), true).await;
+        let holder = spawn_listener(Arc::clone(&state), peer_tx.clone(), true).await;
         let operator = spawn_listener_with_apply(
             Arc::clone(&state),
             peer_tx,
@@ -2215,10 +2219,10 @@ mod tests {
         )
         .await;
 
-        let mut lower_client = lower.client.clone();
+        let mut holder_client = holder.client.clone();
         let active = tokio::spawn(async move {
-            lower_client
-                .stream_plan_config_transaction(futures::stream::iter(frames(b"lower", None)))
+            holder_client
+                .stream_plan_config_transaction(futures::stream::iter(frames(b"holder", None)))
                 .await
         });
         let PeerManagerCommand::PlanConfigTransaction { reply, .. } = peer_rx.recv().await.unwrap()
@@ -2253,10 +2257,10 @@ mod tests {
                 .ends_with("outcome=planned_after_operator_wait")
         );
 
-        let mut lower_client = lower.client.clone();
+        let mut holder_client = holder.client.clone();
         let active = tokio::spawn(async move {
-            lower_client
-                .stream_plan_config_transaction(futures::stream::iter(frames(b"lower", None)))
+            holder_client
+                .stream_plan_config_transaction(futures::stream::iter(frames(b"holder", None)))
                 .await
         });
         let PeerManagerCommand::PlanConfigTransaction { reply, .. } = peer_rx.recv().await.unwrap()

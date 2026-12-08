@@ -292,6 +292,9 @@ impl proto::config_service_server::ConfigService for ConfigService {
         &self,
         request: Request<proto::DiffRuntimeConfigRequest>,
     ) -> Result<Response<proto::DiffRuntimeConfigResponse>, Status> {
+        if let Some(status) = read_only_rejection(self.max_tier) {
+            return Err(status);
+        }
         set_request_summary(
             &request,
             diff_runtime_config_summary(&request.get_ref().candidate_toml),
@@ -318,6 +321,9 @@ impl proto::config_service_server::ConfigService for ConfigService {
         &self,
         request: Request<proto::PlanConfigTransactionRequest>,
     ) -> Result<Response<proto::ConfigTransactionPlanResponse>, Status> {
+        if let Some(status) = read_only_rejection(self.max_tier) {
+            return Err(status);
+        }
         set_request_summary(
             &request,
             plan_config_transaction_summary(
@@ -351,6 +357,9 @@ impl proto::config_service_server::ConfigService for ConfigService {
         &self,
         request: Request<tonic::Streaming<proto::StreamPlanConfigTransactionRequest>>,
     ) -> Result<Response<proto::StreamPlanConfigTransactionResponse>, Status> {
+        if let Some(status) = read_only_rejection(self.max_tier) {
+            return Err(status);
+        }
         stream::stream_plan_config_transaction(
             self.stream_plan.as_ref(),
             self.stream_plan_authenticated_transport,
@@ -1744,6 +1753,32 @@ mod tests {
             calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Ok(Reply::default()) })
         })
+    }
+
+    /// Diff and plan compare candidate TOML with live secrets, so a read-only
+    /// service refuses them in the handler, behind the tower layer, before
+    /// the peer manager sees a command.
+    #[tokio::test(start_paused = true)]
+    async fn read_only_service_rejects_config_diff_and_plan() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let svc = ConfigService::new(AuthTier::SensitiveRead, tx);
+        let results = [
+            svc.diff_runtime_config(Request::new(proto::DiffRuntimeConfigRequest::default()))
+                .await
+                .map(drop),
+            svc.plan_config_transaction(Request::new(
+                proto::PlanConfigTransactionRequest::default(),
+            ))
+            .await
+            .map(drop),
+        ];
+        for result in results {
+            assert_eq!(result.unwrap_err().code(), tonic::Code::PermissionDenied);
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "no command reaches the peer manager"
+        );
     }
 
     /// The handler refuses every transaction mutation on a read-only service

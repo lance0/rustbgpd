@@ -402,7 +402,7 @@ async fn audit_layer_records_handler_error_status() {
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
 
     let text = gather_text(&metrics);
-    assert!(text.contains("tier=\"sensitive_read\""));
+    assert!(text.contains("tier=\"operator_only\""));
     assert!(text.contains("result=\"handler_invalid_argument\""));
 }
 
@@ -661,11 +661,11 @@ async fn tier_enforcement_allows_observer_sensitive_read() {
     let mut service = layer.layer(RoleCaptureService(Arc::clone(&captured)));
     for request in [
         Request::builder()
-            .uri("/rustbgpd.v1.ConfigService/DiffRuntimeConfig")
+            .uri("/rustbgpd.v1.GlobalService/GetGlobal")
             .body(Body::empty())
             .unwrap(),
         Request::builder()
-            .uri("/rustbgpd.v1.ConfigService/DiffRuntimeConfig")
+            .uri("/rustbgpd.v1.GlobalService/GetGlobal")
             .header("authorization", "Bearer wrong")
             .body(Body::empty())
             .unwrap(),
@@ -680,7 +680,7 @@ async fn tier_enforcement_allows_observer_sensitive_read() {
     assert!(!failed_text.contains("result=\"handler_ok\""));
 
     let request = Request::builder()
-        .uri("/rustbgpd.v1.ConfigService/DiffRuntimeConfig")
+        .uri("/rustbgpd.v1.GlobalService/GetGlobal")
         .header("authorization", "Bearer secret")
         .body(Body::empty())
         .unwrap();
@@ -772,6 +772,71 @@ async fn tier_enforcement_allows_operator_only_for_operator() {
 
     let text = gather_text(&metrics);
     assert!(text.contains("result=\"handler_ok\""));
+}
+
+/// `DiffRuntimeConfig`, `PlanConfigTransaction` and
+/// `StreamPlanConfigTransaction` compare caller-supplied TOML with the live
+/// config, which holds raw `md5_password` and `tcp_ao.key` values, so a
+/// field's changed/unchanged verdict would confirm a guessed secret. Only an
+/// operator may call them; observer and automation roles are denied.
+#[tokio::test]
+async fn config_diff_and_plan_require_operator_role() {
+    const PATHS: [&str; 3] = [
+        "/rustbgpd.v1.ConfigService/DiffRuntimeConfig",
+        "/rustbgpd.v1.ConfigService/PlanConfigTransaction",
+        "/rustbgpd.v1.ConfigService/StreamPlanConfigTransaction",
+    ];
+    for role in [
+        PrincipalRole::Observer,
+        PrincipalRole::Automation,
+        PrincipalRole::Operator,
+    ] {
+        let metrics = BgpMetrics::new();
+        let context = tier_test_context(
+            "tcp://127.0.0.1:50051",
+            AuthTier::OperatorOnly,
+            GrpcAuthnKind::BearerToken,
+            "caller.example",
+            role,
+        )
+        .with_bearer_token(Some("secret"));
+        let captured = Arc::new(Mutex::new(None));
+        let mut service = GrpcAuthzLayer::new(context, metrics.clone())
+            .layer(RoleCaptureService(Arc::clone(&captured)));
+        for path in PATHS {
+            let request = Request::builder()
+                .uri(path)
+                .header("authorization", "Bearer secret")
+                .body(Body::empty())
+                .unwrap();
+            let response = service.call(request).await.unwrap();
+            let status = tonic::Status::from_header_map(response.headers());
+            if role == PrincipalRole::Operator {
+                assert!(status.is_none(), "{path} must reach the operator handler");
+                assert_eq!(response.status(), http::StatusCode::OK);
+                assert_eq!(*captured.lock().unwrap(), Some(PrincipalRole::Operator));
+            } else {
+                assert_eq!(
+                    status.map(|status| status.code()),
+                    Some(tonic::Code::PermissionDenied),
+                    "{path} must be denied to role {}",
+                    role.as_str()
+                );
+                assert!(
+                    captured.lock().unwrap().is_none(),
+                    "{path} reached the handler"
+                );
+            }
+        }
+        let text = gather_text(&metrics);
+        if role == PrincipalRole::Operator {
+            assert!(text.contains("result=\"handler_ok\""));
+            assert!(!text.contains("result=\"role_tier_denied\""));
+        } else {
+            assert!(text.contains("result=\"role_tier_denied\""));
+            assert!(text.contains("tier=\"operator_only\""));
+        }
+    }
 }
 
 #[tokio::test]
@@ -930,7 +995,7 @@ async fn unmapped_denial_names_principal_and_roles_entry_fix() {
     let layer = GrpcAuthzLayer::new(context, metrics);
     let mut service = layer.layer(EchoService);
     let request = Request::builder()
-        .uri("/rustbgpd.v1.ConfigService/DiffRuntimeConfig")
+        .uri("/rustbgpd.v1.GlobalService/GetGlobal")
         .body(Body::empty())
         .unwrap();
 
