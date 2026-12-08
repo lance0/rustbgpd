@@ -8564,3 +8564,73 @@ async fn failed_generation_restores_a_replaced_members_restart_countdown() {
     assert!(!harness.mgr.max_prefix_latches.contains_key(&member));
     harness.shutdown().await;
 }
+
+/// A failed generation that cleared a latched member's `admin_down` in place
+/// replays the member's prior: the key comes back, and the max-prefix latch
+/// (generation and deadline) and the crash record are as they were.
+#[tokio::test(start_paused = true)]
+async fn failed_generation_restores_a_held_members_admin_down_and_keeps_its_incidents() {
+    use super::session_crash::{crash_primary, install_crashing_primary};
+
+    let fixture = RsFixture::new();
+    let base = fixture
+        .base_toml()
+        .replace(
+            "max_prefixes = 1000\n",
+            "max_prefixes = 1000\nmax_prefix_restart_seconds = 30\n",
+        )
+        .replace(
+            "remote_asn = 65002\n",
+            "remote_asn = 65002\nadmin_down = true\n",
+        );
+    fixture.write_toml(&base);
+    let prior = fixture.load();
+    let mut harness = GenerationHarness::new(&prior);
+    let member = key("10.0.0.2".parse().unwrap());
+    // The harness installs sessions directly; record the configured key.
+    harness.mgr.peers.get_mut(&member).unwrap().admin_down = Some(String::new());
+    let trigger = install_crashing_primary(&mut harness.mgr, &member);
+    crash_primary(&mut harness.mgr, trigger).await;
+    let crash = harness
+        .mgr
+        .session_crash_error(&member)
+        .map(|(error, latched)| (error.to_string(), latched));
+    assert!(matches!(&crash, Some((_, false))), "{crash:?}");
+    harness.mgr.peers.get_mut(&member).unwrap().enabled = false;
+    assert!(harness.mgr.install_max_prefix_latch(
+        member.clone(),
+        0,
+        "max-prefix".to_string(),
+        Some(30)
+    ));
+    let generation = harness.mgr.max_prefix_latches[&member].generation;
+    let deadline = harness.mgr.max_prefix_latches[&member].deadline.unwrap();
+    // The clear is hot; the added neighbor's session then fails to start.
+    fixture.write_toml(&format!(
+        "{}\n[[neighbors]]\naddress = \"10.0.0.50\"\nremote_asn = 65050\n",
+        base.replace("admin_down = true\n", "")
+    ));
+    let candidate = fixture.load();
+    harness.mgr.fail_next_peer_start = true;
+
+    let outcome = harness.apply(&candidate).await;
+    let ReloadGenerationOutcome::FullyCompensated(error) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(error.contains("add 10.0.0.50"), "{error}");
+
+    let managed = &harness.mgr.peers[&member];
+    assert!(managed.admin_down.is_some(), "the key is restored");
+    assert!(!managed.enabled);
+    let latch = &harness.mgr.max_prefix_latches[&member];
+    assert_eq!(latch.generation, generation, "{error}");
+    assert_eq!(latch.deadline, Some(deadline), "{error}");
+    assert_eq!(
+        harness
+            .mgr
+            .session_crash_error(&member)
+            .map(|(error, latched)| (error.to_string(), latched)),
+        crash
+    );
+    harness.shutdown().await;
+}

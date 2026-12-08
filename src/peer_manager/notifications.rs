@@ -1612,8 +1612,7 @@ impl PeerManager {
         }
 
         if barrier_failed
-            || self.max_prefix_latches.contains_key(peer_key)
-            || self.session_crash_latched(peer_key)
+            || self.explicit_enable_hold(peer_key).is_some()
             || managed
                 .transport_config
                 .dampening_admission

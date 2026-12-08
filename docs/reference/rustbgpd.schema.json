@@ -2089,7 +2089,7 @@
           "type": "string"
         },
         "admin_down": {
-          "description": "Keep this configured neighbor administratively down: it is\nadded disabled at startup, makes no connection attempts and\nrefuses inbound connections, but stays visible in `rbgp\nneighbor`, the looking glass, and per-peer metrics. On\nreload, setting it sends Cease/Administrative Shutdown\n(RFC 4486 subcode 2) and clearing it enables the peer. The\nruntime `rbgp neighbor <addr> enable|disable` toggle stays\ntransient: it holds until a restart or a reload that changes\nthis key. Default: false.",
+          "description": "Keep this configured neighbor administratively down: it is\nadded disabled at startup, makes no connection attempts and\nrefuses inbound connections, but stays visible in `rbgp\nneighbor`, the looking glass, and per-peer metrics. On\nreload, setting it sends Cease/Administrative Shutdown\n(RFC 4486 subcode 2) and clearing it enables the peer,\nunless a max-prefix latch, a session-crash latch or a\ndampening capacity block holds it down until\n`rbgp neighbor <addr> enable`. The runtime\n`rbgp neighbor <addr> enable|disable` toggle stays\ntransient: it holds until a restart or a reload that changes\nthis key. Default: false.",
           "type": [
             "boolean",
             "null"

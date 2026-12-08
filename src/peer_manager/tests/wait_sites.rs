@@ -2832,7 +2832,11 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
         1,
         PREDATES_SESSION_INVENTORY,
     ),
-    ("lifecycle.rs::enable_peer", 1, PREDATES_SESSION_INVENTORY),
+    (
+        "lifecycle.rs::start_enabled_peer",
+        1,
+        PREDATES_SESSION_INVENTORY,
+    ),
     ("lifecycle.rs::disable_peer", 1, PREDATES_SESSION_INVENTORY),
     ("lifecycle.rs::reset_peer", 1, PREDATES_SESSION_INVENTORY),
     (
