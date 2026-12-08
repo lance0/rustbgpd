@@ -167,19 +167,19 @@ pub const METHODS: &[GrpcMethodAuthz] = &[
         "rustbgpd.v1.ConfigService",
         "DiffRuntimeConfig",
         "/rustbgpd.v1.ConfigService/DiffRuntimeConfig",
-        AuthTier::SensitiveRead,
+        AuthTier::OperatorOnly,
     ),
     method(
         "rustbgpd.v1.ConfigService",
         "PlanConfigTransaction",
         "/rustbgpd.v1.ConfigService/PlanConfigTransaction",
-        AuthTier::SensitiveRead,
+        AuthTier::OperatorOnly,
     ),
     method(
         "rustbgpd.v1.ConfigService",
         "StreamPlanConfigTransaction",
         "/rustbgpd.v1.ConfigService/StreamPlanConfigTransaction",
-        AuthTier::SensitiveRead,
+        AuthTier::OperatorOnly,
     ),
     method(
         "rustbgpd.v1.ConfigService",
@@ -987,7 +987,7 @@ mod tests {
     const STABLE_SURFACE_JSON: &str =
         include_str!("../../../docs/reference/v1-stable-surface.json");
     const READ_TOTAL: &str = "| `read` | 1 | 0.8% |";
-    const SENSITIVE_TOTAL: &str = "| `sensitive_read` | 77 | 58.3% |";
+    const SENSITIVE_TOTAL: &str = "| `sensitive_read` | 74 | 56.1% |";
     const AUTHZ_SOURCE_PATH: &str = "crates/api/src/authz.rs";
     const PRIMARY_PROTO_PATH: &str = "proto/rustbgpd.proto";
     const ADDITIONAL_PROTO_PATHS: &[&str] =
@@ -1284,9 +1284,9 @@ mod tests {
     #[test]
     fn method_matrix_tier_counts_match_inventory() {
         assert_eq!(method_count_by_tier(AuthTier::Read), 1);
-        assert_eq!(method_count_by_tier(AuthTier::SensitiveRead), 77);
+        assert_eq!(method_count_by_tier(AuthTier::SensitiveRead), 74);
         assert_eq!(method_count_by_tier(AuthTier::Mutating), 22);
-        assert_eq!(method_count_by_tier(AuthTier::OperatorOnly), 32);
+        assert_eq!(method_count_by_tier(AuthTier::OperatorOnly), 35);
     }
 
     /// ADR-0141 §8: renewal shares the adds' tier, so an `automation`
@@ -1505,7 +1505,7 @@ mod tests {
 
     #[test]
     fn markdown_totals_rejects_stale_percentage() {
-        let stale = INVENTORY_MD.replace(SENSITIVE_TOTAL, "| `sensitive_read` | 77 | 57.0% |");
+        let stale = INVENTORY_MD.replace(SENSITIVE_TOTAL, "| `sensitive_read` | 74 | 57.0% |");
         assert_eq!(
             verify_markdown_totals(&stale, &fixture_totals(), METHODS.len()),
             Err("percentage mismatch")
@@ -1630,11 +1630,11 @@ mod tests {
         );
         assert_eq!(
             method_authz("/rustbgpd.v1.ConfigService/PlanConfigTransaction").map(|m| m.tier),
-            Some(AuthTier::SensitiveRead)
+            Some(AuthTier::OperatorOnly)
         );
         assert_eq!(
             method_authz("/rustbgpd.v1.ConfigService/StreamPlanConfigTransaction").map(|m| m.tier),
-            Some(AuthTier::SensitiveRead)
+            Some(AuthTier::OperatorOnly)
         );
         assert_eq!(
             method_authz("/rustbgpd.v1.ConfigService/StreamApplyConfigTransaction").map(|m| m.tier),
