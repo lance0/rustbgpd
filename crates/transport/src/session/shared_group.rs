@@ -102,6 +102,26 @@ impl DeferredStop {
     }
 }
 
+/// Outcome of one bounded offer to the session command FIFO. `Held` leaves the
+/// unconsumed command at the front for the ordinary dispatcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ControlHead {
+    /// One eligible command was answered, or an abandoned read discarded.
+    Served,
+    /// The FIFO head cannot run here; it remains at the front.
+    Held,
+    /// No command was available; nothing was consumed.
+    Empty,
+}
+
+/// Test-only pause after a bounded outbound step completes and before its
+/// control attempt starts. Inert in production.
+#[cfg(test)]
+pub(super) struct ControlCheckpointGate {
+    pub(super) arrived: tokio::sync::oneshot::Sender<()>,
+    pub(super) resume: tokio::sync::oneshot::Receiver<()>,
+}
+
 /// Why an elected encoder abandoned a shared encode for its commands. A test
 /// hook: production reports each stop on its `debug!` line with `reason`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -761,13 +781,12 @@ pub(super) fn encode_shared_evpn_slice(
 }
 
 impl PeerSession {
-    /// Queue a command read during owned work, in arrival order, then serve
-    /// what may run ahead of the run loop. A link check is judged on
-    /// arrival: one with nothing to do takes no slot, and one whose link is
-    /// down counts as a close (see [`Self::deferred_commands_stop`]). A held
-    /// check reads the current snapshot when it runs, so a later one adds
-    /// nothing and is dropped.
-    pub(super) fn handle_read_during_wait(&mut self, command: crate::PeerCommand) {
+    /// Judge one arriving command on arrival: only a live snapshot, a
+    /// ROUTE-REFRESH request, or a link check with work may run ahead of
+    /// owned output. A held check reads the current snapshot when it runs, so
+    /// a later one adds nothing and is dropped. A canceled read is dropped
+    /// here; a mutation or close is returned for normal handling.
+    fn admit_control_command(&mut self, command: crate::PeerCommand) -> Option<crate::PeerCommand> {
         let nothing_to_do = match command {
             crate::PeerCommand::CheckLinks => {
                 self.check_links_effect().is_none()
@@ -778,30 +797,100 @@ impl PeerSession {
             }
             ref command => command.is_canceled_read(),
         };
-        if !nothing_to_do {
+        (!nothing_to_do).then_some(command)
+    }
+
+    /// Queue a command read during owned work, in arrival order, then serve
+    /// what may run ahead of the run loop.
+    pub(super) fn handle_read_during_wait(&mut self, command: crate::PeerCommand) {
+        if let Some(command) = self.admit_control_command(command) {
             self.deferred_commands.push_back(command);
         }
         self.serve_deferred_reads();
     }
 
+    /// One synchronous control-service head operation: answer an eligible
+    /// command or drop an abandoned read (`None`), or return the command for
+    /// the ordinary dispatcher. It does not await. The dispatcher, the owned-work
+    /// checkpoint drains and the bounded post-slice checkpoint all use it.
+    pub(super) fn serve_control_head(
+        &mut self,
+        command: crate::PeerCommand,
+    ) -> Option<crate::PeerCommand> {
+        if command.is_canceled_read() {
+            return None;
+        }
+        match command {
+            crate::PeerCommand::QueryState { reply } => {
+                self.answer_state_query(reply);
+                None
+            }
+            crate::PeerCommand::QueryImportPolicyTermHits { reply } => {
+                self.answer_import_policy_term_hits(reply);
+                None
+            }
+            crate::PeerCommand::SendRouteRefresh { afi, safi, reply } => {
+                let _ = reply.send(self.answer_route_refresh(afi, safi));
+                None
+            }
+            crate::PeerCommand::ExplainImportPolicy {
+                afi,
+                safi,
+                prefix,
+                path_id,
+                reply,
+            } => {
+                self.answer_explain_import_policy(afi, safi, prefix, path_id, reply);
+                None
+            }
+            crate::PeerCommand::ListRejectedRoutes { reply } => {
+                self.answer_list_rejected_routes(reply);
+                None
+            }
+            command => Some(command),
+        }
+    }
+
+    /// Offer one control-service turn to the FIFO head: the oldest deferred
+    /// command, otherwise at most one live command. Does not await or fetch
+    /// a successor when the head is held.
+    pub(super) fn try_serve_control_head(&mut self) -> ControlHead {
+        let (command, already_admitted) = match self.deferred_commands.pop_front() {
+            Some(command) => (command, true),
+            None => match self.commands.try_recv() {
+                Ok(command) => (command, false),
+                Err(_) => return ControlHead::Empty,
+            },
+        };
+        // The deferred queue already judged its commands on arrival; only a
+        // live command needs that judgement here.
+        let command = if already_admitted {
+            command
+        } else {
+            match self.admit_control_command(command) {
+                Some(command) => command,
+                None => return ControlHead::Served,
+            }
+        };
+        match self.serve_control_head(command) {
+            None => ControlHead::Served,
+            Some(command) => {
+                self.deferred_commands.push_front(command);
+                ControlHead::Held
+            }
+        }
+    }
+
     /// Discard abandoned snapshots, then answer the leading small operator
-    /// snapshots and ROUTE-REFRESH requests in order. A request only queues
-    /// on the writer's priority channel, so its bounded caller need not wait
-    /// for the owned work. The first other command, a mutation included,
-    /// stops the run, so nothing passes it.
+    /// snapshots and ROUTE-REFRESH requests in order. The first other
+    /// command, a mutation included, stops the run, so nothing passes it.
     pub(super) fn serve_deferred_reads(&mut self) {
         self.deferred_commands
             .retain(|held| !held.is_canceled_read());
         while let Some(command) = self.deferred_commands.pop_front() {
-            match command {
-                crate::PeerCommand::QueryState { reply } => self.answer_state_query(reply),
-                crate::PeerCommand::QueryImportPolicyTermHits { reply } => {
-                    self.answer_import_policy_term_hits(reply);
-                }
-                crate::PeerCommand::SendRouteRefresh { afi, safi, reply } => {
-                    let _ = reply.send(self.answer_route_refresh(afi, safi));
-                }
-                command => {
+            match self.serve_control_head(command) {
+                None => {}
+                Some(command) => {
                     self.deferred_commands.push_front(command);
                     break;
                 }
@@ -827,9 +916,10 @@ impl PeerSession {
         }
     }
 
-    /// Read what the queue has room for at each checkpoint; the limit also
-    /// bounds work under a continuous read stream. Returns why the encode
-    /// must stop so the run loop can act, if it must.
+    /// Each `PROGRESSIVE_SLICE_ROUTES` slice (2,048 routes) admits up to
+    /// `DEFERRED_COMMAND_LIMIT` (8) new commands. These can be operator reads:
+    /// an all-path Explain scans the decision cache. Return why the encode
+    /// must stop, if anything needs the ordinary dispatcher.
     fn poll_shared_group_command(&mut self) -> Option<DeferredStop> {
         self.serve_deferred_reads();
         for _ in 0..DEFERRED_COMMAND_LIMIT {
