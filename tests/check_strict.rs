@@ -351,11 +351,17 @@ fn ipv4_unicast_on_ipv6_transport_gives_a_conditional_advisory() {
         assert!(stderr.contains("set_next_hop"), "{stderr}");
     }
 
-    for setting in [
-        "families = [\"ipv6_unicast\"]\n",
-        "route_server_client = true\n",
+    // An interface-bound link-local neighbor withholds IPv4 unicast without
+    // Extended Next Hop for another reason (ipv4_requires_extended_next_hop).
+    let link_local = CLEAN.replace(
+        "address = \"10.0.0.2\"",
+        "address = \"fe80::2\"\ninterface = \"eth0\"",
+    );
+    for configured in [
+        format!("{v6}families = [\"ipv6_unicast\"]\n"),
+        format!("{v6}route_server_client = true\n"),
+        link_local,
     ] {
-        let configured = format!("{v6}{setting}");
         let (code, stdout, stderr) = run(&configured, &["--check", "--strict"]);
         assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
         assert!(stdout.contains("config OK"), "{stdout}");

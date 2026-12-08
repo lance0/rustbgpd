@@ -2241,9 +2241,12 @@ impl Config {
     /// Without Extended Next Hop such a session has no local IPv4 address,
     /// so IPv4 routes that need one are refused. Route-server clients keep
     /// the received next hop and are exempt, as is an export-nothing chain.
+    /// Interface-bound (link-local) neighbors are exempt too: without
+    /// Extended Next Hop they withhold IPv4 unicast for another reason.
     pub(crate) fn ebgp_ipv4_unicast_on_ipv6_transport(&self) -> Vec<IpAddr> {
         self.exporting_ebgp_neighbors(|tc| {
             tc.remote_addr.is_ipv6()
+                && tc.peer_interface.is_none()
                 && tc
                     .peer
                     .effective_families()
