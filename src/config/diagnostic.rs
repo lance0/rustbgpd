@@ -212,6 +212,12 @@ fn line_mentions_secret(line: &str) -> bool {
     if line.contains("md5_password") || line.contains("tcp_ao") {
         return true;
     }
+    // A comment cannot itself fail to parse; skip it so ordinary words
+    // (`# extra options` normalizes to `extraoptions`) do not mask the
+    // error on the next line.
+    if line.trim_start().starts_with('#') {
+        return false;
+    }
     // Typo'd or aliased secret keys (`md5password`, `md5_passwd`, `Key`,
     // `tcpao`) fail deny_unknown_fields and would otherwise be echoed
     // verbatim, secret value and all. Normalize each key-ish segment
@@ -255,8 +261,10 @@ fn open_multiline_string_opener(source: &str, end: usize) -> Option<&str> {
                 if basic && rest[0] == b'\\' {
                     i += 2;
                 } else if rest.starts_with(if basic { b"\"\"\"" } else { b"'''" }) {
+                    // A closing run may be four or five quotes long; the
+                    // extra ones are content, not the start of a new string.
                     open = None;
-                    i += 3;
+                    i += rest.iter().take(5).take_while(|&&b| b == rest[0]).count();
                 } else {
                     i += 1;
                 }
@@ -892,6 +900,49 @@ hold_time = 90
             open_multiline_string_opener("a = \"'''\" # \"\"\"\nb = 1\n", 22),
             None
         );
+    }
+
+    #[test]
+    fn multiline_closing_quote_run_keeps_the_scan_in_step() {
+        // A multi-line string may close with four or five quotes, the extra
+        // one or two being content. A leftover quote must not start a
+        // one-line string that swallows the next opener.
+        for (delim, close) in [
+            ("\"\"\"", "\"\"\"\""),
+            ("\"\"\"", "\"\"\"\"\""),
+            ("'''", "''''"),
+            ("'''", "'''''"),
+        ] {
+            let opener = format!("a = {delim}label{close}, b = {delim}");
+            let source = format!("{opener}\npadding\nx");
+            assert_eq!(
+                open_multiline_string_opener(&source, source.len()),
+                Some(opener.as_str()),
+                "{source}"
+            );
+        }
+        let source = "neighbors = [{ address = \"10.0.0.1\", remote_asn = 65001, \
+                      description = \"\"\"label\"\"\"\", md5_password = \"\"\"\n\
+                      padding\nhunter2\\q\n\"\"\" }]\n\
+                      [global]\nasn = 65000\nrouter_id = \"1.2.3.4\"\nlisten_port = 179\n\n\
+                      [global.telemetry]\nlog_format = \"json\"\n";
+        let rendered = super::super::Config::load_toml_with_diagnostics(source, "config.toml")
+            .expect_err("bad escape");
+        assert!(!rendered.contains("hunter2"), "got: {rendered}");
+        assert!(rendered.contains("redacted"), "got: {rendered}");
+        assert!(rendered.contains("--> config.toml:3:"), "got: {rendered}");
+    }
+
+    #[test]
+    fn comment_line_does_not_mask_the_next_error() {
+        // `# extra options` normalizes to `extraoptions`, which holds `ao`.
+        let rendered = render_secret_test("# extra options\nhold_time = \"abc\"\n");
+        assert!(!rendered.contains("redacted"), "got: {rendered}");
+        assert!(rendered.contains("hold_time = \"abc\""), "got: {rendered}");
+        assert!(rendered.contains("string \"abc\""), "got: {rendered}");
+        assert!(!line_mentions_secret("  # extra options"));
+        // A commented-out secret still counts.
+        assert!(line_mentions_secret("# md5_password = \"x\""));
     }
 
     #[test]
