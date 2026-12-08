@@ -150,6 +150,76 @@ fn query(commands: &mpsc::Sender<PeerCommand>) -> oneshot::Receiver<PeerSessionS
     response
 }
 
+/// A live mutation stays with the ordinary dispatcher. The checkpoint must
+/// not fetch its successor, even after resuming from the yield.
+#[tokio::test]
+async fn live_policy_change_precedes_the_read_behind_it() {
+    let (mut member, commands) = control_member();
+    let (reply, mut installed) = oneshot::channel();
+    commands
+        .try_send(PeerCommand::UpdateImportPolicy {
+            policy: Some(Box::new(PolicyChain::new(vec![Policy {
+                entries: vec![],
+                default_action: PolicyAction::Deny,
+            }]))),
+            install: crate::handle::ImportPolicyInstall::Restore,
+            reply,
+        })
+        .unwrap();
+    let mut state = query(&commands);
+    member.after_outbound_step().await;
+    assert_eq!(member.commands.len(), 1, "successor still in live FIFO");
+    assert_eq!(
+        installed.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    );
+    assert!(matches!(
+        state.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+
+    commands.try_send(PeerCommand::Shutdown).unwrap();
+    member.run().await.unwrap();
+    assert_eq!(installed.await.unwrap(), Ok(()));
+    assert!(member.import_policy.is_some());
+    assert_eq!(state.await.unwrap().fsm_state, SessionState::Idle);
+}
+
+#[tokio::test]
+async fn live_shutdown_leaves_its_successor_unanswered() {
+    let (mut member, commands) = control_member();
+    commands.try_send(PeerCommand::Shutdown).unwrap();
+    let mut state = query(&commands);
+    member.after_outbound_step().await;
+    assert_eq!(member.commands.len(), 1);
+    assert!(matches!(
+        state.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    member.run().await.unwrap();
+    assert!(member.stop_requested);
+    drop(member);
+    assert!(
+        state.await.is_err(),
+        "shutdown must not answer a later read"
+    );
+}
+
+#[tokio::test]
+async fn abandoned_live_read_spends_only_its_own_control_turn() {
+    let (mut member, commands) = control_member();
+    drop(query(&commands));
+    let mut live = query(&commands);
+    member.after_outbound_step().await;
+    assert_eq!(member.commands.len(), 1);
+    assert!(matches!(
+        live.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    member.after_outbound_step().await;
+    assert_eq!(live.try_recv().unwrap().fsm_state, SessionState::Idle);
+}
+
 /// A shared checkpoint stops at the first mutation and never fetches its
 /// successor; the ordinary loop runs the mutation, then the read.
 #[tokio::test]
@@ -429,15 +499,15 @@ async fn follower_reply_precedes_the_next_chunk_after_the_yield() {
     }
 }
 
-/// The newly received-envelope arm has its own call site: a roomy writer, no
-/// pending step, and a real wire-bearing envelope. Deleting only that
-/// `after_outbound_step` drops the gate/reply before the yield.
-#[tokio::test]
-async fn received_envelope_serves_control_before_yield() {
+pub(super) fn queued_announcement() -> (
+    PeerSession,
+    mpsc::Sender<PeerCommand>,
+    mpsc::Receiver<Bytes>,
+) {
     let (mut member, commands, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
     install_test_negotiated_session(&mut member, negotiated_session(65002, false));
     enter_test_fsm_established(&mut member);
-    let (bulk, mut frames) = mpsc::channel(16);
+    let (bulk, frames) = mpsc::channel(16);
     member.writer_bulk_tx = Some(bulk);
     let announce: Vec<Route> = (0..2)
         .map(|index| {
@@ -454,6 +524,13 @@ async fn received_envelope_serves_control_before_yield() {
     update.next_hop_override = vec![None; announce.len()].into();
     update.announce = Arc::new(announce);
     member.outbound_tx.try_send(update).unwrap();
+    (member, commands, frames)
+}
+
+/// An envelope received on the ordinary select arm also earns a checkpoint.
+#[tokio::test]
+async fn received_envelope_serves_control_before_yield() {
+    let (mut member, commands, mut frames) = queued_announcement();
 
     let (mut arrived, resume) = arm_control_gate(&mut member, GateSlot::Pre);
     let mut state;
