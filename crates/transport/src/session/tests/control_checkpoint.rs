@@ -9,6 +9,7 @@
 
 use super::shared_group::ControlCheckpointGate;
 use super::*;
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Waker};
@@ -117,7 +118,7 @@ pub(super) async fn blocked_follower_member() -> (
     let (bulk, frames) = mpsc::channel(1);
     bulk.try_send(Bytes::from_static(&[0])).unwrap();
     member.writer_bulk_tx = Some(bulk);
-    let announce: Vec<Route> = (0..super::shared_group::PROGRESSIVE_SLICE_ROUTES + 1)
+    let announce: Vec<Route> = (0..=super::shared_group::PROGRESSIVE_SLICE_ROUTES)
         .map(|index| {
             let index = u32::try_from(index).unwrap();
             make_sourced_route(
@@ -614,7 +615,6 @@ async fn continuously_ready_commands_reach_the_follower_wire_terminal() {
     )
     .await
     .expect("ready commands must not starve the follower's wire output");
-    use std::collections::BTreeSet;
     let expected: BTreeSet<String> = announce
         .iter()
         .map(|route| match &route.prefix {
