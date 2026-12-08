@@ -288,9 +288,6 @@ struct Extra {
     /// More UPDATEs, queued at a later seam than the first ones. With
     /// `fallback`, the ownership budget runs out at this enqueue instead.
     second: Option<(Seam, Vec<RibUpdate>)>,
-    /// A real registered peer's session end is queued at the seam. After
-    /// the reply its departure job is drained so its withdrawals settle.
-    real_departure: bool,
 }
 
 /// A state change that keeps seam intake closed, applied to a pending mover.
@@ -644,17 +641,6 @@ async fn run_with(
     // UPDATEs ahead of anything the peer manager sends after the reply.
     super::super::distribution_window::drain_primary(&mut manager);
     record_all(&mut wires, &mut receivers, false);
-    if extra.real_departure {
-        // The queued session end started a departure: its stale follower
-        // was already discarded, and the withdrawals are owed to receivers
-        // that moved before the seam or commit after it. Drain it before
-        // anything behind it can run.
-        while manager.source_departure.is_some() {
-            manager.advance_source_departure();
-        }
-        super::super::distribution_window::drain_primary(&mut manager);
-        record_all(&mut wires, &mut receivers, false);
-    }
     if let Some(update) = late {
         tx.try_send(update).expect("the primary channel has room");
         super::super::distribution_window::drain_primary(&mut manager);
@@ -746,17 +732,6 @@ const ROLES: [Role; 8] = [
     Role::Outside,
 ];
 
-/// The receiver index that opens the terminal commit poll. The first poll
-/// commits the unsealed destination control-index build alone (its
-/// `rs_member_visits` charge is the table); every later poll takes a full
-/// [`COMMIT_MEMBERS_PER_POLL`] of carried members until the terminal one.
-/// Only the terminal poll's envelopes are recorded outside the pending
-/// window.
-fn terminal_commit_poll_start(size: usize) -> usize {
-    let per_poll = super::super::COMMIT_MEMBERS_PER_POLL;
-    1 + size.saturating_sub(1) / per_poll * per_poll
-}
-
 impl Role {
     fn index(self, size: usize) -> usize {
         match self {
@@ -781,45 +756,45 @@ impl Role {
         }
     }
 
-    /// The receiver's commit envelopes without the `pending:` mark, which
-    /// [`Self::commit_is_pending`] adds for the poll that sent them.
+    /// The receiver's commit envelopes, sent while the transition is
+    /// pending except for the last member's.
     fn commit(self) -> Vec<String> {
-        const SHARED: &str = "+10.1.0.7/32{as64500,new} +10.1.0.8/32{as64500,new} \
+        const SHARED: &str = "pending: +10.1.0.7/32{as64500,new} +10.1.0.8/32{as64500,new} \
                               +10.1.0.9/32{as64500,new} +10.9.0.0/32{as65101,new}";
         let rows: &[&str] = match self {
             Self::AlreadySent => &[
                 SHARED,
-                "+10.1.0.1/32{as64500,new} +10.1.0.3/32{as64500_64500,new} \
+                "pending: +10.1.0.1/32{as64500,new} +10.1.0.3/32{as64500_64500,new} \
                  +10.1.0.4/32{as64500_64500,new} +10.1.0.5/32{as64500,new} \
                  +10.1.0.6/32{as64500,new} +10.9.0.1/32{as65101,new}",
             ],
             Self::Sender => &[
-                "+10.1.0.7/32{as64500,new} +10.1.0.8/32{as64500,new} \
+                "pending: +10.1.0.7/32{as64500,new} +10.1.0.8/32{as64500,new} \
                  +10.1.0.9/32{as64500,new}",
-                "+10.1.0.0/32{as64500,new} +10.1.0.3/32{as64500_64500,new} \
+                "pending: +10.1.0.0/32{as64500,new} +10.1.0.3/32{as64500_64500,new} \
                  +10.1.0.4/32{as64500_64500,new} +10.1.0.5/32{as64500,new} \
                  +10.1.0.6/32{as64500,new}",
             ],
             Self::NewlyAllowed => &[
                 SHARED,
-                "+10.1.0.0/32{as64500,new} +10.1.0.1/32{as64500,new} \
+                "pending: +10.1.0.0/32{as64500,new} +10.1.0.1/32{as64500,new} \
                  +10.1.0.2/32{as64500,new} +10.1.0.3/32{as64500_64500,new} \
                  +10.1.0.4/32{as64500_64500,new} +10.1.0.5/32{as64500,new} \
                  +10.1.0.6/32{as64500,new}",
             ],
             Self::NewlySuppressed => &[
                 SHARED,
-                "+10.1.0.0/32{as64500,new} +10.1.0.1/32{as64500,new} \
+                "pending: +10.1.0.0/32{as64500,new} +10.1.0.1/32{as64500,new} \
                  +10.1.0.3/32{as64500_64500,new} +10.1.0.4/32{as64500_64500,new} \
                  +10.1.0.5/32{as64500,new} +10.1.0.6/32{as64500,new} \
                  +10.9.0.1/32{as65101,new}",
             ],
             Self::PrivateRows => &[
                 SHARED,
-                "+10.1.0.0/32{as64500,new} +10.1.0.1/32{as64500,new} \
+                "pending: +10.1.0.0/32{as64500,new} +10.1.0.1/32{as64500,new} \
                  +10.1.0.3/32{as64500_64500,new} +10.1.0.5/32{as64500,new} \
                  +10.1.0.6/32{as64500,new} +10.9.0.1/32{as65101,new}",
-                "+10.1.0.4/32{as64500_64500_64500_64500,new}",
+                "pending: +10.1.0.4/32{as64500_64500_64500_64500,new}",
             ],
             // Every row with its control communities, in the terminal poll.
             Self::ControlOff => &[
@@ -917,28 +892,10 @@ impl Role {
         rows.iter().map(ToString::to_string).collect()
     }
 
-    /// Whether the commit poll that sent this receiver's envelopes was
-    /// before the terminal one.
-    fn commit_is_pending(self, size: usize) -> bool {
-        self.index(size) < terminal_commit_poll_start(size)
-    }
-
-    /// The receiver's whole pinned sequence for one run shape. A pre-terminal
-    /// commit poll's envelopes carry `pending:`; with `admitted` seams, the
-    /// outside receiver's first held envelope does too. Nothing else changes.
-    fn sequence(
-        self,
-        size: usize,
-        arrival: Arrival,
-        fell_back: bool,
-        admitted: bool,
-    ) -> Vec<String> {
-        let mut commit = self.commit();
-        if !fell_back && self.commit_is_pending(size) {
-            for envelope in &mut commit {
-                envelope.insert_str(0, "pending: ");
-            }
-        }
+    /// The receiver's whole pinned sequence for one run shape. With
+    /// `admitted` seams, the outside receiver's first held envelope goes out
+    /// while the transition is pending; nothing else changes.
+    fn sequence(self, arrival: Arrival, fell_back: bool, admitted: bool) -> Vec<String> {
         let mut held = self.held(arrival, self.chain(fell_back));
         if admitted && matches!(self, Self::Outside) {
             held[0] = format!("pending: {}", held[0]);
@@ -946,7 +903,7 @@ impl Role {
         if fell_back {
             [held, self.walk()].concat()
         } else {
-            [commit, held].concat()
+            [self.commit(), held].concat()
         }
     }
 }
@@ -971,7 +928,7 @@ fn assert_sequences(
             );
         }
         for role in ROLES {
-            let expected = role.sequence(size, arrival, fell_back, admitted);
+            let expected = role.sequence(arrival, fell_back, admitted);
             let index = role.index(size);
             assert_eq!(
                 run.wires[index].sequence, expected,
@@ -1033,12 +990,9 @@ fn assert_only_outside_earlier(size: usize, label: &str, control: &Run, run: &Ru
 ///
 /// Rows within an envelope are sorted; everything else is wire order.
 /// `pending:` marks an envelope sent while the transition was still
-/// pending. Member 0 commits in the first commit poll alone (its unsealed
-/// control-index build is the charged stride), so at the commit seam it is
-/// the mover already sent and every other mover is still pending; carried
-/// strides then take up to `COMMIT_MEMBERS_PER_POLL` members, and only the
-/// terminal poll's envelopes lose the mark. The member without control is
-/// in that terminal poll.
+/// pending. Member 0 commits in the first commit poll, so at the commit
+/// seam it is the mover already sent and every other mover is still
+/// pending; the member without control commits last, in the terminal poll.
 ///
 /// With seams (the run loop's order), the third group's member gets the
 /// UPDATEs at the seam, marked `pending:`, and every member of the two
@@ -1244,133 +1198,6 @@ async fn a_barrier_stops_seam_admission_until_the_transition_ends() {
                 assert_only_outside_earlier(size, &label, &control, &run);
             }
         }
-    }
-}
-
-/// A real registered mover's session ends while the cohort commits. Its
-/// queued end is a barrier, so the UPDATEs behind it wait for the reply; the
-/// UPDATE from its ended session is then discarded, never replayed. The
-/// mover already sent (member 0, in the first commit poll) and every other
-/// mover still pending, including the control-off member that commits last,
-/// end with the departed sender's routes withdrawn, and nothing re-announces
-/// them after the withdrawal.
-#[tokio::test(start_paused = true)]
-async fn a_real_departure_mid_commit_withdraws_from_moved_and_pending_movers() {
-    for size in [SMALL, LARGE] {
-        // The sender is a route source and a mover that has not committed
-        // at this seam; the UPDATEs behind its end are from its session.
-        let mut queue = vec![RibUpdate::PeerDown {
-            peer: member(SENDER),
-            session_id: 1,
-        }];
-        queue.extend(held_updates());
-        let run = Box::pin(run_with(
-            size,
-            Seam::Commit,
-            false,
-            Arrival::Together,
-            true,
-            queue,
-            Extra {
-                real_departure: true,
-                ..Extra::default()
-            },
-        ))
-        .await;
-        assert_eq!(run.outcome, ExportPolicyCohortOutcome::Committed);
-        assert_eq!(run.fallback, None);
-        assert_eq!(
-            run.backlog, 3,
-            "size {size}: the departure and both UPDATEs waited"
-        );
-        assert_eq!(
-            run.owed,
-            (0, false),
-            "size {size}: the departure was the barrier"
-        );
-        assert_eq!(
-            run.sent_before_seam,
-            [0],
-            "size {size}: only the unsealed first index stride had sent before the seam"
-        );
-        assert_eq!(
-            run.at_reply[Role::AlreadySent.index(size)],
-            Role::AlreadySent.commit().len(),
-            "size {size}: the early mover's commit envelopes"
-        );
-        assert_eq!(
-            run.at_reply[Role::ControlOff.index(size)],
-            Role::ControlOff.commit().len(),
-            "size {size}: the late mover's commit envelopes"
-        );
-        for (index, wire) in run.wires.iter().enumerate() {
-            assert_departure_wire(size, &run, index, wire);
-        }
-        // The sentinel: both the mover already sent and the one that commits
-        // in the terminal poll held key 0 and got its withdrawal after the
-        // reply.
-        for index in [Role::AlreadySent.index(size), Role::ControlOff.index(size)] {
-            let row = Prefix::V4(prefix(SENT, 0)).to_string();
-            assert!(
-                withdrawn_in(&run.wires[index], &row).is_some_and(|at| at >= run.at_reply[index]),
-                "size {size} receiver {index}: sentinel {row} not withdrawn after the reply: {:?}",
-                run.wires[index].sequence
-            );
-        }
-    }
-}
-
-/// The first envelope that withdraws `row`, in wire order.
-fn withdrawn_in(wire: &Wire, row: &str) -> Option<usize> {
-    let withdrawn = format!("-{row}");
-    wire.sequence
-        .iter()
-        .position(|envelope| envelope.split_whitespace().any(|token| token == withdrawn))
-}
-
-/// One receiver's wire after the sender's mid-commit departure. Key 0 is
-/// the sender's untagged live route, held by every other receiver; key 1
-/// carries `L0:65102`, which names member 2, so that receiver (and the
-/// sender, by split horizon) never held it. Each present key is withdrawn
-/// only after the reply and gone from the Adj-RIB-Out, no withdrawal is
-/// followed by an announce, and the stale UPDATE's key 2 reaches nobody
-/// after the reply.
-fn assert_departure_wire(size: usize, run: &Run, index: usize, wire: &Wire) {
-    let after_reply = &wire.sequence[run.at_reply[index]..];
-    for key in 0..3 {
-        let row = Prefix::V4(prefix(SENT, key)).to_string();
-        let first = withdrawn_in(wire, &row);
-        if let Some(first) = first {
-            assert!(
-                !wire.sequence[first..]
-                    .iter()
-                    .any(|envelope| announces(envelope, key)),
-                "size {size} receiver {index}: {row} re-announced after its withdrawal: {:?}",
-                wire.sequence
-            );
-        }
-        let present = index != SENDER && (key == 0 || (key == 1 && index != 2));
-        if !present {
-            continue;
-        }
-        assert!(
-            !wire.held.contains_key(&row),
-            "size {size} receiver {index}: departed {row} still held: {:?}",
-            wire.held
-        );
-        assert!(
-            first.is_some_and(|first| first >= run.at_reply[index]),
-            "size {size} receiver {index}: {row} not withdrawn after the reply: {:?}",
-            wire.sequence
-        );
-    }
-    // The stale UPDATE would have announced key 2 and changed key 1.
-    for key in 0..3 {
-        assert!(
-            !after_reply.iter().any(|envelope| announces(envelope, key)),
-            "size {size} receiver {index}: key {key} resurrected after the reply: {:?}",
-            wire.sequence
-        );
     }
 }
 

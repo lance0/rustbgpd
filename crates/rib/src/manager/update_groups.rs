@@ -1586,19 +1586,16 @@ impl GroupRibOut {
 
     /// Register an rs-control member and seed its count correction. The
     /// first one indexes the table (O(table), riding the join's replay);
-    /// unproved installs then resolve the postings whose controls can name
-    /// this member. A proved move carries the source's signed correction.
+    /// every one then resolves only the keys whose control communities can
+    /// name it ([`Self::rs_named`], [`Self::rs_all`]).
     pub(in crate::manager) fn add_rs_member(
         &mut self,
         member: PeerId,
         rs_control: (u32, u32),
-        carried: Option<[i64; 2]>,
         checkpoint: &mut impl FnMut(),
     ) {
         // A paced founder already indexed and counted each published prefix.
         if self.rs_members.get(&member) == Some(&rs_control) {
-            #[cfg(test)]
-            crate::manager::slice_timing::record_work("rs_member_install_early_return", 1);
             return;
         }
         // A prestaged destination's index is already exact (see
@@ -1617,35 +1614,16 @@ impl GroupRibOut {
                 .iter()
                 .map(|route| {
                     checkpoint();
-                    #[cfg(test)]
-                    crate::manager::slice_timing::record_work("rs_member_install_index_scan", 1);
                     (route.prefix, route.path_id)
                 })
                 .collect();
             for key in keys {
                 checkpoint();
-                #[cfg(test)]
-                crate::manager::slice_timing::record_work("rs_member_install_index_post", 1);
                 let targets = self.rs_targets(key);
                 self.set_rs_targets(key, targets);
             }
         }
         self.rs_members.insert(member, rs_control);
-        let adjust =
-            carried.unwrap_or_else(|| self.recount_rs_member(member, rs_control, checkpoint));
-        if adjust == [0; 2] {
-            self.rs_count_adjust.remove(&member);
-        } else {
-            self.rs_count_adjust.insert(member, adjust);
-        }
-    }
-
-    fn recount_rs_member(
-        &self,
-        member: PeerId,
-        rs_control: (u32, u32),
-        checkpoint: &mut impl FnMut(),
-    ) -> [i64; 2] {
         // The keys that can name this member, each once: announce-to-none
         // keys, then keys naming its ASN, then keys naming the route
         // server's ASN (`0:RS`).
@@ -1662,29 +1640,17 @@ impl GroupRibOut {
             Vec::with_capacity(self.rs_all.len() + by_member.len() + by_rs.len());
         for key in self.rs_all.keys() {
             checkpoint();
-            #[cfg(test)]
-            crate::manager::slice_timing::record_work("rs_member_install_common", 1);
             keys.push(*key);
         }
         for key in by_member.keys() {
             checkpoint();
-            #[cfg(test)]
-            crate::manager::slice_timing::record_work("rs_member_install_member_named", 1);
-            if self.rs_all.contains_key(key) {
-                #[cfg(test)]
-                crate::manager::slice_timing::record_work("rs_member_install_duplicate", 1);
-            } else {
+            if !self.rs_all.contains_key(key) {
                 keys.push(*key);
             }
         }
         for key in by_rs.keys() {
             checkpoint();
-            #[cfg(test)]
-            crate::manager::slice_timing::record_work("rs_member_install_rs_named", 1);
-            if self.rs_all.contains_key(key) || by_member.contains_key(key) {
-                #[cfg(test)]
-                crate::manager::slice_timing::record_work("rs_member_install_duplicate", 1);
-            } else {
+            if !self.rs_all.contains_key(key) && !by_member.contains_key(key) {
                 keys.push(*key);
             }
         }
@@ -1696,22 +1662,13 @@ impl GroupRibOut {
         let mut adjust = [0_i64; 2];
         for key in keys {
             checkpoint();
-            #[cfg(test)]
-            crate::manager::slice_timing::record_work("rs_member_install_adjust", 1);
             adjust[Self::count_slot(&key.0)] += self.rs_slot_adjust(member, rs_control, key);
         }
-        adjust
-    }
-
-    /// A missing correction means zero only for a registered member in the
-    /// same control context. Two sessions with the same ASN can differ on
-    /// their own routes, so the lookup is by peer, not by ASN.
-    pub(in crate::manager) fn registered_rs_adjust(
-        &self,
-        member: PeerId,
-        rs_control: (u32, u32),
-    ) -> Option<[i64; 2]> {
-        (self.rs_members.get(&member) == Some(&rs_control)).then(|| self.rs_adjust_for(member))
+        if adjust == [0; 2] {
+            self.rs_count_adjust.remove(&member);
+        } else {
+            self.rs_count_adjust.insert(member, adjust);
+        }
     }
 
     /// The keys [`Self::add_rs_member`] would visit for `member`, duplicates
@@ -1721,18 +1678,9 @@ impl GroupRibOut {
         &self,
         member: PeerId,
         rs_control: (u32, u32),
-        carried: bool,
     ) -> usize {
         if self.rs_members.get(&member) == Some(&rs_control) {
             return 0;
-        }
-        let index = if self.rs_members.is_empty() && !self.rs_index_current {
-            self.table.len()
-        } else {
-            0
-        };
-        if carried {
-            return index;
         }
         let (rs_asn, member_asn) = rs_control;
         let named = |asn| self.rs_named.get(&asn).map_or(0, PolicyRows::len);
@@ -1740,6 +1688,11 @@ impl GroupRibOut {
             0
         } else {
             named(rs_asn)
+        };
+        let index = if self.rs_members.is_empty() && !self.rs_index_current {
+            self.table.len()
+        } else {
+            0
         };
         self.rs_all.len() + named(member_asn) + by_rs + index
     }
@@ -1817,17 +1770,7 @@ impl GroupRibOut {
         self.rs_index_current
     }
 
-    /// The rs-control count correction this group synthesizes for `member`
-    /// per family `[v4, v6]`: the O(1) consumer the posting-visit proof
-    /// compares against the fixture's expected suppressions.
-    #[cfg(test)]
-    pub(in crate::manager) fn rs_count_adjust_for_test(&self, member: PeerId) -> [i64; 2] {
-        self.rs_adjust_for(member)
-    }
-
     /// Whether `member` is registered as an rs-control member of this group.
-    /// A carried count still has to be a real install; an early return or a
-    /// skipped registration leaves this false.
     #[cfg(test)]
     pub(in crate::manager) fn rs_member_installed_for_test(&self, member: PeerId) -> bool {
         self.rs_members.contains_key(&member)
