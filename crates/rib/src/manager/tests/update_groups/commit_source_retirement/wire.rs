@@ -230,14 +230,17 @@ fn observe_retirement_input(
                 finished.entry(*key).or_insert(turn);
             }
         }
-        if sent.contains_key(&marker.prefix) {
+        if applied.is_some() {
             break;
         }
     }
+    // Units share a poll within the flush budget, and a poll's query is
+    // answered at its first unit seam: it reads the marker one poll after the
+    // poll that applied it.
     assert_eq!(
         applied,
-        Some(sent[&marker.prefix]),
-        "RIB application and emission"
+        Some(finished[&marker.prefix] + 1),
+        "RIB application"
     );
     dispatches
         .lock()
@@ -356,7 +359,13 @@ async fn a_ready_refresh_answer_applies_its_first_chunk_before_yielding_for_opti
         permits.push(send_metered_answer(&tx, vec![marker.clone()], history));
         let observations = observe_retirement_input(manager, &mut receivers, &marker, &permits);
         let (last, _, marker_poll, emitted) = *observations.last().unwrap();
-        assert_eq!((last, emitted), (marker.prefix, Some(marker_poll)));
+        assert_eq!(last, marker.prefix);
+        // Changed replies applied in the same poll fill the fixture's
+        // eight-slot receivers first, so the marker's emission waits for
+        // the resync timer, which this paused poll loop never advances.
+        if unchanged {
+            assert_eq!(emitted, Some(marker_poll));
+        }
         assert_eq!(observations.len(), permits.len());
         let mut lag = Vec::new();
         for ((key, started, finished, emitted), (expected, budget)) in
@@ -379,9 +388,8 @@ async fn a_ready_refresh_answer_applies_its_first_chunk_before_yielding_for_opti
             "the admitted FIFO replies each finish their chunk before yielding"
         );
         assert_eq!(
-            marker_poll,
-            2 * usize::from(answers) + 2,
-            "one poll per reply, one per EoR, then marker admission and delivery"
+            marker_poll, 1,
+            "replies, EoRs and the marker share one poll within the flush budget"
         );
     }
 }
@@ -431,17 +439,19 @@ fn queue_retirement_batch_and_successor(
 }
 
 #[tokio::test(start_paused = true)]
-async fn optional_retirement_keeps_query_seams_and_one_chunk_per_physical_poll() {
+async fn optional_retirement_keeps_query_seams_and_one_chunk_per_unit() {
     use std::future::Future;
     use std::task::{Context, Waker};
     let limit = crate::manager::ROUTES_RECEIVED_CHUNK_SIZE;
     // A following ordinary UPDATE keeps its existing coalescing opportunity;
-    // a large preceding batch keeps each full chunk in a separate poll.
+    // a large preceding batch keeps each full chunk in a separate unit. Units
+    // share a poll within the flush budget, and a poll's query is answered at
+    // its first unit seam, so the second poll's query reads the rest.
     for (rows, follows_with_eor, closes_prior_window, increments) in [
-        (limit, true, false, vec![limit]),
-        (573, true, false, vec![573]),
-        (limit + 1, true, false, vec![limit, 1]),
-        (17, false, false, vec![0, 17, 1]),
+        (limit, true, false, vec![limit, 0]),
+        (573, true, false, vec![573, 0]),
+        (limit + 1, true, false, vec![limit, 0]),
+        (17, false, false, vec![0, 18]),
         (17, true, true, vec![0, 17]),
     ] {
         let (mut manager, peers, _receivers) = rs_fixture(2, 4);
@@ -464,7 +474,7 @@ async fn optional_retirement_keeps_query_seams_and_one_chunk_per_physical_poll()
         );
         let mut last_count = manager.loc_rib.len();
         let mut actor = Box::pin(manager.run_actor());
-        for expected in increments {
+        for (poll, expected) in increments.into_iter().enumerate() {
             let (reply, mut count) = oneshot::channel();
             general
                 .try_send(RibUpdate::QueryLocRibCount { reply })
@@ -494,41 +504,23 @@ async fn optional_retirement_keeps_query_seams_and_one_chunk_per_physical_poll()
                 expected,
                 "rows={rows}, following EoR={follows_with_eor}"
             );
-            assert_eq!(work_since(&before, "optional_retirement_pages"), 0);
+            // Retirement pages wait for the queued units: at most the one
+            // page after the drain shares the first poll.
+            assert!(work_since(&before, "optional_retirement_pages") <= 1);
             if rows > limit {
-                assert!(
-                    stale.try_recv().unwrap().unwrap().best.unwrap().is_stale,
-                    "queued EoR must leave the stale route installed"
-                );
+                let best = stale.try_recv().unwrap();
+                if poll == 0 {
+                    assert!(
+                        best.unwrap().best.unwrap().is_stale,
+                        "queued EoR must leave the stale route installed"
+                    );
+                } else {
+                    // The second chunk added one row and the EoR after it
+                    // retired exactly the unrefreshed sentinel.
+                    assert!(best.is_none());
+                }
             }
             last_count = received;
-        }
-        if rows > limit {
-            // The first two reads saw 1,024 and one new row respectively.
-            // An early EoR would also have removed the unrefreshed sentinel.
-            let (reply, mut count) = oneshot::channel();
-            general
-                .try_send(RibUpdate::QueryLocRibCount { reply })
-                .unwrap();
-            let (reply, mut stale) = oneshot::channel();
-            general
-                .try_send(RibUpdate::LookupBestPath {
-                    prefix: Prefix::V4(sentinel),
-                    reply,
-                })
-                .unwrap();
-            assert!(
-                actor
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending()
-            );
-            assert!(stale.try_recv().unwrap().is_none());
-            assert_eq!(
-                count.try_recv().unwrap(),
-                last_count - 1,
-                "EoR retires exactly the stale sentinel on poll three"
-            );
         }
     }
 }
@@ -685,5 +677,85 @@ async fn retirement_chunk_start_requires_at_most_one_parked_head_before_and_afte
         assert!(manager.drain_primary_unit(true).await);
         assert!(manager.loc_rib.get(&key).is_some());
         assert_eq!(permit.unfinished(), 0);
+    }
+}
+
+/// Optional retirement drains primary intake one unit per actor loop pass.
+/// A deep queue of small unchanged UPDATEs must not cost one executor yield
+/// each: under a saturated runtime every yield waits behind every runnable
+/// outbound task, so a later changed UPDATE would wait in proportion to the
+/// queue ahead of it. Within the flush poll budget the units share one poll.
+fn polls_until_a_queued_change_is_selected(unchanged: usize) -> usize {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+    let (mut manager, peers, _receivers) = rs_fixture(2, 4);
+    let other = peer_v4(Ipv4Addr::new(192, 0, 2, 43));
+    register_test_peer(&mut manager, other, 0);
+    let mut seed = source_route(220, 100, false);
+    set_peer(&mut seed, other);
+    manager.handle_update(test_routes_received(other, vec![seed.clone()]));
+    drain_route_chunks(&mut manager);
+    let active = one_prefix_chain(0xFDE8_2102);
+    complete_prestage(&mut manager, peers[0], &active);
+    commit_fenced(&mut manager, &peers, &active);
+    assert!(manager.optional_destination_retirement_active());
+    manager.flush_poll_budget = crate::manager::FLUSH_POLL_BUDGET;
+    let (tx, rx) = mpsc::channel(unchanged + 1);
+    manager.rx = rx;
+    let (general, queries) = mpsc::channel(1);
+    manager.query_rx = queries;
+    for _ in 0..unchanged {
+        tx.try_send(test_routes_received(other, vec![seed.clone()]))
+            .unwrap();
+    }
+    let mut probe = source_route(220, 150, false);
+    set_peer(&mut probe, other);
+    tx.try_send(test_routes_received(other, vec![probe.clone()]))
+        .unwrap();
+    let mut actor = Box::pin(manager.run_actor());
+    for poll in 1..=unchanged + 8 {
+        let (reply, mut best) = oneshot::channel();
+        general
+            .try_send(RibUpdate::LookupBestPath {
+                prefix: probe.prefix,
+                reply,
+            })
+            .unwrap();
+        assert!(
+            actor
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        let selected = best
+            .try_recv()
+            .expect("general query served at every primary seam")
+            .expect("preseeded prefix")
+            .best
+            .expect("installed best");
+        assert_eq!(selected.peer, probe.peer);
+        if selected.local_pref() == probe.local_pref() {
+            return poll;
+        }
+    }
+    panic!("{unchanged} unchanged UPDATEs: the change was never selected");
+}
+
+#[tokio::test(start_paused = true)]
+async fn optional_retirement_intake_polls_stay_flat_in_queued_unchanged_updates() {
+    let mut polls = Vec::new();
+    for unchanged in [64, 256] {
+        polls.push((
+            unchanged,
+            polls_until_a_queued_change_is_selected(unchanged),
+        ));
+    }
+    eprintln!("unchanged UPDATEs ahead of the change -> actor polls: {polls:?}");
+    // The flush poll budget, not the queue depth, bounds the polls.
+    for (unchanged, count) in polls {
+        assert!(
+            count <= 4,
+            "{unchanged} unchanged UPDATEs took {count} polls"
+        );
     }
 }

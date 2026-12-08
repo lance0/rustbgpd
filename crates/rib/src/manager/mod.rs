@@ -5777,10 +5777,22 @@ impl RibManager {
         self.drain_primary_unit(false)
     }
 
+    /// [`Self::apply_primary_unit`], then an executor yield after any unit,
+    /// so timers and idle-only work see the loop top between queued units.
     async fn drain_primary_unit(&mut self, retiring: bool) -> bool {
+        let applied = self.apply_primary_unit(retiring);
+        if applied {
+            tokio::task::yield_now().await;
+        }
+        applied
+    }
+
+    /// Apply one queued primary unit and serve the read seams after it.
+    /// Returns `false`, having applied nothing, when no unit is ready.
+    fn apply_primary_unit(&mut self, retiring: bool) -> bool {
         // Finish an older route batch before receiving its following EoR or
-        // other primary message. Yielding between chunks preserves that FIFO
-        // while giving operator reads and the executor their ordinary seam.
+        // other primary message. One chunk per unit preserves that FIFO
+        // while giving operator reads their ordinary seam.
         // A drained empty batch can return false after closing an older
         // distribution window. Keep that work and any previously indexed
         // read-ahead out of a combined admission and chunk.
@@ -5802,7 +5814,7 @@ impl RibManager {
                 // answers. With only one successor inspected, a normal FIFO
                 // admission from a populated source may spend this turn on its
                 // first route chunk. Its successor stays parked, so finishing
-                // the chunk cannot admit a second message in this poll.
+                // the chunk cannot admit a second message in this unit.
                 let can_start_chunk = fresh_fifo
                     && fifo
                     && self.parked.len() <= 1
@@ -5830,7 +5842,6 @@ impl RibManager {
         // A newly accepted cohort owns the next actor turn. Its own
         // between-poll seam decides when general queries can be served.
         self.drain_general_queries_if_unfenced();
-        tokio::task::yield_now().await;
         true
     }
 
@@ -9461,8 +9472,23 @@ impl RibManager {
                 let slice_owed = primary_since.elapsed() >= self.flush_poll_budget
                     && self.pending_route_batches.is_empty();
                 let retiring = self.transition_source_retiring().is_some();
-                if !slice_owed && self.drain_primary_unit(retiring).await {
-                    continue;
+                if !slice_owed {
+                    let started =
+                        primary_run.start(std::time::Instant::now(), &self.actor_suspended);
+                    if self.apply_primary_unit(retiring) {
+                        // Units return to the loop top one at a time but
+                        // share a poll up to the flush budget, as on the
+                        // ordinary receive path. A yield per unit would wait
+                        // behind every runnable task once per queued message.
+                        if primary_run.should_yield(
+                            started,
+                            std::time::Instant::now(),
+                            self.flush_poll_budget,
+                        ) {
+                            tokio::task::yield_now().await;
+                        }
+                        continue;
+                    }
                 }
                 prestage_primary_since = None;
                 self.drain_readiness_queries(None);
