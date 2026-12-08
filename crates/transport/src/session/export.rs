@@ -351,6 +351,17 @@ impl SessionExportProfile {
         }
     }
 
+    /// Whether this eBGP session refuses every IPv4 unicast route that needs
+    /// its own next hop: IPv6 transport, no Extended Next Hop, so no local
+    /// IPv4 address (a scoped link-local session withholds IPv4 instead).
+    pub(super) fn refuses_local_ipv4_next_hop(&self) -> bool {
+        self.is_ebgp
+            && !self.route_server_client
+            && !self.extended_nexthop_ipv4
+            && !self.scoped_link_local_peer
+            && self.local_ipv4().is_none()
+    }
+
     pub(super) fn local_ipv6(&self) -> Option<Ipv6Addr> {
         self.local_addr.and_then(|addr| match addr {
             IpAddr::V6(v6) => Some(v6),
@@ -3998,6 +4009,8 @@ mod tests {
         let explicit = Ipv4Addr::new(198, 51, 100, 1);
         let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24));
         let learned = as4_projection_route(prefix, IpAddr::V4(received));
+        // Learned through MP_REACH_NLRI: no stored NEXT_HOP to rewrite.
+        let mp_learned = as4_projection_route(prefix, "2001:db8::2".parse().unwrap());
         let injected = injected_self_route(prefix);
         let self_ = rustbgpd_policy::NextHopAction::Self_;
         let specific = rustbgpd_policy::NextHopAction::Specific(IpAddr::V4(explicit));
@@ -4006,6 +4019,7 @@ mod tests {
         for (remote_asn, route_server_client, route, next_hop_override, expected) in [
             // eBGP rewrites to self.
             (65_002, false, &learned, None, refused),
+            (65_002, false, &mp_learned, None, refused),
             (65_002, false, &injected, None, refused),
             (65_002, false, &learned, Some(&specific), Some(explicit)),
             (65_002, false, &injected, Some(&specific), Some(explicit)),
