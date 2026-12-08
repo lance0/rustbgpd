@@ -212,23 +212,123 @@ fn line_mentions_secret(line: &str) -> bool {
     if line.contains("md5_password") || line.contains("tcp_ao") {
         return true;
     }
-    // Typo'd or aliased secret keys (`md5password`, `Key`, `tcpao`) fail
-    // deny_unknown_fields and would otherwise be echoed verbatim, secret
-    // value and all. Normalize the key-ish prefix (text before `=`,
-    // separator/quote characters dropped, lowercased) and redact when it
-    // carries a secret marker. Only the key side is inspected, so ordinary
-    // lines (`hold_time = 90`, `holdtime = 90`) keep echoing.
-    let Some((key, _)) = line.split_once('=') else {
+    // A comment cannot itself fail to parse; skip it so ordinary words
+    // (`# extra options` normalizes to `extraoptions`) do not mask the
+    // error on the next line.
+    if line.trim_start().starts_with('#') {
         return false;
-    };
-    let key: String = key
-        .chars()
-        .filter(|c| !matches!(c, '_' | '-' | '.' | '"' | '\'' | ' ' | '\t'))
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    ["password", "key", "ao"]
-        .iter()
-        .any(|marker| key.contains(marker))
+    }
+    // Typo'd or aliased secret keys (`md5password`, `md5_passwd`, `Key`,
+    // `tcpao`) fail deny_unknown_fields and would otherwise be echoed
+    // verbatim, secret value and all. Normalize each key-ish segment
+    // (separator/quote characters dropped, lowercased) and redact when one
+    // carries a secret marker. Every `=`-separated segment but the last ends
+    // in a key, so a later key on the line counts too (`a = 1, key = "s"`,
+    // or the same with a missing comma). A line with no `=`, such as a
+    // `password "s3cr3t";` pasted from another daemon, is checked whole.
+    // Text after the last `=` is not inspected, so ordinary lines
+    // (`hold_time = 90`, `holdtime = 90`) keep echoing.
+    let mut segments: Vec<&str> = line.split('=').collect();
+    if segments.len() > 1 {
+        segments.pop();
+    }
+    segments.iter().any(|segment| {
+        let key: String = segment
+            .chars()
+            .filter(|c| !matches!(c, '_' | '-' | '.' | '"' | '\'' | ' ' | '\t'))
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        // Not `pass`: it would match `passive`.
+        ["passw", "secret", "md5", "key", "ao"]
+            .iter()
+            .any(|marker| key.contains(marker))
+    })
+}
+
+/// The line that opened a multi-line string (`"""` or `'''`) still open at
+/// byte `end` of `source`, if any. A small TOML string scan: comments and
+/// one-line strings are skipped, a delimiter of the other kind inside an open
+/// string does not close it, and a string closed on its own line is not open.
+fn open_multiline_string_opener(source: &str, end: usize) -> Option<&str> {
+    let bytes = &source.as_bytes()[..end];
+    // (opener offset, true for a basic `"""` string)
+    let mut open: Option<(usize, bool)> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        match open {
+            Some((_, basic)) => {
+                if basic && rest[0] == b'\\' {
+                    i += 2;
+                } else if rest.starts_with(if basic { b"\"\"\"" } else { b"'''" }) {
+                    // A closing run may be four or five quotes long; the
+                    // extra ones are content, not the start of a new string.
+                    open = None;
+                    i += rest.iter().take(5).take_while(|&&b| b == rest[0]).count();
+                } else {
+                    i += 1;
+                }
+            }
+            None if rest.starts_with(b"\"\"\"") || rest.starts_with(b"'''") => {
+                open = Some((i, rest[0] == b'"'));
+                i += 3;
+            }
+            None => {
+                let quote = rest[0];
+                i += 1;
+                if matches!(quote, b'#' | b'"' | b'\'') {
+                    // Skip a comment or a one-line string to its end.
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        let byte = bytes[i];
+                        i += 1;
+                        if quote == b'"' && byte == b'\\' {
+                            i += 1;
+                        } else if quote != b'#' && byte == quote {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (at, _) = open?;
+    let start = source[..at].rfind('\n').map_or(0, |i| i + 1);
+    let stop = source[at..].find('\n').map_or(source.len(), |i| at + i);
+    Some(&source[start..stop])
+}
+
+/// serde quotes the offending value in `invalid type`, `invalid value` and
+/// `unknown variant` messages (`` invalid type: integer `12345678`, expected
+/// a string ``). On a redacted line keep only the error kind and what was
+/// expected; the expectation comes from the schema, never from the input.
+fn redact_label(label: &str) -> String {
+    for kind in ["invalid type", "invalid value", "unknown variant"] {
+        if label.starts_with(kind) {
+            return match label.rsplit_once(", expected ") {
+                Some((_, expected)) => format!("{kind}: expected {expected}"),
+                None => kind.to_string(),
+            };
+        }
+    }
+    label.to_string()
+}
+
+/// One-line summary of a TOML error for paths that parse TOML the daemon
+/// produced itself: the line number and serde's message, with any quoted
+/// value removed. `toml::de::Error`'s `Display` echoes the source line,
+/// which may hold a secret.
+pub(super) fn toml_error_summary(content: &str, error: &toml::de::Error) -> String {
+    let message = redact_label(error.message());
+    match error.span() {
+        Some(span) => {
+            let line = content[..span.start.min(content.len())]
+                .matches('\n')
+                .count()
+                + 1;
+            format!("line {line}: {message}")
+        }
+        None => message,
+    }
 }
 
 /// Render a source snippet with an underlined span, rustc-style.
@@ -269,18 +369,11 @@ fn render_snippet(
     };
     // A secret inside a multi-line string (`md5_password = """` with the
     // value on later lines) puts the error span two or more lines past the
-    // keyword, defeating both checks above. Walk back (bounded) to the
-    // nearest line above that carries a multi-line string delimiter — for an
-    // error inside such a string that is its opening line — and redact when
-    // that opener names a secret.
+    // keyword, defeating both checks above. Redact when the reported line
+    // sits inside a multi-line string whose opening line names a secret.
     let redact = line_mentions_secret(line_text)
         || line_mentions_secret(prev_text)
-        || source[..line_start]
-            .lines()
-            .rev()
-            .take(64)
-            .find(|line| line.contains("\"\"\"") || line.contains("'''"))
-            .is_some_and(line_mentions_secret);
+        || open_multiline_string_opener(source, line_start).is_some_and(line_mentions_secret);
 
     let mut out = String::new();
     let _ = writeln!(out, "error: {heading}");
@@ -294,7 +387,7 @@ fn render_snippet(
             out,
             "{line_num} | <line contains sensitive material, redacted>"
         );
-        let _ = write!(out, "{pad} | ^ {label}");
+        let _ = write!(out, "{pad} | ^ {}", redact_label(label));
     } else {
         let _ = writeln!(out, "{line_num} | {line_text}");
         let _ = write!(
@@ -678,6 +771,208 @@ hold_time = 90
             rendered.contains("config.toml:8:") || rendered.contains("config.toml:9:"),
             "got: {rendered}"
         );
+    }
+
+    #[test]
+    fn type_error_on_secret_key_keeps_value_out_of_label() {
+        // Every secret below sits on (or in the table opened on) line 12.
+        let neighbor = "[global]\nasn = 65000\nrouter_id = \"1.2.3.4\"\nlisten_port = 179\n\n\
+                        [global.telemetry]\nlog_format = \"json\"\n\n\
+                        [[neighbors]]\naddress = \"10.0.0.1\"\nremote_asn = 65001\n";
+        let ao = "send_id = 1, recv_id = 2, algorithm = \"hmac(sha256)\"";
+        let hex = &["0x12345678", "12345678", "305419896"][..];
+        // serde quotes the value in a plain type error, so md5_password must
+        // keep the error kind without it. TCP-AO keys go through an untagged
+        // keyring enum whose error names no value; pin that it stays so.
+        let expected = Some("^ invalid type: expected a string");
+        for (secret, forms, label) in [
+            (
+                "md5_password = 12345678\n".to_string(),
+                &["12345678"][..],
+                expected,
+            ),
+            (
+                "md5_password = 1234.5678\n".to_string(),
+                &["1234.5678", "1234", "5678"][..],
+                expected,
+            ),
+            (
+                format!(
+                    "[neighbors.tcp_ao]\nkey = 0x12345678\n{}\n",
+                    ao.replace(", ", "\n")
+                ),
+                hex,
+                None,
+            ),
+            (
+                format!("tcp_ao = {{ key = 0x12345678, {ao} }}\n"),
+                hex,
+                None,
+            ),
+        ] {
+            let source = format!("{neighbor}{secret}");
+            let rendered = super::super::Config::load_toml_with_diagnostics(&source, "config.toml")
+                .expect_err(&secret);
+            for form in forms {
+                assert!(!rendered.contains(form), "{form} leaked: {rendered}");
+            }
+            assert!(rendered.contains("redacted"), "got: {rendered}");
+            assert!(rendered.contains("--> config.toml:12:"), "got: {rendered}");
+            assert!(rendered.contains("| ^ "), "got: {rendered}");
+            if let Some(label) = label {
+                assert!(rendered.contains(label), "got: {rendered}");
+            }
+        }
+    }
+
+    const SECRET_TEST_HEAD: &str = "[global]\nasn = 65000\nrouter_id = \"1.2.3.4\"\n\
+                                    listen_port = 179\n\n[global.telemetry]\nlog_format = \"json\"\n\n\
+                                    [[neighbors]]\naddress = \"10.0.0.1\"\nremote_asn = 65001\n";
+
+    fn render_secret_test(body: &str) -> String {
+        super::super::Config::load_toml_with_diagnostics(
+            &format!("{SECRET_TEST_HEAD}{body}"),
+            "config.toml",
+        )
+        .expect_err(body)
+    }
+
+    #[test]
+    fn later_secret_key_on_a_line_is_redacted() {
+        // A missing comma in a keyring entry reports on a line whose first
+        // key is `send_id`; the `key` later on the line must still redact.
+        let rendered = render_secret_test(
+            "tcp_ao = [\n\
+             \x20 { send_id = 1, recv_id = 11, algorithm = \"hmac(sha256)\", key = \"first-secret\" },\n\
+             \x20 { send_id = 2, recv_id = 12, algorithm = \"hmac(sha256)\" key = \"next-secret\" },\n\
+             ]\n",
+        );
+        assert!(!rendered.contains("next-secret"), "got: {rendered}");
+        assert!(rendered.contains("redacted"), "got: {rendered}");
+        assert!(rendered.contains("--> config.toml:14:"), "got: {rendered}");
+        assert!(line_mentions_secret("a = 1, b = 2, key = \"s\""));
+        assert!(line_mentions_secret("a = \"x\" key = \"s\""));
+    }
+
+    #[test]
+    fn typod_and_pasted_secret_lines_are_redacted() {
+        for body in [
+            "md5_passwd = \"s3cr3t-typo\"\n",
+            "md5_pw = \"s3cr3t-typo\"\n",
+            "md5_secret = \"s3cr3t-typo\"\n",
+            "md5sig = \"s3cr3t-typo\"\n",
+            // Pasted from a BIRD or OpenBGPD config: no `=` on the line.
+            "password \"s3cr3t-typo\";\n",
+        ] {
+            let rendered = render_secret_test(body);
+            assert!(!rendered.contains("s3cr3t-typo"), "got: {rendered}");
+            assert!(rendered.contains("redacted"), "got: {rendered}");
+            assert!(rendered.contains("--> config.toml:12:"), "got: {rendered}");
+        }
+        // `pass` alone is not a marker: `passive` keys keep echoing.
+        assert!(!line_mentions_secret("passive = true"));
+        assert!(!line_mentions_secret("hold_time = 90"));
+        assert!(!line_mentions_secret("[[neighbors]]"));
+    }
+
+    #[test]
+    fn multiline_secret_redaction_tracks_the_open_string() {
+        // A `'''` inside an open `"""` secret does not end it: the line with
+        // the bad escape is still inside the secret.
+        let rendered =
+            render_secret_test("md5_password = \"\"\"\nabc'''def\n\\q-secret-tail\n\"\"\"\n");
+        assert!(!rendered.contains("secret-tail"), "got: {rendered}");
+        assert!(rendered.contains("redacted"), "got: {rendered}");
+        assert!(rendered.contains("--> config.toml:14:"), "got: {rendered}");
+
+        // A secret closed on its own line leaves later errors echoed.
+        let rendered = render_secret_test(
+            "md5_password = \"\"\"closed\"\"\"\n# filler\nhold_time = \"abc\"\n",
+        );
+        assert!(!rendered.contains("redacted"), "got: {rendered}");
+        assert!(rendered.contains("hold_time = \"abc\""), "got: {rendered}");
+
+        assert_eq!(
+            open_multiline_string_opener("a = \"\"\"x\"\"\"\nb = '''\ny", 21),
+            Some("b = '''")
+        );
+        assert_eq!(
+            open_multiline_string_opener("a = \"'''\" # \"\"\"\nb = 1\n", 22),
+            None
+        );
+    }
+
+    #[test]
+    fn multiline_closing_quote_run_keeps_the_scan_in_step() {
+        // A multi-line string may close with four or five quotes, the extra
+        // one or two being content. A leftover quote must not start a
+        // one-line string that swallows the next opener.
+        for (delim, close) in [
+            ("\"\"\"", "\"\"\"\""),
+            ("\"\"\"", "\"\"\"\"\""),
+            ("'''", "''''"),
+            ("'''", "'''''"),
+        ] {
+            let opener = format!("a = {delim}label{close}, b = {delim}");
+            let source = format!("{opener}\npadding\nx");
+            assert_eq!(
+                open_multiline_string_opener(&source, source.len()),
+                Some(opener.as_str()),
+                "{source}"
+            );
+        }
+        let source = "neighbors = [{ address = \"10.0.0.1\", remote_asn = 65001, \
+                      description = \"\"\"label\"\"\"\", md5_password = \"\"\"\n\
+                      padding\nhunter2\\q\n\"\"\" }]\n\
+                      [global]\nasn = 65000\nrouter_id = \"1.2.3.4\"\nlisten_port = 179\n\n\
+                      [global.telemetry]\nlog_format = \"json\"\n";
+        let rendered = super::super::Config::load_toml_with_diagnostics(source, "config.toml")
+            .expect_err("bad escape");
+        assert!(!rendered.contains("hunter2"), "got: {rendered}");
+        assert!(rendered.contains("redacted"), "got: {rendered}");
+        assert!(rendered.contains("--> config.toml:3:"), "got: {rendered}");
+    }
+
+    #[test]
+    fn comment_line_does_not_mask_the_next_error() {
+        // `# extra options` normalizes to `extraoptions`, which holds `ao`.
+        let rendered = render_secret_test("# extra options\nhold_time = \"abc\"\n");
+        assert!(!rendered.contains("redacted"), "got: {rendered}");
+        assert!(rendered.contains("hold_time = \"abc\""), "got: {rendered}");
+        assert!(rendered.contains("string \"abc\""), "got: {rendered}");
+        assert!(!line_mentions_secret("  # extra options"));
+        // A commented-out secret still counts.
+        assert!(line_mentions_secret("# md5_password = \"x\""));
+    }
+
+    #[test]
+    fn non_secret_type_error_keeps_the_value() {
+        let rendered = render_secret_test("hold_time = \"abc\"\n");
+        assert!(!rendered.contains("redacted"), "got: {rendered}");
+        assert!(rendered.contains("hold_time = \"abc\""), "got: {rendered}");
+        assert!(rendered.contains("string \"abc\""), "got: {rendered}");
+    }
+
+    #[test]
+    fn toml_error_summary_omits_source_line_and_value() {
+        let content = format!("{SECRET_TEST_HEAD}md5_password = 12345678\n");
+        let error = toml::from_str::<super::super::Config>(&content).unwrap_err();
+        let summary = toml_error_summary(&content, &error);
+        assert_eq!(summary, "line 12: invalid type: expected a string");
+    }
+
+    #[test]
+    fn redact_label_drops_quoted_values() {
+        assert_eq!(
+            redact_label("invalid value: string \"s3cr3t, expected x\", expected a key"),
+            "invalid value: expected a key"
+        );
+        assert_eq!(
+            redact_label("unknown variant `s3cr3t`, expected `a` or `b`"),
+            "unknown variant: expected `a` or `b`"
+        );
+        assert_eq!(redact_label("invalid type: integer `1`"), "invalid type");
+        assert_eq!(redact_label("AS 0 is reserved"), "AS 0 is reserved");
     }
 
     #[test]

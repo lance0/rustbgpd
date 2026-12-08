@@ -15,6 +15,7 @@ use rustbgpd_policy::datasets::{
 use rustbgpd_policy::rpol::RpolFile;
 use sha2::{Digest, Sha256};
 
+use super::diagnostic::toml_error_summary;
 use super::{Config, DatasetBindMode, absolute_config_path, persisted_config_document_bounded};
 
 pub(crate) const SOURCE_DIGEST_DOMAIN: &[u8] = b"rustbgpd.config-source.v2\0";
@@ -421,8 +422,12 @@ impl AcceptedConfigSnapshot {
     }
 
     pub(crate) fn toml_declares_external_sources(content: &str) -> Result<bool, String> {
-        let config: Config = toml::from_str(content)
-            .map_err(|error| format!("invalid config transaction document: {error}"))?;
+        let config: Config = toml::from_str(content).map_err(|error| {
+            format!(
+                "invalid config transaction document: {}",
+                toml_error_summary(content, &error)
+            )
+        })?;
         Ok(Self::config_declares_external_sources(&config))
     }
 
@@ -567,8 +572,12 @@ impl AcceptedConfigSnapshot {
         content: &str,
         source_name: &str,
     ) -> Result<Arc<Self>, String> {
-        let mut config: Config =
-            toml::from_str(content).map_err(|error| format!("invalid {source_name}: {error}"))?;
+        let mut config: Config = toml::from_str(content).map_err(|error| {
+            format!(
+                "invalid {source_name}: {}",
+                toml_error_summary(content, &error)
+            )
+        })?;
         self.require_same_external_roster(&config)?;
         config.file_path.clone_from(&self.config.file_path);
         config
@@ -590,8 +599,12 @@ impl AcceptedConfigSnapshot {
         rpol: rustbgpd_policy::rpol::RpolPolicySet,
         live_bindings: &rustbgpd_policy::datasets::DatasetBindings,
     ) -> Result<Config, String> {
-        let mut config: Config = toml::from_str(content)
-            .map_err(|error| format!("invalid runtime config snapshot: {error}"))?;
+        let mut config: Config = toml::from_str(content).map_err(|error| {
+            format!(
+                "invalid runtime config snapshot: {}",
+                toml_error_summary(content, &error)
+            )
+        })?;
         if config.policy.rpol_files != rpol_files {
             return Err(
                 "runtime config snapshot rpol roster disagrees with live registry".to_string(),
@@ -622,8 +635,12 @@ impl AcceptedConfigSnapshot {
         content: &str,
         rpol_files: &[String],
     ) -> Result<Config, String> {
-        let mut config: Config = toml::from_str(content)
-            .map_err(|error| format!("invalid runtime config document: {error}"))?;
+        let mut config: Config = toml::from_str(content).map_err(|error| {
+            format!(
+                "invalid runtime config document: {}",
+                toml_error_summary(content, &error)
+            )
+        })?;
         if config.policy.rpol_files != rpol_files {
             return Err(
                 "runtime config document rpol roster disagrees with live registry".to_string(),
