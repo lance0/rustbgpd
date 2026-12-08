@@ -727,6 +727,58 @@ impl PartialEq for NeighborCounters {
 
 impl Eq for NeighborCounters {}
 
+/// Permits in a fresh [`SharedStreamWindow`]: how many sessions of a fleet may
+/// stream a shared update group at once.
+pub(crate) const DEFAULT_SHARED_STREAM_WINDOW_WIDTH: usize = 16;
+
+/// The daemon-wide bound on sessions streaming a shared update group at once.
+///
+/// A session that streams a shared group encode holds one permit from this
+/// window, so at most 16 sessions of a fleet stream concurrently; the rest
+/// keep waiting in their normal control loop instead of stacking runnable
+/// streamers. The peer manager owns the daemon's single window and installs
+/// it in every session config it builds or replaces. [`TransportConfig::new`]
+/// starts a fresh window so a standalone session or bench fixture is bounded
+/// on its own; a fixture that models a fleet threads one window through every
+/// session.
+///
+/// The semaphore is runtime identity, not configuration: two configs compare
+/// equal on it, as they do on [`NeighborCounters`] and [`RibPeerSlot`].
+#[derive(Clone, Debug)]
+pub struct SharedStreamWindow(Arc<tokio::sync::Semaphore>);
+
+impl SharedStreamWindow {
+    /// The semaphore a session acquires its streaming permit from.
+    #[must_use]
+    pub(crate) fn as_semaphore(&self) -> &Arc<tokio::sync::Semaphore> {
+        &self.0
+    }
+
+    /// Build a window over a caller's semaphore, so a test can size the
+    /// fleet bound and observe its permits.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn for_test(semaphore: Arc<tokio::sync::Semaphore>) -> Self {
+        Self(semaphore)
+    }
+}
+
+impl Default for SharedStreamWindow {
+    fn default() -> Self {
+        Self(Arc::new(tokio::sync::Semaphore::new(
+            DEFAULT_SHARED_STREAM_WINDOW_WIDTH,
+        )))
+    }
+}
+
+impl PartialEq for SharedStreamWindow {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for SharedStreamWindow {}
+
 /// A session's neighbor identity in the RIB, shared by every session of the
 /// neighbor (a collision's two candidates and each replacement).
 ///
@@ -1033,6 +1085,13 @@ pub struct TransportConfig {
     /// starts a standalone one; the peer manager installs the block it owns
     /// for the neighbor before spawning any session.
     pub neighbor_counters: NeighborCounters,
+    /// The daemon's bound on concurrent shared-group outbound streamers.
+    /// [`TransportConfig::new`] starts a fresh window for a standalone
+    /// session; the peer manager installs the single window it owns before
+    /// spawning any session, so a fleet streams under one bound and a
+    /// rebuilt or replaced session keeps it. Runtime state: two configs
+    /// compare equal on it.
+    pub shared_stream_window: SharedStreamWindow,
     /// The neighbor's RIB identity. [`TransportConfig::new`] leaves it
     /// unassigned; the peer manager installs the neighbor's slot before
     /// spawning any session.
@@ -1176,6 +1235,7 @@ impl TransportConfig {
             fast_external_failover: true,
             link_state: crate::link::LinkStateFeed::default(),
             neighbor_counters: NeighborCounters::default(),
+            shared_stream_window: SharedStreamWindow::default(),
             rib_peer: RibPeerSlot::default(),
             supersedes_session: None,
         }

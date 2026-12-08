@@ -17,6 +17,8 @@ use rustbgpd_wire::VpnFlowSpecRule;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::PollSemaphore;
 
 /// Worker time one ordinary slice may take, encode and release included,
 /// before the next slice is cut smaller. The session shares tokio workers
@@ -334,10 +336,44 @@ impl PendingSlice {
     }
 }
 
+/// A waiting cursor owns its FIFO position across command and timer turns.
+/// Only a cursor with a permit subscribes to the producer's publications.
+enum StreamSlot {
+    Idle,
+    Waiting(PollSemaphore),
+    Active { _permit: OwnedSemaphorePermit },
+}
+
+impl StreamSlot {
+    fn enter(&mut self, window: &Arc<Semaphore>) -> bool {
+        if matches!(self, Self::Idle) {
+            let mut queue = PollSemaphore::new(Arc::clone(window));
+            *self = match queue
+                .poll_acquire(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            {
+                std::task::Poll::Ready(Some(permit)) => Self::Active { _permit: permit },
+                std::task::Poll::Pending => Self::Waiting(queue),
+                std::task::Poll::Ready(None) => unreachable!("the stream window is never closed"),
+            };
+        }
+        matches!(self, Self::Active { .. })
+    }
+
+    async fn wait(&mut self) {
+        if let Self::Waiting(queue) = self {
+            let permit = std::future::poll_fn(|cx| queue.poll_acquire(cx))
+                .await
+                .expect("the stream window is never closed");
+            *self = Self::Active { _permit: permit };
+        }
+    }
+}
+
 /// One envelope remains owned until its final marker is admitted. Slices
 /// reuse the exact export snapshot, without growing the bounded writer queue.
 pub(super) struct PendingOutbound {
     pub(super) shared: Option<(Arc<super::shared_group::ProgressiveGroupEncode>, usize)>,
+    stream_slot: StreamSlot,
     requests: Vec<(Afi, Safi)>,
     phase: usize,
     offset: usize,
@@ -626,6 +662,7 @@ impl PendingOutbound {
             pending_slice: None,
             update,
             shared,
+            stream_slot: StreamSlot::Idle,
             requests,
             phase: 0,
             offset: 0,
@@ -668,6 +705,7 @@ impl PendingOutbound {
             self.retiring_rest = RetiringRest::take(&mut self.update);
         }
         self.shared = None;
+        self.stream_slot = StreamSlot::Idle;
         self.capacity_blocked = false;
         self.bytes_wait = None;
         self.phase = OUTBOUND_PHASES.len();
@@ -746,12 +784,7 @@ impl PendingOutbound {
     /// The shared stream is awaited only once the cursor reaches the announce
     /// phase: a member's own withdrawals go first and must not wait for the
     /// encoder to publish.
-    pub(super) async fn ready(&self, writer: Option<&tokio::sync::mpsc::Sender<bytes::Bytes>>) {
-        if let Some((shared, next)) = &self.shared
-            && self.phase >= self.shared_announce_phase()
-        {
-            shared.ready(*next).await;
-        }
+    pub(super) async fn ready(&mut self, writer: Option<&tokio::sync::mpsc::Sender<bytes::Bytes>>) {
         if self.capacity_blocked
             && let Some(writer) = writer
         {
@@ -763,6 +796,17 @@ impl PendingOutbound {
             // A writer that exits drops the sender, which ends the wait too.
             let mut completed = completed.clone();
             let _ = completed.wait_for(|done| *done >= *target).await;
+        }
+        if self.capacity_blocked || self.bytes_wait.is_some() {
+            // Give the session a turn to leave its writer deadline before
+            // waiting for a slot; another member's work is not saturation.
+            return;
+        }
+        self.stream_slot.wait().await;
+        if matches!(self.stream_slot, StreamSlot::Active { .. })
+            && let Some((shared, next)) = &self.shared
+        {
+            shared.ready(*next).await;
         }
     }
 
@@ -1082,7 +1126,7 @@ impl PeerSession {
         let deadline = started + super::writer::CLOSE_FLUSH_BUDGET;
         let drain = async {
             while tokio::time::Instant::now() < deadline {
-                if let Some(pending) = self.pending_outbound.as_ref() {
+                if let Some(pending) = self.pending_outbound.as_mut() {
                     pending.ready(self.writer_bulk_tx.as_ref()).await;
                     self.advance_pending_outbound();
                     tokio::task::yield_now().await;
@@ -1210,6 +1254,23 @@ impl PeerSession {
             self.retire_pending_outbound();
             return;
         }
+        // The writer may have dequeued a frame without completing its write.
+        // If the shared cursor can leave its writer wait, let it contend for
+        // the fleet slot instead of racing that handoff with a spurious Cease.
+        if let Some(pending) = &self.pending_outbound
+            && pending.shared.is_some()
+            && pending.phase >= pending.shared_announce_phase()
+            && self
+                .writer_bulk_tx
+                .as_ref()
+                .is_some_and(|tx| tx.capacity() > 0)
+            && pending
+                .bytes_wait
+                .as_ref()
+                .is_none_or(|(rx, target)| *rx.borrow() >= *target)
+        {
+            return;
+        }
         warn!(peer = %self.peer_label, "outbound writer capacity admission deadline expired — sending Cease/Out-of-Resources and tearing down");
         self.trigger_outbound_out_of_resources_teardown(
             crate::handle::SessionFailureCause::OutboundSaturation,
@@ -1255,7 +1316,22 @@ impl PeerSession {
         let mut finished = false;
         pending.capacity_blocked = budget == 0;
         let shared_ready = pending.shared.is_some() && pending.withdrawals_admitted();
-        if shared_ready && let Some((shared, next)) = &mut pending.shared {
+        if shared_ready
+            && !pending.stream_slot.enter(self.config.shared_stream_window.as_semaphore())
+            // A producer may have already sent its entire copy. Consuming
+            // an empty terminal sends no shared bytes and needs no slot.
+            && pending.shared.as_ref().is_some_and(|(stream, next)| stream.snapshot_from(*next, 0).1.is_none())
+        {
+            // Park on the fleet FIFO, not on each chunk the producer publishes.
+            // A writer already out of slots waits for room first.
+            if budget != 0 {
+                pending.bytes_wait = None;
+                self.outbound_admission_timer = None;
+                self.pending_outbound = Some(pending);
+                return;
+            }
+            pending.stream_slot = StreamSlot::Idle;
+        } else if shared_ready && let Some((shared, next)) = &mut pending.shared {
             let (chunks, terminal) =
                 shared.snapshot_from(*next, super::shared_group::PROGRESSIVE_SLICE_ROUTES);
             let end = *next + chunks.len();
@@ -1424,6 +1500,12 @@ impl PeerSession {
                 .writer_bulk_tx
                 .as_ref()
                 .is_some_and(|tx| tx.capacity() == 0);
+            if pending.shared.is_none() || pending.bytes_wait.is_some() || slots_full {
+                pending.stream_slot = StreamSlot::Idle;
+                // The last admitted chunk may have filled the last slot at
+                // the slice boundary, before the loop saw the next chunk.
+                pending.capacity_blocked |= shared_ready && pending.shared.is_some() && slots_full;
+            }
             // The deadline bounds a wait for writer room during which no
             // write completes: the run loop re-arms it on every completed
             // write, so a slow peer that keeps reading is never torn down.
@@ -4349,6 +4431,7 @@ mod tests {
                 ..OutboundRouteUpdate::default()
             },
             shared: None,
+            stream_slot: StreamSlot::Idle,
             requests: Vec::new(),
             phase: ANNOUNCE_PHASE,
             offset: 0,

@@ -17,8 +17,8 @@ use rustbgpd_rib::AttrSet;
 use rustbgpd_rib::RibManager;
 use rustbgpd_telemetry::BgpMetrics;
 use rustbgpd_transport::{
-    MaxPrefixAction, PeerHandle, RemovePrivateAs, TransportConfig, DEFAULT_SLOW_PEER_DURATION_SECS,
-    DEFAULT_SLOW_PEER_THRESHOLD_PCT,
+    MaxPrefixAction, PeerHandle, RemovePrivateAs, SharedStreamWindow, TransportConfig,
+    DEFAULT_SLOW_PEER_DURATION_SECS, DEFAULT_SLOW_PEER_THRESHOLD_PCT,
 };
 use rustbgpd_wire::{
     Afi, AsPath, AspaValidation, Ipv4Prefix, Message, Origin, PathAttribute, Prefix,
@@ -144,7 +144,10 @@ fn route(prefix: Ipv4Prefix, source: Ipv4Addr) -> Route {
     }
 }
 
-fn transport_config(remote: SocketAddr) -> TransportConfig {
+fn transport_config(
+    remote: SocketAddr,
+    shared_stream_window: SharedStreamWindow,
+) -> TransportConfig {
     let mut peer = PeerConfig::new(64512, 64512, Ipv4Addr::new(127, 255, 0, 1));
     peer.connect_retry_secs = 1;
     peer.hold_time = 30;
@@ -204,6 +207,7 @@ fn transport_config(remote: SocketAddr) -> TransportConfig {
         fast_external_failover: true,
         link_state: rustbgpd_transport::LinkStateFeed::default(),
         neighbor_counters: rustbgpd_transport::NeighborCounters::default(),
+        shared_stream_window,
         rib_peer: rustbgpd_transport::RibPeerSlot::default(),
     }
 }
@@ -435,6 +439,8 @@ async fn smoke_run(
     tasks: &mut HarnessTasks<WireStats>,
 ) -> Result<String> {
     let expected = Arc::new((0..PREFIXES).map(prefix).collect::<BTreeSet<_>>());
+    // One window for the whole fleet, as the daemon installs one daemon-wide.
+    let shared_stream_window = SharedStreamWindow::default();
     for source_index in 0..SOURCES {
         let source = source(source_index);
         rib_tx.send(source_peer_up(source)).await?;
@@ -475,7 +481,7 @@ async fn smoke_run(
             .handshakes
             .push_back(tokio::spawn(establish_on(listener, stub_config)));
         tasks.sessions.push(PeerHandle::spawn(
-            transport_config(address),
+            transport_config(address, shared_stream_window.clone()),
             metrics.clone(),
             rib_tx.clone(),
             None,

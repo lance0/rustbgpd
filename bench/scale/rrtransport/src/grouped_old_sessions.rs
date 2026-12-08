@@ -10,7 +10,9 @@ use rustbgpd_policy::PolicyChain;
 use rustbgpd_rib::update::{OutboundRouteUpdate, RibUpdate};
 use rustbgpd_rib::PeerId;
 use rustbgpd_telemetry::BgpMetrics;
-use rustbgpd_transport::{NeighborCounters, PeerHandle, RibPeerSlot, SessionIdentity};
+use rustbgpd_transport::{
+    NeighborCounters, PeerHandle, RibPeerSlot, SessionIdentity, SharedStreamWindow,
+};
 use rustbgpd_wire::{Afi, Message, RouteRefreshMessage, Safi};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
@@ -162,10 +164,11 @@ impl Client {
         rows: usize,
         metrics: &BgpMetrics,
         policy: &PolicyChain,
+        shared_stream_window: &SharedStreamWindow,
     ) -> Result<Self> {
         let listener = TcpListener::bind(SocketAddr::from((ip, 0))).await?;
         let address = listener.local_addr()?;
-        let mut config = crate::transport_config(address);
+        let mut config = crate::transport_config(address, shared_stream_window.clone());
         config.peer.remote_asn = REMOTE_AS;
         config.peer.hold_time = HOLD_TIME_SECS;
         config.peer.send_hold_time = 0;
@@ -278,10 +281,12 @@ impl SessionFleet {
         policy: &PolicyChain,
     ) -> Result<Self> {
         let metrics = BgpMetrics::new();
+        // One window for the whole fleet, as the daemon installs one daemon-wide.
+        let shared_stream_window = SharedStreamWindow::default();
         let mut clients = Vec::with_capacity(ips.len());
         for (index, &ip) in ips.iter().enumerate() {
             clients.push(
-                Client::connect(ip, index, rows, &metrics, policy)
+                Client::connect(ip, index, rows, &metrics, policy, &shared_stream_window)
                     .await
                     .with_context(|| format!("establish grouped receiver {ip}"))?,
             );

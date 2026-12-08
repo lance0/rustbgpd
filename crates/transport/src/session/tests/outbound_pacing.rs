@@ -1356,8 +1356,8 @@ fn delivered(frames: Vec<Bytes>) -> Vec<Option<u32>> {
 
 /// Whether the pending envelope's wait resolves within ten minutes of the
 /// paused clock.
-async fn envelope_wakes(session: &PeerSession) -> bool {
-    let pending = session.pending_outbound.as_ref().unwrap();
+async fn envelope_wakes(session: &mut PeerSession) -> bool {
+    let pending = session.pending_outbound.as_mut().unwrap();
     tokio::time::timeout(
         Duration::from_secs(600),
         pending.ready(session.writer_bulk_tx.as_ref()),
@@ -2733,7 +2733,7 @@ async fn paused_writer_plateaus_at_byte_budget_and_resumes_in_order() {
 
     // Nothing wakes the envelope while the reader stays paused.
     assert!(
-        !envelope_wakes(&session).await,
+        !envelope_wakes(&mut session).await,
         "a paused writer leaves the envelope waiting"
     );
 
@@ -2741,7 +2741,7 @@ async fn paused_writer_plateaus_at_byte_budget_and_resumes_in_order() {
     let mut sink = vec![first];
     complete_all(&session, &mut frames, &completed, &mut sink);
     assert!(
-        envelope_wakes(&session).await,
+        envelope_wakes(&mut session).await,
         "a completed write wakes the waiting envelope"
     );
     for _ in 0..1_000 {
@@ -2792,12 +2792,12 @@ async fn byte_wait_wakes_exactly_when_the_next_frame_reservation_fits() {
     let needed = session.writer_bulk_admitted + reservation - BYTE_BUDGET;
     completed.send_replace(needed - 1);
     assert!(
-        !envelope_wakes(&session).await,
+        !envelope_wakes(&mut session).await,
         "one byte short of its reservation"
     );
     completed.send_replace(needed);
     assert!(
-        envelope_wakes(&session).await,
+        envelope_wakes(&mut session).await,
         "the complete-frame reservation now fits"
     );
 }

@@ -22,7 +22,8 @@ use rustbgpd_transport::SessionNotification;
 use rustbgpd_transport::{
     PeerHandle, SessionLifecycleNotification,
     SessionNotificationEvent as TransportNotificationEvent, SessionNotificationReceiver,
-    SessionNotificationSender, SessionQueryOutcome, TransportConfig, session_notification_channel,
+    SessionNotificationSender, SessionQueryOutcome, SharedStreamWindow, TransportConfig,
+    session_notification_channel,
 };
 use rustbgpd_wire::{Afi, Safi};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -1031,6 +1032,10 @@ pub struct PeerManager {
     /// The daemon-wide bound on bulk route input queued for the RIB, handed
     /// to every session it spawns beside `rib_tx`.
     fleet_ingest: rustbgpd_rib::ingest_budget::FleetIngest,
+    /// The daemon's single bound on concurrent shared-group outbound
+    /// streamers: one window, cloned into every session config this manager
+    /// builds or replaces, so the whole fleet streams under it.
+    shared_stream_window: SharedStreamWindow,
     /// Optional BMP event sender (None when BMP not configured).
     bmp_tx: Option<mpsc::Sender<BmpEvent>>,
     /// RPKI/ASPA validation snapshot receiver, cloned to each peer session.
@@ -2296,6 +2301,7 @@ impl PeerManager {
             metrics,
             rib_tx,
             fleet_ingest: rustbgpd_rib::ingest_budget::FleetIngest::disabled(),
+            shared_stream_window: SharedStreamWindow::default(),
             bmp_tx,
             validation_rx,
             session_notify_tx,
@@ -2463,6 +2469,9 @@ impl PeerManager {
             _ => SocketAddr::new(config.address, BGP_PORT),
         };
         let mut transport = TransportConfig::new(peer, remote_addr);
+        // The manager owns the daemon's one window: every session it builds,
+        // rebuilt or replaced included, streams under the same fleet bound.
+        transport.shared_stream_window = self.shared_stream_window.clone();
         transport.local_forwarding_state =
             Some(rustbgpd_transport::ForwardingStateSource::Configured(
                 crate::forwarding_state::configured_kernel_families(&self.current_config),

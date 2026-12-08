@@ -13,7 +13,7 @@ use rustbgpd_rib::AttrSet;
 use rustbgpd_rib::PeerId;
 use rustbgpd_rib::RibManager;
 use rustbgpd_telemetry::BgpMetrics;
-use rustbgpd_transport::PeerHandle;
+use rustbgpd_transport::{PeerHandle, SharedStreamWindow};
 use rustbgpd_wire::{
     Afi, AsPath, AspaValidation, Ipv4Prefix, Message, Origin, PathAttribute, Prefix,
     RpkiValidation, Safi,
@@ -366,6 +366,8 @@ async fn run_owned(
         .collect::<std::io::Result<Vec<_>>>()?;
     tasks.handshakes.reserve(shape.peers);
     tasks.sessions.reserve(shape.peers);
+    // One window for the whole fleet, as the daemon installs one daemon-wide.
+    let shared_stream_window = SharedStreamWindow::default();
     for (index, (listener, address)) in listeners.into_iter().zip(&addresses).enumerate() {
         tasks.handshakes.push_back(tokio::spawn(establish_on(
             listener,
@@ -379,7 +381,7 @@ async fn run_owned(
             },
         )));
         tasks.sessions.push(PeerHandle::spawn(
-            transport_config(*address),
+            transport_config(*address, shared_stream_window.clone()),
             metrics.clone(),
             rib_tx.clone(),
             None,

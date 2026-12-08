@@ -3436,7 +3436,7 @@ impl PeerSession {
                 () = inbound::ingest_budget_resumed(ingest_budget.as_deref()), if ingest_gated => {}
 
                 () = async {
-                    match pending_outbound.as_ref() {
+                    match pending_outbound.as_mut() {
                         Some(pending) => pending.ready(writer_bulk_tx.as_ref()).await,
                         None => std::future::pending().await,
                     }
@@ -3660,7 +3660,7 @@ impl PeerSession {
                 writer_bulk_tx,
                 ..
             } = self;
-            match pending_outbound.as_ref() {
+            match pending_outbound.as_mut() {
                 Some(pending) => tokio::select! {
                     biased;
                     () = pending.ready(writer_bulk_tx.as_ref()) => true,

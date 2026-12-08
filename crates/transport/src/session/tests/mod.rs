@@ -2332,6 +2332,7 @@ mod authenticated_dial;
 mod bmp;
 mod collision_hold;
 mod control_checkpoint;
+mod control_stream_wait;
 mod control_turn;
 mod denied_replacements;
 mod exact_export;

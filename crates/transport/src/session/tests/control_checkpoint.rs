@@ -31,8 +31,9 @@ fn control_member() -> (PeerSession, mpsc::Sender<PeerCommand>) {
 }
 
 /// The follower half of a progressive shared-group envelope: the stream cell
-/// holds published slices while the member only consumes them.
-fn follower_update(
+/// holds published slices while the member only consumes them. Shared with
+/// the stream-window ordering tests.
+pub(super) fn follower_update(
     member: &PeerSession,
     announce: &[Route],
 ) -> (

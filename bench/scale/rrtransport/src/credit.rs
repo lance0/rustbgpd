@@ -52,7 +52,7 @@ use rustbgpd_rib::{
     SelectionDeferralConfig, SelectionDeferralWaiterConfig, VpnRibRoute,
 };
 use rustbgpd_telemetry::BgpMetrics;
-use rustbgpd_transport::PeerHandle;
+use rustbgpd_transport::{PeerHandle, SharedStreamWindow};
 use rustbgpd_wire::{
     Afi, AsPath, AsPathSegment, AspaValidation, EthernetTagId, EvpnImet, EvpnRoute, Ipv4Prefix,
     Ipv6Prefix, LabeledNlri, Message, MplsLabelEntry, Origin, PathAttribute, Prefix,
@@ -834,8 +834,9 @@ fn healthy_policy() -> PolicyChain {
 fn transport_config(
     remote: SocketAddr,
     families: Vec<(Afi, Safi)>,
+    shared_stream_window: SharedStreamWindow,
 ) -> rustbgpd_transport::TransportConfig {
-    let mut config = crate::transport_config(remote);
+    let mut config = crate::transport_config(remote, shared_stream_window);
     let mut peer = PeerConfig::new(LOCAL_AS, LOCAL_AS, CLUSTER);
     peer.connect_retry_secs = 1;
     peer.hold_time = HOLD_SECS;
@@ -869,6 +870,9 @@ struct Fixture {
     daemon: tokio::runtime::Handle,
     receivers: Vec<Receiver>,
     sources: Vec<mpsc::Receiver<rustbgpd_rib::update::OutboundRouteUpdate>>,
+    /// One window for every receiver in this run, as the daemon installs one
+    /// daemon-wide.
+    shared_stream_window: SharedStreamWindow,
 }
 
 impl Fixture {
@@ -904,6 +908,7 @@ impl Fixture {
             daemon,
             receivers: Vec::new(),
             sources: Vec::new(),
+            shared_stream_window: SharedStreamWindow::default(),
         }
     }
 
@@ -940,7 +945,7 @@ impl Fixture {
                 tokio::spawn(establish_on_with_read_hold(listener, stub, READ_HOLD_SECS));
             let guard = self.daemon.enter();
             let session = PeerHandle::spawn(
-                transport_config(address, families),
+                transport_config(address, families, self.shared_stream_window.clone()),
                 self.metrics.clone(),
                 self.rib.clone(),
                 None,

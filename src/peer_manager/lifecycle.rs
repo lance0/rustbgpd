@@ -1236,8 +1236,13 @@ impl PeerManager {
                 let resolved = next_config
                     .resolve_neighbor(neighbor)
                     .map_err(|e| PeerLifecycleError::Invalid(e.to_string()))?;
+                // Config resolution builds its own transport outside the
+                // manager; the session still streams under the daemon's one
+                // fleet window, as every manager-built config does.
+                let mut transport = resolved.transport_config;
+                transport.shared_stream_window = self.shared_stream_window.clone();
                 (
-                    resolved.transport_config,
+                    transport,
                     resolved.label,
                     resolved.peer_group,
                     resolved.import_policy,

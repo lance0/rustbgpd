@@ -31,6 +31,7 @@
 use std::collections::BTreeSet;
 use std::thread;
 
+use rustbgpd_transport::SharedStreamWindow;
 use rustbgpd_wire::{Ipv4NlriEntry, Ipv4UnicastMode, UpdateMessage};
 
 use super::*;
@@ -701,6 +702,7 @@ pub async fn run(output: &Path, options: &Options, variant: Variant) -> Result<b
         daemon,
         receivers: Vec::new(),
         sources: Vec::new(),
+        shared_stream_window: SharedStreamWindow::default(),
     };
     // Burst receivers, the healthy receiver, then the burst and healthy sources.
     let sources = if variant.two_sources { 2 } else { 1 };

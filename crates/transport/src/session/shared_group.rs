@@ -975,6 +975,40 @@ impl PeerSession {
         }
     }
 
+    /// Try the producer's own writer without holding up publication. The
+    /// caller hands off the first unsent chunk and releases its slot on failure.
+    fn try_send_elected_chunk(
+        &mut self,
+        chunk: &SharedAnnounceChunk,
+        slot: &mut Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> bool {
+        if self
+            .writer_bulk_tx
+            .as_ref()
+            .is_none_or(|tx| tx.capacity() == 0)
+            || chunk.bytes.len() > self.writer_bytes_available()
+        {
+            return false;
+        }
+        if slot.is_none() {
+            let Ok(permit) =
+                Arc::clone(self.config.shared_stream_window.as_semaphore()).try_acquire_owned()
+            else {
+                return false;
+            };
+            *slot = Some(permit);
+        }
+        if self
+            .enqueue_bulk_encoded(chunk.bytes.clone(), true)
+            .is_err()
+        {
+            return false;
+        }
+        self.config.neighbor_counters.record_update_sent();
+        self.metrics.record_message_sent(&self.peer_label, "update");
+        true
+    }
+
     /// Encoder role: encode the inventory slice by slice, publishing each
     /// slice's chunks for the group and sending its own filtered copy along
     /// the way. Scoped-link-local peers and any slice failure terminate the
@@ -984,6 +1018,15 @@ impl PeerSession {
     /// producer owns the guard through every slice yield, so cancellation
     /// publishes `Failed` and wakes every follower. Yield only after whole
     /// chunks are published and the stream mutex has been released.
+    ///
+    /// Eager sends of its own copy share the fleet-wide stream window: one
+    /// nonblocking slot covers the whole own-copy stream and is released only
+    /// on an observed slot or byte stall, failure, close or completion. A
+    /// normal runnable producer therefore holds its slot between slices, as a
+    /// follower's pending cursor does, so independent groups cannot all start
+    /// a new stream before any finishes. Publication never waits for a grant;
+    /// unsent chunks stay at `next` for the ordinary pending cursor, which
+    /// waits for a slot when it has own work.
     async fn encode_and_send_shared_group(
         &mut self,
         encode: &ProgressiveGroupEncode,
@@ -1028,6 +1071,11 @@ impl PeerSession {
                 .refresh_markers
                 .iter()
                 .any(|(_, _, subtype)| *subtype == rustbgpd_wire::RouteRefreshSubtype::BoRR);
+        // One fleet-wide slot is taken lazily on the first own chunk and kept
+        // across normal encode/publish slices, so a runnable producer counts
+        // as a live streamer for its whole stream. It is released only when
+        // the writer stalls, on failure, and at completion.
+        let mut window_hold = None;
         let mut next = 0;
         let mut sent: u64 = 0;
         let mut idx = 0;
@@ -1060,24 +1108,28 @@ impl PeerSession {
             if own_send_healthy {
                 for chunk in &chunks {
                     if self.wants_shared_chunk(update, chunk) {
-                        if self
-                            .writer_bulk_tx
-                            .as_ref()
-                            .is_none_or(|tx| tx.capacity() == 0)
-                            || chunk.bytes.len() > self.writer_bytes_available()
-                            || self
-                                .enqueue_bulk_encoded(chunk.bytes.clone(), true)
-                                .is_err()
-                        {
+                        if !self.try_send_elected_chunk(chunk, &mut window_hold) {
+                            drop(window_hold.take());
                             own_send_healthy = false;
                             break;
                         }
-                        self.config.neighbor_counters.record_update_sent();
-                        self.metrics.record_message_sent(&self.peer_label, "update");
                         sent += 1;
                     }
                     next += 1;
                 }
+            }
+            // A writer exactly at its slot or byte ceiling between slices is
+            // stalled, not merely between requests: release now instead of
+            // keeping a slot for a slice that cannot admit anything.
+            if own_send_healthy
+                && (self
+                    .writer_bulk_tx
+                    .as_ref()
+                    .is_none_or(|tx| tx.capacity() == 0)
+                    || self.writer_bytes_available() == 0)
+            {
+                drop(window_hold.take());
+                own_send_healthy = false;
             }
             encode.publish(chunks);
             idx = end;
@@ -1085,6 +1137,10 @@ impl PeerSession {
                 tokio::task::yield_now().await;
             }
         }
+        // Release before publishing the terminal: this session's copy is
+        // handed to the ordinary pending cursor, which re-acquires only if it
+        // still has work once a slot is free.
+        drop(window_hold.take());
         // One warning covers every member: they share this encoding.
         cache.dropped_ipv6_next_hops.warn(&self.peer_label, true);
         encode.finish(StreamTerminal::Complete);
