@@ -811,7 +811,7 @@ impl PeerSession {
 
     /// One synchronous control-service head operation: answer an eligible
     /// command or drop an abandoned read (`None`), or return the command for
-    /// the ordinary dispatcher. It never waits. The dispatcher, the owned-work
+    /// the ordinary dispatcher. It does not await. The dispatcher, the owned-work
     /// checkpoint drains and the bounded post-slice checkpoint all use it.
     pub(super) fn serve_control_head(
         &mut self,
@@ -852,8 +852,8 @@ impl PeerSession {
     }
 
     /// Offer one control-service turn to the FIFO head: the oldest deferred
-    /// command, otherwise at most one live command. Never waits, and never
-    /// fetches a successor when the head is held.
+    /// command, otherwise at most one live command. Does not await or fetch
+    /// a successor when the head is held.
     pub(super) fn try_serve_control_head(&mut self) -> ControlHead {
         let (command, already_admitted) = match self.deferred_commands.pop_front() {
             Some(command) => (command, true),
@@ -916,9 +916,10 @@ impl PeerSession {
         }
     }
 
-    /// Read what the queue has room for at each checkpoint; the limit also
-    /// bounds work under a continuous read stream. Returns why the encode
-    /// must stop so the run loop can act, if it must.
+    /// Each `PROGRESSIVE_SLICE_ROUTES` slice (2,048 routes) admits up to
+    /// `DEFERRED_COMMAND_LIMIT` (8) new commands. These can be operator reads:
+    /// an all-path Explain scans the decision cache. Return why the encode
+    /// must stop, if anything needs the ordinary dispatcher.
     fn poll_shared_group_command(&mut self) -> Option<DeferredStop> {
         self.serve_deferred_reads();
         for _ in 0..DEFERRED_COMMAND_LIMIT {

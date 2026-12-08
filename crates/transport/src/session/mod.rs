@@ -3404,17 +3404,10 @@ impl PeerSession {
                         self.flush_rib_backlog().await;
                         return Ok(());
                     };
-                    // The control head answers a control or an abandoned read
-                    // here, or returns the command for its ordinary barrier
-                    // dispatch. A control turn then gives output one
-                    // already-ready step before the next live command: this is
-                    // a scheduler-progress rule, not a timeout guarantee, and
-                    // it can delay that next command by at most one bounded
-                    // slice (whose checkpoint yields once). Mutations, replays
-                    // and closes start no new output here.
-                    if self.handle_ready_command(cmd, receive_outbound).await
-                        == ControlFlow::Break(())
-                    {
+                    // A read can advance an existing ready cursor, not start
+                    // another envelope: winning its election runs an entire
+                    // shared encode before the ordinary dispatcher resumes.
+                    if self.handle_ready_command(cmd).await == ControlFlow::Break(()) {
                         self.join_closed_writer().await;
                         self.flush_rib_backlog().await;
                         return Ok(());
@@ -3644,18 +3637,12 @@ impl PeerSession {
     }
 
     /// One live command that won the select. The control head answers it, or
-    /// the remaining dispatcher handles it; a control turn then gives output
-    /// one already-ready step before the next live command (scheduler
-    /// progress, not a deadline guarantee). `Break` returns to the caller for
-    /// the session's existing shutdown cleanup.
-    async fn handle_ready_command(
-        &mut self,
-        cmd: PeerCommand,
-        receive_outbound: bool,
-    ) -> ControlFlow<()> {
+    /// the remaining dispatcher handles it. After a control answer, advance
+    /// one ready step of the current cursor, if any.
+    async fn handle_ready_command(&mut self, cmd: PeerCommand) -> ControlFlow<()> {
         match self.serve_control_head(cmd) {
             None => {
-                if self.advance_ready_outbound_now(receive_outbound).await {
+                if self.advance_ready_pending_outbound().await {
                     self.after_outbound_step().await;
                 }
                 ControlFlow::Continue(())
@@ -3664,14 +3651,9 @@ impl PeerSession {
         }
     }
 
-    /// Run one already-ready outbound step after an eligible control turn.
-    /// `receive_outbound` is the run loop's current guard: the control answers
-    /// this path runs for do not change the FSM, replay target or pending
-    /// envelope, so it is still current. Returns false, without waiting, when
-    /// no outbound source is ready, so the next live command is not delayed.
-    /// The pending step is probed first because it and the inbound channel are
-    /// mutually exclusive.
-    async fn advance_ready_outbound_now(&mut self, receive_outbound: bool) -> bool {
+    /// Probe the cursor without awaiting capacity. New envelopes stay with
+    /// the ordinary select so they still contend with subsequent commands.
+    async fn advance_ready_pending_outbound(&mut self) -> bool {
         let pending_ready = {
             let Self {
                 pending_outbound,
@@ -3689,13 +3671,8 @@ impl PeerSession {
         };
         if pending_ready {
             self.advance_pending_outbound();
-            return true;
         }
-        if receive_outbound && let Ok(update) = self.outbound_rx.try_recv() {
-            self.handle_outbound_route_update(update).await;
-            return true;
-        }
-        false
+        pending_ready
     }
 }
 

@@ -54,18 +54,14 @@ fn follower_update(
             .set(Arc::clone(&typed) as Arc<dyn std::any::Any + Send + Sync>)
             .is_ok()
     );
-    // Encode disjoint ranges separately: one call over the whole inventory
-    // can pack into a single chunk, and the follower needs several real
-    // chunks to cross a bounded step.
-    let split = announce.len() / 2;
-    assert!(
-        split > 0 && split < announce.len(),
-        "need two disjoint ranges"
-    );
+    // Publish enough independent chunks to keep the one-slot writer and
+    // command FIFO simultaneously ready through a burst of reads.
+    let chunk_len = announce.len().div_ceil(16);
     let mut cache = super::export::PreparedAttrCache::default();
     let overrides = vec![None; announce.len()];
     let mut chunks = Vec::new();
-    for indices in [0..split, split..announce.len()] {
+    for start in (0..announce.len()).step_by(chunk_len) {
+        let indices = start..(start + chunk_len).min(announce.len());
         chunks.extend(
             shared_group::encode_shared_unicast_slice(
                 &profile,
@@ -550,6 +546,45 @@ async fn received_envelope_serves_control_before_yield() {
         SessionState::Established
     );
     assert!(frames.try_recv().is_ok(), "the envelope reached the writer");
+}
+
+/// Both arms remain ready whichever one wins the select. Each poll ends at
+/// an actual yield; the one-slot writer counts admissions, not wakeups.
+#[tokio::test]
+async fn ready_follower_admits_a_frame_per_two_control_replies() {
+    const READS: usize = 8;
+    let (mut member, commands, mut frames) = blocked_follower_member().await;
+    let mut replies: std::collections::VecDeque<_> = (0..READS).map(|_| query(&commands)).collect();
+    frames.try_recv().expect("release the writer");
+    let mut actor = actor(&mut member);
+    let mut admitted = 0;
+    for _ in 0..=READS {
+        assert!(poll(&mut actor));
+        if let Ok(mut frame) = frames.try_recv() {
+            assert!(matches!(
+                rustbgpd_wire::decode_message(&mut frame, rustbgpd_wire::MAX_MESSAGE_LEN).unwrap(),
+                Message::Update(_)
+            ));
+            admitted += 1;
+        }
+        while let Some(head) = replies.front_mut() {
+            match head.try_recv() {
+                Ok(state) => assert_eq!(state.fsm_state, SessionState::Established),
+                Err(oneshot::error::TryRecvError::Empty) => break,
+                Err(e) => panic!("session dropped a query: {e}"),
+            }
+            replies.pop_front();
+        }
+        let served = READS - replies.len();
+        assert!(
+            admitted >= served.div_ceil(2),
+            "{served} replies but only {admitted} frames admitted"
+        );
+        if replies.is_empty() {
+            return;
+        }
+    }
+    panic!("ready follower did not finish the queued reads");
 }
 
 /// Continuously ready commands must not stop a follower from putting every

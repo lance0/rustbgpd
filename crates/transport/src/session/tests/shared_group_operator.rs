@@ -174,6 +174,70 @@ async fn operator_reads_answer_at_owned_checkpoints() {
     }
 }
 
+/// Register the oneshot observers before the encoder runs. Their wakes give
+/// the reply order even when all three commands finish in one actor poll.
+#[tokio::test]
+async fn encode_checkpoint_answers_state_after_both_operator_reads() {
+    use std::sync::{Arc, Mutex};
+    use std::task::Wake;
+
+    struct Notice(usize, Arc<Mutex<Vec<usize>>>);
+    impl Wake for Notice {
+        fn wake(self: Arc<Self>) {
+            self.1.lock().unwrap().push(self.0);
+        }
+    }
+    fn observe<T>(rx: &mut oneshot::Receiver<T>, index: usize, order: &Arc<Mutex<Vec<usize>>>) {
+        let waker = Waker::from(Arc::new(Notice(index, Arc::clone(order))));
+        assert!(
+            Pin::new(rx)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+    }
+
+    let (mut member, commands, _frames) = shared_fairness_member();
+    let (generation, prefix) = seed_denied_route(&mut member).await;
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let (command, mut explain) = read_command(ReadKind::Explain, prefix);
+    let Reply::Explain(rx) = &mut explain else {
+        unreachable!()
+    };
+    observe(rx, 0, &order);
+    commands.try_send(command).unwrap();
+    let (command, mut rejected) = read_command(ReadKind::Rejected, prefix);
+    let Reply::Rejected(rx) = &mut rejected else {
+        unreachable!()
+    };
+    observe(rx, 1, &order);
+    commands.try_send(command).unwrap();
+    let (reply, mut state) = oneshot::channel();
+    observe(&mut state, 2, &order);
+    commands
+        .try_send(PeerCommand::QueryState { reply })
+        .unwrap();
+
+    let update = shared_envelope(&member);
+    let mut delivery = Box::pin(member.handle_outbound_route_update(update));
+    assert!(poll_once(delivery.as_mut()).is_pending());
+    assert_eq!(*order.lock().unwrap(), [0, 1, 2]);
+    explain.expect(
+        ReadKind::Explain,
+        generation,
+        prefix,
+        "the encode checkpoint",
+    );
+    rejected.expect(
+        ReadKind::Rejected,
+        generation,
+        prefix,
+        "the encode checkpoint",
+    );
+    state
+        .try_recv()
+        .expect("state answered before encode completion");
+}
+
 /// One read kind suffices for the barrier: the head operation is shared.
 #[tokio::test]
 async fn operator_reads_hold_behind_a_mutation_or_close_at_the_seam() {
