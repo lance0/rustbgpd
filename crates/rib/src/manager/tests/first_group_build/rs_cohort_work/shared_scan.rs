@@ -68,32 +68,36 @@ impl Rider {
 
     fn read(&mut self) {
         while let Ok(update) = self.rx.try_recv() {
-            assert_eq!(self.markers, 0, "rider {}: update after End-of-RIB", self.n);
-            for (prefix, _) in update.unicast_withdrawals() {
-                self.table.remove(prefix);
-            }
-            if !update.announce.is_empty() {
-                if update.shared_group_encode.is_some() {
-                    self.shared += 1;
-                } else {
-                    self.private += 1;
-                }
-            }
-            for row in update
-                .announce
-                .iter()
-                .filter(|row| update.announce_source_exclusion != Some(row.peer))
-            {
-                self.table.insert(row.prefix, row.peer);
-                self.rows.push((row.prefix, row.peer));
-                self.control_tagged += usize::from(rs_control_route_tagged(
-                    row.communities(),
-                    row.large_communities(),
-                    RS_ASN,
-                ));
-            }
-            self.markers += update.end_of_rib.len();
+            self.receive(&update);
         }
+    }
+
+    fn receive(&mut self, update: &OutboundRouteUpdate) {
+        assert_eq!(self.markers, 0, "rider {}: update after End-of-RIB", self.n);
+        for (prefix, _) in update.unicast_withdrawals() {
+            self.table.remove(prefix);
+        }
+        if !update.announce.is_empty() {
+            if update.shared_group_encode.is_some() {
+                self.shared += 1;
+            } else {
+                self.private += 1;
+            }
+        }
+        for row in update
+            .announce
+            .iter()
+            .filter(|row| update.announce_source_exclusion != Some(row.peer))
+        {
+            self.table.insert(row.prefix, row.peer);
+            self.rows.push((row.prefix, row.peer));
+            self.control_tagged += usize::from(rs_control_route_tagged(
+                row.communities(),
+                row.large_communities(),
+                RS_ASN,
+            ));
+        }
+        self.markers += update.end_of_rib.len();
     }
 }
 
@@ -415,6 +419,68 @@ fn a_rider_a_whole_log_behind_leaves_into_its_own_reconcile() {
     );
     assert!(riders[0].markers == 0 && riders[0].table.len() < ROWS);
 
+    run(&mut manager, &mut riders, &[], complete);
+    for rider in &riders {
+        assert!(rider.table == table_from(SOURCE, ROWS), "rider {}", rider.n);
+    }
+    assert!(manager.dirty_peers.is_empty());
+    assert_eq!(manager.adj_rib_out_commit_stats.resync_builds, builds);
+    crate::manager::tests::assert_paced_fallbacks(
+        &manager.metrics,
+        &[("initial_replay", "cohort_lag", 1.0)],
+    );
+    assert_eq!(manager.cohort_scan_riders(), Vec::new());
+}
+
+// A receiver waiting for a stream permit keeps its page's operation alive.
+// Repair pages sent privately need no permit and can outrun that receiver.
+#[test]
+fn a_page_held_for_a_stream_slot_is_outrun_only_by_private_churn_pages() {
+    const DEPTH: usize = 2;
+    let Published {
+        mut manager,
+        tx: _tx,
+        ..
+    } = published();
+    manager.initial_member_replays.cohort_log_pages = Some(DEPTH);
+    let builds = manager.adj_rib_out_commit_stats.resync_builds;
+    let reconciles = work("initial_replay_reconciles");
+    let mut riders = [
+        Rider::join(&mut manager, 1, 64),
+        Rider::join(&mut manager, 2, 64),
+    ];
+    // Start both from the same scan edge, before either takes a page.
+    assert_eq!(manager.pending_initial_registrations.len(), 2);
+    manager.pending_initial_registrations.clear();
+    for n in [1, 2] {
+        manager.complete_deferred_registration(receiver(n));
+    }
+    run(&mut manager, &mut riders, &[1, 2], |manager, riders| {
+        riders.iter().all(|r| !r.rx.is_empty()) && manager.cohort_scan_riders() == [(2, 0)]
+    });
+    let held = riders[1].rx.try_recv().expect("second rider's edge page");
+    assert!(held.shared_group_encode.is_some() && !held.announce.is_empty());
+    riders[0].read();
+    assert_eq!((riders[0].shared, riders[0].private), (1, 0));
+
+    let churn = (0..u16::try_from(3 * REGISTRATION_PAGE_SIZE + 300).unwrap())
+        .map(|index| route(prefixes(index)[0], SOURCE, 101))
+        .collect();
+    manager.handle_update(test_routes_received(peer_v4(SOURCE), churn));
+    drain_route_chunks(&mut manager);
+    run(&mut manager, &mut riders, &[2], |manager, riders| {
+        !manager.rides_cohort_scan(receiver(2)) && riders[0].private > DEPTH
+    });
+    assert_eq!(riders[0].shared, 1, "no shared page bypassed the waiter");
+    assert!(manager.rides_cohort_scan(receiver(1)));
+    assert!(manager.is_initial_member_replay(receiver(2)));
+    assert!(manager.outbound_operation_live(receiver(2)));
+    assert!(!manager.outbound_channel_full(receiver(2)));
+    assert_eq!(work("initial_replay_reconciles") - reconciles, 1);
+    assert!(manager.dirty_peers.is_empty());
+
+    riders[1].receive(&held);
+    drop(held);
     run(&mut manager, &mut riders, &[], complete);
     for rider in &riders {
         assert!(rider.table == table_from(SOURCE, ROWS), "rider {}", rider.n);

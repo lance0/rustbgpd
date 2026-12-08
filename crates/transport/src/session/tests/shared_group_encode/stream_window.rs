@@ -371,6 +371,17 @@ async fn shared_group_window_slow_writer_releases_its_slot() {
     );
     assert_eq!(cohort.streaming(), 1);
 
+    // Draining the slow member while the only slot is still held re-queues
+    // its cursor but admits nothing: it re-acquires only when a slot returns.
+    cohort.members[0].drain_frames();
+    cohort.step_member(0).await;
+    assert!(
+        cohort.members[0].frames.is_empty(),
+        "a stalled writer must not resume under a private permit"
+    );
+    assert_eq!(cohort.members[0].delivered(), SLOW_WRITER);
+    assert!(cohort.members[0].shared_cursor());
+
     // Finish the second healthy member before the slow queue is drained.
     cohort.step_member(2).await;
     assert!(!cohort.members[2].shared_cursor());
@@ -390,6 +401,65 @@ async fn shared_group_window_slow_writer_releases_its_slot() {
     }
     cohort.members[0].drain_frames();
     assert_eq!(cohort.members[0].delivered(), window_stream_len());
+}
+
+/// A member that released its slot on a writer stall rejoins the back of the
+/// fleet queue. When the holder frees the only slot, the member that queued
+/// first is admitted even if the later waiter is polled first; a non-FIFO
+/// window lets the later waiter steal the slot.
+#[tokio::test]
+async fn stalled_members_rejoin_the_stream_queue_in_fifo_order() {
+    const SLOW_WRITER: usize = 64;
+    let mut cohort = WindowCohort::new(1, &[SLOW_WRITER, SLOW_WRITER, ROOMY_WRITER]);
+
+    // Both small writers fill and release the only slot while incomplete.
+    cohort.feed(0).await;
+    assert_eq!(cohort.members[0].frames.len(), SLOW_WRITER);
+    assert_eq!(cohort.members[0].room(), 0);
+    assert!(cohort.members[0].shared_cursor());
+    cohort.feed(1).await;
+    assert_eq!(cohort.members[1].frames.len(), SLOW_WRITER);
+    assert_eq!(cohort.members[1].room(), 0);
+    assert!(cohort.members[1].shared_cursor());
+
+    // A live member takes the released slot and holds it.
+    cohort.feed(2).await;
+    assert_eq!(
+        cohort.members[2].frames.len(),
+        super::shared_group::PROGRESSIVE_SLICE_ROUTES
+    );
+    assert!(cohort.members[2].room() > 0);
+
+    // Draining them lets both rejoin the queue in feed order: member 0 first,
+    // member 1 behind it. Neither admits anything while the slot is held.
+    cohort.members[0].drain_frames();
+    cohort.step_member(0).await;
+    assert_eq!(cohort.members[0].delivered(), SLOW_WRITER);
+    assert!(cohort.members[0].frames.is_empty());
+    cohort.members[1].drain_frames();
+    cohort.step_member(1).await;
+    assert_eq!(cohort.members[1].delivered(), SLOW_WRITER);
+    assert!(cohort.members[1].frames.is_empty());
+
+    // The holder completes and frees the only slot. Polling the later waiter
+    // first must not let it overtake the earlier one.
+    cohort.step_member(2).await;
+    assert!(!cohort.members[2].shared_cursor());
+    cohort.step_member(1).await;
+    assert_eq!(
+        cohort.members[1].delivered(),
+        SLOW_WRITER,
+        "a later waiter must not overtake an earlier one"
+    );
+    assert!(
+        cohort.members[1].frames.is_empty(),
+        "the later waiter admits nothing before the earlier one"
+    );
+    cohort.step_member(0).await;
+    assert!(
+        cohort.members[0].delivered() > SLOW_WRITER,
+        "the earlier waiter is admitted when the slot frees"
+    );
 }
 
 #[tokio::test(start_paused = true)]

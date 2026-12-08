@@ -1254,23 +1254,6 @@ impl PeerSession {
             self.retire_pending_outbound();
             return;
         }
-        // The writer may have dequeued a frame without completing its write.
-        // If the shared cursor can leave its writer wait, let it contend for
-        // the fleet slot instead of racing that handoff with a spurious Cease.
-        if let Some(pending) = &self.pending_outbound
-            && pending.shared.is_some()
-            && pending.phase >= pending.shared_announce_phase()
-            && self
-                .writer_bulk_tx
-                .as_ref()
-                .is_some_and(|tx| tx.capacity() > 0)
-            && pending
-                .bytes_wait
-                .as_ref()
-                .is_none_or(|(rx, target)| *rx.borrow() >= *target)
-        {
-            return;
-        }
         warn!(peer = %self.peer_label, "outbound writer capacity admission deadline expired — sending Cease/Out-of-Resources and tearing down");
         self.trigger_outbound_out_of_resources_teardown(
             crate::handle::SessionFailureCause::OutboundSaturation,
@@ -1317,10 +1300,11 @@ impl PeerSession {
         pending.capacity_blocked = budget == 0;
         let shared_ready = pending.shared.is_some() && pending.withdrawals_admitted();
         if shared_ready
-            && !pending.stream_slot.enter(self.config.shared_stream_window.as_semaphore())
-            // A producer may have already sent its entire copy. Consuming
-            // an empty terminal sends no shared bytes and needs no slot.
+            && !matches!(pending.stream_slot, StreamSlot::Active { .. })
+            // An elected encoder may already have sent its whole copy.
+            // Consuming its terminal needs neither writer room nor a FIFO slot.
             && pending.shared.as_ref().is_some_and(|(stream, next)| stream.snapshot_from(*next, 0).1.is_none())
+            && !pending.stream_slot.enter(self.config.shared_stream_window.as_semaphore())
         {
             // Park on the fleet FIFO, not on each chunk the producer publishes.
             // A writer already out of slots waits for room first.

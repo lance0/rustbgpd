@@ -727,20 +727,20 @@ impl PartialEq for NeighborCounters {
 
 impl Eq for NeighborCounters {}
 
-/// Permits in a fresh [`SharedStreamWindow`]: how many sessions of a fleet may
-/// stream a shared update group at once.
+/// The policy-move baseline had about 11–16 concurrent writers. A fixed 16
+/// allows two per worker on eight workers without scaling the burst with fleet size.
 pub(crate) const DEFAULT_SHARED_STREAM_WINDOW_WIDTH: usize = 16;
 
-/// The daemon-wide bound on sessions streaming a shared update group at once.
+/// Daemon-wide admission for peers writing a shared export envelope. This
+/// includes steady-state updates, policy moves, cohort joins, route-refresh
+/// answers and initial replay pages; it does not limit encode publication.
 ///
-/// A session that streams a shared group encode holds one permit from this
-/// window, so at most 16 sessions of a fleet stream concurrently; the rest
-/// keep waiting in their normal control loop instead of stacking runnable
-/// streamers. The peer manager owns the daemon's single window and installs
-/// it in every session config it builds or replaces. [`TransportConfig::new`]
-/// starts a fresh window so a standalone session or bench fixture is bounded
-/// on its own; a fixture that models a fleet threads one window through every
-/// session.
+/// One slot covers at most the remaining chunks of one envelope. Slicing
+/// yields the session task, not the slot. A fast writer can therefore keep
+/// its slot for an entire table-sized stream; there is no wall-clock bound.
+/// A writer blocked on slots or bytes releases its slot and queues again when
+/// it has room. The peer manager installs one window across all its sessions;
+/// standalone callers of [`TransportConfig::new`] get a fresh window.
 ///
 /// The semaphore is runtime identity, not configuration: two configs compare
 /// equal on it, as they do on [`NeighborCounters`] and [`RibPeerSlot`].
