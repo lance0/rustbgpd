@@ -463,6 +463,17 @@ fn exit_1_parse_and_format_errors() {
     assert!(matches!(err, ImportError::Parse(_)));
     assert_eq!(err.exit_code(), 1);
 
+    // A parse error must not echo the source line: it may be a password.
+    let err = import_source(
+        SourceFormat::Gobgp,
+        "x.toml",
+        "[[neighbors]]\n[neighbors.config]\nauth-password = \"s3cr3t-import\n",
+    )
+    .unwrap_err();
+    let text = err.to_string();
+    assert!(!text.contains("s3cr3t-import"), "{text}");
+    assert!(text.contains("source parse error: line 3: "), "{text}");
+
     let err = detect_format("mystery.conf", "hello world\n").unwrap_err();
     assert!(matches!(err, ImportError::Format(_)));
     assert_eq!(err.exit_code(), 1);

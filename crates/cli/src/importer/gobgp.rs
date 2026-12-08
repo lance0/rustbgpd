@@ -15,8 +15,14 @@ use super::{GENERIC_GUIDANCE, Group, ImportError, Model, Neighbor, RPOL_GUIDANCE
 ///
 /// Returns [`ImportError::Parse`] if the input is not a valid TOML table.
 pub fn parse(input: &str) -> Result<Model, ImportError> {
-    let value: toml::Value =
-        toml::from_str(input).map_err(|e| ImportError::Parse(e.to_string()))?;
+    // The error's `Display` echoes the source line, which may hold an
+    // `auth-password`; report the line number and message instead.
+    let value: toml::Value = toml::from_str(input).map_err(|e| {
+        let line = e.span().map_or(String::new(), |span| {
+            format!("line {}: ", input[..span.start].matches('\n').count() + 1)
+        });
+        ImportError::Parse(format!("{line}{}", e.message()))
+    })?;
     let Some(root) = value.as_table() else {
         return Err(ImportError::Parse(
             "top level is not a TOML table".to_owned(),
