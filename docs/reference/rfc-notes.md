@@ -933,10 +933,10 @@ Interpretation decisions:
   Identifier is not substituted. FRR, BIRD, and GoBGP all prefer local
   routes over learned ones before this step; rustbgpd keeps them on the
   same side without moving that preference earlier.
-- Explain output and BMP path marking report the step as
-  `lower_originator_id` when both routes carried ORIGINATOR_ID and as
-  `lower_bgp_identifier` otherwise; both map to the same path-marking
-  "router ID" reason code.
+- Explain output reports the step as `lower_originator_id` when both
+  routes carried ORIGINATOR_ID and as `lower_bgp_identifier` otherwise.
+  BMP Path Marking is not emitted at present (see the Path Marking notes
+  below), so BMP collectors receive no reason code for this step.
 - RFC 5004 (retain the existing external best path across identifier
   changes) is not implemented.
 

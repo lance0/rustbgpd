@@ -467,7 +467,7 @@ Without RPKI/ASPA cache data, routes have the neutral NotFound and Unknown state
 
 **Implementation choices (ADR-0014):**
 - `best_path_cmp()` is a standalone function, not `Ord` on `Route`. Domain-specific ordering doesn't belong as a trait impl — multiple orderings may be needed.
-- Deterministic MED (always-compare) matches GoBGP default. Simpler and avoids ordering sensitivity.
+- Deterministic MED (always-compare): MED is compared between any two paths, regardless of neighboring AS. Simpler and avoids ordering sensitivity. This differs from GoBGP's default, which compares MED only when both paths come from the same neighboring AS or both AS_PATHs are empty, unless `always-compare-med` is set.
 - `Route` carries `origin_type: RouteOrigin` (Ebgp/Ibgp/Local) for eBGP-over-iBGP preference (step 5) and iBGP split-horizon. Note: `Local` sorts equal to iBGP at step 5 — local routes win via LOCAL_PREF or shorter AS_PATH, not an explicit origin preference.
 - `LocRib` lives inside `RibManager` — same single-task ownership pattern, no new locks.
 - Incremental recompute: only prefixes affected by each update are re-evaluated.
