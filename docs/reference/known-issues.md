@@ -847,6 +847,19 @@ resolved.
   exact-match rows recorded in `fib-owned.json` (see the ADR-0061 entry
   above), and other crash-left rows are reported as foreign rather than
   adopted.
+- **Graceful Restart: the restart-window gates do not wait for a family
+  added during the window.** After a planned restart, selection-deferral
+  waiters and End-of-RIB grace holds cover only the families configured at
+  startup. A family added to a roster neighbor by a reload inside the restart
+  window is selected and advertised at once when no gate exists for it, and
+  its End-of-RIB may precede the peer's; when another neighbor's gate for it is
+  active, the gate holds it but releases without the added peer's
+  End-of-RIB. The peer did
+  not have that family before the restart, so nothing stale is lost; the cost
+  is transient churn. Make family edits after the window (the largest
+  `gr_restart_time`) if that matters. See
+  [operations](operations.md#graceful-restart) and the
+  [ADR-0040 update](../adr/0040-gr-restarting-speaker.md#update-2026-12-07).
 - **Route Refresh is unconditional.** The ROUTE-REFRESH capability
   (code 2) is always advertised. Inbound route refresh requests check
   peer capability, but there is no config option to disable the feature.

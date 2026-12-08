@@ -111,3 +111,25 @@ the new daemon is running.
   state, the queried peer's stamped waiter state, blocking waiter count,
   remaining time, and release reason. Prometheus exposes the same family gate
   and waiter gauges plus bounded release-reason and timeout counters.
+
+## Update (2026-12-07)
+
+Known limit of the frozen roster in Decision item 6: the per-family
+selection-deferral gates and End-of-RIB grace holds are built once, at
+startup, from the families each roster peer has configured at that moment.
+A reload (SIGHUP, config transaction or gRPC) that adds a family to a roster
+peer inside the restart window keeps the peer in the roster but makes it no
+waiter for the new family and gives it no End-of-RIB grace hold there. If no
+gate exists for that family, it is selected and advertised at once, and
+rustbgpd's End-of-RIB for it can reach the peer before the peer's own
+End-of-RIB. If another roster peer's gate for that family is active, the
+gate's family-wide hold still applies to the added peer, but the gate does not
+wait for it and can release before its End-of-RIB arrives.
+
+This is accepted rather than fixed. The peer did not negotiate the family
+with rustbgpd before the restart, so it holds no stale routes from us in that
+family to lose; the effect is the transient churn of an ordinary new-family
+bring-up. Operators who want the family converged under the gate make the
+edit after the restart window closes (after the largest `gr_restart_time`
+among planned-restart neighbors). The text above is kept as the original
+decision.
