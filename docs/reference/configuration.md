@@ -1137,7 +1137,9 @@ an already-indefinite latch, or editing it after a `Start` delivery failure
 consumed its one chance, does not retroactively arm another attempt. A change
 that replaces the session (a runtime neighbor change or a reload) cancels an
 armed countdown and leaves the peer latched until an explicit enable; a
-rolled-back change puts the countdown back with its original deadline. Before an
+rolled-back change puts the countdown back with its original deadline. Clearing
+[`admin_down`](#administrative-down-admin_down) does not release the latch.
+Before an
 explicit enable, inspect `rbgp neighbor <addr>`:
 `Max-Prefix Action: restart` plus
 `Max-Prefix Hold-Down: ... remaining` means the countdown is active. JSON
@@ -1717,6 +1719,14 @@ is not persisted to the file). A reload acts only when the resolved
 of a config-down peer therefore lasts until the next restart or a reload that
 changes `admin_down`. To bring the peer up permanently, remove the key and
 reload.
+
+Clearing `admin_down` is not an incident acknowledgement. A peer held down by a
+max-prefix latch or a session-crash latch stays disabled after the reload, with
+`rbgp neighbor <addr>` still showing the latch and its error, until
+`rbgp neighbor <addr> enable`. A max-prefix latch also ends when an armed
+`max_prefix_restart_seconds` countdown runs, but setting `admin_down` on a
+latched peer cancels that countdown, so after a set and a clear only the enable
+recovers it. The reload logs a warning that names the enable command.
 
 `admin_down` can be set on a peer group and overridden per neighbor
 (`admin_down = false`). It is rejected on a group referenced by

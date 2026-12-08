@@ -2040,10 +2040,22 @@ impl PeerManager {
                     && managed.admin_down.is_some() != config.admin_down.is_some(),
             )
         });
+        // Only an explicit enable releases a max-prefix or crash latch, as
+        // on the replacement path (`add_peer_impl`); the cleared key is still
+        // recorded below.
+        let latched =
+            self.max_prefix_latches.contains_key(&peer) || self.session_crash_latched(&peer);
         match admin_enable {
             Some(false) if enabled || pending_edge => {
                 self.disable_peer(peer.clone(), admin_down_shutdown_communication(&config))
                     .await?;
+            }
+            Some(true) if !enabled && latched => {
+                warn!(
+                    %peer,
+                    "config enables the peer, but its max-prefix or session-crash latch keeps it disabled; run 'rbgp neighbor {} enable' to restart it",
+                    peer.label()
+                );
             }
             // Earlier steps may already have taken effect, so an enable
             // refusal here is not a no-effect `Precondition`: that class is

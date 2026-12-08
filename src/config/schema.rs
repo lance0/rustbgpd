@@ -1310,8 +1310,10 @@ define_neighbor_and_peer_group_configs! {
                 /// refuses inbound connections, but stays visible in `rbgp
                 /// neighbor`, the looking glass, and per-peer metrics. On
                 /// reload, setting it sends Cease/Administrative Shutdown
-                /// (RFC 4486 subcode 2) and clearing it enables the peer. The
-                /// runtime `rbgp neighbor <addr> enable|disable` toggle stays
+                /// (RFC 4486 subcode 2) and clearing it enables the peer,
+                /// unless a max-prefix or session-crash latch holds it down
+                /// until `rbgp neighbor <addr> enable`. The runtime
+                /// `rbgp neighbor <addr> enable|disable` toggle stays
                 /// transient: it holds until a restart or a reload that changes
                 /// this key. Default: false.
             }

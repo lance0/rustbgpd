@@ -482,3 +482,190 @@ async fn hot_update_enable_refusal_is_not_a_no_effect_precondition() {
     };
     assert!(message.contains("dynamic-neighbor range"), "{message}");
 }
+
+/// The latch that holds a peer down in the tests below.
+#[derive(Clone, Copy, Debug)]
+enum Latch {
+    MaxPrefix,
+    SessionCrash,
+}
+
+const LATCHED_PEER: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+/// A peer that `latch` took down and a reload then configured down. A
+/// max-prefix latch had an armed restart countdown, which that disable
+/// canceled. The current session records `Start`. Returns the configured-down
+/// forward config and the `Start` count.
+async fn latched_then_configured_down(
+    latch: Latch,
+) -> (PeerManager, PeerManagerNeighborConfig, Arc<AtomicU32>) {
+    use super::session_crash::{SESSION_CRASH_LATCH, crash_primary, install_crashing_primary};
+
+    let peer = key(LATCHED_PEER);
+    let mut mgr = test_peer_manager();
+    insert_test_managed_peer(&mut mgr, LATCHED_PEER, closed_peer_handle(), false);
+    match latch {
+        Latch::MaxPrefix => {
+            let managed = mgr.peers.get_mut(&peer).unwrap();
+            managed.enabled = false;
+            managed.max_prefix_restart_seconds = Some(30);
+            assert!(mgr.install_max_prefix_latch(
+                peer.clone(),
+                0,
+                "max-prefix limit exceeded".to_string(),
+                Some(30),
+            ));
+        }
+        Latch::SessionCrash => {
+            mgr.peers
+                .get_mut(&peer)
+                .unwrap()
+                .transport_config
+                .remote_addr = SocketAddr::new(LATCHED_PEER, 9);
+            for _ in 0..SESSION_CRASH_LATCH {
+                let trigger = install_crashing_primary(&mut mgr, &peer);
+                crash_primary(&mut mgr, trigger).await;
+            }
+            assert!(mgr.session_crash_latched(&peer));
+        }
+    }
+    let (handle, starts, _stops) = recording_admin_handle();
+    let session_id = mgr.allocate_session_id();
+    let (previous, previous_id) = mgr.peers.replace_handle(&peer, handle, session_id).unwrap();
+    mgr.unregister_session(previous_id);
+    mgr.register_session(session_id, &peer);
+    drop(previous);
+
+    let mut down = forward_config(&mgr, LATCHED_PEER);
+    down.admin_down = Some("maintenance".to_string());
+    mgr.hot_update_peer_in_place(
+        down.clone(),
+        rustbgpd_transport::ImportPolicyInstall::Change,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        mgr.max_prefix_latches
+            .get(&peer)
+            .map(|latch| latch.deadline.is_some()),
+        matches!(latch, Latch::MaxPrefix).then_some(false),
+        "the config disable cancels the countdown"
+    );
+    (mgr, down, starts)
+}
+
+/// The cleared key is recorded, but `latch` still holds the peer down with
+/// its incident visible: the session is not started and an inbound connection
+/// is refused.
+async fn assert_held_by(mgr: &mut PeerManager, latch: Latch) {
+    use rustbgpd_api::peer_types::AdminDownReason;
+
+    let peer = key(LATCHED_PEER);
+    let managed = &mgr.peers[&peer];
+    assert!(managed.admin_down.is_none(), "the cleared key is recorded");
+    assert!(!managed.enabled, "{latch:?} keeps the peer disabled");
+    let info = mgr.get_peer_info(&peer).await.unwrap();
+    // A started session would already report Connect: it handles commands
+    // in order, and the state query follows the Start.
+    assert_eq!(info.state, SessionState::Idle, "no connection attempt");
+    let reason = match latch {
+        Latch::MaxPrefix => {
+            assert!(mgr.max_prefix_latches.contains_key(&peer));
+            AdminDownReason::MaxPrefixLatched
+        }
+        Latch::SessionCrash => {
+            assert!(mgr.session_crash_latched(&peer));
+            assert!(
+                info.last_error.contains("latched disabled"),
+                "{}",
+                info.last_error
+            );
+            AdminDownReason::SessionCrashLatched
+        }
+    };
+    assert_eq!(info.admin_down_reason, Some(reason));
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let listener_addr = listener.local_addr().unwrap();
+    let client = tokio::spawn(async move { TcpStream::connect(listener_addr).await.unwrap() });
+    let (server_stream, remote_addr) = listener.accept().await.unwrap();
+    let mut client_stream = client.await.unwrap();
+    mgr.handle_inbound(server_stream, remote_addr, None, None)
+        .await;
+    let mut buf = [0_u8; 64];
+    let read = tokio::time::timeout(Duration::from_secs(2), client_stream.read(&mut buf))
+        .await
+        .expect("the refused inbound socket closes");
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    let managed = &mgr.peers[&peer];
+    assert!(!managed.enabled && managed.pending_inbound.is_none());
+}
+
+/// A hot reload that only clears `admin_down` is not an incident
+/// acknowledgement: neither latch is released, no restart is resurrected,
+/// and an explicit enable still recovers the peer.
+/// Red proof: without the latch arm in `hot_update_peer_in_place` the clear
+/// runs `enable_peer`, which starts the session and drops the latch.
+async fn hot_clear_of_admin_down_keeps(latch: Latch) {
+    let (mut mgr, down, starts) = latched_then_configured_down(latch).await;
+    let mut cleared = down;
+    cleared.admin_down = None;
+
+    mgr.hot_update_peer_in_place(cleared, rustbgpd_transport::ImportPolicyInstall::Change)
+        .await
+        .unwrap();
+
+    assert_held_by(&mut mgr, latch).await;
+    tokio::time::advance(Duration::from_secs(31)).await;
+    mgr.handle_due_max_prefix_restarts().await;
+    assert!(!mgr.peers[&key(LATCHED_PEER)].enabled, "no restart resumes");
+    settle(&mgr, LATCHED_PEER).await;
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+
+    mgr.enable_peer(key(LATCHED_PEER)).await.unwrap();
+    settle(&mgr, LATCHED_PEER).await;
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    assert!(mgr.peers[&key(LATCHED_PEER)].enabled);
+    assert!(!mgr.max_prefix_latches.contains_key(&key(LATCHED_PEER)));
+    assert!(!mgr.session_crash_latched(&key(LATCHED_PEER)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn hot_clear_of_admin_down_keeps_a_max_prefix_latch() {
+    Box::pin(hot_clear_of_admin_down_keeps(Latch::MaxPrefix)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn hot_clear_of_admin_down_keeps_a_session_crash_latch() {
+    Box::pin(hot_clear_of_admin_down_keeps(Latch::SessionCrash)).await;
+}
+
+/// The same clear with a session-reset edit rebuilds the peer, and the
+/// rebuilt peer stays latched until an explicit enable.
+/// Red proof: without the latch checks in `add_peer_impl` the rebuilt peer
+/// comes up enabled.
+async fn rebuild_clearing_admin_down_keeps(latch: Latch) {
+    let (mut mgr, down, _starts) = latched_then_configured_down(latch).await;
+    let mut cleared = down;
+    cleared.admin_down = None;
+    cleared.hold_time = Some(45);
+
+    mgr.reconfigure_peer(cleared).await.unwrap();
+
+    assert_eq!(mgr.peers[&key(LATCHED_PEER)].hold_time, Some(45));
+    assert_held_by(&mut mgr, latch).await;
+    mgr.enable_peer(key(LATCHED_PEER)).await.unwrap();
+    assert!(mgr.peers[&key(LATCHED_PEER)].enabled);
+    assert!(!mgr.max_prefix_latches.contains_key(&key(LATCHED_PEER)));
+    assert!(!mgr.session_crash_latched(&key(LATCHED_PEER)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn rebuild_clearing_admin_down_keeps_a_max_prefix_latch() {
+    Box::pin(rebuild_clearing_admin_down_keeps(Latch::MaxPrefix)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rebuild_clearing_admin_down_keeps_a_session_crash_latch() {
+    Box::pin(rebuild_clearing_admin_down_keeps(Latch::SessionCrash)).await;
+}
