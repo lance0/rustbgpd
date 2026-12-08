@@ -56,7 +56,7 @@ def verify(path, expected_cell, competitor_generation="historical", live=False):
     if competitor_generation not in COMPETITOR_GENERATIONS:
         fail("unknown competitor generation")
     data = json.loads(Path(path).read_text())
-    if set(data) != {"schema", "cell", "git", "toolchain", "host", "sources", "workload"} or data["schema"] != 1:
+    if set(data) != {"schema", "cell", "git", "toolchain", "host", "sources", "workload"} or type(data["schema"]) is not int or data["schema"] not in (1, 2):
         fail("wrong provenance schema")
     cell = data["cell"]
     if cell not in GENERATORS:

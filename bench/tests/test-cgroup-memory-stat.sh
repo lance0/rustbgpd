@@ -62,8 +62,33 @@ printf '123,10,1,,,,\n' >>"$tmp/rss.csv" # Teardown read lost the cgroup.
 [ "$(last_sample_stat_rows "$tmp/rss.csv")" = "$last" ]
 write_stat $'anon 9216\nfile 8192\nfile_mapped 7168'
 record_scope_memory "$cg" "$tmp/cgroup-memory" "$last"
+[ "$(head -4 "$tmp/cgroup-memory")" = $'cg_peak: 4096 kB\ncg_current: 2048 kB\ncg_swap_max: 0\ncg_swap_peak: 0 kB' ]
 rg -q '^cg_last_sample_anon: 6 kB$' "$tmp/cgroup-memory"
 rg -q '^cg_teardown_anon: 9 kB$' "$tmp/cgroup-memory"
+# The measured swap peak, not swap.max, is recorded, rounded up so a positive
+# byte-level peak can never become a zero-swap proof.
+printf '1\n' >"$cg/memory.swap.peak"
+record_scope_memory "$cg" "$tmp/cgroup-memory-swap" "$last"
+[ "$(head -4 "$tmp/cgroup-memory-swap")" = $'cg_peak: 4096 kB\ncg_current: 2048 kB\ncg_swap_max: 0\ncg_swap_peak: 1 kB' ]
+printf '4097\n' >"$cg/memory.swap.peak"
+record_scope_memory "$cg" "$tmp/cgroup-memory-swap" "$last"
+rg -q '^cg_swap_peak: 5 kB$' "$tmp/cgroup-memory-swap"
+printf '4096\n' >"$cg/memory.swap.peak"
+record_scope_memory "$cg" "$tmp/cgroup-memory-swap" "$last"
+rg -q '^cg_swap_peak: 4 kB$' "$tmp/cgroup-memory-swap"
+# A missing or malformed memory.swap.peak is not fabricated as zero.
+printf 'broken\n' >"$cg/memory.swap.peak"
+if record_scope_memory "$cg" "$tmp/cgroup-memory-bad" "$last" >/dev/null 2>&1; then
+    echo 'malformed native swap peak was accepted' >&2
+    exit 1
+fi
+rm "$cg/memory.swap.peak"
+if record_scope_memory "$cg" "$tmp/cgroup-memory-absent" "$last" >/dev/null 2>&1; then
+    echo 'absent native swap peak was accepted' >&2
+    exit 1
+fi
+[ ! -e "$tmp/cgroup-memory-absent" ]
+printf '0\n' >"$cg/memory.swap.peak"
 printf '124,10,1,2,3,,4\n' >>"$tmp/rss.csv"
 if last_sample_stat_rows "$tmp/rss.csv" >/dev/null; then
     echo 'partial cgroup RSS row was accepted' >&2

@@ -12,7 +12,8 @@
 #
 # The native rustbgpd daemon runs in its own systemd user scope with
 # MemorySwapMax=0: cgroup-memory records the scope's memory.peak (cg_peak) and
-# rss.csv gains its memory.current and memory.stat per sample. Competitor
+# measured memory.swap.peak (cg_swap_peak), and rss.csv gains its
+# memory.current and memory.stat per sample. Competitor
 # cells record their container cgroup's memory.peak in container-memory
 # (container_cg_peak), which also charges the `docker exec` reload clients.
 # Hosts without a user scope keep the RSS/VmHWM-only receipt for rustbgpd.
@@ -45,6 +46,11 @@
 #                RELOADSTALL_DUALSTACK=1; filtering: GEN_FILTER_COUNT=K +
 #                RELOADSTALL_FILTER_COUNT=K). RELOADSTALL_IPV4_PREFIXES selects
 #                an exact IPv4 inventory in dual-stack mode; IPv6 gets the rest.
+#              RUSTBGPD_TOOLCHAIN_MEMENTO= (path to a `rustc -Vv` artifact
+#                captured before the quiet interval or an external
+#                compiler-open guard). When set, the runner reads it and never
+#                invokes rustc; when unset, it captures one before the first
+#                cell and reuses it for every cell.
 #              RELOADSTALL_CHANGED_ROW=S|X (rustbgpd cell only) runs one leg of the
 #                report-only changed-row reload campaign. ARTIFACTS_DIR must be
 #                that leg's new folder (see reloadstall/README.md).
@@ -216,6 +222,14 @@ if [ "${1:-}" = --self-test-prepare-order ]; then
     exit $?
 fi
 
+# Exercise the pinned-toolchain handoff without a quiet gate, host lock, or
+# build. With RUSTBGPD_TOOLCHAIN_MEMENTO set this must not invoke rustc.
+if [ "${1:-}" = --self-test-toolchain ]; then
+    [ "$#" -eq 2 ] || exit 2
+    provenance_pinned_toolchain "$2"
+    exit $?
+fi
+
 # Check one changed-row leg. No older mode's default folder has these names, and a leg
 # never reuses a folder, so results can't mix.
 check_changed_row_leg() {
@@ -306,6 +320,10 @@ CAPTURED_TREE=$(git -C "$REPO" rev-parse 'HEAD^{tree}') || exit 1
 CAPTURED_DIRTY=false
 [ -z "$(git -C "$REPO" status --porcelain=v1)" ] || CAPTURED_DIRTY=true
 mkdir -p "$ART"
+PINNED_TOOLCHAIN=$(provenance_pinned_toolchain "$ART/toolchain.txt") || {
+    echo "cannot pin toolchain metadata; set RUSTBGPD_TOOLCHAIN_MEMENTO to a rustc -Vv artifact captured before the quiet interval" >&2
+    exit 1
+}
 
 COMMON_SOURCES=(bench/scale/provenance.sh bench/scale/cgroup-memory.sh bench/scale/matrix/run-matrix.sh
     bench/scale/matrix/verify-provenance.py bench/scale/matrix/rss-sampler.sh
@@ -338,12 +356,12 @@ write_cell_provenance() {
     fi
     jq -n --arg cell "$cell" --arg commit "$CAPTURED_COMMIT" \
         --arg tree "$CAPTURED_TREE" --argjson dirty "$CAPTURED_DIRTY" \
-        --arg toolchain "$(rustc -Vv)" --arg host "$(uname -srvmo)" \
+        --arg toolchain "$PINNED_TOOLCHAIN" --arg host "$(uname -srvmo)" \
         --argjson common "$common" --arg generator_path "$generator" \
         --arg generator_hash "${SOURCE_HASHES[$generator]}" \
         --arg reloadstall_hash "${SOURCE_HASHES[target/scale/reloadstall]}" \
         --argjson workload "$workload" --argjson inputs "$inputs" \
-        '{schema:1,cell:$cell,git:{commit:$commit,tree:$tree,dirty:$dirty},toolchain:$toolchain,host:$host,sources:{common:$common,generator:{($generator_path):$generator_hash},reloadstall:{path:"target/scale/reloadstall",sha256:$reloadstall_hash}},workload:($workload + {inputs:$inputs})}' \
+        '{schema:2,cell:$cell,git:{commit:$commit,tree:$tree,dirty:$dirty},toolchain:$toolchain,host:$host,sources:{common:$common,generator:{($generator_path):$generator_hash},reloadstall:{path:"target/scale/reloadstall",sha256:$reloadstall_hash}},workload:($workload + {inputs:$inputs})}' \
         >"$ART/$cell/provenance.json" || return 1
     python3 "$REPO/bench/scale/matrix/verify-provenance.py" \
         "$ART/$cell/provenance.json" "$cell" "$COMPETITOR_GENERATION" --live
@@ -412,13 +430,14 @@ probe_query_loop() {
     return 0
 }
 
+# The native scope's high-water marks and swap proof, read while the cgroup
+# still exists. record_scope_peak validates every file and the fence, so an
+# unreadable memory.swap.peak fails the cell instead of recording a fake zero.
+# The sampled and teardown memory.stat rows follow in the same artifact.
 record_scope_memory() {
-    local cgroup=$1 out=$2 last_sample_stat=$3 peak current swap_max teardown_stat
-    peak=$(cat "$cgroup/memory.peak") && current=$(cat "$cgroup/memory.current") &&
-        swap_max=$(cat "$cgroup/memory.swap.max") || return 1
+    local cgroup=$1 out=$2 last_sample_stat=$3 teardown_stat
     teardown_stat=$(scope_stat_rows "$cgroup" teardown) || return 1
-    printf 'cg_peak: %s kB\ncg_current: %s kB\ncg_swap_max: %s\n' \
-        $((peak / 1024)) $((current / 1024)) "$swap_max" >"$out"
+    record_scope_peak "$cgroup" "$out" || return 1
     printf '%s\n%s\n' "$last_sample_stat" "$teardown_stat" >>"$out"
 }
 scope_stat_rows() {

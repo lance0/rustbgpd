@@ -27,8 +27,12 @@ daemon_scope_cgroup() {
     [ -r "$cgroup/memory.peak" ] && [ "$(cat "$cgroup/memory.swap.max")" = 0 ] &&
         printf '%s\n' "$cgroup"
 }
-# The IRR window ends at harness completion, before lifecycle probes.
-# Preserve the actual swap peak as well as the configured swap fence.
+# Read a live native scope's high-water marks: memory.peak (cg_peak),
+# memory.current, the configured swap fence, and the measured memory.swap.peak
+# (cg_swap_peak, rounded up so one swapped byte never reads as zero). The
+# matrix runner reads this before the daemon stops; the IRR recipe reads it at
+# harness completion, before lifecycle probes. Reject unreadable or malformed
+# files instead of substituting a value.
 record_scope_peak() {
     local cgroup=$1 out=$2 peak current swap_max swap_peak
     peak=$(cat "$cgroup/memory.peak") && current=$(cat "$cgroup/memory.current") &&
