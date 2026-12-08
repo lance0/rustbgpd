@@ -1142,9 +1142,13 @@ impl PeerManager {
     ) -> Result<(), PeerLifecycleError> {
         let peer_key = PeerKey::new(config.address, config.interface.clone());
         // A reconfigure replaces the peer; no latch is lifted by it. The
-        // replaced peer is already gone, so its dampening block is checked
-        // below on the admission the replacement shares.
-        let enabled = enabled && self.explicit_enable_hold(&peer_key).is_none();
+        // replaced peer is already gone, so a dampening block is checked
+        // below on the replacement's own admission. A forward change (not a
+        // replayed rollback prior) that asked for the peer enabled warns once
+        // the add succeeds.
+        let asked = enabled && config.restore_admin_enabled.is_none();
+        let latch = self.explicit_enable_hold(&peer_key);
+        let enabled = enabled && latch.is_none();
         let is_link_local = matches!(config.address, std::net::IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80);
         match (is_link_local, config.interface.as_ref()) {
             (true, None) => {
@@ -1276,11 +1280,14 @@ impl PeerManager {
         transport.dampening_admission = self
             .configured_owner_admission_for_static(peer_key.clone(), config.remote_asn)
             .map_err(|error| PeerLifecycleError::Internal(error.to_string()))?;
-        let enabled = enabled
-            && !transport
-                .dampening_admission
-                .as_ref()
-                .is_some_and(rustbgpd_rib::dampening::DampeningAdmission::is_blocked);
+        let dampening_blocked = transport
+            .dampening_admission
+            .as_ref()
+            .is_some_and(rustbgpd_rib::dampening::DampeningAdmission::is_blocked);
+        let enabled = enabled && !dampening_blocked;
+        let held = latch
+            .or_else(|| dampening_blocked.then_some("dampening capacity block"))
+            .filter(|_| asked);
         transport.local_forwarding_state = Some(rustbgpd_transport::ForwardingStateSource::Live(
             self.local_forwarding_state.clone(),
         ));
@@ -1480,6 +1487,9 @@ impl PeerManager {
             event_type,
             format!("peer {peer_key} added administratively {admin_state}"),
         );
+        if let Some(hold) = held {
+            warn_config_enable_held(&peer_key, hold);
+        }
         Ok(())
     }
 
@@ -1608,10 +1618,6 @@ impl PeerManager {
             .expect("one detached peer settles one delete"))
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one replacement: failure injection, countdown carry, held-enable warning, delete, add, and both compensation paths"
-    )]
     async fn reconfigure_peer_classified(
         &mut self,
         mut config: PeerManagerNeighborConfig,
@@ -1654,7 +1660,6 @@ impl PeerManager {
                 )
             })
             .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
-        self.hold_against_config_enable(&peer, &config);
 
         let mut previous = self
             .delete_peer_for_reconfigure(
@@ -3222,9 +3227,9 @@ impl PeerManager {
         }
     }
 
-    /// The hold that keeps `peer` down although `config` asks for it enabled.
-    /// Both reload paths keep such a peer down; a forward change (not a
-    /// rollback replay) logs the hold and the enable that lifts it.
+    /// The hold that keeps `peer` down although `config` asks for it enabled,
+    /// on the in-place path. A forward change (not a rollback replay) logs it;
+    /// a rebuild logs it from `add_peer_impl`.
     fn hold_against_config_enable(
         &self,
         peer: &PeerKey,
@@ -3237,12 +3242,7 @@ impl PeerManager {
             == Some(true);
         let hold = self.explicit_enable_hold(peer).filter(|_| asks)?;
         if config.restore_admin_enabled.is_none() {
-            warn!(
-                %peer,
-                hold,
-                "config enables the peer, but its {hold} keeps it disabled; run 'rbgp neighbor {} enable' to restart it",
-                peer.label()
-            );
+            warn_config_enable_held(peer, hold);
         }
         Some(hold)
     }
@@ -3927,6 +3927,17 @@ pub(super) fn replacement_stop(
     next: &PeerManagerNeighborConfig,
 ) -> Option<FinalStop> {
     (enabled && !next_enabled).then(|| FinalStop(admin_down_shutdown_communication(next)))
+}
+
+/// Log that a forward config change asked for `peer` enabled while `hold`
+/// keeps it down until an explicit enable.
+fn warn_config_enable_held(peer: &PeerKey, hold: &str) {
+    warn!(
+        %peer,
+        hold,
+        "config enables the peer, but its {hold} keeps it disabled; run 'rbgp neighbor {} enable' to restart it",
+        peer.label()
+    );
 }
 
 /// The RFC 9003 shutdown communication a config-driven disable sends.

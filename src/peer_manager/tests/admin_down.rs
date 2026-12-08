@@ -530,9 +530,13 @@ impl CapturedLog {
         )
     }
 
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+
     /// The reload warned that `hold` keeps the peer down, naming the enable.
     fn assert_held_warning(&self, hold: &str) {
-        let text = String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned();
+        let text = self.text();
         assert!(
             text.contains(&format!("its {hold} keeps it disabled"))
                 && text.contains("run 'rbgp neighbor 127.0.0.1 enable'"),
@@ -693,11 +697,12 @@ async fn hot_clear_of_admin_down_keeps_a_session_crash_latch() {
     Box::pin(hot_clear_of_admin_down_keeps(Latch::SessionCrash)).await;
 }
 
-/// The same clear with a session-reset edit rebuilds the peer, and the
-/// rebuilt peer stays latched until an explicit enable.
+/// The same clear with a session-reset edit rebuilds the peer, through a
+/// runtime reconfigure or the sequential reload's `reconcile_peers`, and the
+/// rebuilt peer stays latched until an explicit enable. Both routes warn.
 /// Red proof: without the latch checks in `add_peer_impl` the rebuilt peer
-/// comes up enabled.
-async fn rebuild_clearing_admin_down_keeps(latch: Latch) {
+/// comes up enabled; without its warning both routes are silent.
+async fn rebuild_clearing_admin_down_keeps(latch: Latch, reconcile: bool) {
     let (mut mgr, down, _starts) = latched_then_configured_down(latch).await;
     let mut cleared = down;
     cleared.admin_down = None;
@@ -705,7 +710,14 @@ async fn rebuild_clearing_admin_down_keeps(latch: Latch) {
     let log = CapturedLog::default();
     let guard = log.install();
 
-    mgr.reconfigure_peer(cleared).await.unwrap();
+    if reconcile {
+        let outcome = mgr
+            .reconcile_peers(Vec::new(), Vec::new(), vec![cleared])
+            .await;
+        assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+    } else {
+        mgr.reconfigure_peer(cleared).await.unwrap();
+    }
 
     drop(guard);
     log.assert_held_warning(latch.hold());
@@ -719,12 +731,26 @@ async fn rebuild_clearing_admin_down_keeps(latch: Latch) {
 
 #[tokio::test(start_paused = true)]
 async fn rebuild_clearing_admin_down_keeps_a_max_prefix_latch() {
-    Box::pin(rebuild_clearing_admin_down_keeps(Latch::MaxPrefix)).await;
+    Box::pin(rebuild_clearing_admin_down_keeps(Latch::MaxPrefix, false)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconcile_clearing_admin_down_keeps_a_max_prefix_latch() {
+    Box::pin(rebuild_clearing_admin_down_keeps(Latch::MaxPrefix, true)).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn rebuild_clearing_admin_down_keeps_a_session_crash_latch() {
-    Box::pin(rebuild_clearing_admin_down_keeps(Latch::SessionCrash)).await;
+    Box::pin(rebuild_clearing_admin_down_keeps(
+        Latch::SessionCrash,
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconcile_clearing_admin_down_keeps_a_session_crash_latch() {
+    Box::pin(rebuild_clearing_admin_down_keeps(Latch::SessionCrash, true)).await;
 }
 
 /// A dampening capacity block is a hold too: a reload that clears
@@ -877,4 +903,80 @@ async fn clear_of_admin_down_keeps_an_armed_max_prefix_restart() {
     assert_eq!(starts.load(Ordering::SeqCst), 1, "the restart fires");
     assert!(mgr.peers[&peer].enabled);
     assert!(!mgr.max_prefix_latches.contains_key(&peer));
+}
+
+/// A replayed rollback prior that asks for a held peer enabled keeps it down
+/// on either path and logs nothing: the forward change that the rollback
+/// undoes already warned, and a replay is not an operator's config change.
+/// Red proof: dropping the replay check in `hold_against_config_enable` or in
+/// `add_peer_impl` logs the warning.
+#[tokio::test(start_paused = true)]
+async fn rollback_replay_keeps_a_held_peer_down_without_warning() {
+    let (mut mgr, down, starts) = latched_then_configured_down(Latch::MaxPrefix).await;
+    let mut replay = down;
+    replay.admin_down = None;
+    replay.restore_admin_enabled = Some(true);
+    let log = CapturedLog::default();
+    let guard = log.install();
+
+    mgr.hot_update_peer_in_place(
+        replay.clone(),
+        rustbgpd_transport::ImportPolicyInstall::Restore,
+    )
+    .await
+    .unwrap();
+    assert!(!mgr.peers[&key(LATCHED_PEER)].enabled, "in place");
+    replay.hold_time = Some(45);
+    mgr.reconfigure_peer(replay).await.unwrap();
+    assert!(!mgr.peers[&key(LATCHED_PEER)].enabled, "rebuilt");
+
+    drop(guard);
+    let text = log.text();
+    assert!(!text.contains("keeps it disabled"), "{text}");
+    assert!(mgr.max_prefix_latches.contains_key(&key(LATCHED_PEER)));
+    settle(&mgr, LATCHED_PEER).await;
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+}
+
+/// The rebuild decides the hold on the replacement's own dampening
+/// admission. A rebuild that clears `admin_down` and changes `remote_asn`
+/// gets an admission that is not blocked, so the peer starts and the reload
+/// does not warn that it stays down.
+/// Red proof: warning from the old peer's admission before the delete (as
+/// an earlier revision did) logs the warning for a peer that then starts.
+#[tokio::test]
+async fn rebuild_with_an_unblocked_replacement_admission_starts_without_warning() {
+    let admission = Box::pin(super::dampening_control::capacity_blocked_admission()).await;
+    let peer = key(LATCHED_PEER);
+    let mut mgr = test_peer_manager();
+    let (handle, _starts, _stops) = recording_admin_handle();
+    insert_test_managed_peer(&mut mgr, LATCHED_PEER, handle, false);
+    let managed = mgr.peers.get_mut(&peer).unwrap();
+    managed.enabled = false;
+    managed.transport_config.dampening_admission = Some(admission);
+    let mut down = forward_config(&mgr, LATCHED_PEER);
+    down.admin_down = Some("maintenance".to_string());
+    mgr.hot_update_peer_in_place(
+        down.clone(),
+        rustbgpd_transport::ImportPolicyInstall::Change,
+    )
+    .await
+    .unwrap();
+    let mut cleared = down;
+    cleared.admin_down = None;
+    cleared.remote_asn = 65099;
+    let log = CapturedLog::default();
+    let guard = log.install();
+
+    mgr.reconfigure_peer(cleared).await.unwrap();
+
+    drop(guard);
+    let managed = &mgr.peers[&peer];
+    assert_eq!(managed.remote_asn, 65099);
+    assert!(
+        managed.enabled,
+        "the replacement's admission is not blocked"
+    );
+    let text = log.text();
+    assert!(!text.contains("keeps it disabled"), "{text}");
 }
