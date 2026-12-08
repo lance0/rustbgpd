@@ -1128,7 +1128,8 @@ pub struct PeerManager {
     /// that keeps its `rib_peers` slot (a reconfigure, reload or rollback
     /// re-add), with that session's id. The re-added session inherits it, so
     /// its `PeerUp` names the old session and waits for an aborted session's
-    /// late end. Kept until a re-add starts or the slot is released.
+    /// late end. Removed once the re-added session is provisioned, or when
+    /// the slot is released; a failed add keeps it for the rollback restore.
     detached_registrations:
         BTreeMap<PeerKey, (rustbgpd_transport::handle::RibRegistrationState, u64)>,
     /// Idle dynamic neighbors kept, with their `rib_peers` slot, while

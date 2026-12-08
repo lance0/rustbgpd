@@ -3870,17 +3870,15 @@ async fn replaced_session_behind_a_full_rib_mailbox_still_sends_its_peer_down() 
     );
 }
 
-/// A reconfigure re-adds the neighbor under the same RIB peer. The RIB
-/// mailbox is full and the Established session holds an UPDATE behind it,
-/// so the delete's bounded shutdown runs out and aborts the task; its
-/// hand-off delivers the UPDATE and then the `PeerDown` from a task of its
-/// own, one reservation per message. The re-added session replaces it: it
-/// names the old session, and its `PeerUp` waits until that hand-off has
-/// delivered the old session's end, so it cannot overtake it.
-/// Mutation-red: without inheriting the detached session's registration,
-/// the re-added session names nothing and has no hand-off to wait for.
-#[tokio::test]
-async fn reconfigure_re_add_follows_an_aborted_session_end() {
+/// A reconfigure (`reconcile` false) or a SIGHUP reconcile (`reconcile`
+/// true) re-adds the neighbor under the same RIB peer. The RIB mailbox is
+/// full and the Established session holds an UPDATE behind it, so the
+/// delete's bounded shutdown runs out and aborts the task; its hand-off
+/// delivers the UPDATE and then the `PeerDown` from a task of its own, one
+/// reservation per message. The re-added session replaces it: it names the
+/// old session, and its `PeerUp` waits until that hand-off has delivered
+/// the old session's end, so it cannot overtake it.
+async fn re_add_follows_an_aborted_session_end(reconcile: bool) {
     let (_cmd_tx, cmd_rx) = mpsc::channel(16);
     let (rib_tx, mut rib_rx) = mpsc::channel(16);
     let mut mgr = PeerManager::new(
@@ -3936,10 +3934,20 @@ async fn reconfigure_re_add_follows_an_aborted_session_end() {
 
     let mut changed = make_config(peer_addr, 65002);
     changed.hold_time = Some(45);
-    tokio::time::timeout(Duration::from_secs(10), mgr.reconfigure_peer(changed))
+    if reconcile {
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            mgr.reconcile_peers(Vec::new(), Vec::new(), vec![changed]),
+        )
         .await
-        .expect("the delete is bounded by the lifecycle timeout")
-        .unwrap();
+        .expect("the delete is bounded by the lifecycle timeout");
+        assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+    } else {
+        tokio::time::timeout(Duration::from_secs(10), mgr.reconfigure_peer(changed))
+            .await
+            .expect("the delete is bounded by the lifecycle timeout")
+            .unwrap();
+    }
     let new = mgr.peers[&key(peer_addr)].session_id();
     assert_ne!(new, old);
     let handle = mgr.peers[&key(peer_addr)].handle();
@@ -3965,6 +3973,23 @@ async fn reconfigure_re_add_follows_an_aborted_session_end() {
     tokio::time::timeout(Duration::from_secs(5), delivered)
         .await
         .expect("the hand-off ends once its PeerDown is delivered");
+}
+
+/// Mutation-red: without inheriting the detached session's registration,
+/// the re-added session names nothing and has no hand-off to wait for.
+#[tokio::test]
+async fn reconfigure_re_add_follows_an_aborted_session_end() {
+    Box::pin(re_add_follows_an_aborted_session_end(false)).await;
+}
+
+/// The SIGHUP reconcile detaches and re-adds a changed neighbor itself,
+/// not through the runtime reconfigure, so the registration must carry
+/// through the shared detach and add.
+/// Mutation-red: with the registration recorded only for the runtime
+/// reconfigure, the reconciled session names nothing.
+#[tokio::test]
+async fn reconcile_re_add_follows_an_aborted_session_end() {
+    Box::pin(re_add_follows_an_aborted_session_end(true)).await;
 }
 
 /// A reconfigure whose add fails restores the previous neighbor under the
