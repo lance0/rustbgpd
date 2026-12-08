@@ -43,7 +43,8 @@ fn outbound_constructor_materializes_route_safety_counter_children() {
 
     let exact = counter_samples(&metrics, "bgp_exact_export_rejections_total");
     // The label-count reason is materialized only for the four label-stack
-    // families (labeled unicast and VPN, IPv4 and IPv6).
+    // families (labeled unicast and VPN, IPv4 and IPv6), and the missing
+    // local IPv4 next hop only for IPv4 unicast.
     let label_stack_families = [
         "l3vpn_ipv4_unicast",
         "l3vpn_ipv6_unicast",
@@ -52,12 +53,13 @@ fn outbound_constructor_materializes_route_safety_counter_children() {
     ];
     assert_eq!(
         exact.len(),
-        exact_export_families().len() * 4 + label_stack_families.len()
+        exact_export_families().len() * 4 + label_stack_families.len() + 1
     );
     for (_, family) in exact_export_families() {
         let label_count_reason = label_stack_families
             .contains(&family)
             .then_some("multiple_labels_not_negotiated");
+        let ipv4_next_hop_reason = (family == "ipv4_unicast").then_some("missing_ipv4_next_hop");
         for reason in [
             "encoding",
             "missing_ipv6_next_hop",
@@ -66,6 +68,7 @@ fn outbound_constructor_materializes_route_safety_counter_children() {
         ]
         .into_iter()
         .chain(label_count_reason)
+        .chain(ipv4_next_hop_reason)
         {
             assert_zero_counter_sample(
                 &exact,

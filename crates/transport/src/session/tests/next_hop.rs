@@ -4204,7 +4204,7 @@ async fn action_only_profile_equivalence_matches_final_wire_bytes() {
                 };
                 if already_self {
                     let address = if afi == Afi::Ipv4 {
-                        IpAddr::V4(profile.local_ipv4())
+                        IpAddr::V4(profile.local_ipv4().unwrap())
                     } else {
                         "2001:db8::1".parse().unwrap()
                     };
@@ -4761,7 +4761,7 @@ async fn injected_unspecified_next_hop_resolves_to_self_per_session() {
         let case = format!("remote AS {remote_asn}, route server client {route_server_client}");
 
         let profile = session.publish_export_profile();
-        let local_ipv4 = profile.local_ipv4();
+        let local_ipv4 = profile.local_ipv4().unwrap();
         assert!(!local_ipv4.is_unspecified());
         for (nh_override, expected) in [
             (None, local_ipv4),
@@ -4871,7 +4871,7 @@ async fn injected_self_route_never_exports_the_unspecified_sentinel() {
         session.negotiated = Some(Arc::new(negotiated_session(remote_asn, false)));
         let case = format!("remote AS {remote_asn}, route server client {route_server_client}");
         let profile = session.publish_export_profile();
-        let local_ipv4 = profile.local_ipv4();
+        let local_ipv4 = profile.local_ipv4().unwrap();
         for route in [&stored, &bare, &policy_applied] {
             profile
                 .probe_announcement(ExportCandidate::Unicast {
@@ -5011,7 +5011,7 @@ async fn learned_unspecified_next_hop_is_never_rewritten_to_self() {
                  route server client {route_server_client}"
             );
             let profile = session.publish_export_profile();
-            assert_ne!(profile.local_ipv4(), Ipv4Addr::UNSPECIFIED, "{case}");
+            assert_ne!(profile.local_ipv4(), Some(Ipv4Addr::UNSPECIFIED), "{case}");
 
             let export::PreparedUnicastCandidate::Ipv4Body { attrs, .. } =
                 profile.prepare_unicast_candidate(&v4, None).unwrap()

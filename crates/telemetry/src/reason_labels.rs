@@ -1016,15 +1016,19 @@ pub enum ExactExportReason {
     /// RFC 8277 §2.1 / §3.2.1: more than one label toward a peer without the
     /// Multiple Labels Capability for the family. Labeled-unicast and VPN only.
     MultipleLabelsNotNegotiated,
+    /// An IPv4 unicast route needs the session's own IPv4 next hop, and the
+    /// session runs over IPv6 without Extended Next Hop. IPv4 unicast only.
+    MissingIpv4NextHop,
 }
 
 impl ExactExportReason {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Encoding,
         Self::MissingIpv6NextHop,
         Self::Ipv4RequiresExtendedNextHop,
         Self::MessageTooLong,
         Self::MultipleLabelsNotNegotiated,
+        Self::MissingIpv4NextHop,
     ];
 
     #[must_use]
@@ -1035,6 +1039,7 @@ impl ExactExportReason {
             Self::Ipv4RequiresExtendedNextHop => "ipv4_requires_extended_next_hop",
             Self::MessageTooLong => "message_too_long",
             Self::MultipleLabelsNotNegotiated => "multiple_labels_not_negotiated",
+            Self::MissingIpv4NextHop => "missing_ipv4_next_hop",
         }
     }
 }
@@ -1337,6 +1342,7 @@ mod tests {
                 "ipv4_requires_extended_next_hop",
                 "message_too_long",
                 "multiple_labels_not_negotiated",
+                "missing_ipv4_next_hop",
             ]
         );
         let refusals: Vec<&str> = OutboundCommitRefusal::ALL

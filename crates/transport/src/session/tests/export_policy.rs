@@ -300,7 +300,7 @@ async fn policy_ipv6_next_hop_on_injected_self_route_falls_back_to_self_on_the_w
     let (client, mut server) = connected_stream_pair().await;
     session.test_install_stream(client);
     install_test_negotiated_session(&mut session, negotiated_session(65002, false));
-    let local_ipv4 = session.publish_export_profile().local_ipv4();
+    let local_ipv4 = session.publish_export_profile().local_ipv4().unwrap();
     assert!(!local_ipv4.is_unspecified());
     let (query_tx, query_rx) = mpsc::channel(8);
     let manager = rustbgpd_rib::RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new());
@@ -387,6 +387,123 @@ async fn policy_ipv6_next_hop_on_injected_self_route_falls_back_to_self_on_the_w
         })
         .collect();
     assert_eq!(next_hops, vec![local_ipv4]);
+
+    drop(session);
+    drop(query_tx);
+    manager_task.await.unwrap();
+}
+
+/// An eBGP session over IPv6 transport without Extended Next Hop has no local
+/// IPv4 address. Through the real RIB preflight and the live encoder: a route
+/// whose export policy sets an IPv4 next hop is sent with it; once the source
+/// replaces it with a route the policy leaves to next-hop self, the RIB
+/// refuses that route, counts it, and withdraws the advertised copy instead
+/// of sending the router ID as `NEXT_HOP`.
+#[tokio::test]
+async fn ipv6_transport_withdraws_advertised_route_that_loses_its_ipv4_next_hop() {
+    let rib_metrics = BgpMetrics::new();
+    let (mut session, rib_rx) =
+        make_test_session_with_metrics_and_identity(BgpMetrics::new(), SessionIdentity::primary(7));
+    let listener = TcpListener::bind("[::1]:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (client, server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+    let mut server = server.unwrap().0;
+    session.test_install_stream(client.unwrap());
+    install_test_negotiated_session(&mut session, negotiated_session(65002, false));
+    assert_eq!(session.publish_export_profile().local_ipv4(), None);
+    let (query_tx, query_rx) = mpsc::channel(8);
+    let manager = rustbgpd_rib::RibManager::new(rib_rx, query_rx, None, None, rib_metrics.clone());
+    let manager_task = tokio::spawn(manager.run());
+
+    let source = Ipv4Addr::new(10, 0, 0, 9);
+    let explicit = Ipv4Addr::new(198, 51, 100, 1);
+    let mut statement = retention_statement(None, PolicyAction::Permit);
+    statement.match_next_hop = Some(IpAddr::V4(source));
+    statement.modifications.set_next_hop = Some(rustbgpd_policy::NextHopAction::Specific(
+        IpAddr::V4(explicit),
+    ));
+    let policy = PolicyChain::new(vec![Policy {
+        entries: vec![statement],
+        default_action: PolicyAction::Permit,
+    }]);
+    let mut exports = register_export_session(&session, 7, Some(policy)).await;
+    assert_ne!(next_export(&mut exports).await.end_of_rib.len(), 0);
+    register_test_source(&session.rib_tx, PeerId::from_ipv4(source), 0).await;
+
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let announce = |route: Route| RibUpdate::RoutesReceived {
+        peer: PeerId::from_ipv4(source),
+        session_id: 0,
+        announced: vec![route],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    };
+    let rejections = || {
+        counter_samples(&rib_metrics, "bgp_exact_export_rejections_total")
+            .into_iter()
+            .filter(|(labels, _)| {
+                labels["family"] == "ipv4_unicast" && labels["reason"] == "missing_ipv4_next_hop"
+            })
+            .map(|(_, value)| value)
+            .sum::<f64>()
+    };
+
+    // The policy supplies the IPv4 next hop: sent with it.
+    session
+        .rib_tx
+        .send(announce(make_sourced_route(source, prefix, 65009)))
+        .await
+        .unwrap();
+    let update = next_export(&mut exports).await;
+    assert_eq!(update.announce.len(), 1);
+    session.send_route_update(update);
+    let Message::Update(msg) = read_single_bgp_message(&mut server).await else {
+        panic!("expected UPDATE");
+    };
+    let parsed = msg.parse(true, false, &[]).unwrap();
+    assert_eq!(parsed.announced.len(), 1);
+    assert!(
+        parsed
+            .attributes
+            .contains(&PathAttribute::NextHop(explicit)),
+        "{:?}",
+        parsed.attributes
+    );
+    assert_eq!(rejections(), 0.0);
+
+    // The replacement needs next-hop self, which this session cannot give.
+    let other = Ipv4Addr::new(10, 0, 0, 10);
+    let mut replacement = make_sourced_route(source, prefix, 65009);
+    replacement.next_hop = IpAddr::V4(other);
+    replacement.attributes = AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![65009])],
+        }),
+        PathAttribute::NextHop(other),
+    ]);
+    session.rib_tx.send(announce(replacement)).await.unwrap();
+    let update = next_export(&mut exports).await;
+    assert!(update.announce.is_empty(), "{:?}", update.announce);
+    assert_eq!(rejections(), 1.0);
+    session.send_route_update(update);
+    let Message::Update(msg) = read_single_bgp_message(&mut server).await else {
+        panic!("expected UPDATE");
+    };
+    let parsed = msg.parse(true, false, &[]).unwrap();
+    assert_eq!(parsed.announced, [] as [rustbgpd_wire::Ipv4NlriEntry; 0]);
+    assert_eq!(
+        parsed
+            .withdrawn
+            .iter()
+            .map(|entry| entry.prefix)
+            .collect::<Vec<_>>(),
+        vec![prefix]
+    );
 
     drop(session);
     drop(query_tx);

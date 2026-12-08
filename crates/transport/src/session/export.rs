@@ -338,13 +338,17 @@ impl SessionExportProfile {
         self.local_addr
     }
 
-    pub(super) fn local_ipv4(&self) -> Ipv4Addr {
-        self.local_addr
-            .and_then(|addr| match addr {
-                IpAddr::V4(v4) => Some(v4),
-                IpAddr::V6(_) => None,
-            })
-            .unwrap_or(self.local_router_id)
+    /// The IPv4 address a next-hop-self rewrite advertises: the socket's
+    /// IPv4 address. IPv6 transport has none, and the router ID is no
+    /// substitute (nothing makes it reachable), so a route that needs one is
+    /// refused there. A profile without a socket (before connect, and unit
+    /// fixtures) encodes nothing for the wire and keeps the router ID.
+    pub(super) fn local_ipv4(&self) -> Option<Ipv4Addr> {
+        match self.local_addr {
+            Some(IpAddr::V4(v4)) => Some(v4),
+            Some(IpAddr::V6(_)) => None,
+            None => Some(self.local_router_id),
+        }
     }
 
     pub(super) fn local_ipv6(&self) -> Option<Ipv6Addr> {
@@ -364,17 +368,19 @@ impl SessionExportProfile {
         })
     }
 
-    /// eBGP next hop for an IPv4 unicast route under Extended Next Hop: the
-    /// usable local IPv6 address, else `local_ipv4()` (the socket's
-    /// IPv4 address, or the router ID on IPv6 transport), which goes out as
-    /// classic body `NEXT_HOP`. A scoped link-local session has no fallback:
-    /// its receivers ignore body NLRI.
-    fn ebgp_extended_nexthop_ipv4(&self, local_ipv4: Ipv4Addr) -> Option<IpAddr> {
+    /// Our own next hop for an IPv4 unicast route under Extended Next Hop
+    /// (eBGP rewrite or next-hop self): the configured or socket IPv6
+    /// address if usable, else `local_ipv4()`, which goes out as classic body
+    /// `NEXT_HOP`. A scoped link-local session has no IPv4 fallback: its
+    /// receivers ignore body NLRI.
+    fn local_extended_nexthop_ipv4(&self, local_ipv4: Option<Ipv4Addr>) -> Option<IpAddr> {
         self.usable_ipv4_extended_nexthop_ipv6(
             self.configured_local_ipv6_nexthop.or(self.local_ipv6()),
         )
         .map(IpAddr::V6)
-        .or((!self.scoped_link_local_peer).then_some(IpAddr::V4(local_ipv4)))
+        .or(local_ipv4
+            .filter(|_| !self.scoped_link_local_peer)
+            .map(IpAddr::V4))
     }
 
     pub(super) fn usable_ipv6_unicast_next_hop(
@@ -591,16 +597,31 @@ impl SessionExportProfile {
 
     /// Prepare the classic unicast attribute set using only this immutable
     /// profile and the post-policy route candidate.
+    #[cfg(test)]
+    pub(super) fn prepare_unicast_attributes(
+        &self,
+        route: &Route,
+        local_ipv4: Option<Ipv4Addr>,
+        nh_override: Option<&rustbgpd_policy::NextHopAction>,
+    ) -> Vec<PathAttribute> {
+        self.prepare_unicast_attribute_bundle(route, local_ipv4, nh_override)
+            .attrs
+            .to_vec()
+    }
+
+    /// The prepared attributes, and whether an IPv4 route needed our own
+    /// IPv4 `NEXT_HOP` when there is none (then `NEXT_HOP` is left out).
     #[expect(
         clippy::too_many_lines,
         reason = "keeps the ordered outbound attribute transformation in one auditable pass"
     )]
-    pub(super) fn prepare_unicast_attributes(
+    fn prepare_unicast_attribute_list(
         &self,
         route: &Route,
-        local_ipv4: Ipv4Addr,
+        local_ipv4: Option<Ipv4Addr>,
         nh_override: Option<&rustbgpd_policy::NextHopAction>,
-    ) -> Vec<PathAttribute> {
+    ) -> (Vec<PathAttribute>, bool) {
+        let mut missing_local_ipv4 = false;
         let nh_override = local_self_next_hop(route, nh_override);
         // An injected next-hop-self route stores the unspecified sentinel;
         // when an inapplicable policy override falls back to the default next
@@ -650,7 +671,10 @@ impl SessionExportProfile {
                         attrs.push(attr.clone());
                     } else if force_next_hop_self || self_route || (is_ebgp && !route_server_client)
                     {
-                        attrs.push(PathAttribute::NextHop(local_ipv4));
+                        match local_ipv4 {
+                            Some(local_ipv4) => attrs.push(PathAttribute::NextHop(local_ipv4)),
+                            None => missing_local_ipv4 = true,
+                        }
                     } else {
                         attrs.push(attr.clone());
                     }
@@ -696,22 +720,22 @@ impl SessionExportProfile {
                 .iter()
                 .any(|attr| matches!(attr, PathAttribute::NextHop(_)))
         {
+            let use_local = match nh_override {
+                Some(rustbgpd_policy::NextHopAction::Specific(IpAddr::V4(_))) => false,
+                Some(rustbgpd_policy::NextHopAction::Specific(IpAddr::V6(_))) => {
+                    self_route || (is_ebgp && !route_server_client)
+                }
+                Some(rustbgpd_policy::NextHopAction::Self_) => true,
+                None => is_ebgp && !route_server_client,
+            };
             let next_hop = match nh_override {
                 Some(rustbgpd_policy::NextHopAction::Specific(IpAddr::V4(next_hop))) => {
                     Some(*next_hop)
                 }
-                Some(rustbgpd_policy::NextHopAction::Specific(IpAddr::V6(_))) => {
-                    if self_route || (is_ebgp && !route_server_client) {
-                        Some(local_ipv4)
-                    } else {
-                        match route.next_hop {
-                            IpAddr::V4(next_hop) => Some(next_hop),
-                            IpAddr::V6(_) => None,
-                        }
-                    }
+                _ if use_local => {
+                    missing_local_ipv4 |= local_ipv4.is_none();
+                    local_ipv4
                 }
-                Some(rustbgpd_policy::NextHopAction::Self_) => Some(local_ipv4),
-                _ if is_ebgp && !route_server_client => Some(local_ipv4),
                 _ => match route.next_hop {
                     IpAddr::V4(next_hop) => Some(next_hop),
                     IpAddr::V6(_) => None,
@@ -743,7 +767,7 @@ impl SessionExportProfile {
         };
         self.attach_graceful_shutdown_if_enabled(&mut attrs);
         self.apply_llgr_stale_export_form(&mut attrs, family, is_ebgp);
-        attrs
+        (attrs, missing_local_ipv4)
     }
 
     fn prepare_mp_attributes(
@@ -908,7 +932,7 @@ impl SessionExportProfile {
 
     pub(super) fn rtc_next_hop(&self, route: &RtcRibRoute) -> IpAddr {
         if route.next_hop.is_unspecified() {
-            self.local_addr.unwrap_or(IpAddr::V4(self.local_ipv4()))
+            self.local_addr.unwrap_or(IpAddr::V4(self.local_router_id))
         } else {
             route.next_hop
         }
@@ -1103,14 +1127,12 @@ impl SessionExportProfile {
     pub(super) fn prepare_unicast_attribute_bundle(
         &self,
         route: &Route,
-        local_ipv4: Ipv4Addr,
+        local_ipv4: Option<Ipv4Addr>,
         next_hop_override: Option<&rustbgpd_policy::NextHopAction>,
     ) -> PreparedUnicastAttributes {
-        PreparedUnicastAttributes::new(self.prepare_unicast_attributes(
-            route,
-            local_ipv4,
-            next_hop_override,
-        ))
+        let (attrs, missing_local_ipv4) =
+            self.prepare_unicast_attribute_list(route, local_ipv4, next_hop_override);
+        PreparedUnicastAttributes::new(attrs, missing_local_ipv4)
     }
 
     fn route_origin_key(origin: rustbgpd_rib::RouteOrigin) -> u8 {
@@ -1124,7 +1146,7 @@ impl SessionExportProfile {
     fn prepared_attr_cache_key(
         &self,
         route: &Route,
-        local_ipv4: Ipv4Addr,
+        local_ipv4: Option<Ipv4Addr>,
         next_hop_override: Option<&rustbgpd_policy::NextHopAction>,
     ) -> PreparedAttrCacheKey {
         PreparedAttrCacheKey {
@@ -1144,7 +1166,7 @@ impl SessionExportProfile {
         &self,
         cache: &'c mut PreparedAttrCache<'r>,
         route: &'r Route,
-        local_ipv4: Ipv4Addr,
+        local_ipv4: Option<Ipv4Addr>,
         next_hop_override: Option<&rustbgpd_policy::NextHopAction>,
     ) -> &'c mut PreparedUnicastAttributes {
         #[cfg(debug_assertions)]
@@ -1173,13 +1195,11 @@ impl SessionExportProfile {
         );
         match route.prefix {
             Prefix::V4(prefix) if self.use_extended_nexthop_ipv4() => {
-                let ebgp_next_hop = self.ebgp_extended_nexthop_ipv4(local_ipv4);
                 let next_hop = match next_hop_override {
                     Some(rustbgpd_policy::NextHopAction::Specific(addr)) => *addr,
-                    _ if force_self => self.local_addr.unwrap_or(IpAddr::V4(local_ipv4)),
-                    _ if self.is_ebgp() && !self.route_server_client => {
-                        ebgp_next_hop.ok_or(ExportProbeError::MissingIpv6NextHop)?
-                    }
+                    _ if force_self || (self.is_ebgp() && !self.route_server_client) => self
+                        .local_extended_nexthop_ipv4(local_ipv4)
+                        .ok_or(ExportProbeError::MissingIpv6NextHop)?,
                     _ => route.next_hop,
                 };
                 self.check_link_local_export(next_hop, route, rewritten)?;
@@ -1215,6 +1235,10 @@ impl SessionExportProfile {
                 })
             }
             Prefix::V4(prefix) => {
+                // Our own IPv4 next hop is needed and this IPv6 session has none.
+                if attrs.missing_local_ipv4 && !self.scoped_link_local_peer {
+                    return Err(ExportProbeError::MissingIpv4NextHop);
+                }
                 if self.scoped_link_local_peer
                     || !attrs
                         .attrs
@@ -1849,13 +1873,17 @@ pub(super) struct PreparedUnicastAttributes {
     /// The `MP_REACH_NLRI` form was taken, so `attrs` has no `NEXT_HOP` and
     /// later routes of this entry need not look for one.
     stripped: bool,
+    /// An IPv4 route needed our own IPv4 `NEXT_HOP` and the session has no
+    /// local IPv4 address, so `attrs` has none.
+    missing_local_ipv4: bool,
 }
 
 impl PreparedUnicastAttributes {
-    fn new(attrs: Vec<PathAttribute>) -> Self {
+    fn new(attrs: Vec<PathAttribute>, missing_local_ipv4: bool) -> Self {
         Self {
             attrs: Arc::new(attrs),
             stripped: false,
+            missing_local_ipv4,
         }
     }
 
@@ -1920,7 +1948,7 @@ pub(super) struct PreparedAttrCacheKey {
     origin_type: u8,
     peer_router_id: Ipv4Addr,
     is_ebgp: bool,
-    local_ipv4: Ipv4Addr,
+    local_ipv4: Option<Ipv4Addr>,
     next_hop_override: NextHopOverrideKey,
 }
 
@@ -2046,6 +2074,9 @@ pub(super) struct MpAttrCache<'a>(
 pub(crate) enum ExportProbeError {
     Encode(EncodeError),
     MissingIpv6NextHop,
+    /// An IPv4 route needs our own IPv4 next hop on an IPv6 session
+    /// without Extended Next Hop, which has no local IPv4 address.
+    MissingIpv4NextHop,
     LinkLocalNextHopScope,
     Ipv4RequiresExtendedNextHop,
     Vpnv4RequiresExtendedNextHop,
@@ -2066,6 +2097,9 @@ impl std::fmt::Display for ExportProbeError {
         match self {
             Self::Encode(error) => error.fmt(formatter),
             Self::MissingIpv6NextHop => formatter.write_str("no usable local IPv6 next-hop"),
+            Self::MissingIpv4NextHop => formatter.write_str(
+                "no local IPv4 address for the next hop on IPv6 transport without Extended Next Hop",
+            ),
             Self::LinkLocalNextHopScope => formatter
                 .write_str("link-local next hop cannot be advertised outside its interface scope"),
             Self::Ipv4RequiresExtendedNextHop => {
@@ -2395,6 +2429,7 @@ fn exact_export_result(
             ExportProbeError::MissingIpv6NextHop | ExportProbeError::LinkLocalNextHopScope => {
                 ExactExportErrorCode::MissingIpv6NextHop
             }
+            ExportProbeError::MissingIpv4NextHop => ExactExportErrorCode::MissingIpv4NextHop,
             ExportProbeError::Ipv4RequiresExtendedNextHop
             | ExportProbeError::Vpnv4RequiresExtendedNextHop => {
                 ExactExportErrorCode::Ipv4RequiresExtendedNextHop
@@ -3199,7 +3234,7 @@ mod tests {
                 assert!(
                     attrs.iter().any(|attr| matches!(
                         attr,
-                        PathAttribute::NextHop(next_hop) if *next_hop == source.local_ipv4()
+                        PathAttribute::NextHop(next_hop) if Some(*next_hop) == source.local_ipv4()
                     )),
                     "the ordinary eBGP fixture must exercise next-hop-self rewriting"
                 );
@@ -3541,11 +3576,14 @@ mod tests {
     fn mp_form_strips_next_hop_in_place_and_is_shared_afterwards() {
         let origin = PathAttribute::Origin(rustbgpd_wire::Origin::Igp);
         let next_hop = PathAttribute::NextHop(Ipv4Addr::new(192, 0, 2, 1));
-        let mut attrs = PreparedUnicastAttributes::new(vec![
-            origin.clone(),
-            next_hop.clone(),
-            PathAttribute::LocalPref(100),
-        ]);
+        let mut attrs = PreparedUnicastAttributes::new(
+            vec![
+                origin.clone(),
+                next_hop.clone(),
+                PathAttribute::LocalPref(100),
+            ],
+            false,
+        );
         let stripped = vec![origin, PathAttribute::LocalPref(100)];
         let as_prepared = Arc::as_ptr(&attrs.attrs);
         let first = attrs.without_next_hop();
@@ -3569,9 +3607,10 @@ mod tests {
     #[test]
     #[should_panic(expected = "handed out in both forms")]
     fn prepared_attributes_reject_both_forms_of_one_entry() {
-        let mut attrs = PreparedUnicastAttributes::new(vec![PathAttribute::NextHop(
-            Ipv4Addr::new(192, 0, 2, 1),
-        )]);
+        let mut attrs = PreparedUnicastAttributes::new(
+            vec![PathAttribute::NextHop(Ipv4Addr::new(192, 0, 2, 1))],
+            false,
+        );
         let _body = attrs.with_next_hop();
         attrs.without_next_hop();
     }
@@ -3916,6 +3955,135 @@ mod tests {
                     }]
                 );
             }
+        }
+    }
+
+    /// An injected route with next-hop self, as `rbgp rib inject` stores it.
+    fn injected_self_route(prefix: Prefix) -> Route {
+        let mut route = as4_projection_route(prefix, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        route.origin_type = rustbgpd_rib::RouteOrigin::Local;
+        route
+    }
+
+    /// The `NEXT_HOP` of a probed classic IPv4 UPDATE, or the refusal.
+    fn ipv4_body_next_hop(
+        profile: &SessionExportProfile,
+        route: &Route,
+        next_hop_override: Option<&rustbgpd_policy::NextHopAction>,
+    ) -> Result<Ipv4Addr, ExportProbeError> {
+        let probe = profile.probe_announcement(ExportCandidate::Unicast {
+            route,
+            next_hop_override,
+        })?;
+        let parsed = probe.message.parse(true, false, &[]).unwrap();
+        assert_eq!(parsed.announced.len(), 1, "classic IPv4 NLRI");
+        Ok(parsed
+            .attributes
+            .iter()
+            .find_map(|attr| match attr {
+                PathAttribute::NextHop(next_hop) => Some(*next_hop),
+                _ => None,
+            })
+            .expect("classic IPv4 UPDATE carries NEXT_HOP"))
+    }
+
+    /// On IPv6 transport without Extended Next Hop the session has no local
+    /// IPv4 address. A route that needs one is refused with its own reason,
+    /// never sent with the router ID; an explicit or preserved IPv4 next hop
+    /// still goes out.
+    #[test]
+    fn ipv6_transport_without_extended_next_hop_refuses_only_local_ipv4_next_hops() {
+        let router_id = Ipv4Addr::new(10, 0, 0, 1);
+        let received = Ipv4Addr::new(192, 0, 2, 1);
+        let explicit = Ipv4Addr::new(198, 51, 100, 1);
+        let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24));
+        let learned = as4_projection_route(prefix, IpAddr::V4(received));
+        let injected = injected_self_route(prefix);
+        let self_ = rustbgpd_policy::NextHopAction::Self_;
+        let specific = rustbgpd_policy::NextHopAction::Specific(IpAddr::V4(explicit));
+        // `None`: refused for want of a local IPv4 address.
+        let refused = None;
+        for (remote_asn, route_server_client, route, next_hop_override, expected) in [
+            // eBGP rewrites to self.
+            (65_002, false, &learned, None, refused),
+            (65_002, false, &injected, None, refused),
+            (65_002, false, &learned, Some(&specific), Some(explicit)),
+            (65_002, false, &injected, Some(&specific), Some(explicit)),
+            // iBGP and route-server clients preserve a third-party next hop.
+            (65_001, false, &learned, None, Some(received)),
+            (65_002, true, &learned, None, Some(received)),
+            (65_001, false, &learned, Some(&self_), refused),
+            (65_001, false, &injected, None, refused),
+            (65_002, true, &injected, None, refused),
+            (65_001, false, &injected, Some(&specific), Some(explicit)),
+        ] {
+            let peer = PeerConfig::new(65_001, remote_asn, router_id);
+            let mut config = TransportConfig::new(peer, "[2001:db8::2]:179".parse().unwrap());
+            config.route_server_client = route_server_client;
+            let mut profile = SessionExportProfile::initial(
+                &config,
+                Some("2001:db8::10".parse().unwrap()),
+                false,
+            );
+            profile.four_octet_as = true;
+            let case = format!(
+                "AS {remote_asn} rs={route_server_client} origin={:?} override={next_hop_override:?}",
+                route.origin_type
+            );
+            match (
+                ipv4_body_next_hop(&profile, route, next_hop_override),
+                expected,
+            ) {
+                (Ok(next_hop), Some(expected)) => assert_eq!(next_hop, expected, "{case}"),
+                (Err(error), None) => {
+                    assert_eq!(error, ExportProbeError::MissingIpv4NextHop, "{case}");
+                    let error = exact_export_result(Err(error)).unwrap_err();
+                    assert_eq!(error.code(), ExactExportErrorCode::MissingIpv4NextHop);
+                    assert_eq!(error.code().as_str(), "missing_ipv4_next_hop");
+                }
+                (result, expected) => panic!("{case}: {result:?}, expected {expected:?}"),
+            }
+        }
+    }
+
+    /// Next-hop self and injected self routes under Extended Next Hop use
+    /// `local_ipv6_nexthop` before the socket address, like the eBGP rewrite.
+    #[test]
+    fn ipv4_extended_next_hop_self_prefers_configured_ipv6_next_hop() {
+        let configured: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24));
+        let learned = as4_projection_route(prefix, "192.0.2.1".parse().unwrap());
+        let injected = injected_self_route(prefix);
+        let self_ = rustbgpd_policy::NextHopAction::Self_;
+        for (remote_asn, route, next_hop_override) in [
+            (65_001, &learned, Some(&self_)),
+            (65_001, &injected, None),
+            (65_002, &injected, None),
+        ] {
+            let peer = PeerConfig::new(65_001, remote_asn, Ipv4Addr::new(10, 0, 0, 1));
+            let mut config = TransportConfig::new(peer, "[fd00::2]:179".parse().unwrap());
+            config.local_ipv6_nexthop = Some(configured);
+            let mut profile =
+                SessionExportProfile::initial(&config, Some("fd00::1".parse().unwrap()), false);
+            profile.four_octet_as = true;
+            profile.extended_nexthop_ipv4 = true;
+            let probe = profile
+                .probe_announcement(ExportCandidate::Unicast {
+                    route,
+                    next_hop_override,
+                })
+                .unwrap();
+            let parsed = probe.message.parse(true, false, &[]).unwrap();
+            let next_hop = parsed.attributes.iter().find_map(|attr| match attr {
+                PathAttribute::MpReachNlri(mp) => Some(mp.next_hop),
+                _ => None,
+            });
+            assert_eq!(
+                next_hop,
+                Some(IpAddr::V6(configured)),
+                "AS {remote_asn} origin={:?} override={next_hop_override:?}",
+                route.origin_type
+            );
         }
     }
 

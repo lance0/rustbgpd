@@ -792,6 +792,9 @@ pub enum ExactExportErrorCode {
     Encoding,
     /// No usable IPv6 next-hop exists for this session and route.
     MissingIpv6NextHop,
+    /// The route needs the session's own IPv4 next hop, and the session runs
+    /// over IPv6 without Extended Next Hop, so it has no local IPv4 address.
+    MissingIpv4NextHop,
     /// IPv4 unicast or `VPNv4` export requires peer RFC 8950 receive support.
     Ipv4RequiresExtendedNextHop,
     /// The one-route UPDATE exceeds the negotiated message ceiling.
@@ -809,6 +812,7 @@ impl ExactExportErrorCode {
         match self {
             Self::Encoding => ExactExportReason::Encoding,
             Self::MissingIpv6NextHop => ExactExportReason::MissingIpv6NextHop,
+            Self::MissingIpv4NextHop => ExactExportReason::MissingIpv4NextHop,
             Self::Ipv4RequiresExtendedNextHop => ExactExportReason::Ipv4RequiresExtendedNextHop,
             Self::MessageTooLong => ExactExportReason::MessageTooLong,
             Self::MultipleLabelsNotNegotiated => ExactExportReason::MultipleLabelsNotNegotiated,

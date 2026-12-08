@@ -328,6 +328,41 @@ fn ipv6_family_suppression_obeys_check_and_strict_exit_contract() {
     }
 }
 
+/// IPv4 unicast toward an eBGP neighbor on IPv6 transport warns only
+/// conditionally: Extended Next Hop, which `--check` cannot see, would give
+/// the session an IPv6 next hop.
+#[test]
+fn ipv4_unicast_on_ipv6_transport_gives_a_conditional_advisory() {
+    let v6 = CLEAN.replace("address = \"10.0.0.2\"", "address = \"2001:db8::2\"");
+    for (args, expected) in [(&["--check"][..], 0), (&["--check", "--strict"][..], 1)] {
+        let (code, stdout, stderr) = run(&v6, args);
+        assert_eq!(code, Some(expected), "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(stdout.contains("config VALID, 1 WARNING — NOT a clean check"));
+        assert!(
+            stderr.contains("ipv4_unicast is configured toward eBGP neighbors on IPv6 transport"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("Neighbors: 2001:db8::2."), "{stderr}");
+        assert!(
+            stderr.contains("If a neighbor does not negotiate Extended Next Hop"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("missing_ipv4_next_hop"), "{stderr}");
+        assert!(stderr.contains("set_next_hop"), "{stderr}");
+    }
+
+    for setting in [
+        "families = [\"ipv6_unicast\"]\n",
+        "route_server_client = true\n",
+    ] {
+        let configured = format!("{v6}{setting}");
+        let (code, stdout, stderr) = run(&configured, &["--check", "--strict"]);
+        assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(stdout.contains("config OK"), "{stdout}");
+        assert!(!stderr.contains("WARNING"), "{stderr}");
+    }
+}
+
 #[test]
 fn check_strict_rejects_oversized_policy_caches_and_accepts_edited_config() {
     for (section, field) in [

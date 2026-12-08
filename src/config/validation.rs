@@ -2148,6 +2148,32 @@ impl Config {
             });
         }
 
+        // Conditional: Extended Next Hop, which `--check` cannot see, gives
+        // the session an IPv6 next hop instead.
+        let v4_on_v6 = self.ebgp_ipv4_unicast_on_ipv6_transport();
+        if !v4_on_v6.is_empty() {
+            let neighbors = v4_on_v6
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            advisories.push(ConfigAdvisory {
+                headline: "ipv4_unicast is configured toward eBGP neighbors on IPv6 transport.",
+                detail: format!(
+                    "Neighbors: {neighbors}.\n\
+                     If a neighbor does not negotiate Extended Next Hop for IPv4 unicast, the\n\
+                     session has no local IPv4 address to advertise as NEXT_HOP, and every IPv4\n\
+                     route that needs one (eBGP next hop, next-hop self, injected routes) is\n\
+                     withheld from that neighbor, counted in bgp_exact_export_rejections_total\n\
+                     with reason missing_ipv4_next_hop. The router ID is never used instead.\n\
+                     Whether the neighbor negotiates it is known only from its OPEN. To send\n\
+                     IPv4 routes regardless, set the next hop with an export policy\n\
+                     set_next_hop, or peer over IPv4 transport."
+                )
+                .into(),
+            });
+        }
+
         let long_grace = self.eor_grace_above_ceiling();
         if !long_grace.is_empty() {
             let neighbors = long_grace
@@ -2201,6 +2227,36 @@ impl Config {
     /// exempt (they keep the received next hop), and so is a neighbor whose
     /// export chain denies everything, such as a route collector's.
     pub(crate) fn ebgp_ipv6_unicast_without_next_hop(&self) -> Vec<IpAddr> {
+        self.exporting_ebgp_neighbors(|tc| {
+            tc.remote_addr.is_ipv4()
+                && tc.local_ipv6_nexthop.is_none()
+                && tc
+                    .peer
+                    .effective_families()
+                    .contains(&(rustbgpd_wire::Afi::Ipv6, rustbgpd_wire::Safi::Unicast))
+        })
+    }
+
+    /// Static eBGP neighbors on IPv6 transport that negotiate `ipv4_unicast`.
+    /// Without Extended Next Hop such a session has no local IPv4 address,
+    /// so IPv4 routes that need one are refused. Route-server clients keep
+    /// the received next hop and are exempt, as is an export-nothing chain.
+    pub(crate) fn ebgp_ipv4_unicast_on_ipv6_transport(&self) -> Vec<IpAddr> {
+        self.exporting_ebgp_neighbors(|tc| {
+            tc.remote_addr.is_ipv6()
+                && tc
+                    .peer
+                    .effective_families()
+                    .contains(&(rustbgpd_wire::Afi::Ipv4, rustbgpd_wire::Safi::Unicast))
+        })
+    }
+
+    /// Addresses of static eBGP neighbors, other than route-server clients
+    /// and those whose export chain denies everything, that match `filter`.
+    fn exporting_ebgp_neighbors(
+        &self,
+        filter: impl Fn(&rustbgpd_transport::TransportConfig) -> bool,
+    ) -> Vec<IpAddr> {
         // A chain stops at the first Deny, so one TOML member that can only
         // deny makes the whole chain export nothing.
         let exports_nothing = |chain: &rustbgpd_policy::PolicyChain| {
@@ -2222,14 +2278,7 @@ impl Config {
             .filter(|neighbor| !neighbor.export_policy.as_ref().is_some_and(exports_nothing))
             .map(|neighbor| neighbor.transport_config)
             .filter(|tc| {
-                tc.remote_addr.is_ipv4()
-                    && tc.peer.local_asn != tc.peer.remote_asn
-                    && !tc.route_server_client
-                    && tc.local_ipv6_nexthop.is_none()
-                    && tc
-                        .peer
-                        .effective_families()
-                        .contains(&(rustbgpd_wire::Afi::Ipv6, rustbgpd_wire::Safi::Unicast))
+                tc.peer.local_asn != tc.peer.remote_asn && !tc.route_server_client && filter(tc)
             })
             .map(|tc| tc.remote_addr.ip())
             .collect()
