@@ -19,7 +19,13 @@ pub fn parse(input: &str) -> Result<Model, ImportError> {
     // `auth-password`; report the line number and message instead.
     let value: toml::Value = toml::from_str(input).map_err(|e| {
         let line = e.span().map_or(String::new(), |span| {
-            format!("line {}: ", input[..span.start].matches('\n').count() + 1)
+            format!(
+                "line {}: ",
+                input
+                    .get(..span.start)
+                    .map_or(0, |head| head.matches('\n').count())
+                    + 1
+            )
         });
         ImportError::Parse(format!("{line}{}", e.message()))
     })?;
