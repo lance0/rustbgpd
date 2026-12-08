@@ -1,10 +1,6 @@
 //! A small amount of churn after Prepare must not revisit the whole payload.
 use super::*;
-use crate::manager::distribution::CleanPolicyTransitionAdvance;
 use crate::manager::slice_timing::group_work;
-use crate::update::{
-    ExportPolicyCohortOutcome, ExportPolicyRestoreOutcome, PeerExportPolicyRestoreReceipt,
-};
 use commit_source_retirement::{RS_ASN, commit_fenced, drain_retirement};
 
 fn visits() -> usize {
@@ -183,9 +179,42 @@ fn sparse_churn_bounds_fenced_payload_work() {
     );
 }
 
-#[test]
-fn dirty_prefixes_swapping_visited_and_unvisited_slots_match_fenced_inventory() {
-    let (mut manager, peers, _feeds) = direct_clean_transition_manager(2, 130, None);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotSwapCase {
+    /// The original control-off scenario.
+    ControlOff,
+    /// RS-control members with a keyed posting; the sealed proof holds.
+    Equivalent,
+    /// The last written, recycled key gains an unequal OTC verdict; the
+    /// dirty repair must clear the proof while still matching a fresh walk.
+    OtcDivergence,
+}
+
+fn check_slot_swap(case: SlotSwapCase) {
+    let rs_control = (case != SlotSwapCase::ControlOff).then_some(RS_ASN);
+    let (mut manager, peers, _feeds) =
+        direct_clean_transition_fixture(&community_chain(0xFDE8_2101), 2, 130, None, rs_control);
+    if case != SlotSwapCase::ControlOff {
+        // RS:0:0 plus RS:1:65000: announce-to-none overridden for every
+        // member, so the exact recount visits rs_all and the member posting
+        // while the wire verdict stays announced.
+        let mut posted = make_route_with_lp(fixture_prefix(5), OVERLAP_SOURCE, 100);
+        AttrSet::edit(&mut posted.attributes, |attrs| {
+            attrs.push(PathAttribute::LargeCommunities(vec![
+                rustbgpd_wire::LargeCommunity {
+                    global_admin: RS_ASN,
+                    local_data1: 0,
+                    local_data2: 0,
+                },
+                rustbgpd_wire::LargeCommunity {
+                    global_admin: RS_ASN,
+                    local_data1: 1,
+                    local_data2: 65_000,
+                },
+            ]));
+        });
+        churn_fixture_source(&mut manager, vec![posted], vec![]);
+    }
     let policy = community_chain(0xFDE8_2102);
     let source = manager.grouped_member_of(peers[0]).unwrap();
     let (reply, mut response) = oneshot::channel();
@@ -229,15 +258,51 @@ fn dirty_prefixes_swapping_visited_and_unvisited_slots_match_fenced_inventory() 
     add(&mut manager, unvisited, 300);
     add(&mut manager, visited, 400);
     assert_eq!(ipv4_slot(&manager, dest, 0), unvisited);
-    let fenced = fenced_inventory(&mut manager, source, dest, &[]).unwrap();
+    if case == SlotSwapCase::OtcDivergence {
+        // `visited` is the last logged write and was slab-recycled above.
+        // Only the destination route gains OTC, so the two OTC backstops
+        // disagree for this one key.
+        manager.group_ribs.get_mut(&dest).unwrap().local_role =
+            Some(rustbgpd_wire::BgpRole::Customer);
+        let key = Prefix::V4(visited);
+        let mut row = manager.group_ribs[&dest]
+            .table
+            .get(&key, 0)
+            .unwrap()
+            .clone();
+        AttrSet::edit(&mut row.attributes, |attrs| {
+            attrs.push(PathAttribute::OnlyToCustomer(RS_ASN));
+        });
+        manager.group_ribs.get_mut(&dest).unwrap().table.insert(row);
+    }
+    let rs_asns: &[u32] = match case {
+        SlotSwapCase::ControlOff => &[],
+        _ => &[RS_ASN],
+    };
+    let fenced = fenced_inventory(&mut manager, source, dest, rs_asns).unwrap();
     let crate::manager::update_groups::PrestagedInventoryOutcome::Ready(prestaged, _) =
-        manager.take_prestaged_transition_inventory(source, dest, &[])
+        manager.take_prestaged_transition_inventory(source, dest, rs_asns)
     else {
-        panic!("clean pair");
+        panic!("{case:?}: clean pair");
     };
     let prestaged = prestaged.finish(&mut |_| {});
     assert_inventories_equal(&fenced, &prestaged);
     assert_eq!(prestaged.announce.len(), 130);
+    assert_eq!(
+        prestaged.rs_count_equivalent,
+        case == SlotSwapCase::Equivalent
+    );
+}
+
+#[test]
+fn dirty_prefixes_swapping_visited_and_unvisited_slots_match_fenced_inventory() {
+    for case in [
+        SlotSwapCase::ControlOff,
+        SlotSwapCase::Equivalent,
+        SlotSwapCase::OtcDivergence,
+    ] {
+        check_slot_swap(case);
+    }
 }
 
 #[tokio::test]
@@ -389,7 +454,7 @@ fn occupied_destination_prepare_walks_once_and_the_clean_restore_takes_it() {
             replacements: batch_replacements(movers, &new),
             reply,
         });
-        settle(&mut manager, movers).expect("clean restore commits");
+        super::posting_visits::settle(&mut manager, movers).expect("clean restore commits");
         let fenced_visits = shared_inventory_visits() - before;
         assert!(
             fenced_visits <= 1,
@@ -429,45 +494,4 @@ fn prepare_walk(manager: &mut RibManager, peer: PeerId, policy: &PolicyChain) {
         manager.advance_destination_prestage();
     }
     assert_eq!(response.try_recv().unwrap(), Ok(()));
-}
-
-/// Drive the parked transition to its commit, retire its inputs, and send the
-/// typed terminal reply. A handoff or a deferred member fails the cell.
-fn settle(manager: &mut RibManager, peers: &[PeerId]) -> Result<(), String> {
-    let mut done = loop {
-        let Some(pending) = manager.pending_clean_policy_transition.take() else {
-            return Err("command parked no clean transition".into());
-        };
-        match manager.advance_clean_policy_transition(pending) {
-            CleanPolicyTransitionAdvance::Continue(next) => {
-                manager.pending_clean_policy_transition = Some(next);
-            }
-            CleanPolicyTransitionAdvance::Committed(done) => break done,
-            CleanPolicyTransitionAdvance::Fallback(mut failed, cause) => {
-                let cleanup = failed.discard_uncommitted_transition(manager);
-                return Err(format!("handed off ({cause:?}): {cleanup:?}"));
-            }
-        }
-    };
-    let elapsed = done.elapsed();
-    let deferred = std::mem::take(&mut done.deferred);
-    let restore = done.take_restore_commit(manager);
-    let reply = done.take_reply();
-    manager.with_replacement_readiness_age(elapsed, |manager| done.retire_inputs(manager));
-    if !deferred.is_empty() {
-        return Err(format!("deferred members {deferred:?}"));
-    }
-    match (restore, reply) {
-        (Some((sender, result)), None) => {
-            let restored = matches!(&result, Ok(ExportPolicyRestoreOutcome::Committed(receipts)) if receipts.len() == peers.len() && receipts.iter().all(|receipt| matches!(receipt, PeerExportPolicyRestoreReceipt::Restored { .. })));
-            let _ = sender.send(result);
-            restored
-                .then_some(())
-                .ok_or_else(|| "restore outcome is not fully restored".to_owned())
-        }
-        (None, Some(sender)) => sender
-            .send(Ok(ExportPolicyCohortOutcome::Committed))
-            .map_err(|_| "forward reply dropped".to_owned()),
-        _ => Err("transition terminal shape mismatch".into()),
-    }
 }

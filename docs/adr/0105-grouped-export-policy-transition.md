@@ -716,6 +716,15 @@ cohorts and tagged exception-lane entries still refuse, as before. The batch
 command remains one turn; its work is O(table + rules × RS ASNs + named
 pairs) plus the member install's announce-to-none visits above.
 
+**Amended:** 2026-12-07 — a clean single-best mover can keep its signed
+IPv4 and IPv6 count corrections. The inventory must prove equal key sets,
+the same winning peer per key, equal source control projections for the
+cohort's RS ASNs, and equal post-policy OTC verdicts. This includes rows
+that need no wire update. Restore proves its own reverse inventory.
+A qualified authoritative move uses the same rule. An unproved move or
+ordinary join still recounts the postings. Both paths maintain the
+destination index and send the original policy delta.
+
 **Amended:** 2026-12-04 — once the inventory is sealed, unrelated unicast
 UPDATEs no longer wait for the whole transition. The seam after each poll
 that continues, in the rule-variants, probe, validate and commit phases,

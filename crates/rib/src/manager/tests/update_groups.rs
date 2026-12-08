@@ -6436,6 +6436,56 @@ fn direct_clean_transition_fixture(
     Vec<PeerId>,
     Vec<mpsc::Receiver<OutboundRouteUpdate>>,
 ) {
+    direct_clean_transition_fixture_with_families(
+        old_policy,
+        member_count,
+        route_count,
+        readiness_rx,
+        rs_control_asn,
+        &[(Afi::Ipv4, Safi::Unicast)],
+    )
+}
+
+type FleetWithViews = (
+    RibManager,
+    Vec<PeerId>,
+    Vec<mpsc::Receiver<OutboundRouteUpdate>>,
+    Vec<BTreeSet<Prefix>>,
+);
+
+fn absorb(receiver: &mut mpsc::Receiver<OutboundRouteUpdate>, view: &mut BTreeSet<Prefix>) {
+    while let Ok(update) = receiver.try_recv().map(delivered) {
+        for (prefix, _) in update.unicast_withdrawals() {
+            view.remove(prefix);
+        }
+        for (index, route) in update.announce.iter().enumerate() {
+            if update.announces(index) {
+                view.insert(route.prefix);
+            }
+        }
+    }
+}
+
+fn wire_view(receiver: &mut mpsc::Receiver<OutboundRouteUpdate>) -> BTreeSet<Prefix> {
+    let mut view = BTreeSet::new();
+    absorb(receiver, &mut view);
+    view
+}
+
+/// [`direct_clean_transition_fixture`] with the members' negotiated unicast
+/// families chosen by the caller.
+fn direct_clean_transition_fixture_with_families(
+    old_policy: &PolicyChain,
+    member_count: usize,
+    route_count: usize,
+    readiness_rx: Option<mpsc::Receiver<crate::update::RibReadinessQuery>>,
+    rs_control_asn: Option<u32>,
+    sendable_families: &[(Afi, Safi)],
+) -> (
+    RibManager,
+    Vec<PeerId>,
+    Vec<mpsc::Receiver<OutboundRouteUpdate>>,
+) {
     let (ingress_tx, rx) = mpsc::channel(1);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
     // Zero flush budget parks the commit poll after every stride, making the
@@ -6480,7 +6530,7 @@ fn direct_clean_transition_fixture(
             peer_router_id: Ipv4Addr::UNSPECIFIED,
             outbound_tx,
             export_policy: Some(old_policy.clone()),
-            sendable_families: ipv4_sendable(),
+            sendable_families: sendable_families.to_vec(),
             is_ebgp: false,
             route_reflector_client: true,
             orr_vantage: None,
@@ -6492,7 +6542,7 @@ fn direct_clean_transition_fixture(
             negotiated_llgr_families: vec![],
         });
         let eor = outbound_rx.try_recv().map(delivered).unwrap();
-        assert_eq!(eor.end_of_rib, ipv4_sendable());
+        assert_eq!(eor.end_of_rib, sendable_families);
         receivers.push(outbound_rx);
     }
     let source = Ipv4Addr::new(192, 0, 2, 42);
@@ -21934,6 +21984,7 @@ mod distinct_reload_controls;
 mod distinct_reload_scope_receipt;
 mod distinct_reload_work;
 mod optional_eviction_writer;
+mod posting_visits;
 mod prestaged_control_index;
 mod reload_joiner;
 mod retained_probe_work;

@@ -313,3 +313,110 @@ fn prestaged_control_index_stays_exact_under_membership_churn() {
     assert!(!announced.contains(&Prefix::V4(fixture_prefix(1))));
     assert!(!announced.contains(&Prefix::V4(fixture_prefix(2))));
 }
+
+fn tagged(route: Route, community: u32) -> Route {
+    let mut route = route;
+    AttrSet::edit(&mut route.attributes, |attrs| {
+        attrs.push(PathAttribute::Communities(vec![community]));
+    });
+    route
+}
+
+/// Rows 2 and 4 come from the first mover. Row 4 also suppresses AS 65000:
+/// split horizon already excludes it for its source, but its same-ASN peers
+/// need a negative correction. Row 1 is suppressed for everyone.
+fn same_asn_fleet() -> FleetWithViews {
+    let (mut manager, peers, mut receivers) =
+        direct_clean_transition_fixture(&one_prefix_chain(0xFDE8_2101), 3, 0, None, Some(RS_ASN));
+    let source = Ipv4Addr::new(192, 0, 2, 42);
+    churn_fixture_source(
+        &mut manager,
+        vec![
+            make_route_with_lp(fixture_prefix(0), source, 100),
+            tagged(make_route_with_lp(fixture_prefix(1), source, 100), 65_000),
+            tagged(
+                make_route_with_lp(fixture_prefix(3), source, 100),
+                (RS_ASN << 16) | 0xFDE8,
+            ),
+        ],
+        vec![],
+    );
+    let IpAddr::V4(own_source) = peers[0].addr() else {
+        unreachable!("IPv4 fixture")
+    };
+    manager.handle_update(super::super::lifecycle::test_routes_received(
+        peers[0],
+        vec![
+            make_route_with_lp(fixture_prefix(2), own_source, 100),
+            tagged(
+                make_route_with_lp(fixture_prefix(4), own_source, 100),
+                65_000,
+            ),
+        ],
+    ));
+    while manager.process_next_route_chunk() {}
+    let initial = receivers.iter_mut().map(wire_view).collect();
+    (manager, peers, receivers, initial)
+}
+
+/// The finalized clean inventory proves equal key sets, winners, source
+/// control and OTC verdicts for the pair, so it opts the members into the
+/// count carry; the commit then sends each member exactly its own rows and
+/// advertises the authoritative count. The peers share AS 65000 and differ
+/// only by `PeerId` and own source, so an ASN-keyed carry would be wrong.
+#[test]
+fn same_asn_peers_carry_independent_counts_and_exclude_own_rows() {
+    use crate::manager::update_groups::PrestagedInventoryOutcome;
+
+    let next = one_prefix_chain(0xFDE8_2102);
+    let (mut manager, peers, _receivers, _initial) = same_asn_fleet();
+    let source = manager.grouped_member_of(peers[0]).unwrap();
+    let (_, destination) = complete_prestage(&mut manager, peers[0], &next);
+    let PrestagedInventoryOutcome::Ready(builder, _) =
+        manager.take_prestaged_transition_inventory(source, destination, &[RS_ASN])
+    else {
+        panic!("the clean pair is equivalent");
+    };
+    assert!(
+        builder.finish(&mut |_| {}).rs_count_equivalent,
+        "the finalized clean proof must cover equal counts"
+    );
+
+    let (mut manager, peers, mut receivers, initial) = same_asn_fleet();
+    let (_, destination) = complete_prestage(&mut manager, peers[0], &next);
+    commit_fenced(&mut manager, &peers, &next);
+    let group = &manager.group_ribs[&destination];
+    let expected = [
+        vec![fixture_prefix(0), fixture_prefix(3)],
+        vec![fixture_prefix(0), fixture_prefix(2), fixture_prefix(3)],
+        vec![fixture_prefix(0), fixture_prefix(2), fixture_prefix(3)],
+    ];
+    for (index, peer) in peers.iter().enumerate() {
+        assert_eq!(
+            group.rs_count_adjust_for_test(*peer),
+            [if index == 0 { -1 } else { -2 }, 0],
+            "a same-ASN sibling must not inherit the source's correction"
+        );
+        assert_eq!(
+            group.family_counts_for(*peer),
+            vec![((Afi::Ipv4, Safi::Unicast), expected[index].len() as u64)],
+            "member {index} count"
+        );
+        assert_eq!(
+            manager.grouped_advertised_unicast_lens(*peer),
+            Some([expected[index].len(), 0]),
+            "member {index} advertised lens"
+        );
+        let mut view = initial[index].clone();
+        absorb(&mut receivers[index], &mut view);
+        assert_eq!(
+            view,
+            expected[index]
+                .iter()
+                .copied()
+                .map(Prefix::V4)
+                .collect::<BTreeSet<_>>(),
+            "member {index} final view"
+        );
+    }
+}
