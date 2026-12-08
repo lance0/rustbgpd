@@ -323,6 +323,26 @@ fn parse_component(s: &str) -> Result<FlowSpecComponent, String> {
     }
 }
 
+/// Parse every `--action`. The daemon takes one rate, packet rate, DSCP
+/// marking and sample/terminal action per rule; only redirects may repeat.
+fn parse_actions(actions: &[String]) -> Result<Vec<FlowSpecAction>, String> {
+    let mut seen = HashSet::new();
+    let mut parsed = Vec::with_capacity(actions.len());
+    for text in actions {
+        let action = parse_action(text)?;
+        if let Some(inner) = &action.action
+            && !matches!(inner, crate::proto::flow_spec_action::Action::Redirect(_))
+            && !seen.insert(std::mem::discriminant(inner))
+        {
+            return Err(format!(
+                "--action {text}: a rule takes one action of this type; only redirect may repeat"
+            ));
+        }
+        parsed.push(action);
+    }
+    Ok(parsed)
+}
+
 /// Parse an action like "drop", "rate=1000", "rate-pps=500", "redirect=65001:100",
 /// "mark-dscp=46".
 fn parse_action(s: &str) -> Result<FlowSpecAction, String> {
@@ -413,11 +433,7 @@ pub async fn add(
         .map(|s| parse_component(s))
         .collect::<Result<_, _>>()
         .map_err(CliError::Argument)?;
-    let parsed_actions: Vec<FlowSpecAction> = actions
-        .iter()
-        .map(|s| parse_action(s))
-        .collect::<Result<_, _>>()
-        .map_err(CliError::Argument)?;
+    let parsed_actions = parse_actions(actions).map_err(CliError::Argument)?;
 
     let mut client =
         InjectionServiceClient::with_interceptor(connection.channel(), connection.interceptor());
@@ -506,7 +522,34 @@ pub async fn delete(
 
 #[cfg(test)]
 mod tests {
-    use super::{format_action, parse_action};
+    use super::{format_action, parse_action, parse_actions};
+
+    #[test]
+    fn parse_actions_refuses_a_repeated_single_valued_type() {
+        let actions = |list: &[&str]| -> Vec<String> { list.iter().map(|s| (*s).into()).collect() };
+        for list in [
+            &["drop", "rate=1000"][..],
+            &["rate-pps=1", "rate-pps=2"],
+            &["mark-dscp=10", "mark-dscp=46"],
+            &["sample", "terminal"],
+        ] {
+            let error = parse_actions(&actions(list)).unwrap_err();
+            assert!(
+                error.contains("only redirect may repeat"),
+                "{list:?}: {error}"
+            );
+        }
+        let parsed = parse_actions(&actions(&[
+            "rate=1000",
+            "rate-pps=10",
+            "mark-dscp=46",
+            "sample",
+            "redirect=65001:100",
+            "redirect=65001:200",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.len(), 6);
+    }
 
     #[test]
     fn parse_action_rejects_out_of_range_dscp() {

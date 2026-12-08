@@ -4199,8 +4199,8 @@ message AddPathRequest {
   // Any other address is used as given; an IPv6 prefix requires an IPv6
   // next hop, and multicast or broadcast addresses are rejected.
   string next_hop = 3;
-  // AS 0 is rejected with INVALID_ARGUMENT (RFC 7607). The route's path
-  // attributes must fit in one 65535-octet UPDATE.
+  // AS 0 is rejected with INVALID_ARGUMENT (RFC 7607). The route's complete
+  // UPDATE, sized with 4-octet AS numbers, must fit in 65535 octets.
   repeated uint32 as_path = 4;
   // ORIGIN path attribute: 0 = IGP, 1 = EGP, 2 = INCOMPLETE.
   // Any other value is rejected with INVALID_ARGUMENT.
@@ -4564,7 +4564,9 @@ message AddFlowSpecRequest {
   // types, and a rule encoding to more than 4095 NLRI bytes, return
   // INVALID_ARGUMENT, as does a value wider than its component's field.
   repeated FlowSpecComponent components = 2;
-  // Each action type except redirect at most once; a repeated type returns
+  // traffic_rate, traffic_rate_packets, traffic_action and traffic_marking
+  // at most once each; redirect and redirect_ip may repeat with distinct
+  // values. A second single-valued action or an identical action returns
   // INVALID_ARGUMENT.
   repeated FlowSpecAction actions = 3;
   repeated uint32 communities = 4;

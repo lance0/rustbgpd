@@ -116,10 +116,15 @@ async fn duplicated_flowspec_action_types_are_refused() {
             terminal,
         })
     };
-    let redirect_ip = |address: &str| {
+    let redirect_ip = |address: &str, copy| {
         Action::RedirectIp(proto::FlowSpecRedirectIp {
             address: address.into(),
-            copy: false,
+            copy,
+        })
+    };
+    let redirect = |route_target: &str| {
+        Action::Redirect(proto::FlowSpecRedirect {
+            route_target: route_target.into(),
         })
     };
     for actions in [
@@ -127,7 +132,20 @@ async fn duplicated_flowspec_action_types_are_refused() {
         vec![rate_packets(100.0), rate(5.0), rate_packets(100.0)],
         vec![marking(10), marking(46)],
         vec![traffic_action(true), traffic_action(false)],
-        vec![redirect_ip("192.0.2.10"), redirect_ip("2001:db8::10")],
+        // Redirects may repeat, but not as the identical action.
+        vec![
+            redirect_ip("192.0.2.10", false),
+            redirect_ip("192.0.2.10", false),
+        ],
+        vec![
+            redirect_ip("2001:db8::10", true),
+            redirect_ip("2001:db8::10", true),
+        ],
+        vec![
+            redirect("65000:1"),
+            redirect("65000:2"),
+            redirect("65000:1"),
+        ],
     ] {
         let request = flowspec_request(actions);
         reject_add_modes(&service, &request).await;
@@ -146,7 +164,9 @@ fn one_flowspec_action_of_each_type_is_accepted() {
             terminal: false,
         }),
         Action::TrafficMarking(proto::FlowSpecTrafficMarking { dscp: 46 }),
-        // VRF redirect targets form a set, like route targets.
+        // Several distinct redirects of either kind are allowed:
+        // draft-ietf-idr-flowspec-redirect-ip §2.2 load-shares across
+        // target-IP actions and picks the highest-valued VRF redirect.
         Action::Redirect(proto::FlowSpecRedirect {
             route_target: "65000:1".into(),
         }),
@@ -155,6 +175,23 @@ fn one_flowspec_action_of_each_type_is_accepted() {
         }),
         Action::RedirectIp(proto::FlowSpecRedirectIp {
             address: "192.0.2.10".into(),
+            copy: false,
+        }),
+        Action::RedirectIp(proto::FlowSpecRedirectIp {
+            address: "192.0.2.11".into(),
+            copy: false,
+        }),
+        // The copy bit makes this a different action.
+        Action::RedirectIp(proto::FlowSpecRedirectIp {
+            address: "192.0.2.10".into(),
+            copy: true,
+        }),
+        Action::RedirectIp(proto::FlowSpecRedirectIp {
+            address: "2001:db8::10".into(),
+            copy: false,
+        }),
+        Action::RedirectIp(proto::FlowSpecRedirectIp {
+            address: "2001:db8::11".into(),
             copy: false,
         }),
     ]))
@@ -166,7 +203,39 @@ fn one_flowspec_action_of_each_type_is_accepted() {
     else {
         panic!("no action communities");
     };
-    assert_eq!(ecs.len(), 7);
+    assert_eq!(ecs.len(), 9);
+    let Some(PathAttribute::Ipv6ExtendedCommunities(ipv6_ecs)) = route
+        .attributes
+        .iter()
+        .find(|attr| matches!(attr, PathAttribute::Ipv6ExtendedCommunities(_)))
+    else {
+        panic!("no IPv6 target-IP communities");
+    };
+    assert_eq!(ipv6_ecs.len(), 2);
+}
+
+fn raw_rate(subtype: u8, rate: f32) -> u64 {
+    let mut bytes = [0x80, subtype, 0, 0, 0, 0, 0, 0];
+    bytes[4..].copy_from_slice(&rate.to_be_bytes());
+    u64::from_be_bytes(bytes)
+}
+
+#[tokio::test]
+async fn raw_negative_or_nan_rate_communities_are_refused() {
+    let service = make_service();
+    for subtype in [0x06, 0x0c] {
+        for value in [-1.0, f32::NAN, f32::NEG_INFINITY] {
+            let mut request = flowspec_request(vec![]);
+            request.extended_communities = vec![raw_rate(subtype, value)];
+            reject_add_modes(&service, &request).await;
+        }
+        for value in [0.0, -0.0, 250.0, f32::INFINITY] {
+            let mut request = flowspec_request(vec![]);
+            request.extended_communities = vec![raw_rate(subtype, value)];
+            build_injected_flowspec(request)
+                .unwrap_or_else(|error| panic!("raw {subtype:#x} rate {value}: {error}"));
+        }
+    }
 }
 
 #[tokio::test]
@@ -209,8 +278,9 @@ async fn add_path_refuses_as_zero_anywhere_in_as_path() {
 async fn add_path_refuses_attribute_lists_no_update_can_carry() {
     let service = make_service();
     // 23 octets of header and length fields, ORIGIN 4, empty AS_PATH 3,
-    // NEXT_HOP 7, and a 4-octet extended-length attribute header.
-    let room = usize::from(rustbgpd_wire::EXTENDED_MAX_MESSAGE_LEN) - 23 - 4 - 3 - 7 - 4;
+    // NEXT_HOP 7, a 4-octet extended-length attribute header, and the
+    // 4-octet NLRI for 10.0.0.0/24.
+    let room = usize::from(rustbgpd_wire::EXTENDED_MAX_MESSAGE_LEN) - 23 - 4 - 3 - 7 - 4 - 4;
     let fits = |entry: usize| room / entry;
     let cases = [
         proto::AddPathRequest {
@@ -310,4 +380,46 @@ async fn flowspec_numeric_components_are_bounded_to_their_field_width() {
         build_injected_flowspec(component_request(afi, kind, accepted))
             .unwrap_or_else(|error| panic!("type {kind} {accepted:?}: {error}"));
     }
+}
+
+/// The complete UPDATE, NLRI included, is measured to the octet. For a
+/// unicast route: 23 octets of header and length fields, ORIGIN 4, empty
+/// `AS_PATH` 3, `NEXT_HOP` 7, a 4-octet community attribute header, 4 octets per
+/// community, and the NLRI: 2 octets for a /8, 3 for a /16.
+#[tokio::test]
+async fn add_path_update_size_boundary_is_exact() {
+    let service = make_service();
+    let request = |prefix_length| proto::AddPathRequest {
+        prefix_length,
+        communities: (0..16_373).map(|i| (65000 << 16) | i).collect(),
+        ..path_request()
+    };
+    // 41 + 65_492 + 2 = 65_535 octets.
+    build_injected_route(request(8)).unwrap();
+    // 41 + 65_492 + 3 = 65_536 octets.
+    let error = build_injected_route(request(16)).unwrap_err();
+    assert!(error.message().contains("65536-octet UPDATE"), "{error}");
+    rejected_before_rib(service.add_path(Request::new(request(16)))).await;
+}
+
+/// The same for a `FlowSpec` rule in `MP_REACH_NLRI`: 23 octets of header and
+/// length fields, ORIGIN 4, empty `AS_PATH` 3, a community attribute of
+/// 4 + 4n octets, and `MP_REACH_NLRI` with a 3-octet header, AFI, SAFI,
+/// next-hop length and reserved octet (5), a 1-octet rule length and the
+/// destination-prefix component (4 octets for a /16, 5 for a /24).
+#[tokio::test]
+async fn add_flow_spec_update_size_boundary_is_exact() {
+    let service = make_service();
+    let request = |prefix: &str| {
+        let mut request = flowspec_request(vec![]);
+        request.components[0].prefix = prefix.into();
+        request.communities = (0..16_372).map(|i| (65000 << 16) | i).collect();
+        request
+    };
+    // 30 + 65_492 + 13 = 65_535 octets.
+    build_injected_flowspec(request("192.0.0.0/16")).unwrap();
+    // 30 + 65_492 + 14 = 65_536 octets.
+    let error = build_injected_flowspec(request("192.0.2.0/24")).unwrap_err();
+    assert!(error.message().contains("65536-octet UPDATE"), "{error}");
+    reject_add_modes(&service, &request("192.0.2.0/24")).await;
 }

@@ -1045,7 +1045,24 @@ fn build_injected_route(req: proto::AddPathRequest) -> Result<Route, Status> {
         }
         attributes.push(PathAttribute::LargeCommunities(lcs));
     }
-    validate_attributes_encoded_len(&attributes)?;
+    if let (Prefix::V4(v4), IpAddr::V4(_)) = (prefix, next_hop_ip) {
+        let nlri = rustbgpd_wire::Ipv4NlriEntry {
+            path_id: req.path_id,
+            prefix: v4,
+        };
+        validate_update_encoded_len(&attributes, &[nlri], None, req.path_id != 0)?;
+    } else {
+        let afi = match prefix {
+            Prefix::V4(_) => Afi::Ipv4,
+            Prefix::V6(_) => Afi::Ipv6,
+        };
+        let mut reach = empty_mp_reach(afi, rustbgpd_wire::Safi::Unicast, next_hop_ip);
+        reach.announced = vec![rustbgpd_wire::NlriEntry {
+            path_id: req.path_id,
+            prefix,
+        }];
+        validate_update_encoded_len(&attributes, &[], Some(reach), req.path_id != 0)?;
+    }
 
     Ok(Route {
         prefix,
@@ -1100,6 +1117,9 @@ fn build_injected_flowspec(req: proto::AddFlowSpecRequest) -> Result<FlowSpecRou
             Ok(Ipv6ExtendedCommunity::new(octets))
         })
         .collect::<Result<Vec<_>, Status>>()?;
+    for &ec in &ecs {
+        reject_raw_negative_rate(ec)?;
+    }
     let has_typed_redirect = req.actions.iter().any(|action| {
         matches!(
             action.action,
@@ -1121,25 +1141,7 @@ fn build_injected_flowspec(req: proto::AddFlowSpecRequest) -> Result<FlowSpecRou
         ));
     }
     reject_repeated_flowspec_actions(&req.actions)?;
-    for action in &req.actions {
-        if let Some(proto::flow_spec_action::Action::RedirectIp(target)) = &action.action {
-            match parse_redirect_ip(&target.address)? {
-                IpAddr::V4(addr) => ecs.push(ExtendedCommunity::from_flowspec_action(
-                    &rustbgpd_wire::FlowSpecAction::RedirectToIp {
-                        addr,
-                        copy: target.copy,
-                    },
-                )),
-                IpAddr::V6(addr) => ipv6_ecs.push(
-                    Ipv6ExtendedCommunity::from_flowspec_redirect_to_ip(addr, target.copy),
-                ),
-            }
-            continue;
-        }
-        if let Some(ec) = flowspec_action_to_ec(action)? {
-            ecs.push(ec);
-        }
-    }
+    push_typed_flowspec_actions(&req.actions, &mut ecs, &mut ipv6_ecs)?;
     if rd.is_some() {
         merge_flowspec_scope_targets(&mut ecs, &req.route_targets)?;
     }
@@ -1152,7 +1154,27 @@ fn build_injected_flowspec(req: proto::AddFlowSpecRequest) -> Result<FlowSpecRou
     if !req.communities.is_empty() {
         attributes.push(PathAttribute::Communities(req.communities));
     }
-    validate_attributes_encoded_len(&attributes)?;
+    let reach = if let Some(rd) = rd {
+        let mut reach = empty_mp_reach(
+            afi,
+            rustbgpd_wire::Safi::FlowSpecVpn,
+            Ipv4Addr::UNSPECIFIED.into(),
+        );
+        reach.vpn_flowspec_announced = vec![rustbgpd_wire::VpnFlowSpecRule {
+            rd,
+            rule: rule.clone(),
+        }];
+        reach
+    } else {
+        let mut reach = empty_mp_reach(
+            afi,
+            rustbgpd_wire::Safi::FlowSpec,
+            Ipv4Addr::UNSPECIFIED.into(),
+        );
+        reach.flowspec_announced = vec![rule.clone()];
+        reach
+    };
+    validate_update_encoded_len(&attributes, &[], Some(reach), false)?;
 
     Ok(FlowSpecRoute {
         rule,
@@ -1961,7 +1983,9 @@ impl proto::injection_service_server::InjectionService for InjectionService {
                 )));
             }
         };
-        validate_attributes_encoded_len(&attributes)?;
+        let mut reach = empty_mp_reach(Afi::L2Vpn, rustbgpd_wire::Safi::Evpn, next_hop);
+        reach.evpn_announced = vec![evpn_route.clone()];
+        validate_update_encoded_len(&attributes, &[], Some(reach), false)?;
 
         let router_id = match next_hop {
             IpAddr::V4(v4) => v4,
@@ -2227,27 +2251,57 @@ fn validate_flowspec_rule_encoded_len(
     Ok(())
 }
 
-/// Refuse attributes that no UPDATE can carry, even one sized for RFC 8654
-/// Extended Messages: export would refuse the route for every peer while the
-/// RIB still lists it. Smaller peer limits stay a per-peer export disposition.
-fn validate_attributes_encoded_len(attributes: &[PathAttribute]) -> Result<(), Status> {
-    let update = rustbgpd_wire::UpdateMessage::try_build(
+/// Refuse a route whose complete UPDATE, its own NLRI included, exceeds the
+/// RFC 8654 Extended Message limit: export would refuse it for every peer
+/// while the RIB still lists it. The size uses 4-octet AS numbers and the
+/// route's own next hop, the conservative case for current peers. What
+/// export adds per peer (a prepended AS, `LOCAL_PREF`, a rewritten next hop,
+/// policy) and smaller peer limits stay per-peer export dispositions.
+fn validate_update_encoded_len(
+    attributes: &[PathAttribute],
+    body_nlri: &[rustbgpd_wire::Ipv4NlriEntry],
+    mp_reach: Option<rustbgpd_wire::MpReachNlri>,
+    add_path: bool,
+) -> Result<(), Status> {
+    let reach = mp_reach.map(|reach| PathAttribute::MpReachNlri(Box::new(reach)));
+    let update = rustbgpd_wire::UpdateMessage::try_build_from_attribute_iter(
+        body_nlri,
         &[],
-        &[],
-        attributes,
+        attributes.iter().chain(reach.as_ref()),
         true,
-        false,
+        add_path,
         rustbgpd_wire::Ipv4UnicastMode::Body,
     )
     .map_err(|e| Status::invalid_argument(format!("invalid path attributes: {e}")))?;
     let len = update.encoded_len();
     if len > usize::from(rustbgpd_wire::EXTENDED_MAX_MESSAGE_LEN) {
         return Err(Status::invalid_argument(format!(
-            "path attributes need a {len}-octet UPDATE; one UPDATE carries at most {} octets",
+            "route needs a {len}-octet UPDATE; one UPDATE carries at most {} octets",
             rustbgpd_wire::EXTENDED_MAX_MESSAGE_LEN
         )));
     }
     Ok(())
+}
+
+fn empty_mp_reach(
+    afi: Afi,
+    safi: rustbgpd_wire::Safi,
+    next_hop: IpAddr,
+) -> rustbgpd_wire::MpReachNlri {
+    rustbgpd_wire::MpReachNlri {
+        afi,
+        safi,
+        next_hop,
+        link_local_next_hop: None,
+        announced: vec![],
+        flowspec_announced: vec![],
+        evpn_announced: vec![],
+        bgpls_announced: vec![],
+        labeled_announced: vec![],
+        vpn_announced: vec![],
+        rtc_announced: vec![],
+        vpn_flowspec_announced: vec![],
+    }
 }
 
 /// Parse a prefix string (e.g., "10.0.0.0/24") into a `FlowSpecPrefix`.
@@ -2443,7 +2497,7 @@ fn flowspec_action_to_ec(
     let wire_action = match inner {
         proto::flow_spec_action::Action::TrafficRate(r) => FlowSpecAction::TrafficRateBytes {
             asn: 0,
-            rate: parse_flowspec_rate(r.rate, "traffic_rate")?,
+            rate: parse_flowspec_rate(r.rate, "traffic_rate.rate")?,
         },
         proto::flow_spec_action::Action::TrafficAction(a) => FlowSpecAction::TrafficAction {
             sample: a.sample,
@@ -2466,7 +2520,7 @@ fn flowspec_action_to_ec(
         proto::flow_spec_action::Action::TrafficRatePackets(r) => {
             FlowSpecAction::TrafficRatePackets {
                 asn: 0,
-                rate: parse_flowspec_rate(r.rate, "traffic_rate_packets")?,
+                rate: parse_flowspec_rate(r.rate, "traffic_rate_packets.rate")?,
             }
         }
         proto::flow_spec_action::Action::Redirect(r) => return parse_redirect(&r.route_target),
@@ -2482,17 +2536,80 @@ fn flowspec_action_to_ec(
 /// RFC 8955 §7.1/§7.2: a rate MUST NOT be encoded negative, and the encoder
 /// turns a negative or NaN rate into 0, which discards all matching traffic.
 /// Zero stays an explicit discard; positive infinity encodes as given.
-fn parse_flowspec_rate(rate: f32, field: &str) -> Result<f32, Status> {
+fn parse_flowspec_rate(rate: f32, label: &str) -> Result<f32, Status> {
     if rate.is_nan() || rate < 0.0 {
         return Err(Status::invalid_argument(format!(
-            "{field}.rate must be 0 (discard) or positive, got {rate}"
+            "{label} must be 0 (discard) or positive, got {rate}"
         )));
     }
     Ok(rate)
 }
 
+/// A raw traffic-rate community is held to the typed rule: the receiver
+/// treats a negative or NaN rate as discard-all.
+fn reject_raw_negative_rate(ec: ExtendedCommunity) -> Result<(), Status> {
+    let bytes = ec.as_u64().to_be_bytes();
+    let label = match bytes[..2] {
+        [0x80, 0x06] => "raw traffic-rate-bytes community rate",
+        [0x80, 0x0c] => "raw traffic-rate-packets community rate",
+        _ => return Ok(()),
+    };
+    parse_flowspec_rate(
+        f32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        label,
+    )
+    .map(drop)
+}
+
+/// Append the typed actions' communities. Repeated redirects are
+/// meaningful, but an identical typed action twice is a client error.
+fn push_typed_flowspec_actions(
+    actions: &[proto::FlowSpecAction],
+    ecs: &mut Vec<ExtendedCommunity>,
+    ipv6_ecs: &mut Vec<Ipv6ExtendedCommunity>,
+) -> Result<(), Status> {
+    let mut typed_ecs = std::collections::HashSet::new();
+    let mut typed_ipv6_ecs = std::collections::HashSet::new();
+    for action in actions {
+        let fresh = if let Some(proto::flow_spec_action::Action::RedirectIp(target)) =
+            &action.action
+        {
+            match parse_redirect_ip(&target.address)? {
+                IpAddr::V4(addr) => {
+                    let ec = ExtendedCommunity::from_flowspec_action(
+                        &rustbgpd_wire::FlowSpecAction::RedirectToIp {
+                            addr,
+                            copy: target.copy,
+                        },
+                    );
+                    ecs.push(ec);
+                    typed_ecs.insert(ec)
+                }
+                IpAddr::V6(addr) => {
+                    let ec = Ipv6ExtendedCommunity::from_flowspec_redirect_to_ip(addr, target.copy);
+                    ipv6_ecs.push(ec);
+                    typed_ipv6_ecs.insert(ec)
+                }
+            }
+        } else if let Some(ec) = flowspec_action_to_ec(action)? {
+            ecs.push(ec);
+            typed_ecs.insert(ec)
+        } else {
+            true
+        };
+        if !fresh {
+            return Err(Status::invalid_argument(
+                "actions: the same action appears more than once",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// RFC 8955 §7.7: two actions of one type interfere, and a receiver picks
-/// one of them. VRF redirect is exempt: its route targets form a set.
+/// one of them. Redirects are exempt: draft-ietf-idr-flowspec-redirect-ip
+/// §2.2 load-shares across several target-IP actions and picks the
+/// highest-valued of several VRF redirects.
 fn reject_repeated_flowspec_actions(actions: &[proto::FlowSpecAction]) -> Result<(), Status> {
     let mut seen = 0_u8;
     for inner in actions.iter().filter_map(|action| action.action.as_ref()) {
@@ -2507,7 +2624,8 @@ fn reject_repeated_flowspec_actions(actions: &[proto::FlowSpecAction]) -> Result
     Ok(())
 }
 
-/// A distinct bit and the field name for each single-valued typed action.
+/// A distinct bit and the field name for each single-valued typed action;
+/// redirects take bit 0 and may repeat.
 const fn flowspec_action_kind(action: &proto::flow_spec_action::Action) -> (u8, &'static str) {
     use proto::flow_spec_action::Action;
     match action {
@@ -2516,7 +2634,7 @@ const fn flowspec_action_kind(action: &proto::flow_spec_action::Action) -> (u8, 
         Action::TrafficMarking(_) => (1 << 2, "traffic_marking"),
         Action::Redirect(_) => (0, "redirect"),
         Action::TrafficRatePackets(_) => (1 << 4, "traffic_rate_packets"),
-        Action::RedirectIp(_) => (1 << 5, "redirect_ip"),
+        Action::RedirectIp(_) => (0, "redirect_ip"),
     }
 }
 
