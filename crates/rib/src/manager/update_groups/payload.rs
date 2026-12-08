@@ -514,14 +514,6 @@ pub(in crate::manager) struct CleanPolicyTransitionInventory {
     /// The subset of each aggregate sourced by one peer. Split-horizon
     /// excludes these verdicts from that peer's counter replay.
     pub(in crate::manager) permit_by_source: HashMap<PeerId, HashMap<Option<String>, u64>>,
-    /// True only when this inventory's walk proved the RS-control count
-    /// correction is identical in the source and destination tables for the
-    /// cohort's RS ASNs: equal unicast key sets, the same winning `PeerId`
-    /// per key, equal pre-policy control projection over those ASNs, and
-    /// equal post-policy OTC egress verdicts on every row, unchanged
-    /// included. False means a mover must recount; it never degrades the
-    /// transition, and an empty ASN set never proves.
-    pub(in crate::manager) rs_count_equivalent: bool,
 }
 
 impl CleanPolicyTransitionInventory {
@@ -590,20 +582,9 @@ pub(in crate::manager) struct CleanPolicyTransitionInventoryBuilder {
     pub(super) classes: Box<super::RuleClasses>,
     pub(super) permit_totals: HashMap<Option<String>, u64>,
     pub(super) permit_by_source: HashMap<PeerId, HashMap<Option<String>, u64>>,
-    /// Starts false and is only cleared by the walk; see
-    /// [`CleanPolicyTransitionInventory::rs_count_equivalent`].
-    pub(super) rs_count_equivalent: bool,
 }
 
 impl CleanPolicyTransitionInventoryBuilder {
-    /// Opt the production fenced walk into the RS-control count proof. Only
-    /// the clean pair/key enumeration may call this, after the pair and the
-    /// complete key snapshot qualified; a default or manufactured builder
-    /// stays false, and the walk can only turn the bit off.
-    pub(in crate::manager) fn opt_in_rs_count_proof(&mut self, rs_asns: &[u32], key_count: usize) {
-        self.rs_count_equivalent = !rs_asns.is_empty() && key_count > 0;
-    }
-
     pub(in crate::manager) fn retire_with(&mut self, checkpoint: &mut impl FnMut(bool)) {
         checkpoint(true);
         crate::manager::retire_vec(&mut self.announce, &mut || checkpoint(false));
@@ -648,7 +629,6 @@ impl CleanPolicyTransitionInventoryBuilder {
             variants: Box::default(),
             permit_totals: self.permit_totals,
             permit_by_source: self.permit_by_source,
-            rs_count_equivalent: self.rs_count_equivalent,
         }
     }
 }
@@ -1164,14 +1144,6 @@ pub(in crate::manager) struct BatchedTransitionInventory {
     /// the ADR-0126 lane substitution toward each winner's source
     /// (announce) and the displaced/retired own-sourced slot (withdraw).
     pub(in crate::manager) supplements: AddrMap<PeerId, BatchedMemberSupplement>,
-    /// True only when this walk proved the RS-control count correction is
-    /// identical in both group tables for the cohort's RS ASNs: equal
-    /// unicast key sets, the same winning `PeerId` per key, equal
-    /// pre-policy control projection, equal post-policy OTC verdicts on
-    /// every row, and a single-best shape. False means a mover must
-    /// recount; it never degrades the transition, and an empty ASN set
-    /// never proves.
-    pub(in crate::manager) rs_count_equivalent: bool,
     pub(super) counters: BatchedTransitionCounters,
 }
 

@@ -1,6 +1,6 @@
 use super::super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use super::{
-    BatchedMemberSupplement, BatchedTransitionCounters, BatchedTransitionInventory, BgpRole,
+    BatchedMemberSupplement, BatchedTransitionCounters, BatchedTransitionInventory,
     CleanPolicyTransitionInventory, CleanPolicyTransitionInventoryBuilder, FastMap, GroupKey,
     GroupMembership, GroupRibOut, LargeCommunity, NextHopAction, PolicyAction, PolicyChain,
     PolicyTransitionGroupStart, Prefix, RibManager, Route, RuleClasses, UpdateGroupClassification,
@@ -51,22 +51,6 @@ fn degraded_cause(term: &str) -> PacedFallbackCause {
     }
 }
 
-/// Whether the RFC 9234 post-policy backstop blocks the source and
-/// destination rows alike. Only a role that can block makes the per-route
-/// attribute scan meaningful; otherwise both verdicts are false.
-fn otc_verdicts_equal(
-    old: &Route,
-    old_role: Option<BgpRole>,
-    new: &Route,
-    new_role: Option<BgpRole>,
-) -> bool {
-    use crate::manager::distribution::{otc_egress_blocked, otc_role_blocks};
-    if !otc_role_blocks(old_role) && !otc_role_blocks(new_role) {
-        return true;
-    }
-    otc_egress_blocked(old, old_role) == otc_egress_blocked(new, new_role)
-}
-
 /// The per-key checks every clean-transition inventory walk applies to one
 /// staged destination entry: the source group stages the same key (`Err`
 /// "source table drift") from the same source peer (`Err` "source flip").
@@ -75,15 +59,14 @@ fn otc_verdicts_equal(
 /// never changes the source route, so every member keeps its verdict and the
 /// shared delta needs only a per-member filter. A changed entry tagged on
 /// EITHER side of policy for one of `rs_asns` is interned as a rule (see
-/// [`RibManager::extend_clean_policy_transition_inventory`]). The second
-/// return value is this row's contribution to the RS-control count proof.
+/// [`RibManager::extend_clean_policy_transition_inventory`]).
 fn inventory_entry(
     old: &GroupRibOut,
     new: &GroupRibOut,
     route: &Route,
     rs_asns: &[u32],
     classes: &mut RuleClasses,
-) -> Result<(InventoryEntry, bool), &'static str> {
+) -> Result<InventoryEntry, &'static str> {
     use crate::manager::distribution::rs_control::{
         rs_control_projection, rs_control_route_tagged,
     };
@@ -104,15 +87,10 @@ fn inventory_entry(
             return Err(RS_CONTROL_CHANGED);
         }
     }
-    // The winner, key and pre-policy projection are equal here (the checks
-    // above returned `Err` otherwise); the count proof additionally needs
-    // the post-policy OTC backstop to decide the same on both rows.
-    let rs_count_equivalent =
-        !rs_asns.is_empty() && otc_verdicts_equal(prior, old.local_role, route, new.local_role);
     let next_hop = new.nh_override(key);
     if routes_equal(prior, route) {
         if old.nh_override(key) == next_hop {
-            return Ok((InventoryEntry::Unchanged, rs_count_equivalent));
+            return Ok(InventoryEntry::Unchanged);
         }
         // Action-only diffs require receiver preparation equivalence; keep
         // these on the authoritative path until shared qualification covers it.
@@ -131,10 +109,7 @@ fn inventory_entry(
             .saturating_add(crate::manager::POLICY_TRANSITION_ROUTE_SLICE);
         classes.rule_for(tagged, (communities, large), rs_asns, rows)
     });
-    Ok((
-        InventoryEntry::Changed { next_hop, rule },
-        rs_count_equivalent,
-    ))
+    Ok(InventoryEntry::Changed { next_hop, rule })
 }
 
 /// An absent first-write handle means the key was inserted after tracking began.
@@ -180,9 +155,6 @@ pub(in crate::manager) struct PrestagedTransitionInventory {
     /// The keys of `failed` whose term is [`RS_CONTROL_CHANGED`], so the
     /// fenced re-check finds the preferred cause without a scan.
     rs_control_failed: ShardedMap<(Prefix, u32), ()>,
-    /// Untouched rows so far proved the RS-control count correction equal;
-    /// keys the walk skips as dirty are proved at the fenced re-check.
-    rs_count_equivalent: bool,
 }
 
 impl PrestagedTransitionInventory {
@@ -321,7 +293,6 @@ impl OptionalInventoryRetirement {
             probe,
             failed,
             rs_control_failed,
-            rs_count_equivalent: _,
         } = inventory;
         if !retire_inventory_vec(announce, budget)
             || !retire_inventory_vec(next_hop_override, budget)
@@ -546,13 +517,6 @@ impl RibManager {
             return Err(PacedFallbackCause::InventoryRejected);
         };
         self.replacement_checkpoint(true);
-        // The count proof only covers a single-best pair with one key per
-        // destination row. The production caller opted in after the pair and
-        // key snapshot qualified; every chunk can only turn the bit off.
-        inventory.rs_count_equivalent &= !rs_asns.is_empty()
-            && !old.per_client_best
-            && !new.per_client_best
-            && old.table.len() == new.table.len();
         // Fold permit counts per chunk keyed by borrowed labels, then merge
         // into the owned builder maps once: the per-route path used to clone
         // the `Option<String>` label twice per route, which dominated this
@@ -572,18 +536,13 @@ impl RibManager {
                 inventory_degraded(source, destination, Some(key), "destination table drift");
                 return Err(PacedFallbackCause::InventoryRejected);
             };
-            let (entry, equivalent) =
-                match inventory_entry(old, new, route, rs_asns, &mut inventory.classes) {
-                    Ok(result) => result,
-                    Err(term) => {
-                        inventory_degraded(source, destination, Some(key), term);
-                        return Err(degraded_cause(term));
-                    }
-                };
-            inventory.rs_count_equivalent &= equivalent;
-            match entry {
-                InventoryEntry::Unchanged => {}
-                InventoryEntry::Changed { next_hop, rule } => {
+            match inventory_entry(old, new, route, rs_asns, &mut inventory.classes) {
+                Err(term) => {
+                    inventory_degraded(source, destination, Some(key), term);
+                    return Err(degraded_cause(term));
+                }
+                Ok(InventoryEntry::Unchanged) => {}
+                Ok(InventoryEntry::Changed { next_hop, rule }) => {
                     if inventory.announce.capacity() == 0 {
                         self.replacement_checkpoint(true);
                         inventory.announce.reserve_exact(new.table.len());
@@ -666,9 +625,6 @@ impl RibManager {
         let mut rs_asns = self.peer_rs_control.values().copied().collect::<Vec<_>>();
         rs_asns.sort_unstable();
         rs_asns.dedup();
-        // Empty coverage never proves; `clean_inventory_pair` already fixed
-        // the single-best shape and equal table sizes.
-        let rs_count_equivalent = !rs_asns.is_empty();
         for gid in [source, destination] {
             if let Some(group) = self.group_ribs.get_mut(&gid) {
                 group.inventory_log = Some(ShardedMap::default());
@@ -703,7 +659,6 @@ impl RibManager {
             probe: None,
             failed: ShardedMap::default(),
             rs_control_failed: ShardedMap::default(),
-            rs_count_equivalent,
         });
     }
 
@@ -778,42 +733,30 @@ impl RibManager {
             if changed.is_some_and(|writes| writes.contains_key(&key)) {
                 continue;
             }
-            let entry = match inventory_entry(
-                old,
-                new,
-                route,
-                &prestaged.rs_asns,
-                &mut prestaged.classes,
-            ) {
-                Ok((entry, equivalent)) => {
-                    prestaged.rs_count_equivalent &= equivalent;
-                    Some(entry)
+            match inventory_entry(old, new, route, &prestaged.rs_asns, &mut prestaged.classes) {
+                Err(term) => prestaged.fail(key, term),
+                Ok(InventoryEntry::Unchanged) => {}
+                Ok(InventoryEntry::Changed { next_hop, rule }) => {
+                    if prestaged.announce.capacity() == 0 {
+                        // Reserve the retained proof's bounded dirty suffix
+                        // while unfenced, before reconciliation can append it.
+                        let capacity = new
+                            .table
+                            .len()
+                            .saturating_add(crate::manager::POLICY_TRANSITION_ROUTE_SLICE);
+                        self.replacement_checkpoint(true);
+                        prestaged.announce.reserve_exact(capacity);
+                        self.replacement_checkpoint(true);
+                        prestaged.next_hop_override.reserve_exact(capacity);
+                        self.replacement_checkpoint(true);
+                        prestaged.rules.reserve_exact(capacity);
+                        self.replacement_checkpoint(true);
+                    }
+                    prestaged.blocks[slot / 64].emitted |= 1 << (slot % 64);
+                    prestaged.announce.push(route.clone());
+                    prestaged.next_hop_override.push(next_hop);
+                    prestaged.rules.push(rule);
                 }
-                Err(term) => {
-                    prestaged.fail(key, term);
-                    None
-                }
-            };
-            if let Some(InventoryEntry::Changed { next_hop, rule }) = entry {
-                if prestaged.announce.capacity() == 0 {
-                    // Reserve the retained proof's bounded dirty suffix
-                    // while unfenced, before reconciliation can append it.
-                    let capacity = new
-                        .table
-                        .len()
-                        .saturating_add(crate::manager::POLICY_TRANSITION_ROUTE_SLICE);
-                    self.replacement_checkpoint(true);
-                    prestaged.announce.reserve_exact(capacity);
-                    self.replacement_checkpoint(true);
-                    prestaged.next_hop_override.reserve_exact(capacity);
-                    self.replacement_checkpoint(true);
-                    prestaged.rules.reserve_exact(capacity);
-                    self.replacement_checkpoint(true);
-                }
-                prestaged.blocks[slot / 64].emitted |= 1 << (slot % 64);
-                prestaged.announce.push(route.clone());
-                prestaged.next_hop_override.push(next_hop);
-                prestaged.rules.push(rule);
             }
         }
         prestaged.cursor = end;
@@ -919,8 +862,6 @@ impl RibManager {
 
     /// Reconcile only touched rows. The three vectors retain their common
     /// physical row order and backing storage through final payload sealing.
-    /// Returns the dirty present rows' contribution to the RS-control count
-    /// proof; removed keys are covered by the rechecked equal key sets.
     fn reconcile_prestaged_transition_rows(
         &self,
         prestaged: &mut PrestagedTransitionInventory,
@@ -928,10 +869,9 @@ impl RibManager {
         destination_writes: &InventoryLog,
         old: &GroupRibOut,
         new: &GroupRibOut,
-    ) -> bool {
+    ) {
         let checkpoint = || self.replacement_checkpoint(false);
         let started = std::time::Instant::now();
-        let mut rs_count_equivalent = true;
         let prior_count = prestaged.announce.len();
         if let Some(mut probe) = prestaged.probe.take_if(|probe| {
             probe.cursor != prior_count || probe.encoded_lengths.len() != prior_count
@@ -956,29 +896,17 @@ impl RibManager {
             let position = slot.and_then(|slot| prestaged.original_position(slot, key));
             prestaged.clear_failure(key);
             if let Some(route) = new.table.get(&key.0, key.1) {
-                let entry = match inventory_entry(
-                    old,
-                    new,
-                    route,
-                    &prestaged.rs_asns,
-                    &mut prestaged.classes,
-                ) {
-                    Ok((entry, equivalent)) => {
-                        rs_count_equivalent &= equivalent;
-                        Some(entry)
+                match inventory_entry(old, new, route, &prestaged.rs_asns, &mut prestaged.classes) {
+                    Err(term) => prestaged.fail(key, term),
+                    Ok(InventoryEntry::Unchanged) => {}
+                    Ok(InventoryEntry::Changed { next_hop, rule }) => {
+                        if let Some(index) = position {
+                            replacements.insert(index, (route, next_hop, rule));
+                        } else {
+                            additions.push((route, next_hop, rule));
+                        }
+                        continue;
                     }
-                    Err(term) => {
-                        prestaged.fail(key, term);
-                        None
-                    }
-                };
-                if let Some(InventoryEntry::Changed { next_hop, rule }) = entry {
-                    if let Some(index) = position {
-                        replacements.insert(index, (route, next_hop, rule));
-                    } else {
-                        additions.push((route, next_hop, rule));
-                    }
-                    continue;
                 }
             }
             if let Some(index) = position {
@@ -1024,7 +952,6 @@ impl RibManager {
             elapsed_us = started.elapsed().as_micros(),
             "clean policy transition prestaged payload reconciled"
         );
-        rs_count_equivalent
     }
 
     fn recheck_prestaged_transition_inventory(
@@ -1046,13 +973,7 @@ impl RibManager {
         let checkpoint = || {
             self.replacement_checkpoint_at("shared_inventory", false);
         };
-        let dirty_equivalent = self.reconcile_prestaged_transition_rows(
-            prestaged,
-            dirty,
-            destination_writes,
-            old,
-            new,
-        );
+        self.reconcile_prestaged_transition_rows(prestaged, dirty, destination_writes, old, new);
         // Rules are relative to the walk's ASN superset, which covers the
         // cohort's own ASNs: every verdict the cohort needs reads them.
         let mut inventory = CleanPolicyTransitionInventoryBuilder {
@@ -1060,9 +981,6 @@ impl RibManager {
             next_hop_override: std::mem::take(&mut prestaged.next_hop_override),
             rules: std::mem::take(&mut prestaged.rules),
             classes: std::mem::take(&mut prestaged.classes),
-            rs_count_equivalent: prestaged.rs_count_equivalent
-                && dirty_equivalent
-                && !new.table.is_empty(),
             ..CleanPolicyTransitionInventoryBuilder::default()
         };
         // Prefer the dedicated cause: any changed source control set blocks
@@ -1664,7 +1582,6 @@ impl RibManager {
         destination: usize,
         page_source_retirement: bool,
         source_batch: Option<u64>,
-        carried: Option<[i64; 2]>,
     ) {
         #[cfg(test)]
         crate::manager::slice_timing::record_work("shared_transition_member_commits", 1);
@@ -1689,7 +1606,7 @@ impl RibManager {
         self.update_groups
             .members
             .insert(peer, GroupMembership::Grouped(destination));
-        self.install_group_member_with_count(destination, peer, carried);
+        self.install_group_member(destination, peer);
         self.metrics.record_update_group_regroup();
     }
 
@@ -1783,19 +1700,6 @@ impl RibManager {
         let blocked = |route: &Route| {
             crate::manager::distribution::otc_egress_blocked(route, destination.local_role)
         };
-        // The count proof covers a single-best pair with one key per
-        // destination row. Any destination-only or source-only key, winner
-        // change, projection difference, or OTC divergence clears it; it
-        // never degrades the wire delta.
-        let mut rs_count_equivalent = !rs_asns.is_empty()
-            && !source.per_client_best
-            && !destination.per_client_best
-            && source.runner_up.is_empty()
-            && destination.runner_up.is_empty()
-            && source.rs_fallback.is_empty()
-            && destination.rs_fallback.is_empty()
-            && !destination.table.is_empty()
-            && source.table.len() == destination.table.len();
         checkpoint(true);
         let mut announce: Vec<Route> = Vec::with_capacity(destination.table.len());
         checkpoint(true);
@@ -1840,13 +1744,11 @@ impl RibManager {
             }
             // Member verdicts come from the SOURCE control, so they hold
             // across the move only when both groups project it the same.
-            let control_same = if rs_asns.is_empty() || prior.is_none() {
-                false
-            } else {
-                projection(source.source_control(key))
-                    == projection(destination.source_control(key))
-            };
-            if !rs_asns.is_empty() && prior.is_some() && !control_same {
+            if !rs_asns.is_empty()
+                && prior.is_some()
+                && projection(source.source_control(key))
+                    != projection(destination.source_control(key))
+            {
                 rejected = Some(PacedFallbackCause::RsControlChanged);
                 break 'destination;
             }
@@ -1861,19 +1763,6 @@ impl RibManager {
             {
                 rejected = Some(PacedFallbackCause::InventoryRejected);
                 break 'destination;
-            }
-            if rs_count_equivalent {
-                // A surviving refusal above already proved the projection
-                // equal when `prior` is present; `prior` absence clears it.
-                rs_count_equivalent = prior.is_some_and(|prior_route| {
-                    prior_route.peer == route.peer
-                        && otc_verdicts_equal(
-                            prior_route,
-                            source.local_role,
-                            route,
-                            destination.local_role,
-                        )
-                });
             }
             let changed = match prior {
                 None => true,
@@ -2058,7 +1947,6 @@ impl RibManager {
             variants: super::RuleVariants::default(),
             withdraw,
             supplements,
-            rs_count_equivalent,
             counters,
         })
     }
