@@ -447,7 +447,7 @@ async fn exercise_live_replay_admission(wait: ReplayAdmissionWait) {
                 drop(diagnostic.take());
             }
             commands
-                .try_send(PeerCommand::ListRejectedRoutes { reply })
+                .try_send(PeerCommand::QueryWarmCheckpointState { reply })
                 .unwrap();
             let later = replay_read_pair(&commands);
             tokio::pin!(later);

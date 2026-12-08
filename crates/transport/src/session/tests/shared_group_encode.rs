@@ -878,7 +878,7 @@ async fn shared_group_encoder_and_buffered_consumer_service_queued_reads() {
     }
 }
 
-fn shared_fairness_routes() -> Vec<Route> {
+pub(super) fn shared_fairness_routes() -> Vec<Route> {
     (0..=4 * super::shared_group::PROGRESSIVE_SLICE_ROUTES)
         .map(|index| {
             let index = u32::try_from(index).unwrap();
@@ -896,7 +896,7 @@ fn shared_fairness_routes() -> Vec<Route> {
         .collect()
 }
 
-fn shared_fairness_member() -> (
+pub(super) fn shared_fairness_member() -> (
     PeerSession,
     mpsc::Sender<PeerCommand>,
     mpsc::Receiver<Bytes>,
@@ -1145,7 +1145,7 @@ async fn shared_group_elected_encoder_prunes_canceled_queued_reads() {
         let (reply, response) = oneshot::channel();
         abandoned.push(response);
         commands
-            .try_send(PeerCommand::ListRejectedRoutes { reply })
+            .try_send(PeerCommand::QueryWarmCheckpointState { reply })
             .unwrap();
     }
     assert!(delivery.as_mut().poll(&mut cx).is_pending());
@@ -1160,7 +1160,7 @@ async fn shared_group_elected_encoder_prunes_canceled_queued_reads() {
         let (reply, response) = oneshot::channel();
         live.push(response);
         commands
-            .try_send(PeerCommand::ListRejectedRoutes { reply })
+            .try_send(PeerCommand::QueryWarmCheckpointState { reply })
             .unwrap();
     }
     while delivery.as_mut().poll(&mut cx).is_pending() {}

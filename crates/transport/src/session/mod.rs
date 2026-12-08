@@ -328,6 +328,15 @@ pub(crate) struct PeerSession {
     deferred_commands: VecDeque<PeerCommand>,
     /// Shared encodes this session abandoned for its commands, by reason.
     shared_encode_stops: shared_group::SharedEncodeStops,
+    /// Test-only pause before a bounded control attempt.
+    #[cfg(test)]
+    checkpoint_gate: Option<shared_group::ControlCheckpointGate>,
+    /// Test-only pause before the post-yield control attempt.
+    #[cfg(test)]
+    postcheck_gate: Option<shared_group::ControlCheckpointGate>,
+    /// Test-only pause after the bounded step, before another outbound step.
+    #[cfg(test)]
+    next_step_gate: Option<shared_group::ControlCheckpointGate>,
     rib_tx: mpsc::Sender<RibUpdate>,
     /// RIB-bound messages held in emission order while the RIB channel is
     /// full (ADR-0078). Non-empty means parked: later messages queue behind
@@ -2572,6 +2581,12 @@ impl PeerSession {
             commands,
             deferred_commands: VecDeque::new(),
             shared_encode_stops: shared_group::SharedEncodeStops::default(),
+            #[cfg(test)]
+            checkpoint_gate: None,
+            #[cfg(test)]
+            postcheck_gate: None,
+            #[cfg(test)]
+            next_step_gate: None,
             rib_tx,
             rib_backlog: VecDeque::new(),
             ingest_budget: Some(rustbgpd_rib::ingest_budget::IngestBudget::new()),
@@ -3389,7 +3404,17 @@ impl PeerSession {
                         self.flush_rib_backlog().await;
                         return Ok(());
                     };
-                    if self.handle_command(cmd).await == ControlFlow::Break(()) {
+                    // The control head answers a control or an abandoned read
+                    // here, or returns the command for its ordinary barrier
+                    // dispatch. A control turn then gives output one
+                    // already-ready step before the next live command: this is
+                    // a scheduler-progress rule, not a timeout guarantee, and
+                    // it can delay that next command by at most one bounded
+                    // slice (whose checkpoint yields once). Mutations, replays
+                    // and closes start no new output here.
+                    if self.handle_ready_command(cmd, receive_outbound).await
+                        == ControlFlow::Break(())
+                    {
                         self.join_closed_writer().await;
                         self.flush_rib_backlog().await;
                         return Ok(());
@@ -3424,10 +3449,7 @@ impl PeerSession {
                     }
                 } => {
                     self.advance_pending_outbound();
-                    // Yield after bounded work, not inside the select future:
-                    // ready commands must not repeatedly cancel the yield and
-                    // starve a pending envelope under continuous polling.
-                    tokio::task::yield_now().await;
+                    self.after_outbound_step().await;
                 },
 
                 () = poll_timer(outbound_admission_timer) => self.expire_outbound_admission(),
@@ -3576,10 +3598,104 @@ impl PeerSession {
                 Some(update) = outbound_rx.recv(),
                     if receive_outbound => {
                     self.handle_outbound_route_update(update).await;
-                    tokio::task::yield_now().await;
+                    self.after_outbound_step().await;
                 }
             }
         }
+    }
+}
+
+impl PeerSession {
+    /// One control-service opportunity at a completed bounded outbound step:
+    /// check before the yield, yield once, and check again only when the
+    /// first attempt found nothing. It stays local to this step, so no
+    /// carried state can buy a second turn. The yield is here, after bounded
+    /// work, not inside the select future: ready commands must not cancel it
+    /// and starve a pending envelope under continuous polling. One bounded
+    /// command answer may run inside owned output: that is scheduler service,
+    /// not a guarantee for the caller's command deadline.
+    async fn after_outbound_step(&mut self) {
+        // Tests pause after the bounded step and before the FIFO is
+        // consulted, so a ready command cannot be grabbed by the select.
+        #[cfg(test)]
+        if let Some(gate) = self.checkpoint_gate.take() {
+            let _ = gate.arrived.send(());
+            let _ = gate.resume.await;
+        }
+        let head = self.try_serve_control_head();
+        tokio::task::yield_now().await;
+        if head == shared_group::ControlHead::Empty {
+            // The precheck found nothing; the same opportunity gets one more
+            // bounded look after the yield, before another outbound step.
+            #[cfg(test)]
+            if let Some(gate) = self.postcheck_gate.take() {
+                let _ = gate.arrived.send(());
+                let _ = gate.resume.await;
+            }
+            let _ = self.try_serve_control_head();
+        }
+        // Tests pause here to prove the step's control answer landed before
+        // the loop chooses another outbound step.
+        #[cfg(test)]
+        if let Some(gate) = self.next_step_gate.take() {
+            let _ = gate.arrived.send(());
+            let _ = gate.resume.await;
+        }
+    }
+
+    /// One live command that won the select. The control head answers it, or
+    /// the remaining dispatcher handles it; a control turn then gives output
+    /// one already-ready step before the next live command (scheduler
+    /// progress, not a deadline guarantee). `Break` returns to the caller for
+    /// the session's existing shutdown cleanup.
+    async fn handle_ready_command(
+        &mut self,
+        cmd: PeerCommand,
+        receive_outbound: bool,
+    ) -> ControlFlow<()> {
+        match self.serve_control_head(cmd) {
+            None => {
+                if self.advance_ready_outbound_now(receive_outbound).await {
+                    self.after_outbound_step().await;
+                }
+                ControlFlow::Continue(())
+            }
+            Some(cmd) => self.handle_remaining_command(cmd).await,
+        }
+    }
+
+    /// Run one already-ready outbound step after an eligible control turn.
+    /// `receive_outbound` is the run loop's current guard: the control answers
+    /// this path runs for do not change the FSM, replay target or pending
+    /// envelope, so it is still current. Returns false, without waiting, when
+    /// no outbound source is ready, so the next live command is not delayed.
+    /// The pending step is probed first because it and the inbound channel are
+    /// mutually exclusive.
+    async fn advance_ready_outbound_now(&mut self, receive_outbound: bool) -> bool {
+        let pending_ready = {
+            let Self {
+                pending_outbound,
+                writer_bulk_tx,
+                ..
+            } = self;
+            match pending_outbound.as_ref() {
+                Some(pending) => tokio::select! {
+                    biased;
+                    () = pending.ready(writer_bulk_tx.as_ref()) => true,
+                    () = std::future::ready(()) => false,
+                },
+                None => false,
+            }
+        };
+        if pending_ready {
+            self.advance_pending_outbound();
+            return true;
+        }
+        if receive_outbound && let Ok(update) = self.outbound_rx.try_recv() {
+            self.handle_outbound_route_update(update).await;
+            return true;
+        }
+        false
     }
 }
 

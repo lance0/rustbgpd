@@ -1424,6 +1424,85 @@ impl PeerSession {
         let _ = reply.send(state);
     }
 
+    /// Answer one import-policy explanation from the cached snapshot. The
+    /// caller reply keeps its cancellation, generation and error semantics
+    /// regardless of whether the ordinary dispatcher or a bounded checkpoint
+    /// serves it.
+    pub(super) fn answer_explain_import_policy(
+        &mut self,
+        afi: Afi,
+        safi: Safi,
+        prefix: rustbgpd_wire::Prefix,
+        path_id: Option<u32>,
+        reply: tokio::sync::oneshot::Sender<
+            Result<
+                super::import_decision_cache::ImportExplainReply,
+                super::import_decision_cache::AllPathMatchLimitExceeded,
+            >,
+        >,
+    ) {
+        use super::import_decision_cache::{ImportDecisionKey, ResolvedMatch};
+        let generation = self.import_policy_generation;
+        let mut matches = match path_id {
+            Some(path_id) => {
+                let key = ImportDecisionKey {
+                    afi,
+                    safi,
+                    prefix,
+                    path_id,
+                };
+                vec![ResolvedMatch {
+                    path_id,
+                    result: self.import_decision_cache.lookup(&key, generation),
+                    statements: Vec::new(),
+                }]
+            }
+            None => match self
+                .import_decision_cache
+                .lookup_all_paths(afi, safi, &prefix, generation)
+            {
+                Ok(matches) => matches,
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                    return;
+                }
+            },
+        };
+        // Statement-level attribution, re-derived on demand from the
+        // cached pre-policy context against the session's import
+        // chain. Explain-only work on the command path — the inbound
+        // UPDATE hot path is untouched.
+        // Typed family from the explain key's AFI/SAFI — the
+        // same pair the cached decision was recorded under
+        // (LAN-295).
+        let family = rustbgpd_policy::RouteFamily::from_afi_safi(afi, safi);
+        for m in &mut matches {
+            m.statements = self.statement_trace_for(prefix, family, &m.result);
+        }
+        let _ = reply.send(Ok(super::import_decision_cache::ImportExplainReply {
+            current_generation: generation,
+            cache_enabled: self.import_explain_enabled,
+            cache_size: self.import_decision_cache.capacity(),
+            evictions_since_reset: self.import_decision_cache.evictions_since_reset(),
+            matches,
+        }));
+    }
+
+    /// LAN-472: read-only retention snapshot. Bounded by the configured cap,
+    /// so the clone stays diagnostic-sized; the inbound UPDATE hot path is
+    /// untouched.
+    pub(super) fn answer_list_rejected_routes(
+        &mut self,
+        reply: tokio::sync::oneshot::Sender<super::rejected_routes::RejectedRoutesReply>,
+    ) {
+        let _ = reply.send(super::rejected_routes::RejectedRoutesReply {
+            enabled: self.reject_retention_enabled,
+            capacity: self.rejected_routes.capacity(),
+            evictions_since_reset: self.rejected_routes.evictions_since_reset(),
+            entries: self.rejected_routes.snapshot(),
+        });
+    }
+
     pub(super) fn answer_import_policy_term_hits(
         &self,
         reply: tokio::sync::oneshot::Sender<Option<crate::handle::ImportPolicyTermHits>>,
@@ -1519,15 +1598,22 @@ impl PeerSession {
         }
     }
 
-    /// Map external commands to FSM events.
+    /// Map external commands to FSM events. One shared control head answers
+    /// an eligible command or an abandoned read first; everything else goes to
+    /// the remaining dispatcher.
+    pub(super) async fn handle_command(&mut self, cmd: PeerCommand) -> ControlFlow<()> {
+        let Some(cmd) = self.serve_control_head(cmd) else {
+            return ControlFlow::Continue(());
+        };
+        self.handle_remaining_command(cmd).await
+    }
+
+    /// Dispatch a command the control head returned unconsumed.
     #[expect(
         clippy::too_many_lines,
         reason = "command dispatch centralizes all external peer-session control paths"
     )]
-    pub(super) async fn handle_command(&mut self, cmd: PeerCommand) -> ControlFlow<()> {
-        if cmd.is_canceled_read() {
-            return ControlFlow::Continue(());
-        }
+    pub(super) async fn handle_remaining_command(&mut self, cmd: PeerCommand) -> ControlFlow<()> {
         if !self.rib_backlog.is_empty() {
             let refused = || {
                 PeerCommandError::CommandFailed(
@@ -1837,63 +1923,11 @@ impl PeerSession {
                 path_id,
                 reply,
             } => {
-                use super::import_decision_cache::{ImportDecisionKey, ResolvedMatch};
-                let generation = self.import_policy_generation;
-                let mut matches = match path_id {
-                    Some(path_id) => {
-                        let key = ImportDecisionKey {
-                            afi,
-                            safi,
-                            prefix,
-                            path_id,
-                        };
-                        vec![ResolvedMatch {
-                            path_id,
-                            result: self.import_decision_cache.lookup(&key, generation),
-                            statements: Vec::new(),
-                        }]
-                    }
-                    None => match self
-                        .import_decision_cache
-                        .lookup_all_paths(afi, safi, &prefix, generation)
-                    {
-                        Ok(matches) => matches,
-                        Err(error) => {
-                            let _ = reply.send(Err(error));
-                            return ControlFlow::Continue(());
-                        }
-                    },
-                };
-                // Statement-level attribution, re-derived on demand from the
-                // cached pre-policy context against the session's import
-                // chain. Explain-only work on the command path — the inbound
-                // UPDATE hot path is untouched.
-                // Typed family from the explain key's AFI/SAFI — the
-                // same pair the cached decision was recorded under
-                // (LAN-295).
-                let family = rustbgpd_policy::RouteFamily::from_afi_safi(afi, safi);
-                for m in &mut matches {
-                    m.statements = self.statement_trace_for(prefix, family, &m.result);
-                }
-                let _ = reply.send(Ok(super::import_decision_cache::ImportExplainReply {
-                    current_generation: generation,
-                    cache_enabled: self.import_explain_enabled,
-                    cache_size: self.import_decision_cache.capacity(),
-                    evictions_since_reset: self.import_decision_cache.evictions_since_reset(),
-                    matches,
-                }));
+                self.answer_explain_import_policy(afi, safi, prefix, path_id, reply);
                 ControlFlow::Continue(())
             }
             PeerCommand::ListRejectedRoutes { reply } => {
-                // LAN-472: read-only retention snapshot. Bounded by the
-                // configured cap, so the clone stays diagnostic-sized;
-                // the inbound UPDATE hot path is untouched.
-                let _ = reply.send(super::rejected_routes::RejectedRoutesReply {
-                    enabled: self.reject_retention_enabled,
-                    capacity: self.rejected_routes.capacity(),
-                    evictions_since_reset: self.rejected_routes.evictions_since_reset(),
-                    entries: self.rejected_routes.snapshot(),
-                });
+                self.answer_list_rejected_routes(reply);
                 ControlFlow::Continue(())
             }
             PeerCommand::QueryImportPolicyTermHits { reply } => {
