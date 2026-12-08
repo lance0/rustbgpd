@@ -1,5 +1,5 @@
 ### Fixed
 
-- Sessions check for queued control commands between batches of outbound
-  updates. Import-policy explanations and rejected-route queries no longer
-  have to wait for an entire shared export encode before they can be answered.
+- Sessions serve queued operator reads and route refresh requests between
+  outbound slices. Import-policy explanations and rejected-route listings
+  no longer wait for an entire shared export encode to finish.
