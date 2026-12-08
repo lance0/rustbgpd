@@ -77,3 +77,15 @@ Router-id tiebreaker is deferred to post-v1.
 - `Route` gains a `peer: IpAddr` field to support the peer address
   tiebreaker. This field also simplifies gRPC response construction
   (previously required passing the peer address separately).
+
+## Update (2026-12-07)
+
+The GoBGP comparison above is wrong. GoBGP does not compare MED
+unconditionally by default. It compares MED only when `always-compare-med`
+is set, when both paths come from the same neighboring AS, or when both
+AS_PATHs are empty. Unconditional comparison in rustbgpd matches GoBGP only
+with `always-compare-med` enabled.
+
+The decision stands. rustbgpd still compares MED between any two candidate
+paths, regardless of neighboring AS, for the ordering stability described
+above. Only the parity claim is corrected.
