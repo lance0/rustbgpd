@@ -8,8 +8,9 @@
   could replace a `<redacted>` value from `GetEffectiveConfig` with a guess
   and learn from one call whether the guess matched. Weak session passwords
   could be confirmed this way; the comparison also drives restart flags and
-  plan tokens, so masking secrets for lower tiers was not an option. A
-  listener capped below `operator_only` now refuses these methods in the
-  handler as well. `GetEffectiveConfig` and `PreviewConfigRollback`
+  plan tokens, so masking secrets for lower tiers was not an option. The
+  authorization layer refuses every caller below `operator_only`; on a
+  read-only listener (`sensitive_read` or lower) the handler also refuses
+  these methods. `GetEffectiveConfig` and `PreviewConfigRollback`
   (`rbgp config diff --history N`) stay `sensitive_read`. See the
   [gRPC method inventory](../docs/reference/grpc-method-inventory.md).
