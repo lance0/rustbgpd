@@ -396,6 +396,13 @@ async fn add_path_update_size_boundary_is_exact() {
     };
     // 41 + 65_492 + 2 = 65_535 octets.
     build_injected_route(request(8)).unwrap();
+    // A local path ID is measured without Add-Path framing: a peer that did
+    // not negotiate Add-Path receives exactly these 65_535 octets.
+    build_injected_route(proto::AddPathRequest {
+        path_id: 7,
+        ..request(8)
+    })
+    .unwrap();
     // 41 + 65_492 + 3 = 65_536 octets.
     let error = build_injected_route(request(16)).unwrap_err();
     assert!(error.message().contains("65536-octet UPDATE"), "{error}");
@@ -422,4 +429,29 @@ async fn add_flow_spec_update_size_boundary_is_exact() {
     let error = build_injected_flowspec(request("192.0.2.0/24")).unwrap_err();
     assert!(error.message().contains("65536-octet UPDATE"), "{error}");
     reject_add_modes(&service, &request("192.0.2.0/24")).await;
+}
+
+/// An IPv6 route travels in `MP_REACH_NLRI`: 23 octets of header and length
+/// fields, ORIGIN 4, empty `AS_PATH` 3, a community attribute of 4 + 4n
+/// octets, and `MP_REACH_NLRI` with a 3-octet header, AFI, SAFI, next-hop
+/// length, a 16-octet next hop and the reserved octet (21), and the NLRI
+/// (5 octets for a /32, 6 for a /33). A local path ID adds no octets.
+#[tokio::test]
+async fn add_path_mp_reach_size_boundary_is_exact() {
+    let service = make_service();
+    let request = |prefix_length, path_id| proto::AddPathRequest {
+        prefix: "2001:db8::".into(),
+        prefix_length,
+        next_hop: "2001:db8::1".into(),
+        communities: (0..16_368).map(|i| (65000 << 16) | i).collect(),
+        path_id,
+        ..Default::default()
+    };
+    // 30 + 65_476 + 29 = 65_535 octets, with or without a path ID.
+    build_injected_route(request(32, 0)).unwrap();
+    build_injected_route(request(32, 7)).unwrap();
+    // One more prefix octet: 65_536 octets.
+    let error = build_injected_route(request(33, 7)).unwrap_err();
+    assert!(error.message().contains("65536-octet UPDATE"), "{error}");
+    rejected_before_rib(service.add_path(Request::new(request(33, 0)))).await;
 }

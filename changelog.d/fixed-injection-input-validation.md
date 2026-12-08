@@ -15,10 +15,10 @@
   `BatchListFlowSpecExportDispositions`. `AddPath` and `AddLeasedPath`
   refuse AS 0 in `as_path` (RFC 7607). Every add RPC, leased and guarded
   forms included, and `AddEvpnRoute` refuse a route whose complete UPDATE
-  exceeds 65535 octets, sized with 4-octet AS numbers; such routes were
-  previously stored but never advertised. What export adds per peer, such
-  as a prepended AS or LOCAL_PREF, is not counted and remains a per-peer
-  export disposition. `rbgp flowspec add` now refuses a repeated `--action`
+  exceeds 65535 octets, measured with 4-octet AS encoding and without
+  Add-Path; such routes were previously stored but never advertised. A
+  2-octet-AS or Add-Path peer, and what export adds per peer such as a
+  prepended AS or LOCAL_PREF, remain per-peer export results. `rbgp flowspec add` now refuses a repeated `--action`
   of the same type other than `redirect`.
   **Operator-visible:** a client that sent any of these inputs now gets an
   error instead of a stored rule or route. A rate of 0 remains an explicit

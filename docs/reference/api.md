@@ -3750,11 +3750,13 @@ extended-community, large-community or `as_path` lists return
 `INVALID_ARGUMENT` before mutation. The same bound applies to every add
 RPC: `AddPath`, `AddLeasedPath`, `AddFlowSpec`, `AddLeasedFlowSpec`,
 `AddGuardedFlowSpec` and `AddEvpnRoute`. The size is computed with 4-octet AS
-numbers and the route's own next hop, the conservative case for current
-peers. What export adds for a given peer (a prepended AS, LOCAL_PREF, a
-rewritten next hop, policy changes) is not counted: a route that outgrows a
-peer's limit there, or that fits only an Extended Message, is still accepted
-and is withheld from that peer as an export disposition.
+encoding, without an Add-Path path identifier, and with the route's own next
+hop. A larger encoding toward a given peer (`AS_PATH` plus `AS4_PATH` for a
+2-octet-AS peer, Add-Path path identifiers) and what export adds for that
+peer (a prepended AS, LOCAL_PREF, a rewritten next hop, policy changes) are
+not counted: a route that outgrows a peer's limit there, or that fits only an
+Extended Message, is still accepted and is withheld from that peer as an
+export disposition.
 
 The outcome compares the new route with the previous *local* route only, as
 for FlowSpec: replacing a local route that a received route out-selects still

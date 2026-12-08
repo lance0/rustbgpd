@@ -4200,7 +4200,9 @@ message AddPathRequest {
   // next hop, and multicast or broadcast addresses are rejected.
   string next_hop = 3;
   // AS 0 is rejected with INVALID_ARGUMENT (RFC 7607). The route's complete
-  // UPDATE, sized with 4-octet AS numbers, must fit in 65535 octets.
+  // UPDATE, measured with 4-octet AS encoding and without Add-Path, must fit
+  // in 65535 octets; a 2-octet-AS or Add-Path peer is a per-peer export
+  // result.
   repeated uint32 as_path = 4;
   // ORIGIN path attribute: 0 = IGP, 1 = EGP, 2 = INCOMPLETE.
   // Any other value is rejected with INVALID_ARGUMENT.

@@ -1050,7 +1050,7 @@ fn build_injected_route(req: proto::AddPathRequest) -> Result<Route, Status> {
             path_id: req.path_id,
             prefix: v4,
         };
-        validate_update_encoded_len(&attributes, &[nlri], None, req.path_id != 0)?;
+        validate_update_encoded_len(&attributes, &[nlri], None)?;
     } else {
         let afi = match prefix {
             Prefix::V4(_) => Afi::Ipv4,
@@ -1061,7 +1061,7 @@ fn build_injected_route(req: proto::AddPathRequest) -> Result<Route, Status> {
             path_id: req.path_id,
             prefix,
         }];
-        validate_update_encoded_len(&attributes, &[], Some(reach), req.path_id != 0)?;
+        validate_update_encoded_len(&attributes, &[], Some(reach))?;
     }
 
     Ok(Route {
@@ -1174,7 +1174,7 @@ fn build_injected_flowspec(req: proto::AddFlowSpecRequest) -> Result<FlowSpecRou
         reach.flowspec_announced = vec![rule.clone()];
         reach
     };
-    validate_update_encoded_len(&attributes, &[], Some(reach), false)?;
+    validate_update_encoded_len(&attributes, &[], Some(reach))?;
 
     Ok(FlowSpecRoute {
         rule,
@@ -1985,7 +1985,7 @@ impl proto::injection_service_server::InjectionService for InjectionService {
         };
         let mut reach = empty_mp_reach(Afi::L2Vpn, rustbgpd_wire::Safi::Evpn, next_hop);
         reach.evpn_announced = vec![evpn_route.clone()];
-        validate_update_encoded_len(&attributes, &[], Some(reach), false)?;
+        validate_update_encoded_len(&attributes, &[], Some(reach))?;
 
         let router_id = match next_hop {
             IpAddr::V4(v4) => v4,
@@ -2253,15 +2253,15 @@ fn validate_flowspec_rule_encoded_len(
 
 /// Refuse a route whose complete UPDATE, its own NLRI included, exceeds the
 /// RFC 8654 Extended Message limit: export would refuse it for every peer
-/// while the RIB still lists it. The size uses 4-octet AS numbers and the
-/// route's own next hop, the conservative case for current peers. What
-/// export adds per peer (a prepended AS, `LOCAL_PREF`, a rewritten next hop,
-/// policy) and smaller peer limits stay per-peer export dispositions.
+/// while the RIB still lists it. The size uses 4-octet AS encoding, no
+/// Add-Path path identifier and the route's own next hop. A 2-octet-AS peer
+/// (`AS_PATH` plus `AS4_PATH`), an Add-Path peer, what export adds per peer (a
+/// prepended AS, `LOCAL_PREF`, a rewritten next hop, policy) and smaller peer
+/// limits stay per-peer export results.
 fn validate_update_encoded_len(
     attributes: &[PathAttribute],
     body_nlri: &[rustbgpd_wire::Ipv4NlriEntry],
     mp_reach: Option<rustbgpd_wire::MpReachNlri>,
-    add_path: bool,
 ) -> Result<(), Status> {
     let reach = mp_reach.map(|reach| PathAttribute::MpReachNlri(Box::new(reach)));
     let update = rustbgpd_wire::UpdateMessage::try_build_from_attribute_iter(
@@ -2269,7 +2269,7 @@ fn validate_update_encoded_len(
         &[],
         attributes.iter().chain(reach.as_ref()),
         true,
-        add_path,
+        false,
         rustbgpd_wire::Ipv4UnicastMode::Body,
     )
     .map_err(|e| Status::invalid_argument(format!("invalid path attributes: {e}")))?;
