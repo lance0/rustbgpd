@@ -219,6 +219,26 @@ class ChangedRowCampaign(unittest.TestCase):
 
     # The accepted campaign and what it reports.
 
+    def test_standalone_toolchain_matches_cell_provenance(self):
+        metadata = "rustc 1.92.0 (fixture)\nhost: x86_64-unknown-linux-gnu\nrelease: 1.92.0"
+        for leg in range(1, 5):
+            self.edit_json(leg, "provenance.json", lambda p: p.update(toolchain=metadata))
+        # Standalone capture writes a memento; passing one in leaves no file.
+        memento = self.cell(2).parent / "toolchain.txt"
+        memento.write_text(metadata + "\n")
+        code, report = self.main()
+        self.assertEqual((code, report["status"]), (0, "REPORT_ONLY"), report)
+
+        memento.write_text(metadata.replace("1.92.0", "1.91.0") + "\n")
+        with self.assertRaisesRegex(ValueError, "toolchain.txt differs"):
+            checker.report(self.root)
+        memento.unlink()
+        outside = self.root.parent / "toolchain.txt"
+        outside.write_text(metadata + "\n")
+        memento.symlink_to(outside)
+        with self.assertRaisesRegex(ValueError, "toolchain.txt"):
+            checker.report(self.root)
+
     def test_good_campaign_reports_every_reload_separately(self):
         code, result = self.main()
         self.assertEqual((code, result["status"]), (0, "REPORT_ONLY"), result)

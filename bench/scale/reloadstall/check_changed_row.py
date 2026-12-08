@@ -80,9 +80,13 @@ def check_shared_json(cell):
             strict_json(line)
 
 
-def only_folders(path, names):
-    """Require exactly these real folders, with no files, symlinks or other entries."""
+def only_folders(path, names, *, optional_file=None):
+    """Require the named real folders; allow at most one named regular file."""
     entries = sorted(path.iterdir())
+    if optional_file is not None and optional_file in entries:
+        require(not optional_file.is_symlink() and optional_file.is_file(),
+                f"{optional_file.name} is not a regular file in {path.name}")
+        entries.remove(optional_file)
     require([entry.name for entry in entries] == list(names)
             and all(entry.is_dir() and not entry.is_symlink() for entry in entries),
             f"expected only the real folders {list(names)} in {path.name}, "
@@ -110,7 +114,8 @@ def one(rows, name):
 def load_identity(leg, arm):
     """Everything that must be equal on all four legs, except the arm."""
     require(not (leg / "INVALID").exists(), "leg marked INVALID")
-    only_folders(leg, ["rustbgpd"])
+    memento = leg / "toolchain.txt"
+    only_folders(leg, ["rustbgpd"], optional_file=memento)
     cell = leg / "rustbgpd"
     require((cell / "status").read_text().strip() == "pass", "unsuccessful matrix cell")
     with (cell / "quiet.tsv").open() as handle:
@@ -120,6 +125,10 @@ def load_identity(leg, arm):
     identity = strict_json(provenance.read_text())
     require(identity["git"].get("dirty") is False, "source tree wasn't recorded as clean")
     subprocess.run([sys.executable, str(pacing.MATRIX), str(provenance), "rustbgpd"], check=True)
+    # The matrix records the capture in both places only for a standalone leg.
+    if memento.exists():
+        require(memento.read_bytes() == (identity["toolchain"] + "\n").encode(),
+                "toolchain.txt differs from the cell provenance")
     inputs = identity["workload"]["inputs"]
     require(inputs.pop("RELOADSTALL_CHANGED_ROW") == arm, "wrong arm in provenance")
     require({k: v for k, v in inputs.items() if k not in FREE_INPUTS} == INPUTS, "wrong workload inputs")
