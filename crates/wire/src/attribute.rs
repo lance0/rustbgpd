@@ -3545,11 +3545,14 @@ fn encode_path_attributes_with_scratch<'a>(
                 // RFC 4271 §5: unrecognized *optional* transitive attributes
                 // must be propagated with the Partial bit set. Well-known
                 // transitive attributes (OPTIONAL=0) must NOT get PARTIAL.
+                // RFC 4271 §4.3: the low four flag bits MUST be zero when
+                // sent, so a received nonzero value is not propagated.
+                let received = raw.flags & 0xf0;
                 let optional_transitive = attr_flags::OPTIONAL | attr_flags::TRANSITIVE;
-                flags = if (raw.flags & optional_transitive) == optional_transitive {
-                    raw.flags | attr_flags::PARTIAL
+                flags = if (received & optional_transitive) == optional_transitive {
+                    received | attr_flags::PARTIAL
                 } else {
-                    raw.flags
+                    received
                 };
                 type_code = raw.type_code;
                 value_scratch.extend_from_slice(&raw.data);
@@ -7642,6 +7645,47 @@ mod tests {
             rejected.malformed[0].disposition,
             ErrorDisposition::TreatAsWithdraw
         );
+    }
+    /// RFC 4271 §4.3: the low four flag bits MUST be zero when sent. An
+    /// opaque attribute received with them set is propagated with them
+    /// cleared, keeping the class bits, Partial and the length form.
+    #[test]
+    fn opaque_attribute_reencode_clears_reserved_flag_bits() {
+        for (received, expected) in [
+            (
+                vec![0xcf, 200, 1, 0xaa],
+                vec![
+                    attr_flags::OPTIONAL | attr_flags::TRANSITIVE | attr_flags::PARTIAL,
+                    200,
+                    1,
+                    0xaa,
+                ],
+            ),
+            (vec![0xdf, 200, 0, 1, 0xaa], vec![0xf0, 200, 0, 1, 0xaa]),
+            // BGP-LS Attribute holding Node Flag Bits TLV 1024.
+            (
+                vec![0x8f, attr_type::BGP_LS, 5, 0x04, 0x00, 0x00, 0x01, 0x80],
+                vec![
+                    attr_flags::OPTIONAL,
+                    attr_type::BGP_LS,
+                    5,
+                    0x04,
+                    0x00,
+                    0x00,
+                    0x01,
+                    0x80,
+                ],
+            ),
+        ] {
+            let decoded = decode_path_attributes(&received, true, &[]).unwrap();
+            assert!(
+                matches!(decoded.as_slice(), [PathAttribute::Unknown(_)]),
+                "{received:02x?} stays opaque"
+            );
+            let mut reencoded = Vec::new();
+            encode_path_attributes(&decoded, &mut reencoded, true, false).unwrap();
+            assert_eq!(reencoded, expected, "{received:02x?}");
+        }
     }
     #[test]
     fn revised_malformed_med_is_treat_as_withdraw() {

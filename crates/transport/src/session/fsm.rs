@@ -1405,7 +1405,23 @@ impl PeerSession {
                         Vec::new()
                     };
                     self.negotiated = Some(negotiated);
-                    self.publish_export_profile();
+                    let export_profile = self.publish_export_profile();
+                    // Once per session, like the IPv6 family suppression
+                    // above: the RIB logs each refused route at DEBUG only,
+                    // and this refuses most of an IPv4 table.
+                    if export_profile.refuses_local_ipv4_next_hop()
+                        && sendable_families.contains(&(Afi::Ipv4, Safi::Unicast))
+                    {
+                        warn!(
+                            peer = %self.peer_label,
+                            family = "ipv4_unicast",
+                            reason = ExactExportReason::MissingIpv4NextHop.as_str(),
+                            "IPv4 unicast routes that need a local next hop are refused for this \
+                             session: IPv6 transport without Extended Next Hop has no local IPv4 \
+                             address; set the next hop with export policy set_next_hop, or \
+                             negotiate Extended Next Hop"
+                        );
+                    }
                     self.established_at = Some(tokio::time::Instant::now());
                     // Publish the empty/current capacity snapshot only after
                     // this actor owns a live Established session. Collision

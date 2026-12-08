@@ -490,7 +490,7 @@ Inject and withdraw routes via gRPC (`AddPath` / `DeletePath`). Build Adj-RIB-Ou
 - Outbound UPDATEs bypass the pure FSM — consistent with inbound pattern.
 - Injected routes stored under sentinel peer `0.0.0.0` in standard Adj-RIB-In, participating in normal best-path selection and distribution.
 - `UpdateMessage::build()` high-level constructor for outbound UPDATEs.
-- eBGP outbound: prepend local ASN to AS_PATH, set NEXT_HOP to session's local IPv4 socket address (reachable, not router-id), strip LOCAL_PREF.
+- eBGP outbound: prepend local ASN to AS_PATH, set NEXT_HOP to the session's local socket address (reachable, never the router ID), strip LOCAL_PREF. An IPv6 session without Extended Next Hop has no local IPv4 address, so an IPv4 route that needs one is refused unless export policy sets its next hop.
 - iBGP outbound: ensure LOCAL_PREF present (default 100), pass NEXT_HOP through.
 - TCP MD5 and GTSM require `socket2::Socket` for pre-connect `setsockopt` calls (ADR-0016). The `unsafe` this needs is isolated to the `socket_opts` module — one of the project's four scoped `unsafe` modules, and the only one in the transport path. `SECURITY.md` carries the full inventory.
 - Policy engine: first-match-wins evaluation with match conditions (prefix, community, AS_PATH regex) and route modifications (LOCAL_PREF, MED, communities, AS_PATH prepend, next-hop). Separate import/export policies.

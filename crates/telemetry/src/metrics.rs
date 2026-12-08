@@ -6384,6 +6384,10 @@ impl BgpMetrics {
                 if reason == ExactExportReason::MultipleLabelsNotNegotiated && !label_stack_family {
                     continue;
                 }
+                // Only IPv4 unicast needs the session's own IPv4 next hop.
+                if reason == ExactExportReason::MissingIpv4NextHop && family != "ipv4_unicast" {
+                    continue;
+                }
                 self.0
                     .exact_export_rejections
                     .with_label_values(&[peer, family, reason.as_str()])

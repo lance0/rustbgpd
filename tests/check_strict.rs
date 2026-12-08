@@ -328,6 +328,47 @@ fn ipv6_family_suppression_obeys_check_and_strict_exit_contract() {
     }
 }
 
+/// IPv4 unicast toward an eBGP neighbor on IPv6 transport warns only
+/// conditionally: Extended Next Hop, which `--check` cannot see, would give
+/// the session an IPv6 next hop.
+#[test]
+fn ipv4_unicast_on_ipv6_transport_gives_a_conditional_advisory() {
+    let v6 = CLEAN.replace("address = \"10.0.0.2\"", "address = \"2001:db8::2\"");
+    for (args, expected) in [(&["--check"][..], 0), (&["--check", "--strict"][..], 1)] {
+        let (code, stdout, stderr) = run(&v6, args);
+        assert_eq!(code, Some(expected), "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(stdout.contains("config VALID, 1 WARNING — NOT a clean check"));
+        assert!(
+            stderr.contains("ipv4_unicast is configured toward eBGP neighbors on IPv6 transport"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("Neighbors: 2001:db8::2."), "{stderr}");
+        assert!(
+            stderr.contains("If a neighbor does not negotiate Extended Next Hop"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("missing_ipv4_next_hop"), "{stderr}");
+        assert!(stderr.contains("set_next_hop"), "{stderr}");
+    }
+
+    // An interface-bound link-local neighbor withholds IPv4 unicast without
+    // Extended Next Hop for another reason (ipv4_requires_extended_next_hop).
+    let link_local = CLEAN.replace(
+        "address = \"10.0.0.2\"",
+        "address = \"fe80::2\"\ninterface = \"eth0\"",
+    );
+    for configured in [
+        format!("{v6}families = [\"ipv6_unicast\"]\n"),
+        format!("{v6}route_server_client = true\n"),
+        link_local,
+    ] {
+        let (code, stdout, stderr) = run(&configured, &["--check", "--strict"]);
+        assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(stdout.contains("config OK"), "{stdout}");
+        assert!(!stderr.contains("WARNING"), "{stderr}");
+    }
+}
+
 #[test]
 fn check_strict_rejects_oversized_policy_caches_and_accepts_edited_config() {
     for (section, field) in [

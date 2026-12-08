@@ -3665,8 +3665,8 @@ async fn rewritten_self_and_absent_next_hops_keep_exact_bytes() {
     row("20.1.0.0/32", w, v4, None, mp4, sent(None));
     row("20.1.0.1/32", w, v4, None, mp4, sent(None));
     row("20.1.0.2/32", e, v4, None, mp4, sent(None));
-    let local4 = Some(profile.local_ipv4());
-    row("20.1.0.3/32", w, v4, own(), None, sent(local4));
+    // Next-hop self prefers `local_ipv6_nexthop` too, like the rewrite.
+    row("20.1.0.3/32", w, v4, own(), mp4, sent(None));
     row("2001:db8:1:4::/64", w, a6, None, mp6, sent(None));
     // Nothing to strip; equal to the stripped sets by value.
     row("2001:db8:1:5::/64", b, a6, None, mp6, sent(None));
@@ -3674,7 +3674,7 @@ async fn rewritten_self_and_absent_next_hops_keep_exact_bytes() {
     row("20.1.0.6/32", b, v4, None, mp4, sent(None));
     assert_eq!(
         send_unicast_forms(&mut session, &table).await,
-        unicast_form_frames(&table, &[&[3], &[0, 1, 2, 6], &[4, 5]])
+        unicast_form_frames(&table, &[&[0, 1, 2, 3, 6], &[4, 5]])
     );
     assert_unicast_form_probes(&profile, &table);
 
@@ -3691,7 +3691,7 @@ async fn rewritten_self_and_absent_next_hops_keep_exact_bytes() {
         let route = unicast_form_route(prefix, attributes, next_hop);
         table.push((route, action, mp, attrs));
     };
-    let local4 = Some(profile.local_ipv4());
+    let local4 = profile.local_ipv4();
     row("20.2.0.0/32", w, v4, own(), None, sent(local4));
     row("20.2.0.1/32", b, a6, None, mp4, sent(None));
     row("20.2.0.2/32", w, a6, None, mp4, sent(None));

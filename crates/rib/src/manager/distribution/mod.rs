@@ -6653,10 +6653,19 @@ impl RibManager {
                     key.family_label(),
                     error.code().reason(),
                 );
-                warn!(%peer, identity = %key.bounded_log_identity(),
-                    reason = error.code().as_str(), detail = error.detail(),
-                    profile_generation = snapshot.generation(),
-                    "route rejected before Adj-RIB-Out commit because its exact wire form is unexportable");
+                // A session without a local IPv4 next hop refuses most of an
+                // IPv4 table; it warns once at establishment instead.
+                if error.code() == crate::update::ExactExportErrorCode::MissingIpv4NextHop {
+                    debug!(%peer, identity = %key.bounded_log_identity(),
+                        reason = error.code().as_str(), detail = error.detail(),
+                        profile_generation = snapshot.generation(),
+                        "route rejected before Adj-RIB-Out commit because its exact wire form is unexportable");
+                } else {
+                    warn!(%peer, identity = %key.bounded_log_identity(),
+                        reason = error.code().as_str(), detail = error.detail(),
+                        profile_generation = snapshot.generation(),
+                        "route rejected before Adj-RIB-Out commit because its exact wire form is unexportable");
+                }
             }
         }
         if let Some(prefixes) = otc_reconcile_prefixes {

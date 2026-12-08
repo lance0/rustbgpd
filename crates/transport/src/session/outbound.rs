@@ -4207,7 +4207,7 @@ impl PeerSession {
     ) -> Vec<PathAttribute> {
         SessionExportProfile::capture(self)
             .with_test_ebgp(is_ebgp)
-            .prepare_unicast_attributes(route, local_ipv4, nh_override)
+            .prepare_unicast_attributes(route, Some(local_ipv4), nh_override)
     }
 
     #[cfg(test)]

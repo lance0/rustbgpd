@@ -2294,8 +2294,10 @@ async fn link_local_next_hop_peer_up_and_reconnect_update_sendable_families() {
     }
 }
 
-/// Counts WARN events whose message names the IPv6 family suppression.
-struct SuppressionWarnCapture(Arc<std::sync::atomic::AtomicUsize>);
+/// Counts WARN events whose message contains the given text.
+struct SuppressionWarnCapture(Arc<std::sync::atomic::AtomicUsize>, &'static str);
+
+const V6_SUPPRESSION_WARN: &str = "IPv6 unicast negotiated but withheld from export";
 
 impl tracing::Subscriber for SuppressionWarnCapture {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
@@ -2317,10 +2319,7 @@ impl tracing::Subscriber for SuppressionWarnCapture {
         }
         let mut message = Message(String::new());
         event.record(&mut message);
-        if message
-            .0
-            .contains("IPv6 unicast negotiated but withheld from export")
-        {
+        if message.0.contains(self.1) {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
@@ -2380,7 +2379,10 @@ fn v6_suppressed_count(metrics: &BgpMetrics) -> f64 {
 #[tokio::test]
 async fn ebgp_ipv6_without_next_hop_is_suppressed_visibly_once_per_session() {
     let warns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let _subscriber = tracing::subscriber::set_default(SuppressionWarnCapture(Arc::clone(&warns)));
+    let _subscriber = tracing::subscriber::set_default(SuppressionWarnCapture(
+        Arc::clone(&warns),
+        V6_SUPPRESSION_WARN,
+    ));
     // Warm the callsite on this thread, then rebuild interest so a sibling
     // test that reached it first without a subscriber cannot blind us.
     {
@@ -2412,6 +2414,51 @@ async fn ebgp_ipv6_without_next_hop_is_suppressed_visibly_once_per_session() {
     assert!(families.contains(&(Afi::Ipv6, Safi::Unicast)));
     assert_eq!(warns.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert_eq!(v6_suppressed_count(&control.metrics), 0.0);
+}
+
+/// eBGP IPv4 unicast over IPv6 transport without Extended Next Hop refuses
+/// each route that needs a local next hop. The RIB logs those refusals at
+/// DEBUG, so the session warns once at establishment instead; Extended Next
+/// Hop or a route-server client silences it.
+#[tokio::test]
+async fn ebgp_ipv4_over_ipv6_without_extended_next_hop_warns_once_per_session() {
+    let warns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _subscriber = tracing::subscriber::set_default(SuppressionWarnCapture(
+        Arc::clone(&warns),
+        "IPv4 unicast routes that need a local next hop are refused",
+    ));
+    let listener = TcpListener::bind("[::1]:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    for (warm, extended_next_hop, route_server_client, expected) in [
+        (true, false, false, 0),
+        (false, false, false, 1),
+        (false, true, false, 0),
+        (false, false, true, 0),
+    ] {
+        let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+        session.config.route_server_client = route_server_client;
+        let (client, server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let _server = server.unwrap().0;
+        session.test_install_stream(client.unwrap());
+        establish_with(
+            &mut session,
+            &mut rib_rx,
+            negotiated_session(65002, extended_next_hop),
+        )
+        .await;
+        if warm {
+            // Warm the callsite on this thread, then rebuild interest so a
+            // sibling test that reached it first cannot blind us.
+            tracing::callsite::rebuild_interest_cache();
+            warns.store(0, std::sync::atomic::Ordering::SeqCst);
+            continue;
+        }
+        assert_eq!(
+            warns.swap(0, std::sync::atomic::Ordering::SeqCst),
+            expected,
+            "extended_next_hop={extended_next_hop} route_server_client={route_server_client}"
+        );
+    }
 }
 
 /// A withheld family is staged for its empty `EoR` before `PeerUp`; a
@@ -2578,7 +2625,10 @@ fn drain_family_sendable(
 #[tokio::test]
 async fn hot_applied_ipv6_next_hop_unlocks_withheld_family_without_reset() {
     let warns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let _subscriber = tracing::subscriber::set_default(SuppressionWarnCapture(Arc::clone(&warns)));
+    let _subscriber = tracing::subscriber::set_default(SuppressionWarnCapture(
+        Arc::clone(&warns),
+        V6_SUPPRESSION_WARN,
+    ));
     {
         let (mut warm, mut warm_rx) = make_test_session_with_rib(65001, 65002);
         establish_v6_over_v4(&mut warm, &mut warm_rx).await;
@@ -4204,7 +4254,7 @@ async fn action_only_profile_equivalence_matches_final_wire_bytes() {
                 };
                 if already_self {
                     let address = if afi == Afi::Ipv4 {
-                        IpAddr::V4(profile.local_ipv4())
+                        IpAddr::V4(profile.local_ipv4().unwrap())
                     } else {
                         "2001:db8::1".parse().unwrap()
                     };
@@ -4761,7 +4811,7 @@ async fn injected_unspecified_next_hop_resolves_to_self_per_session() {
         let case = format!("remote AS {remote_asn}, route server client {route_server_client}");
 
         let profile = session.publish_export_profile();
-        let local_ipv4 = profile.local_ipv4();
+        let local_ipv4 = profile.local_ipv4().unwrap();
         assert!(!local_ipv4.is_unspecified());
         for (nh_override, expected) in [
             (None, local_ipv4),
@@ -4871,7 +4921,7 @@ async fn injected_self_route_never_exports_the_unspecified_sentinel() {
         session.negotiated = Some(Arc::new(negotiated_session(remote_asn, false)));
         let case = format!("remote AS {remote_asn}, route server client {route_server_client}");
         let profile = session.publish_export_profile();
-        let local_ipv4 = profile.local_ipv4();
+        let local_ipv4 = profile.local_ipv4().unwrap();
         for route in [&stored, &bare, &policy_applied] {
             profile
                 .probe_announcement(ExportCandidate::Unicast {
@@ -5011,7 +5061,7 @@ async fn learned_unspecified_next_hop_is_never_rewritten_to_self() {
                  route server client {route_server_client}"
             );
             let profile = session.publish_export_profile();
-            assert_ne!(profile.local_ipv4(), Ipv4Addr::UNSPECIFIED, "{case}");
+            assert_ne!(profile.local_ipv4(), Some(Ipv4Addr::UNSPECIFIED), "{case}");
 
             let export::PreparedUnicastCandidate::Ipv4Body { attrs, .. } =
                 profile.prepare_unicast_candidate(&v4, None).unwrap()
