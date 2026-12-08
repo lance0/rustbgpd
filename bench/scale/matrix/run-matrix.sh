@@ -12,7 +12,8 @@
 #
 # The native rustbgpd daemon runs in its own systemd user scope with
 # MemorySwapMax=0: cgroup-memory records the scope's memory.peak (cg_peak) and
-# rss.csv gains its memory.current and memory.stat per sample. Competitor
+# measured memory.swap.peak (cg_swap_peak), and rss.csv gains its
+# memory.current and memory.stat per sample. Competitor
 # cells record their container cgroup's memory.peak in container-memory
 # (container_cg_peak), which also charges the `docker exec` reload clients.
 # Hosts without a user scope keep the RSS/VmHWM-only receipt for rustbgpd.
@@ -412,13 +413,14 @@ probe_query_loop() {
     return 0
 }
 
+# The native scope's high-water marks and swap proof, read while the cgroup
+# still exists. record_scope_peak validates every file and the fence, so an
+# unreadable memory.swap.peak fails the cell instead of recording a fake zero.
+# The sampled and teardown memory.stat rows follow in the same artifact.
 record_scope_memory() {
-    local cgroup=$1 out=$2 last_sample_stat=$3 peak current swap_max teardown_stat
-    peak=$(cat "$cgroup/memory.peak") && current=$(cat "$cgroup/memory.current") &&
-        swap_max=$(cat "$cgroup/memory.swap.max") || return 1
+    local cgroup=$1 out=$2 last_sample_stat=$3 teardown_stat
     teardown_stat=$(scope_stat_rows "$cgroup" teardown) || return 1
-    printf 'cg_peak: %s kB\ncg_current: %s kB\ncg_swap_max: %s\n' \
-        $((peak / 1024)) $((current / 1024)) "$swap_max" >"$out"
+    record_scope_peak "$cgroup" "$out" || return 1
     printf '%s\n%s\n' "$last_sample_stat" "$teardown_stat" >>"$out"
 }
 scope_stat_rows() {

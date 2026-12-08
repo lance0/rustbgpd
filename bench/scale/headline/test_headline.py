@@ -305,6 +305,17 @@ class ExtractorFailsClosed(unittest.TestCase):
             "cg_teardown_file: 190000 kB\ncg_teardown_file_mapped: 90000 kB\n"
         )
         self.assertIn("daemon_cg_peak", {r[3] for r in summarize.extract(self.tmp)[0]})
+        # The measured swap peak rides between the fence and the stat rows.
+        readout = (
+            "cg_peak: 812345 kB\ncg_current: 700000 kB\ncg_swap_max: 0\n"
+            "cg_swap_peak: 0 kB\n"
+            "cg_last_sample_anon: 400000 kB\ncg_last_sample_file: 200000 kB\n"
+            "cg_last_sample_file_mapped: 100000 kB\ncg_teardown_anon: 390000 kB\n"
+            "cg_teardown_file: 190000 kB\ncg_teardown_file_mapped: 90000 kB\n"
+        )
+        (cell / "cgroup-memory").write_text(readout)
+        self.assertIn(["matrix-s2", "a", "1", "daemon_cg_peak", "", "812345", "KiB"],
+                      summarize.extract(self.tmp)[0])
         (cell / "cgroup-memory").write_text((cell / "cgroup-memory").read_text().replace("cg_teardown_file: 190000 kB\n", ""))
         with self.assertRaisesRegex(summarize.ExtractionError, r"all cg_last_sample_\* and cg_teardown_\* fields"):
             summarize.extract(self.tmp)
@@ -321,6 +332,8 @@ class ExtractorFailsClosed(unittest.TestCase):
                     "cg_peak: 812345 kB\ncg_current: 700000 kB\ncg_swap_max: max\n",
                     "cg_peak: 812345 kB\ncg_swap_max: 0\n",
                     "cg_peak: 812345 kB\ncg_current: 700000 kB\n",
+                    "cg_peak: 812345 kB\ncg_current: 700000 kB\ncg_swap_max: 0\ncg_swap_peak: 1 kB\n",
+                    "cg_peak: 812345 kB\ncg_current: 700000 kB\ncg_swap_max: 0\ncg_swap_peak: 0\n",
                     "cg_scope: unavailable\ncg_peak: 812345 kB\n"):
             with self.subTest(bad=bad):
                 (cell / "cgroup-memory").write_text(bad)
