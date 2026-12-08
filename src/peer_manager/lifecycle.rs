@@ -1348,6 +1348,14 @@ impl PeerManager {
             self.tcp_ao_generation,
             self.fleet_ingest.clone(),
         );
+        // A re-add under the kept RIB slot replaces the detached session,
+        // which bounded shutdown may have aborted with RIB messages still
+        // being delivered: name it, and follow its end.
+        if !new_rib_peer
+            && let Some((registration, old_id)) = self.detached_registrations.get(&peer_key)
+        {
+            handle.inherit_rib_registration(registration, *old_id);
+        }
 
         // ADR-0067 step 4b — strict BFD: create/store the peer but withhold BGP
         // establishment until BFD is Up. Non-strict (the default) starts now
@@ -1368,7 +1376,10 @@ impl PeerManager {
             )
             .await
         {
-            Ok(handle) => handle,
+            Ok(handle) => {
+                self.detached_registrations.remove(&peer_key);
+                handle
+            }
             Err(error) => {
                 if new_rib_peer && let Some(peer) = transport.rib_peer.get() {
                     self.release_unused_rib_peer(peer);
@@ -2842,6 +2853,12 @@ impl PeerManager {
             self.publish_bmp_excluded_metric();
         }
         let removed_config = Self::removed_peer_config(&peer, &managed);
+        if !reap_metric_series {
+            self.detached_registrations.insert(
+                peer.clone(),
+                (primary.rib_registration_state(), primary_session_id),
+            );
+        }
         self.retiring_sessions
             .insert(primary_session_id, peer.clone());
         let pending = managed.pending_inbound.take();
@@ -3149,6 +3166,7 @@ impl PeerManager {
         // Its RIB handle, and with it the deferral waiter, ends here: a
         // re-added neighbor is not part of the planned restart.
         self.planned_restart_peers.remove(peer);
+        self.detached_registrations.remove(peer);
         // A peer installed without a retained slot (a test harness peer)
         // ran on its standalone slot, which is its address's pinned handle.
         let rib_peer = self.rib_peers.remove(peer).map_or_else(

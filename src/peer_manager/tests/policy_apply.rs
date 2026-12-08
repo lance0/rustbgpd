@@ -2463,7 +2463,7 @@ pub(super) async fn register_rib_session(
     .await
 }
 
-async fn register_rib_session_as(
+pub(super) async fn register_rib_session_as(
     rib_tx: &mpsc::Sender<RibUpdate>,
     peer: IpAddr,
     session_id: u64,
