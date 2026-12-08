@@ -1721,12 +1721,15 @@ changes `admin_down`. To bring the peer up permanently, remove the key and
 reload.
 
 Clearing `admin_down` is not an incident acknowledgement. A peer held down by a
-max-prefix latch or a session-crash latch stays disabled after the reload, with
-`rbgp neighbor <addr>` still showing the latch and its error, until
-`rbgp neighbor <addr> enable`. A max-prefix latch also ends when an armed
-`max_prefix_restart_seconds` countdown runs, but setting `admin_down` on a
-latched peer cancels that countdown, so after a set and a clear only the enable
-recovers it. The reload logs a warning that names the enable command.
+max-prefix latch, a session-crash latch or a dampening capacity block stays
+disabled after the reload, with `rbgp neighbor <addr>` still showing the latch
+and its error, until `rbgp neighbor <addr> enable`. A max-prefix latch also
+ends when an armed `max_prefix_restart_seconds` countdown runs, but setting
+`admin_down` on a latched peer cancels that countdown, so after a set and a
+clear only the enable recovers it. The reload logs a warning that names the
+enable command, whether it applies in place or rebuilds the session. A peer
+with crashes below the latch threshold starts, and keeps its crash record:
+only an explicit enable forgets it.
 
 `admin_down` can be set on a peer group and overridden per neighbor
 (`admin_down = false`). It is rejected on a group referenced by

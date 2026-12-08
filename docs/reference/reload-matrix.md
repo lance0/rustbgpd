@@ -245,12 +245,14 @@ that rebuild sessions still require fresh scope resolution during planning.
   inside a Cease / Hard Reset when the peer negotiated RFC 8538 Notification
   Graceful Restart, so neither side keeps the other's routes as stale.
   Clearing it enables the peer.
-- Clearing `admin_down` does not acknowledge a max-prefix or session-crash
-  latch, whether the reload applies in place or rebuilds the session. The
-  cleared key is recorded, but a latched peer stays disabled, with the latch
-  shown in `rbgp neighbor`, until `rbgp neighbor <addr> enable`. A max-prefix
-  latch also ends when its `max_prefix_restart_seconds` countdown runs, if the
-  countdown is still armed; setting `admin_down` on a latched peer cancels it.
+- Clearing `admin_down` does not acknowledge a max-prefix latch, a
+  session-crash latch or a dampening capacity block, whether the reload
+  applies in place or rebuilds the session. The cleared key is recorded, but
+  a held peer stays disabled, with the latch shown in `rbgp neighbor`, until
+  `rbgp neighbor <addr> enable`, and the reload logs a warning naming that
+  command. A max-prefix latch also ends when its `max_prefix_restart_seconds`
+  countdown runs, if the countdown is still armed; setting `admin_down` on a
+  latched peer cancels it. Crashes below the latch threshold stay recorded.
 - While the resolved value is unchanged, a reload keeps the runtime toggle. A
   runtime `enable` of a config-down peer therefore lasts until the next
   daemon restart or a reload that changes `admin_down`; a runtime `disable`
@@ -262,7 +264,7 @@ that rebuild sessions still require fresh scope resolution during planning.
 | `interface` | restart-required (identity) | Part of the diff key. Same as `address`. Used by IPv6 link-local + BGP unnumbered peering. |
 | `remote_asn` | live (session reset, identity) | Not part of the diff key: on SIGHUP the reconciler rebuilds the session immediately with the new ASN. Equivalent to delete + add of the neighbor — no daemon restart needed. Annotated "session reset: peer re-established with new ASN" by `rustbgpd --diff`. |
 | `description` | live | Metadata only; hot-applied in place — session task untouched. |
-| `admin_down` | live | Hot-applied in place through the operator disable/enable path; see [Administrative state](#administrative-state). Setting it sends Cease/Administrative Shutdown with `admin_down_reason`; clearing it starts the session unless a max-prefix or session-crash latch holds the peer, which stays down until an explicit enable. Mixed with a session-reset edit, the peer is rebuilt once and comes back in the new state; a rebuild that takes the peer down also sends `admin_down_reason`. A reload that fails and is compensated restores each peer's prior administrative state, including a runtime toggle. |
+| `admin_down` | live | Hot-applied in place through the operator disable/enable path; see [Administrative state](#administrative-state). Setting it sends Cease/Administrative Shutdown with `admin_down_reason`; clearing it starts the session unless a max-prefix latch, a session-crash latch or a dampening capacity block holds the peer, which stays down until an explicit enable. Mixed with a session-reset edit, the peer is rebuilt once and comes back in the new state; a rebuild that takes the peer down also sends `admin_down_reason`. A reload that fails and is compensated restores each peer's prior administrative state, including a runtime toggle. |
 | `admin_down_reason` | live | RFC 9003 shutdown communication, at most 128 bytes. A change is recorded in place and sent with the next `admin_down` shutdown. |
 | `peer_group` | live (session reset) | A reassignment changes the peer's effective inherited config, so SIGHUP reconcile (and the transaction session-reshape executor) rebuild the session. Group *field* edits on an unchanged membership hot-apply per the `[peer_groups.<name>]` table below. |
 | `hold_time` | live (effective next session) | Negotiated in OPEN. On SIGHUP the reconciler rebuilds the session immediately, so the new value is negotiated right away. |

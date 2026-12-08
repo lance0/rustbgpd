@@ -490,7 +490,56 @@ enum Latch {
     SessionCrash,
 }
 
+impl Latch {
+    /// The hold the reload warning names.
+    fn hold(self) -> &'static str {
+        match self {
+            Latch::MaxPrefix => "max-prefix latch",
+            Latch::SessionCrash => "session-crash latch",
+        }
+    }
+}
+
 const LATCHED_PEER: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+/// WARN lines logged on this thread while [`CapturedLog::install`]'s guard
+/// lives.
+#[derive(Clone, Default)]
+struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl CapturedLog {
+    fn install(&self) -> tracing::subscriber::DefaultGuard {
+        let writer = self.clone();
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        )
+    }
+
+    /// The reload warned that `hold` keeps the peer down, naming the enable.
+    fn assert_held_warning(&self, hold: &str) {
+        let text = String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned();
+        assert!(
+            text.contains(&format!("its {hold} keeps it disabled"))
+                && text.contains("run 'rbgp neighbor 127.0.0.1 enable'"),
+            "{text}"
+        );
+    }
+}
 
 /// A peer that `latch` took down and a reload then configured down. A
 /// max-prefix latch had an armed restart countdown, which that disable
@@ -610,11 +659,15 @@ async fn hot_clear_of_admin_down_keeps(latch: Latch) {
     let (mut mgr, down, starts) = latched_then_configured_down(latch).await;
     let mut cleared = down;
     cleared.admin_down = None;
+    let log = CapturedLog::default();
+    let guard = log.install();
 
     mgr.hot_update_peer_in_place(cleared, rustbgpd_transport::ImportPolicyInstall::Change)
         .await
         .unwrap();
 
+    drop(guard);
+    log.assert_held_warning(latch.hold());
     assert_held_by(&mut mgr, latch).await;
     tokio::time::advance(Duration::from_secs(31)).await;
     mgr.handle_due_max_prefix_restarts().await;
@@ -649,9 +702,13 @@ async fn rebuild_clearing_admin_down_keeps(latch: Latch) {
     let mut cleared = down;
     cleared.admin_down = None;
     cleared.hold_time = Some(45);
+    let log = CapturedLog::default();
+    let guard = log.install();
 
     mgr.reconfigure_peer(cleared).await.unwrap();
 
+    drop(guard);
+    log.assert_held_warning(latch.hold());
     assert_eq!(mgr.peers[&key(LATCHED_PEER)].hold_time, Some(45));
     assert_held_by(&mut mgr, latch).await;
     mgr.enable_peer(key(LATCHED_PEER)).await.unwrap();
@@ -668,4 +725,156 @@ async fn rebuild_clearing_admin_down_keeps_a_max_prefix_latch() {
 #[tokio::test(start_paused = true)]
 async fn rebuild_clearing_admin_down_keeps_a_session_crash_latch() {
     Box::pin(rebuild_clearing_admin_down_keeps(Latch::SessionCrash)).await;
+}
+
+/// A dampening capacity block is a hold too: a reload that clears
+/// `admin_down` records the key and leaves the peer down, and the reload
+/// succeeds instead of failing on the enable refusal.
+/// Red proof: without the dampening arm of `explicit_enable_hold` the clear
+/// reaches `enable_peer`, whose `Invalid` refusal fails the hot update.
+#[tokio::test]
+async fn hot_clear_of_admin_down_keeps_a_dampening_capacity_block() {
+    let admission = Box::pin(super::dampening_control::capacity_blocked_admission()).await;
+    assert!(admission.is_blocked());
+    let peer = key(LATCHED_PEER);
+    let mut mgr = test_peer_manager();
+    let (handle, starts, _stops) = recording_admin_handle();
+    insert_test_managed_peer(&mut mgr, LATCHED_PEER, handle, false);
+    let managed = mgr.peers.get_mut(&peer).unwrap();
+    managed.enabled = false;
+    managed.transport_config.dampening_admission = Some(admission);
+    let mut down = forward_config(&mgr, LATCHED_PEER);
+    down.admin_down = Some("maintenance".to_string());
+    mgr.hot_update_peer_in_place(
+        down.clone(),
+        rustbgpd_transport::ImportPolicyInstall::Change,
+    )
+    .await
+    .unwrap();
+    let mut cleared = down;
+    cleared.admin_down = None;
+    let log = CapturedLog::default();
+    let guard = log.install();
+
+    mgr.hot_update_peer_in_place(cleared, rustbgpd_transport::ImportPolicyInstall::Change)
+        .await
+        .expect("a held peer does not fail the reload");
+
+    drop(guard);
+    log.assert_held_warning("dampening capacity block");
+    let managed = &mgr.peers[&peer];
+    assert!(managed.admin_down.is_none(), "the cleared key is recorded");
+    assert!(!managed.enabled, "the capacity block keeps the peer down");
+    settle(&mgr, LATCHED_PEER).await;
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+}
+
+/// Crashes below the latch threshold survive a config clear of
+/// `admin_down` on either reload path: the started peer keeps its crash
+/// record. Only an explicit enable forgets it.
+/// Red proof: an in-place clear through the acknowledging enable drops the
+/// record.
+async fn clear_of_admin_down_keeps_crash_history(rebuild: bool) {
+    use super::session_crash::{SESSION_CRASH_LATCH, crash_primary, install_crashing_primary};
+
+    let peer = key(LATCHED_PEER);
+    let mut mgr = test_peer_manager();
+    insert_test_managed_peer(&mut mgr, LATCHED_PEER, closed_peer_handle(), false);
+    mgr.peers
+        .get_mut(&peer)
+        .unwrap()
+        .transport_config
+        .remote_addr = SocketAddr::new(LATCHED_PEER, 9);
+    for _ in 1..SESSION_CRASH_LATCH {
+        let trigger = install_crashing_primary(&mut mgr, &peer);
+        crash_primary(&mut mgr, trigger).await;
+    }
+    let before = mgr
+        .session_crash_error(&peer)
+        .map(|(error, latched)| (error.to_string(), latched));
+    assert!(matches!(&before, Some((_, false))), "{before:?}");
+    let mut down = forward_config(&mgr, LATCHED_PEER);
+    down.admin_down = Some("maintenance".to_string());
+    mgr.hot_update_peer_in_place(
+        down.clone(),
+        rustbgpd_transport::ImportPolicyInstall::Change,
+    )
+    .await
+    .unwrap();
+    let mut cleared = down;
+    cleared.admin_down = None;
+
+    if rebuild {
+        cleared.hold_time = Some(45);
+        mgr.reconfigure_peer(cleared).await.unwrap();
+    } else {
+        mgr.hot_update_peer_in_place(cleared, rustbgpd_transport::ImportPolicyInstall::Change)
+            .await
+            .unwrap();
+    }
+
+    assert!(mgr.peers[&peer].enabled, "an unheld peer starts");
+    assert_eq!(
+        mgr.session_crash_error(&peer)
+            .map(|(error, latched)| (error.to_string(), latched)),
+        before,
+        "the crash record survives the clear"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn hot_clear_of_admin_down_keeps_crash_history_below_the_latch() {
+    Box::pin(clear_of_admin_down_keeps_crash_history(false)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rebuild_clearing_admin_down_keeps_crash_history_below_the_latch() {
+    Box::pin(clear_of_admin_down_keeps_crash_history(true)).await;
+}
+
+/// A max-prefix latch that arrives while `admin_down` is set, on a peer an
+/// operator enabled at runtime, keeps its armed countdown through a config
+/// clear, and the automatic restart still fires at its deadline.
+#[tokio::test(start_paused = true)]
+async fn clear_of_admin_down_keeps_an_armed_max_prefix_restart() {
+    let peer = key(LATCHED_PEER);
+    let mut mgr = test_peer_manager();
+    let (handle, starts, _stops) = recording_admin_handle();
+    insert_test_managed_peer(&mut mgr, LATCHED_PEER, handle, false);
+    let managed = mgr.peers.get_mut(&peer).unwrap();
+    managed.admin_down = Some("maintenance".to_string());
+    managed.max_prefix_restart_seconds = Some(30);
+    // Runtime-enabled despite the key, then the breach latches it.
+    managed.enabled = false;
+    assert!(mgr.install_max_prefix_latch(
+        peer.clone(),
+        0,
+        "max-prefix limit exceeded".to_string(),
+        Some(30),
+    ));
+    let latch = &mgr.max_prefix_latches[&peer];
+    let (generation, deadline) = (latch.generation, latch.deadline.unwrap());
+    let mut cleared = forward_config(&mgr, LATCHED_PEER);
+    cleared.admin_down = None;
+
+    mgr.hot_update_peer_in_place(cleared, rustbgpd_transport::ImportPolicyInstall::Change)
+        .await
+        .unwrap();
+
+    let managed = &mgr.peers[&peer];
+    assert!(managed.admin_down.is_none() && !managed.enabled);
+    let latch = &mgr.max_prefix_latches[&peer];
+    assert_eq!(
+        (latch.generation, latch.deadline),
+        (generation, Some(deadline))
+    );
+    settle(&mgr, LATCHED_PEER).await;
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+
+    tokio::time::advance(deadline - tokio::time::Instant::now()).await;
+    mgr.handle_due_max_prefix_restarts().await;
+    settle(&mgr, LATCHED_PEER).await;
+    assert_eq!(starts.load(Ordering::SeqCst), 1, "the restart fires");
+    assert!(mgr.peers[&peer].enabled);
+    assert!(!mgr.max_prefix_latches.contains_key(&peer));
 }

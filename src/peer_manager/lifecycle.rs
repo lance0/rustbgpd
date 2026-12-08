@@ -1141,10 +1141,10 @@ impl PeerManager {
         emit_presence: bool,
     ) -> Result<(), PeerLifecycleError> {
         let peer_key = PeerKey::new(config.address, config.interface.clone());
-        // A reconfigure replaces the peer; neither latch is lifted by it.
-        let enabled = enabled
-            && !self.max_prefix_latches.contains_key(&peer_key)
-            && !self.session_crash_latched(&peer_key);
+        // A reconfigure replaces the peer; no latch is lifted by it. The
+        // replaced peer is already gone, so its dampening block is checked
+        // below on the admission the replacement shares.
+        let enabled = enabled && self.explicit_enable_hold(&peer_key).is_none();
         let is_link_local = matches!(config.address, std::net::IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80);
         match (is_link_local, config.interface.as_ref()) {
             (true, None) => {
@@ -1608,6 +1608,10 @@ impl PeerManager {
             .expect("one detached peer settles one delete"))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one replacement: failure injection, countdown carry, held-enable warning, delete, add, and both compensation paths"
+    )]
     async fn reconfigure_peer_classified(
         &mut self,
         mut config: PeerManagerNeighborConfig,
@@ -1650,6 +1654,7 @@ impl PeerManager {
                 )
             })
             .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
+        self.hold_against_config_enable(&peer, &config);
 
         let mut previous = self
             .delete_peer_for_reconfigure(
@@ -2040,35 +2045,26 @@ impl PeerManager {
                     && managed.admin_down.is_some() != config.admin_down.is_some(),
             )
         });
-        // Only an explicit enable releases a max-prefix or crash latch, as
-        // on the replacement path (`add_peer_impl`); the cleared key is still
-        // recorded below.
-        let latched =
-            self.max_prefix_latches.contains_key(&peer) || self.session_crash_latched(&peer);
+        // Only an explicit enable lifts a hold, as on the replacement path
+        // (`add_peer_impl`), and a config enable keeps the crash history; the
+        // cleared key is still recorded below.
         match admin_enable {
             Some(false) if enabled || pending_edge => {
                 self.disable_peer(peer.clone(), admin_down_shutdown_communication(&config))
                     .await?;
             }
-            Some(true) if !enabled && latched => {
-                warn!(
-                    %peer,
-                    "config enables the peer, but its max-prefix or session-crash latch keeps it disabled; run 'rbgp neighbor {} enable' to restart it",
-                    peer.label()
-                );
-            }
             // Earlier steps may already have taken effect, so an enable
             // refusal here is not a no-effect `Precondition`: that class is
             // reserved for the refused policy step above.
-            Some(true) if !enabled => {
-                self.enable_peer(peer.clone())
-                    .await
-                    .map_err(|error| match error {
+            Some(true) if !enabled && self.hold_against_config_enable(&peer, &config).is_none() => {
+                self.start_enabled_peer(peer.clone(), false).await.map_err(
+                    |error| match error {
                         PeerLifecycleError::Precondition(message) => {
                             PeerLifecycleError::Internal(message)
                         }
                         error => error,
-                    })?;
+                    },
+                )?;
             }
             _ => {}
         }
@@ -3205,7 +3201,65 @@ impl PeerManager {
         }
     }
 
+    /// What holds `peer` down until an explicit operator enable: a
+    /// max-prefix latch, a session-crash latch, or a dampening capacity block.
+    /// A config change that asks for the peer enabled leaves it down.
+    pub(super) fn explicit_enable_hold(&self, peer: &PeerKey) -> Option<&'static str> {
+        if self.max_prefix_latches.contains_key(peer) {
+            Some("max-prefix latch")
+        } else if self.session_crash_latched(peer) {
+            Some("session-crash latch")
+        } else if self.peers.get(peer).is_some_and(|managed| {
+            managed
+                .transport_config
+                .dampening_admission
+                .as_ref()
+                .is_some_and(rustbgpd_rib::dampening::DampeningAdmission::is_blocked)
+        }) {
+            Some("dampening capacity block")
+        } else {
+            None
+        }
+    }
+
+    /// The hold that keeps `peer` down although `config` asks for it enabled.
+    /// Both reload paths keep such a peer down; a forward change (not a
+    /// rollback replay) logs the hold and the enable that lifts it.
+    fn hold_against_config_enable(
+        &self,
+        peer: &PeerKey,
+        config: &PeerManagerNeighborConfig,
+    ) -> Option<&'static str> {
+        let asks = self
+            .peers
+            .get(peer)
+            .and_then(|managed| config_admin_enable(managed, config))
+            == Some(true);
+        let hold = self.explicit_enable_hold(peer).filter(|_| asks)?;
+        if config.restore_admin_enabled.is_none() {
+            warn!(
+                %peer,
+                hold,
+                "config enables the peer, but its {hold} keeps it disabled; run 'rbgp neighbor {} enable' to restart it",
+                peer.label()
+            );
+        }
+        Some(hold)
+    }
+
+    /// An explicit operator enable: it also ends a max-prefix latch and
+    /// forgets the peer's session-task crashes.
     pub(super) async fn enable_peer(&mut self, peer: PeerKey) -> Result<(), PeerLifecycleError> {
+        self.start_enabled_peer(peer, true).await
+    }
+
+    /// Enable `peer`. Only an explicit enable (`acknowledge`) clears its
+    /// incident records; a config enable keeps its crash history.
+    async fn start_enabled_peer(
+        &mut self,
+        peer: PeerKey,
+        acknowledge: bool,
+    ) -> Result<(), PeerLifecycleError> {
         if self.peers.get(&peer).is_some_and(|managed| {
             managed
                 .transport_config
@@ -3257,9 +3311,11 @@ impl PeerManager {
         // so a failed command cannot accidentally reopen passive acceptance.
         managed.enabled = true;
         self.publish_peer_admin_enabled_metric(&peer, true);
-        self.remove_max_prefix_latch(&peer);
-        // Enable is also the recovery from a session-crash latch.
-        self.clear_session_crashes(&peer);
+        if acknowledge {
+            self.remove_max_prefix_latch(&peer);
+            // Enable is also the recovery from a session-crash latch.
+            self.clear_session_crashes(&peer);
+        }
         self.publish_peer_lifecycle_event(
             &peer,
             SessionLifecycleEventType::PeerEnabled,
