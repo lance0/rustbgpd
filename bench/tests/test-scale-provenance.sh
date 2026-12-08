@@ -97,6 +97,7 @@ def accepted(name, data, want, expected=None, generation=None, live=False):
     got=subprocess.run(command, capture_output=True).returncode == 0
     assert got == want, (name, got)
 accepted("valid", value(), True)
+v=value(); v["schema"]=2; accepted("measured-scope-format",v,True,live=True)
 accepted("live-helper-required-positive", value(), True, live=True)
 v=value(); v["sources"]["common"]={k: val for k,val in common.items() if k != "bench/scale/cgroup-memory.sh"}
 accepted("legacy-helper-omission-offline",v,True)

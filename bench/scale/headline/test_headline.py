@@ -340,6 +340,31 @@ class ExtractorFailsClosed(unittest.TestCase):
                 with self.assertRaisesRegex(summarize.ExtractionError, "cgroup-memory"):
                     summarize.extract(self.tmp)
 
+    def test_measured_scope_receipt_cannot_lose_its_swap_peak(self):
+        cell = matrix_leg(self.tmp, "matrix-a-r1-s2")
+        (cell / "provenance.json").write_text(json.dumps({"cell": "rustbgpd", "schema": 2}))
+        path = cell / "cgroup-memory"
+        zero = "cg_swap_peak: 0 kB\n"
+        measured = "cg_peak: 812345 kB\ncg_current: 700000 kB\ncg_swap_max: 0\n" + zero
+        path.write_text(measured)
+        row = ["matrix-s2", "a", "1", "daemon_cg_peak", "", "812345", "KiB"]
+        self.assertIn(row, summarize.extract(self.tmp)[0])
+        path.write_text(measured.replace(zero, ""))
+        with self.assertRaisesRegex(summarize.ExtractionError, "cg_swap_peak"):
+            summarize.extract(self.tmp)
+        path.unlink()
+        with self.assertRaisesRegex(summarize.ExtractionError, "cgroup-memory"):
+            summarize.extract(self.tmp)
+        path.write_text("cg_scope: unavailable\n")
+        self.assertNotIn(row, summarize.extract(self.tmp)[0])
+        # The container RTT cell also runs rustbgpd, but never uses the native scope.
+        path.unlink()
+        (cell / "provenance.json").write_text(json.dumps({
+            "cell": "rustbgpd", "schema": 2,
+            "workload": {"inputs": {"RELOADSTALL_CONTAINER_IMAGE_ID": "sha256:" + "a" * 64}},
+        }))
+        self.assertNotIn(row, summarize.extract(self.tmp)[0])
+
     def test_container_memory_rows(self):
         cell = matrix_leg(self.tmp, "matrix-bird-r1-s2")
         self.assertNotIn("container_cg_peak", {r[3] for r in summarize.extract(self.tmp)[0]})

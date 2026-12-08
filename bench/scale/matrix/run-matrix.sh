@@ -361,7 +361,7 @@ write_cell_provenance() {
         --arg generator_hash "${SOURCE_HASHES[$generator]}" \
         --arg reloadstall_hash "${SOURCE_HASHES[target/scale/reloadstall]}" \
         --argjson workload "$workload" --argjson inputs "$inputs" \
-        '{schema:1,cell:$cell,git:{commit:$commit,tree:$tree,dirty:$dirty},toolchain:$toolchain,host:$host,sources:{common:$common,generator:{($generator_path):$generator_hash},reloadstall:{path:"target/scale/reloadstall",sha256:$reloadstall_hash}},workload:($workload + {inputs:$inputs})}' \
+        '{schema:2,cell:$cell,git:{commit:$commit,tree:$tree,dirty:$dirty},toolchain:$toolchain,host:$host,sources:{common:$common,generator:{($generator_path):$generator_hash},reloadstall:{path:"target/scale/reloadstall",sha256:$reloadstall_hash}},workload:($workload + {inputs:$inputs})}' \
         >"$ART/$cell/provenance.json" || return 1
     python3 "$REPO/bench/scale/matrix/verify-provenance.py" \
         "$ART/$cell/provenance.json" "$cell" "$COMPETITOR_GENERATION" --live

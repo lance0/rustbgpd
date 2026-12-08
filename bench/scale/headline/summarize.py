@@ -121,16 +121,16 @@ def read_text(path):
     return path.read_text(errors="replace")
 
 
-# run-matrix.sh's record_scope_memory output, byte for byte. Receipts from
-# before the measured swap peak exist without its line; when it is present it
-# must be zero, or the cgroup peak misses swapped pages.
-CGROUP_MEMORY = re.compile(
-    r"cg_peak: (\d+) kB\ncg_current: \d+ kB\ncg_swap_max: 0\n"
-    r"(?:cg_swap_peak: 0 kB\n)?"
+# Select the contract from cell provenance, not from the line being checked:
+# deleting measured evidence must not turn a new receipt into a legacy one.
+_SCOPE_PEAK = r"cg_peak: (\d+) kB\ncg_current: \d+ kB\ncg_swap_max: 0\n"
+_SCOPE_DETAILS = (
     r"(?:cg_last_sample_anon: \d+ kB\ncg_last_sample_file: \d+ kB\n"
     r"cg_last_sample_file_mapped: \d+ kB\ncg_teardown_anon: \d+ kB\n"
     r"cg_teardown_file: \d+ kB\ncg_teardown_file_mapped: \d+ kB\n)?"
 )
+CGROUP_MEMORY = re.compile(_SCOPE_PEAK + r"cg_swap_peak: 0 kB\n" + _SCOPE_DETAILS)
+LEGACY_CGROUP_MEMORY = re.compile(_SCOPE_PEAK + r"(?:cg_swap_peak: 0 kB\n)?" + _SCOPE_DETAILS)
 
 
 # Native IRR readouts additionally prove the actual swap peak and window.
@@ -260,15 +260,20 @@ def reload_rows(leg, phase, arm, run, daemon_log, expected, campaign):
     return rows
 
 
-def cell_daemon(leg, cell):
-    """The daemon a matrix cell measured, as its runner provenance names it.
-
-    Legs without provenance.json predate it and measured rustbgpd."""
-    provenance = cell / "provenance.json"
-    daemon = json.loads(read_text(provenance)).get("cell") if provenance.exists() else "rustbgpd"
+def cell_identity(leg, cell):
+    """Return the daemon and whether its provenance promises a native scope receipt."""
+    path = cell / "provenance.json"
+    if not path.exists():
+        return "rustbgpd", False
+    provenance = json.loads(read_text(path))
+    daemon, schema = provenance.get("cell"), provenance.get("schema")
+    if type(schema) is not int or schema not in (1, 2):
+        raise ExtractionError(f"{leg.name}: unknown matrix provenance schema {schema!r}")
     if daemon not in DAEMONS:
         raise ExtractionError(f"{leg.name}: provenance.json names cell {daemon!r}, not one of {', '.join(DAEMONS)}")
-    return daemon
+    inputs = provenance.get("workload", {}).get("inputs", {})
+    native = daemon == "rustbgpd" and not inputs.get("RELOADSTALL_CONTAINER_IMAGE_ID")
+    return daemon, schema == 2 and native
 
 
 def matrix_rows(source, exclusions, campaign):
@@ -280,7 +285,8 @@ def matrix_rows(source, exclusions, campaign):
             continue
         log = read_text(cell / "reloadstall.log")
         phase = f"matrix-{scenario}"
-        rustbgpd = cell_daemon(leg, cell) == "rustbgpd"
+        daemon, measured_scope = cell_identity(leg, cell)
+        rustbgpd = daemon == "rustbgpd"
         counts, flap_rounds = {}, {}
         for metric, pattern, unit, required in MATRIX_LINES:
             values = re.findall(pattern, log, re.M)
@@ -325,17 +331,21 @@ def matrix_rows(source, exclusions, campaign):
         rows.append([phase, arm, run, "settled_rss_last_sample", "", rss[-1], "KiB"])
         rows.append([phase, arm, run, "peak_rss_sample", "", max(rss), "KiB"])
         rows += vmhwm_rows(cell / "vmhwm", phase, arm, run)
-        # Legs recorded before the daemon ran in a swap-fenced scope have no cg_peak.
-        # A leg run without a usable scope says so exactly; any other readout
-        # must be the complete producer format, including the swap fence.
-        if (cell / "cgroup-memory").exists():
-            text = read_text(cell / "cgroup-memory")
-            readout = CGROUP_MEMORY.fullmatch(text)
+        # An unavailable scope has no peak to publish. Under schema 2 that
+        # absence must be explicit, and a measured peak must prove zero swap.
+        memory = cell / "cgroup-memory"
+        if measured_scope and not memory.exists():
+            raise ExtractionError(f"{leg.name}: missing cgroup-memory")
+        if memory.exists():
+            text = read_text(memory)
+            readout = (CGROUP_MEMORY if measured_scope else LEGACY_CGROUP_MEMORY).fullmatch(text)
             if readout:
                 rows.append([phase, arm, run, "daemon_cg_peak", "", readout.group(1), "KiB"])
             elif text != "cg_scope: unavailable\n":
                 raise ExtractionError(
-                    f"{leg.name}: cgroup-memory must be 'cg_scope: unavailable', the legacy peak/current/swap-fence readout, or the extended readout with a zero actual swap peak and all cg_last_sample_* and cg_teardown_* fields"
+                    f"{leg.name}: invalid cgroup-memory: expected an unavailable scope or a complete readout "
+                    "with all cg_last_sample_* and cg_teardown_* fields if present; "
+                    "schema 2 native peaks require cg_swap_peak: 0 kB"
                 )
         # Competitor cells recorded before the container readout have none.
         if (cell / "container-memory").exists():
