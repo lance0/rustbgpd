@@ -3870,6 +3870,184 @@ async fn replaced_session_behind_a_full_rib_mailbox_still_sends_its_peer_down() 
     );
 }
 
+/// A reconfigure (`reconcile` false) or a SIGHUP reconcile (`reconcile`
+/// true) re-adds the neighbor under the same RIB peer. The RIB mailbox is
+/// full and the Established session holds an UPDATE behind it, so the
+/// delete's bounded shutdown runs out and aborts the task; its hand-off
+/// delivers the UPDATE and then the `PeerDown` from a task of its own, one
+/// reservation per message. The re-added session replaces it: it names the
+/// old session, and its `PeerUp` waits until that hand-off has delivered
+/// the old session's end, so it cannot overtake it.
+async fn re_add_follows_an_aborted_session_end(reconcile: bool) {
+    let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+    let (rib_tx, mut rib_rx) = mpsc::channel(16);
+    let mut mgr = PeerManager::new(
+        cmd_rx,
+        65001,
+        Ipv4Addr::new(10, 255, 0, 1),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx.clone(),
+        None,
+    );
+    let peer_addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let _ = mgr.allocate_session_id();
+    insert_test_managed_peer_with_asn(
+        &mut mgr,
+        peer_addr,
+        65002,
+        fake_peer_handle(
+            peer_addr,
+            SessionState::Active,
+            None,
+            Arc::new(FakePeerCounters::default()),
+        ),
+        false,
+    );
+    let (mut first, _first_tx) = establish_inbound(&mut mgr, &mut rib_rx, peer_addr).await;
+    let old = mgr.peers[&key(peer_addr)].session_id();
+
+    // The RIB stops draining; the session holds an UPDATE behind it.
+    while rib_rx.try_recv().is_ok() {}
+    while rib_tx
+        .try_send(RibUpdate::ReleasePeer {
+            peer: rustbgpd_rib::PeerId::UNASSIGNED,
+        })
+        .is_ok()
+    {}
+    send_bgp_message(&mut first, &peer_update([203, 0, 113, 0], None)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while mgr.peers[&key(peer_addr)]
+            .handle()
+            .query_state()
+            .await
+            .unwrap()
+            .prefix_count
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the session imports the UPDATE it cannot hand to the RIB");
+
+    let mut changed = make_config(peer_addr, 65002);
+    changed.hold_time = Some(45);
+    if reconcile {
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            mgr.reconcile_peers(Vec::new(), Vec::new(), vec![changed]),
+        )
+        .await
+        .expect("the delete is bounded by the lifecycle timeout");
+        assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+    } else {
+        tokio::time::timeout(Duration::from_secs(10), mgr.reconfigure_peer(changed))
+            .await
+            .expect("the delete is bounded by the lifecycle timeout")
+            .unwrap();
+    }
+    let new = mgr.peers[&key(peer_addr)].session_id();
+    assert_ne!(new, old);
+    let handle = mgr.peers[&key(peer_addr)].handle();
+    assert_eq!(handle.rib_registration_owner(new), Some(old));
+    let registration = handle.rib_registration_state();
+    let mut delivered = Box::pin(registration.delivered());
+    assert!(
+        futures::poll!(delivered.as_mut()).is_pending(),
+        "the re-added session's PeerUp waits for the aborted session's hand-off"
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(RibUpdate::LateSessionEnd(end)) = rib_rx.recv().await
+                && matches!(*end, RibUpdate::PeerDown { session_id, .. } if session_id == old)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the aborted session's PeerDown reaches the RIB once it drains");
+    tokio::time::timeout(Duration::from_secs(5), delivered)
+        .await
+        .expect("the hand-off ends once its PeerDown is delivered");
+}
+
+/// Mutation-red: without inheriting the detached session's registration,
+/// the re-added session names nothing and has no hand-off to wait for.
+#[tokio::test]
+async fn reconfigure_re_add_follows_an_aborted_session_end() {
+    Box::pin(re_add_follows_an_aborted_session_end(false)).await;
+}
+
+/// The SIGHUP reconcile detaches and re-adds a changed neighbor itself,
+/// not through the runtime reconfigure, so the registration must carry
+/// through the shared detach and add.
+/// Mutation-red: with the registration recorded only for the runtime
+/// reconfigure, the reconciled session names nothing.
+#[tokio::test]
+async fn reconcile_re_add_follows_an_aborted_session_end() {
+    Box::pin(re_add_follows_an_aborted_session_end(true)).await;
+}
+
+/// A reconfigure whose add fails restores the previous neighbor under the
+/// same RIB peer. The restored session replaces the registered one the
+/// reconfigure detached, so it names it.
+/// Mutation-red: without the inherited registration the restored session
+/// names nothing, and the RIB keeps the detached session live.
+#[tokio::test]
+async fn reconfigure_restore_after_a_failed_add_names_the_detached_session() {
+    let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+    let (rib_tx, _rib_rx) = mpsc::channel(64);
+    let mut mgr = PeerManager::new(
+        cmd_rx,
+        65001,
+        Ipv4Addr::new(10, 255, 0, 1),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx.clone(),
+        None,
+    );
+    let addr = IpAddr::V6(std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1));
+    let interface = "rustbgpd-test-missing0";
+    let peer = PeerKey::new(addr, Some(interface.to_string()));
+    let mut original = make_config(addr, 65002);
+    original.interface = Some(interface.to_string());
+    original.scope_id = Some(42);
+    mgr.add_peer(original, false).await.unwrap();
+    mgr.disable_peer(peer.clone(), None).await.unwrap();
+    let old = mgr.peers[&peer].session_id();
+    let _outbound = super::policy_apply::register_rib_session_as(
+        &rib_tx,
+        addr,
+        old,
+        None,
+        &mgr.peers[&peer].handle().rib_registration_state(),
+        vec![(Afi::Ipv4, Safi::Unicast)],
+    )
+    .await;
+
+    // Without a scope the interface must resolve, and it does not.
+    let mut replacement = make_config(addr, 65002);
+    replacement.interface = Some(interface.to_string());
+    let Err(error) = mgr.reconfigure_peer(replacement).await else {
+        panic!("the replacement's interface cannot resolve");
+    };
+    assert!(
+        error.to_string().contains("previous peer restored"),
+        "{error}"
+    );
+    let restored = mgr.peers[&peer].session_id();
+    assert_ne!(restored, old);
+    assert_eq!(
+        mgr.peers[&peer].handle().rib_registration_owner(restored),
+        Some(old)
+    );
+}
+
 /// A candidate promoted over an unregistered primary with no earlier owner
 /// names no predecessor. Its TCP then fails and the Idle arm replaces it:
 /// that replacement names the session whose `PeerUp` was admitted.
