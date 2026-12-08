@@ -3,6 +3,15 @@
 This changelog covers the independently published `rustbgpd-wire` crate. Daemon
 and workspace changes remain in the repository-level `CHANGELOG.md`.
 
+## Unreleased
+
+- Encoding a `PathAttribute::Unknown` now clears the four reserved low flag
+  bits (RFC 4271 §4.3: they MUST be zero when sent). An opaque attribute
+  received with them set, such as an unrecognized optional-transitive
+  attribute or the BGP-LS Attribute, used to be propagated with them. The
+  class bits, the Partial rule and the Extended Length form are unchanged,
+  and no public item or signature changes.
+
 ## 0.28.0 - 2026-11-08
 
 - Add `notification::fsm_subcode` constants for the RFC 6608 FSM Error
