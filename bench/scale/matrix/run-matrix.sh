@@ -46,6 +46,11 @@
 #                RELOADSTALL_DUALSTACK=1; filtering: GEN_FILTER_COUNT=K +
 #                RELOADSTALL_FILTER_COUNT=K). RELOADSTALL_IPV4_PREFIXES selects
 #                an exact IPv4 inventory in dual-stack mode; IPv6 gets the rest.
+#              RUSTBGPD_TOOLCHAIN_MEMENTO= (path to a `rustc -Vv` artifact
+#                captured before the quiet interval or an external
+#                compiler-open guard). When set, the runner reads it and never
+#                invokes rustc; when unset, it captures one before the first
+#                cell and reuses it for every cell.
 #              RELOADSTALL_CHANGED_ROW=S|X (rustbgpd cell only) runs one leg of the
 #                report-only changed-row reload campaign. ARTIFACTS_DIR must be
 #                that leg's new folder (see reloadstall/README.md).
@@ -217,6 +222,14 @@ if [ "${1:-}" = --self-test-prepare-order ]; then
     exit $?
 fi
 
+# Exercise the pinned-toolchain handoff without a quiet gate, host lock, or
+# build. With RUSTBGPD_TOOLCHAIN_MEMENTO set this must not invoke rustc.
+if [ "${1:-}" = --self-test-toolchain ]; then
+    [ "$#" -eq 2 ] || exit 2
+    provenance_pinned_toolchain "$2"
+    exit $?
+fi
+
 # Check one changed-row leg. No older mode's default folder has these names, and a leg
 # never reuses a folder, so results can't mix.
 check_changed_row_leg() {
@@ -307,6 +320,10 @@ CAPTURED_TREE=$(git -C "$REPO" rev-parse 'HEAD^{tree}') || exit 1
 CAPTURED_DIRTY=false
 [ -z "$(git -C "$REPO" status --porcelain=v1)" ] || CAPTURED_DIRTY=true
 mkdir -p "$ART"
+PINNED_TOOLCHAIN=$(provenance_pinned_toolchain "$ART/toolchain.txt") || {
+    echo "cannot pin toolchain metadata; set RUSTBGPD_TOOLCHAIN_MEMENTO to a rustc -Vv artifact captured before the quiet interval" >&2
+    exit 1
+}
 
 COMMON_SOURCES=(bench/scale/provenance.sh bench/scale/cgroup-memory.sh bench/scale/matrix/run-matrix.sh
     bench/scale/matrix/verify-provenance.py bench/scale/matrix/rss-sampler.sh
@@ -339,7 +356,7 @@ write_cell_provenance() {
     fi
     jq -n --arg cell "$cell" --arg commit "$CAPTURED_COMMIT" \
         --arg tree "$CAPTURED_TREE" --argjson dirty "$CAPTURED_DIRTY" \
-        --arg toolchain "$(rustc -Vv)" --arg host "$(uname -srvmo)" \
+        --arg toolchain "$PINNED_TOOLCHAIN" --arg host "$(uname -srvmo)" \
         --argjson common "$common" --arg generator_path "$generator" \
         --arg generator_hash "${SOURCE_HASHES[$generator]}" \
         --arg reloadstall_hash "${SOURCE_HASHES[target/scale/reloadstall]}" \

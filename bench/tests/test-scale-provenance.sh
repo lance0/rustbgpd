@@ -18,6 +18,52 @@ if provenance_require_sha256 "$tmp/a" ABC; then exit 1; fi
 ln -s a "$tmp/link"
 if provenance_sha256_file "$tmp/link"; then exit 1; fi
 
+# Toolchain mementos: a pinned artifact is read without invoking rustc, and
+# the runner fails closed instead of capturing one when the pin is unusable.
+toolchain_bin="$tmp/toolchain-bin"
+mkdir -p "$toolchain_bin"
+toolchain_value=$'rustc 1.99.1 (test)\nbinary: rustc\nhost: x86_64-unknown-linux-gnu\nrelease: 1.99.1\nLLVM version: 21.1.0'
+cat >"$toolchain_bin/rustc" <<'EOF'
+#!/usr/bin/env bash
+printf 'call\n' >>"${FAKE_RUSTC_LOG:?}"
+printf '%s\n' 'rustc 1.99.1 (test)' 'binary: rustc' \
+    'host: x86_64-unknown-linux-gnu' 'release: 1.99.1' 'LLVM version: 21.1.0'
+EOF
+chmod +x "$toolchain_bin/rustc"
+: >"$tmp/rustc.log"
+memento="$tmp/toolchain.memento"
+FAKE_RUSTC_LOG="$tmp/rustc.log" PATH="$toolchain_bin:$PATH" \
+    provenance_capture_toolchain_memento "$memento"
+[[ $(cat "$memento") == "$toolchain_value" ]]
+[[ $(wc -l <"$tmp/rustc.log") -eq 1 ]]
+[[ $(FAKE_RUSTC_LOG="$tmp/rustc.log" PATH="$toolchain_bin:$PATH" \
+    provenance_read_toolchain_memento "$memento") == "$toolchain_value" ]]
+[[ $(wc -l <"$tmp/rustc.log") -eq 1 ]]
+: >"$tmp/rustc.log"
+[[ $(RUSTBGPD_TOOLCHAIN_MEMENTO="$memento" FAKE_RUSTC_LOG="$tmp/rustc.log" \
+    PATH="$toolchain_bin:$PATH" provenance_pinned_toolchain "$tmp/unused") == "$toolchain_value" ]]
+[[ ! -s "$tmp/rustc.log" ]]
+[[ ! -e "$tmp/unused" ]]
+if RUSTBGPD_TOOLCHAIN_MEMENTO="$tmp/missing" FAKE_RUSTC_LOG="$tmp/rustc.log" \
+    PATH="$toolchain_bin:$PATH" provenance_pinned_toolchain "$tmp/fallback"; then exit 1; fi
+[[ ! -e "$tmp/fallback" ]]
+[[ ! -s "$tmp/rustc.log" ]]
+: >"$tmp/rustc.log"
+standalone_out=$(
+    unset RUSTBGPD_TOOLCHAIN_MEMENTO
+    FAKE_RUSTC_LOG="$tmp/rustc.log" PATH="$toolchain_bin:$PATH" \
+        provenance_pinned_toolchain "$tmp/standalone"
+)
+[[ $standalone_out == "$toolchain_value" ]]
+[[ $(wc -l <"$tmp/rustc.log") -eq 1 ]]
+cmp -s "$memento" "$tmp/standalone"
+printf 'rustc 1.99.1 (test)\n' >"$tmp/incomplete.memento"
+if provenance_read_toolchain_memento "$tmp/incomplete.memento"; then exit 1; fi
+printf 'not rustc\nhost: x\nrelease: y\n' >"$tmp/foreign.memento"
+if provenance_read_toolchain_memento "$tmp/foreign.memento"; then exit 1; fi
+ln -s "$memento" "$tmp/memento-link"
+if provenance_read_toolchain_memento "$tmp/memento-link"; then exit 1; fi
+
 python3 - "$root" "$tmp" <<'PY'
 import json, pathlib, subprocess, sys
 root, tmp = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
@@ -168,6 +214,33 @@ grep -Fq 'docker run -d --name "$container" --network=host' \
   "$root/bench/scale/matrix/run-matrix.sh"
 # shellcheck disable=SC2016 # searching for literal shell source
 grep -Fq '"$image_id" bird -f' "$root/bench/scale/matrix/run-matrix.sh"
+
+matrix="$root/bench/scale/matrix/run-matrix.sh"
+# The runner consumes the pinned memento; it never captures rustc output itself.
+# shellcheck disable=SC2016 # searching for literal shell source
+grep -Fq 'PINNED_TOOLCHAIN=$(provenance_pinned_toolchain "$ART/toolchain.txt")' "$matrix"
+# shellcheck disable=SC2016 # searching for literal shell source
+grep -Fq -- '--arg toolchain "$PINNED_TOOLCHAIN"' "$matrix"
+# shellcheck disable=SC2016 # searching for literal shell source
+if grep -Fq '$(rustc -Vv)' "$matrix"; then exit 1; fi
+: >"$tmp/rustc.log"
+pin_out=$(RUSTBGPD_TOOLCHAIN_MEMENTO="$memento" FAKE_RUSTC_LOG="$tmp/rustc.log" \
+    PATH="$toolchain_bin:$PATH" "$matrix" --self-test-toolchain "$tmp/runner-unused.memento")
+[[ $pin_out == "$toolchain_value" ]]
+[[ ! -s "$tmp/rustc.log" ]]
+[[ ! -e "$tmp/runner-unused.memento" ]]
+: >"$tmp/rustc.log"
+capture_out=$(env -u RUSTBGPD_TOOLCHAIN_MEMENTO FAKE_RUSTC_LOG="$tmp/rustc.log" \
+    PATH="$toolchain_bin:$PATH" "$matrix" --self-test-toolchain "$tmp/runner-captured.memento")
+[[ $capture_out == "$toolchain_value" ]]
+[[ $(wc -l <"$tmp/rustc.log") -eq 1 ]]
+cmp -s "$memento" "$tmp/runner-captured.memento"
+: >"$tmp/rustc.log"
+if RUSTBGPD_TOOLCHAIN_MEMENTO="$tmp/incomplete.memento" FAKE_RUSTC_LOG="$tmp/rustc.log" \
+    PATH="$toolchain_bin:$PATH" "$matrix" --self-test-toolchain "$tmp/runner-fallback.memento" \
+    >/dev/null 2>&1; then exit 1; fi
+[[ ! -e "$tmp/runner-fallback.memento" ]]
+[[ ! -s "$tmp/rustc.log" ]]
 
 trace="$tmp/prepare.trace"
 image_trace="$tmp/prepare-images.trace"
