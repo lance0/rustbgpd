@@ -4199,6 +4199,8 @@ message AddPathRequest {
   // Any other address is used as given; an IPv6 prefix requires an IPv6
   // next hop, and multicast or broadcast addresses are rejected.
   string next_hop = 3;
+  // AS 0 is rejected with INVALID_ARGUMENT (RFC 7607). The route's path
+  // attributes must fit in one 65535-octet UPDATE.
   repeated uint32 as_path = 4;
   // ORIGIN path attribute: 0 = IGP, 1 = EGP, 2 = INCOMPLETE.
   // Any other value is rejected with INVALID_ARGUMENT.
@@ -4466,12 +4468,14 @@ message FlowSpecAction {
 
 // Traffic-rate-bytes (RFC 8955 §7.1, type 0x8006).
 message FlowSpecTrafficRate {
-  float rate = 1; // bytes/sec; 0.0 = drop
+  // bytes/sec; 0.0 = drop. Negative or NaN returns INVALID_ARGUMENT.
+  float rate = 1;
 }
 
 // Traffic-rate-packets (RFC 8955 §7.1, type 0x800c).
 message FlowSpecTrafficRatePackets {
-  float rate = 1; // packets/sec; 0.0 = drop
+  // packets/sec; 0.0 = drop. Negative or NaN returns INVALID_ARGUMENT.
+  float rate = 1;
 }
 
 message FlowSpecTrafficAction {
@@ -4558,8 +4562,10 @@ message AddFlowSpecRequest {
   // be non-empty and in strictly ascending RFC 8955 type order, with no type
   // repeated; the daemon does not reorder them. Out-of-order or duplicate
   // types, and a rule encoding to more than 4095 NLRI bytes, return
-  // INVALID_ARGUMENT.
+  // INVALID_ARGUMENT, as does a value wider than its component's field.
   repeated FlowSpecComponent components = 2;
+  // Each action type except redirect at most once; a repeated type returns
+  // INVALID_ARGUMENT.
   repeated FlowSpecAction actions = 3;
   repeated uint32 communities = 4;
   // Raw extended communities, sent alongside those built from actions.

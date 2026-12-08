@@ -1004,6 +1004,12 @@ fn build_injected_route(req: proto::AddPathRequest) -> Result<Route, Status> {
         attributes.push(PathAttribute::NextHop(nh));
     }
 
+    // RFC 7607: the encoder refuses AS 0, so the route would never advertise.
+    if req.as_path.contains(&0) {
+        return Err(Status::invalid_argument(
+            "as_path must not contain AS 0 (RFC 7607)",
+        ));
+    }
     if req.as_path.is_empty() {
         attributes.push(PathAttribute::AsPath(AsPath { segments: vec![] }));
     } else {
@@ -1039,6 +1045,7 @@ fn build_injected_route(req: proto::AddPathRequest) -> Result<Route, Status> {
         }
         attributes.push(PathAttribute::LargeCommunities(lcs));
     }
+    validate_attributes_encoded_len(&attributes)?;
 
     Ok(Route {
         prefix,
@@ -1113,6 +1120,7 @@ fn build_injected_flowspec(req: proto::AddFlowSpecRequest) -> Result<FlowSpecRou
             "redirect_ip must not also be supplied as a raw target-IP action",
         ));
     }
+    reject_repeated_flowspec_actions(&req.actions)?;
     for action in &req.actions {
         if let Some(proto::flow_spec_action::Action::RedirectIp(target)) = &action.action {
             match parse_redirect_ip(&target.address)? {
@@ -1144,6 +1152,7 @@ fn build_injected_flowspec(req: proto::AddFlowSpecRequest) -> Result<FlowSpecRou
     if !req.communities.is_empty() {
         attributes.push(PathAttribute::Communities(req.communities));
     }
+    validate_attributes_encoded_len(&attributes)?;
 
     Ok(FlowSpecRoute {
         rule,
@@ -1952,6 +1961,7 @@ impl proto::injection_service_server::InjectionService for InjectionService {
                 )));
             }
         };
+        validate_attributes_encoded_len(&attributes)?;
 
         let router_id = match next_hop {
             IpAddr::V4(v4) => v4,
@@ -2125,15 +2135,39 @@ fn parse_flowspec_components(
                 let prefix = parse_flowspec_prefix(&c.prefix, afi, "source prefix", c.offset)?;
                 FlowSpecComponent::SourcePrefix(prefix)
             }
-            3 => FlowSpecComponent::IpProtocol(parse_numeric_value(&c.value, "ip_protocol")?),
-            4 => FlowSpecComponent::Port(parse_numeric_value(&c.value, "port")?),
-            5 => FlowSpecComponent::DestinationPort(parse_numeric_value(&c.value, "dst_port")?),
-            6 => FlowSpecComponent::SourcePort(parse_numeric_value(&c.value, "src_port")?),
-            7 => FlowSpecComponent::IcmpType(parse_numeric_value(&c.value, "icmp_type")?),
-            8 => FlowSpecComponent::IcmpCode(parse_numeric_value(&c.value, "icmp_code")?),
+            3 => FlowSpecComponent::IpProtocol(parse_numeric_value(
+                &c.value,
+                "ip_protocol",
+                u8::MAX.into(),
+            )?),
+            4 => FlowSpecComponent::Port(parse_numeric_value(&c.value, "port", u16::MAX.into())?),
+            5 => FlowSpecComponent::DestinationPort(parse_numeric_value(
+                &c.value,
+                "dst_port",
+                u16::MAX.into(),
+            )?),
+            6 => FlowSpecComponent::SourcePort(parse_numeric_value(
+                &c.value,
+                "src_port",
+                u16::MAX.into(),
+            )?),
+            7 => FlowSpecComponent::IcmpType(parse_numeric_value(
+                &c.value,
+                "icmp_type",
+                u8::MAX.into(),
+            )?),
+            8 => FlowSpecComponent::IcmpCode(parse_numeric_value(
+                &c.value,
+                "icmp_code",
+                u8::MAX.into(),
+            )?),
             9 => FlowSpecComponent::TcpFlags(parse_bitmask_value(&c.value, "tcp_flags")?),
-            10 => FlowSpecComponent::PacketLength(parse_numeric_value(&c.value, "packet_length")?),
-            11 => FlowSpecComponent::Dscp(parse_numeric_value(&c.value, "dscp")?),
+            10 => FlowSpecComponent::PacketLength(parse_numeric_value(
+                &c.value,
+                "packet_length",
+                u16::MAX.into(),
+            )?),
+            11 => FlowSpecComponent::Dscp(parse_numeric_value(&c.value, "dscp", 63)?),
             12 => {
                 let values = parse_bitmask_value(&c.value, "fragment")?;
                 // Masking here would turn an IPv4-only bit into value 0, which matches
@@ -2144,6 +2178,12 @@ fn parse_flowspec_components(
                          LF (0x08); 0x01 (DF) is IPv4-only",
                     ));
                 }
+                // RFC 8955 §4.2.2.12: one octet whose upper four bits are reserved.
+                if values.iter().any(|v| v.value & !0x0f != 0) {
+                    return Err(Status::invalid_argument(
+                        "fragment: accepts only DF (0x01), IsF (0x02), FF (0x04) and LF (0x08)",
+                    ));
+                }
                 FlowSpecComponent::Fragment(values)
             }
             13 => {
@@ -2152,7 +2192,11 @@ fn parse_flowspec_components(
                         "FlowLabel (type 13) is only valid for IPv6 FlowSpec",
                     ));
                 }
-                FlowSpecComponent::FlowLabel(parse_numeric_value(&c.value, "flow_label")?)
+                FlowSpecComponent::FlowLabel(parse_numeric_value(
+                    &c.value,
+                    "flow_label",
+                    0x000F_FFFF,
+                )?)
             }
             other => {
                 return Err(Status::invalid_argument(format!(
@@ -2178,6 +2222,29 @@ fn validate_flowspec_rule_encoded_len(
         };
         return Err(Status::invalid_argument(format!(
             "invalid FlowSpec rule: {error}"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse attributes that no UPDATE can carry, even one sized for RFC 8654
+/// Extended Messages: export would refuse the route for every peer while the
+/// RIB still lists it. Smaller peer limits stay a per-peer export disposition.
+fn validate_attributes_encoded_len(attributes: &[PathAttribute]) -> Result<(), Status> {
+    let update = rustbgpd_wire::UpdateMessage::try_build(
+        &[],
+        &[],
+        attributes,
+        true,
+        false,
+        rustbgpd_wire::Ipv4UnicastMode::Body,
+    )
+    .map_err(|e| Status::invalid_argument(format!("invalid path attributes: {e}")))?;
+    let len = update.encoded_len();
+    if len > usize::from(rustbgpd_wire::EXTENDED_MAX_MESSAGE_LEN) {
+        return Err(Status::invalid_argument(format!(
+            "path attributes need a {len}-octet UPDATE; one UPDATE carries at most {} octets",
+            rustbgpd_wire::EXTENDED_MAX_MESSAGE_LEN
         )));
     }
     Ok(())
@@ -2274,7 +2341,10 @@ fn split_match_terms(s: &str, label: &str) -> Result<Vec<(String, bool)>, Status
 /// Supports comma-separated OR terms and `&`-separated AND terms. Each term may
 /// start with any combination of `=`, `<`, `>` (e.g. `=80`, `>=1024`, `<4096`).
 /// A bare integer is treated as an exact match for backwards compatibility.
-fn parse_numeric_value(s: &str, label: &str) -> Result<Vec<NumericMatch>, Status> {
+/// Each value must fit `max`, the component's RFC 8955/8956 field width; the
+/// encoder sizes the operand from the value, so a wider value would go out
+/// as an operand longer than the field.
+fn parse_numeric_value(s: &str, label: &str, max: u64) -> Result<Vec<NumericMatch>, Status> {
     let terms = split_match_terms(s, label)?;
     let len = terms.len();
     let mut result = Vec::with_capacity(len);
@@ -2299,6 +2369,11 @@ fn parse_numeric_value(s: &str, label: &str) -> Result<Vec<NumericMatch>, Status
         let value: u64 = value_str.parse().map_err(|e| {
             Status::invalid_argument(format!("{label}: invalid value {token:?}: {e}"))
         })?;
+        if value > max {
+            return Err(Status::invalid_argument(format!(
+                "{label}: value {value} exceeds the field maximum {max}"
+            )));
+        }
         result.push(NumericMatch {
             end_of_list: idx + 1 == len,
             and_bit,
@@ -2368,7 +2443,7 @@ fn flowspec_action_to_ec(
     let wire_action = match inner {
         proto::flow_spec_action::Action::TrafficRate(r) => FlowSpecAction::TrafficRateBytes {
             asn: 0,
-            rate: r.rate,
+            rate: parse_flowspec_rate(r.rate, "traffic_rate")?,
         },
         proto::flow_spec_action::Action::TrafficAction(a) => FlowSpecAction::TrafficAction {
             sample: a.sample,
@@ -2391,7 +2466,7 @@ fn flowspec_action_to_ec(
         proto::flow_spec_action::Action::TrafficRatePackets(r) => {
             FlowSpecAction::TrafficRatePackets {
                 asn: 0,
-                rate: r.rate,
+                rate: parse_flowspec_rate(r.rate, "traffic_rate_packets")?,
             }
         }
         proto::flow_spec_action::Action::Redirect(r) => return parse_redirect(&r.route_target),
@@ -2402,6 +2477,47 @@ fn flowspec_action_to_ec(
         }
     };
     Ok(Some(ExtendedCommunity::from_flowspec_action(&wire_action)))
+}
+
+/// RFC 8955 §7.1/§7.2: a rate MUST NOT be encoded negative, and the encoder
+/// turns a negative or NaN rate into 0, which discards all matching traffic.
+/// Zero stays an explicit discard; positive infinity encodes as given.
+fn parse_flowspec_rate(rate: f32, field: &str) -> Result<f32, Status> {
+    if rate.is_nan() || rate < 0.0 {
+        return Err(Status::invalid_argument(format!(
+            "{field}.rate must be 0 (discard) or positive, got {rate}"
+        )));
+    }
+    Ok(rate)
+}
+
+/// RFC 8955 §7.7: two actions of one type interfere, and a receiver picks
+/// one of them. VRF redirect is exempt: its route targets form a set.
+fn reject_repeated_flowspec_actions(actions: &[proto::FlowSpecAction]) -> Result<(), Status> {
+    let mut seen = 0_u8;
+    for inner in actions.iter().filter_map(|action| action.action.as_ref()) {
+        let (bit, name) = flowspec_action_kind(inner);
+        if seen & bit != 0 {
+            return Err(Status::invalid_argument(format!(
+                "actions: {name} appears more than once; send each action type at most once"
+            )));
+        }
+        seen |= bit;
+    }
+    Ok(())
+}
+
+/// A distinct bit and the field name for each single-valued typed action.
+const fn flowspec_action_kind(action: &proto::flow_spec_action::Action) -> (u8, &'static str) {
+    use proto::flow_spec_action::Action;
+    match action {
+        Action::TrafficRate(_) => (1 << 0, "traffic_rate"),
+        Action::TrafficAction(_) => (1 << 1, "traffic_action"),
+        Action::TrafficMarking(_) => (1 << 2, "traffic_marking"),
+        Action::Redirect(_) => (0, "redirect"),
+        Action::TrafficRatePackets(_) => (1 << 4, "traffic_rate_packets"),
+        Action::RedirectIp(_) => (1 << 5, "redirect_ip"),
+    }
 }
 
 fn parse_redirect_ip(address: &str) -> Result<IpAddr, Status> {
@@ -4564,19 +4680,21 @@ mod tests {
                 value: 80,
             };
             let rendered = crate::rib_service::format_numeric_ops(std::slice::from_ref(&op));
-            let parsed = parse_numeric_value(&rendered, "port")
+            let parsed = parse_numeric_value(&rendered, "port", u16::MAX.into())
                 .unwrap_or_else(|error| panic!("{rendered:?}: {error}"));
             assert_eq!(parsed, vec![op], "{rendered:?}");
         }
         assert_eq!(
-            parse_numeric_value("!80", "port").unwrap_err().code(),
+            parse_numeric_value("!80", "port", u16::MAX.into())
+                .unwrap_err()
+                .code(),
             tonic::Code::InvalidArgument
         );
     }
 
     #[test]
     fn parse_numeric_value_supports_multiple_terms() {
-        let ops = parse_numeric_value(">=1024 & <=65535", "port").unwrap();
+        let ops = parse_numeric_value(">=1024 & <=65535", "port", u16::MAX.into()).unwrap();
         assert_eq!(ops.len(), 2);
         assert!(!ops[0].and_bit);
         assert!(ops[0].gt);
@@ -9078,3 +9196,6 @@ mod vpn_flowspec_validation_tests;
 
 #[cfg(test)]
 mod vpn_flowspec_tests;
+
+#[cfg(test)]
+mod input_validation_tests;

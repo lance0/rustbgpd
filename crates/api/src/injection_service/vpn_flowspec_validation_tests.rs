@@ -15,7 +15,9 @@ fn vpn_request(family: proto::AddressFamily) -> proto::AddFlowSpecRequest {
     }
 }
 
-async fn rejected_before_rib<T>(call: impl std::future::Future<Output = Result<T, Status>>) {
+pub(super) async fn rejected_before_rib<T>(
+    call: impl std::future::Future<Output = Result<T, Status>>,
+) {
     let result = tokio::time::timeout(std::time::Duration::from_secs(1), call)
         .await
         .expect("invalid input must not wait for the RIB");
@@ -25,7 +27,10 @@ async fn rejected_before_rib<T>(call: impl std::future::Future<Output = Result<T
     );
 }
 
-async fn reject_add_modes(service: &InjectionService, request: &proto::AddFlowSpecRequest) {
+pub(super) async fn reject_add_modes(
+    service: &InjectionService,
+    request: &proto::AddFlowSpecRequest,
+) {
     let lease = Some(proto::InjectionLease {
         owner: "scope-check".into(),
         lease_seconds: 30,
@@ -52,7 +57,10 @@ async fn reject_add_modes(service: &InjectionService, request: &proto::AddFlowSp
     .await;
 }
 
-async fn reject_key_modes(service: &InjectionService, request: &proto::AddFlowSpecRequest) {
+pub(super) async fn reject_key_modes(
+    service: &InjectionService,
+    request: &proto::AddFlowSpecRequest,
+) {
     reject_add_modes(service, request).await;
     rejected_before_rib(
         service.delete_flow_spec(Request::new(proto::DeleteFlowSpecRequest {
@@ -681,7 +689,7 @@ async fn ipv6_fragment_refuses_ipv4_only_and_reserved_bits() {
 #[test]
 fn vpn_many_typed_targets_keep_exact_duplicate_checks() {
     let mut request = vpn_request(proto::AddressFamily::L3vpnIpv6Flowspec);
-    request.route_targets = (0..8192).map(|value| format!("65000:{value}")).collect();
+    request.route_targets = (0..8000).map(|value| format!("65000:{value}")).collect();
     let route = build_injected_flowspec(request.clone()).unwrap();
     assert_eq!(
         route
@@ -690,9 +698,9 @@ fn vpn_many_typed_targets_keep_exact_duplicate_checks() {
             .find_map(PathAttribute::extended_communities)
             .unwrap()
             .len(),
-        8192
+        8000
     );
-    request.route_targets.push("65000:8191".into());
+    request.route_targets.push("65000:7999".into());
     assert_eq!(
         build_injected_flowspec(request).unwrap_err().code(),
         tonic::Code::InvalidArgument

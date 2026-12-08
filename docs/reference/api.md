@@ -2560,6 +2560,14 @@ the 2-octet-AS community instead, so the asdot+ spelling is what keeps the
 The [v1 controller boundary](v1-stable-contract.md#flowspec-controller-boundary)
 pins these typed actions, packet rate included, as API shape only: it makes
 no forwarding or enforcement guarantee for any action.
+Each typed action type other than the VRF `redirect` may appear at most once
+in `actions`; a repeated type returns `INVALID_ARGUMENT`, because two values
+of one action interfere (RFC 8955 §7.7). Traffic-rate-bytes and
+traffic-rate-packets are distinct types and may be combined, and a rule may
+carry several VRF redirect route targets. A typed `traffic_rate` or
+`traffic_rate_packets` must be zero or positive: zero discards matching
+traffic, and a negative or NaN rate returns `INVALID_ARGUMENT` instead of
+being encoded as zero.
 `AddFlowSpec` does not deduplicate the existing actions against raw values:
 send each action once, typed or raw. The new `redirect_ip` rejects any raw
 target-IP action in either list when a typed target-IP action is also present,
@@ -3731,6 +3739,14 @@ on every reconcile pass:
 | `PATH_INJECT_OUTCOME_UNCHANGED` | An identical local route already existed. The stored route, including its RPKI validation state, is kept and nothing is redistributed. |
 | `PATH_INJECT_OUTCOME_UNSPECIFIED` | The daemon predates the field. |
 
+`as_path` must not contain AS 0 (RFC 7607). The route's path attributes must
+fit in one UPDATE of 65535 octets, the RFC 8654 Extended Message limit, so
+oversized community, extended-community, large-community or `as_path` lists
+return `INVALID_ARGUMENT` before mutation. The same bound applies to the
+attributes of `AddFlowSpec` and `AddEvpnRoute`. A route that fits only an
+Extended Message is still accepted, but is not sent on a session without
+Extended Messages.
+
 The outcome compares the new route with the previous *local* route only, as
 for FlowSpec: replacing a local route that a received route out-selects still
 reports `REPLACED`, although nothing changes on the wire. `0.0.0.0` and `::`
@@ -4535,7 +4551,11 @@ Prefix lengths must be at most 32 for IPv4 or 128 for IPv6; oversized
 lengths are rejected rather than clamped. IPv4 prefix offsets must be zero.
 For IPv6, use length and offset both zero for an all-address match; otherwise
 `offset < length <= 128`. The API canonicalizes skipped leading bits to
-zero before forming the rule key. These checks apply to global and VPN
+zero before forming the rule key. Each numeric value must fit its field:
+at most 255 for IP protocol, ICMP type and ICMP code, 65535 for the port
+components and packet length, 63 for DSCP, and 1048575 for the IPv6 Flow
+Label. A fragment value may set only DF (`0x01`, IPv4 only), IsF (`0x02`),
+FF (`0x04`) and LF (`0x08`). These checks apply to global and VPN
 adds, deletes and export-disposition queries.
 
 #### FlowSpec injection contract

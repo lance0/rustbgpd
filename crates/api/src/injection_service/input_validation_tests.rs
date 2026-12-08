@@ -1,0 +1,313 @@
+use super::vpn_flowspec_validation_tests::{
+    reject_add_modes, reject_key_modes, rejected_before_rib,
+};
+use super::*;
+use proto::flow_spec_action::Action;
+use proto::injection_service_server::InjectionService as _;
+
+fn make_service() -> InjectionService {
+    // The receiver is dropped: an accepted request would fail UNAVAILABLE,
+    // so INVALID_ARGUMENT proves the refusal came before the RIB.
+    let (tx, _rx) = mpsc::channel(16);
+    InjectionService::new(tx, AuthTier::OperatorOnly, Arc::new(InjectionLeases::new()))
+}
+
+fn flowspec_request(actions: Vec<Action>) -> proto::AddFlowSpecRequest {
+    proto::AddFlowSpecRequest {
+        afi_safi: proto::AddressFamily::Ipv4Flowspec as i32,
+        components: vec![proto::FlowSpecComponent {
+            r#type: 1,
+            prefix: "192.0.2.0/24".into(),
+            ..Default::default()
+        }],
+        actions: actions
+            .into_iter()
+            .map(|action| proto::FlowSpecAction {
+                action: Some(action),
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn component_request(
+    afi: proto::AddressFamily,
+    kind: u32,
+    value: &str,
+) -> proto::AddFlowSpecRequest {
+    proto::AddFlowSpecRequest {
+        afi_safi: afi as i32,
+        components: vec![proto::FlowSpecComponent {
+            r#type: kind,
+            value: value.into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+fn path_request() -> proto::AddPathRequest {
+    proto::AddPathRequest {
+        prefix: "10.0.0.0".into(),
+        prefix_length: 24,
+        next_hop: "192.0.2.1".into(),
+        ..Default::default()
+    }
+}
+
+fn evpn_request(route_targets: Vec<String>) -> proto::AddEvpnRouteRequest {
+    proto::AddEvpnRouteRequest {
+        route_type: 2,
+        rd: "65000:100".into(),
+        mac: "02:00:00:aa:bb:cc".into(),
+        label: 100,
+        next_hop: "10.0.0.2".into(),
+        route_targets,
+        ..Default::default()
+    }
+}
+
+const fn rate(rate: f32) -> Action {
+    Action::TrafficRate(proto::FlowSpecTrafficRate { rate })
+}
+
+const fn rate_packets(rate: f32) -> Action {
+    Action::TrafficRatePackets(proto::FlowSpecTrafficRatePackets { rate })
+}
+
+#[tokio::test]
+async fn negative_or_nan_flowspec_rates_are_refused() {
+    let service = make_service();
+    for value in [-1.0, f32::NAN, f32::NEG_INFINITY, -f32::MIN_POSITIVE] {
+        for action in [rate(value), rate_packets(value)] {
+            reject_add_modes(&service, &flowspec_request(vec![action])).await;
+        }
+    }
+}
+
+#[test]
+fn zero_and_positive_flowspec_rates_are_accepted() {
+    for value in [0.0, -0.0, 1.5, 1_000_000.0, f32::INFINITY] {
+        for (action, subtype) in [(rate(value), 0x06), (rate_packets(value), 0x0c)] {
+            let route = build_injected_flowspec(flowspec_request(vec![action]))
+                .unwrap_or_else(|error| panic!("rate {value}: {error}"));
+            let Some(PathAttribute::ExtendedCommunities(ecs)) = route
+                .attributes
+                .iter()
+                .find(|attr| matches!(attr, PathAttribute::ExtendedCommunities(_)))
+            else {
+                panic!("rate {value}: no action community");
+            };
+            let bytes = ecs[0].as_u64().to_be_bytes();
+            assert_eq!(bytes[..2], [0x80, subtype]);
+            let encoded = f32::from_be_bytes(bytes[4..].try_into().unwrap());
+            assert_eq!(encoded.to_bits(), value.abs().to_bits(), "rate {value}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn duplicated_flowspec_action_types_are_refused() {
+    let service = make_service();
+    let marking = |dscp| Action::TrafficMarking(proto::FlowSpecTrafficMarking { dscp });
+    let traffic_action = |terminal| {
+        Action::TrafficAction(proto::FlowSpecTrafficAction {
+            sample: false,
+            terminal,
+        })
+    };
+    let redirect_ip = |address: &str| {
+        Action::RedirectIp(proto::FlowSpecRedirectIp {
+            address: address.into(),
+            copy: false,
+        })
+    };
+    for actions in [
+        vec![rate(100.0), rate(200.0)],
+        vec![rate_packets(100.0), rate(5.0), rate_packets(100.0)],
+        vec![marking(10), marking(46)],
+        vec![traffic_action(true), traffic_action(false)],
+        vec![redirect_ip("192.0.2.10"), redirect_ip("2001:db8::10")],
+    ] {
+        let request = flowspec_request(actions);
+        reject_add_modes(&service, &request).await;
+        let error = build_injected_flowspec(request).unwrap_err();
+        assert!(error.message().contains("more than once"), "{error}");
+    }
+}
+
+#[test]
+fn one_flowspec_action_of_each_type_is_accepted() {
+    let route = build_injected_flowspec(flowspec_request(vec![
+        rate(100.0),
+        rate_packets(10.0),
+        Action::TrafficAction(proto::FlowSpecTrafficAction {
+            sample: true,
+            terminal: false,
+        }),
+        Action::TrafficMarking(proto::FlowSpecTrafficMarking { dscp: 46 }),
+        // VRF redirect targets form a set, like route targets.
+        Action::Redirect(proto::FlowSpecRedirect {
+            route_target: "65000:1".into(),
+        }),
+        Action::Redirect(proto::FlowSpecRedirect {
+            route_target: "192.0.2.1:2".into(),
+        }),
+        Action::RedirectIp(proto::FlowSpecRedirectIp {
+            address: "192.0.2.10".into(),
+            copy: false,
+        }),
+    ]))
+    .unwrap();
+    let Some(PathAttribute::ExtendedCommunities(ecs)) = route
+        .attributes
+        .iter()
+        .find(|attr| matches!(attr, PathAttribute::ExtendedCommunities(_)))
+    else {
+        panic!("no action communities");
+    };
+    assert_eq!(ecs.len(), 7);
+}
+
+#[tokio::test]
+async fn add_path_refuses_as_zero_anywhere_in_as_path() {
+    let service = make_service();
+    for as_path in [
+        vec![0],
+        vec![0, 65001],
+        vec![65001, 0],
+        vec![65001, 0, 65002],
+    ] {
+        let request = proto::AddPathRequest {
+            as_path,
+            ..path_request()
+        };
+        rejected_before_rib(service.add_path(Request::new(request.clone()))).await;
+        rejected_before_rib(
+            service.add_leased_path(Request::new(proto::AddLeasedPathRequest {
+                path: Some(request),
+                lease: Some(proto::InjectionLease {
+                    owner: "as-zero".into(),
+                    lease_seconds: 30,
+                }),
+            })),
+        )
+        .await;
+    }
+    assert!(
+        build_injected_route(proto::AddPathRequest {
+            as_path: vec![65001, 4_200_000_000],
+            ..path_request()
+        })
+        .is_ok()
+    );
+}
+
+/// The smallest list of `entry`-octet values that no UPDATE can carry: the
+/// fixed attributes of `path_request` plus one extended-length attribute.
+#[tokio::test]
+async fn add_path_refuses_attribute_lists_no_update_can_carry() {
+    let service = make_service();
+    // 23 octets of header and length fields, ORIGIN 4, empty AS_PATH 3,
+    // NEXT_HOP 7, and a 4-octet extended-length attribute header.
+    let room = usize::from(rustbgpd_wire::EXTENDED_MAX_MESSAGE_LEN) - 23 - 4 - 3 - 7 - 4;
+    let fits = |entry: usize| room / entry;
+    let cases = [
+        proto::AddPathRequest {
+            communities: vec![65000 << 16; fits(4) + 1],
+            ..path_request()
+        },
+        proto::AddPathRequest {
+            extended_communities: vec![0x0002_fde8_0000_0001; fits(8) + 1],
+            ..path_request()
+        },
+        proto::AddPathRequest {
+            large_communities: (0..=fits(12)).map(|i| format!("65000:1:{i}")).collect(),
+            ..path_request()
+        },
+        proto::AddPathRequest {
+            // Each 255-ASN segment adds a 2-octet segment header.
+            as_path: vec![65001; 16_400],
+            ..path_request()
+        },
+    ];
+    for (case, request) in cases.into_iter().enumerate() {
+        let error = build_injected_route(request.clone())
+            .err()
+            .unwrap_or_else(|| panic!("case {case} accepted"));
+        assert!(error.message().contains("one UPDATE carries"), "{error}");
+        rejected_before_rib(service.add_path(Request::new(request))).await;
+    }
+
+    // The largest lists that fit still install, though they exceed 4096 octets.
+    for request in [
+        proto::AddPathRequest {
+            communities: vec![65000 << 16; fits(4)],
+            ..path_request()
+        },
+        proto::AddPathRequest {
+            extended_communities: vec![0x0002_fde8_0000_0001; fits(8)],
+            ..path_request()
+        },
+        proto::AddPathRequest {
+            large_communities: (0..fits(12)).map(|i| format!("65000:1:{i}")).collect(),
+            ..path_request()
+        },
+        proto::AddPathRequest {
+            as_path: vec![65001; 16_000],
+            ..path_request()
+        },
+    ] {
+        build_injected_route(request).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn add_evpn_route_refuses_route_targets_no_update_can_carry() {
+    let service = make_service();
+    let route_targets = vec!["65000:200".to_string(); 8_200];
+    rejected_before_rib(service.add_evpn_route(Request::new(evpn_request(route_targets)))).await;
+    // A list well past 4096 octets still reaches the RIB (UNAVAILABLE here).
+    let error = service
+        .add_evpn_route(Request::new(evpn_request(vec![
+            "65000:200".to_string();
+            2_000
+        ])))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unavailable);
+}
+
+#[tokio::test]
+async fn add_flow_spec_refuses_communities_no_update_can_carry() {
+    let service = make_service();
+    let mut request = flowspec_request(vec![]);
+    request.communities = vec![65000 << 16; 16_400];
+    reject_add_modes(&service, &request).await;
+    request.communities.truncate(16_000);
+    build_injected_flowspec(request).unwrap();
+}
+
+#[tokio::test]
+async fn flowspec_numeric_components_are_bounded_to_their_field_width() {
+    use proto::AddressFamily::{Ipv4Flowspec, Ipv6Flowspec};
+    let service = make_service();
+    for (afi, kind, refused, accepted) in [
+        (Ipv4Flowspec, 3, "256", "255"),
+        (Ipv4Flowspec, 4, "70000", "65535"),
+        (Ipv4Flowspec, 5, "65536", "65535"),
+        (Ipv4Flowspec, 6, ">=1 & <=65536", ">=1 & <=65535"),
+        (Ipv4Flowspec, 7, "256", "255"),
+        (Ipv4Flowspec, 8, "256", "255"),
+        (Ipv4Flowspec, 10, "70000", "65535"),
+        (Ipv4Flowspec, 11, "64", "63"),
+        (Ipv4Flowspec, 11, "300", "0"),
+        (Ipv6Flowspec, 13, "1048576", "1048575"),
+        (Ipv4Flowspec, 12, "0x0102", "0x0f"),
+        (Ipv4Flowspec, 12, "0x10", "0x01"),
+    ] {
+        reject_key_modes(&service, &component_request(afi, kind, refused)).await;
+        build_injected_flowspec(component_request(afi, kind, accepted))
+            .unwrap_or_else(|error| panic!("type {kind} {accepted:?}: {error}"));
+    }
+}
