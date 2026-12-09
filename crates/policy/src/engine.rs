@@ -714,16 +714,37 @@ impl RouteModifications {
 }
 
 /// The standard communities an honor tail reads: the received ones plus
-/// those `staged` adds, or `None` when nothing is staged (the received
-/// slice is used as is). Staged removes are not subtracted, so an operator
-/// remove cannot hide a received marker from the tail. The live walk, the
-/// dry run and explain share this, so they cannot disagree.
+/// the `staged` adds. Staged removes are not subtracted, so an operator
+/// remove cannot hide a received marker from the tail. `None` (read the
+/// received slice as is) unless the adds carry the tail's `marker` and the
+/// received communities lack it, so a route tagged with other communities
+/// allocates nothing. A tail of another shape (`marker` `None`) takes the
+/// union whenever anything is staged. The live walk, the dry run and
+/// explain share this, so they cannot disagree.
 pub(crate) fn honor_tail_communities(
     received: &[u32],
     staged: Option<&RouteModifications>,
+    marker: Option<u32>,
 ) -> Option<Vec<u32>> {
     let added = &staged?.communities_add;
-    (!added.is_empty()).then(|| [received, added.as_slice()].concat())
+    let changes_match = match marker {
+        Some(marker) => added.contains(&marker) && !received.contains(&marker),
+        None => !added.is_empty(),
+    };
+    changes_match.then(|| [received, added.as_slice()].concat())
+}
+
+/// The one standard community an honor tail matches: its single
+/// statement's single `match_community` criterion. `None` for any other
+/// shape.
+pub(crate) fn honor_marker(policy: &Policy) -> Option<u32> {
+    match policy.entries.as_slice() {
+        [statement] => match statement.match_community.as_slice() {
+            [CommunityMatch::Standard { value }] => Some(*value),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Merge add/remove lists where equality is exact and later policy wins.

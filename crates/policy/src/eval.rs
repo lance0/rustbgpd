@@ -1193,16 +1193,17 @@ enum PolicyDecision<'a> {
 }
 
 /// The communities a built-in honor tail reads ([`PolicySource::HonorTail`]),
-/// or `None` for every other policy and when nothing is staged.
+/// or `None` for every other policy and whenever the received slice suffices.
 fn honor_tail_context(
     policy: &CompiledPolicy,
     ctx: &RouteContext<'_>,
     staged: Option<&RouteModifications>,
 ) -> Option<Vec<u32>> {
-    if policy.source == PolicySource::HonorTail {
-        honor_tail_communities(ctx.communities, staged)
-    } else {
-        None
+    match policy.source {
+        PolicySource::HonorTail { marker } => {
+            honor_tail_communities(ctx.communities, staged, marker)
+        }
+        _ => None,
     }
 }
 

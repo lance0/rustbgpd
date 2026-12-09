@@ -182,7 +182,11 @@ pub fn explain_chain_statements(
         }
         // Same honor-tail context as the live walk.
         let tail = if named.honor_tail {
-            super::honor_tail_communities(ctx.communities, Some(&accumulated))
+            super::honor_tail_communities(
+                ctx.communities,
+                Some(&accumulated),
+                super::honor_marker(&named.policy),
+            )
         } else {
             None
         };

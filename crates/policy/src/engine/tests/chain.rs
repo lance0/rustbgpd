@@ -369,3 +369,35 @@ fn evaluate_chain_none_returns_permit() {
     );
     assert_eq!(r.action, PolicyAction::Permit);
 }
+
+#[test]
+fn honor_tail_reads_staged_adds_only_when_they_carry_its_marker() {
+    let blackhole = rustbgpd_wire::COMMUNITY_BLACKHOLE;
+    let tag = 65_000 << 16 | 1;
+    let staged = |community| RouteModifications {
+        communities_add: vec![community],
+        ..RouteModifications::default()
+    };
+    let (tagged, requested) = (staged(tag), staged(blackhole));
+    let marker = Some(blackhole);
+    assert_eq!(honor_tail_communities(&[], None, marker), None);
+    assert_eq!(
+        honor_tail_communities(&[], Some(&tagged), marker),
+        None,
+        "an unrelated staged tag allocates nothing"
+    );
+    assert_eq!(
+        honor_tail_communities(&[blackhole], Some(&requested), marker),
+        None,
+        "the received communities already match"
+    );
+    assert_eq!(
+        honor_tail_communities(&[tag], Some(&requested), marker),
+        Some(vec![tag, blackhole])
+    );
+    assert_eq!(
+        honor_tail_communities(&[blackhole], Some(&tagged), None),
+        Some(vec![blackhole, tag]),
+        "a tail of unknown shape reads the union"
+    );
+}

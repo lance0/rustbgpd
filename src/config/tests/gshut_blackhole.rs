@@ -497,6 +497,13 @@ fn honor_blackhole_scopes_a_policy_added_blackhole() {
         r#""add-blackhole""#,
         65002,
     );
+    assert_eq!(
+        chain.compiled().policies.last().map(|tail| tail.source),
+        Some(rustbgpd_policy::ir::PolicySource::HonorTail {
+            marker: Some(rustbgpd_wire::COMMUNITY_BLACKHOLE),
+        }),
+        "the tail takes the marker fast path"
+    );
     let result = evaluate_honor_chain(&chain, &[]);
     assert_eq!(result.action, rustbgpd_policy::PolicyAction::Permit);
     assert!(
@@ -612,6 +619,53 @@ fn policy_added_blackhole_is_untouched_without_an_honor_tail() {
             result.modifications.communities_add,
             vec![rustbgpd_wire::COMMUNITY_BLACKHOLE],
             "{knobs}, AS{peer_asn}: no tail, the operator's add stands alone"
+        );
+    }
+}
+
+#[test]
+fn honor_blackhole_ignores_an_add_a_later_rpol_member_removes() {
+    for removal in [
+        "remove community BLACKHOLE",
+        "remove community in blackhole-requests",
+    ] {
+        let dir = rpol_config_dir(
+            &format!(
+                "community-set blackhole-requests {{ BLACKHOLE, 65000:666 }}\n\
+                 policy strip-blackhole {{ default-action accept term t {{ {removal} }} }}"
+            ),
+            r#""add-blackhole", "strip-blackhole""#,
+        );
+        let path = dir.path().join("config.toml");
+        let toml = fs::read_to_string(&path)
+            .unwrap()
+            .replacen(
+                "listen_port = 179\n",
+                "listen_port = 179\nhonor_blackhole = true\n",
+                1,
+            )
+            .replacen(
+                "[policy.definitions.toml-pass]",
+                &format!("{ADD_BLACKHOLE}\n[policy.definitions.toml-pass]"),
+                1,
+            );
+        fs::write(&path, toml).unwrap();
+        let config = load_dir(&dir).expect("mixed config loads");
+        let (import, _) = config
+            .effective_policy_chains_for_neighbor(&config.neighbors[0])
+            .unwrap();
+        let result = evaluate_honor_chain(&import.expect("configured chain"), &[]);
+        assert!(
+            !result
+                .modifications
+                .communities_add
+                .contains(&rustbgpd_wire::COMMUNITY_BLACKHOLE)
+                && !result
+                    .modifications
+                    .communities_add
+                    .contains(&rustbgpd_wire::COMMUNITY_NO_ADVERTISE),
+            "`{removal}` cancels the add, so the tail must not fire: {:?}",
+            result.modifications
         );
     }
 }

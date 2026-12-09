@@ -258,7 +258,9 @@ pub fn compile_chain(chain: &PolicyChain, store: &mut SetStore) -> CompiledChain
                 .collect(),
             default_action: named.policy.default_action,
             source: if named.honor_tail {
-                PolicySource::HonorTail
+                PolicySource::HonorTail {
+                    marker: crate::engine::honor_marker(&named.policy),
+                }
             } else {
                 PolicySource::Toml
             },
