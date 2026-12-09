@@ -882,7 +882,7 @@ impl PeerSession {
             // The last frames of a closed connection see it too, even behind
             // held messages.
             let expired = if all {
-                self.expire_refresh_accounting_windows_now()
+                self.settle_refresh_windows_for_closed_drain()
             } else {
                 self.expire_refresh_accounting_windows()
             };

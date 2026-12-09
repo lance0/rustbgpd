@@ -245,7 +245,11 @@ impl PeerSession {
                 .refresh_accounting
                 .windows
                 .iter()
-                .filter(|&(_, window)| window.deadline <= now && !window.timeout_held)
+                .filter(|&(&family, window)| {
+                    window.deadline <= now
+                        && !window.timeout_held
+                        && !self.refresh_begin_held(family)
+                })
                 .min_by_key(|&(&(afi, safi), window)| (window.deadline, afi as u16, safi as u8))
                 .map(|(&family, _)| family);
             let Some((afi, safi)) = next_due else {
@@ -298,27 +302,44 @@ impl PeerSession {
         }
     }
 
-    /// [`Self::expire_refresh_accounting_windows`] for a connection the peer
-    /// has closed: a timeout queued behind held messages is applied to the
-    /// max-prefix counts at once, not when the RIB admits it. Nothing more is
-    /// read, so the drained frames would otherwise be counted against
-    /// identities the correction sweeps, and a false breach would turn a
-    /// TCP failure into a latched shutdown. The RIB still gets the timeout
-    /// in stream order; its admission then finds the window already closed.
-    pub(super) fn expire_refresh_accounting_windows_now(&mut self) -> Result<(), ()> {
+    /// The refresh correction before each frame of a connection the peer has
+    /// closed. Nothing more is read, so a window end queued behind held
+    /// messages (a due timeout, or a peer `EoRR`) is applied to the
+    /// max-prefix counts at once, not when the RIB admits it: the drained
+    /// frames would otherwise be counted against identities it sweeps, and a
+    /// false breach would turn a TCP failure into a latched shutdown. The RIB
+    /// still gets each end in stream order.
+    pub(super) fn settle_refresh_windows_for_closed_drain(&mut self) -> Result<(), ()> {
         loop {
             self.expire_refresh_accounting_windows()?;
-            let Some((afi, safi)) = self
-                .refresh_accounting
-                .windows
-                .iter()
-                .find(|(_, window)| window.timeout_held)
-                .map(|(&family, _)| family)
-            else {
+            let mut ended = Vec::new();
+            for (_, then) in &mut self.rib_backlog {
+                if let super::inbound::OnRibAdmission::EndRefreshAccounting(afi, safi) = *then {
+                    *then = super::inbound::OnRibAdmission::Nothing;
+                    ended.push((afi, safi));
+                }
+            }
+            if ended.is_empty() {
                 return Ok(());
-            };
-            self.end_refresh_accounting(afi, safi);
+            }
+            for (afi, safi) in ended {
+                self.end_refresh_accounting(afi, safi);
+            }
         }
+    }
+
+    /// A peer `BoRR` for `family` is held for the RIB. Once admitted it
+    /// replaces the family's window, so that window does not time out
+    /// meanwhile: the timeout would queue behind the `BoRR` and end the new
+    /// refresh in the RIB.
+    fn refresh_begin_held(&self, family: Family) -> bool {
+        self.rib_backlog.iter().any(|(_, then)| {
+            matches!(
+                then,
+                super::inbound::OnRibAdmission::BeginRefreshAccounting(afi, safi)
+                    if (*afi, *safi) == family
+            )
+        })
     }
 
     /// A timed-out window's correction is queued and not yet admitted: an

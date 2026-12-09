@@ -10,3 +10,8 @@
   Cease, so a restarting peer's routes were flushed instead of retained
   through graceful restart. The timed-out refresh is now applied before those
   UPDATEs are counted; a peer still over the limit trips as before.
+- A new Beginning-of-RIB-Refresh that is still waiting for the RIB is no
+  longer ended by the timeout of the refresh it replaces. Past the
+  daemon-wide ingest bound, the old refresh's timeout could be queued behind
+  it, and the RIB then ended the new refresh at once and removed the peer's
+  routes it had not yet re-announced.
