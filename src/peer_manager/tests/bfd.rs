@@ -77,6 +77,13 @@ fn coupled_mgr(
     (mgr, desired_rx)
 }
 
+fn handshake_timeout(peer: IpAddr) -> crate::bfd_runtime::BfdStateChange {
+    crate::bfd_runtime::BfdStateChange {
+        previous: Some(rustbgpd_bfd::SessionState::Init),
+        ..down(peer)
+    }
+}
+
 /// The actor draining our own session to `AdminDown` on a local disable/delete
 /// (`remote_admin_down = false`) — distinct from a remote `AdminDown`.
 fn local_admin_down(peer: IpAddr) -> crate::bfd_runtime::BfdStateChange {
@@ -86,7 +93,7 @@ fn local_admin_down(peer: IpAddr) -> crate::bfd_runtime::BfdStateChange {
         state: rustbgpd_bfd::SessionState::AdminDown,
         diagnostic: rustbgpd_bfd::Diagnostic::AdministrativelyDown,
         remote_admin_down: false,
-        resync: false,
+        previous: Some(rustbgpd_bfd::SessionState::Up),
     }
 }
 
@@ -98,7 +105,7 @@ fn up_ack(peer: IpAddr) -> crate::bfd_runtime::BfdStateChange {
         state: rustbgpd_bfd::SessionState::Up,
         diagnostic: rustbgpd_bfd::Diagnostic::None,
         remote_admin_down: false,
-        resync: true,
+        previous: None,
     }
 }
 
@@ -111,7 +118,7 @@ pub(super) fn down_ack(peer: IpAddr) -> crate::bfd_runtime::BfdStateChange {
         state: rustbgpd_bfd::SessionState::Down,
         diagnostic: rustbgpd_bfd::Diagnostic::ControlDetectionTimeExpired,
         remote_admin_down: false,
-        resync: true,
+        previous: None,
     }
 }
 
@@ -398,7 +405,7 @@ async fn ack_is_release_only_never_tears_down() {
 }
 
 #[tokio::test]
-async fn genuine_init_transition_does_not_tear_bgp_down() {
+async fn nonstrict_handshake_timeout_does_not_tear_bgp_down() {
     let peer: IpAddr = "10.0.0.2".parse().unwrap();
     let counters = Arc::new(BfdCouplingCounters::default());
     let (mut mgr, _rx) = coupled_mgr(peer, false, fake_bfd_peer_handle(counters.clone()));
@@ -408,11 +415,35 @@ async fn genuine_init_transition_does_not_tear_bgp_down() {
         state: rustbgpd_bfd::SessionState::Init,
         diagnostic: rustbgpd_bfd::Diagnostic::None,
         remote_admin_down: false,
-        resync: false,
+        previous: Some(rustbgpd_bfd::SessionState::Down),
     })
     .await;
+    mgr.handle_bfd_state_change(handshake_timeout(peer)).await;
+    // Drain the fake session's FIFO through a marker before reading its counters.
+    mgr.peers[&key(peer)]
+        .handle()
+        .commands_sender()
+        .send(rustbgpd_transport::PeerCommand::Start)
+        .await
+        .unwrap();
+    wait_counter(&counters.start, 1).await;
     assert_eq!(counters.stop.load(Ordering::SeqCst), 0);
     assert_eq!(counters.bfd_down.load(Ordering::SeqCst), 0);
+    assert!(!mgr.bfd_withholding(&peer));
+}
+
+#[tokio::test]
+async fn strict_handshake_timeout_after_remote_admin_permit_restores_the_hold() {
+    let peer = "10.0.0.2".parse().unwrap();
+    let counters = Arc::new(BfdCouplingCounters::default());
+    let (mut mgr, _) = coupled_mgr(peer, true, fake_bfd_peer_handle(counters.clone()));
+    mgr.mark_bfd_withheld(peer);
+    mgr.handle_bfd_state_change(remote_admin_down(peer)).await;
+    wait_counter(&counters.start, 1).await;
+
+    mgr.handle_bfd_state_change(handshake_timeout(peer)).await;
+    wait_counter(&counters.bfd_down, 1).await;
+    assert!(mgr.bfd_withholding(&peer));
 }
 
 #[tokio::test]
@@ -1567,9 +1598,10 @@ async fn bfd_busy_strict_relaxation_retries_initial_start_unless_real_failure() 
         });
         mgr.commit_bfd_reload(None).await.unwrap();
         actor.await.unwrap();
-        // The commit ack and a later unchanged level ack both leave the
-        // initial non-strict Start eligible after the busy queue drains.
+        // Neither a level ack nor a failed initial handshake revokes the
+        // non-strict Start owed after the queue drains.
         mgr.handle_bfd_state_change(down_ack(peer)).await;
+        mgr.handle_bfd_state_change(handshake_timeout(peer)).await;
         assert!(mgr.bfd_retry_deadline().is_some());
         if real_failure {
             mgr.handle_bfd_state_change(down(peer)).await;
@@ -1992,9 +2024,8 @@ async fn recreated_interface_holds_an_unheld_strict_peer_until_bfd_is_up() {
         "held until the replacement is Up"
     );
     let revision = mgr.bfd_coupling.as_ref().unwrap().configured[&peer].revision;
-    let mut up = up_ack(peer);
+    let mut up = up(peer);
     up.revision = revision;
-    up.resync = false;
     mgr.handle_bfd_state_change(up).await;
     tokio::time::timeout(Duration::from_secs(2), wait_counter(&counters.start, 1))
         .await
@@ -2249,9 +2280,8 @@ async fn without_a_link_monitor_a_strict_link_local_peer_follows_its_interface()
     assert_eq!(desired.sessions[0].scope_id, Some(lo));
     assert!(mgr.bfd_withholding(&peer), "held until Up on the new index");
 
-    let mut up = up_ack(peer);
+    let mut up = up(peer);
     up.revision = mgr.bfd_coupling.as_ref().unwrap().configured[&peer].revision;
-    up.resync = false;
     mgr.handle_bfd_state_change(up).await;
     tokio::time::timeout(Duration::from_secs(2), wait_counter(&counters.start, 1))
         .await
@@ -2392,7 +2422,7 @@ async fn a_runtime_neighbor_in_a_strict_bfd_group_runs_bfd_and_is_withheld() {
             state: rustbgpd_bfd::SessionState::Up,
             diagnostic: rustbgpd_bfd::Diagnostic::None,
             remote_admin_down: false,
-            resync: false,
+            previous: Some(rustbgpd_bfd::SessionState::Init),
         })
         .await;
     assert!(!lab.mgr.bfd_withholding(&RUNTIME_PEER), "BFD Up admits BGP");

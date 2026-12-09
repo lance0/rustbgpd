@@ -1983,7 +1983,7 @@ fn down(peer: IpAddr) -> crate::bfd_runtime::BfdStateChange {
         state: rustbgpd_bfd::SessionState::Down,
         diagnostic: rustbgpd_bfd::Diagnostic::ControlDetectionTimeExpired,
         remote_admin_down: false,
-        resync: false,
+        previous: Some(rustbgpd_bfd::SessionState::Up),
     }
 }
 
@@ -1995,7 +1995,7 @@ fn remote_admin_down(peer: IpAddr) -> crate::bfd_runtime::BfdStateChange {
         state: rustbgpd_bfd::SessionState::Down,
         diagnostic: rustbgpd_bfd::Diagnostic::NeighborSignaledDown,
         remote_admin_down: true,
-        resync: false,
+        previous: Some(rustbgpd_bfd::SessionState::Up),
     }
 }
 
@@ -2006,7 +2006,7 @@ fn up(peer: IpAddr) -> crate::bfd_runtime::BfdStateChange {
         state: rustbgpd_bfd::SessionState::Up,
         diagnostic: rustbgpd_bfd::Diagnostic::None,
         remote_admin_down: false,
-        resync: false,
+        previous: Some(rustbgpd_bfd::SessionState::Init),
     }
 }
 

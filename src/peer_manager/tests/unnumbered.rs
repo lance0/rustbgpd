@@ -3796,7 +3796,7 @@ fn attach_bfd(h: Harness, statics: &[IpAddr]) -> (Harness, BfdSide) {
                     state,
                     diagnostic: rustbgpd_bfd::Diagnostic::None,
                     remote_admin_down: false,
-                    resync: true,
+                    previous: None,
                 })
                 .collect();
             let _ = applied_tx.send(command.desired);
@@ -3880,7 +3880,7 @@ async fn a_strict_binding_waits_for_bfd_up_on_its_own_session() {
         state: rustbgpd_bfd::SessionState::Up,
         diagnostic: rustbgpd_bfd::Diagnostic::None,
         remote_admin_down: false,
-        resync: false,
+        previous: Some(rustbgpd_bfd::SessionState::Init),
     };
     h.mgr.handle_bfd_state_change(up(new_peer, old)).await;
     assert!(
@@ -3914,7 +3914,7 @@ async fn bfd_down_tears_down_a_bound_session() {
             state: rustbgpd_bfd::SessionState::Down,
             diagnostic: rustbgpd_bfd::Diagnostic::ControlDetectionTimeExpired,
             remote_admin_down: false,
-            resync: false,
+            previous: Some(rustbgpd_bfd::SessionState::Up),
         })
         .await;
     assert!(matches!(rx.try_recv(), Ok(PeerCommand::BfdDown)));
