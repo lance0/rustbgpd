@@ -146,3 +146,49 @@ fn proofless_sends_keep_the_successor_receipt_honest() {
     .collect();
     assert!(stale.is_empty(), "stale proofless receipts: {stale:?}");
 }
+
+/// Only a withdrawal the writer's local provenance proves moves the
+/// receipt. The successor carries one counted local host; the ended
+/// session's received host is GR-stale at the helper and was never on this
+/// session's receipt. No ordinary send withdraws such a key through this
+/// branch today, so the plan is pinned directly.
+#[test]
+fn proofless_withdrawal_needs_local_provenance() {
+    let mut harness = Harness::new(refusal_config(false, false));
+    let rt = Rc::clone(&harness.rt);
+    let _clock = rt.enter();
+    start_hold(&mut harness, &[received(1)]).unwrap();
+    for op in [
+        Op::RefuseProof {
+            required: false,
+            cause: RefusalCause::PeerLimit,
+        },
+        inject_path(0, 1),
+        reconnect(false),
+        Op::Drain,
+    ] {
+        harness.apply(&op);
+        harness.observe().unwrap();
+        if matches!(op, Op::Drain) {
+            harness.drain().unwrap();
+        }
+    }
+    let observer = peer_v4(OBSERVER);
+    let receipt = harness
+        .manager
+        .initial_group_admitted_counts(observer)
+        .expect("the successor counted its first send");
+    assert_eq!(receipt, [1, 0, 0, 0, 1, 0, 1, 0]);
+    assert!(harness.stale.contains(&(prefix(1), 0)));
+    let plan = |withdraw: &[(Prefix, u32)]| {
+        harness
+            .manager
+            .proofless_admitted_counts(observer, receipt, &[], withdraw, None, true)
+    };
+    let local = (prefix(0), 0);
+    let stale = (prefix(1), 0);
+    assert_eq!(plan(&[local]), Some([0, 0, 0, 0, 0, 0, 0, 0]));
+    assert_eq!(plan(&[stale]), None, "an unproven withdrawal");
+    assert_eq!(plan(&[local, stale]), None, "one unproven key in the page");
+    assert_eq!(plan(&[]), Some(receipt), "a marker moves nothing");
+}
