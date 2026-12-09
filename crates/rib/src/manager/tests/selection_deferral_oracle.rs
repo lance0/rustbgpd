@@ -5296,3 +5296,6 @@ mod blackhole_history;
 
 #[path = "selection_deferral_oracle/lan3707.rs"]
 mod lan3707;
+
+#[path = "selection_deferral_oracle/proofless_receipt.rs"]
+mod proofless_receipt;
