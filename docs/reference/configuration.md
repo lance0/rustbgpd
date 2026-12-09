@@ -6265,7 +6265,9 @@ the transition once per state change rather than every pass.
 - `local_vtep_ip` is a valid unicast IP (rejects unspecified / multicast / loopback).
 - `router_mac` is a unicast non-zero MAC.
 - `vrf_device` and `l3vxlan_device` are non-blank.
-- `table_id` is `> 0`.
+- `table_id` is `> 0` and does not collide with any `[[fib_tables]]`
+  `table_id`: both would install routes into the same kernel table
+  under conflicting ownership.
 - `overlay_index_mode` is `"interface_less"` (default), `"gateway_ip"`, or
   `"esi"`. `"gateway_ip"` is rejected at load unless at least one
   `[[evpn_instances]]` links to this IP-VRF via `ip_vrf` — the GW-IP
