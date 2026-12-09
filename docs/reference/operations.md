@@ -4010,6 +4010,12 @@ by interface:
   the peer cannot discover this router unless another router advertises on
   the link. A bound neighbor's session is checked as
   `peer.<learned>%<if>.*`, like any other peer.
+- `interface_only.<if>.session` names a max-prefix or session-crash latch
+  holding an unbound neighbor down, with `rbgp neighbor <if> enable` to clear
+  it. Like a latched peer, it is yellow and turns red once the last retained
+  event on the interface is more than two minutes old. While a latch is held,
+  the link-down detail no longer says the session starts when the link
+  comes up.
 - `interface_only.<if>.bmp` is yellow when the neighbor's session reports
   nothing to BMP (`NeighborState.bmp_identity_excluded`), or when its learned address was
   refused with `bmp_identity_conflict` because another BMP-monitored
@@ -4119,7 +4125,7 @@ First-deploy checks (network probes are bounded to a 2s timeout; all are read-on
 
 | Check | What it probes | Red/yellow advice |
 |-------|----------------|-------------------|
-| `bgp.listener` | Daemon up: TCP connect to the configured BGP addresses and listen port. Daemon down: test-bind the port and release it | A failed local explicit-address probe is red; remote CLI reachability failures are yellow. `CAP_NET_BIND_SERVICE` is needed for ports below 1024; port-in-use on a test-bind is yellow |
+| `bgp.listener` | Daemon up: TCP connect to the configured BGP addresses and listen port. Daemon down: test-bind each `[global].listen_addresses` entry on the listen port (`0.0.0.0` when the list is unset) and release it | A failed local explicit-address probe is red; remote CLI reachability failures are yellow. On a test-bind, an address not assigned on the host is red (the daemon exits at startup), `CAP_NET_BIND_SERVICE` is needed for ports below 1024, and port-in-use is yellow |
 | `rpki.vrp_table` | With configured caches and a reachable daemon, requires a nonzero complete IPv4 + IPv6 `bgp_rpki_vrps` snapshot and retained accepted complete End-of-Data readiness for every configured cache | yellow when the merged table is zero/missing/malformed/unavailable or a configured cache is not ready/missing from the readiness snapshot; this is retained readiness, not current RTR connectivity |
 | `rpki.cache.<addr>.session` | With configured caches and a reachable daemon, the daemon's `ListCaches` row for each `[rpki] cache_servers` entry | yellow when the RTR session is down (the detail says whether a contribution is still retained and its age), when the cache has no inventory row, or when `ListCaches` fails, for example because the token cannot read RPKI cache state |
 | `rpki.cache.<addr>.reachable_from_cli` | TCP connect from the `rbgp` process to each `[rpki] cache_servers` entry | yellow on failure because this is CLI-network-vantage evidence, not daemon-side connectivity; use `rpki.cache.<addr>.session` and `rpki.vrp_table` for the daemon's state |
@@ -4128,7 +4134,7 @@ First-deploy checks (network probes are bounded to a 2s timeout; all are read-on
 | `evpn.core_isolation.uplinks` | With `uplinks` configured, `evpn_core_isolated{signal="uplinks"}` at 1 while `signal="sessions"` reads 0 | yellow: every configured uplink lacks carrier while EVPN sessions are up, which points to a wrong `uplinks` list |
 | `bmp.collector.<addr>.reachable_from_cli` | TCP connect from the `rbgp` process to each `[bmp] collectors` entry | yellow on failure because the daemon may have a different network vantage; inspect rustbgpd and collector logs for actual export state |
 | `gnmi_dialout.<name>.reachable_from_cli` | TCP connect from the `rbgp` process to each `[gnmi_dialout] targets` entry | yellow on failure because the daemon may have a different network vantage; inspect `gnmi_dialout_connected` and daemon logs for actual dial-out state |
-| `state_dir.writable` / `state_dir.disk` | Local daemon only: `runtime_state_dir` writability and free space (yellow < 1 GiB, red < 100 MiB) | the commit-confirm journal and crash reports write there |
+| `state_dir.writable` / `state_dir.disk` | Local daemon only: `runtime_state_dir` against the daemon's startup rule (a directory, not a symlink, owned and writable by the daemon user and not writable by group or others) and free space (yellow < 1 GiB, red < 100 MiB). The daemon user is the verified Unix-socket peer's effective user; without one, doctor judges for the invoking user and says so | red when the daemon refuses the directory; yellow when only the owner differs and no verified daemon shows who will run it. The commit-confirm journal and crash reports write there |
 | `credentials.<listener>.<field>`, `credentials.gnmi_dialout.targets[i].<field>` | For a Unix-socket daemon address, each configured gRPC `token_file`, `tls_cert_file`, `tls_key_file`, `tls_client_ca_file` and `tls_client_crl_file`, and each gNMI dial-out target's `tls_ca_file`, `tls_cert_file` and `tls_key_file`, judged by the daemon's [credential file rules](configuration.md#grpc-credential-file-permissions). A verified local daemon supplies its mount namespace and effective user and group; without one, only the mode is judged | red: the daemon refuses the file (not a regular file, larger than 4 MiB, or world-writable); yellow: a token or key readable beyond the daemon, or a file doctor could not inspect |
 | `host.run_context` | systemd / container / unknown from pid-1 facts | tailors remediation lines (e.g. `LimitNOFILE=` vs container ulimits) |
 | `daemon.config_freshness.<pid>` | whether the config file's mtime differs, at full filesystem resolution, from the daemon's last config-file marker (the mtime of the file the daemon last read or wrote); a whole-second marker from an older daemon, or process start when there is no marker, is compared by later second | yellow means on-disk changes may be pending; green does not prove effective runtime agreement, and two saves within one filesystem timestamp tick cannot be told apart |
@@ -4182,8 +4188,18 @@ inventory evidence, not a health failure. If `ListDynamicNeighbors` fails, the
 manifest records the inventory as `unavailable` and the check stays yellow
 instead of fabricating a zero-range result.
 
+A failed collection RPC is also a check, `collect.<source>`, naming the RPC and
+the evidence the report lacks. `collect.global` (`GetGlobal`) and
+`collect.neighbors` (`ListNeighbors`) are red: without them doctor cannot judge
+the daemon's global state or its peers. `collect.metrics`,
+`collect.effective_config`, `collect.bfd`, `collect.dynamic_neighbors`,
+`collect.session_events` and `collect.policy_events` are yellow. The successful
+checks and the bundle are kept either way, and the JSON `ok` field agrees with
+the exit code.
+
 Exit codes: `0` no checks red (green and yellow warnings may be present), `1`
-error, `2` bundle written but one or more checks are red. A down-daemon run produces a
+error, `2` bundle written but one or more checks are red, including a failed
+`GetGlobal` or `ListNeighbors`. A down-daemon run produces a
 bundle (system facts + crash reports) and the manifest records which
 sections are missing.
 

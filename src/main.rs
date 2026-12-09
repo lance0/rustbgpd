@@ -447,9 +447,7 @@ impl PinnedRuntimeStateDirectory {
                 path.display()
             )
         })?;
-        if !metadata.is_dir()
-            || metadata.uid() != geteuid().as_raw()
-            || metadata.mode() & 0o022 != 0
+        if !rustbgpd_api::credential_file::runtime_state_dir_accepted(&metadata, geteuid().as_raw())
         {
             return Err(format!(
                 "runtime-state directory {} has unsafe type, owner, or mode (is_dir={}, uid={}, expected_uid={}, mode={:o})",

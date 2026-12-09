@@ -141,7 +141,7 @@ enum CheckStatus {
     Fail,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 struct Check {
     name: String,
     status: CheckStatus,
@@ -766,6 +766,41 @@ fn supports_outbound_registration(version: Option<&str>) -> bool {
     parts.next().is_none() && (major, minor, patch) >= (0, 50, 0)
 }
 
+/// `collect.<what>`: a daemon RPC failed, so this report lacks its evidence.
+/// Doctor cannot triage peers or the global state without a required RPC,
+/// which is red; an optional one is yellow. The successful checks and the
+/// bundle are kept either way.
+fn collection_check(
+    what: &str,
+    rpc: &str,
+    required: bool,
+    missing: &str,
+    error: &tonic::Status,
+) -> Check {
+    Check {
+        name: format!("collect.{what}"),
+        status: if required {
+            CheckStatus::Fail
+        } else {
+            CheckStatus::Warn
+        },
+        detail: format!(
+            "{rpc} RPC failed ({}); missing evidence: {missing}",
+            redact_text(&error.to_string())
+        ),
+    }
+}
+
+/// The latch holding a neighbor down until `rbgp neighbor <id> enable`, if
+/// any, from its JSON admin state.
+fn held_latch(admin_state: Option<&str>) -> Option<&'static str> {
+    match admin_state {
+        Some("session_crash_latched") => Some("latched down after repeated session task crashes"),
+        Some("max_prefix_latched") => Some("latched down after max-prefix shutdown"),
+        _ => None,
+    }
+}
+
 /// Pure per-peer session checks: state (with time-in-state derived from
 /// the most recent session event), slow-peer health, and flap count.
 /// Called only after a successful neighbor/RIB snapshot read.
@@ -788,11 +823,7 @@ fn peer_checks(
     let mut checks = Vec::new();
     // A latch holds the neighbor down until an explicit enable, so it is a
     // stuck peer even when the retained history ends in a disable.
-    let latch = match admin_state {
-        Some("session_crash_latched") => Some("latched down after repeated session task crashes"),
-        Some("max_prefix_latched") => Some("latched down after max-prefix shutdown"),
-        _ => None,
-    };
+    let latch = held_latch(admin_state);
     if stale {
         checks.push(Check {
             name: format!("peer.{address}.session"),
@@ -1583,17 +1614,42 @@ fn last_event_on_interface(events: &[serde_json::Value], interface: &str) -> Opt
 /// stands, whether admission refused the address it learned, and whether a
 /// second router shares its link. `last_error` is the unbound neighbor's,
 /// which names a refusal. A bound neighbor's session is checked like any
-/// other peer's.
+/// other peer's; an unbound one held by a latch is named here, because the
+/// latch outlasts discovery.
 fn interface_only_checks(
     interface: &str,
     discovery: &str,
     last_error: &str,
+    admin_state: Option<&str>,
     last_event_unix: Option<u64>,
     evidence: &UnnumberedEvidence<'_>,
     now: u64,
 ) -> Vec<Check> {
     let name = |what: &str| format!("interface_only.{interface}.{what}");
     let mut checks = Vec::new();
+    let latch = held_latch(admin_state).filter(|_| discovery != "bound");
+    if let Some(latch) = latch {
+        // Severity as for any peer held by a latch: red once it has been
+        // stuck past the bound.
+        let (status, since) = match last_event_unix.map(|ts| now.saturating_sub(ts)) {
+            Some(elapsed) => (
+                if elapsed >= STUCK_PEER_SECS {
+                    CheckStatus::Fail
+                } else {
+                    CheckStatus::Warn
+                },
+                format!("for {}", output::format_duration(elapsed)),
+            ),
+            None => (CheckStatus::Warn, "for an unknown duration".to_string()),
+        };
+        checks.push(Check {
+            name: name("session"),
+            status,
+            detail: format!(
+                "interface-only neighbor on {interface} is {latch} {since}; it stays down, even once a peer is discovered, until `rbgp neighbor {interface} enable`"
+            ),
+        });
+    }
     // An address was learned and admission turned it away: discovery itself
     // worked, so the refusal replaces the discovery hints.
     let refusal = (discovery == "awaiting_discovery")
@@ -1635,9 +1691,15 @@ fn interface_only_checks(
         )),
         "link_down" => Some((
             CheckStatus::Warn,
-            format!(
-                "interface-only neighbor on {interface}: the link is down (carrier or admin); the session starts when it comes up"
-            ),
+            if latch.is_some() {
+                format!(
+                    "interface-only neighbor on {interface}: the link is down (carrier or admin)"
+                )
+            } else {
+                format!(
+                    "interface-only neighbor on {interface}: the link is down (carrier or admin); the session starts when it comes up"
+                )
+            },
         )),
         "awaiting_discovery" => {
             let since = last_event_unix.max(evidence.daemon_started_unix);
@@ -2901,40 +2963,91 @@ async fn reachability_checks(
     checks
 }
 
-/// Daemon-down listener check: test-bind the BGP listen port and release
-/// it, mapping bind errors to first-deploy advice.
-fn listener_bind_check(port: u16) -> Check {
-    bind_check_from_result(
-        port,
-        std::net::TcpListener::bind(("0.0.0.0", port)).map(drop),
-    )
+/// Daemon-down listener check: test-bind each `[global].listen_addresses`
+/// entry on the BGP listen port (the IPv4 wildcard when the list is unset)
+/// and release it, mapping bind errors to first-deploy advice. The daemon
+/// binds explicit addresses atomically, so any one failing is the verdict.
+fn listener_bind_check(document: &toml::Value, port: u16) -> Check {
+    let explicit = config_value(document, &["global", "listen_addresses"]).is_some();
+    let hosts = if explicit {
+        config_rows(document, &["global", "listen_addresses"])
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .map(str::to_string)
+            .collect()
+    } else {
+        vec!["0.0.0.0".to_string()]
+    };
+    let checks = hosts
+        .iter()
+        .map(|host| match host.parse::<std::net::IpAddr>() {
+            Ok(ip) => {
+                let addr = std::net::SocketAddr::new(ip, port);
+                bind_check_from_result(addr, std::net::TcpListener::bind(addr).map(drop))
+            }
+            Err(_) => Check {
+                name: "bgp.listener".to_string(),
+                status: CheckStatus::Fail,
+                detail: format!("listen address {host:?} is not an IP address"),
+            },
+        })
+        .collect::<Vec<_>>();
+    let status = [CheckStatus::Fail, CheckStatus::Warn]
+        .into_iter()
+        .find(|status| checks.iter().any(|check| check.status == *status))
+        .unwrap_or(if checks.is_empty() {
+            CheckStatus::Fail
+        } else {
+            CheckStatus::Ok
+        });
+    let detail = if checks.is_empty() {
+        "[global].listen_addresses is empty; no BGP listener to test-bind".to_string()
+    } else {
+        checks
+            .into_iter()
+            .map(|check| check.detail)
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    Check {
+        name: "bgp.listener".to_string(),
+        status,
+        detail,
+    }
 }
 
-fn bind_check_from_result(port: u16, result: std::io::Result<()>) -> Check {
+fn bind_check_from_result(addr: std::net::SocketAddr, result: std::io::Result<()>) -> Check {
     let name = "bgp.listener".to_string();
     let (status, detail) = match result {
         Ok(()) => (
             CheckStatus::Ok,
-            format!("BGP listen port {port} is bindable (daemon not running; test-bind released)"),
+            format!("BGP listener {addr} is bindable (daemon not running; test-bind released)"),
         ),
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => (
             CheckStatus::Warn,
             format!(
-                "BGP listen port {port} is already in use — another process (possibly a \
+                "BGP listener {addr} is already in use — another process (possibly a \
                  rustbgpd this doctor run could not reach) holds it"
             ),
         ),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => (
             CheckStatus::Fail,
             format!(
-                "cannot bind BGP listen port {port}: permission denied — grant the daemon \
+                "cannot bind BGP listener {addr}: permission denied — grant the daemon \
                  CAP_NET_BIND_SERVICE (systemd: AmbientCapabilities=CAP_NET_BIND_SERVICE) \
                  or use a port >= 1024"
             ),
         ),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => (
+            CheckStatus::Fail,
+            format!(
+                "cannot bind BGP listener {addr}: the address is not assigned on this host — \
+                 the daemon exits at startup; fix [global].listen_addresses or add the address"
+            ),
+        ),
         Err(e) => (
             CheckStatus::Fail,
-            format!("cannot bind BGP listen port {port}: {e}"),
+            format!("cannot bind BGP listener {addr}: {e}"),
         ),
     };
     Check {
@@ -2984,9 +3097,11 @@ fn human_bytes(bytes: u64) -> String {
     }
 }
 
-/// State-dir health: existence, writability (for the invoking user), and
-/// free disk space against the yellow/red thresholds.
-fn state_dir_checks(dir: &Path) -> Vec<Check> {
+/// State-dir health: existence, the daemon's owner and mode rule, and free
+/// disk space against the yellow/red thresholds. `daemon_uid` is the verified
+/// local daemon's effective user; without one the invoking user stands in,
+/// and a directory that would suit only its own owner is yellow, not red.
+fn state_dir_checks(dir: &Path, daemon_uid: Option<u32>) -> Vec<Check> {
     if !dir.is_dir() {
         return vec![Check {
             name: "state_dir.writable".to_string(),
@@ -2999,24 +3114,11 @@ fn state_dir_checks(dir: &Path) -> Vec<Check> {
         }];
     }
     let mut checks = Vec::new();
-    checks.push(if dir_writable(dir) {
-        Check {
-            name: "state_dir.writable".to_string(),
-            status: CheckStatus::Ok,
-            detail: format!("runtime state dir {} is writable", dir.display()),
-        }
-    } else {
-        Check {
-            name: "state_dir.writable".to_string(),
-            status: CheckStatus::Fail,
-            detail: format!(
-                "runtime state dir {} is not writable by this user — commit-confirm journal \
-                 and crash reports fail without it; check \
-                 ownership (and ReadWritePaths= under systemd)",
-                dir.display()
-            ),
-        }
-    });
+    checks.push(state_dir_owner_check(
+        dir,
+        fs::symlink_metadata(dir).ok().as_ref(),
+        daemon_uid,
+    ));
     checks.push(match disk_free_bytes(dir) {
         None => Check {
             name: "state_dir.disk".to_string(),
@@ -3050,6 +3152,70 @@ fn state_dir_checks(dir: &Path) -> Vec<Check> {
         }
     });
     checks
+}
+
+/// `state_dir.writable`: the daemon's runtime state directory rule (shared
+/// with the daemon, which refuses to start otherwise) plus the owner write
+/// bit, judged for the daemon's user when known, else for the invoking user.
+fn state_dir_owner_check(
+    dir: &Path,
+    metadata: Option<&fs::Metadata>,
+    daemon_uid: Option<u32>,
+) -> Check {
+    use crate::credential_file::runtime_state_dir_accepted;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let uid = daemon_uid.unwrap_or_else(|| nix::unistd::geteuid().as_raw());
+    let whom = if daemon_uid.is_some() {
+        format!("the daemon's user (uid {uid})")
+    } else {
+        format!("this user (uid {uid}; no verified local daemon process)")
+    };
+    let suits = |metadata: &fs::Metadata, uid: u32| {
+        runtime_state_dir_accepted(metadata, uid) && (uid == 0 || metadata.mode() & 0o200 != 0)
+    };
+    let (status, detail) = match metadata {
+        None => (
+            CheckStatus::Fail,
+            format!("cannot inspect runtime state dir {}", dir.display()),
+        ),
+        Some(metadata) if suits(metadata, uid) => (
+            CheckStatus::Ok,
+            format!(
+                "runtime state dir {} is owned by and writable for {whom}, and no other user \
+                 can write it",
+                dir.display()
+            ),
+        ),
+        Some(metadata) if daemon_uid.is_none() && suits(metadata, metadata.uid()) => (
+            CheckStatus::Warn,
+            format!(
+                "runtime state dir {} is owned by uid {}, not {whom}; the daemon accepts it \
+                 only when it runs as uid {}",
+                dir.display(),
+                metadata.uid(),
+                metadata.uid()
+            ),
+        ),
+        Some(metadata) => (
+            CheckStatus::Fail,
+            format!(
+                "runtime state dir {} (uid {}, mode {:o}) fails the daemon's rule for {whom}: \
+                 it must be a directory, not a symlink, owned and writable by that user and \
+                 not writable by group or others; otherwise the daemon refuses to start or \
+                 cannot write its journal and crash reports there. \
+                 Check ownership (and ReadWritePaths= under systemd)",
+                dir.display(),
+                metadata.uid(),
+                metadata.mode() & 0o7777
+            ),
+        ),
+    };
+    Check {
+        name: "state_dir.writable".to_string(),
+        status,
+        detail,
+    }
 }
 
 /// "systemd" / "container" / "unknown" from pid-1 facts. Container wins
@@ -4176,6 +4342,15 @@ async fn run_with_deadlines(
                     )?;
                 }
                 Err(e) => {
+                    let check = collection_check(
+                        "global",
+                        "GetGlobal",
+                        true,
+                        "local ASN, router ID, listen port and TCP-AO support \
+                         (system/global.json); the per-peer inbound prefix-bound check is skipped",
+                        &e,
+                    );
+                    reporter.record(check.name, check.status, check.detail)?;
                     sections.insert("system", format!("partial: global RPC failed: {e}"));
                 }
             }
@@ -4204,6 +4379,14 @@ async fn run_with_deadlines(
                     metrics_text = Some(text);
                 }
                 Err(e) => {
+                    let check = collection_check(
+                        "metrics",
+                        "GetMetrics",
+                        false,
+                        "daemon metrics (system/metrics.prom) for the checks that read them",
+                        &e,
+                    );
+                    reporter.record(check.name, check.status, check.detail)?;
                     sections.insert("system", format!("partial: metrics RPC failed: {e}"));
                     metrics_error = Some(format!("metrics RPC failed: {e}"));
                 }
@@ -4301,6 +4484,16 @@ async fn run_with_deadlines(
                     );
                 }
                 Err(e) => {
+                    let check = collection_check(
+                        "effective_config",
+                        "GetEffectiveConfig",
+                        false,
+                        "the daemon's effective config (config/effective.toml) for the \
+                         config-driven checks; first-deploy probes use a local config file \
+                         only for a verified local daemon",
+                        &e,
+                    );
+                    reporter.record(check.name, check.status, check.detail)?;
                     sections.insert(
                         "config",
                         format!("unavailable: effective-config RPC failed: {e}"),
@@ -4355,6 +4548,14 @@ async fn run_with_deadlines(
                     true
                 }
                 Err(e) => {
+                    let check = collection_check(
+                        "bfd",
+                        "GetBfdSessions",
+                        false,
+                        "BFD session state (peers/bfd.json)",
+                        &e,
+                    );
+                    reporter.record(check.name, check.status, check.detail)?;
                     sections.insert("peers", format!("partial: BFD RPC failed: {e}"));
                     false
                 }
@@ -4390,6 +4591,14 @@ async fn run_with_deadlines(
                     Some(snapshots)
                 }
                 Err(e) => {
+                    let check = collection_check(
+                        "dynamic_neighbors",
+                        "ListDynamicNeighbors",
+                        false,
+                        "dynamic-neighbor ranges (peers/dynamic-neighbors.json)",
+                        &e,
+                    );
+                    reporter.record(check.name, check.status, check.detail)?;
                     sections.insert(
                         "dynamic_neighbors",
                         format!(
@@ -4425,6 +4634,15 @@ async fn run_with_deadlines(
                     true,
                 ),
                 Err(e) => {
+                    let check = collection_check(
+                        "session_events",
+                        "ListSessionEvents",
+                        false,
+                        "session-event history (peers/events.json); how long a peer has been \
+                         down and whether it flapped recently are unknown",
+                        &e,
+                    );
+                    reporter.record(check.name, check.status, check.detail)?;
                     sections.insert(
                         "session_events",
                         format!(
@@ -4459,6 +4677,14 @@ async fn run_with_deadlines(
                     })
                     .collect::<Result<Vec<_>, _>>()?,
                 Err(e) => {
+                    let check = collection_check(
+                        "policy_events",
+                        "ListPolicyEvents",
+                        false,
+                        "policy-event history (peers/events.json)",
+                        &e,
+                    );
+                    reporter.record(check.name, check.status, check.detail)?;
                     sections.insert(
                         "policy_events",
                         format!(
@@ -4506,6 +4732,7 @@ async fn run_with_deadlines(
                                 &config.interface,
                                 discovery,
                                 &n.last_error,
+                                output::admin_state_label(n),
                                 last_event_on_interface(&session_events, &config.interface),
                                 &unnumbered,
                                 now,
@@ -4688,6 +4915,14 @@ async fn run_with_deadlines(
                     }
                 }
                 Err(e) => {
+                    let check = collection_check(
+                        "neighbors",
+                        "ListNeighbors",
+                        true,
+                        "neighbor sessions (peers/neighbors.json) and every per-peer check",
+                        &e,
+                    );
+                    reporter.record(check.name, check.status, check.detail)?;
                     sections.insert(
                         "peers",
                         if bfd_collected {
@@ -4819,7 +5054,7 @@ async fn run_with_deadlines(
                     reporter.record(check.name, check.status, check.detail)?;
                 }
                 if !daemon_reachable && let Some(port) = config_listen_port(document) {
-                    let check = listener_bind_check(port);
+                    let check = listener_bind_check(document, port);
                     reporter.record(check.name, check.status, check.detail)?;
                 }
                 for check in
@@ -4832,7 +5067,20 @@ async fn run_with_deadlines(
                 }
                 if daemon_local {
                     let dir = PathBuf::from(state_dir.as_deref().unwrap_or(DEFAULT_STATE_DIR));
-                    for check in state_dir_checks(&dir) {
+                    let process = local_connection
+                        .as_ref()
+                        .and_then(Connection::local_process);
+                    let daemon_uid = process
+                        .and_then(|process| process.read_file("status"))
+                        .and_then(|status| parse_proc_status_identity(&status))
+                        .filter(|_| {
+                            local_connection
+                                .as_ref()
+                                .and_then(Connection::local_process)
+                                == process
+                        })
+                        .map(|identity| identity.uid);
+                    for check in state_dir_checks(&dir, daemon_uid) {
                         reporter.record(check.name, check.status, check.detail)?;
                     }
                 }
@@ -5086,6 +5334,15 @@ mod tests {
     use crate::connection::connect;
     use crate::test_support::spawn_mock_server;
     use tonic::Code;
+
+    /// A temporary directory with mode 0700 whatever the umask, so one used as
+    /// a runtime state dir meets the daemon's rule for `state_dir.writable`.
+    fn private_tempdir() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
 
     #[test]
     fn last_sighup_reload_warns_on_failed_outcomes() {
@@ -6340,7 +6597,7 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
     #[test]
     fn interface_only_checks_report_discovery_and_conflicts() {
         let checks = |discovery, last_event, evidence: &UnnumberedEvidence<'_>, now| {
-            interface_only_checks("swp1", discovery, "", last_event, evidence, now)
+            interface_only_checks("swp1", discovery, "", None, last_event, evidence, now)
                 .into_iter()
                 .map(|check| (check.name, check.status, check.detail))
                 .collect::<Vec<_>>()
@@ -6376,6 +6633,7 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
                 "swp1",
                 "awaiting_discovery",
                 last_error,
+                None,
                 Some(1_900),
                 &quiet,
                 2_000,
@@ -6404,7 +6662,7 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
         assert_eq!(bound[0].0, "interface_only.swp1.multiple_routers");
         assert!(bound[0].2.contains("2 times"), "{bound:?}");
         assert_eq!(
-            interface_only_checks("swp2", "bound", "", None, &conflicted, 2_000).len(),
+            interface_only_checks("swp2", "bound", "", None, None, &conflicted, 2_000).len(),
             0
         );
         let socket = ra_socket_check(&conflicted).unwrap();
@@ -6413,6 +6671,59 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
             ("unnumbered.ra_socket", CheckStatus::Warn)
         );
         assert!(ra_socket_check(&quiet).is_none());
+    }
+
+    /// An unbound interface-only neighbor held by a latch names the latch and
+    /// the enable command instead of promising the session starts with the
+    /// link; a bound one is left to the peer checks.
+    #[test]
+    fn interface_only_checks_name_a_held_latch() {
+        let quiet = unnumbered_evidence(None);
+        let latched = |discovery, admin_state, last_event| {
+            interface_only_checks(
+                "swp1",
+                discovery,
+                "max prefix exceeded",
+                Some(admin_state),
+                last_event,
+                &quiet,
+                2_000,
+            )
+        };
+        let down = latched("link_down", "max_prefix_latched", Some(1_000));
+        let session = down
+            .iter()
+            .find(|check| check.name == "interface_only.swp1.session")
+            .unwrap_or_else(|| panic!("no latch check: {down:?}"));
+        assert_eq!(session.status, CheckStatus::Fail, "{session:?}");
+        assert!(
+            session
+                .detail
+                .contains("latched down after max-prefix shutdown")
+        );
+        assert!(session.detail.contains("`rbgp neighbor swp1 enable`"));
+        assert!(
+            down.iter()
+                .all(|check| !check.detail.contains("the session starts when it comes up")),
+            "{down:?}"
+        );
+        let waiting = latched("awaiting_discovery", "session_crash_latched", Some(1_995));
+        assert_eq!(waiting[0].name, "interface_only.swp1.session");
+        assert_eq!(waiting[0].status, CheckStatus::Warn, "{waiting:?}");
+        assert!(waiting[0].detail.contains("repeated session task crashes"));
+        assert!(
+            latched("bound", "max_prefix_latched", Some(1_000))
+                .iter()
+                .all(|check| check.name != "interface_only.swp1.session")
+        );
+        // An enabled neighbor keeps the link-down promise.
+        let enabled = latched("link_down", "enabled", Some(1_000));
+        assert_eq!(enabled.len(), 1, "{enabled:?}");
+        assert!(
+            enabled[0]
+                .detail
+                .contains("the session starts when it comes up")
+        );
     }
 
     #[test]
@@ -6983,7 +7294,7 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn connected_process_limits_ignore_other_daemons_and_follow_reconnect() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let selected_path = dir.path().join("selected.sock");
         let good = spawn_identity_fixture(&selected_path, 4096).await;
         let bad_path = dir.path().join("other.sock");
@@ -8189,19 +8500,20 @@ paths = ["x"]
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().port()
         };
-        let ok = listener_bind_check(free);
+        let unset = toml::Value::Table(toml::Table::new());
+        let ok = listener_bind_check(&unset, free);
         assert_eq!(ok.status, CheckStatus::Ok);
         assert!(ok.detail.contains("bindable"), "{}", ok.detail);
 
         // Held port: warn, not fail (a daemon we could not reach may hold it).
         let held = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
-        let busy = listener_bind_check(held.local_addr().unwrap().port());
+        let busy = listener_bind_check(&unset, held.local_addr().unwrap().port());
         assert_eq!(busy.status, CheckStatus::Warn);
         assert!(busy.detail.contains("already in use"), "{}", busy.detail);
 
         // Privileged-port EACCES carries the capability advice.
         let denied = bind_check_from_result(
-            179,
+            "0.0.0.0:179".parse().unwrap(),
             Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
         );
         assert_eq!(denied.status, CheckStatus::Fail);
@@ -8212,13 +8524,39 @@ paths = ["x"]
         );
     }
 
+    /// The daemon binds `listen_addresses` exactly, so a down-daemon test-bind
+    /// of the wildcard cannot vouch for them: an address not on this host is
+    /// red, and one bad address in the list is enough.
+    #[test]
+    fn listener_test_bind_uses_each_configured_listen_address() {
+        let free = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let config = |addresses: &str| -> toml::Value {
+            toml::from_str(&format!("[global]\nlisten_addresses = [{addresses}]")).unwrap()
+        };
+        let foreign = listener_bind_check(&config("'192.0.2.1'"), free);
+        assert_eq!(foreign.status, CheckStatus::Fail, "{}", foreign.detail);
+        assert!(
+            foreign.detail.contains("192.0.2.1:") && foreign.detail.contains("not assigned"),
+            "{}",
+            foreign.detail
+        );
+        let mixed = listener_bind_check(&config("'127.0.0.1', '192.0.2.1'"), free);
+        assert_eq!(mixed.status, CheckStatus::Fail, "{}", mixed.detail);
+        let local = listener_bind_check(&config("'127.0.0.1'"), free);
+        assert_eq!(local.status, CheckStatus::Ok, "{}", local.detail);
+        assert!(local.detail.contains("127.0.0.1:"), "{}", local.detail);
+    }
+
     /// Load-bearing: doctor applies the daemon's credential-file rules. A
     /// shared token warns, a directory fails, a private key and a shared
     /// certificate pass, and a disabled listener is not inspected.
     #[test]
     fn credential_file_checks_apply_the_daemon_rules() {
         use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let write = |name: &str, mode: u32| {
             let path = dir.path().join(name);
             fs::write(&path, b"x\n").unwrap();
@@ -8264,7 +8602,7 @@ paths = ["x"]
 
     #[test]
     fn doctor_reports_dialout_credential_files() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let path = dir.path().display().to_string();
         let document = toml::from_str(&format!(
             "[[gnmi_dialout.targets]]\nname = \"collector\"\ntls_ca_file = {path:?}\ntls_cert_file = {path:?}\ntls_key_file = {path:?}\n"
@@ -8292,35 +8630,98 @@ paths = ["x"]
 
     #[test]
     fn state_dir_checks_cover_ok_missing_and_unwritable() {
-        let dir = tempfile::tempdir().unwrap();
-        let checks = state_dir_checks(dir.path());
+        let dir = private_tempdir();
+        let checks = state_dir_checks(dir.path(), None);
         assert_eq!(checks.len(), 2);
         assert_eq!(checks[0].name, "state_dir.writable");
         assert_eq!(checks[0].status, CheckStatus::Ok);
         assert_eq!(checks[1].name, "state_dir.disk");
         assert_ne!(checks[1].status, CheckStatus::Fail);
 
-        let missing = state_dir_checks(&dir.path().join("nope"));
+        let missing = state_dir_checks(&dir.path().join("nope"), None);
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].status, CheckStatus::Warn);
         assert!(missing[0].detail.contains("does not exist"));
 
-        // access(W_OK) always succeeds for root, so only assert the
+        // Root writes regardless of the owner write bit, so only assert the
         // unwritable path as an unprivileged user.
         if !nix::unistd::geteuid().is_root() {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
-            let unwritable = state_dir_checks(dir.path());
+            let unwritable = state_dir_checks(dir.path(), None);
             assert_eq!(unwritable[0].status, CheckStatus::Fail);
-            assert!(unwritable[0].detail.contains("not writable"));
+            assert!(unwritable[0].detail.contains("fails the daemon's rule"));
             fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
         }
     }
 
+    /// `state_dir.writable` applies the daemon's owner and mode rule for the
+    /// daemon's user rather than asking whether the invoking user can write:
+    /// a group-writable directory the daemon refuses is red even though its
+    /// owner can write it, and a directory owned by another user is red for a
+    /// known daemon user but only yellow when doctor has to stand in.
+    #[test]
+    fn state_dir_writable_applies_the_daemon_owner_and_mode_rule() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = private_tempdir();
+        let me = nix::unistd::geteuid().as_raw();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o770)).unwrap();
+        let shared = state_dir_checks(dir.path(), Some(me));
+        assert_eq!(shared[0].status, CheckStatus::Fail, "{:?}", shared[0]);
+        assert!(
+            shared[0]
+                .detail
+                .contains(&format!("the daemon's user (uid {me})"))
+        );
+        assert!(shared[0].detail.contains("mode 770"), "{:?}", shared[0]);
+        assert_eq!(
+            state_dir_checks(dir.path(), None)[0].status,
+            CheckStatus::Fail
+        );
+
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let ok = state_dir_checks(dir.path(), Some(me));
+        assert_eq!(ok[0].status, CheckStatus::Ok, "{:?}", ok[0]);
+        assert!(ok[0].detail.contains("the daemon's user"));
+        let stand_in = state_dir_checks(dir.path(), None);
+        assert_eq!(stand_in[0].status, CheckStatus::Ok);
+        assert!(
+            stand_in[0]
+                .detail
+                .contains("no verified local daemon process")
+        );
+
+        let other = me.wrapping_add(1);
+        let foreign = state_dir_checks(dir.path(), Some(other));
+        assert_eq!(foreign[0].status, CheckStatus::Fail, "{:?}", foreign[0]);
+        assert!(foreign[0].detail.contains(&format!("uid {other}")));
+
+        // A root-owned 0755 directory suits a root daemon; an unprivileged
+        // doctor without a verified daemon cannot tell, so it is yellow.
+        let root_owned = fs::symlink_metadata("/").unwrap();
+        let judged = state_dir_owner_check(Path::new("/"), Some(&root_owned), Some(0));
+        assert_eq!(judged.status, CheckStatus::Ok, "{judged:?}");
+        if me != 0 {
+            let judged = state_dir_owner_check(Path::new("/"), Some(&root_owned), None);
+            assert_eq!(judged.status, CheckStatus::Warn, "{judged:?}");
+            assert!(judged.detail.contains("owned by uid 0"), "{judged:?}");
+        }
+
+        // A symlinked directory is refused, as the daemon opens it with
+        // O_NOFOLLOW.
+        let link_root = private_tempdir();
+        let link = link_root.path().join("state");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        assert_eq!(
+            state_dir_checks(&link, Some(me))[0].status,
+            CheckStatus::Fail
+        );
+    }
+
     #[test]
     fn default_bundle_dir_falls_back_past_an_unwritable_working_directory() {
-        let cwd = tempfile::tempdir().unwrap();
-        let state = tempfile::tempdir().unwrap();
+        let cwd = private_tempdir();
+        let state = private_tempdir();
         assert_eq!(
             default_bundle_dir(cwd.path(), Some(&state.path().display().to_string())),
             cwd.path()
@@ -8573,7 +8974,7 @@ paths = ["x"]
     /// move past it.
     #[test]
     fn freshness_reference_prefers_the_daemon_last_persist_marker() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         fs::write(dir.path().join(LAST_PERSIST_FILE), "2000.000000000\n").unwrap();
         let marker = FreshnessReference::Exact(Duration::from_secs(2_000));
 
@@ -8622,7 +9023,7 @@ paths = ["x"]
     /// previous behaviour rather than skipping the check.
     #[test]
     fn freshness_reference_falls_back_to_process_start_without_a_marker() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         assert_eq!(last_persist_marker(dir.path()), None);
         assert_eq!(
             config_freshness_reference(dir.path(), std::process::id()),
@@ -8634,7 +9035,7 @@ paths = ["x"]
     /// marker must warn. At whole seconds it compared equal and read OK.
     #[test]
     fn same_second_external_edit_is_yellow() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let config = dir.path().join("config.toml");
         // The daemon read the file at `.000000100` into some second; the
         // operator saved again later in that same second.
@@ -8684,7 +9085,7 @@ paths = ["x"]
     /// comparison instead of warning on every sub-second mtime.
     #[test]
     fn whole_second_marker_keeps_second_resolution() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         fs::write(dir.path().join(LAST_PERSIST_FILE), "2000\n").unwrap();
         let reference = config_freshness_reference(dir.path(), u32::MAX).unwrap();
         assert_eq!(reference, FreshnessReference::Seconds(2_000));
@@ -8840,7 +9241,7 @@ paths = ["x"]
         let metrics = crate::test_support::thousand_peer_metrics().await;
         assert!(metrics.len() > 4 * 1024 * 1024);
         *server.state.metrics_text.lock().await = Some(metrics.clone());
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let bundle_path = dir.path().join("bundle.tar.gz");
         run(
             connect(&server.addr, None).await,
@@ -8870,7 +9271,7 @@ paths = ["x"]
             .state
             .metrics_failures_remaining
             .store(1, Ordering::SeqCst);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let bundle_path = dir.path().join("bundle.tar.gz");
         run(
             connect(&server.addr, None).await,
@@ -8978,7 +9379,7 @@ paths = ["x"]
             .state
             .effective_config_delay_ms
             .store(500, Ordering::SeqCst);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         *server.state.config_effective_toml.lock().await = Some(format!(
             "[global]\nasn = 65000\nruntime_state_dir = \"{}\"\n",
             dir.path().display()
@@ -9063,7 +9464,7 @@ paths = ["x"]
             .state
             .health_failures_remaining
             .store(misses, Ordering::SeqCst);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let bundle_path = dir.path().join("bundle.tar.gz");
         run_with_deadlines(
             connect(&server.addr, None).await,
@@ -9113,7 +9514,7 @@ paths = ["x"]
         for reason in ["DAEMON_SHUTTING_DOWN", "RUNTIME_CONFIG_RECOVERY_FENCE"] {
             let server = spawn_mock_server(None).await;
             *server.state.health_gate_reason.lock().await = Some(reason);
-            let dir = tempfile::tempdir().unwrap();
+            let dir = private_tempdir();
             let bundle_path = dir.path().join("bundle.tar.gz");
             run_with_deadlines(
                 connect(&server.addr, None).await,
@@ -9265,7 +9666,7 @@ paths = ["x"]
             .state
             .effective_config_delay_ms
             .store(500, Ordering::SeqCst);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let bundle_path = dir.path().join("bundle.tar.gz");
         run_with_deadlines(
             connect(&server.addr, None).await,
@@ -9305,12 +9706,12 @@ paths = ["x"]
     #[tokio::test]
     async fn doctor_validation_posture_warnings_are_advisory_and_use_one_rpc() {
         let server = spawn_mock_server(None).await;
-        let state_dir = tempfile::tempdir().unwrap();
+        let state_dir = private_tempdir();
         *server.state.config_effective_toml.lock().await = Some(format!(
             "[global]\nasn = 65000\nruntime_state_dir = \"{}\"\n",
             state_dir.path().display()
         ));
-        let output_dir = tempfile::tempdir().unwrap();
+        let output_dir = private_tempdir();
         let bundle_path = output_dir.path().join("bundle.tar.gz");
         let code = run(
             connect(&server.addr, None).await,
@@ -9355,7 +9756,7 @@ paths = ["x"]
             let server = spawn_mock_server(None).await;
             *server.state.health_daemon_version.lock().await = Some(version.to_string());
             *server.state.metrics_text.lock().await = metrics.map(str::to_string);
-            let dir = tempfile::tempdir().unwrap();
+            let dir = private_tempdir();
             *server.state.config_effective_toml.lock().await = Some(format!(
                 "[global]\nasn = 65000\nruntime_state_dir = \"{}\"\n",
                 dir.path().display()
@@ -9417,7 +9818,7 @@ paths = ["x"]
     #[tokio::test]
     async fn doctor_bundle_has_v2_layout_and_manifest() {
         let server = spawn_mock_server(None).await;
-        let state_dir = tempfile::tempdir().unwrap();
+        let state_dir = private_tempdir();
         *server.state.config_effective_toml.lock().await = Some(format!(
             "[global]\nasn = 65000\nrouter_id = \"192.0.2.1\"\nruntime_state_dir = \"{}\"\n",
             state_dir.path().display()
@@ -9463,7 +9864,7 @@ paths = ["x"]
             multihop: false,
         }];
         let connection = connect(&server.addr, None).await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let bundle_path = dir.path().join("bundle.tar.gz");
 
         let code = run(
@@ -9596,7 +9997,7 @@ paths = ["x"]
     #[tokio::test]
     async fn doctor_warns_on_unbounded_ebgp_inventory_after_inheritance() {
         let server = spawn_mock_server(None).await;
-        let state_dir = tempfile::tempdir().unwrap();
+        let state_dir = private_tempdir();
         *server.state.config_effective_toml.lock().await = Some(format!(
             "[global]\nasn = 65000\nruntime_state_dir = \"{}\"\n\
              [peer_groups.members]\nmax_prefixes_received_ipv4_unicast = 100\n\
@@ -9644,7 +10045,7 @@ paths = ["x"]
             });
         }
         *server.state.list_neighbors_response.lock().await = peers;
-        let output_dir = tempfile::tempdir().unwrap();
+        let output_dir = private_tempdir();
         let (code, manifest) =
             run_doctor(&server.addr, &output_dir.path().join("bundle.tar.gz"), None).await;
 
@@ -9727,7 +10128,7 @@ paths = ["x"]
             },
         ];
         *server.state.list_neighbors_response.lock().await = vec![peer];
-        let output_dir = tempfile::tempdir().unwrap();
+        let output_dir = private_tempdir();
         let (code, manifest) =
             run_doctor(&server.addr, &output_dir.path().join("bundle.tar.gz"), None).await;
 
@@ -9772,7 +10173,7 @@ paths = ["x"]
             ..Default::default()
         };
         *server.state.list_neighbors_response.lock().await = vec![row];
-        let output_dir = tempfile::tempdir().unwrap();
+        let output_dir = private_tempdir();
         let (code, manifest) =
             run_doctor(&server.addr, &output_dir.path().join("bundle.tar.gz"), None).await;
 
@@ -9823,7 +10224,7 @@ paths = ["x"]
             0,
             "",
         )];
-        let output_dir = tempfile::tempdir().unwrap();
+        let output_dir = private_tempdir();
         let (_, manifest) =
             run_doctor(&server.addr, &output_dir.path().join("bundle.tar.gz"), None).await;
         assert!(!manifest["checks"].as_array().unwrap().iter().any(|check| {
@@ -9842,7 +10243,7 @@ paths = ["x"]
     #[tokio::test]
     async fn doctor_reports_scoped_outbound_blocking_without_changing_bundle_shape() {
         let server = spawn_mock_server(None).await;
-        let state_dir = tempfile::tempdir().unwrap();
+        let state_dir = private_tempdir();
         *server.state.config_effective_toml.lock().await = Some(format!(
             "[global]\nasn = 65000\nruntime_state_dir = \"{}\"\n",
             state_dir.path().display()
@@ -9901,7 +10302,7 @@ paths = ["x"]
         }];
         *server.state.list_neighbors_response.lock().await = vec![blocked, unblocked];
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let bundle_path = dir.path().join("bundle.tar.gz");
         let code = run(
             connect(&server.addr, None).await,
@@ -9987,7 +10388,7 @@ paths = ["x"]
         let server = spawn_mock_server(None).await;
         *server.state.config_effective_toml.lock().await =
             Some("[global]\nasn = 65000\nrouter_id = \"192.0.2.1\"\n".to_string());
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let bundle_path = dir.path().join("bundle.tar.gz");
 
         run(
@@ -10041,7 +10442,7 @@ paths = ["x"]
                 description: "secondary range".to_string(),
             },
         ];
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let bundle_path = dir.path().join("bundle.tar.gz");
 
         run(
@@ -10091,7 +10492,7 @@ paths = ["x"]
             Some("[global]\nasn = 65000\nrouter_id = \"192.0.2.1\"\n".to_string());
         *server.state.list_dynamic_neighbors_error.lock().await =
             Some((Code::Unavailable, "range inventory offline".to_string()));
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let bundle_path = dir.path().join("bundle.tar.gz");
 
         run(
@@ -10141,7 +10542,7 @@ paths = ["x"]
             "peer with no retained transition",
         )];
         let connection = connect(&server.addr, None).await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let bundle_path = dir.path().join("bundle.tar.gz");
 
         run(
@@ -10183,7 +10584,7 @@ paths = ["x"]
     #[tokio::test]
     async fn doctor_bundle_exits_green_for_scoped_administratively_disabled_peer() {
         let server = spawn_mock_server(None).await;
-        let state_dir = tempfile::tempdir().unwrap();
+        let state_dir = private_tempdir();
         *server.state.config_effective_toml.lock().await = Some(format!(
             "[global]\nasn = 65000\nruntime_state_dir = \"{}\"\n",
             state_dir.path().display()
@@ -10215,7 +10616,7 @@ paths = ["x"]
             },
         ];
         let connection = connect(&server.addr, None).await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let bundle_path = dir.path().join("bundle.tar.gz");
 
         let code = run(
@@ -10286,7 +10687,7 @@ paths = ["x"]
             })
             .collect();
         let connection = connect(&server.addr, None).await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let bundle_path = dir.path().join("bundle.tar.gz");
 
         run(
@@ -10345,6 +10746,104 @@ paths = ["x"]
         assert!(!find(&files, "peers/events.json").contains("must-not-escape"));
     }
 
+    /// A failed collection RPC is a `collect.*` check naming the RPC and the
+    /// missing evidence: red for `GetGlobal` and `ListNeighbors`, yellow for
+    /// the optional evidence, with the successful checks and the bundle kept
+    /// and the JSON verdict matching the exit code.
+    #[tokio::test]
+    async fn doctor_reports_failed_collection_rpcs_as_checks() {
+        let collect = |manifest: &serde_json::Value| {
+            manifest["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|check| check["name"].as_str().unwrap().starts_with("collect."))
+                .map(|check| {
+                    (
+                        check["name"].as_str().unwrap().to_string(),
+                        check["status"].as_str().unwrap().to_string(),
+                        check["detail"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let state_dir = private_tempdir();
+
+        let optional = spawn_mock_server(None).await;
+        *optional.state.config_effective_toml.lock().await = Some(format!(
+            "[global]\nasn = 65000\nrouter_id = \"192.0.2.1\"\nruntime_state_dir = \"{}\"\n",
+            state_dir.path().display()
+        ));
+        optional
+            .state
+            .metrics_failures_remaining
+            .store(1, Ordering::SeqCst);
+        *optional.state.bfd_error.lock().await =
+            Some((Code::Unimplemented, "old daemon".to_string()));
+        *optional.state.list_dynamic_neighbors_error.lock().await =
+            Some((Code::PermissionDenied, "token lacks read".to_string()));
+        *optional.state.session_events_error.lock().await =
+            Some((Code::Unavailable, "history offline".to_string()));
+        *optional.state.policy_events_error.lock().await =
+            Some((Code::Unavailable, "history offline".to_string()));
+        let (code, manifest) =
+            run_doctor(&optional.addr, &state_dir.path().join("a.tar.gz"), None).await;
+        let found = collect(&manifest);
+        for (name, rpc) in [
+            ("collect.metrics", "GetMetrics"),
+            ("collect.bfd", "GetBfdSessions"),
+            ("collect.dynamic_neighbors", "ListDynamicNeighbors"),
+            ("collect.session_events", "ListSessionEvents"),
+            ("collect.policy_events", "ListPolicyEvents"),
+        ] {
+            let (_, status, detail) = found
+                .iter()
+                .find(|(found, ..)| found == name)
+                .unwrap_or_else(|| panic!("no {name}: {found:?}"));
+            assert_eq!(status, "warn", "{name}: {detail}");
+            assert!(
+                detail.starts_with(&format!("{rpc} RPC failed"))
+                    && detail.contains("missing evidence"),
+                "{name}: {detail}"
+            );
+        }
+        assert_eq!(found.len(), 5, "{found:?}");
+        assert_eq!(code, 0, "optional evidence alone stays green: {manifest}");
+
+        let required = spawn_mock_server(None).await;
+        *required.state.config_effective_toml.lock().await = Some(format!(
+            "[global]\nasn = 65000\nrouter_id = \"192.0.2.1\"\nruntime_state_dir = \"{}\"\n",
+            state_dir.path().display()
+        ));
+        required
+            .state
+            .global_failures_remaining
+            .store(1, Ordering::SeqCst);
+        required
+            .state
+            .list_neighbors_failures_remaining
+            .store(1, Ordering::SeqCst);
+        let bundle = state_dir.path().join("b.tar.gz");
+        let (code, manifest) = run_doctor(&required.addr, &bundle, None).await;
+        assert_eq!(code, 2, "{manifest}");
+        let found = collect(&manifest);
+        assert_eq!(
+            found
+                .iter()
+                .map(|(name, status, _)| (name.as_str(), status.as_str()))
+                .collect::<Vec<_>>(),
+            [("collect.global", "fail"), ("collect.neighbors", "fail")],
+            "{found:?}"
+        );
+        assert!(found[0].2.contains("GetGlobal RPC failed"), "{found:?}");
+        assert!(found[1].2.contains("ListNeighbors RPC failed"), "{found:?}");
+        // The successful evidence stays in the report and the bundle.
+        assert_eq!(manifest_check(&manifest, "daemon.healthy")["status"], "ok");
+        let files = extract_bundle(&bundle);
+        find(&files, "system/health.json");
+        find(&files, "config/effective.toml");
+    }
+
     #[tokio::test]
     async fn doctor_marks_policy_history_failure_independently() {
         let server = spawn_mock_server(None).await;
@@ -10357,7 +10856,7 @@ paths = ["x"]
             ..Default::default()
         }];
         let connection = connect(&server.addr, None).await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let bundle_path = dir.path().join("bundle.tar.gz");
 
         run(
@@ -10401,7 +10900,7 @@ paths = ["x"]
     #[tokio::test]
     async fn doctor_state_dir_and_crash_checks_are_local_only() {
         let server = spawn_mock_server(None).await;
-        let state_dir = tempfile::tempdir().unwrap();
+        let state_dir = private_tempdir();
         *server.state.config_effective_toml.lock().await = Some(format!(
             "[global]\nasn = 65000\nruntime_state_dir = \"{}\"\n",
             state_dir.path().display()
@@ -10460,7 +10959,7 @@ paths = ["x"]
         let dead = dead_socket.local_addr().unwrap();
 
         let server = spawn_mock_server(None).await;
-        let state_dir = tempfile::tempdir().unwrap();
+        let state_dir = private_tempdir();
         *server.state.config_effective_toml.lock().await = Some(format!(
             r#"[global]
 asn = 65000
@@ -10488,7 +10987,7 @@ paths = ["x"]
         *server.state.metrics_text.lock().await =
             Some("bgp_rpki_vrps{afi=\"ipv4\"} 0\nbgp_rpki_vrps{afi=\"ipv6\"} 0\n".to_string());
         let connection = connect(&server.addr, None).await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let bundle_path = dir.path().join("bundle.tar.gz");
 
         let code = run(
@@ -10585,7 +11084,7 @@ paths = ["x"]
     #[tokio::test]
     async fn doctor_checks_interface_only_neighbors_by_their_endpoint() {
         let server = spawn_mock_server(None).await;
-        let state_dir = tempfile::tempdir().unwrap();
+        let state_dir = private_tempdir();
         *server.state.config_effective_toml.lock().await = Some(format!(
             "[global]\nasn = 65000\nruntime_state_dir = \"{}\"\n",
             state_dir.path().display()
@@ -10609,7 +11108,7 @@ paths = ["x"]
             refused,
         ];
         let connection = connect(&server.addr, None).await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let bundle_path = dir.path().join("bundle.tar.gz");
         run(
             connection,
@@ -10666,7 +11165,7 @@ paths = ["x"]
     #[tokio::test]
     async fn doctor_flags_stuck_peer_and_exits_red() {
         let server = spawn_mock_server(None).await;
-        let state_dir = tempfile::tempdir().unwrap();
+        let state_dir = private_tempdir();
         *server.state.config_effective_toml.lock().await = Some(format!(
             "[global]\nasn = 65000\nruntime_state_dir = \"{}\"\n",
             state_dir.path().display()
@@ -10700,7 +11199,7 @@ paths = ["x"]
             },
         ];
         let connection = connect(&server.addr, None).await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let bundle_path = dir.path().join("bundle.tar.gz");
 
         let code = run(
@@ -10755,7 +11254,7 @@ paths = ["x"]
         const BEARER_SECRET: &str = "tok-sekrit-bearer-value";
 
         let server = spawn_mock_server(None).await;
-        let state_dir = tempfile::tempdir().unwrap();
+        let state_dir = private_tempdir();
         // Crash report a hostile/buggy panic message could have produced.
         let crash_dir = state_dir.path().join("crash");
         fs::create_dir_all(&crash_dir).unwrap();
@@ -10797,7 +11296,7 @@ paths = ["x"]
         .unwrap();
 
         let connection = connect(&server.addr, None).await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let bundle_path = dir.path().join("bundle.tar.gz");
         run(
             connection,
@@ -10832,7 +11331,7 @@ paths = ["x"]
 
     #[tokio::test]
     async fn doctor_against_down_daemon_still_produces_a_bundle() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let bundle_path = dir.path().join("bundle.tar.gz");
         let absent = dir.path().join("nobody-home.sock");
         let addr = format!("unix://{}", absent.display());
@@ -11200,7 +11699,7 @@ paths = ["x"]
 
     #[test]
     fn pre_upgrade_posture_check_reports_mismatch_without_rewriting() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let candidate = dir.path().join("config.toml");
         let live_legacy =
             "config_epoch = 1\n\n[global]\nasn = 65000\nebgp_requires_policy = false\n";
@@ -11299,7 +11798,7 @@ paths = ["x"]
 
     #[test]
     fn pre_upgrade_mismatch_restores_every_supported_live_tuple() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let candidate = dir.path().join("config.toml");
         for (epoch, policy) in [(1, false), (1, true), (2, false), (2, true)] {
             fs::write(
@@ -11424,7 +11923,7 @@ paths = ["x"]
         PathBuf,
     ) {
         let server = spawn_mock_server(None).await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         *server.state.config_effective_toml.lock().await = Some(format!(
             "config_epoch = 1\n\n[global]\nasn = 65000\nebgp_requires_policy = false\nruntime_state_dir = \"{}\"\n",
             dir.path().display()
@@ -11741,7 +12240,7 @@ paths = ["x"]
     #[tokio::test]
     async fn pre_upgrade_rejected_credentials_are_red() {
         let server = spawn_mock_server(Some("expected-token")).await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let candidate = dir.path().join("config.toml");
         fs::write(&candidate, "[global]\nasn = 65000\n").unwrap();
         let bundle_path = dir.path().join("bundle.tar.gz");
@@ -11766,7 +12265,7 @@ paths = ["x"]
 
     #[tokio::test]
     async fn pre_upgrade_refused_connection_is_red() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let candidate = dir.path().join("config.toml");
         fs::write(&candidate, "[global]\nasn = 65000\n").unwrap();
         let bundle_path = dir.path().join("bundle.tar.gz");

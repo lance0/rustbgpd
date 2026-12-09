@@ -13,6 +13,10 @@
 //! accessible to a group other than the daemon's. Mode `0600` owned by the
 //! daemon user and `0640 root:<daemon group>` (the packaged config pattern)
 //! pass silently. Certificates, CA bundles and CRLs are public.
+//!
+//! The runtime state directory rule lives here too, for the same reason: the
+//! daemon refuses to start on a directory that fails it, and `rbgp doctor`
+//! applies it as `state_dir.writable`.
 
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::Read as _;
@@ -44,6 +48,14 @@ impl DaemonIdentity {
             gid: nix::unistd::getegid().as_raw(),
         }
     }
+}
+
+/// Whether a daemon running as `uid` accepts `metadata`, read without
+/// following a final symlink, as its runtime state directory: a directory
+/// owned by `uid` that neither its group nor other users can write.
+#[must_use]
+pub fn runtime_state_dir_accepted(metadata: &Metadata, uid: u32) -> bool {
+    metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o022 == 0
 }
 
 /// The judgement on one credential file.
@@ -231,6 +243,37 @@ pub fn read_bounded(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn runtime_state_dir_rule_needs_owner_directory_without_shared_write() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("state");
+        std::fs::create_dir(&dir).unwrap();
+        let uid = nix::unistd::geteuid().as_raw();
+        let judge = |mode: u32| {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            runtime_state_dir_accepted(&std::fs::symlink_metadata(&dir).unwrap(), uid)
+        };
+        assert!(judge(0o700));
+        assert!(judge(0o755));
+        assert!(!judge(0o770), "group-writable");
+        assert!(!judge(0o707), "world-writable");
+        judge(0o700);
+        let metadata = std::fs::symlink_metadata(&dir).unwrap();
+        assert!(!runtime_state_dir_accepted(&metadata, uid.wrapping_add(1)));
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(!runtime_state_dir_accepted(
+            &std::fs::symlink_metadata(&link).unwrap(),
+            uid
+        ));
+        let file = root.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        assert!(!runtime_state_dir_accepted(
+            &std::fs::symlink_metadata(&file).unwrap(),
+            uid
+        ));
+    }
 
     #[test]
     fn bounded_reader_limits_each_read_and_total_bytes() {
