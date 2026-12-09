@@ -1614,21 +1614,36 @@ fn last_event_on_interface(events: &[serde_json::Value], interface: &str) -> Opt
 /// stands, whether admission refused the address it learned, and whether a
 /// second router shares its link. `last_error` is the unbound neighbor's,
 /// which names a refusal. A bound neighbor's session is checked like any
-/// other peer's; an unbound one held by a latch is named here, because the
-/// latch outlasts discovery.
+/// other peer's; an unbound one held down is named here, because the hold
+/// outlasts discovery. As for any peer, a max-prefix restart countdown is a
+/// timed, yellow hold unless a session-crash latch also holds it.
+#[expect(clippy::too_many_arguments, reason = "snapshot fields")]
 fn interface_only_checks(
     interface: &str,
     discovery: &str,
     last_error: &str,
     admin_state: Option<&str>,
+    max_prefix_restart_remaining_millis: Option<u64>,
     last_event_unix: Option<u64>,
     evidence: &UnnumberedEvidence<'_>,
     now: u64,
 ) -> Vec<Check> {
     let name = |what: &str| format!("interface_only.{interface}.{what}");
     let mut checks = Vec::new();
-    let latch = held_latch(admin_state).filter(|_| discovery != "bound");
-    if let Some(latch) = latch {
+    let unbound = discovery != "bound";
+    let restart = max_prefix_restart_remaining_millis
+        .filter(|_| unbound && admin_state != Some("session_crash_latched"));
+    let latch = held_latch(admin_state).filter(|_| unbound);
+    if let Some(remaining) = restart {
+        checks.push(Check {
+            name: name("session"),
+            status: CheckStatus::Warn,
+            detail: format!(
+                "interface-only neighbor on {interface} is intentionally held down after \
+                 max-prefix shutdown; automatic restart countdown has {remaining}ms remaining"
+            ),
+        });
+    } else if let Some(latch) = latch {
         // Severity as for any peer held by a latch: red once it has been
         // stuck past the bound.
         let (status, since) = match last_event_unix.map(|ts| now.saturating_sub(ts)) {
@@ -1691,7 +1706,7 @@ fn interface_only_checks(
         )),
         "link_down" => Some((
             CheckStatus::Warn,
-            if latch.is_some() {
+            if latch.is_some() || restart.is_some() {
                 format!(
                     "interface-only neighbor on {interface}: the link is down (carrier or admin)"
                 )
@@ -3114,11 +3129,24 @@ fn state_dir_checks(dir: &Path, daemon_uid: Option<u32>) -> Vec<Check> {
         }];
     }
     let mut checks = Vec::new();
-    checks.push(state_dir_owner_check(
-        dir,
-        fs::symlink_metadata(dir).ok().as_ref(),
-        daemon_uid,
-    ));
+    checks.push(match crate::credential_file::runtime_state_dir_path(dir) {
+        Some(judged) => state_dir_owner_check(
+            dir,
+            fs::symlink_metadata(&judged).ok().as_ref(),
+            nix::sys::statvfs::statvfs(&judged)
+                .is_ok_and(|vfs| vfs.flags().contains(nix::sys::statvfs::FsFlags::ST_RDONLY)),
+            daemon_uid,
+        ),
+        None => Check {
+            name: "state_dir.writable".to_string(),
+            status: CheckStatus::Fail,
+            detail: format!(
+                "runtime state dir {} must name a directory, not end in `..`; the daemon \
+                     refuses to start with it",
+                dir.display()
+            ),
+        },
+    });
     checks.push(match disk_free_bytes(dir) {
         None => Check {
             name: "state_dir.disk".to_string(),
@@ -3154,12 +3182,73 @@ fn state_dir_checks(dir: &Path, daemon_uid: Option<u32>) -> Vec<Check> {
     checks
 }
 
+/// A verified local daemon's runtime state dir as this process can read it.
+/// `proc_dir` is the daemon's `/proc/<pid>`. A relative path resolves against
+/// the daemon's working directory, not this one's. A daemon under another
+/// root directory than `host_root` is out of reach: doctor does not read
+/// through `/proc/<pid>/root`, so `Err` says to run it in that namespace.
+fn daemon_state_dir(proc_dir: &Path, host_root: &Path, dir: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let identity = |path: &Path| fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
+    if let (Some(daemon), Some(host)) = (identity(&proc_dir.join("root")), identity(host_root))
+        && daemon != host
+    {
+        return Err(
+            "the daemon runs under another root directory; run doctor inside the daemon's \
+             mount namespace"
+                .to_string(),
+        );
+    }
+    if dir.is_absolute() {
+        return Ok(dir.to_path_buf());
+    }
+    fs::read_link(proc_dir.join("cwd"))
+        .map(|cwd| cwd.join(dir))
+        .map_err(|error| {
+            format!(
+                "cannot resolve the relative runtime state dir {} against the daemon's working \
+                 directory ({error}); run doctor as root or as the daemon user",
+                dir.display()
+            )
+        })
+}
+
+/// The runtime state dir to inspect and the daemon user to judge it for.
+/// Only a verified local daemon supplies either, through
+/// [`daemon_state_dir`]; without one the path is read as given.
+fn local_state_dir(
+    connection: Option<&Connection>,
+    state_dir: Option<&str>,
+) -> (Option<u32>, Result<PathBuf, String>) {
+    let dir = PathBuf::from(state_dir.unwrap_or(DEFAULT_STATE_DIR));
+    let Some(process) = connection.and_then(Connection::local_process) else {
+        return (None, Ok(dir));
+    };
+    let uid = process
+        .read_file("status")
+        .and_then(|status| parse_proc_status_identity(&status))
+        .map(|identity| identity.uid);
+    let resolved = daemon_state_dir(
+        Path::new(&format!("/proc/{}", process.pid)),
+        Path::new("/"),
+        &dir,
+    );
+    if connection.and_then(Connection::local_process) == Some(process) {
+        (uid, resolved)
+    } else {
+        (None, Ok(dir))
+    }
+}
+
 /// `state_dir.writable`: the daemon's runtime state directory rule (shared
 /// with the daemon, which refuses to start otherwise) plus the owner write
 /// bit, judged for the daemon's user when known, else for the invoking user.
+/// A read-only mount fails whoever owns the directory.
 fn state_dir_owner_check(
     dir: &Path,
     metadata: Option<&fs::Metadata>,
+    read_only: bool,
     daemon_uid: Option<u32>,
 ) -> Check {
     use crate::credential_file::runtime_state_dir_accepted;
@@ -3178,6 +3267,15 @@ fn state_dir_owner_check(
         None => (
             CheckStatus::Fail,
             format!("cannot inspect runtime state dir {}", dir.display()),
+        ),
+        Some(_) if read_only => (
+            CheckStatus::Fail,
+            format!(
+                "runtime state dir {} is on a read-only filesystem — the daemon cannot write \
+                 its journal and crash reports there; remount it read-write (and check \
+                 ReadWritePaths= under systemd)",
+                dir.display()
+            ),
         ),
         Some(metadata) if suits(metadata, uid) => (
             CheckStatus::Ok,
@@ -4733,6 +4831,7 @@ async fn run_with_deadlines(
                                 discovery,
                                 &n.last_error,
                                 output::admin_state_label(n),
+                                n.max_prefix_restart_remaining_millis,
                                 last_event_on_interface(&session_events, &config.interface),
                                 &unnumbered,
                                 now,
@@ -5065,21 +5164,12 @@ async fn run_with_deadlines(
                 if state_dir.is_none() {
                     state_dir = config_state_dir(document);
                 }
-                if daemon_local {
-                    let dir = PathBuf::from(state_dir.as_deref().unwrap_or(DEFAULT_STATE_DIR));
-                    let process = local_connection
-                        .as_ref()
-                        .and_then(Connection::local_process);
-                    let daemon_uid = process
-                        .and_then(|process| process.read_file("status"))
-                        .and_then(|status| parse_proc_status_identity(&status))
-                        .filter(|_| {
-                            local_connection
-                                .as_ref()
-                                .and_then(Connection::local_process)
-                                == process
-                        })
-                        .map(|identity| identity.uid);
+                // A daemon this host cannot read is reported with the crash
+                // checks below.
+                if daemon_local
+                    && let (daemon_uid, Ok(dir)) =
+                        local_state_dir(local_connection.as_ref(), state_dir.as_deref())
+                {
                     for check in state_dir_checks(&dir, daemon_uid) {
                         reporter.record(check.name, check.status, check.detail)?;
                     }
@@ -5173,13 +5263,24 @@ async fn run_with_deadlines(
     // ---- crashes/ ------------------------------------------------------
     // The state dir lives on the daemon host; a remote daemon's crash reports
     // and state-dir health cannot be read from this one.
-    let crash_dir = PathBuf::from(state_dir.as_deref().unwrap_or(DEFAULT_STATE_DIR)).join("crash");
-    let crash_reports = if daemon_local {
+    let local_dir =
+        daemon_local.then(|| local_state_dir(local_connection.as_ref(), state_dir.as_deref()).1);
+    let crash_dir = match &local_dir {
+        Some(Ok(dir)) => dir.clone(),
+        _ => PathBuf::from(state_dir.as_deref().unwrap_or(DEFAULT_STATE_DIR)),
+    }
+    .join("crash");
+    let crash_reports = if matches!(local_dir, Some(Ok(_))) {
         sweep_crash_reports(&crash_dir, &mut bundle)
     } else {
         Vec::new()
     };
-    if !daemon_local {
+    if let Some(Err(reason)) = &local_dir {
+        if !opts.json {
+            outln!("skip  state-dir and crash checks: {reason}")?;
+        }
+        sections.insert("crashes", format!("skipped: {reason}"));
+    } else if !daemon_local {
         if !opts.json {
             outln!(
                 "skip  state-dir and crash checks: the daemon is remote; run doctor on the \
@@ -6597,7 +6698,7 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
     #[test]
     fn interface_only_checks_report_discovery_and_conflicts() {
         let checks = |discovery, last_event, evidence: &UnnumberedEvidence<'_>, now| {
-            interface_only_checks("swp1", discovery, "", None, last_event, evidence, now)
+            interface_only_checks("swp1", discovery, "", None, None, last_event, evidence, now)
                 .into_iter()
                 .map(|check| (check.name, check.status, check.detail))
                 .collect::<Vec<_>>()
@@ -6634,6 +6735,7 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
                 "awaiting_discovery",
                 last_error,
                 None,
+                None,
                 Some(1_900),
                 &quiet,
                 2_000,
@@ -6662,7 +6764,7 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
         assert_eq!(bound[0].0, "interface_only.swp1.multiple_routers");
         assert!(bound[0].2.contains("2 times"), "{bound:?}");
         assert_eq!(
-            interface_only_checks("swp2", "bound", "", None, None, &conflicted, 2_000).len(),
+            interface_only_checks("swp2", "bound", "", None, None, None, &conflicted, 2_000).len(),
             0
         );
         let socket = ra_socket_check(&conflicted).unwrap();
@@ -6685,6 +6787,7 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
                 discovery,
                 "max prefix exceeded",
                 Some(admin_state),
+                None,
                 last_event,
                 &quiet,
                 2_000,
@@ -6724,6 +6827,44 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
                 .detail
                 .contains("the session starts when it comes up")
         );
+    }
+
+    /// A max-prefix restart countdown is a timed hold, as for any peer: it
+    /// stays yellow however long the countdown and never asks for an enable,
+    /// while a session-crash latch still wins over a countdown.
+    #[test]
+    fn interface_only_timed_max_prefix_restart_stays_yellow() {
+        let quiet = unnumbered_evidence(None);
+        let held = |admin_state, remaining| {
+            interface_only_checks(
+                "swp1",
+                "link_down",
+                "max prefix exceeded",
+                Some(admin_state),
+                Some(remaining),
+                Some(1_000),
+                &quiet,
+                2_000,
+            )
+        };
+        let timed = held("max_prefix_latched", 600_000);
+        let session = timed
+            .iter()
+            .find(|check| check.name == "interface_only.swp1.session")
+            .unwrap_or_else(|| panic!("no hold check: {timed:?}"));
+        assert_eq!(session.status, CheckStatus::Warn, "{session:?}");
+        assert!(session.detail.contains("600000ms remaining"), "{session:?}");
+        assert!(!session.detail.contains("enable"), "{session:?}");
+        assert!(
+            timed
+                .iter()
+                .all(|check| !check.detail.contains("the session starts when it comes up")),
+            "{timed:?}"
+        );
+        let crashed = held("session_crash_latched", 600_000);
+        assert_eq!(crashed[0].name, "interface_only.swp1.session");
+        assert_eq!(crashed[0].status, CheckStatus::Fail, "{crashed:?}");
+        assert!(crashed[0].detail.contains("`rbgp neighbor swp1 enable`"));
     }
 
     #[test]
@@ -8699,10 +8840,10 @@ paths = ["x"]
         // A root-owned 0755 directory suits a root daemon; an unprivileged
         // doctor without a verified daemon cannot tell, so it is yellow.
         let root_owned = fs::symlink_metadata("/").unwrap();
-        let judged = state_dir_owner_check(Path::new("/"), Some(&root_owned), Some(0));
+        let judged = state_dir_owner_check(Path::new("/"), Some(&root_owned), false, Some(0));
         assert_eq!(judged.status, CheckStatus::Ok, "{judged:?}");
         if me != 0 {
-            let judged = state_dir_owner_check(Path::new("/"), Some(&root_owned), None);
+            let judged = state_dir_owner_check(Path::new("/"), Some(&root_owned), false, None);
             assert_eq!(judged.status, CheckStatus::Warn, "{judged:?}");
             assert!(judged.detail.contains("owned by uid 0"), "{judged:?}");
         }
@@ -8716,6 +8857,66 @@ paths = ["x"]
             state_dir_checks(&link, Some(me))[0].status,
             CheckStatus::Fail
         );
+        // `state/` and `state/.` name the same entry; reading their metadata
+        // as spelled would follow the symlink and pass it.
+        for spelling in [link.join(""), link.join(".")] {
+            let judged = state_dir_checks(&spelling, Some(me));
+            assert_eq!(judged[0].status, CheckStatus::Fail, "{judged:?}");
+        }
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        assert_eq!(
+            state_dir_checks(&dir.path().join("sub/.."), Some(me))[0].status,
+            CheckStatus::Fail
+        );
+    }
+
+    /// A correctly owned 0700 directory on a read-only mount is red: the
+    /// daemon cannot write there. Mounting one needs privilege, so this
+    /// covers the decision with the mount flag as input.
+    #[test]
+    fn state_dir_on_a_read_only_mount_is_red() {
+        let dir = private_tempdir();
+        let me = nix::unistd::geteuid().as_raw();
+        let metadata = fs::symlink_metadata(dir.path()).unwrap();
+        let writable = state_dir_owner_check(dir.path(), Some(&metadata), false, Some(me));
+        assert_eq!(writable.status, CheckStatus::Ok, "{writable:?}");
+        let read_only = state_dir_owner_check(dir.path(), Some(&metadata), true, Some(me));
+        assert_eq!(read_only.status, CheckStatus::Fail, "{read_only:?}");
+        assert!(
+            read_only.detail.contains("read-only filesystem"),
+            "{read_only:?}"
+        );
+    }
+
+    /// A verified local daemon's relative runtime state dir resolves against
+    /// the daemon's working directory, and a daemon under another root is
+    /// skipped rather than read through `/proc/<pid>/root`.
+    #[test]
+    fn daemon_state_dir_follows_the_daemon_cwd_and_root() {
+        let own = Path::new("/proc/self");
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            daemon_state_dir(own, Path::new("/"), Path::new("state")),
+            Ok(cwd.join("state"))
+        );
+        assert_eq!(
+            daemon_state_dir(own, Path::new("/"), Path::new("/var/lib/rustbgpd")),
+            Ok(PathBuf::from("/var/lib/rustbgpd"))
+        );
+        // A tempdir stands in for a host root other than the daemon's.
+        let other_root = private_tempdir();
+        let skipped =
+            daemon_state_dir(own, other_root.path(), Path::new("/var/lib/rustbgpd")).unwrap_err();
+        assert!(
+            skipped.contains("run doctor inside the daemon's mount namespace"),
+            "{skipped}"
+        );
+        // The process's cwd is resolved, not this process's: a missing
+        // procfs entry is an error, never a silent fallback to our cwd.
+        let missing = private_tempdir();
+        let unresolved =
+            daemon_state_dir(missing.path(), Path::new("/"), Path::new("state")).unwrap_err();
+        assert!(unresolved.contains("working directory"), "{unresolved}");
     }
 
     #[test]

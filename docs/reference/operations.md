@@ -4013,9 +4013,11 @@ by interface:
 - `interface_only.<if>.session` names a max-prefix or session-crash latch
   holding an unbound neighbor down, with `rbgp neighbor <if> enable` to clear
   it. Like a latched peer, it is yellow and turns red once the last retained
-  event on the interface is more than two minutes old. While a latch is held,
-  the link-down detail no longer says the session starts when the link
-  comes up.
+  event on the interface is more than two minutes old. A max-prefix restart
+  countdown is a timed hold instead: yellow with the time remaining, however
+  long, unless a session-crash latch also holds the neighbor. While either
+  hold is in place, the link-down detail no longer says the session starts
+  when the link comes up.
 - `interface_only.<if>.bmp` is yellow when the neighbor's session reports
   nothing to BMP (`NeighborState.bmp_identity_excluded`), or when its learned address was
   refused with `bmp_identity_conflict` because another BMP-monitored
@@ -4109,7 +4111,12 @@ daemon host to verify these binds, including for `--pre-upgrade` diagnostics.
 The `state_dir.*` checks and the `crashes.recent` sweep read the daemon host's
 disk, so a remote CLI skips them: human output prints one `skip` line, and the
 JSON report and bundle manifest record `sections.crashes` as `skipped: remote
-daemon`. Run doctor on the daemon host for those checks.
+daemon`. Run doctor on the daemon host for those checks. For a verified
+Unix-socket daemon, a relative `runtime_state_dir` resolves against the
+daemon's working directory. A daemon under another root directory, such as a
+container, gets the same `skip` treatment with "run doctor inside the daemon's
+mount namespace"; doctor does not read through `/proc/<pid>/root` for these
+checks.
 
 On Linux, local process limits and config freshness belong only to the peer
 identified by the connected Unix-domain socket. Doctor checks the process start
@@ -4134,7 +4141,7 @@ First-deploy checks (network probes are bounded to a 2s timeout; all are read-on
 | `evpn.core_isolation.uplinks` | With `uplinks` configured, `evpn_core_isolated{signal="uplinks"}` at 1 while `signal="sessions"` reads 0 | yellow: every configured uplink lacks carrier while EVPN sessions are up, which points to a wrong `uplinks` list |
 | `bmp.collector.<addr>.reachable_from_cli` | TCP connect from the `rbgp` process to each `[bmp] collectors` entry | yellow on failure because the daemon may have a different network vantage; inspect rustbgpd and collector logs for actual export state |
 | `gnmi_dialout.<name>.reachable_from_cli` | TCP connect from the `rbgp` process to each `[gnmi_dialout] targets` entry | yellow on failure because the daemon may have a different network vantage; inspect `gnmi_dialout_connected` and daemon logs for actual dial-out state |
-| `state_dir.writable` / `state_dir.disk` | Local daemon only: `runtime_state_dir` against the daemon's startup rule (a directory, not a symlink, owned and writable by the daemon user and not writable by group or others) and free space (yellow < 1 GiB, red < 100 MiB). The daemon user is the verified Unix-socket peer's effective user; without one, doctor judges for the invoking user and says so | red when the daemon refuses the directory; yellow when only the owner differs and no verified daemon shows who will run it. The commit-confirm journal and crash reports write there |
+| `state_dir.writable` / `state_dir.disk` | Local daemon only: `runtime_state_dir` against the daemon's startup rule (a directory, not a symlink, owned and writable by the daemon user and not writable by group or others) and free space (yellow < 1 GiB, red < 100 MiB). The daemon user is the verified Unix-socket peer's effective user; without one, doctor judges for the invoking user and says so. A trailing `/` or `/.` does not let a symlink through | red when the daemon refuses the directory, the path ends in `..`, or the directory is on a read-only filesystem; yellow when only the owner differs and no verified daemon shows who will run it. The commit-confirm journal and crash reports write there |
 | `credentials.<listener>.<field>`, `credentials.gnmi_dialout.targets[i].<field>` | For a Unix-socket daemon address, each configured gRPC `token_file`, `tls_cert_file`, `tls_key_file`, `tls_client_ca_file` and `tls_client_crl_file`, and each gNMI dial-out target's `tls_ca_file`, `tls_cert_file` and `tls_key_file`, judged by the daemon's [credential file rules](configuration.md#grpc-credential-file-permissions). A verified local daemon supplies its mount namespace and effective user and group; without one, only the mode is judged | red: the daemon refuses the file (not a regular file, larger than 4 MiB, or world-writable); yellow: a token or key readable beyond the daemon, or a file doctor could not inspect |
 | `host.run_context` | systemd / container / unknown from pid-1 facts | tailors remediation lines (e.g. `LimitNOFILE=` vs container ulimits) |
 | `daemon.config_freshness.<pid>` | whether the config file's mtime differs, at full filesystem resolution, from the daemon's last config-file marker (the mtime of the file the daemon last read or wrote); a whole-second marker from an older daemon, or process start when there is no marker, is compared by later second | yellow means on-disk changes may be pending; green does not prove effective runtime agreement, and two saves within one filesystem timestamp tick cannot be told apart |

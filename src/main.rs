@@ -398,16 +398,12 @@ impl PinnedRuntimeStateDirectory {
         // would judge their final `.` and follow a symlink at `dir`. Pin the
         // spelling without them, so a symlinked directory is refused however
         // it is written. A final `..` cannot be judged that way at all.
-        let normalized: PathBuf = path.components().collect();
-        if matches!(
-            normalized.components().next_back(),
-            None | Some(std::path::Component::ParentDir)
-        ) {
+        let Some(normalized) = rustbgpd_api::credential_file::runtime_state_dir_path(path) else {
             return Err(format!(
                 "runtime-state directory {} must name a directory, not end in `..`",
                 path.display()
             ));
-        }
+        };
         let path = normalized.as_path();
         match std::fs::symlink_metadata(path) {
             Ok(_) => {}

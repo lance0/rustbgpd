@@ -21,7 +21,7 @@
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::Read as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 /// What a credential file holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +48,22 @@ impl DaemonIdentity {
             gid: nix::unistd::getegid().as_raw(),
         }
     }
+}
+
+/// The spelling of a runtime state directory path the rule judges, or `None`
+/// for one ending in `..` (or empty), which cannot be judged at all. `dir/`
+/// and `dir/.` name the same entry as `dir`, but reading their metadata
+/// without following symlinks judges the final `.` and follows a symlink at
+/// `dir`; this spelling drops them, so a symlinked directory is refused
+/// however it is written.
+#[must_use]
+pub fn runtime_state_dir_path(path: &Path) -> Option<PathBuf> {
+    let normalized: PathBuf = path.components().collect();
+    (!matches!(
+        normalized.components().next_back(),
+        None | Some(Component::ParentDir)
+    ))
+    .then_some(normalized)
 }
 
 /// Whether a daemon running as `uid` accepts `metadata`, read without
@@ -273,6 +289,17 @@ mod tests {
             &std::fs::symlink_metadata(&file).unwrap(),
             uid
         ));
+        // A trailing `/` or `/.` must not let the symlink through.
+        for spelling in ["link/", "link/.", "link/./"] {
+            let path = runtime_state_dir_path(&root.path().join(spelling)).unwrap();
+            assert_eq!(path, link, "{spelling}");
+            assert!(!runtime_state_dir_accepted(
+                &std::fs::symlink_metadata(&path).unwrap(),
+                uid
+            ));
+        }
+        assert_eq!(runtime_state_dir_path(Path::new("state/..")), None);
+        assert_eq!(runtime_state_dir_path(Path::new("")), None);
     }
 
     #[test]
