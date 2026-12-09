@@ -8,8 +8,8 @@ use rustbgpd_rpki::RTR_EXPIRE_MAX_SECS;
 use rustbgpd_transport::TCP_AO_MAX_INSPECT_KEYS;
 
 use super::parse::{
-    ChainDirection, parse_families, parse_named_policy, parse_neighbor_set, parse_policy,
-    resolve_chain_with_store,
+    ChainDirection, family_config_error, parse_families, parse_named_policy, parse_neighbor_set,
+    parse_policy, peer_group_record, resolve_chain_with_store,
 };
 use super::schema::{
     BmpIdentityConflict, OrrVantage, parse_orr_vantage, validate_orr_vantage_address,
@@ -528,9 +528,8 @@ impl Config {
             return Ok(());
         }
         let required = parse_families(&group.required_families)
-            .map_err(|err| format!("invalid required_families: {err}"))?;
-        let mut effective =
-            Self::group_families_for_address(Some(group), addr).map_err(|err| err.to_string())?;
+            .map_err(|reason| format!("invalid required_families: {reason}"))?;
+        let mut effective = Self::group_families_for_address(Some(group), addr)?;
         apply_ipv4_unicast_setting(&mut effective, disable_ipv4_unicast)?;
         if let Some(missing) = required.iter().find(|family| !effective.contains(family)) {
             return Err(format!(
@@ -1308,11 +1307,14 @@ impl Config {
 
             // Validate families if explicitly configured
             if !neighbor.families.is_empty() {
-                parse_families(&neighbor.families)?;
+                parse_families(&neighbor.families)
+                    .map_err(|reason| family_config_error(neighbor.label(), "families", reason))?;
             } else if let Some(group) = group
                 && !group.families.is_empty()
             {
-                parse_families(&group.families)?;
+                parse_families(&group.families).map_err(|reason| {
+                    family_config_error(peer_group_record(neighbor), "families", reason)
+                })?;
             }
 
             // Capability 77 needs the interface scope that only an
@@ -3673,8 +3675,12 @@ fn validate_peer_group(
         });
     }
 
+    let group_record = || format!("peer_group.{name}");
     let mut configured_families = (!group.families.is_empty())
-        .then(|| parse_families(&group.families))
+        .then(|| {
+            parse_families(&group.families)
+                .map_err(|reason| family_config_error(group_record(), "families", reason))
+        })
         .transpose()?;
     if let Some(effective) = &mut configured_families {
         apply_ipv4_unicast_setting(effective, group.disable_ipv4_unicast.unwrap_or(false))
@@ -3697,7 +3703,8 @@ fn validate_peer_group(
             })?;
     }
     if !group.required_families.is_empty() {
-        let required = parse_families(&group.required_families)?;
+        let required = parse_families(&group.required_families)
+            .map_err(|reason| family_config_error(group_record(), "required_families", reason))?;
         // A group with no configured families has no address-dependent
         // default until it is consumed; validate those effective consumers
         // above instead of rejecting an otherwise reusable definition.

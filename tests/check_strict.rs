@@ -8,6 +8,7 @@
 //! own, because an accepted-but-ignored `--strict` would make a CI gate
 //! report success for a config nobody checked.
 
+use std::path::PathBuf;
 use std::process::Command;
 
 /// A config with one eBGP neighbor that resolves no policy in either
@@ -162,8 +163,11 @@ orr_vantage = "192.0.2.7"
 "#;
 
 /// Run the daemon binary with `args` plus a config file holding
-/// `config_toml`; returns `(exit_code, stdout, stderr)`.
-fn run(config_toml: &str, args: &[&str]) -> (Option<i32>, String, String) {
+/// `config_toml`; returns `(config_path, exit_code, stdout, stderr)`.
+fn run_with_config_path(
+    config_toml: &str,
+    args: &[&str],
+) -> (PathBuf, Option<i32>, String, String) {
     let dir = tempfile::tempdir().expect("tempdir");
     let config = dir.path().join("config.toml");
     std::fs::write(&config, config_toml).expect("write config");
@@ -175,10 +179,18 @@ fn run(config_toml: &str, args: &[&str]) -> (Option<i32>, String, String) {
         .output()
         .expect("run rustbgpd");
     (
+        config,
         output.status.code(),
         String::from_utf8_lossy(&output.stdout).into_owned(),
         String::from_utf8_lossy(&output.stderr).into_owned(),
     )
+}
+
+/// [`run_with_config_path`] without the path, for tests that only need the
+/// exit code and output.
+fn run(config_toml: &str, args: &[&str]) -> (Option<i32>, String, String) {
+    let (_, code, stdout, stderr) = run_with_config_path(config_toml, args);
+    (code, stdout, stderr)
 }
 
 fn legacy_omission(config: &str) -> String {
@@ -484,6 +496,39 @@ fn check_rejects_legacy_grpc_enforcement() {
             "rejection carries a retired migration pointer:\n{stderr}"
         );
     }
+}
+
+#[test]
+fn check_locates_family_typos_on_the_declaring_record() {
+    let field = r#"families = ["ipv4-unicast"]"#;
+    let neighbor = format!("{CLEAN}\n{field}\n");
+    let group = format!("{CLEAN}\npeer_group = \"edge\"\n[peer_groups.edge]\n{field}\n");
+    for (source, record) in [(neighbor, "10.0.0.2"), (group, "peer_group.edge")] {
+        let line = source.lines().position(|s| s == field).unwrap() + 1;
+        let (path, code, stdout, stderr) = run_with_config_path(&source, &["--check"]);
+        assert_eq!(code, Some(1), "{stderr}");
+        assert!(stdout.is_empty(), "{stdout}");
+        for expected in [
+            format!("invalid neighbor config for {record}: families: unknown address family"),
+            format!("--> {}:{line}:", path.display()),
+            format!("{line} | {field}"),
+        ] {
+            assert!(stderr.contains(&expected), "{stderr}");
+        }
+        assert!(stderr.contains('^'), "{stderr}");
+    }
+}
+
+#[test]
+fn check_names_the_config_path_for_a_spanless_error() {
+    let source = format!("{CLEAN}\n[[bfd_profiles]]\nname = \"fast\"\nmultiplier = 1\n");
+    let (path, code, _, stderr) = run_with_config_path(&source, &["--check"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains(&format!("error: {}: invalid BFD config:", path.display()))
+            && stderr.contains("multiplier"),
+        "{stderr}"
+    );
 }
 
 /// The aggregate. `--strict` gates on the total, so every kind has to be

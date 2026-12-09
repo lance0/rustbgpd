@@ -624,6 +624,15 @@ impl Config {
         sources: SourceRules<'_>,
     ) -> Result<Self, String> {
         let load_started = std::time::Instant::now();
+        let render_error = |error: ConfigError| {
+            diagnostic::render_diagnostic(content, source_name, &error).unwrap_or_else(|| {
+                if matches!(error, ConfigError::InvalidRpolFile { .. }) {
+                    format!("error: {error}")
+                } else {
+                    format!("error: {source_name}: {error}")
+                }
+            })
+        };
         let mut config: Config = match toml::from_str(content) {
             Ok(c) => c,
             Err(e) => {
@@ -633,9 +642,7 @@ impl Config {
                 if let Some(migration) = retired_key_error(content) {
                     return Err(format!("error: {migration}"));
                 }
-                let error = ConfigError::Parse(e);
-                return Err(diagnostic::render_diagnostic(content, source_name, &error)
-                    .unwrap_or_else(|| format!("error: {error}")));
+                return Err(render_error(ConfigError::Parse(e)));
             }
         };
         let toml_parse_ms = elapsed_ms(load_started);
@@ -659,19 +666,11 @@ impl Config {
             Some(capture) => config.load_rpol_files_capturing(base_dir, Some(capture), sources),
             None => config.load_rpol_files_capturing(base_dir, None, sources),
         };
-        if let Err(error) = rpol_result {
-            return Err(match &error {
-                ConfigError::InvalidRpolFile { .. } => format!("error: {error}"),
-                other => diagnostic::render_diagnostic(content, source_name, other)
-                    .unwrap_or_else(|| format!("error: {other}")),
-            });
-        }
+        rpol_result.map_err(render_error)?;
         let rpol_load_ms = elapsed_ms(phase_started);
         let phase_started = std::time::Instant::now();
-        if config.policy.require_passing_tests
-            && let Err(error) = config.policy.verify_rpol_tests()
-        {
-            return Err(format!("error: {error}"));
+        if config.policy.require_passing_tests {
+            config.policy.verify_rpol_tests().map_err(render_error)?;
         }
         let rpol_test_ms = elapsed_ms(phase_started);
         // Bind dataset declarations to their snapshot files (LAN-305)
@@ -701,13 +700,10 @@ impl Config {
                 sources,
             ),
         };
-        let dataset_summary = dataset_result.map_err(|error| format!("error: {error}"))?;
+        let dataset_summary = dataset_result.map_err(render_error)?;
         let dataset_bind_ms = elapsed_ms(phase_started);
         let phase_started = std::time::Instant::now();
-        if let Err(error) = config.validate() {
-            return Err(diagnostic::render_diagnostic(content, source_name, &error)
-                .unwrap_or_else(|| format!("error: {error}")));
-        }
+        config.validate().map_err(render_error)?;
         let validate_ms = elapsed_ms(phase_started);
         // LAN-888: phase-attributed load timing so the daemon log alone
         // answers where a slow config load (notably an IRR-scale SIGHUP
@@ -1451,8 +1447,8 @@ impl Config {
     /// Load config and, on failure, render a diagnostic with source context.
     ///
     /// Returns the rendered diagnostic string on error (suitable for direct
-    /// printing to stderr). Falls back to plain `Display` if no source span
-    /// can be determined.
+    /// printing to stderr). Without a TOML span, validation errors name the
+    /// config file; policy-file errors retain their own path.
     pub fn load_with_diagnostics(path: &str) -> Result<Self, String> {
         Self::load_with_diagnostics_and_datasets(path, None)
     }

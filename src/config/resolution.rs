@@ -15,7 +15,8 @@ use rustbgpd_transport::{
 use rustbgpd_wire::{Afi, Safi};
 
 use super::parse::{
-    ChainDirection, parse_families, parse_policy, resolve_chain, resolve_chain_with_store,
+    ChainDirection, family_config_error, parse_families, parse_policy, peer_group_record,
+    resolve_chain, resolve_chain_with_store,
 };
 use super::schema::{
     BGP_PORT, DEFAULT_CONNECT_RETRY_SECS, DEFAULT_DYNAMIC_NEIGHBOR_LIMIT, DEFAULT_HOLD_TIME,
@@ -842,15 +843,17 @@ impl Config {
         peer_addr: IpAddr,
     ) -> Result<Vec<(Afi, Safi)>, ConfigError> {
         if !neighbor.families.is_empty() {
-            return parse_families(&neighbor.families);
+            return parse_families(&neighbor.families)
+                .map_err(|reason| family_config_error(neighbor.label(), "families", reason));
         }
         Self::group_families_for_address(group, peer_addr)
+            .map_err(|reason| family_config_error(peer_group_record(neighbor), "families", reason))
     }
 
     pub(super) fn group_families_for_address(
         group: Option<&PeerGroupConfig>,
         peer_addr: IpAddr,
-    ) -> Result<Vec<(Afi, Safi)>, ConfigError> {
+    ) -> Result<Vec<(Afi, Safi)>, String> {
         if let Some(group) = group
             && !group.families.is_empty()
         {
@@ -869,13 +872,23 @@ impl Config {
         group: Option<&PeerGroupConfig>,
     ) -> Result<Vec<(Afi, Safi)>, ConfigError> {
         if !neighbor.required_families.is_empty() {
-            return parse_families(&neighbor.required_families);
+            return parse_families(&neighbor.required_families).map_err(|reason| {
+                family_config_error(neighbor.label(), "required_families", reason)
+            });
         }
         group
             .filter(|group| !group.required_families.is_empty())
             .map_or_else(
                 || Ok(Vec::new()),
-                |group| parse_families(&group.required_families),
+                |group| {
+                    parse_families(&group.required_families).map_err(|reason| {
+                        family_config_error(
+                            peer_group_record(neighbor),
+                            "required_families",
+                            reason,
+                        )
+                    })
+                },
             )
     }
 

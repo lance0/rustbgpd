@@ -6785,7 +6785,7 @@ quoting it:
 | `ge` must be >= prefix length and <= AFI max (32 for IPv4, 128 for IPv6) | `ge value ... is less than prefix length` / `ge value ... exceeds` |
 | `le` must be >= prefix length and <= AFI max | `le value ... is less than prefix length` / `le value ... exceeds` |
 | `ge` must be <= `le` when both are set | `ge value ... exceeds le value` |
-| Config file must be valid TOML | `failed to parse config` (`failed to parse TOML` when the parser reports no source position) |
+| Config file must be valid TOML | `failed to parse config`; without a source position, `error: <config path>: failed to parse TOML` |
 
 ### Defaults applied at runtime
 
