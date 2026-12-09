@@ -997,3 +997,63 @@ fn set_next_hop_self_unicast_and_link_local_still_parse() {
         assert_eq!(policy.entries[0].modifications.set_next_hop, Some(expected));
     }
 }
+
+fn evpn_route_type_toml(route_type: i64, prefix: bool) -> String {
+    let prefix_line = if prefix {
+        "\nprefix = \"10.0.0.0/8\""
+    } else {
+        ""
+    };
+    format!(
+        r#"
+{GLOBAL_HEADER}
+
+[policy.definitions.evpn-match]
+[[policy.definitions.evpn-match.statements]]
+action = "permit"{prefix_line}
+match_evpn_route_type = {route_type}
+
+[[neighbors]]
+address = "10.0.0.4"
+remote_asn = 65002
+"#,
+        GLOBAL_HEADER = valid_toml()
+    )
+}
+
+#[test]
+fn match_evpn_route_type_out_of_range_rejected() {
+    // 0 alone, 0 alongside a prefix, and 7 are all rejected; 0 must
+    // not be treated as unset (a deny term whose only condition is 0
+    // would otherwise match nothing, or worse map to "no condition").
+    for (route_type, prefix) in [(0, false), (0, true), (7, true)] {
+        let err = parse(&evpn_route_type_toml(route_type, prefix))
+            .expect_err("an out-of-range match_evpn_route_type must fail config load");
+        assert!(
+            matches!(err, ConfigError::InvalidPolicyEntry { .. }),
+            "route_type {route_type}: {err:?}"
+        );
+        let message = err.to_string();
+        assert!(message.contains("match_evpn_route_type"), "{message}");
+        assert!(message.contains("1-6"), "{message}");
+    }
+}
+
+#[test]
+fn match_evpn_route_type_range_bounds_parse() {
+    for route_type in [1, 6] {
+        let config = parse(&evpn_route_type_toml(route_type, true))
+            .unwrap_or_else(|err| panic!("route_type {route_type} must parse: {err}"));
+        let policy = parse_named_policy(
+            "evpn-match",
+            &config.policy.definitions["evpn-match"],
+            &config.policy.neighbor_sets,
+            &config.peer_groups,
+        )
+        .unwrap();
+        assert_eq!(
+            policy.entries[0].match_evpn_route_type,
+            Some(u8::try_from(route_type).unwrap())
+        );
+    }
+}

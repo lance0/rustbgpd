@@ -4463,7 +4463,7 @@ same entry are ANDed.
 | `match_as_path`          | string   | no*      | AS_PATH regex (Cisco/Quagga style, `_` = boundary)    |
 | `match_neighbor_set`     | string   | no*      | Named neighbor set matched against the evaluation peer |
 | `match_route_type`       | string   | no*      | Route source type: `"local"`, `"internal"`, `"external"` |
-| `match_evpn_route_type`  | u8       | no*      | EVPN route type (RFC 7432 §7 / RFC 9136 / RFC 9251): 1 EAD, 2 MAC/IP, 3 IMET, 4 Ethernet Segment, 5 IP Prefix, 6 SMET. Non-EVPN routes never match a set value |
+| `match_evpn_route_type`  | u8       | no*      | EVPN route type (RFC 7432 §7 / RFC 9136 / RFC 9251): 1 EAD, 2 MAC/IP, 3 IMET, 4 Ethernet Segment, 5 IP Prefix, 6 SMET (values outside 1-6, including 0, are rejected). Non-EVPN routes never match a set value |
 | `match_as_path_length_ge`| u32      | no*      | Minimum AS_PATH length to match (inclusive)           |
 | `match_as_path_length_le`| u32      | no*      | Maximum AS_PATH length to match (inclusive)           |
 | `match_local_pref_ge`    | u32      | no*      | Minimum `LOCAL_PREF` to match (inclusive)             |
