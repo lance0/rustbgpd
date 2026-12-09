@@ -879,12 +879,14 @@ impl PeerSession {
             // merely once per socket read. One read can contain several UPDATEs
             // and the first may park on RIB backpressure until after the shared
             // deadline; the next one must see the corrected max-prefix count.
-            // Behind held messages a timeout would only be queued again for
-            // every frame, so the last frames of a closed connection are
-            // counted without that correction.
-            if (!all || self.rib_backlog.is_empty())
-                && self.expire_refresh_accounting_windows().is_err()
-            {
+            // The last frames of a closed connection see it too, even behind
+            // held messages.
+            let expired = if all {
+                self.settle_refresh_windows_for_closed_drain()
+            } else {
+                self.expire_refresh_accounting_windows()
+            };
+            if expired.is_err() {
                 return;
             }
             // A timeout held behind a full channel sweeps its window only

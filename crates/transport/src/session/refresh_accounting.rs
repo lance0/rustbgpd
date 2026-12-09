@@ -14,6 +14,13 @@ use super::import_decision_cache::ImportDecisionKey;
 
 type Family = (Afi, Safi);
 
+#[cfg(test)]
+thread_local! {
+    /// Walks of the held messages by a closed drain, so a test can pin that
+    /// a session without an open window never walks them.
+    pub(super) static HELD_REFRESH_END_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Transport-owned RFC 7313 windows. These exist only while an inbound
 /// enhanced refresh is active; the ordinary no-refresh UPDATE path pays one
 /// `is_empty` branch and retains no per-route generation state.
@@ -245,7 +252,11 @@ impl PeerSession {
                 .refresh_accounting
                 .windows
                 .iter()
-                .filter(|&(_, window)| window.deadline <= now && !window.timeout_held)
+                .filter(|&(&family, window)| {
+                    window.deadline <= now
+                        && !window.timeout_held
+                        && !self.refresh_begin_held(family)
+                })
                 .min_by_key(|&(&(afi, safi), window)| (window.deadline, afi as u16, safi as u8))
                 .map(|(&family, _)| family);
             let Some((afi, safi)) = next_due else {
@@ -296,6 +307,57 @@ impl PeerSession {
                 return Ok(());
             }
         }
+    }
+
+    /// The refresh correction before each frame of a connection the peer has
+    /// closed. Nothing more is read, so a window end queued behind held
+    /// messages (a due timeout, or a peer `EoRR`) is applied to the
+    /// max-prefix counts at once, not when the RIB admits it: the drained
+    /// frames would otherwise be counted against identities it sweeps, and a
+    /// false breach would turn a TCP failure into a latched shutdown. The RIB
+    /// still gets each end in stream order.
+    ///
+    /// Only a session with an open window walks the held messages, once per
+    /// frame plus once per end applied, and the walk stops when no window is
+    /// left: a drain is one read buffer, once per connection.
+    pub(super) fn settle_refresh_windows_for_closed_drain(&mut self) -> Result<(), ()> {
+        loop {
+            if self.refresh_accounting.windows.is_empty() {
+                return Ok(());
+            }
+            self.expire_refresh_accounting_windows()?;
+            #[cfg(test)]
+            HELD_REFRESH_END_WALKS.with(|walks| walks.set(walks.get() + 1));
+            let mut ended = false;
+            for index in 0..self.rib_backlog.len() {
+                if self.refresh_accounting.windows.is_empty() {
+                    break;
+                }
+                let then = &mut self.rib_backlog[index].1;
+                if let super::inbound::OnRibAdmission::EndRefreshAccounting(afi, safi) = *then {
+                    *then = super::inbound::OnRibAdmission::Nothing;
+                    self.end_refresh_accounting(afi, safi);
+                    ended = true;
+                }
+            }
+            if !ended {
+                return Ok(());
+            }
+        }
+    }
+
+    /// A peer `BoRR` for `family` is held for the RIB. Once admitted it
+    /// replaces the family's window, so that window does not time out
+    /// meanwhile: the timeout would queue behind the `BoRR` and end the new
+    /// refresh in the RIB.
+    fn refresh_begin_held(&self, family: Family) -> bool {
+        self.rib_backlog.iter().any(|(_, then)| {
+            matches!(
+                then,
+                super::inbound::OnRibAdmission::BeginRefreshAccounting(afi, safi)
+                    if (*afi, *safi) == family
+            )
+        })
     }
 
     /// A timed-out window's correction is queued and not yet admitted: an
