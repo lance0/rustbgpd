@@ -28,8 +28,9 @@ Or via systemd (see `examples/systemd/rustbgpd.service`):
 sudo systemctl start rustbgpd
 ```
 
-The daemon validates the config file at startup. Validation errors display
-rustc-style diagnostics showing the offending TOML line with column markers:
+The daemon validates the config file at startup. Validation diagnostics name
+the file to fix; when the error maps to a TOML source span, they display
+rustc-style diagnostics showing the offending line with column markers:
 
 ```
 error: invalid hold_time 2: must be 0 or >= 3
@@ -255,7 +256,26 @@ Validate a config file without starting the daemon:
 rustbgpd --check /etc/rustbgpd/config.toml
 ```
 
-Prints rustc-style diagnostics on error, or `config OK` on success.
+Prints a diagnostic and exits 1 on error, or `config OK` on success.
+
+Validation diagnostics name the file to fix: normally the checked config
+file, or the `.rpol` policy file when the failure surfaced there. When the
+error maps to a TOML span, the diagnostic adds the line and column and quotes
+it; an address-family typo in `families` or `required_families` names
+the neighbor or peer group and the field:
+
+```
+error: invalid neighbor config for 10.0.0.2: families: unknown address family "ipv4-unicast", expected one of: ...
+   --> /etc/rustbgpd/config.toml:12:13
+   |
+12 | families = ["ipv4-unicast"]
+   |             ^^^^^^^^^^^^^^ unknown address family "ipv4-unicast", expected one of: ...
+```
+
+A typo in a peer group names `peer_group.<name>` in the same position. When a
+TOML validation error cannot be attributed to a span, the diagnostic still
+starts with the checked path, for example
+`error: /etc/rustbgpd/config.toml: invalid BFD config: ...`.
 
 A valid config can still be worth flagging. When it is, the summary reads
 `config VALID, <n> WARNINGS — NOT a clean check` instead of `config OK`,

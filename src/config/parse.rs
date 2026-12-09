@@ -1,8 +1,8 @@
 use super::{
     Afi, CommunityMatch, ConfigError, ExtendedCommunity, HashMap, IpAddr, Ipv4Addr, Ipv4Prefix,
-    Ipv6Addr, Ipv6Prefix, LargeCommunity, NamedPolicyConfig, NeighborSetConfig, NextHopAction,
-    PeerGroupConfig, Policy, PolicyAction, PolicyChain, PolicyStatement, PolicyStatementConfig,
-    Prefix, RouteModifications, Safi, parse_community_match,
+    Ipv6Addr, Ipv6Prefix, LargeCommunity, NamedPolicyConfig, Neighbor, NeighborSetConfig,
+    NextHopAction, PeerGroupConfig, Policy, PolicyAction, PolicyChain, PolicyStatement,
+    PolicyStatementConfig, Prefix, RouteModifications, Safi, parse_community_match,
 };
 use rustbgpd_policy::sets::check_length_bounds;
 use rustbgpd_policy::{
@@ -718,22 +718,43 @@ fn encode_config_route_community(
 }
 
 /// Parse a list of address family strings into `(Afi, Safi)` pairs.
-pub(super) fn parse_families(families: &[String]) -> Result<Vec<(Afi, Safi)>, ConfigError> {
+pub(super) fn parse_families(families: &[String]) -> Result<Vec<(Afi, Safi)>, String> {
     let mut result = Vec::with_capacity(families.len());
     for f in families {
-        let family = parse_family(f).ok_or_else(|| ConfigError::InvalidPolicyEntry {
-            reason: format!(
+        let family = parse_family(f).ok_or_else(|| {
+            format!(
                 "unknown address family {f:?}, expected one of: {}",
                 CONFIGURED_FAMILIES
                     .iter()
                     .map(|(label, _, _)| format!("{label:?}"))
                     .collect::<Vec<_>>()
                     .join(", ")
-            ),
+            )
         })?;
         if !result.contains(&family) {
             result.push(family);
         }
     }
     Ok(result)
+}
+
+/// Attach a family-list failure to the record and field that declared it.
+pub(super) fn family_config_error(
+    address: impl Into<String>,
+    field: &str,
+    reason: String,
+) -> ConfigError {
+    ConfigError::InvalidNeighborConfig {
+        address: address.into(),
+        field: field.to_string(),
+        reason,
+    }
+}
+
+/// The record that declares a neighbor's inherited peer-group fields.
+pub(super) fn peer_group_record(neighbor: &Neighbor) -> String {
+    neighbor
+        .peer_group
+        .as_deref()
+        .map_or_else(|| neighbor.label(), |name| format!("peer_group.{name}"))
 }

@@ -1146,3 +1146,111 @@ fn eor_grace_time_above_the_ceiling_is_an_advisory_not_an_error() {
     );
     assert!(text.contains("gr_stale_routes_time"), "{text}");
 }
+
+fn render_family_error(source: &str, error: &ConfigError) -> String {
+    crate::config::diagnostic::render_diagnostic(source, "config.toml", error)
+        .expect("family errors name a source location")
+}
+
+#[test]
+fn family_typo_keeps_the_existing_reason_and_names_required_fields() {
+    let neighbor = valid_toml().replace("hold_time = 90", "required_families = [\"ipv4-unicast\"]");
+    let error = parse(&neighbor).unwrap_err();
+    assert!(
+        matches!(&error, ConfigError::InvalidNeighborConfig { address, field, .. }
+            if address == "10.0.0.2" && field == "required_families"),
+        "{error}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("unknown address family \"ipv4-unicast\"")
+            && message.contains("expected one of:"),
+        "{message}"
+    );
+
+    let group = format!(
+        "{}\n[peer_groups.edge]\nrequired_families = [\"ipv6-unicast\"]\n",
+        valid_toml()
+    );
+    let error = parse(&group).unwrap_err();
+    assert!(
+        matches!(&error, ConfigError::InvalidNeighborConfig { address, field, .. }
+            if address == "peer_group.edge" && field == "required_families"),
+        "{error}"
+    );
+}
+
+#[test]
+fn family_typo_resolution_names_the_record_that_supplied_the_list() {
+    let inherited = format!(
+        "{}\n[peer_groups.edge]\nfamilies = [\"ipv4-unicast\"]\n\n\
+         [[neighbors]]\naddress = \"10.0.0.9\"\nremote_asn = 65002\npeer_group = \"edge\"\n",
+        valid_toml()
+    );
+    let config: Config = toml::from_str(&inherited).unwrap();
+    let error = config.to_peer_configs().unwrap_err();
+    assert!(
+        matches!(&error, ConfigError::InvalidNeighborConfig { address, field, .. }
+            if address == "peer_group.edge" && field == "families"),
+        "{error}"
+    );
+
+    let overridden = inherited.replace(
+        "peer_group = \"edge\"",
+        "peer_group = \"edge\"\nfamilies = [\"ipv4-unicast\"]",
+    );
+    let config: Config = toml::from_str(&overridden).unwrap();
+    let error = config.to_peer_configs().unwrap_err();
+    assert!(
+        matches!(&error, ConfigError::InvalidNeighborConfig { address, field, .. }
+            if address == "10.0.0.9" && field == "families"),
+        "{error}"
+    );
+
+    let required = format!(
+        "{}\n[peer_groups.edge]\nrequired_families = [\"ipv6-unicast\"]\n\n\
+         [[neighbors]]\naddress = \"10.0.0.9\"\nremote_asn = 65002\npeer_group = \"edge\"\n",
+        valid_toml()
+    );
+    let config: Config = toml::from_str(&required).unwrap();
+    let error = config.to_peer_configs().unwrap_err();
+    assert!(
+        matches!(&error, ConfigError::InvalidNeighborConfig { address, field, .. }
+            if address == "peer_group.edge" && field == "required_families"),
+        "{error}"
+    );
+}
+
+#[test]
+fn family_typo_span_lookup_handles_scoped_and_interface_only_neighbors() {
+    let scoped = format!(
+        "{}\n[[neighbors]]\naddress = \"fe80::1\"\ninterface = \"eth0\"\n\
+         remote_asn = 65002\n\n[[neighbors]]\naddress = \"fe80::1\"\n\
+         interface = \"eth1\"\nremote_asn = 65002\nfamilies = [\"ipv4-unicast\"]\n",
+        valid_toml()
+    );
+    let error = parse(&scoped).unwrap_err();
+    assert!(
+        matches!(&error, ConfigError::InvalidNeighborConfig { address, .. }
+            if address == "fe80::1%eth1"),
+        "{error}"
+    );
+    let rendered = render_family_error(&scoped, &error);
+    assert!(rendered.contains("fe80::1%eth1"), "{rendered}");
+    assert!(rendered.contains("--> config.toml:"), "{rendered}");
+
+    let interface_only = format!(
+        "{}\n[[neighbors]]\ninterface = \"swp1\"\nremote_asn = \"external\"\n\
+         families = [\"ipv6-unicast\"]\n",
+        valid_toml()
+    );
+    let error = parse(&interface_only).unwrap_err();
+    assert!(
+        matches!(&error, ConfigError::InvalidNeighborConfig { address, .. }
+            if address == "interface swp1"),
+        "{error}"
+    );
+    let rendered = render_family_error(&interface_only, &error);
+    assert!(rendered.contains("interface swp1"), "{rendered}");
+    assert!(rendered.contains("--> config.toml:"), "{rendered}");
+}

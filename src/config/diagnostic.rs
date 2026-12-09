@@ -11,8 +11,7 @@ use super::ConfigError;
 /// For semantic validation errors, uses `toml_edit` to locate the offending
 /// key/value in the source document.
 ///
-/// Returns `None` if no source span can be determined (falls back to plain
-/// `Display`).
+/// Returns `None` if no source span can be determined.
 pub fn render_diagnostic(source: &str, path: &str, error: &ConfigError) -> Option<String> {
     let (span, label) = error_span_and_label(source, error)?;
     // For parse errors, use a short heading instead of the full Display
@@ -25,6 +24,10 @@ pub fn render_diagnostic(source: &str, path: &str, error: &ConfigError) -> Optio
 }
 
 /// Map a `ConfigError` to (byte span, underline label) using the TOML source.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one exhaustive match keeps span arms and the file-only allowlist checked against ConfigError"
+)]
 fn error_span_and_label(source: &str, error: &ConfigError) -> Option<(Range<usize>, String)> {
     match error {
         ConfigError::Parse(e) => {
@@ -49,7 +52,13 @@ fn error_span_and_label(source: &str, error: &ConfigError) -> Option<(Range<usiz
             address,
             field,
             reason,
-        } => find_neighbor_field_span(source, address, field, reason),
+        } => {
+            if matches!(field.as_str(), "families" | "required_families") {
+                find_family_field_span(source, address, field, reason)
+            } else {
+                find_neighbor_field_span(source, address, field, reason)
+            }
+        }
         ConfigError::InvalidPrometheusAddr { .. } => lookup_value_span(
             source,
             &["global", "telemetry", "prometheus_addr"],
@@ -120,7 +129,31 @@ fn error_span_and_label(source: &str, error: &ConfigError) -> Option<(Range<usiz
             value,
             "expected error, warn, info, debug, or trace",
         ),
-        _ => None,
+        // Explicit allowlist: a new variant must choose a span or a file-only
+        // diagnostic here. InvalidRpolFile already carries its own source.
+        ConfigError::Io(_)
+        | ConfigError::InvalidUnnumbered { .. }
+        | ConfigError::InvalidSlowPeerThreshold { .. }
+        | ConfigError::InvalidPolicyEntry { .. }
+        | ConfigError::PolicyChainTooLarge { .. }
+        | ConfigError::InvalidRouteServerConfig { .. }
+        | ConfigError::InvalidBlackholeDiscardLimits { .. }
+        | ConfigError::InvalidInboundAdmissionConfig { .. }
+        | ConfigError::InvalidRpkiConfig { .. }
+        | ConfigError::InvalidNeighborSet { .. }
+        | ConfigError::InvalidBmpCollector { .. }
+        | ConfigError::InvalidGnmiDialout { .. }
+        | ConfigError::InvalidMrtConfig { .. }
+        | ConfigError::InvalidOrrVantage { .. }
+        | ConfigError::InvalidDynamicNeighbor { .. }
+        | ConfigError::InvalidEvpnInstance { .. }
+        | ConfigError::InvalidEthernetSegment { .. }
+        | ConfigError::InvalidEvpnCoreIsolation { .. }
+        | ConfigError::InvalidEvpnIpVrf { .. }
+        | ConfigError::InvalidManagedNetdev { .. }
+        | ConfigError::InvalidFibTable { .. }
+        | ConfigError::InvalidBfd { .. }
+        | ConfigError::InvalidRpolFile { .. } => None,
     }
 }
 
@@ -476,7 +509,36 @@ fn match_field_value(
     }
 }
 
-/// Find a neighbor by address and optional interface, then look up a field.
+/// Whether a TOML neighbor table is the record `label` names: an addressed
+/// neighbor, its interface-scoped form (`addr%iface`), or an interface-only
+/// entry (`interface <name>`).
+fn neighbor_record_matches(neighbor: &toml_edit::Table, label: &str) -> bool {
+    let address = neighbor
+        .get("address")
+        .and_then(toml_edit::Item::as_str)
+        .unwrap_or_default();
+    let interface = neighbor.get("interface").and_then(toml_edit::Item::as_str);
+    if address.is_empty()
+        && let Some(interface) = interface
+    {
+        label.strip_prefix("interface ") == Some(interface)
+    } else {
+        super::scoped_neighbor_label(address, interface) == label
+    }
+}
+
+/// Look up a neighbor field, following dotted keys for nested tables.
+fn neighbor_field_item<'a>(
+    neighbor: &'a toml_edit::Table,
+    field_name: &str,
+) -> Option<&'a toml_edit::Item> {
+    let mut keys = field_name.split('.');
+    keys.next()
+        .and_then(|first| neighbor.get(first))
+        .and_then(|item| keys.try_fold(item, |item, key| item.as_table_like()?.get(key)))
+}
+
+/// Find a neighbor's field by the record label the error names.
 fn find_neighbor_field_span(
     source: &str,
     address: &str,
@@ -485,24 +547,52 @@ fn find_neighbor_field_span(
 ) -> Option<(Range<usize>, String)> {
     let doc = parse_im(source)?;
     let neighbors = doc.get("neighbors")?.as_array_of_tables()?;
-    for neighbor in neighbors {
-        let Some(record_address) = neighbor.get("address").and_then(|item| item.as_str()) else {
-            continue;
-        };
-        let record_interface = neighbor.get("interface").and_then(|item| item.as_str());
-        if super::scoped_neighbor_label(record_address, record_interface) == address {
-            let mut keys = field_name.split('.');
-            let span = keys
-                .next()
-                .and_then(|first| neighbor.get(first))
-                .and_then(|item| keys.try_fold(item, |item, key| item.as_table_like()?.get(key)))
-                .and_then(toml_edit::Item::span);
-            if let Some(span) = span {
-                return Some((span, label.to_string()));
-            }
-        }
-    }
-    None
+    neighbors
+        .iter()
+        .find(|neighbor| neighbor_record_matches(neighbor, address))
+        .and_then(|neighbor| neighbor_field_item(neighbor, field_name))
+        .and_then(toml_edit::Item::span)
+        .map(|span| (span, label.to_string()))
+}
+
+/// Find a `families` / `required_families` list on the neighbor or peer group
+/// the error names, preferring the first entry that is not a configured
+/// family so a typo inside a multi-line list points at the bad entry.
+fn find_family_field_span(
+    source: &str,
+    address: &str,
+    field_name: &str,
+    label: &str,
+) -> Option<(Range<usize>, String)> {
+    let doc = parse_im(source)?;
+    let item = if let Some(name) = address.strip_prefix("peer_group.") {
+        doc.get("peer_groups")?
+            .as_table_like()?
+            .get(name)?
+            .as_table_like()?
+            .get(field_name)?
+    } else {
+        let neighbor = doc
+            .get("neighbors")?
+            .as_array_of_tables()?
+            .iter()
+            .find(|neighbor| neighbor_record_matches(neighbor, address))?;
+        neighbor_field_item(neighbor, field_name)?
+    };
+    let span = item
+        .as_array()
+        .and_then(|families| {
+            families.iter().find_map(|family| {
+                let value = family.as_str()?;
+                if rustbgpd_wire::parse_family(value).is_none() {
+                    family.span()
+                } else {
+                    None
+                }
+            })
+        })
+        .or_else(|| item.span())?;
+    Some((span, label.to_string()))
 }
 
 /// Find `hold_time` with a specific value.

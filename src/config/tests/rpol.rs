@@ -737,6 +737,7 @@ fn rpol_compile_diagnostics_fail_config_load() {
         r#""broken""#,
     );
     let error = load_dir(&dir).expect_err("bad rpol file must fail the load");
+    assert!(error.starts_with("error: rpol policy file "), "{error}");
     assert!(error.contains("core.rpol"), "{error}");
     // The ariadne-rendered diagnostic is embedded in the error string.
     assert!(
