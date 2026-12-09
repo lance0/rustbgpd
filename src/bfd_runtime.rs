@@ -165,7 +165,8 @@ impl BfdStateChange {
 }
 
 /// A retry may pass through Init without restoring BGP's permit. Keep the
-/// origin of an undelivered loss until `Up` or remote `AdminDown` resolves it.
+/// origin of an undelivered loss until `Up`, remote `AdminDown` or a new
+/// revision resolves it, and deliver it as the pending change's edge.
 /// Composing arbitrary edges instead would turn Down→Init→Down into a
 /// spurious Down→Down administrative-cause change.
 struct PendingBfdChange {
@@ -191,7 +192,13 @@ impl PendingBfdChange {
         } else {
             old.and_then(|old| old.loss_from)
         };
-        if latest.state == rustbgpd_bfd::SessionState::Down && loss_from.is_some() {
+        if loss_from.is_some() {
+            // Deliver the unresolved loss even when the retry has reached
+            // Init: like Down, Init does not permit BGP, and the consumer reads
+            // the level only through `permits_bgp`/`is_genuine_down`.
+            if latest.state == rustbgpd_bfd::SessionState::Init {
+                latest.state = rustbgpd_bfd::SessionState::Down;
+            }
             latest.previous = loss_from;
         }
         Self { latest, loss_from }
@@ -4182,6 +4189,25 @@ bfd = {{ profile = "p" }}
                 assert_eq!(last.is_genuine_down(false), should_stop, "{states:?}");
                 assert!(last.is_genuine_down(true));
             }
+        }
+
+        #[test]
+        fn a_coalesced_bfd_retry_still_delivers_the_established_failure() {
+            use SessionState::{Down, Init, Up};
+            // Up→Down then Down→Init before the consumer drains: the retry has
+            // not restored BGP's permit, so the drained change must still be
+            // the established session's genuine loss, not a handshake edge.
+            let (tx, mut rx) = state_change_channel();
+            tx.send(change(Some(Up), Down));
+            tx.send(change(Some(Down), Init));
+            let got = rx.try_recv().unwrap();
+            assert!(!got.permits_bgp());
+            assert!(got.is_genuine_down(false), "{got:?}");
+            assert!(got.is_genuine_down(true), "{got:?}");
+            // Once the loss is delivered, a further handshake timeout is not a
+            // second failure for a non-strict peer.
+            tx.send(change(Some(Init), Down));
+            assert!(!rx.try_recv().unwrap().is_genuine_down(false));
         }
 
         #[test]

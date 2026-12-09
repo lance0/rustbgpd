@@ -433,6 +433,42 @@ async fn nonstrict_handshake_timeout_does_not_tear_bgp_down() {
 }
 
 #[tokio::test]
+async fn nonstrict_coalesced_retry_after_established_loss_holds_bgp() {
+    use rustbgpd_bfd::SessionState::{Down, Init};
+    let peer: IpAddr = "10.0.0.2".parse().unwrap();
+    let counters = Arc::new(BfdCouplingCounters::default());
+    let (mut mgr, _rx) = coupled_mgr(peer, false, fake_bfd_peer_handle(counters.clone()));
+    // Up→Down and the Down→Init retry coalesce before the manager drains.
+    let (tx, mut rx) = crate::bfd_runtime::state_change_channel();
+    tx.send(down(peer));
+    tx.send(crate::bfd_runtime::BfdStateChange {
+        state: Init,
+        diagnostic: rustbgpd_bfd::Diagnostic::ControlDetectionTimeExpired,
+        previous: Some(Down),
+        ..down(peer)
+    });
+    mgr.handle_bfd_state_change(rx.try_recv().expect("coalesced change"))
+        .await;
+    wait_counter(&counters.bfd_down, 1).await;
+    assert!(mgr.bfd_withholding(&peer));
+
+    // The retry's later handshake timeout leaves BGP held without a second stop.
+    tx.send(handshake_timeout(peer));
+    mgr.handle_bfd_state_change(rx.try_recv().expect("handshake timeout"))
+        .await;
+    // Drain the fake session's FIFO through a marker before reading its counters.
+    mgr.peers[&key(peer)]
+        .handle()
+        .commands_sender()
+        .send(rustbgpd_transport::PeerCommand::Start)
+        .await
+        .unwrap();
+    wait_counter(&counters.start, 1).await;
+    assert!(mgr.bfd_withholding(&peer));
+    assert_eq!(counters.bfd_down.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn strict_handshake_timeout_after_remote_admin_permit_restores_the_hold() {
     let peer = "10.0.0.2".parse().unwrap();
     let counters = Arc::new(BfdCouplingCounters::default());
