@@ -10,7 +10,7 @@ use bytes::Bytes;
 use rustbgpd_bmp::BmpEvent;
 use rustbgpd_fsm::SessionState;
 use rustbgpd_policy::PolicyChain;
-use rustbgpd_rib::RibUpdate;
+use rustbgpd_rib::{PeerId, RibUpdate};
 use rustbgpd_telemetry::BgpMetrics;
 use rustbgpd_wire::{Afi, BgpRole, Prefix, Safi};
 use tokio::net::TcpStream;
@@ -1622,6 +1622,44 @@ impl RibRegistrationState {
         crate::session::inbound::HeldTail { held, behind }
     }
 
+    /// End retention a stopped actor left behind, ordered behind its own
+    /// pending hand-off and ahead of any successor's `PeerUp`.
+    ///
+    /// A mailbox with room takes the owner-checked late end immediately; the
+    /// successor does not exist yet. When the mailbox is full, or a predecessor
+    /// tail is still being delivered, this publishes a tail the successor
+    /// inherits, and an owning task waits for that predecessor before sending.
+    /// The end keeps its session id, so the RIB applies it only to that
+    /// retention owner.
+    pub fn enqueue_retained_purge(
+        &self,
+        rib_tx: mpsc::Sender<RibUpdate>,
+        peer: PeerId,
+        session_id: u64,
+    ) {
+        let update =
+            crate::session::inbound::late_session_end(RibUpdate::PeerDown { peer, session_id });
+        if self.pending_tail().is_none() {
+            match rib_tx.try_send(update) {
+                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => return,
+                Err(mpsc::error::TrySendError::Full(update)) => {
+                    self.spawn_retained_purge(rib_tx, update);
+                    return;
+                }
+            }
+        }
+        self.spawn_retained_purge(rib_tx, update);
+    }
+
+    fn spawn_retained_purge(&self, rib_tx: mpsc::Sender<RibUpdate>, update: RibUpdate) {
+        let tail = self.hold_tail();
+        tokio::spawn(async move {
+            tail.wait_prior().await;
+            let _ = rib_tx.send(update).await;
+            tail.release().await;
+        });
+    }
+
     fn rollback(&self) -> std::sync::MutexGuard<'_, crate::import_rollback::RollbackEpoch> {
         self.0
             .rollback
@@ -2450,6 +2488,16 @@ impl PeerHandle {
     #[must_use]
     pub fn retained_connection_state(&self) -> RetainedConnectionState {
         self.gr_retained_connection.clone()
+    }
+
+    /// The session id whose routes this actor still retains under GR/LLGR, if
+    /// any. Read-only: a transition finishing concurrently keeps its cell.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn capture_retained_session_id(&self) -> Option<u64> {
+        self.gr_retained_connection
+            .get()
+            .map(|retained| retained.session_id)
     }
 
     /// Seed retention from the stopped predecessor before promotion commits.
@@ -4813,5 +4861,89 @@ mod tests {
             elapsed, deadline,
             "shutdown_timeout must return exactly at its deadline"
         );
+    }
+
+    fn assert_retained_purge(update: RibUpdate, session_id: u64) {
+        let RibUpdate::LateSessionEnd(inner) = update else {
+            panic!("expected a late session end");
+        };
+        assert!(
+            matches!(*inner, RibUpdate::PeerDown { session_id: id, .. } if id == session_id),
+            "the purge keeps its retention owner"
+        );
+    }
+
+    async fn wait_tail_open(registration: &RibRegistrationState) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while registration.pending_tail().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the successor tail opens after the end is admitted");
+    }
+
+    #[tokio::test]
+    async fn retained_purge_enqueues_immediately_without_a_predecessor() {
+        let registration = RibRegistrationState::default();
+        let (tx, mut rx) = mpsc::channel(2);
+
+        registration.enqueue_retained_purge(tx, PeerId::UNASSIGNED, 7);
+
+        assert!(
+            registration.pending_tail().is_none(),
+            "an immediate end must not publish a successor tail"
+        );
+        assert_retained_purge(rx.try_recv().expect("the end is already queued"), 7);
+    }
+
+    #[tokio::test]
+    async fn retained_purge_waits_for_the_predecessor_tail_before_sending() {
+        let registration = RibRegistrationState::default();
+        let prior = registration.hold_tail();
+        let (tx, mut rx) = mpsc::channel(2);
+
+        registration.enqueue_retained_purge(tx, PeerId::UNASSIGNED, 7);
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "the end must not be admitted ahead of the predecessor's delivery"
+        );
+        assert!(registration.pending_tail().is_some());
+
+        prior.release().await;
+        let update = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("the end sends after the predecessor")
+            .expect("the test channel stays open");
+        assert_retained_purge(update, 7);
+        wait_tail_open(&registration).await;
+    }
+
+    #[tokio::test]
+    async fn retained_purge_holds_the_successor_tail_until_a_full_mailbox_drains() {
+        let registration = RibRegistrationState::default();
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(RibUpdate::ReleasePeer {
+            peer: PeerId::UNASSIGNED,
+        })
+        .await
+        .expect("filler");
+
+        registration.enqueue_retained_purge(tx, PeerId::UNASSIGNED, 7);
+        assert!(
+            registration.pending_tail().is_some(),
+            "a full mailbox makes the successor wait behind the end"
+        );
+        assert!(matches!(rx.try_recv(), Ok(RibUpdate::ReleasePeer { .. })));
+
+        let update = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("the end is admitted once the mailbox drains")
+            .expect("the test channel stays open");
+        assert_retained_purge(update, 7);
+        wait_tail_open(&registration).await;
     }
 }

@@ -125,12 +125,7 @@ impl PeerManager {
         for cfg in &changed {
             let addr = PeerKey::new(cfg.address, cfg.interface.clone());
             match self
-                .prepare_delete(
-                    addr.clone(),
-                    false,
-                    cfg.tcp_ao.as_ref(),
-                    Some(&cfg.discard_path_attributes),
-                )
+                .prepare_delete(addr.clone(), false, cfg.tcp_ao.as_ref(), Some(cfg))
                 .await
             {
                 Ok(delete) => prepared.push((cfg, delete)),

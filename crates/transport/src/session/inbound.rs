@@ -4682,7 +4682,7 @@ pub(super) enum OnRibAdmission {
 /// Mark a session end the hand-off delivers as late, so the RIB does not
 /// treat it as authoritative once the session is no longer registered.
 /// Everything else is delivered as it was held.
-fn late_session_end(update: RibUpdate) -> RibUpdate {
+pub(crate) fn late_session_end(update: RibUpdate) -> RibUpdate {
     match update {
         RibUpdate::PeerDown { .. } | RibUpdate::PeerGracefulRestart { .. } => {
             RibUpdate::LateSessionEnd(Box::new(update))
@@ -4699,11 +4699,18 @@ pub(crate) struct HeldTail {
 }
 
 impl HeldTail {
-    /// Open the gate once every delivery it covers has ended.
-    async fn release(self) {
-        if let Some(behind) = self.behind {
+    /// Wait for the predecessor whose delivery this gate chains behind.
+    /// A send that must land after that delivery uses this before sending;
+    /// [`Self::release`] uses it too before opening the successor's gate.
+    pub(crate) async fn wait_prior(&self) {
+        if let Some(behind) = &self.behind {
             let _ = behind.acquire().await;
         }
+    }
+
+    /// Open the gate once every delivery it covers has ended.
+    pub(crate) async fn release(self) {
+        self.wait_prior().await;
         drop(self.held);
     }
 }

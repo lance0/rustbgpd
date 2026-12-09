@@ -117,6 +117,13 @@ negotiated capabilities and running configuration, including when the reload
 changes the GR settings themselves. The explicit purge reset for
 `discard_path_attributes` bypasses this retention.
 
+If the old session was already down and its routes were still held under GR
+or LLGR, a session rebuild withdraws those routes. Changing that neighbor's
+import chain also withdraws the retained routes: there is no live peer to
+answer Route Refresh and replay them under the new chain. The neighbor can
+advertise them again after reconnecting. A reload that leaves the session
+and import chain unchanged preserves retention.
+
 Static-neighbor edits whose **every** changed field is hot-applied
 (`description`, `admin_down`, `admin_down_reason`, `max_prefixes`, `max_prefixes_ipv4_unicast`,
 `max_prefixes_ipv6_unicast`, `max_prefixes_received_ipv4_unicast`,

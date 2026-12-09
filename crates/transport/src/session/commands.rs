@@ -218,6 +218,21 @@ impl PeerSession {
         }
     }
 
+    /// Purge the routes an earlier close left retained, as an owner-checked
+    /// late end. Unlike [`Self::purge_retained_routes`], this survives the
+    /// actor's later cancellation and is discarded by the RIB unless the
+    /// named session still owns retention, so it cannot end another session's
+    /// rows if a replacement has registered by the time it is handled.
+    fn purge_retained_routes_owner_checked(&mut self) {
+        if let Some(retained) = self.gr_retained_connection.get() {
+            self.gr_retained_connection.set(None);
+            let _ = self.send_to_rib(super::inbound::late_session_end(RibUpdate::PeerDown {
+                peer: self.rib_peer(),
+                session_id: retained.session_id,
+            }));
+        }
+    }
+
     /// `ManualStop`. A final stop (`hard_reset`: a disable or a deletion)
     /// never leaves the peer's routes retained: under the N bit its Cease,
     /// or a Cease/8 its drain raises, goes out as a Hard Reset (RFC 8538
@@ -1902,15 +1917,25 @@ impl PeerSession {
                 reply,
             } => {
                 let policy = policy.map(|policy| *policy);
+                let changes_chain = policy != self.import_policy;
                 if install.refused(
                     self.fsm.state() == SessionState::Established,
                     self.negotiated
                         .as_ref()
                         .is_some_and(|negotiated| negotiated.peer_route_refresh),
-                    policy != self.import_policy,
+                    changes_chain,
                 ) {
                     let _ = reply.send(Err(PeerCommandError::RouteRefreshUnsupported));
                     return ControlFlow::Continue(());
+                }
+                // A non-Established session has no live peer to answer a
+                // Route Refresh, and the RIB's retained rows are a stale
+                // copy, not the Adj-RIB-In a refresh re-evaluates. Local
+                // policy is not a GR obligation: end that retention and let
+                // the reconnecting session reannounce under the new chain.
+                // Equal installs keep it.
+                if changes_chain && self.fsm.state() != SessionState::Established {
+                    self.purge_retained_routes_owner_checked();
                 }
                 self.install_import_policy(policy);
                 let _ = reply.send(Ok(()));

@@ -348,6 +348,33 @@ fn withdrawn_rows(
     withdrawn
 }
 
+/// A configuration purge is a terminal session end, not a timer expiry.
+/// Bound its first turn too; paging only the receiver fanout is too late.
+#[tokio::test]
+async fn retained_source_purge_pages_input_and_withdraws_every_row() {
+    let (_tx, rx) = mpsc::channel(8);
+    let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let mut observer = gr_source_with_observer(&mut m, PAGED_ROWS);
+    observe_input_work(&mut m);
+    m.handle_update(down(SOURCE));
+    let mut withdrawn = BTreeSet::new();
+    loop {
+        let work = INPUT_WORK.replace([0; 2]);
+        assert!(
+            work.iter().all(|&n| n <= ROUTES_RECEIVED_CHUNK_SIZE),
+            "retained source purge exceeded one page: {work:?}"
+        );
+        for row in withdrawn_rows(&mut observer, None) {
+            assert!(withdrawn.insert(row), "duplicate withdrawal of {row}");
+        }
+        if m.source_departure.is_none() {
+            break;
+        }
+        m.advance_source_departure();
+    }
+    assert_eq!(withdrawn, expected_rows(PAGED_ROWS));
+}
+
 /// GR expiry before the returning session's End-of-RIB, at a size that
 /// would otherwise page. A deferred registration has no outbound writer
 /// yet and a staged session has no live record, so neither shows up as an

@@ -283,8 +283,13 @@ impl RibManager {
             }
             SessionTeardownDisposition::NoRegistration
             | SessionTeardownDisposition::TeardownActive => {
-                let ordinary = !self.in_graceful_restart(peer);
-                self.peer_down_teardown_inner(peer, ordinary);
+                // A terminal purge of retained input has no writer to restore.
+                // Use the same detached pages as a peer reset; a returning
+                // registration must retain the existing teardown ordering.
+                let pace = !self.in_graceful_restart(peer)
+                    || (matches!(disposition, SessionTeardownDisposition::NoRegistration)
+                        && self.can_detach_reset_input(peer));
+                self.peer_down_teardown_inner(peer, pace);
             }
         }
         if !matches!(disposition, SessionTeardownDisposition::DiscardStale) {

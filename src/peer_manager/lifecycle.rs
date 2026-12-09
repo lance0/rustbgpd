@@ -277,6 +277,9 @@ pub(super) struct PreparedDelete {
     /// The discard list changes, so the sessions' routes must be purged
     /// first ([`PeerManager::purge_reset_for_delete`]).
     pub(super) purge_reset: bool,
+    /// This delete is the first half of a replacement that keeps the peer:
+    /// an earlier connection's retained rows end with the stopped actor.
+    capture_retained: bool,
 }
 
 impl PreparedDelete {
@@ -302,12 +305,31 @@ pub(super) struct PurgedCandidate {
     pending: Option<super::PendingInbound>,
 }
 
+/// An earlier connection whose routes the RIB still retains under GR/LLGR,
+/// captured before a replacement stops the actor that owned them.
+struct RetainedEnd {
+    registration: rustbgpd_transport::handle::RibRegistrationState,
+    peer: PeerId,
+    session_id: u64,
+}
+
+impl RetainedEnd {
+    /// End the captured retention once the old actor has joined. The
+    /// registration carries the old hand-off tail, so a successor's `PeerUp`
+    /// waits for this end when the mailbox has to queue it.
+    fn enqueue(self, rib_tx: &tokio::sync::mpsc::Sender<RibUpdate>) {
+        self.registration
+            .enqueue_retained_purge(rib_tx.clone(), self.peer, self.session_id);
+    }
+}
+
 /// What a delete still does once the peer's sessions have stopped.
 struct DeleteSettlement {
     peer: PeerKey,
     next_config: Option<crate::config::Config>,
     removed_config: PeerManagerNeighborConfig,
     reap_metric_series: bool,
+    retained_end: Option<RetainedEnd>,
 }
 
 impl PeerManager {
@@ -1606,12 +1628,7 @@ impl PeerManager {
         effect: &mut ReconfigurePeerFailureEffect,
     ) -> Result<PeerManagerNeighborConfig, PeerLifecycleError> {
         let prepared = self
-            .prepare_delete(
-                peer,
-                false,
-                config.tcp_ao.as_ref(),
-                Some(&config.discard_path_attributes),
-            )
+            .prepare_delete(peer, false, config.tcp_ao.as_ref(), Some(config))
             .await?;
         if prepared.purge_reset
             && let Err((error, closed_candidate)) = self.purge_one_for_delete(&prepared.peer).await
@@ -2497,7 +2514,7 @@ impl PeerManager {
                     false,
                     previous.tcp_ao.as_ref(),
                     false,
-                    Some(&previous.discard_path_attributes),
+                    Some(&previous),
                     replacement_stop(current_enabled, was_enabled, &previous),
                 )
                 .await?;
@@ -2545,7 +2562,7 @@ impl PeerManager {
         sync_config_snapshot: bool,
         next_tcp_ao: Option<&TcpAoKeyring>,
         reap_metric_series: bool,
-        next_discard_path_attributes: Option<&[u8]>,
+        replacement: Option<&PeerManagerNeighborConfig>,
         stop: Option<FinalStop>,
     ) -> Result<PeerManagerNeighborConfig, PeerLifecycleError> {
         let detached = self
@@ -2554,7 +2571,7 @@ impl PeerManager {
                 sync_config_snapshot,
                 next_tcp_ao,
                 reap_metric_series,
-                next_discard_path_attributes,
+                replacement,
                 stop,
             )
             .await?;
@@ -2577,16 +2594,11 @@ impl PeerManager {
         sync_config_snapshot: bool,
         next_tcp_ao: Option<&TcpAoKeyring>,
         reap_metric_series: bool,
-        next_discard_path_attributes: Option<&[u8]>,
+        replacement: Option<&PeerManagerNeighborConfig>,
         stop: Option<FinalStop>,
     ) -> Result<DetachedPeer, PeerLifecycleError> {
         let prepared = self
-            .prepare_delete(
-                peer,
-                sync_config_snapshot,
-                next_tcp_ao,
-                next_discard_path_attributes,
-            )
+            .prepare_delete(peer, sync_config_snapshot, next_tcp_ao, replacement)
             .await?;
         if prepared.purge_reset {
             self.purge_one_for_delete(&prepared.peer)
@@ -2624,7 +2636,7 @@ impl PeerManager {
         peer: PeerKey,
         sync_config_snapshot: bool,
         next_tcp_ao: Option<&TcpAoKeyring>,
-        next_discard_path_attributes: Option<&[u8]>,
+        replacement: Option<&PeerManagerNeighborConfig>,
     ) -> Result<PreparedDelete, PeerLifecycleError> {
         let address = peer.address;
         // Dynamic-range peers are not deletable through the static-neighbor
@@ -2684,15 +2696,17 @@ impl PeerManager {
         if !self.peers.contains_key(&peer) {
             return Err(PeerLifecycleError::NotFound(peer));
         }
-        let purge_reset = next_discard_path_attributes.is_some_and(|next| {
+        let purge_reset = replacement.is_some_and(|next| {
             self.peers.get(&peer).is_some_and(|managed| {
-                managed.transport_config.discard_path_attributes.as_ref() != next
+                managed.transport_config.discard_path_attributes.as_ref()
+                    != next.discard_path_attributes.as_ref()
             })
         });
         Ok(PreparedDelete {
             peer,
             next_config,
             purge_reset,
+            capture_retained: replacement.is_some(),
         })
     }
 
@@ -2839,7 +2853,10 @@ impl PeerManager {
     pub(super) fn detach_prepared(
         &mut self,
         PreparedDelete {
-            peer, next_config, ..
+            peer,
+            next_config,
+            capture_retained,
+            ..
         }: PreparedDelete,
         reap_metric_series: bool,
         stop: Option<FinalStop>,
@@ -2861,6 +2878,24 @@ impl PeerManager {
         }
         self.retiring_sessions
             .insert(primary_session_id, peer.clone());
+        // A replacement ends the old session identity. If that identity still
+        // owned GR/LLGR-retained input, take its owner before the stop so the
+        // settlement can end it once the actor has joined; retention the stop
+        // itself creates under the documented Established contract is not
+        // captured here.
+        let retained_end = if capture_retained {
+            let rib_peer = managed.transport_config.rib_peer.current(peer.address);
+            primary
+                .capture_retained_session_id()
+                .filter(|_| rib_peer.is_live())
+                .map(|session_id| RetainedEnd {
+                    registration: primary.rib_registration_state(),
+                    peer: rib_peer,
+                    session_id,
+                })
+        } else {
+            None
+        };
         let pending = managed.pending_inbound.take();
         if let Some(pending) = &pending {
             self.retiring_sessions
@@ -2877,6 +2912,7 @@ impl PeerManager {
                 next_config,
                 removed_config,
                 reap_metric_series,
+                retained_end,
             },
         })
     }
@@ -2965,10 +3001,17 @@ impl PeerManager {
             next_config,
             removed_config,
             reap_metric_series,
+            retained_end,
         }: DeleteSettlement,
         shutdown: PeerShutdownOutcome,
     ) -> PeerManagerNeighborConfig {
         let address = peer.address;
+        // The old actor has joined. End the retention it left behind before
+        // any replacement can register; the old registration's tail keeps a
+        // queued end ahead of the successor's PeerUp.
+        if let Some(retained_end) = retained_end {
+            retained_end.enqueue(&self.rib_tx);
+        }
         if reap_metric_series {
             // A real operator deletion is authoritative even if the actor
             // crossed max-prefix while it was being joined. Reconfigure keeps
