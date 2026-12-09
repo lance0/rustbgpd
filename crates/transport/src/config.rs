@@ -731,9 +731,10 @@ impl Eq for NeighborCounters {}
 /// allows two per worker on eight workers without scaling the burst with fleet size.
 pub(crate) const DEFAULT_SHARED_STREAM_WINDOW_WIDTH: usize = 16;
 
-/// Daemon-wide admission for peers writing a shared export envelope. This
-/// includes steady-state updates, policy moves, cohort joins, route-refresh
-/// answers and initial replay pages; it does not limit encode publication.
+/// Daemon-wide admission for writers of shared export streams. Small changes
+/// that fit the minimum outbound slice skip the window; pages of whole-table
+/// operations (such as an initial replay) take a slot regardless of size.
+/// Encoding and publishing chunks for the group never wait for a writer slot.
 ///
 /// One slot covers at most the remaining chunks of one envelope. Slicing
 /// yields the session task, not the slot. A fast writer can therefore keep

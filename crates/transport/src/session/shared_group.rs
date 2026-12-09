@@ -980,6 +980,7 @@ impl PeerSession {
     fn try_send_elected_chunk(
         &mut self,
         chunk: &SharedAnnounceChunk,
+        needs_slot: bool,
         slot: &mut Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> bool {
         if self
@@ -990,7 +991,7 @@ impl PeerSession {
         {
             return false;
         }
-        if slot.is_none() {
+        if needs_slot && slot.is_none() {
             let Ok(permit) =
                 Arc::clone(self.config.shared_stream_window.as_semaphore()).try_acquire_owned()
             else {
@@ -1019,14 +1020,10 @@ impl PeerSession {
     /// publishes `Failed` and wakes every follower. Yield only after whole
     /// chunks are published and the stream mutex has been released.
     ///
-    /// Eager sends of its own copy share the fleet-wide stream window: one
-    /// nonblocking slot covers the whole own-copy stream and is released only
-    /// on an observed slot or byte stall, failure, close or completion. A
-    /// normal runnable producer therefore holds its slot between slices, as a
-    /// follower's pending cursor does, so independent groups cannot all start
-    /// a new stream before any finishes. Publication never waits for a grant;
-    /// unsent chunks stay at `next` for the ordinary pending cursor, which
-    /// waits for a slot when it has own work.
+    /// Eager sends use the same window rule as followers. A windowed producer
+    /// keeps its slot between slices until a writer stall, failure, close or
+    /// completion. Publication never waits for a slot: the ordinary cursor
+    /// resumes this member's unsent copy at `next`.
     async fn encode_and_send_shared_group(
         &mut self,
         encode: &ProgressiveGroupEncode,
@@ -1071,10 +1068,9 @@ impl PeerSession {
                 .refresh_markers
                 .iter()
                 .any(|(_, _, subtype)| *subtype == rustbgpd_wire::RouteRefreshSubtype::BoRR);
-        // One fleet-wide slot is taken lazily on the first own chunk and kept
-        // across normal encode/publish slices, so a runnable producer counts
-        // as a live streamer for its whole stream. It is released only when
-        // the writer stalls, on failure, and at completion.
+        // A windowed producer holds one slot across its published slices, not
+        // one per chunk. Small independent copies still obey the writer limits.
+        let needs_slot = super::outbound::shared_stream_needs_slot(update);
         let mut window_hold = None;
         let mut next = 0;
         let mut sent: u64 = 0;
@@ -1108,7 +1104,7 @@ impl PeerSession {
             if own_send_healthy {
                 for chunk in &chunks {
                     if self.wants_shared_chunk(update, chunk) {
-                        if !self.try_send_elected_chunk(chunk, &mut window_hold) {
+                        if !self.try_send_elected_chunk(chunk, needs_slot, &mut window_hold) {
                             drop(window_hold.take());
                             own_send_healthy = false;
                             break;

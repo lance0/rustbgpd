@@ -68,13 +68,15 @@ fn encode_window_chunks(
     .expect("fixture inventory must encode")
 }
 
-/// Publish a full but long stream and install its cell without advancing any
-/// member.
-fn publish_window_stream(
+/// Publish a full stream of `announce` and install its cell without advancing
+/// any member. Every route carries a distinct source, so the stream has one
+/// chunk per route and a row count that stays far above what a single
+/// envelope can admit in one slice.
+fn publish_stream(
     session: &PeerSession,
     shared: &Arc<rustbgpd_rib::SharedGroupEncode>,
+    announce: Arc<Vec<Route>>,
 ) -> Arc<Vec<Route>> {
-    let announce = Arc::new(window_routes(window_stream_len()));
     let profile = (*session.publish_export_profile()).clone();
     let template = shared_group_envelope(session, shared, EXCLUDED_SOURCE, &announce);
     let typed = Arc::new(ProgressiveGroupEncode::test_new(profile.clone(), &template));
@@ -85,10 +87,23 @@ fn publish_window_stream(
             .is_ok()
     );
     let chunks = encode_window_chunks(&profile, &announce);
-    assert_eq!(chunks.len(), window_stream_len());
+    assert_eq!(chunks.len(), announce.len());
     typed.test_publish(chunks);
     typed.test_finish(StreamTerminal::Complete);
     announce
+}
+
+/// Publish a full but long stream and install its cell without advancing any
+/// member.
+fn publish_window_stream(
+    session: &PeerSession,
+    shared: &Arc<rustbgpd_rib::SharedGroupEncode>,
+) -> Arc<Vec<Route>> {
+    publish_stream(
+        session,
+        shared,
+        Arc::new(window_routes(window_stream_len())),
+    )
 }
 
 fn window_envelope(
@@ -97,6 +112,45 @@ fn window_envelope(
     announce: &Arc<Vec<Route>>,
 ) -> OutboundRouteUpdate {
     shared_group_envelope(session, shared, EXCLUDED_SOURCE, announce)
+}
+
+/// A one-slot window whose only permit another live streamer holds.
+fn held_window() -> (Arc<Semaphore>, tokio::sync::OwnedSemaphorePermit) {
+    let window = Arc::new(Semaphore::new(1));
+    let held = Arc::clone(&window)
+        .try_acquire_owned()
+        .expect("the fixture owns a fresh window");
+    (window, held)
+}
+
+/// An initial-replay page: a whole-table operation's envelope, so its
+/// producer and consumers are latched.
+fn latched(mut update: OutboundRouteUpdate) -> OutboundRouteUpdate {
+    update.latch = Some(Arc::new(rustbgpd_rib::OperationLatch::new(Arc::default())));
+    update
+}
+
+/// Install one envelope and run one cursor admission step. The step is the
+/// only work a consumer does without a slot; a gated envelope stays pending.
+async fn admit_envelope(member: &mut PeerSession, update: OutboundRouteUpdate) {
+    member.handle_outbound_route_update(update).await;
+    if member.pending_outbound.is_some() {
+        member.advance_ready_pending_outbound().await;
+    }
+}
+
+/// The single UPDATE in `frames` must carry exactly `prefix`.
+fn assert_one_row_frame(frames: &mut mpsc::Receiver<Bytes>, prefix: Prefix) {
+    let frame = frames.try_recv().expect("the one-row UPDATE was admitted");
+    let message = parse_frame(&frame, false);
+    assert_eq!(
+        message
+            .announced
+            .iter()
+            .map(|row| Prefix::V4(row.prefix))
+            .collect::<Vec<_>>(),
+        vec![prefix]
+    );
 }
 
 /// One real member and the frames currently held in its bounded writer queue.
@@ -286,13 +340,17 @@ async fn assert_stream_window(member_count: usize) {
 
 /// The producer of a different cell cannot admit its own copy outside the
 /// fleet window. Publication cannot wait for its own admission either.
+///
+/// The stream is table-sized on purpose: a small envelope may skip the
+/// window, so only a stream that outlives one slice proves the producer's
+/// publication and its own admission stay independent.
 #[tokio::test]
 async fn elected_member_publishes_without_a_free_stream_slot() {
     let window = Arc::new(Semaphore::new(1));
     let held = Arc::clone(&window).try_acquire_owned().unwrap();
-    let (mut member, mut frames) = window_member(4, &window);
+    let (mut member, mut frames) = window_member(ROOMY_WRITER, &window);
     let cell = Arc::new(rustbgpd_rib::SharedGroupEncode::default());
-    let routes = Arc::new(window_routes(2));
+    let routes = Arc::new(window_routes(window_stream_len()));
     let update = shared_group_envelope(&member, &cell, EXCLUDED_SOURCE, &routes);
     tokio::select! {
         biased;
@@ -307,21 +365,208 @@ async fn elected_member_publishes_without_a_free_stream_slot() {
         .unwrap();
     assert_eq!(
         published.test_snapshot(),
-        (2, Some(StreamTerminal::Complete))
+        (window_stream_len(), Some(StreamTerminal::Complete))
     );
     assert_eq!(frames.len(), 0, "election is not a consumer permit");
     drop(held);
-    assert!(member.advance_ready_pending_outbound().await);
     let mut delivered = Vec::new();
-    while let Ok(frame) = frames.try_recv() {
-        let message = parse_frame(&frame, false);
-        delivered.extend(message.announced.iter().map(|row| Prefix::V4(row.prefix)));
+    let mut rounds = 0;
+    while member
+        .pending_outbound
+        .as_ref()
+        .is_some_and(|pending| pending.shared.is_some())
+    {
+        member.advance_ready_pending_outbound().await;
+        while let Ok(frame) = frames.try_recv() {
+            let message = parse_frame(&frame, false);
+            delivered.extend(message.announced.iter().map(|row| Prefix::V4(row.prefix)));
+        }
+        rounds += 1;
+        assert!(rounds < 4, "the released stream must complete");
     }
     delivered.sort_unstable();
     assert_eq!(
         delivered,
         routes.iter().map(|route| route.prefix).collect::<Vec<_>>()
     );
+}
+
+/// While every fleet slot is held, an elected producer delivers its own copy
+/// of a one-row steady-state envelope. Such an envelope cannot sustain a
+/// stream, so it must not park behind the fleet FIFO.
+///
+/// Pinned at publication: a consumer cursor could admit the copy later, which
+/// would not prove the elected path.
+#[tokio::test]
+async fn elected_member_admits_a_one_row_envelope_without_a_free_stream_slot() {
+    let (window, _held) = held_window();
+    let (mut member, mut frames) = window_member(ROOMY_WRITER, &window);
+    let cell = Arc::new(rustbgpd_rib::SharedGroupEncode::default());
+    let routes = Arc::new(window_routes(1));
+    let update = shared_group_envelope(&member, &cell, EXCLUDED_SOURCE, &routes);
+    let (encode, next) = member
+        .prepare_shared_group(&update)
+        .await
+        .expect("the empty cell elects this member");
+    assert_eq!(next, 1, "the elected producer sends its own one-row copy");
+    assert_eq!(encode.test_snapshot(), (1, Some(StreamTerminal::Complete)));
+    assert_eq!(
+        window.available_permits(),
+        0,
+        "no fleet slot was granted to the elected copy"
+    );
+    assert_one_row_frame(&mut frames, routes[0].prefix);
+}
+
+/// While every fleet slot is held, a follower delivers its own copy of a
+/// one-row steady-state envelope. The follower path owns the fleet FIFO for
+/// real streams; a small envelope must not enter it.
+#[tokio::test]
+async fn follower_admits_a_one_row_envelope_without_a_free_stream_slot() {
+    let (window, _held) = held_window();
+    let (mut member, mut frames) = window_member(ROOMY_WRITER, &window);
+    let shared = Arc::new(rustbgpd_rib::SharedGroupEncode::default());
+    let announce = publish_stream(&member, &shared, Arc::new(window_routes(1)));
+    let update = window_envelope(&member, &shared, &announce);
+    admit_envelope(&mut member, update).await;
+    assert_eq!(
+        window.available_permits(),
+        0,
+        "no fleet slot was granted to the one-row copy"
+    );
+    assert_one_row_frame(&mut frames, announce[0].prefix);
+}
+
+/// The small-envelope exemption must not widen the window: a matched
+/// steady-state stream that outlives one slice still waits for a free slot,
+/// and takes its first slice only after one returns.
+#[tokio::test]
+async fn follower_holds_a_large_stream_while_the_window_is_exhausted() {
+    let (window, held) = held_window();
+    let (mut member, frames) = window_member(ROOMY_WRITER, &window);
+    let shared = Arc::new(rustbgpd_rib::SharedGroupEncode::default());
+    let announce = publish_stream(
+        &member,
+        &shared,
+        Arc::new(window_routes(window_stream_len())),
+    );
+    let update = window_envelope(&member, &shared, &announce);
+    member.handle_outbound_route_update(update).await;
+    assert_eq!(
+        frames.len(),
+        0,
+        "a stream that outlives a slice still waits for the fleet window"
+    );
+    assert!(member.pending_outbound.is_some());
+    drop(held);
+    assert!(member.advance_ready_pending_outbound().await);
+    assert_eq!(
+        frames.len(),
+        super::shared_group::PROGRESSIVE_SLICE_ROUTES,
+        "the released stream admits one bounded slice"
+    );
+}
+
+/// A latched one-row envelope is an initial-replay page, not steady state.
+/// Pinned at publication: the elected producer sends nothing and returns no
+/// own-copy progress while every slot is held, even though it encodes and
+/// publishes the whole page for followers.
+#[tokio::test]
+async fn elected_member_gates_a_latched_one_row_envelope_behind_the_window() {
+    let (window, _held) = held_window();
+    let (mut member, frames) = window_member(ROOMY_WRITER, &window);
+    let cell = Arc::new(rustbgpd_rib::SharedGroupEncode::default());
+    let routes = Arc::new(window_routes(1));
+    let update = latched(shared_group_envelope(
+        &member,
+        &cell,
+        EXCLUDED_SOURCE,
+        &routes,
+    ));
+    let (encode, next) = member
+        .prepare_shared_group(&update)
+        .await
+        .expect("the empty cell elects this member");
+    assert_eq!(
+        next, 0,
+        "a latched page cannot take its own copy past the window"
+    );
+    assert_eq!(
+        encode.test_snapshot(),
+        (1, Some(StreamTerminal::Complete)),
+        "the page is still published for followers"
+    );
+    assert!(
+        frames.is_empty(),
+        "the elected producer admits nothing while every slot is held"
+    );
+}
+
+/// The follower role gates a latched one-row envelope the same way: the
+/// small-envelope exemption is for unlatched steady state only.
+#[tokio::test]
+async fn follower_gates_a_latched_one_row_envelope_behind_the_window() {
+    let (window, held) = held_window();
+    let (mut member, mut frames) = window_member(ROOMY_WRITER, &window);
+    let shared = Arc::new(rustbgpd_rib::SharedGroupEncode::default());
+    let announce = publish_stream(&member, &shared, Arc::new(window_routes(1)));
+    let update = latched(window_envelope(&member, &shared, &announce));
+    admit_envelope(&mut member, update).await;
+    assert!(
+        frames.is_empty(),
+        "a latched initial-replay page still waits for the fleet window"
+    );
+    assert!(
+        member.pending_outbound.is_some(),
+        "the latched page is gated, not discarded"
+    );
+    drop(held);
+    member.advance_ready_pending_outbound().await;
+    assert_one_row_frame(&mut frames, announce[0].prefix);
+}
+
+/// A small follower whose stream is not published yet waits for publication
+/// without taking or releasing a slot and without becoming ready, then
+/// admits the one-row stream once it exists.
+#[tokio::test]
+async fn unpublished_small_follower_waits_for_publication_without_a_slot() {
+    let window = Arc::new(Semaphore::new(1));
+    let held = Arc::clone(&window).try_acquire_owned().unwrap();
+    let (mut member, frames) = window_member(ROOMY_WRITER, &window);
+    let shared = Arc::new(rustbgpd_rib::SharedGroupEncode::default());
+    let announce = Arc::new(window_routes(1));
+    let profile = (*member.publish_export_profile()).clone();
+    let update = shared_group_envelope(&member, &shared, EXCLUDED_SOURCE, &announce);
+    let typed = Arc::new(ProgressiveGroupEncode::test_new(profile.clone(), &update));
+    assert!(
+        shared
+            .cell
+            .set(Arc::clone(&typed) as Arc<dyn std::any::Any + Send + Sync>)
+            .is_ok()
+    );
+    member.handle_outbound_route_update(update).await;
+    assert!(member.pending_outbound.is_some());
+    assert_eq!(frames.len(), 0, "nothing is published yet");
+    assert!(
+        !member.advance_ready_pending_outbound().await,
+        "an unpublished follower is not ready and must not spin"
+    );
+    assert_eq!(
+        window.available_permits(),
+        0,
+        "it takes no slot before publication"
+    );
+    let chunks = encode_window_chunks(&profile, &announce);
+    assert_eq!(chunks.len(), 1);
+    typed.test_publish(chunks);
+    typed.test_finish(StreamTerminal::Complete);
+    assert!(member.advance_ready_pending_outbound().await);
+    assert_eq!(
+        frames.len(),
+        1,
+        "a published one-row stream is admitted without the window"
+    );
+    drop(held);
 }
 
 /// A slow writer releases its slot: with a one-slot window, a member blocked

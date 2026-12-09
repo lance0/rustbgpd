@@ -27,6 +27,16 @@ pub(super) const SLICE_TIME_BUDGET: Duration = Duration::from_millis(4);
 /// Floor for a shrunken slice, so per-slice overhead stays amortized.
 const MIN_SLICE_ROUTES: usize = 64;
 
+/// A whole-table operation can arrive a page at a time, including a one-row
+/// page. Outside one, an inventory that fits even the smallest outbound slice
+/// need not queue behind table-sized streams. Count the original shared rows,
+/// not published chunks or the rows left after this member's exclusions.
+pub(super) fn shared_stream_needs_slot(update: &OutboundRouteUpdate) -> bool {
+    update.latch.is_some()
+        || update.announce.len() + update.vpn_announce.len() + update.evpn_announce.len()
+            > MIN_SLICE_ROUTES
+}
+
 /// A paused slice keeps source identity, never copied attributes or encoded frames.
 struct PendingSlice {
     groups: VecDeque<PendingGroup>,
@@ -337,7 +347,7 @@ impl PendingSlice {
 }
 
 /// A waiting cursor owns its FIFO position across command and timer turns.
-/// Only a cursor with a permit subscribes to the producer's publications.
+/// A windowed cursor subscribes to chunk publication only after acquiring a slot.
 enum StreamSlot {
     Idle,
     Waiting(PollSemaphore),
@@ -803,8 +813,10 @@ impl PendingOutbound {
             return;
         }
         self.stream_slot.wait().await;
-        if matches!(self.stream_slot, StreamSlot::Active { .. })
-            && let Some((shared, next)) = &self.shared
+        if let Some((shared, next)) = &self.shared
+            && self.phase == self.shared_announce_phase()
+            && (matches!(self.stream_slot, StreamSlot::Active { .. })
+                || !shared_stream_needs_slot(&self.update))
         {
             shared.ready(*next).await;
         }
@@ -1300,6 +1312,7 @@ impl PeerSession {
         pending.capacity_blocked = budget == 0;
         let shared_ready = pending.shared.is_some() && pending.withdrawals_admitted();
         if shared_ready
+            && shared_stream_needs_slot(&pending.update)
             && !matches!(pending.stream_slot, StreamSlot::Active { .. })
             // An elected encoder may already have sent its whole copy.
             // Consuming its terminal needs neither writer room nor a FIFO slot.

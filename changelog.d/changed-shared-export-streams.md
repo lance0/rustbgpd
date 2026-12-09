@@ -1,6 +1,7 @@
 ### Changed
 
-- Up to 16 peers at a time can write shared export updates, including ordinary
-  route changes, policy reloads, peer joins, route-refresh replies and initial
-  replay pages. A peer waiting for writer capacity gives up its slot; peers
-  waiting for a slot can still answer state queries and route-refresh commands.
+- Small shared route changes can be written even when other peers occupy all
+  16 export slots. Larger shared updates and pages of whole-table operations,
+  including small initial-replay pages, still take a slot. A peer waiting for
+  writer capacity releases its slot; a peer waiting for a slot can still
+  answer session commands.
