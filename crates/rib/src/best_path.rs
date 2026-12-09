@@ -1,6 +1,8 @@
 //! Best-path selection per RFC 4271 §9.1.2.
 //!
-//! Uses deterministic MED (always-compare) for simplicity, matching `GoBGP`.
+//! Compares MED between any two candidates, regardless of neighboring AS
+//! (always-compare), for order-independent selection. `GoBGP` behaves this way
+//! only with `always-compare-med` set.
 
 use std::cmp::Ordering;
 use std::net::Ipv4Addr;
