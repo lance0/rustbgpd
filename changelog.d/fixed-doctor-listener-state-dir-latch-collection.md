@@ -5,11 +5,13 @@
   instead of only `0.0.0.0`, so an address not assigned on the host is red
   rather than green while the daemon exits at startup.
   `state_dir.writable` applies the daemon's startup rule for the runtime
-  state directory (a directory, not a symlink, owned and writable by the
-  daemon user, not writable by group or others) for the verified local
-  daemon's user, instead of asking whether the invoking user can write it;
-  run as root or as the daemon user, it no longer passes a directory the
-  daemon refuses. A read-only mount is red, a relative path resolves against
+  state directory (a directory, not a symlink, owned by the daemon user, not
+  writable by group or others) for the verified local daemon's user, plus
+  owner read, write and search permission, instead of asking whether the
+  invoking user can write it; run as root or as the daemon user, it no
+  longer passes a directory the daemon refuses. A regular file or a dangling
+  symlink at the path is red rather than reported as not yet created. A
+  read-only mount is red, a relative path resolves against
   the daemon's working directory, and a daemon under another root directory
   skips the state-dir and crash checks with "run doctor inside the daemon's
   mount namespace".

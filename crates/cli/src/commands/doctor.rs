@@ -3117,36 +3117,43 @@ fn human_bytes(bytes: u64) -> String {
 /// local daemon's effective user; without one the invoking user stands in,
 /// and a directory that would suit only its own owner is yellow, not red.
 fn state_dir_checks(dir: &Path, daemon_uid: Option<u32>) -> Vec<Check> {
-    if !dir.is_dir() {
+    let Some(judged) = crate::credential_file::runtime_state_dir_path(dir) else {
         return vec![Check {
-            name: "state_dir.writable".to_string(),
-            status: CheckStatus::Warn,
-            detail: format!(
-                "runtime state dir {} does not exist yet — the daemon creates it at startup; \
-                 ensure the parent directory is writable by the daemon user",
-                dir.display()
-            ),
-        }];
-    }
-    let mut checks = Vec::new();
-    checks.push(match crate::credential_file::runtime_state_dir_path(dir) {
-        Some(judged) => state_dir_owner_check(
-            dir,
-            fs::symlink_metadata(&judged).ok().as_ref(),
-            nix::sys::statvfs::statvfs(&judged)
-                .is_ok_and(|vfs| vfs.flags().contains(nix::sys::statvfs::FsFlags::ST_RDONLY)),
-            daemon_uid,
-        ),
-        None => Check {
             name: "state_dir.writable".to_string(),
             status: CheckStatus::Fail,
             detail: format!(
                 "runtime state dir {} must name a directory, not end in `..`; the daemon \
-                     refuses to start with it",
+                 refuses to start with it",
                 dir.display()
             ),
-        },
-    });
+        }];
+    };
+    // Only an absent entry is "not yet created": a file or a symlink, even a
+    // dangling one, is something the daemon refuses.
+    let metadata = match fs::symlink_metadata(&judged) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return vec![Check {
+                name: "state_dir.writable".to_string(),
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "runtime state dir {} does not exist yet — the daemon creates it at \
+                     startup; ensure the parent directory is writable by the daemon user",
+                    dir.display()
+                ),
+            }];
+        }
+        result => result.ok(),
+    };
+    let mut checks = vec![state_dir_owner_check(
+        dir,
+        metadata.as_ref(),
+        nix::sys::statvfs::statvfs(&judged)
+            .is_ok_and(|vfs| vfs.flags().contains(nix::sys::statvfs::FsFlags::ST_RDONLY)),
+        daemon_uid,
+    )];
+    if !judged.is_dir() {
+        return checks;
+    }
     checks.push(match disk_free_bytes(dir) {
         None => Check {
             name: "state_dir.disk".to_string(),
@@ -3260,8 +3267,10 @@ fn state_dir_owner_check(
     } else {
         format!("this user (uid {uid}; no verified local daemon process)")
     };
+    // The startup rule leaves the owner bits alone; a non-root daemon still
+    // needs to read, search and create entries in the directory.
     let suits = |metadata: &fs::Metadata, uid: u32| {
-        runtime_state_dir_accepted(metadata, uid) && (uid == 0 || metadata.mode() & 0o200 != 0)
+        runtime_state_dir_accepted(metadata, uid) && (uid == 0 || metadata.mode() & 0o700 == 0o700)
     };
     let (status, detail) = match metadata {
         None => (
@@ -3280,8 +3289,8 @@ fn state_dir_owner_check(
         Some(metadata) if suits(metadata, uid) => (
             CheckStatus::Ok,
             format!(
-                "runtime state dir {} is owned by and writable for {whom}, and no other user \
-                 can write it",
+                "runtime state dir {} is owned by and usable (owner read, write and search) \
+                 for {whom}, and no other user can write it",
                 dir.display()
             ),
         ),
@@ -3299,8 +3308,9 @@ fn state_dir_owner_check(
             CheckStatus::Fail,
             format!(
                 "runtime state dir {} (uid {}, mode {:o}) fails the daemon's rule for {whom}: \
-                 it must be a directory, not a symlink, owned and writable by that user and \
-                 not writable by group or others; otherwise the daemon refuses to start or \
+                 it must be a directory, not a symlink, owned by that user with owner read, \
+                 write and search permission and not writable by group or others; otherwise \
+                 the daemon refuses to start or \
                  cannot write its journal and crash reports there. \
                  Check ownership (and ReadWritePaths= under systemd)",
                 dir.display(),
@@ -8867,6 +8877,58 @@ paths = ["x"]
         assert_eq!(
             state_dir_checks(&dir.path().join("sub/.."), Some(me))[0].status,
             CheckStatus::Fail
+        );
+    }
+
+    /// Only an absent path is "not created yet": a regular file or a dangling
+    /// symlink where the state dir belongs is refused by the daemon, so it is
+    /// red rather than the yellow first-deploy hint.
+    #[test]
+    fn state_dir_file_or_dangling_symlink_is_red_not_missing() {
+        let root = private_tempdir();
+        let me = nix::unistd::geteuid().as_raw();
+        let missing = state_dir_checks(&root.path().join("absent"), Some(me));
+        assert_eq!(missing[0].status, CheckStatus::Warn, "{missing:?}");
+        assert!(missing[0].detail.contains("does not exist yet"));
+
+        let file = root.path().join("file");
+        fs::write(&file, b"").unwrap();
+        let judged = state_dir_checks(&file, Some(me));
+        assert_eq!(judged[0].status, CheckStatus::Fail, "{judged:?}");
+        assert!(judged[0].detail.contains("fails the daemon's rule"));
+
+        let dangling = root.path().join("dangling");
+        std::os::unix::fs::symlink(root.path().join("absent"), &dangling).unwrap();
+        let judged = state_dir_checks(&dangling, Some(me));
+        assert_eq!(judged[0].status, CheckStatus::Fail, "{judged:?}");
+        assert!(judged[0].detail.contains("not a symlink"));
+    }
+
+    /// A non-root daemon must read, search and write its own state dir: an
+    /// owned 0600 directory passes the startup rule but cannot be opened for
+    /// a listing or entered, so doctor reports it red. Root is exempt.
+    #[test]
+    fn state_dir_needs_owner_read_write_and_search() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = private_tempdir();
+        let me = nix::unistd::geteuid().as_raw();
+        let owner_check = |mode: u32, uid: u32| {
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
+            let metadata = fs::symlink_metadata(dir.path()).unwrap();
+            state_dir_owner_check(dir.path(), Some(&metadata), false, Some(uid))
+        };
+        if me != 0 {
+            let unsearchable = owner_check(0o600, me);
+            assert_eq!(unsearchable.status, CheckStatus::Fail, "{unsearchable:?}");
+            assert!(unsearchable.detail.contains("read, write and search"));
+        }
+        assert_eq!(owner_check(0o700, me).status, CheckStatus::Ok);
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        // A root daemon keeps today's behavior: root needs no owner bits.
+        let root_dir = fs::symlink_metadata("/").unwrap();
+        assert_eq!(
+            state_dir_owner_check(Path::new("/"), Some(&root_dir), false, Some(0)).status,
+            CheckStatus::Ok
         );
     }
 
