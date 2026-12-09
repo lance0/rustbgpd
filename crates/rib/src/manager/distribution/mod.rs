@@ -8779,7 +8779,7 @@ impl RibManager {
         let mut retry_peers = Vec::new();
         let mut n_shared_members = 0_usize;
         let mut n_destination_groups = 0_usize;
-        for (source, destination, members) in cohorts {
+        for (source, destination, mut members) in cohorts {
             self.replacement_checkpoint(false);
             // A paced command budgets every member and applies them in caller
             // order, so none takes the unbudgeted shared transition.
@@ -8792,18 +8792,32 @@ impl RibManager {
             // per-member path, which re-exports every family.
             // An accepted reload's commit hands back every member it left
             // out at acceptance, even one whose replay has since ended.
-            let (members, mixed): (Vec<PeerId>, Vec<PeerId>) =
-                members.into_iter().partition(|&peer| {
-                    self.shared_policy_transition_member_ready(peer)
-                        && self.reload_session_member(peer)
-                });
-            residual.extend(mixed);
+            let mut counted_refusal = false;
+            members.retain(|&peer| {
+                if self.shared_policy_transition_member_ready(peer)
+                    && self.reload_session_member(peer)
+                {
+                    if self.held_policy_mask(peer) == 0 {
+                        return true;
+                    }
+                    let Some(cause) = self.admission_proof_refusal(peer) else {
+                        return true;
+                    };
+                    // A clean successor need not have received its group's
+                    // frozen rows. Hand it back before building the shared
+                    // delta: its paced command owns both the move and resync.
+                    self.note_paced_fallback(PacedJob::AuthoritativeCohort, cause.into(), peer);
+                    counted_refusal = true;
+                }
+                residual.push(peer);
+                false
+            });
             if members.is_empty() {
-                // No member of the cohort can take the shared delta: count
-                // the refused cohort once, not once per member. A partially
-                // ready cohort proceeds above; if its shared move is refused,
-                // the decision counts that refusal itself.
-                self.note_authoritative_cohort_refusal(PacedFallbackCause::IneligibleShape);
+                // A proof refusal already names the handback. Keep the
+                // cohort-wide shape cause for batches with no eligible mover.
+                if !counted_refusal {
+                    self.note_authoritative_cohort_refusal(PacedFallbackCause::IneligibleShape);
+                }
                 continue;
             }
             if self.apply_batched_group_transition(source, destination, &members, receipt) {
@@ -9412,11 +9426,6 @@ impl RibManager {
             }
             if held {
                 self.enroll_held_policy_move(peer, mask);
-            } else if mask != 0 && self.admission_proof_refused(peer) {
-                // A reconnected writer can be clean without ever receiving
-                // the source group's frozen rows. Its own resync, not the
-                // shared old-to-new delta, owns its sends and their receipt.
-                lagging.insert(peer);
             }
             if lagging.contains(&peer) {
                 continue;
@@ -11441,17 +11450,23 @@ impl RibManager {
         (planned, freed)
     }
 
+    fn admission_proof_refusal(
+        &self,
+        peer: PeerId,
+    ) -> Option<super::update_groups::RecoveryFallbackCause> {
+        use super::update_groups::RecoveryFallbackCause::{
+            AllocationFailure, DaemonLimit, PeerLimit,
+        };
+        let cause = self.group_recovery_fallback(peer)?;
+        (matches!(cause, PeerLimit | DaemonLimit | AllocationFailure)
+            && self.pending_group_admitted.get(&peer).is_none())
+        .then_some(cause)
+    }
+
     /// A refused capture or reservation with no complete proof for this
     /// writer. A missed delta can need replay before its resync is parked.
     pub(in crate::manager) fn admission_proof_refused(&self, peer: PeerId) -> bool {
-        matches!(
-            self.group_recovery_fallback(peer),
-            Some(
-                super::update_groups::RecoveryFallbackCause::PeerLimit
-                    | super::update_groups::RecoveryFallbackCause::DaemonLimit
-                    | super::update_groups::RecoveryFallbackCause::AllocationFailure
-            )
-        ) && self.pending_group_admitted.get(&peer).is_none()
+        self.admission_proof_refusal(peer).is_some()
     }
 
     /// Only an already-parked resync can use the proofless admission ladder.

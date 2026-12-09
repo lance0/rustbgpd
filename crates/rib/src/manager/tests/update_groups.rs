@@ -16294,7 +16294,7 @@ fn replacement_readiness_services_each_family_commit_without_changing_loc_rib_co
     }
 }
 
-fn batch_replacements(
+pub(super) fn batch_replacements(
     members: &[PeerId],
     export_policy: &PolicyChain,
 ) -> Vec<crate::update::PeerExportPolicyReplacement> {
@@ -16306,6 +16306,20 @@ fn batch_replacements(
             export_policy: Some(export_policy.clone()),
         })
         .collect()
+}
+
+pub(super) fn finish_paced_replacements(
+    manager: &mut RibManager,
+    mut pending: Vec<PeerId>,
+    policy: &PolicyChain,
+) {
+    while !pending.is_empty() {
+        let outcome = manager
+            .apply_paced_export_policies(batch_replacements(&pending, policy), None, false)
+            .unwrap();
+        assert!(outcome.applied > 0, "paced handback made no progress");
+        pending = outcome.pending;
+    }
 }
 
 fn rpol_community_chain(community: u32) -> PolicyChain {

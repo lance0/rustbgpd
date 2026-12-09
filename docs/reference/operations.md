@@ -2358,8 +2358,11 @@ control communities are unchanged move with the shared cohort under shared
 rules. `rs_control_member` counts each route-server member that the shared
 move hands to its own whole-table resync instead: one held by selection
 deferral, or one holding an exact-export refusal, while the moved routes
-carry RFC 7947 control communities. These decisions are separate from an earlier `clean_transition`
-handoff, if there was one.
+carry RFC 7947 control communities. A held member whose admission proof was
+refused takes the paced per-member policy change instead. Each such handback
+counts once under `peer_limit`, `daemon_limit` or `allocation_failure`, even
+when other members move together. These decisions are separate from an earlier
+`clean_transition` handoff, if there was one.
 
 #### Upgrading policy-transition dashboards
 
