@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use super::outbound_prefix_limits::{apply, limit_config, prepare};
 use super::selection_deferral_dirty_rtbh::{
     WAITER, apply_wire, connect, manager_with_dormant_waiter,
 };
@@ -77,7 +78,7 @@ fn routes(manager: &mut RibManager, announced: Vec<Route>, withdrawn: Vec<(Prefi
 /// A grouped dual-stack receiver with one pre-hold row per family, then an
 /// IPv4-only hold armed by refusing its activation capture for the peer
 /// limit. The clean capture also freezes the peer's projected receipt.
-fn fixture() -> (RibManager, Writer, Wire, Prefix, Writer) {
+fn fixture(blocked: Option<Prefix>) -> (RibManager, Writer, Wire, Prefix, Writer) {
     let mut manager = manager_with_dormant_waiter();
     let _source = register(&mut manager, SOURCE, 91, vec![]);
     let mut writer = register(&mut manager, OBSERVER, 92, vec![FAMILY, FAMILY_V6]);
@@ -98,6 +99,21 @@ fn fixture() -> (RibManager, Writer, Wire, Prefix, Writer) {
     );
     apply_wire(&mut writer, &mut wire);
     assert_eq!(wire.len(), 2, "both families have a pre-hold row");
+    if let Some(prefix) = blocked {
+        prepare(
+            &mut manager,
+            1,
+            limit_config(&[(observer(), None, Some(1))], &[]),
+        )
+        .unwrap();
+        apply(&mut manager, 1, true).unwrap();
+        routes(&mut manager, vec![received(prefix, 100)], vec![]);
+        apply_wire(&mut writer, &mut wire);
+        assert!(
+            !wire.contains_key(&(prefix, 0)),
+            "the limit withheld the second IPv6 prefix"
+        );
+    }
 
     manager.pending_group_admitted.set_test_peer_limit(0);
     let waiter = connect(&mut manager, WAITER, 64, true, false);
@@ -134,7 +150,7 @@ fn release(manager: &mut RibManager, writer: &mut Writer, wire: &mut Wire) {
 
 #[test]
 fn selection_deferral_clean_unheld_family_commits_during_a_refused_proof_hold() {
-    let (mut manager, mut writer, mut wire, _, _waiter) = fixture();
+    let (mut manager, mut writer, mut wire, _, _waiter) = fixture(None);
     let before = manager
         .initial_group_admitted_counts(observer())
         .expect("a clean activation refusal freezes its projected receipt");
@@ -159,11 +175,10 @@ fn selection_deferral_clean_unheld_family_commits_during_a_refused_proof_hold() 
     routes(&mut manager, vec![], vec![(live_v6, 0)]);
     apply_wire(&mut writer, &mut wire);
     assert!(!wire.contains_key(&(live_v6, 0)));
-    assert!(
-        manager
-            .initial_group_admitted_counts(observer())
-            .is_none_or(|after| after == before),
-        "a retained withdrawal receipt returns to the pre-announce rows"
+    assert_eq!(
+        manager.initial_group_admitted_counts(observer()),
+        Some(before),
+        "the withdrawal returns the receipt to its exact pre-announce value"
     );
 
     release(&mut manager, &mut writer, &mut wire);
@@ -172,7 +187,7 @@ fn selection_deferral_clean_unheld_family_commits_during_a_refused_proof_hold() 
 
 #[test]
 fn selection_deferral_dirty_unheld_family_waits_for_a_refused_proof_hold_release() {
-    let (mut manager, mut writer, mut wire, received_v6, _waiter) = fixture();
+    let (mut manager, mut writer, mut wire, received_v6, _waiter) = fixture(None);
     apply_wire(&mut writer, &mut wire);
     assert_eq!(wire[&(received_v6, 0)].local_pref(), 100);
 
@@ -197,4 +212,73 @@ fn selection_deferral_dirty_unheld_family_waits_for_a_refused_proof_hold_release
         200,
         "release delivers the IPv6 body that waited"
     );
+}
+
+#[test]
+fn removed_ipv6_limit_does_not_lend_its_blocked_route_to_the_live_prior() {
+    let blocked = v6(Ipv6Addr::new(0x2001, 0xdb8, 3, 0, 0, 0, 0, 0), 64);
+    let (mut manager, mut writer, mut wire, _, _waiter) = fixture(Some(blocked));
+    let old = manager.initial_group_admitted_counts(observer()).unwrap();
+    assert_eq!(old[1], 1);
+    prepare(&mut manager, 2, limit_config(&[], &[])).unwrap();
+    apply(&mut manager, 2, true).unwrap();
+    assert_eq!(
+        manager.outbound_limit_recovery_for(observer()),
+        vec![Afi::Ipv6]
+    );
+    routes(&mut manager, vec![received(blocked, 200)], vec![]);
+    apply_wire(&mut writer, &mut wire);
+    let received = wire
+        .keys()
+        .filter(|(p, _)| matches!(p, Prefix::V6(_)))
+        .count();
+    if let Some([_, keys, _, _, _, prefixes, ..]) =
+        manager.initial_group_admitted_counts(observer())
+    {
+        assert_eq!(
+            (keys, prefixes),
+            (received, received),
+            "removing a limit does not admit its blocked row"
+        );
+    }
+}
+
+#[test]
+fn blocked_ipv6_withdrawal_does_not_debit_an_admitted_route() {
+    let blocked = v6(Ipv6Addr::new(0x2001, 0xdb8, 3, 0, 0, 0, 0, 0), 64);
+    let (mut manager, mut writer, mut wire, _, _waiter) = fixture(Some(blocked));
+    let old = manager.initial_group_admitted_counts(observer()).unwrap();
+    assert_eq!(old[1], 1);
+    routes(&mut manager, vec![], vec![(blocked, 0)]);
+    apply_wire(&mut writer, &mut wire);
+    assert_eq!(manager.initial_group_admitted_counts(observer()), Some(old));
+    assert!(
+        manager.dirty_peers.contains(&observer()),
+        "an unproved withdrawal must wait for release"
+    );
+}
+
+#[test]
+fn held_ipv4_best_change_reaches_the_receiver_at_release() {
+    let (mut manager, mut writer, mut wire, _, _waiter) = fixture(None);
+    let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24));
+    routes(&mut manager, vec![received(prefix, 200)], vec![]);
+    apply_wire(&mut writer, &mut wire);
+    assert_eq!(wire[&(prefix, 0)].local_pref(), 100, "IPv4 is still held");
+    release(&mut manager, &mut writer, &mut wire);
+    assert_eq!(wire[&(prefix, 0)].local_pref(), 200);
+}
+
+#[test]
+fn an_unreconcilable_partial_withdrawal_retires_the_receipt() {
+    let (mut manager, mut writer, mut wire, received_v6, _waiter) = fixture(None);
+    // Seed the inconsistent count an earlier undercount could leave behind.
+    // The live prior still proves this exact writer received the route.
+    let mut counts = manager.initial_group_admitted_counts(observer()).unwrap();
+    counts[1] = 0;
+    manager.set_initial_group_admitted_counts(observer(), counts);
+    routes(&mut manager, vec![], vec![(received_v6, 0)]);
+    apply_wire(&mut writer, &mut wire);
+    assert!(!wire.contains_key(&(received_v6, 0)));
+    assert_eq!(manager.initial_group_admitted_counts(observer()), None);
 }

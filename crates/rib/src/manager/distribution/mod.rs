@@ -7401,15 +7401,15 @@ impl RibManager {
         if let Some(counts) = initial_admitted_counts {
             self.set_initial_group_admitted_counts(peer, counts);
         } else if proofless_receipt_unknown
+            || (held_admission_partial && self.initial_group_admitted_counts(peer).is_some())
             || ((!announce.is_empty() || !vpn_announce.is_empty())
                 && self.grouped_member_of(peer).is_some()
                 && self.fresh_empty_initial_group_admitted(peer))
         {
             // A successful first send of rows this exact-zero receipt cannot
             // count (another family, an Add-Path identity or another
-            // unplannable shape) would leave a false baseline, as would a
-            // proofless change local provenance cannot plan. Withdrawals and
-            // markers add no admitted rows, so they keep an exact zero.
+            // unplannable shape) would leave a false baseline. The same is
+            // true if a partial send cannot reconcile a pre-existing receipt.
             self.invalidate_initial_group_admitted_counts(peer);
         }
         if held_admission_partial {
@@ -11720,13 +11720,9 @@ impl RibManager {
         let rib = self.adj_ribs_out.get(&peer);
         let (counts, freed) =
             self.held_withdrawal_receipt(peer, withdraw, Some(final_keys), live_families);
-        let Some(mut counts) = counts else {
-            // A withdrawal-only page may predate the first receipt. A
-            // witnessed new key cannot: its negative came from that receipt.
-            debug_assert!(self.initial_group_admitted_counts(peer).is_none());
-            debug_assert!(new_keys.is_none_or(FastSet::is_empty));
-            return None;
-        };
+        // No prior receipt, or the debits could not reconcile it. Never
+        // publish the pre-send receipt after such a partial commit.
+        let mut counts = counts?;
         let freed: FastSet<Prefix> = freed.into_iter().collect();
         let mut new_prefixes: FastSet<Prefix> = FastSet::default();
         if let Some(new_keys) = new_keys {
@@ -15348,6 +15344,7 @@ impl RibManager {
                             && member_of.is_some_and(|gid| group_stage.contains_key(&gid))
                             && self.admission_proof_refused(peer)
                             && self.has_live_unicast_sibling(peer)
+                            && !self.peer_has_outbound_limit_recovery(peer)
                             && self.selection_resync_held(peer)
                             && !self.pending_regroup_baseline.contains_key(&peer);
                         let lazy_group_prior_eligible = !resync
