@@ -9412,6 +9412,11 @@ impl RibManager {
             }
             if held {
                 self.enroll_held_policy_move(peer, mask);
+            } else if mask != 0 && self.admission_proof_refused(peer) {
+                // A reconnected writer can be clean without ever receiving
+                // the source group's frozen rows. Its own resync, not the
+                // shared old-to-new delta, owns its sends and their receipt.
+                lagging.insert(peer);
             }
             if lagging.contains(&peer) {
                 continue;

@@ -192,3 +192,99 @@ fn proofless_withdrawal_needs_local_provenance() {
     assert_eq!(plan(&[local, stale]), None, "one unproven key in the page");
     assert_eq!(plan(&[]), Some(receipt), "a marker moves nothing");
 }
+
+/// The policy batch writes a shared delta directly, rather than using the
+/// ordinary admission ladder. Its receipt must still describe this writer.
+#[test]
+fn proofless_cohort_move_keeps_the_successor_receipt_honest() {
+    let mut h = Harness::new(refusal_config(false, false));
+    let rt = Rc::clone(&h.rt);
+    let _clock = rt.enter();
+    let sibling = Ipv4Addr::new(192, 0, 2, 94);
+    let _sibling_writer = connect(&mut h.manager, sibling, 64, false, false);
+    start_hold(&mut h, &[received(1)]).unwrap();
+    for op in [
+        Op::RefuseProof {
+            required: false,
+            cause: RefusalCause::PeerLimit,
+        },
+        inject_path(0, 1),
+        reconnect(true),
+        Op::Drain,
+    ] {
+        h.apply(&op);
+        h.observe().unwrap();
+        if matches!(op, Op::Drain) {
+            h.drain().unwrap();
+        }
+    }
+    let peer = peer_v4(OBSERVER);
+    let m = &mut h.manager;
+    assert!(m.selection_deferred(FAMILY));
+    assert_eq!(
+        m.group_recovery_fallback(peer),
+        Some(crate::manager::update_groups::RecoveryFallbackCause::PeerLimit)
+    );
+    assert!(!m.dirty_peers.contains(&peer));
+    assert!(m.grouped_member_of(peer).is_some());
+    assert_eq!(
+        m.grouped_member_of(peer),
+        m.grouped_member_of(peer_v4(sibling))
+    );
+    let mut wire: HashSet<_> = h.wire.keys().copied().collect();
+    assert_eq!(wire, HashSet::from([(prefix(0), 0)]));
+    assert_eq!(
+        m.initial_group_admitted_counts(peer),
+        Some([1, 0, 0, 0, 1, 0, 1, 0])
+    );
+    let policy = deny_prefixes_chain(&[prefix(0)]);
+    let cohort = [peer, peer_v4(sibling)].map(|peer| crate::update::PeerExportPolicyReplacement {
+        peer,
+        original_registration: None,
+        export_policy: Some(policy.clone()),
+    });
+    m.apply_export_policy_replacements_synchronously(cohort.into())
+        .unwrap();
+    let batch = m
+        .authoritative_transition_receipts
+        .last()
+        .expect("shared cohort");
+    assert_eq!(
+        batch.membership_moves, 2,
+        "both members moved as one cohort"
+    );
+    for retry in [false, true] {
+        if retry {
+            m.distribute_scoped_resync([peer], HashMap::new(), false);
+        }
+        let mut unknown_withdrawals = Vec::new();
+        while let Ok(update) = h.rx.try_recv().map(delivered) {
+            for key in update.unicast_withdrawals() {
+                if !wire.remove(key) {
+                    unknown_withdrawals.push(*key);
+                }
+            }
+            for (index, row) in update.announce.iter().enumerate() {
+                if update.announces(index) {
+                    wire.insert((row.prefix, row.path_id));
+                }
+            }
+        }
+        if let Some(receipt) = m.initial_group_admitted_counts(peer) {
+            let hosts = wire.len(); // Only IPv4 hosts, one path per prefix.
+            assert_eq!(
+                receipt,
+                [hosts, 0, 0, 0, hosts, 0, hosts, 0],
+                "a retained receipt must match the cohort writer"
+            );
+        }
+        assert!(
+            unknown_withdrawals.is_empty(),
+            "withdrew unadmitted identities: {unknown_withdrawals:?}"
+        );
+    }
+    assert!(
+        !wire.contains(&(prefix(0), 0)),
+        "the new policy withdrew the host"
+    );
+}
