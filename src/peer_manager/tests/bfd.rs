@@ -1155,6 +1155,15 @@ async fn bfd_reload_ack_wait_serves_readiness_and_operator_reads() {
 
 #[tokio::test]
 async fn bfd_reload_strict_relaxation_preserves_failure_pending_during_commit() {
+    assert_bfd_relaxation_ack(rustbgpd_bfd::SessionState::Up, true).await;
+}
+
+#[tokio::test]
+async fn bfd_reload_strict_relaxation_releases_a_handshake_timeout_in_the_ack() {
+    assert_bfd_relaxation_ack(rustbgpd_bfd::SessionState::Init, false).await;
+}
+
+async fn assert_bfd_relaxation_ack(previous: rustbgpd_bfd::SessionState, withheld: bool) {
     let peer: IpAddr = "10.0.0.2".parse().unwrap();
     let counters = Arc::new(BfdCouplingCounters::default());
     let (mut mgr, _) = coupled_mgr(peer, true, fake_bfd_peer_handle(counters.clone()));
@@ -1162,21 +1171,28 @@ async fn bfd_reload_strict_relaxation_preserves_failure_pending_during_commit() 
     let (reload_tx, mut reload_rx) = mpsc::channel::<crate::bfd_runtime::BfdReloadCommand>(1);
     mgr = mgr.with_bfd_reload(reload_tx);
     let actor = tokio::spawn(async move {
-        // The genuine Down has not reached the manager's normal receive loop yet.
+        // The normal receive loop never saw this edge; the commit reply carries it.
+        let ack = crate::bfd_runtime::BfdStateChange {
+            previous: Some(previous),
+            ..down(peer)
+        };
         reload_rx
             .recv()
             .await
             .unwrap()
             .reply
-            .send(vec![down(peer)])
+            .send(vec![ack])
             .unwrap();
     });
     let coupling = mgr.bfd_coupling.as_mut().unwrap();
     coupling.pending = Some(HashMap::from([(peer, bfd_params(peer, false))]));
     coupling.reloading = true;
     mgr.commit_bfd_reload(None).await.unwrap();
-    assert!(mgr.bfd_withholding(&peer));
-    assert_eq!(counters.start.load(Ordering::SeqCst), 0);
+    assert_eq!(mgr.bfd_withholding(&peer), withheld);
+    if !withheld {
+        wait_counter(&counters.start, 1).await;
+    }
+    assert_eq!(counters.start.load(Ordering::SeqCst), u32::from(!withheld));
     actor.await.unwrap();
 }
 
