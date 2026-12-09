@@ -1653,21 +1653,27 @@ async fn a_closed_drain_keeps_counting_a_window_not_yet_due() {
     assert_eq!(session_end(session, &mut metered.rib_rx), "PeerDown");
 }
 
-/// The session negotiates Enhanced Route Refresh and has the peer's
-/// IPv4 unicast End-of-RIB, so a `BoRR` from it is accepted.
+/// The session negotiates Enhanced Route Refresh for IPv4 and IPv6 unicast
+/// and has the peer's End-of-RIB for both, so a `BoRR` from it is accepted.
 fn accept_enhanced_refresh(session: &mut PeerSession) {
     let mut negotiated = (*session.negotiated.clone().unwrap()).clone();
     negotiated.peer_route_refresh = true;
     negotiated.peer_enhanced_route_refresh = true;
+    for afi in [Afi::Ipv4, Afi::Ipv6] {
+        if !negotiated
+            .negotiated_families
+            .contains(&(afi, Safi::Unicast))
+        {
+            negotiated.negotiated_families.push((afi, Safi::Unicast));
+        }
+        session.received_eor_families.insert((afi, Safi::Unicast));
+    }
     session.negotiated = Some(Arc::new(negotiated));
-    session
-        .received_eor_families
-        .insert((Afi::Ipv4, Safi::Unicast));
 }
 
-fn borr_pdu() -> Vec<u8> {
+fn refresh_pdu(afi: Afi, subtype: RouteRefreshSubtype) -> Vec<u8> {
     rustbgpd_wire::encode_message(&Message::RouteRefresh(
-        RouteRefreshMessage::new_with_subtype(Afi::Ipv4, Safi::Unicast, RouteRefreshSubtype::BoRR),
+        RouteRefreshMessage::new_with_subtype(afi, Safi::Unicast, subtype),
     ))
     .unwrap()
     .to_vec()
@@ -1684,7 +1690,12 @@ async fn fleet_hold_with_a_held_replacement_borr() -> (
     let (mut metered, fleet, others, _stale) = fleet_hold_with_a_refresh_window(None).await;
     super::run_loop::negotiate_graceful_restart(&mut metered.session, false);
     accept_enhanced_refresh(&mut metered.session);
-    peer_sends(&mut metered.server, &mut metered.session, &borr_pdu()).await;
+    peer_sends(
+        &mut metered.server,
+        &mut metered.session,
+        &refresh_pdu(Afi::Ipv4, RouteRefreshSubtype::BoRR),
+    )
+    .await;
     assert!(hold_expiry(&mut metered.session).await);
     assert!(
         metered
@@ -1735,4 +1746,99 @@ async fn held_borr_is_not_timed_out_by_a_closed_drain() {
         session_end(&metered.session, &mut metered.rib_rx),
         "PeerGracefulRestart"
     );
+}
+
+/// A closed drain of a session without an open refresh window never walks
+/// the held messages: under RIB overload that walk would run once per
+/// drained frame.
+/// Red proof: without the early return each drained frame walks them.
+#[tokio::test]
+async fn a_closed_drain_without_a_refresh_window_does_not_walk_held_messages() {
+    let Metered {
+        mut session,
+        rib_rx: _rib_rx,
+        mut server,
+        commands: _commands,
+        ..
+    } = metered_session().await;
+    let fleet = rustbgpd_rib::ingest_budget::FleetIngest::with_rows(BLOCK);
+    let _others = fleet.acquire(u32::try_from(BLOCK).unwrap()).await.unwrap();
+    session.set_fleet_ingest(fleet);
+    buffer_and_process(&mut session, &[burst_pdu(10)]).await;
+    assert!(session.held_for_fleet_only());
+    session.gate_hold_admissions = MAX_GATE_HOLD_ADMISSIONS;
+    let frames = [keepalive_pdu(), keepalive_pdu(), keepalive_pdu()].concat();
+    peer_sends(&mut server, &mut session, &frames).await;
+    assert!(hold_expiry(&mut session).await, "the wait earns a deferral");
+    peer_closes(&mut server, &mut session).await;
+    let walks = &super::super::refresh_accounting::HELD_REFRESH_END_WALKS;
+    walks.with(|walks| walks.set(0));
+    assert!(!hold_expiry(&mut session).await);
+    assert_eq!(walks.with(std::cell::Cell::get), 0);
+}
+
+/// A peer `EoRR` held for the RIB ends its window before a closed drain
+/// counts the UPDATEs behind it: with the limit one above the swept count
+/// they fit, and the close stays a TCP failure.
+/// Red proof: ending only timed-out windows counts them against the stale
+/// prefix and trips max-prefix.
+#[tokio::test]
+async fn a_closed_drain_counts_after_a_held_eorr_sweeps_its_window() {
+    let limit = u32::try_from(BLOCK).unwrap() + 2;
+    let (mut metered, _fleet, _others, _stale) =
+        fleet_hold_with_a_refresh_window(Some(limit)).await;
+    super::run_loop::negotiate_graceful_restart(&mut metered.session, false);
+    accept_enhanced_refresh(&mut metered.session);
+    let session = &mut metered.session;
+    let eorr = refresh_pdu(Afi::Ipv4, RouteRefreshSubtype::EoRR);
+    peer_sends(&mut metered.server, session, &eorr).await;
+    assert!(hold_expiry(session).await);
+    assert!(
+        session
+            .rib_backlog
+            .iter()
+            .any(|(update, _)| matches!(update, RibUpdate::EndRouteRefresh { .. })),
+        "the EoRR is held"
+    );
+    assert!(
+        session.refresh_accounting_has_window((Afi::Ipv4, Safi::Unicast)),
+        "its sweep waits for the RIB"
+    );
+    // The next frames wait for the close instead of passing the hold.
+    session.gate_hold_admissions = MAX_GATE_HOLD_ADMISSIONS;
+    peer_sends(&mut metered.server, session, &block_pdu(30, 2, 24)).await;
+    assert!(hold_expiry(session).await, "the wait earns a deferral");
+    peer_closes(&mut metered.server, session).await;
+    assert!(!hold_expiry(session).await);
+    assert_eq!(max_prefix_trips(session), 0.0);
+    assert_eq!(notifications_sent(session, "6"), 0.0);
+    assert_eq!(
+        session_end(session, &mut metered.rib_rx),
+        "PeerGracefulRestart"
+    );
+}
+
+/// A held `BoRR` holds back only its own family's timeout: with an IPv6
+/// `BoRR` held, the due IPv4 window still queues its timeout.
+/// Red proof: a family-blind held-`BoRR` check queues none.
+#[tokio::test]
+async fn a_held_borr_of_another_family_does_not_hold_back_a_due_timeout() {
+    let (mut metered, _fleet, _others, _stale) = fleet_hold_with_a_refresh_window(None).await;
+    super::run_loop::negotiate_graceful_restart(&mut metered.session, false);
+    accept_enhanced_refresh(&mut metered.session);
+    let session = &mut metered.session;
+    let borr = refresh_pdu(Afi::Ipv6, RouteRefreshSubtype::BoRR);
+    peer_sends(&mut metered.server, session, &borr).await;
+    assert!(hold_expiry(session).await);
+    assert!(
+        session.rib_backlog.iter().any(|(update, _)| matches!(
+            update,
+            RibUpdate::BeginRouteRefresh { afi: Afi::Ipv6, .. }
+        )),
+        "the IPv6 BoRR is held"
+    );
+    session.elapse_refresh_windows_for_test();
+    peer_sends(&mut metered.server, session, &keepalive_pdu()).await;
+    assert!(hold_expiry(session).await);
+    assert_eq!(held_refresh_timeouts(session), 1, "IPv4 still times out");
 }

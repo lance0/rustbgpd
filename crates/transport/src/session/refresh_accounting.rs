@@ -14,6 +14,13 @@ use super::import_decision_cache::ImportDecisionKey;
 
 type Family = (Afi, Safi);
 
+#[cfg(test)]
+thread_local! {
+    /// Walks of the held messages by a closed drain, so a test can pin that
+    /// a session without an open window never walks them.
+    pub(super) static HELD_REFRESH_END_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Transport-owned RFC 7313 windows. These exist only while an inbound
 /// enhanced refresh is active; the ordinary no-refresh UPDATE path pays one
 /// `is_empty` branch and retains no per-route generation state.
@@ -309,21 +316,32 @@ impl PeerSession {
     /// frames would otherwise be counted against identities it sweeps, and a
     /// false breach would turn a TCP failure into a latched shutdown. The RIB
     /// still gets each end in stream order.
+    ///
+    /// Only a session with an open window walks the held messages, once per
+    /// frame plus once per end applied, and the walk stops when no window is
+    /// left: a drain is one read buffer, once per connection.
     pub(super) fn settle_refresh_windows_for_closed_drain(&mut self) -> Result<(), ()> {
         loop {
-            self.expire_refresh_accounting_windows()?;
-            let mut ended = Vec::new();
-            for (_, then) in &mut self.rib_backlog {
-                if let super::inbound::OnRibAdmission::EndRefreshAccounting(afi, safi) = *then {
-                    *then = super::inbound::OnRibAdmission::Nothing;
-                    ended.push((afi, safi));
-                }
-            }
-            if ended.is_empty() {
+            if self.refresh_accounting.windows.is_empty() {
                 return Ok(());
             }
-            for (afi, safi) in ended {
-                self.end_refresh_accounting(afi, safi);
+            self.expire_refresh_accounting_windows()?;
+            #[cfg(test)]
+            HELD_REFRESH_END_WALKS.with(|walks| walks.set(walks.get() + 1));
+            let mut ended = false;
+            for index in 0..self.rib_backlog.len() {
+                if self.refresh_accounting.windows.is_empty() {
+                    break;
+                }
+                let then = &mut self.rib_backlog[index].1;
+                if let super::inbound::OnRibAdmission::EndRefreshAccounting(afi, safi) = *then {
+                    *then = super::inbound::OnRibAdmission::Nothing;
+                    self.end_refresh_accounting(afi, safi);
+                    ended = true;
+                }
+            }
+            if !ended {
+                return Ok(());
             }
         }
     }
