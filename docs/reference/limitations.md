@@ -235,7 +235,10 @@ full gate ladder.
   unicast over RFC 8950, and Linux interface-only neighbors discovered through
   Router Advertisements or inbound BGP connections. See
   [interface-only neighbors](configuration.md#interface-only-neighbors)
-  for discovery prerequisites and shared-address restrictions.
+  for discovery prerequisites and shared-address restrictions. The 32-byte
+  `[::, link-local]` next hop that BIRD sends by default on these sessions
+  is accepted without capability 77; see
+  [RFC 4760 notes](rfc-notes.md#rfc-4760--multiprotocol-extensions-for-bgp-4).
 - Link-Local Next Hop capability 77 (`draft-ietf-idr-linklocal-capability-06`)
   is experimental and off by default. It is enabled per neighbor or peer group
   with `link_local_next_hop`; there is no global default. Only explicitly

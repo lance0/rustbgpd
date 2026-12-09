@@ -961,10 +961,16 @@ negotiate the extension; duplicate valid copies are idempotent.
   77 the existing scoped IPv4 32-byte legacy encoding remains; IPv6 retains
   its global-next-hop requirement. Global-only and global-plus-link-local
   next hops remain supported. VPN and labeled families are unchanged.
-- On negotiated sessions, a 32-byte link-local-plus-link-local or
-  unspecified-plus-link-local pair selects the second address, before import
-  policy, and carries the receiving interface scope into the RIB. Invalid
-  next hops use the existing RFC 7606 error handling.
+- On negotiated sessions, a 32-byte link-local-plus-link-local pair selects
+  the second address, before import policy, and carries the receiving
+  interface scope into the RIB. The 32-byte unspecified-plus-link-local pair
+  is accepted on every interface-bound session, with or without the
+  capability (see RFC 2545 §3 under RFC 4760 below). Invalid next hops use
+  the existing RFC 7606 error handling.
+- What the capability still adds: receiving a 16-byte link-local-only next
+  hop, and sending one for IPv6 unicast and IPv4 unicast over Extended Next
+  Hop. Without it, IPv6 unicast toward an interface-bound peer needs a global
+  `local_ipv6_nexthop`.
 - An unchanged link-local primary next hop can be reflected only to a peer
   with the same interface scope. Otherwise export preparation rejects it,
   unless policy or normal eBGP behavior selects a known local next hop.
@@ -1056,9 +1062,20 @@ AFI (2 bytes) | SAFI (1) | NH-Len (1) | Next Hop (variable) | Reserved (1) | NLR
   link-local next-hop as a scoped next-hop for unnumbered IPv4-over-IPv6 and
   Linux FIB `dev`. On a session that negotiated Link-Local Next Hop
   capability 77, a 16-byte link-local-only next hop and a 32-byte
-  link-local-plus-link-local or unspecified-plus-link-local pair are also
-  accepted; see
+  link-local-plus-link-local pair are also accepted; see
   [Link-Local Next Hop capability](#link-local-next-hop-capability--draft-ietf-idr-linklocal-capability-06).
+- RFC 2545 §3 expects a global address in the first 16 bytes. A session over
+  link-local addresses may have none: BIRD's default (`link local next hop
+  format native`) sends a 32-byte `[::, fe80::x]` next hop, and FRR accepts
+  that form. On an interface-bound IPv6 link-local session rustbgpd accepts
+  an unspecified first half followed by a link-local second half for IPv6
+  unicast and for IPv4 unicast over Extended Next Hop, whether or not
+  capability 77 was negotiated, and imports the route with the link-local
+  next hop on the session's interface; `::` is never stored or exported. A
+  bare 16-byte `::`, `::` followed by a non-link-local address, the same form
+  on a global session, and other SAFIs stay invalid next hops
+  (treat-as-withdraw); a next-hop length other than 16 or 32 still fails
+  decoding.
 - RFC 2545 §3 includes the link-local only when the speaker shares a subnet
   with both the next hop and the receiving peer. When the next hop is
   forwarded unchanged (iBGP, route-server client, and IPv4 unicast over

@@ -36,7 +36,7 @@ use rustbgpd_wire::{
 };
 use tracing::{info, warn};
 
-use super::PeerSession;
+use super::{PeerSession, is_ipv6_link_local};
 use crate::{ImportRevalidation, ValidationDelta};
 
 /// Retained validation rejects per session before the store gives up and the
@@ -57,7 +57,8 @@ pub(super) type RetainedKey = (Prefix, u32);
 pub(super) enum RetainedReach {
     /// IPv4 body NLRI; `NEXT_HOP` is in the retained attributes.
     Body,
-    /// Unicast `MP_REACH_NLRI` with its (normalized) next hops.
+    /// Unicast `MP_REACH_NLRI` with its normalized next hops; replay
+    /// re-expands a link-local alone to `[::, LL]`.
     Mp {
         afi: Afi,
         next_hop: IpAddr,
@@ -490,6 +491,17 @@ impl PeerSession {
                     next_hop,
                     link_local_next_hop,
                 } => {
+                    // Retention holds the imported next hop, so a link-local
+                    // alone was normalized from `[::, LL]`, or arrived bare
+                    // with capability 77. Replay the 32-octet form, which a
+                    // scoped session validates with or without the
+                    // capability and normalizes back to the same route.
+                    let (next_hop, link_local_next_hop) = match (next_hop, link_local_next_hop) {
+                        (IpAddr::V6(link_local), None) if is_ipv6_link_local(&link_local) => {
+                            (IpAddr::V6(Ipv6Addr::UNSPECIFIED), Some(link_local))
+                        }
+                        unchanged => unchanged,
+                    };
                     attributes.push(PathAttribute::MpReachNlri(Box::new(MpReachNlri {
                         afi,
                         safi: Safi::Unicast,

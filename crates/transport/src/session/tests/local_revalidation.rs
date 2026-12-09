@@ -956,3 +956,83 @@ async fn replay_normalizes_discarded_attributes_without_recounting_them() {
         "the replay does not count the received discards again"
     );
 }
+
+/// A scoped session without capability 77 accepts BIRD's 32-octet
+/// `[::, fe80::x]` next hop and stores the link-local alone. A local replay
+/// must validate and normalize that input as the first receipt did, not
+/// withdraw it as a bare link-local next hop.
+#[tokio::test]
+async fn replay_keeps_unspecified_global_link_local_route_without_capability_77() {
+    let link_local: Ipv6Addr = "fe80::2".parse().unwrap();
+    // With capability 77 a bare 16-octet link-local is stored the same way.
+    let bird: &[Ipv6Addr] = &[Ipv6Addr::UNSPECIFIED, link_local];
+    for (afi, capability_77, next_hop) in [
+        (Afi::Ipv4, false, bird),
+        (Afi::Ipv6, false, bird),
+        (Afi::Ipv6, true, &[link_local][..]),
+    ] {
+        let route_prefix = unicast_prefix(afi);
+        let (address, length) = match route_prefix {
+            Prefix::V4(p) => (IpAddr::V4(p.addr), p.len),
+            Prefix::V6(p) => (IpAddr::V6(p.addr), p.len),
+        };
+        let vrp = |origin_asn| VrpEntry {
+            prefix: address,
+            prefix_len: length,
+            max_len: length,
+            origin_asn,
+        };
+        let mut f = fixture(vrps(vec![vrp(65099)]), deny_invalid(true)).await;
+        configure_scoped_link_local_peer(&mut f.session);
+        let mut neg = negotiated_session(65002, true);
+        neg.negotiated_families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+        neg.link_local_next_hop = capability_77;
+        install_test_negotiated_session(&mut f.session, neg);
+        f.session
+            .process_update(raw_unicast_mp_reach_update(afi, next_hop, 0))
+            .await;
+        assert_eq!(f.rib_routes(), (vec![], vec![]), "{afi:?}: RPKI invalid");
+        assert_eq!(
+            f.session
+                .validation_retention
+                .as_ref()
+                .unwrap()
+                .retained(&(route_prefix, 0)),
+            Some(false)
+        );
+
+        f.validation
+            .send_replace(vrps(vec![vrp(65099), vrp(65002)]));
+        assert!(matches!(
+            f.session
+                .revalidate_import(&ValidationDelta::Rpki(Some(Arc::from(vec![vrp(65002)])))),
+            ImportRevalidation::Local { .. }
+        ));
+        while f.session.revalidation_pending() {
+            f.session.advance_revalidation().await;
+        }
+        let mut announced = Vec::new();
+        while let Ok(update) = f.rib_rx.try_recv() {
+            if let RibUpdate::RoutesReceived {
+                announced: routes,
+                withdrawn,
+                ..
+            } = update
+            {
+                assert!(withdrawn.is_empty(), "{afi:?}: replay withdrew the route");
+                announced.extend(routes.iter().cloned());
+            }
+        }
+        assert_eq!(
+            announced.len(),
+            1,
+            "{afi:?} capability_77={capability_77}: replay admits the route"
+        );
+        assert_eq!(announced[0].prefix, route_prefix);
+        assert_eq!(announced[0].next_hop, IpAddr::V6(link_local));
+        assert_eq!(announced[0].link_local_next_hop, None);
+        assert_eq!(announced[0].next_hop_scope.as_ref().unwrap().ifindex, 7);
+        assert_single_malformed_disposition(&f.session, "none");
+        f.assert_wire_silent().await;
+    }
+}
