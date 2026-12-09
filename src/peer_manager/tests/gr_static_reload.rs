@@ -22,7 +22,7 @@ use rustbgpd_wire::{Ipv4Prefix, Ipv4UnicastMode, Prefix, UpdateMessage};
 const SOURCE: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 7));
 const SOURCE_ASN: u32 = 65002;
 /// The RIB peer that receives the source's selected row. A distinct remote
-/// ASN keeps the observer out of the source's own AS_PATH.
+/// ASN keeps the observer out of the source's own `AS_PATH`.
 const OBSERVER: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 8));
 const OBSERVER_ASN: u32 = 65003;
 
@@ -273,9 +273,9 @@ async fn await_retention(
 ) -> PeerRetention {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let state = peer_retention(rib_tx, peer).await;
-            if state.stale_routes == stale {
-                return state;
+            let retention = peer_retention(rib_tx, peer).await;
+            if retention.stale_routes == stale {
+                return retention;
             }
             tokio::task::yield_now().await;
         }
@@ -329,7 +329,7 @@ struct Observer {
 }
 
 impl Observer {
-    fn apply(&mut self, update: OutboundRouteUpdate) {
+    fn apply(&mut self, update: &OutboundRouteUpdate) {
         for &(prefix, _) in update.withdraw.iter().chain(update.shared_withdraw.iter()) {
             self.routes.remove(&prefix);
             self.withdrawn.insert(prefix);
@@ -341,7 +341,7 @@ impl Observer {
 
     fn drain(&mut self) {
         while let Ok(update) = self.updates.try_recv() {
-            self.apply(update);
+            self.apply(&update);
         }
     }
 
@@ -353,7 +353,7 @@ impl Observer {
                     .recv()
                     .await
                     .expect("the RIB keeps the observer registered");
-                self.apply(update);
+                self.apply(&update);
                 if self.routes.contains(&prefix) {
                     return;
                 }
@@ -371,7 +371,7 @@ impl Observer {
                     .recv()
                     .await
                     .expect("the RIB keeps the observer registered");
-                self.apply(update);
+                self.apply(&update);
                 if self.withdrawn.contains(&prefix) {
                     return;
                 }
