@@ -298,6 +298,29 @@ impl PeerSession {
         }
     }
 
+    /// [`Self::expire_refresh_accounting_windows`] for a connection the peer
+    /// has closed: a timeout queued behind held messages is applied to the
+    /// max-prefix counts at once, not when the RIB admits it. Nothing more is
+    /// read, so the drained frames would otherwise be counted against
+    /// identities the correction sweeps, and a false breach would turn a
+    /// TCP failure into a latched shutdown. The RIB still gets the timeout
+    /// in stream order; its admission then finds the window already closed.
+    pub(super) fn expire_refresh_accounting_windows_now(&mut self) -> Result<(), ()> {
+        loop {
+            self.expire_refresh_accounting_windows()?;
+            let Some((afi, safi)) = self
+                .refresh_accounting
+                .windows
+                .iter()
+                .find(|(_, window)| window.timeout_held)
+                .map(|(&family, _)| family)
+            else {
+                return Ok(());
+            };
+            self.end_refresh_accounting(afi, safi);
+        }
+    }
+
     /// A timed-out window's correction is queued and not yet admitted: an
     /// UPDATE decoded now would be counted against identities the correction
     /// is about to sweep.

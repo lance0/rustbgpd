@@ -1541,3 +1541,69 @@ async fn an_update_behind_a_queued_refresh_correction_is_counted_after_it() {
         "within the limit"
     );
 }
+
+/// The peer sends two new prefixes behind a timed-out refresh window held
+/// for the fleet bound, then closes; hold expiries run until the session
+/// ends.
+async fn closed_after_an_update_behind_a_timed_out_refresh_window(max_prefixes: u32) -> Metered {
+    let (mut metered, _fleet, _others, _stale) =
+        fleet_hold_with_an_expired_refresh_window(Some(max_prefixes)).await;
+    super::run_loop::negotiate_graceful_restart(&mut metered.session, false);
+    let pdu = block_pdu(30, 2, 24);
+    peer_sends(&mut metered.server, &mut metered.session, &pdu).await;
+    metered.server.shutdown().await.unwrap();
+    for _ in 0..3 {
+        if !hold_expiry(&mut metered.session).await {
+            return metered;
+        }
+    }
+    panic!("the closed connection was never found");
+}
+
+fn max_prefix_trips(session: &PeerSession) -> f64 {
+    counter(
+        &session.metrics,
+        "bgp_max_prefix_exceeded_total",
+        &[("peer", &session.peer_label)],
+    )
+}
+
+/// A closed connection drains its buffered UPDATEs behind held messages.
+/// The timed-out refresh window's correction is applied before they are
+/// counted, as in stream order: with the limit one above the corrected
+/// count the close stays a TCP failure, so a restarting peer's routes are
+/// retained.
+/// Red proof: counting the drained UPDATE against the stale prefix exceeds
+/// the limit, latches max-prefix and sends a Cease to a peer that never
+/// crossed it.
+#[tokio::test]
+async fn a_closed_drain_counts_after_a_timed_out_refresh_window_is_corrected() {
+    let limit = u32::try_from(BLOCK).unwrap() + 2;
+    let mut metered = Box::pin(closed_after_an_update_behind_a_timed_out_refresh_window(
+        limit,
+    ))
+    .await;
+    let session = &metered.session;
+    assert_eq!(max_prefix_trips(session), 0.0);
+    assert_eq!(notifications_sent(session, "6"), 0.0);
+    assert!(!session.stop_requested, "no max-prefix latch");
+    assert_eq!(
+        session_end(session, &mut metered.rib_rx),
+        "PeerGracefulRestart"
+    );
+}
+
+/// The same drain still trips a peer that is over the limit once the window
+/// is corrected.
+#[tokio::test]
+async fn a_closed_drain_over_the_corrected_limit_still_trips_max_prefix() {
+    let limit = u32::try_from(BLOCK).unwrap() + 1;
+    let mut metered = Box::pin(closed_after_an_update_behind_a_timed_out_refresh_window(
+        limit,
+    ))
+    .await;
+    let session = &metered.session;
+    assert_eq!(max_prefix_trips(session), 1.0);
+    assert!(session.stop_requested, "max-prefix latches");
+    assert_eq!(session_end(session, &mut metered.rib_rx), "PeerDown");
+}
