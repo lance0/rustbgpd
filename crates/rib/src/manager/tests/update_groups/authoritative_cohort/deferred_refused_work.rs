@@ -93,7 +93,14 @@ fn all_diverted(members: usize) -> (usize, Vec<PeerId>, [f64; 4]) {
     for (&peer, cause) in peers.iter().zip(causes.into_iter().cycle()) {
         refuse_proof(&mut manager, peer, cause);
     }
-    run(&mut manager, &peers, &community_chain(0xFDE8_0102))
+    let (rows, deferred, counts) = run(&mut manager, &peers, &community_chain(0xFDE8_0102));
+    for peer in &deferred {
+        assert!(
+            !manager.dirty_peers.contains(peer),
+            "handback dirtied {peer} before its paced command (K={members})"
+        );
+    }
+    (rows, deferred, counts)
 }
 
 /// The batch still classifies K members, but none does a table walk in that turn.
@@ -109,6 +116,45 @@ fn held_refused_cohort_batch_row_work_is_flat_in_members() {
     assert_eq!((small_deferred.len(), large_deferred.len()), (8, 32));
     assert_eq!(small_causes, [3.0, 3.0, 2.0, 0.0]);
     assert_eq!(large_causes, [11.0, 11.0, 10.0, 0.0]);
+}
+
+#[test]
+fn restore_hands_back_a_held_refused_member_without_a_shared_send() {
+    use crate::update::PeerExportPolicyRestoreReceipt::Deferred;
+
+    let old = community_chain(0xFDE8_0101);
+    let new = community_chain(0xFDE8_0102);
+    let (mut manager, peers, mut writers) = direct_clean_transition_fixture(&old, 2, 4, None, None);
+    let peer = peers[0]; // The other member keeps OLD occupied for Restore.
+    assert_eq!(
+        manager
+            .apply_export_policy_replacements_deferring_residual(batch_replacements(&[peer], &new))
+            .unwrap(),
+        [] as [PeerId; 0]
+    );
+    let mut wire = HashSet::new();
+    while let Ok(update) = writers[0].try_recv().map(delivered) {
+        for (i, row) in update.announce.iter().enumerate() {
+            if update.announces(i) {
+                wire.insert((row.prefix, row.path_id));
+            }
+        }
+    }
+    assert_eq!(wire.len(), 4, "NEW was advertised before the hold");
+    let (mut manager, _hold) = arm(manager);
+    refuse_proof(&mut manager, peer, RecoveryFallbackCause::PeerLimit);
+    let receipts = manager
+        .restore_export_policy_replacements_deferring_residual(batch_replacements(&[peer], &old))
+        .unwrap();
+    assert_eq!(receipts, [Deferred { peer }]);
+    assert!(
+        matches!(writers[0].try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+        "Restore sent to the refused writer before handback"
+    );
+    if let Some(counts) = manager.initial_group_admitted_counts(peer) {
+        // One path per IPv4 /24, no host keys or other families.
+        assert_eq!(counts, [wire.len(), 0, 0, 0, wire.len(), 0, 0, 0]);
+    }
 }
 
 /// Absence without a refusal is not an admission failure.
