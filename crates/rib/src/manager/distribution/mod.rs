@@ -6791,6 +6791,7 @@ impl RibManager {
         // A held initial join's group may contain rows this receiver has
         // never seen. Plan its actual counts from final batch identities,
         // without walking either the group or the retained proof universe.
+        let mut proofless_receipt_unknown = false;
         let mut initial_admitted_counts = if held_admission_partial {
             // One receipt from the final accepted identities. The writer,
             // ledger, provenance and private bodies have not committed yet,
@@ -6843,6 +6844,25 @@ impl RibManager {
                     &announce,
                     announce_source_exclusion,
                 )
+            } else if self.initial_group_admitted(peer).is_none()
+                && self.admission_proof_refused(peer)
+                && self.selection_deferred_any()
+                && let Some(receipt) = self.initial_group_admitted_counts(peer)
+            {
+                // No proof names this writer's keys, so the planner below
+                // cannot move the receipt. Plan it from per-key evidence, or
+                // retire it: a stale receipt would let the witness misjudge
+                // every later key.
+                let planned = self.proofless_admitted_counts(
+                    peer,
+                    receipt,
+                    &announce,
+                    &withdraw,
+                    announce_source_exclusion,
+                    vpn_announce.is_empty() && vpn_withdraw.is_empty(),
+                );
+                proofless_receipt_unknown = planned.is_none();
+                planned
             } else {
                 self.planned_initial_group_admitted_counts(
                     peer,
@@ -7331,14 +7351,16 @@ impl RibManager {
         }
         if let Some(counts) = initial_admitted_counts {
             self.set_initial_group_admitted_counts(peer, counts);
-        } else if (!announce.is_empty() || !vpn_announce.is_empty())
-            && self.grouped_member_of(peer).is_some()
-            && self.fresh_empty_initial_group_admitted(peer)
+        } else if proofless_receipt_unknown
+            || ((!announce.is_empty() || !vpn_announce.is_empty())
+                && self.grouped_member_of(peer).is_some()
+                && self.fresh_empty_initial_group_admitted(peer))
         {
             // A successful first send of rows this exact-zero receipt cannot
             // count (another family, an Add-Path identity or another
-            // unplannable shape) would leave a false baseline. Withdrawals and
-            // markers add no admitted rows, so they keep an exact zero.
+            // unplannable shape) would leave a false baseline, as would a
+            // proofless change the per-key evidence cannot plan. Withdrawals
+            // and markers add no admitted rows, so they keep an exact zero.
             self.invalidate_initial_group_admitted_counts(peer);
         }
         if held_admission_partial {
@@ -11589,6 +11611,76 @@ impl RibManager {
             })
             .collect();
         self.removed_rtbh_withdrawal_counts(peer, &proven)
+    }
+
+    /// The receipt after an ordinary send, during selection deferral, to a
+    /// writer whose proof was refused, from the per-key evidence the
+    /// proofless admission ladder uses: a withdrawn key needs this writer's
+    /// local provenance, and an announced key the witness's verdict (present
+    /// is count-neutral, absent is one new single-path key; the witness is
+    /// unknown outside a held resync). `None` when any change is unprovable,
+    /// including VPN rows, Add-Path identities and a key both withdrawn and
+    /// announced. An unchanged envelope, or withdrawals from an exact zero,
+    /// keep the receipt.
+    fn proofless_admitted_counts(
+        &self,
+        peer: PeerId,
+        receipt: [usize; 8],
+        announce: &[crate::route::Route],
+        withdraw: &[(Prefix, u32)],
+        source_exclusion: Option<PeerId>,
+        vpn_unchanged: bool,
+    ) -> Option<[usize; 8]> {
+        let announced: Vec<_> = announce
+            .iter()
+            .filter(|route| source_exclusion != Some(route.peer))
+            .map(|route| (route.prefix, route.path_id))
+            .collect();
+        if announced.is_empty() && (withdraw.is_empty() || receipt == [0; 8]) {
+            // Nothing admitted moves: an exact zero holds no row to remove.
+            return vpn_unchanged.then_some(receipt);
+        }
+        if !vpn_unchanged {
+            return None;
+        }
+        let withdrawn: FastSet<_> = withdraw.iter().copied().collect();
+        if announced.iter().any(|key| withdrawn.contains(key)) {
+            return None;
+        }
+        let rib = self.adj_ribs_out.get(&peer);
+        let mut counts = if withdraw.is_empty() {
+            receipt
+        } else {
+            if !withdraw.iter().all(|key| {
+                self.replacement_checkpoint(false);
+                rib.is_some_and(|rib| rib.local_export_source(&key.0, key.1).is_some())
+            }) {
+                return None;
+            }
+            self.held_withdrawal_receipt(peer, withdraw, None).0?
+        };
+        let mut new_keys = FastSet::default();
+        for &(prefix, path_id) in &announced {
+            self.replacement_checkpoint(false);
+            match self.refusal_unicast_key_admitted(peer, prefix, path_id) {
+                Some(true) => {}
+                Some(false) if path_id == 0 => {
+                    if !new_keys.insert(prefix) {
+                        continue;
+                    }
+                    let slot = usize::from(matches!(prefix, Prefix::V6(_)));
+                    counts[slot] = counts[slot].checked_add(1)?;
+                    if counts[4 + slot] != usize::MAX {
+                        counts[4 + slot] = counts[4 + slot].checked_add(1)?;
+                    }
+                    if is_unicast_host(&prefix) && counts[6 + slot] != usize::MAX {
+                        counts[6 + slot] = counts[6 + slot].checked_add(1)?;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(counts)
     }
 
     /// The receipt after a proofless partial admission, computed once from
