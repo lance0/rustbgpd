@@ -283,19 +283,25 @@ these are things to look at, not failures. These conditions are counted today:
    received IPv6 next hop, and neighbors whose export chain denies every
    route (a TOML policy member whose default and every entry are `deny`, as
    for a route collector);
-7. a static neighbor whose effective `gr_eor_grace_time` exceeds the
+7. `ipv4_unicast` configured toward eBGP neighbors on IPv6 transport (other
+   than interface neighbors). A session that does not negotiate Extended Next
+   Hop has no local IPv4 address, so IPv4 routes that need one are withheld
+   (`missing_ipv4_next_hop`). Only the peer's OPEN shows whether it
+   negotiates Extended Next Hop, so the warning is conditional. The same two
+   kinds of neighbor as in condition 6 are exempt;
+8. a static neighbor whose effective `gr_eor_grace_time` exceeds the
    conservative ceiling of 240 seconds: the lower of two common helper
    stale-route defaults (300 s on Junos, 360 s on FRR) less 60 seconds of
    margin. It is a heuristic, because the upstream's actual limit is local
    configuration that the GR capability does not carry;
-8. on Linux, a host IPv6 prerequisite on the `interface` of a neighbor that
+9. on Linux, a host IPv6 prerequisite on the `interface` of a neighbor that
    sets one: `ipv6_disabled`, `link_local_missing`, `link_local_tentative`,
    `link_local_dad_failed`, `ra_default_route` (Router Advertisements can
    install a default route outside BGP), or `ipv6_state_unavailable`.
 
 `<n>` counts one warning per eBGP boundary in condition 1, per certificate in
-condition 4, per file in condition 5 and per interface finding in condition 8;
-conditions 2, 3, 6 and 7 count once each, however many neighbors they name.
+condition 4, per file in condition 5 and per interface finding in condition 9;
+conditions 2, 3, 6, 7 and 8 count once each, however many neighbors they name.
 
 All are legitimate configurations and none is rejected; none should reach
 production unnoticed.
