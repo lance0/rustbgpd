@@ -432,6 +432,9 @@ pub(in crate::manager) struct OutboundCommitBatch<'a> {
     pub(in crate::manager) defer_grouped_refresh_prior: bool,
     /// Explicit family replay re-emits even a wire-equivalent action change.
     pub(in crate::manager) force_unicast_replay: bool,
+    /// This live grouped delta has exact pre-stage admission for unheld
+    /// families. Initial dumps, resyncs and release pages never set it.
+    pub(in crate::manager) clean_sibling_delta: bool,
     /// A refused replay page hands its exact prior to dirty recovery before enqueue.
     pub(in crate::manager) on_proof_refusal: OnReservationRefusal,
     /// Exact precommit and overlays may consult only this release page's identities.
@@ -4998,6 +5001,7 @@ impl RibManager {
         let mut held_admission_covered = false;
         let mut held_admission_new_keys: Option<crate::fast_hash::FastSet<(Prefix, u32)>> = None;
         let mut held_admission_expected: Option<crate::fast_hash::FastSet<(Prefix, u32)>> = None;
+        let mut live_families = [false; 2];
         if self.selection_resync_held(peer)
             && !batch.held_policy_release_page
             && (self.grouped_member_of(peer).is_some()
@@ -5072,6 +5076,10 @@ impl RibManager {
                     }
                 }
             }
+            if !held_proof_reserved && batch.clean_sibling_delta {
+                live_families = [Afi::Ipv4, Afi::Ipv6]
+                    .map(|afi| !self.selection_peer_convergence_held(peer, (afi, Safi::Unicast)));
+            }
             if !held_proof_reserved {
                 self.replacement_checkpoint(true);
                 let mut seen = HashSet::with_capacity(batch.unicast_withdrawals().len());
@@ -5093,6 +5101,14 @@ impl RibManager {
                 // demotion or an export-policy deny) leaves the peer's wire.
                 for &(prefix, path_id) in batch.unicast_withdrawals() {
                     self.replacement_checkpoint(false);
+                    if live_families[usize::from(matches!(prefix, Prefix::V6(_)))] {
+                        if group_prior.contains(&ExactExportKey::Unicast(prefix, path_id))
+                            && seen.insert((prefix, path_id))
+                        {
+                            withdraw.push((prefix, path_id));
+                        }
+                        continue;
+                    }
                     let source = self
                         .adj_ribs_out
                         .get(&peer)
@@ -5187,7 +5203,7 @@ impl RibManager {
                 let mut admitted_new_keys = crate::fast_hash::FastSet::default();
                 let mut admitted_expected = crate::fast_hash::FastSet::default();
                 let mut candidate_refused = false;
-                if held_families[0] || held_families[1] {
+                if held_families[0] || held_families[1] || live_families.contains(&true) {
                     let staged_change = group_stage.is_some_and(|stage| {
                         !stage.deltas.is_empty()
                             || !stage.lane_deltas.is_empty()
@@ -5204,28 +5220,41 @@ impl RibManager {
                             continue;
                         }
                         let slot = usize::from(matches!(route.prefix, Prefix::V6(_)));
-                        if !held_families[slot] {
-                            candidate_refused = true;
-                            continue;
-                        }
-                        #[cfg(test)]
-                        super::slice_timing::record_work("held_admission_witness_key", 1);
-                        match self.refusal_unicast_key_admitted(peer, route.prefix, route.path_id) {
+                        let admitted =
+                            if live_families[slot] {
+                                // group_prior is the admitted pre-stage view, not
+                                // the group's already advanced desired table.
+                                Some(group_prior.contains(&ExactExportKey::Unicast(
+                                    route.prefix,
+                                    route.path_id,
+                                )))
+                            } else if held_families[slot] {
+                                #[cfg(test)]
+                                super::slice_timing::record_work("held_admission_witness_key", 1);
+                                self.refusal_unicast_key_admitted(peer, route.prefix, route.path_id)
+                            } else {
+                                None
+                            };
+                        match admitted {
                             Some(false) => {
-                                if admitted_new_keys.is_empty() {
-                                    admitted_new_keys.reserve(batch.unicast.announce.len());
+                                if self.initial_group_admitted_counts(peer).is_some() {
+                                    if admitted_new_keys.is_empty() {
+                                        admitted_new_keys.reserve(batch.unicast.announce.len());
+                                    }
+                                    admitted_new_keys.insert((route.prefix, route.path_id));
                                 }
-                                admitted_new_keys.insert((route.prefix, route.path_id));
                             }
                             Some(true) => {
-                                if !self.refusal_present_update_needed(
-                                    peer,
-                                    route,
-                                    action.as_ref(),
-                                    &batch.local_sources,
-                                    batch.force_unicast_replay,
-                                    staged_change,
-                                ) {
+                                if !live_families[slot]
+                                    && !self.refusal_present_update_needed(
+                                        peer,
+                                        route,
+                                        action.as_ref(),
+                                        &batch.local_sources,
+                                        batch.force_unicast_replay,
+                                        staged_change,
+                                    )
+                                {
                                     // The exact body and action already on this
                                     // writer's wire, and no missed change for
                                     // its key: no re-announcement.
@@ -5296,7 +5325,11 @@ impl RibManager {
                 let fully_covered = !candidate_refused
                     && !other_duty
                     && !unproven_withdrawal
-                    && self.initial_group_admitted_counts(peer).is_some();
+                    && (self.initial_group_admitted_counts(peer).is_some()
+                        || (batch.clean_sibling_delta
+                            && admitted_expected.iter().all(|(prefix, _)| {
+                                live_families[usize::from(matches!(prefix, Prefix::V6(_)))]
+                            })));
                 if admitted_announce.is_empty() && withdraw.is_empty() {
                     super::retire_vec(&mut withdraw, &mut || self.replacement_checkpoint(false));
                     batch.retire_with(
@@ -5435,6 +5468,7 @@ impl RibManager {
             unicast_otc_prechecked,
             defer_grouped_refresh_prior,
             force_unicast_replay: _,
+            clean_sibling_delta: _,
             on_proof_refusal,
             held_policy_release_page,
             staged_departure_group,
@@ -5972,6 +6006,7 @@ impl RibManager {
                             .inspect(|_| self.replacement_checkpoint(false))
                             .filter(|key| {
                                 matches!(key, ExactExportKey::Unicast(..) | ExactExportKey::Vpn(_))
+                                    && !matches!(key, ExactExportKey::Unicast(prefix, _) if live_families[usize::from(matches!(prefix, Prefix::V6(_)))])
                             })
                             .cloned(),
                     );
@@ -6684,6 +6719,15 @@ impl RibManager {
         // grouped admitted set, or the wire. Withdrawals are untouched.
         // Shared tombstones and regroup duties are candidate keys, not proof
         // of delivery. Deduplicate and intersect them with the admitted view.
+        if live_families.contains(&true) {
+            // A late export rejection can synthesize a withdrawal too. For
+            // these families the live stage, not fallback, names actual OLD.
+            withdraw.to_mut().retain(|&(prefix, path_id)| {
+                self.replacement_checkpoint(false);
+                !live_families[usize::from(matches!(prefix, Prefix::V6(_)))]
+                    || group_prior.contains(&ExactExportKey::Unicast(prefix, path_id))
+            });
+        }
         if grouped_unicast_count.is_some()
             && !plain_withdraws_prechecked
             && !self.pending_group_admitted.contains_key(&peer)
@@ -6740,6 +6784,7 @@ impl RibManager {
                     &announce,
                     announce_source_exclusion,
                     held_admission_new_keys.as_ref(),
+                    live_families,
                 )
             });
         let capacity_filtered = self.enforce_outbound_prefix_limits(
@@ -6802,7 +6847,10 @@ impl RibManager {
                 .map(|route| (route.prefix, route.path_id))
                 .collect();
             if let Some(expected) = held_admission_expected.as_ref()
-                && expected.iter().any(|key| !final_keys.contains(key))
+                && expected.iter().any(|key| {
+                    !live_families[usize::from(matches!(key.0, Prefix::V6(_)))]
+                        && !final_keys.contains(key)
+                })
             {
                 // A proven row was filtered after admission; its duty is
                 // not settled by this commit.
@@ -6813,6 +6861,7 @@ impl RibManager {
                 &final_keys,
                 &withdraw,
                 held_admission_new_keys.as_ref(),
+                live_families,
             )
         } else {
             // Rows the member holds none of are counted without a lookup,
@@ -11597,6 +11646,7 @@ impl RibManager {
         peer: PeerId,
         withdraw: &[(Prefix, u32)],
         excluded: Option<&FastSet<(Prefix, u32)>>,
+        live_families: [bool; 2],
     ) -> (Option<[usize; 8]>, Vec<Prefix>) {
         let rib = self.adj_ribs_out.get(&peer);
         let mut seen = FastSet::default();
@@ -11606,7 +11656,8 @@ impl RibManager {
             .filter(|key| {
                 self.replacement_checkpoint(false);
                 !excluded.is_some_and(|keys| keys.contains(key))
-                    && rib.is_some_and(|rib| rib.local_export_source(&key.0, key.1).is_some())
+                    && (live_families[usize::from(matches!(key.0, Prefix::V6(_)))]
+                        || rib.is_some_and(|rib| rib.local_export_source(&key.0, key.1).is_some()))
                     && seen.insert(*key)
             })
             .collect();
@@ -11647,7 +11698,8 @@ impl RibManager {
         }) {
             return None;
         }
-        self.held_withdrawal_receipt(peer, withdraw, None).0
+        self.held_withdrawal_receipt(peer, withdraw, None, [false; 2])
+            .0
     }
 
     /// The receipt after a proofless partial admission, computed once from
@@ -11663,9 +11715,11 @@ impl RibManager {
         final_keys: &FastSet<(Prefix, u32)>,
         withdraw: &[(Prefix, u32)],
         new_keys: Option<&FastSet<(Prefix, u32)>>,
+        live_families: [bool; 2],
     ) -> Option<[usize; 8]> {
         let rib = self.adj_ribs_out.get(&peer);
-        let (counts, freed) = self.held_withdrawal_receipt(peer, withdraw, Some(final_keys));
+        let (counts, freed) =
+            self.held_withdrawal_receipt(peer, withdraw, Some(final_keys), live_families);
         let Some(mut counts) = counts else {
             // A withdrawal-only page may predate the first receipt. A
             // witnessed new key cannot: its negative came from that receipt.
@@ -11715,13 +11769,14 @@ impl RibManager {
         announce: &[crate::route::Route],
         source_exclusion: Option<PeerId>,
         new_keys: Option<&FastSet<(Prefix, u32)>>,
+        live_families: [bool; 2],
     ) -> FastSet<Prefix> {
         let announced_prefixes: FastSet<Prefix> = announce
             .iter()
             .filter(|route| source_exclusion != Some(route.peer))
             .map(|route| route.prefix)
             .collect();
-        let (_, freed) = self.held_withdrawal_receipt(peer, withdraw, new_keys);
+        let (_, freed) = self.held_withdrawal_receipt(peer, withdraw, new_keys, live_families);
         freed
             .into_iter()
             .filter(|prefix| !announced_prefixes.contains(prefix))
@@ -15285,7 +15340,18 @@ impl RibManager {
                         // regroup, overlay, VPN-bearing, or mixed-family envelope
                         // retains the existing eager prior and authoritative slow
                         // path.
+                        let clean_sibling_delta = change_event
+                            && !draining
+                            && !RELEASING
+                            && !resync
+                            && self.selection_deferred_any()
+                            && member_of.is_some_and(|gid| group_stage.contains_key(&gid))
+                            && self.admission_proof_refused(peer)
+                            && self.has_live_unicast_sibling(peer)
+                            && self.selection_resync_held(peer)
+                            && !self.pending_regroup_baseline.contains_key(&peer);
                         let lazy_group_prior_eligible = !resync
+                            && !clean_sibling_delta
                             && shared_unicast_cache_group.is_some()
                             && !has_non_unicast_route_payload
                             && !self.pending_regroup_baseline.contains_key(&peer)
@@ -15400,6 +15466,7 @@ impl RibManager {
                                 peer,
                                 OutboundCommitBatch {
                                     local_sources: unicast.local_sources,
+                                    clean_sibling_delta,
                                     otc_blocked: unicast.pcb_otc_blocked,
                                     force_unicast_replay: is_force,
                                     staged_departure_group: member_of.filter(|gid| {
