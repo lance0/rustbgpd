@@ -4,7 +4,7 @@ use crate::update::OutboundRouteUpdate;
 const FAMILY: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
 const SOURCE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 81);
 const OBSERVER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 82);
-const WAITER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 83);
+pub(super) const WAITER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 83);
 
 pub(super) fn connect(
     manager: &mut RibManager,

@@ -3890,6 +3890,22 @@ impl RibManager {
         })
     }
 
+    /// Both unicast families are negotiated; one is held and the other has
+    /// neither a selection hold nor an unfinished release on this writer.
+    pub(super) fn has_live_unicast_sibling(&self, peer: PeerId) -> bool {
+        let Some(families) = self.peer_sendable_families.get(&peer) else {
+            return false;
+        };
+        let unicast = [(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+        unicast.iter().all(|family| families.contains(family))
+            && unicast
+                .iter()
+                .any(|&family| self.selection_deferred(family))
+            && unicast
+                .iter()
+                .any(|&family| !self.selection_peer_convergence_held(peer, family))
+    }
+
     pub(super) fn private_unicast_admission_incomplete(&self, peer: PeerId) -> bool {
         self.grouped_member_of(peer).is_none()
             && self.retain_initial_group_admitted(peer)
@@ -3996,7 +4012,20 @@ impl RibManager {
                 })
                 .flatten()
             });
-            self.capture_group_admitted_keys(peer);
+            // Taking a snapshot does not miss a send. Keep a clean dual-stack
+            // writer on the delta path for its live family. A real refusal to
+            // enqueue still marks it dirty and retains its recovery duties.
+            if self.has_live_unicast_sibling(peer)
+                && self.group_capture_fresh(peer)
+                && self.grouped_member_of(peer).is_some()
+                && !self.force_outbound_peers.contains(&peer)
+                && !self.pending_regroup_baseline.contains_key(&peer)
+                && !self.pending_extra_withdraws.contains_key(&peer)
+            {
+                self.capture_group_admitted_keys_for_send(peer);
+            } else {
+                self.capture_group_admitted_keys(peer);
+            }
             self.capture_frozen_group_locals(peer, &mut visits);
             let families = self.selection_receiver_held_families(peer);
             if let Some(session) = self.outbound_session_ids.get(&peer).copied()

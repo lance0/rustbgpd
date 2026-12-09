@@ -1972,6 +1972,7 @@ mod selection_deferral;
 mod selection_deferral_backpressure;
 mod selection_deferral_conditional_timer;
 mod selection_deferral_dirty_rtbh;
+mod selection_deferral_family_hold;
 mod selection_deferral_mutations;
 mod selection_deferral_oracle;
 mod selection_deferral_orf_edges;

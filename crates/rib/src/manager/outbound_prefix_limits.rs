@@ -1111,6 +1111,11 @@ impl RibManager {
             .any(|afi| resolved.family(afi).is_some())
     }
 
+    /// A raised or removed limit is not evidence that the writer has caught up.
+    pub(super) fn peer_has_outbound_limit_recovery(&self, peer: PeerId) -> bool {
+        self.outbound_limit_control.recovery.contains_key(&peer)
+    }
+
     /// Families with a pending capacity-recovery resync for `peer`.
     #[cfg(test)]
     pub(in crate::manager) fn outbound_limit_recovery_for(&self, peer: PeerId) -> Vec<Afi> {
