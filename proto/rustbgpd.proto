@@ -1539,6 +1539,8 @@ message PeerGroupDefinition {
   // one-hop policy (inbound TTL/Hop-Limit exactly 255).
   optional uint32 ttl_security_hops = 30;
   // Uses the same canonical family labels as NeighborConfig.families.
+  // An empty list leaves the group default unset. Members without their own
+  // list default to IPv4 unicast, plus IPv6 unicast for IPv6 peer addresses.
   repeated string families = 5;
   optional bool graceful_restart = 6;
   optional uint32 gr_restart_time = 7;
