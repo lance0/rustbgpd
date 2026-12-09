@@ -632,7 +632,14 @@ pub(super) fn gated_round_shutdown(
     let (entered, receipt) = oneshot::channel();
     let (release, released) = oneshot::channel();
     let task = tokio::spawn(async move {
-        assert!(matches!(receiver.recv().await, Some(PeerCommand::Shutdown)));
+        let command = match receiver.recv().await {
+            Some(PeerCommand::ShutdownForReplacement { purged, .. }) => {
+                let _ = purged.send(());
+                Some(PeerCommand::Shutdown)
+            }
+            command => command,
+        };
+        assert!(matches!(command, Some(PeerCommand::Shutdown)));
         entered.send(()).unwrap();
         released.await.unwrap();
         if let Some((notices, notice)) = on_exit {
@@ -788,6 +795,7 @@ fn candidate_reporting_on_activation(
     let task = tokio::spawn(async move {
         let mut notice = Some(notice);
         while let Some(command) = receiver.recv().await {
+            let command = crate::peer_manager::test_support::acknowledge_test_shutdown(command);
             match command {
                 PeerCommand::QueryState { reply } => {
                     let _ = reply.send(policy_test_peer_state(address, SessionState::OpenConfirm));

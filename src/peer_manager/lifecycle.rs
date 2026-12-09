@@ -229,6 +229,8 @@ pub(super) struct StoppedPeerDelete {
     pending_session_id: Option<u64>,
     primary_session_id: u64,
     shutdown: PeerShutdownOutcome,
+    /// The replacement stop enqueued earlier retention before ending.
+    purged: bool,
 }
 
 impl DetachedPeer {
@@ -242,6 +244,7 @@ impl DetachedPeer {
             settlement,
         } = self;
         let address = settlement.peer.address;
+        let purge_earlier_retention = settlement.purge_earlier_retention;
         let pending_session_id = pending.as_ref().map(|pending| pending.session_id);
         if let Some(pending) = pending {
             PeerManager::shutdown_handle_until_owned(
@@ -252,11 +255,12 @@ impl DetachedPeer {
             )
             .await;
         }
-        let shutdown = PeerManager::stop_and_shutdown_handle_until(
+        let (shutdown, purged) = PeerManager::stop_and_shutdown_handle_until(
             address,
             "delete primary",
             primary,
             stop,
+            purge_earlier_retention,
             deadline_at,
         )
         .await;
@@ -265,6 +269,7 @@ impl DetachedPeer {
             pending_session_id,
             primary_session_id,
             shutdown,
+            purged,
         }
     }
 }
@@ -277,9 +282,11 @@ pub(super) struct PreparedDelete {
     /// The discard list changes, so the sessions' routes must be purged
     /// first ([`PeerManager::purge_reset_for_delete`]).
     pub(super) purge_reset: bool,
-    /// This delete is the first half of a replacement that keeps the peer:
-    /// an earlier connection's retained rows end with the stopped actor.
-    capture_retained: bool,
+    /// This delete is the first half of a replacement that keeps the peer
+    /// and its RIB slot: the stopped actor ends retention an earlier
+    /// connection left behind, and its final retained state reaches the
+    /// replacement.
+    carry_retained: bool,
 }
 
 impl PreparedDelete {
@@ -305,22 +312,19 @@ pub(super) struct PurgedCandidate {
     pending: Option<super::PendingInbound>,
 }
 
-/// An earlier connection whose routes the RIB still retains under GR/LLGR,
-/// captured before a replacement stops the actor that owned them.
-struct RetainedEnd {
-    registration: rustbgpd_transport::handle::RibRegistrationState,
-    peer: PeerId,
-    session_id: u64,
-}
-
-impl RetainedEnd {
-    /// End the captured retention once the old actor has joined. The
-    /// registration carries the old hand-off tail, so a successor's `PeerUp`
-    /// waits for this end when the mailbox has to queue it.
-    fn enqueue(self, rib_tx: &tokio::sync::mpsc::Sender<RibUpdate>) {
-        self.registration
-            .enqueue_retained_purge(rib_tx.clone(), self.peer, self.session_id);
-    }
+/// State a replaced neighbor's last primary leaves for its re-add: the RIB
+/// registration publication, that actor's session id, and the retained-route
+/// cell shared with the actor. The cell is final once the actor has joined
+/// and keeps the original owner session id, which can differ from the
+/// replacement's.
+pub(super) struct DetachedRegistration {
+    pub(super) registration: rustbgpd_transport::handle::RibRegistrationState,
+    pub(super) session_id: u64,
+    /// The RIB peer the detached actor emitted for. Captured here: the re-add
+    /// may have removed the manager's peer entry by the time a fallback ends
+    /// the joined final cell.
+    pub(super) rib_peer: PeerId,
+    pub(super) retained: Option<rustbgpd_transport::handle::RetainedConnectionState>,
 }
 
 /// What a delete still does once the peer's sessions have stopped.
@@ -329,7 +333,9 @@ struct DeleteSettlement {
     next_config: Option<crate::config::Config>,
     removed_config: PeerManagerNeighborConfig,
     reap_metric_series: bool,
-    retained_end: Option<RetainedEnd>,
+    /// The peer is re-added under the same RIB slot: its replacement stop
+    /// must end retention an earlier connection left behind.
+    purge_earlier_retention: bool,
 }
 
 impl PeerManager {
@@ -839,17 +845,35 @@ impl PeerManager {
         .await
     }
 
-    /// [`Self::shutdown_handle_until_owned`], first sending the [`FinalStop`]
-    /// when there is one, both within `deadline_at`. Best effort: an
-    /// Established session sends Cease/Administrative Shutdown (a Hard Reset
-    /// under the RFC 8538 N bit); the shutdown closes it anyway.
+    /// End a detached peer's primary under `deadline_at`. A peer re-added
+    /// under the same RIB slot gets one replacement command: its actor ends
+    /// earlier retention before starting the stop and reports that enqueue,
+    /// so a full command queue cannot silently bypass the purge. A
+    /// [`FinalStop`] for a replacement is that command's hard-reset stop,
+    /// carrying the same shutdown communication. Other deletes keep the
+    /// existing best-effort `Stop` then shutdown. Returns whether the required
+    /// purge was enqueued; `true` when this delete required none.
     pub(super) async fn stop_and_shutdown_handle_until(
         address: std::net::IpAddr,
         context: &'static str,
         handle: PeerHandle,
         stop: Option<FinalStop>,
+        purge_earlier_retention: bool,
         deadline_at: tokio::time::Instant,
-    ) -> PeerShutdownOutcome {
+    ) -> (PeerShutdownOutcome, bool) {
+        if purge_earlier_retention {
+            let (reason, hard_reset) = match stop {
+                Some(FinalStop(reason)) => (reason, true),
+                None => (None, false),
+            };
+            let report = handle
+                .shutdown_for_replacement_until(reason, hard_reset, deadline_at)
+                .await;
+            return (
+                Self::peer_shutdown_outcome(address, context, report.outcome),
+                report.purged,
+            );
+        }
         if let Some(FinalStop(reason)) = stop
             && deadline_at > tokio::time::Instant::now()
         {
@@ -858,7 +882,10 @@ impl PeerManager {
                 tokio::time::timeout_at(deadline_at, commands.send(PeerCommand::Stop { reason }))
                     .await;
         }
-        Self::shutdown_handle_until_owned(address, context, handle, deadline_at).await
+        (
+            Self::shutdown_handle_until_owned(address, context, handle, deadline_at).await,
+            true,
+        )
     }
 
     pub(super) async fn shutdown_handle_until_owned(
@@ -867,7 +894,18 @@ impl PeerManager {
         handle: PeerHandle,
         deadline_at: tokio::time::Instant,
     ) -> PeerShutdownOutcome {
-        match handle.shutdown_until(deadline_at).await {
+        Self::peer_shutdown_outcome(address, context, handle.shutdown_until(deadline_at).await)
+    }
+
+    fn peer_shutdown_outcome(
+        address: std::net::IpAddr,
+        context: &'static str,
+        outcome: Result<
+            Result<(), rustbgpd_transport::TransportError>,
+            rustbgpd_transport::PeerShutdownError,
+        >,
+    ) -> PeerShutdownOutcome {
+        match outcome {
             Ok(Ok(())) => PeerShutdownOutcome::Joined,
             Ok(Err(e)) => {
                 warn!(peer = %address, %context, error = %e, "peer shutdown returned transport error");
@@ -1373,10 +1411,15 @@ impl PeerManager {
         // A re-add under the kept RIB slot replaces the detached session,
         // which bounded shutdown may have aborted with RIB messages still
         // being delivered: name it, and follow its end.
-        if !new_rib_peer
-            && let Some((registration, old_id)) = self.detached_registrations.get(&peer_key)
-        {
-            handle.inherit_rib_registration(registration, *old_id);
+        if !new_rib_peer && let Some(detached) = self.detached_registrations.get(&peer_key) {
+            handle.inherit_rib_registration(&detached.registration, detached.session_id);
+            // Before the session starts, so no reconnect or second rebuild
+            // can miss retention the stopped actor published. The cell keeps
+            // the original owner session id, which can differ from this
+            // session's id.
+            if let Some(retained) = &detached.retained {
+                handle.inherit_retained_connection(retained);
+            }
         }
 
         // ADR-0067 step 4b — strict BFD: create/store the peer but withhold BGP
@@ -2706,7 +2749,7 @@ impl PeerManager {
             peer,
             next_config,
             purge_reset,
-            capture_retained: replacement.is_some(),
+            carry_retained: replacement.is_some(),
         })
     }
 
@@ -2855,7 +2898,7 @@ impl PeerManager {
         PreparedDelete {
             peer,
             next_config,
-            capture_retained,
+            carry_retained,
             ..
         }: PreparedDelete,
         reap_metric_series: bool,
@@ -2871,31 +2914,21 @@ impl PeerManager {
         }
         let removed_config = Self::removed_peer_config(&peer, &managed);
         if !reap_metric_series {
+            // The cell is shared with the actor: it is final once the actor
+            // has joined, and the re-add reads it before starting. A
+            // replacement keeps the RIB slot.
             self.detached_registrations.insert(
                 peer.clone(),
-                (primary.rib_registration_state(), primary_session_id),
+                DetachedRegistration {
+                    registration: primary.rib_registration_state(),
+                    session_id: primary_session_id,
+                    rib_peer: managed.transport_config.rib_peer.current(peer.address),
+                    retained: carry_retained.then(|| primary.retained_connection_state()),
+                },
             );
         }
         self.retiring_sessions
             .insert(primary_session_id, peer.clone());
-        // A replacement ends the old session identity. If that identity still
-        // owned GR/LLGR-retained input, take its owner before the stop so the
-        // settlement can end it once the actor has joined; retention the stop
-        // itself creates under the documented Established contract is not
-        // captured here.
-        let retained_end = if capture_retained {
-            let rib_peer = managed.transport_config.rib_peer.current(peer.address);
-            primary
-                .capture_retained_session_id()
-                .filter(|_| rib_peer.is_live())
-                .map(|session_id| RetainedEnd {
-                    registration: primary.rib_registration_state(),
-                    peer: rib_peer,
-                    session_id,
-                })
-        } else {
-            None
-        };
         let pending = managed.pending_inbound.take();
         if let Some(pending) = &pending {
             self.retiring_sessions
@@ -2912,7 +2945,7 @@ impl PeerManager {
                 next_config,
                 removed_config,
                 reap_metric_series,
-                retained_end,
+                purge_earlier_retention: carry_retained,
             },
         })
     }
@@ -2940,6 +2973,7 @@ impl PeerManager {
         } in detached
         {
             let address = settlement.peer.address;
+            let purge_earlier_retention = settlement.purge_earlier_retention;
             let pending_session_id = pending.as_ref().map(|pending| pending.session_id);
             shutdowns.push(async move {
                 if let Some(pending) = pending {
@@ -2955,6 +2989,7 @@ impl PeerManager {
                     "delete primary",
                     primary,
                     stop,
+                    purge_earlier_retention,
                     tokio::time::Instant::now() + PEER_LIFECYCLE_COMMAND_TIMEOUT,
                 )
                 .await
@@ -2966,7 +3001,7 @@ impl PeerManager {
             .await;
 
         let mut removed = Vec::with_capacity(settlements.len());
-        for ((settlement, pending_session_id, primary_session_id), shutdown) in
+        for ((settlement, pending_session_id, primary_session_id), (shutdown, purged)) in
             settlements.into_iter().zip(shutdowns)
         {
             // As in `quiesce_retiring_session`: what the stopped sessions
@@ -2976,7 +3011,7 @@ impl PeerManager {
                 self.retiring_sessions.remove(&session_id);
                 self.unregister_session(session_id);
             }
-            removed.push(self.settle_peer_delete(settlement, shutdown));
+            removed.push(self.settle_peer_delete(settlement, shutdown, purged));
         }
         removed
     }
@@ -2991,7 +3026,35 @@ impl PeerManager {
             self.retiring_sessions.remove(&session_id);
             self.unregister_session(session_id);
         }
-        self.settle_peer_delete(stopped.settlement, stopped.shutdown);
+        self.settle_peer_delete(stopped.settlement, stopped.shutdown, stopped.purged);
+    }
+
+    /// End the earlier retention a replacement stop never reached. The actor
+    /// has joined, so the detach-time cell is final: an actor that never
+    /// processed the replacement command cannot have created stop retention,
+    /// which is behind that same command. The end keeps the RIB's ordering
+    /// behind the predecessor's hand-off and ahead of the successor's
+    /// `PeerUp`.
+    fn end_unreached_replacement_retention(&mut self, peer: &PeerKey) {
+        let Some(detached) = self.detached_registrations.get(peer) else {
+            return;
+        };
+        let Some(retained) = detached.retained.as_ref() else {
+            return;
+        };
+        let Some(session_id) = retained.take() else {
+            return;
+        };
+        info!(
+            %peer,
+            session_id,
+            "replacement stop did not reach its actor; ending the joined final retention here"
+        );
+        detached.registration.enqueue_retained_purge(
+            self.rib_tx.clone(),
+            detached.rib_peer,
+            session_id,
+        );
     }
 
     fn settle_peer_delete(
@@ -3001,16 +3064,14 @@ impl PeerManager {
             next_config,
             removed_config,
             reap_metric_series,
-            retained_end,
+            purge_earlier_retention,
         }: DeleteSettlement,
         shutdown: PeerShutdownOutcome,
+        purged: bool,
     ) -> PeerManagerNeighborConfig {
         let address = peer.address;
-        // The old actor has joined. End the retention it left behind before
-        // any replacement can register; the old registration's tail keeps a
-        // queued end ahead of the successor's PeerUp.
-        if let Some(retained_end) = retained_end {
-            retained_end.enqueue(&self.rib_tx);
+        if purge_earlier_retention && !purged {
+            self.end_unreached_replacement_retention(&peer);
         }
         if reap_metric_series {
             // A real operator deletion is authoritative even if the actor

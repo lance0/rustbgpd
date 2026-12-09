@@ -656,6 +656,11 @@ struct PolicySnapshotContext {
     /// not be refreshed ([`PeerManager::reset_unrefreshable_restore`]), in
     /// the order they were reset.
     reset_sessions: Vec<PeerKey>,
+    /// Peers whose forward import change the session acknowledged. The
+    /// actor bound the purge to the exact retention that predated it; the
+    /// manager reads that obligation only after the whole snapshot commits,
+    /// so a failed member's rollback still finds the rows it must keep.
+    retention_purges: Vec<PeerKey>,
 }
 
 /// One peer's policy apply, stopped after its session legs and before its RIB
@@ -1801,6 +1806,9 @@ impl PeerManager {
             },
             // A restoring hot update's reset is reported by its log line.
             None,
+            // A single-peer edit is its own commit: the apply ends its own
+            // retention claim when it succeeds.
+            None,
             None,
         )
         .await
@@ -1922,8 +1930,9 @@ impl PeerManager {
             operator_reads,
             install,
             reset_sessions: Vec::new(),
+            retention_purges: Vec::new(),
         };
-        let mut outcome = self
+        let applied = self
             .apply_resolved_policy_snapshot_classified_inner(
                 targets,
                 require_clean_convergence,
@@ -1931,24 +1940,7 @@ impl PeerManager {
                 &mut context,
             )
             .await;
-        self.retire_settled_exports(&context.carried_exports);
-        for (key, import) in &context.settled_imports {
-            if !import.still_owns(self, key) {
-                if let Some(managed) = self.peers.get_mut(key) {
-                    managed.pending_refresh = true;
-                    managed.pending_export_apply |= import.owed_export();
-                }
-                if !matches!(&outcome, Err(failure) if failure.kind == PolicySnapshotFailureKind::CompensationAmbiguous)
-                {
-                    outcome = Err(PolicySnapshotFailure::ambiguous_code(
-                        RuntimeConfigPolicyFailureCode::RollbackPeerGone,
-                        format!(
-                            "{key}: original import producer no longer owns the neighbor at settlement"
-                        ),
-                    ));
-                }
-            }
-        }
+        let outcome = self.settle_policy_snapshot(&mut context, applied).await;
         let service = if owns_actor {
             self.end_owned_walk()
         } else {
@@ -2003,6 +1995,149 @@ impl PeerManager {
                 }
                 Err(failure)
             }
+        }
+    }
+
+    async fn settle_policy_snapshot(
+        &mut self,
+        context: &mut PolicySnapshotContext,
+        mut outcome: Result<Vec<ResolvedPeerPolicy>, PolicySnapshotFailure>,
+    ) -> Result<Vec<ResolvedPeerPolicy>, PolicySnapshotFailure> {
+        self.retire_settled_exports(&context.carried_exports);
+        for (key, import) in &context.settled_imports {
+            if !import.still_owns(self, key) {
+                if let Some(managed) = self.peers.get_mut(key) {
+                    managed.pending_refresh = true;
+                    managed.pending_export_apply |= import.owed_export();
+                }
+                if !matches!(&outcome, Err(failure) if failure.kind == PolicySnapshotFailureKind::CompensationAmbiguous)
+                {
+                    outcome = Err(PolicySnapshotFailure::ambiguous_code(
+                        RuntimeConfigPolicyFailureCode::RollbackPeerGone,
+                        format!(
+                            "{key}: original import producer no longer owns the neighbor at settlement"
+                        ),
+                    ));
+                }
+            }
+        }
+        // Irrevocable, so only after every partition and the settlement check
+        // above agree the snapshot committed. A forward snapshot that ends in
+        // Err has reinstalled the prior chains and must keep the retained
+        // rows those chains still admit; a committed one whose ordered ends
+        // are not all confirmed becomes a typed ambiguity.
+        if outcome.is_ok() && context.install == rustbgpd_transport::ImportPolicyInstall::Change {
+            let purges = std::mem::take(&mut context.retention_purges);
+            if let Err(failure) = self.end_import_changed_retention(purges).await {
+                outcome = Err(failure);
+            }
+        }
+        outcome
+    }
+
+    /// Settle the GR/LLGR retention every acknowledged forward import change
+    /// predated, after the snapshot committed. The command travels through
+    /// each session's ordered queue, so its own earlier RIB messages stay
+    /// ahead of the end; the actor re-checks the claim it bound at the
+    /// install, so a later retention, a new Established or a restore is never
+    /// ended by an older claim. Peers with no retained input publish nothing
+    /// and get no command.
+    ///
+    /// Every claim is attempted. A session that cannot confirm its ordered
+    /// end leaves runtime state unknown: the policy edit committed, but
+    /// rows it denied may still be advertised. That is reported as a typed
+    /// ambiguity, never as a fully compensated failure or a clean success.
+    async fn end_import_changed_retention(
+        &mut self,
+        claims: Vec<PeerKey>,
+    ) -> Result<(), PolicySnapshotFailure> {
+        let mut unconfirmed = Vec::new();
+        for peer_key in claims {
+            if let Err(error) = self.end_import_changed_retention_claim(&peer_key).await {
+                unconfirmed.push(format!("{peer_key}: {error}"));
+            }
+        }
+        if unconfirmed.is_empty() {
+            Ok(())
+        } else {
+            Err(PolicySnapshotFailure::ambiguous_code(
+                RuntimeConfigPolicyFailureCode::SessionApplyRejected,
+                format!(
+                    "policy committed but retained-route purges were not admitted: {}",
+                    unconfirmed.join("; ")
+                ),
+            ))
+        }
+    }
+
+    /// One peer's post-commit purge. A failed delivery is settled only by
+    /// positive evidence from the current actor: once its published claim is
+    /// gone, the retention it named is ended or superseded. A claim still
+    /// published is an unconfirmed apply step.
+    async fn end_import_changed_retention_claim(
+        &mut self,
+        peer_key: &PeerKey,
+    ) -> Result<(), rustbgpd_transport::PeerCommandError> {
+        let Some(managed) = self.peers.get(peer_key) else {
+            return Ok(());
+        };
+        if !managed.handle().capture_import_retention_purge() {
+            return Ok(());
+        }
+        let commands = managed.handle().commands_sender();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let round_trip = async move {
+            commands
+                .send(rustbgpd_transport::PeerCommand::PurgeImportRetention { reply: reply_tx })
+                .await
+                .map_err(|_| rustbgpd_transport::PeerCommandError::SessionExited)?;
+            reply_rx
+                .await
+                .map_err(|_| rustbgpd_transport::PeerCommandError::ReplyDropped)?
+        };
+        match self
+            .hot_apply_session_policy(round_trip, "purge_import_retention")
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let settled = self
+                    .peers
+                    .get(peer_key)
+                    .is_none_or(|managed| !managed.handle().capture_import_retention_purge());
+                if settled { Ok(()) } else { Err(error) }
+            }
+        }
+    }
+
+    /// Park a forward import change's retention claim on the transaction that
+    /// owns rollback, or settle it now when this apply stands alone. A walk
+    /// stores the claim and ends it after its whole snapshot commits; a
+    /// single-peer hot update is its own commit, and an unconfirmed settle is
+    /// that call's typed failure.
+    async fn settle_import_changed_retention(
+        &mut self,
+        claim: Option<PeerKey>,
+        purges: Option<&mut Vec<PeerKey>>,
+    ) -> Result<(), PolicyApplyFailure> {
+        let Some(claim) = claim else {
+            return Ok(());
+        };
+        match purges {
+            Some(sink) => {
+                sink.push(claim);
+                Ok(())
+            }
+            None => self
+                .end_import_changed_retention_claim(&claim)
+                .await
+                .map_err(|error| PolicyApplyFailure {
+                    code: RuntimeConfigPolicyFailureCode::SessionApplyRejected,
+                    message: format!(
+                        "policy committed but its retained-route purge was not admitted: {error}"
+                    ),
+                    refresh_delivery_began: false,
+                }),
         }
     }
 
@@ -2634,6 +2769,7 @@ impl PeerManager {
                         Some(&mut context.forward),
                         context.operator_reads,
                         Some(&mut context.reset_sessions),
+                        Some(&mut context.retention_purges),
                         Some(&mut applied[applied_idx].work),
                     )
                     .await
@@ -3110,6 +3246,13 @@ impl PeerManager {
                     .expect("cohort peer existed after import hot-apply")
                     .import_policy
                     .clone_from(&target.import_policy);
+                // The session acknowledged the new chain. Its actor bound the
+                // purge to whatever retention predated it; irrevocable, so it
+                // is read and ended only when the whole snapshot commits, and
+                // never by a restore.
+                if context.install == rustbgpd_transport::ImportPolicyInstall::Change {
+                    context.retention_purges.push(peer_key.clone());
+                }
                 self.drain_operator_queries(context.operator_reads).await;
             }
             let commands = self
@@ -4642,6 +4785,8 @@ impl PeerManager {
                     context.operator_reads,
                     // Its refresh is deferred into the plan.
                     None,
+                    // A restore never ends retention.
+                    None,
                     Some(&mut prior.work),
                 )
                 .await;
@@ -5843,6 +5988,7 @@ impl PeerManager {
         rib_budget: Option<&mut LazyRibBudget>,
         operator_reads: OperatorReadAdmission,
         reset_sessions: Option<&mut Vec<PeerKey>>,
+        retention_purges: Option<&mut Vec<PeerKey>>,
         work: Option<&mut PriorPolicyWork>,
     ) -> Result<(), PolicyApplyFailure> {
         let result = self
@@ -5857,6 +6003,7 @@ impl PeerManager {
                 rib_budget,
                 operator_reads,
                 reset_sessions,
+                retention_purges,
                 work,
             )
             .await;
@@ -5913,6 +6060,7 @@ impl PeerManager {
         mut rib_budget: Option<&mut LazyRibBudget>,
         operator_reads: OperatorReadAdmission,
         reset_sessions: Option<&mut Vec<PeerKey>>,
+        mut retention_purges: Option<&mut Vec<PeerKey>>,
         mut work: Option<&mut PriorPolicyWork>,
     ) -> Result<(), PolicyApplyFailure> {
         use std::fmt::Write as _;
@@ -6077,6 +6225,17 @@ impl PeerManager {
         if !import_apply_failed {
             self.drain_operator_queries(operator_reads).await;
         }
+        // The session acknowledged a forward change and its actor bound the
+        // purge to whatever retention predated it. The claim is read and
+        // ended only when the caller's whole transaction commits.
+        let mut retention_claim = if import_changed
+            && install == rustbgpd_transport::ImportPolicyInstall::Change
+            && !import_apply_failed
+        {
+            Some(peer_key.clone())
+        } else {
+            None
+        };
         let session_id = self.peers[&peer_key].session_id();
         let (handle, managed) = self
             .peers
@@ -6302,6 +6461,11 @@ impl PeerManager {
                     settled_import: None,
                     prior_index,
                 });
+                self.settle_import_changed_retention(
+                    retention_claim.take(),
+                    retention_purges.take(),
+                )
+                .await?;
                 return Ok(());
             }
         } else if let Some((prior_index, rollback_plan)) = rollback_plan {
@@ -6642,6 +6806,8 @@ impl PeerManager {
             }
         }
 
+        self.settle_import_changed_retention(retention_claim, retention_purges.take())
+            .await?;
         Ok(())
     }
 
@@ -7286,6 +7452,8 @@ impl PeerManager {
                     // transport metadata reported alongside live session state.
                     OperatorReadAdmission::Served,
                     None,
+                    // Per-peer honor edits are independent commits.
+                    None,
                     None,
                 )
                 .await
@@ -7422,6 +7590,8 @@ impl PeerManager {
                     // Honor-only edits change implicit import tails, not the
                     // transport metadata reported alongside live session state.
                     OperatorReadAdmission::Served,
+                    None,
+                    // Per-peer honor edits are independent commits.
                     None,
                     None,
                 )

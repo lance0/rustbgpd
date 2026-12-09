@@ -58,7 +58,7 @@ impl GatedRib {
 
     /// Stop draining: every relay slot is taken, as when the RIB actor is
     /// inside one long turn.
-    fn hold_full(&self) {
+    pub(super) fn hold_full(&self) {
         while self
             .relay_tx
             .try_send(placeholder_routes_received())
@@ -549,13 +549,13 @@ impl Offer {
 
 /// Fleet rows in the reconnect fixture: a full chunk of the route burst
 /// needs them all.
-const FLEET_ROWS: usize = 2 * rustbgpd_rib::ingest_budget::FLEET_BYPASS_ROWS;
+pub(super) const FLEET_ROWS: usize = 2 * rustbgpd_rib::ingest_budget::FLEET_BYPASS_ROWS;
 /// Routes in the burst: two chunks of [`FLEET_ROWS`], each waiting for
 /// rows, then a small one.
-const BURST: u8 = 80;
+pub(super) const BURST: u8 = 80;
 
 /// One UPDATE of `count` /24s from 10.0.0.0, larger than a free envelope.
-fn receive_burst(session: &mut PeerSession, count: u8) {
+pub(super) fn receive_burst(session: &mut PeerSession, count: u8) {
     let nlri: Vec<_> = (0..count)
         .map(|index| Ipv4NlriEntry {
             path_id: 0,

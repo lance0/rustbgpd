@@ -308,6 +308,10 @@ async fn registered_replacement_delivers_alternate_to_old_writer_before_new_eor(
 /// More physical slots than one departure page holds.
 const PAGED_ROWS: u32 = 2048;
 
+/// Fewer slots than one departure page, but more receiver keys than the
+/// small-departure threshold allows in one fan-out turn.
+const SMALL_PURGE_ROWS: u32 = 512;
+
 /// A GR source returning before its End-of-RIB, short of an installed writer.
 #[derive(Clone, Copy, Debug)]
 enum Returning {
@@ -373,6 +377,177 @@ async fn retained_source_purge_pages_input_and_withdraws_every_row() {
         m.advance_source_departure();
     }
     assert_eq!(withdrawn, expected_rows(PAGED_ROWS));
+}
+
+/// A GR peer's terminal purge with no live registration is an ordinary
+/// departure. The refusal that keeps its input synchronous must be counted
+/// as that refusal, not as an ineligible shape.
+#[tokio::test]
+async fn gr_terminal_purge_counts_the_refusal_that_keeps_it_synchronous() {
+    use super::super::outbound_prefix_limits::{apply, limit_config, prepare};
+    let (_tx, rx) = mpsc::channel(8);
+    let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    register_test_peer(&mut m, peer_v4(SOURCE), 0);
+    seed(&mut m, Shape::Grouped, PAGED_ROWS);
+    m.handle_update(super::super::timer_cutoffs::restart(SOURCE, 0, 2, 60));
+    assert!(m.gr_peers.contains_key(&peer_v4(SOURCE)));
+    prepare(
+        &mut m,
+        1,
+        limit_config(&[(peer_v4(OTHER), Some(3), None)], &[]),
+    )
+    .unwrap();
+    apply(&mut m, 1, true).unwrap();
+    m.handle_update(down(SOURCE));
+    drain_source_departure(&mut m);
+    assert!(m.ribs.is_empty(), "the retained purge is terminal");
+    assert_paced_fallbacks(&m.metrics, &[("source_departure", "prefix_limit", 1.0)]);
+}
+
+/// A registered session keeps the existing GR teardown: its own `PeerDown`
+/// aborts retention synchronously instead of taking the unregistered
+/// peer's detached departure.
+#[tokio::test]
+async fn registered_session_gr_teardown_stays_synchronous() {
+    let (_tx, rx) = mpsc::channel(8);
+    let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let peer = peer_v4(SOURCE);
+    register_test_peer(&mut m, peer, 0);
+    seed(&mut m, Shape::Grouped, PAGED_ROWS);
+    m.handle_update(super::super::timer_cutoffs::restart(SOURCE, 0, 2, 60));
+    assert!(m.gr_peers.contains_key(&peer));
+    let (out_tx, _out_rx) = mpsc::channel(16_384);
+    m.handle_update(test_peer_up(peer, 1, out_tx));
+    assert_eq!(m.current_session_id(peer), Some(1));
+    assert!(
+        m.gr_peers.contains_key(&peer),
+        "retention survives re-establishment"
+    );
+    m.handle_update(RibUpdate::PeerDown {
+        peer,
+        session_id: 1,
+    });
+    assert!(
+        m.source_departure.is_none(),
+        "a registered session must not use the unregistered peer's departure"
+    );
+    assert!(m.ribs.is_empty(), "the registered teardown still purges");
+    assert!(!m.gr_peers.contains_key(&peer));
+}
+
+/// A terminal purge too small to page its input still pages the receiver
+/// fan-out, and counts no fallback for the fan-out it paced.
+#[tokio::test]
+async fn gr_terminal_purge_pages_a_small_receiver_fanout() {
+    let (_tx, rx) = mpsc::channel(8);
+    let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let mut observer = gr_source_with_observer(&mut m, SMALL_PURGE_ROWS);
+    assert_eq!(m.outbound_peers.len(), 1);
+    m.handle_update(down(SOURCE));
+    assert!(
+        m.source_departure.is_some(),
+        "the fan-out must page even when the input fits one turn"
+    );
+    let mut withdrawn = BTreeSet::new();
+    while m.source_departure.is_some() {
+        m.advance_source_departure();
+    }
+    for row in withdrawn_rows(&mut observer, None) {
+        assert!(withdrawn.insert(row), "duplicate withdrawal of {row}");
+    }
+    assert_eq!(withdrawn, expected_rows(SMALL_PURGE_ROWS));
+    assert_paced_fallbacks(&m.metrics, &[]);
+}
+
+/// A terminal purge during the LLGR phase takes the same detached
+/// departure: the input retires by page and every retained row is
+/// withdrawn exactly once on the wire.
+#[tokio::test]
+async fn llgr_phase_terminal_purge_withdraws_every_retained_row() {
+    let (_tx, rx) = mpsc::channel(8);
+    let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let mut observer = gr_llgr_source_with_observer(&mut m, PAGED_ROWS);
+    observe_input_work(&mut m);
+    m.handle_update(down(SOURCE));
+    let mut withdrawn = BTreeSet::new();
+    loop {
+        let work = INPUT_WORK.replace([0; 2]);
+        assert!(
+            work.iter().all(|&n| n <= ROUTES_RECEIVED_CHUNK_SIZE),
+            "LLGR terminal purge exceeded one page: {work:?}"
+        );
+        for row in withdrawn_rows(&mut observer, None) {
+            assert!(withdrawn.insert(row), "duplicate withdrawal of {row}");
+        }
+        if m.source_departure.is_none() {
+            break;
+        }
+        m.advance_source_departure();
+    }
+    assert_eq!(withdrawn, expected_rows(PAGED_ROWS));
+    assert_paced_fallbacks(&m.metrics, &[]);
+}
+
+/// A GR source that negotiated LLGR, retained `rows` routes and had its GR
+/// timer promote them to the LLGR phase. The observer negotiates LLGR too,
+/// so the retained rows stay on its wire until the terminal purge.
+fn gr_llgr_source_with_observer(
+    manager: &mut RibManager,
+    rows: u32,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
+    let observer = peer_v4(Ipv4Addr::from(0xc000_0201));
+    manager.handle_update(RibUpdate::SetPeerExportEncoder {
+        peer: observer,
+        session_id: 1,
+        encoder: ReusableExactExportEncoder::new(1, 1),
+    });
+    let (out_tx, mut observer_rx) = mpsc::channel(256);
+    let mut up = test_peer_up(observer, 1, out_tx);
+    if let RibUpdate::PeerUp {
+        negotiated_llgr_families,
+        ..
+    } = &mut up
+    {
+        *negotiated_llgr_families = ipv4_sendable();
+    }
+    manager.handle_update(up);
+    register_test_peer(manager, peer_v4(SOURCE), 0);
+    seed(manager, Shape::Grouped, rows);
+    assert_initial(&mut observer_rx, Shape::Grouped, rows);
+    let mut restart = super::super::timer_cutoffs::restart(SOURCE, 0, 2, 60);
+    if let RibUpdate::PeerGracefulRestart {
+        peer_llgr_capable,
+        peer_llgr_families,
+        llgr_stale_time,
+        ..
+    } = &mut restart
+    {
+        *peer_llgr_capable = true;
+        *peer_llgr_families = vec![rustbgpd_wire::LlgrFamily {
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+            forwarding_preserved: false,
+            stale_time: 10,
+        }];
+        *llgr_stale_time = 10;
+    }
+    manager.handle_update(restart);
+    assert_eq!(manager.current_session_id(peer_v4(SOURCE)), None);
+    while observer_rx.try_recv().is_ok() {}
+    manager.sweep_gr_stale(peer_v4(SOURCE));
+    assert!(manager.llgr_peers.contains_key(&peer_v4(SOURCE)));
+    // Promotion may re-send a prefix more than once with different
+    // attributes; what matters is that every retained prefix stays on the
+    // wire as LLGR-stale, so the later purge owns its sole withdrawal.
+    let mut promoted = BTreeSet::new();
+    while let Ok(update) = observer_rx.try_recv().map(delivered) {
+        assert!(update.unicast_withdrawals().next().is_none());
+        for route in update.announce.iter().filter(|route| route.is_llgr_stale) {
+            promoted.insert(route.prefix);
+        }
+    }
+    assert_eq!(promoted, expected_rows(rows));
+    observer_rx
 }
 
 /// GR expiry before the returning session's End-of-RIB, at a size that

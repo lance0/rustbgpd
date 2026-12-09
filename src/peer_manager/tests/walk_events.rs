@@ -65,6 +65,13 @@ fn walk_session(
                     panic!("injected session panic")
                 }
             };
+            let command = command.map(|command| match command {
+                PeerCommand::ShutdownForReplacement { purged, .. } => {
+                    let _ = purged.send(());
+                    PeerCommand::Shutdown
+                }
+                command => command,
+            });
             match command {
                 Some(PeerCommand::UpdateExportPolicy { reply, .. }) => {
                     counters.exports.fetch_add(1, Ordering::SeqCst);

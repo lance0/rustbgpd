@@ -74,6 +74,7 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
     let in_task = counters.clone();
     let task = tokio::spawn(async move {
         while let Some(command) = session_rx.recv().await {
+            let command = crate::peer_manager::test_support::acknowledge_test_shutdown(command);
             match command {
                 PeerCommand::UpdateImportPolicy { policy, reply, .. } => {
                     if in_task.drop_import_replies.load(Ordering::SeqCst) > 0 {
@@ -2854,6 +2855,7 @@ async fn reject_policy_transition(state: SessionState) {
     let (session_tx, mut session_rx) = mpsc::channel(16);
     let task = tokio::spawn(async move {
         while let Some(command) = session_rx.recv().await {
+            let command = crate::peer_manager::test_support::acknowledge_test_shutdown(command);
             match command {
                 PeerCommand::QueryState { reply } => {
                     let _ = reply.send(policy_test_peer_state(addr, state));

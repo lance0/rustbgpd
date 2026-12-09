@@ -1529,13 +1529,29 @@ impl PeerSession {
     /// first, it would reset that session's state before its end arrived,
     /// clearing routes graceful restart retains, and the end would then be
     /// discarded as superseded.
+    ///
+    /// A late session end waits the same way. An inherited retained-route
+    /// owner is ended by such an end; admitted before the predecessor's
+    /// `PeerGracefulRestart`, the end would find no owner, be discarded, and
+    /// the restart would then retain rows no later end can name. When the
+    /// session exits with the end still held, its hand-off carries this
+    /// acquisition and delivers the end only after the predecessor, mailbox
+    /// full or not.
     fn predecessor_tail(
         &self,
         update: &RibUpdate,
     ) -> Option<rustbgpd_rib::ingest_budget::FleetAcquire> {
         // The registration context staged ahead of the `PeerUp` waits with
         // it, so an abort while waiting discards the whole registration.
-        if !matches!(update, RibUpdate::PeerUp { .. }) && !is_registration_context(update) {
+        let fenced = match update {
+            RibUpdate::PeerUp { .. } => true,
+            RibUpdate::LateSessionEnd(end) => matches!(
+                end.as_ref(),
+                RibUpdate::PeerDown { .. } | RibUpdate::PeerGracefulRestart { .. }
+            ),
+            update => is_registration_context(update),
+        };
+        if !fenced {
             return None;
         }
         let tail = self.established.registration().pending_tail()?;
@@ -1679,6 +1695,15 @@ impl PeerSession {
         let tail = (!backlog.is_empty()).then(|| self.established.registration().hold_tail());
         tokio::spawn(async move {
             for (update, _) in backlog {
+                // A queued retention purge may follow an inherited restart end.
+                // It costs no fleet rows, so the row acquisition below cannot
+                // carry its predecessor fence after this actor exits.
+                if matches!(update, RibUpdate::LateSessionEnd(_))
+                    && let Some(tail) = &tail
+                {
+                    drop(armed.take());
+                    tail.wait_prior().await;
+                }
                 let mut update = late_session_end(update);
                 let rows = fleet.rows_needed(&update);
                 let own = armed.take();

@@ -479,6 +479,7 @@ async fn promoted_dynamic_max_prefix_latch_survives_idle_until_explicit_enable()
     let (session_tx, mut session_rx) = mpsc::channel::<PeerCommand>(8);
     let task = tokio::spawn(async move {
         while let Some(command) = session_rx.recv().await {
+            let command = crate::peer_manager::test_support::acknowledge_test_shutdown(command);
             match command {
                 PeerCommand::QueryState { reply } => {
                     let _ = reply.send(PeerSessionState {

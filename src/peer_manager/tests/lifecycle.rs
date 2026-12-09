@@ -1367,6 +1367,7 @@ async fn a_session_shutdown_behind_a_deferred_deletion_gets_the_freed_slot() {
     let session_rib = rib_tx.clone();
     let task = tokio::spawn(async move {
         while let Some(command) = command_rx.recv().await {
+            let command = crate::peer_manager::test_support::acknowledge_test_shutdown(command);
             if matches!(command, PeerCommand::Shutdown | PeerCommand::Stop { .. }) {
                 let _ = session_rib
                     .send(RibUpdate::PeerDown {
@@ -1459,6 +1460,7 @@ async fn a_bounded_shutdown_keeps_the_deferred_updates_place() {
     let (command_tx, mut command_rx) = mpsc::channel(8);
     let task = tokio::spawn(async move {
         while let Some(command) = command_rx.recv().await {
+            let command = crate::peer_manager::test_support::acknowledge_test_shutdown(command);
             if matches!(command, PeerCommand::Shutdown | PeerCommand::Stop { .. }) {
                 break;
             }
@@ -1523,6 +1525,7 @@ fn teardown_logging_session(
     let (command_tx, mut command_rx) = mpsc::channel(8);
     let task = tokio::spawn(async move {
         while let Some(command) = command_rx.recv().await {
+            let command = crate::peer_manager::test_support::acknowledge_test_shutdown(command);
             match command {
                 PeerCommand::Stop { reason } => {
                     let _ = log.send((addr, "stop", reason));

@@ -1124,14 +1124,16 @@ pub struct PeerManager {
     /// neighbor is deleted, so a reconfigure keeps the neighbor's `PeerId`;
     /// a deletion releases it, so a re-added neighbor gets a new one.
     rib_peers: BTreeMap<PeerKey, rustbgpd_transport::RibPeerSlot>,
-    /// The registration of the last primary session detached from a neighbor
-    /// that keeps its `rib_peers` slot (a reconfigure, reload or rollback
-    /// re-add), with that session's id. The re-added session inherits it, so
-    /// its `PeerUp` names the old session and waits for an aborted session's
-    /// late end. Removed once the re-added session is provisioned, or when
-    /// the slot is released; a failed add keeps it for the rollback restore.
-    detached_registrations:
-        BTreeMap<PeerKey, (rustbgpd_transport::handle::RibRegistrationState, u64)>,
+    /// What the last primary session detached from a neighbor that keeps its
+    /// `rib_peers` slot (a reconfigure, reload or rollback re-add) leaves for
+    /// the re-add: its RIB registration, its session id, and the shared
+    /// retained-route cell, final once the actor has joined. The re-added
+    /// session inherits them before starting, so its `PeerUp` names the old
+    /// session and waits for an aborted session's late end, and a second
+    /// rebuild or import change before it reconnects still ends the rows.
+    /// Removed once the re-added session is provisioned, or when the slot is
+    /// released; a failed add keeps it for the rollback restore.
+    detached_registrations: BTreeMap<PeerKey, lifecycle::DetachedRegistration>,
     /// Idle dynamic neighbors kept, with their `rib_peers` slot, while
     /// graceful restart may still hold routes on either side. Each still
     /// counts in `dynamic_peer_count`.

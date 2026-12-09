@@ -16,7 +16,10 @@ use std::collections::BTreeSet;
 use rustbgpd_api::peer_types::ResolvedPeerPolicy;
 use rustbgpd_rib::update::OutboundRouteUpdate;
 use rustbgpd_rib::{PeerId, PeerRetention, RibManager};
+use rustbgpd_transport::{RibPeerSlot, SessionIdentity};
 use rustbgpd_wire::{Ipv4Prefix, Ipv4UnicastMode, Prefix, UpdateMessage};
+
+use crate::peer_manager::policy::PolicySnapshotFailureKind;
 
 /// The static neighbor whose real session ends in graceful restart.
 const SOURCE: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 7));
@@ -164,10 +167,42 @@ fn graceful_open(asn: u32) -> OpenMessage {
     }
 }
 
+/// The LLGR-only shape of [`graceful_open`]: the family is listed in the LLGR
+/// capability but not the GR one, so RFC 9494 §4.2 gives it a zero restart
+/// time and the RIB enters the LLGR phase at once instead of waiting out a GR
+/// timer.
+fn graceful_open_llgr(asn: u32) -> OpenMessage {
+    OpenMessage {
+        version: 4,
+        my_as: u16::try_from(asn).unwrap(),
+        hold_time: 90,
+        bgp_identifier: Ipv4Addr::new(10, 0, 0, 2),
+        capabilities: vec![
+            Capability::MultiProtocol {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+            },
+            Capability::FourOctetAs { asn },
+            Capability::GracefulRestart {
+                restart_state: false,
+                notification: true,
+                restart_time: 120,
+                families: Vec::new(),
+            },
+            Capability::LongLivedGracefulRestart(vec![rustbgpd_wire::LlgrFamily {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+                forwarding_preserved: false,
+                stale_time: 300,
+            }]),
+        ],
+    }
+}
+
 /// Accept a real inbound connection for the static source (the RIB replaces
 /// an idle primary or promotes a collision candidate) and complete the
 /// handshake. Returns the peer end and the session id that owns it.
-async fn establish_source(mgr: &mut PeerManager) -> (TcpStream, u64) {
+async fn establish_source_with(mgr: &mut PeerManager, open: OpenMessage) -> (TcpStream, u64) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let listener_addr = listener.local_addr().unwrap();
     let connecting = tokio::spawn(async move { TcpStream::connect(listener_addr).await.unwrap() });
@@ -185,7 +220,7 @@ async fn establish_source(mgr: &mut PeerManager) -> (TcpStream, u64) {
         .expect("the source session sends its OPEN"),
         Message::Open(_)
     ));
-    send_bgp_message(&mut client, &Message::Open(graceful_open(SOURCE_ASN))).await;
+    send_bgp_message(&mut client, &Message::Open(open)).await;
     send_bgp_message(&mut client, &Message::Keepalive).await;
     if mgr.peers[&key(SOURCE)].pending_inbound.is_some() {
         let notice = tokio::time::timeout(Duration::from_secs(5), async {
@@ -393,6 +428,30 @@ struct Retained {
 }
 
 async fn retained_source() -> Retained {
+    retained_source_with(make_config(SOURCE, SOURCE_ASN), graceful_open(SOURCE_ASN)).await
+}
+
+async fn retained_source_with(config: PeerManagerNeighborConfig, open: OpenMessage) -> Retained {
+    let (mut fixture, source) = Box::pin(established_source(config, open)).await;
+    let id = fixture.mgr.peers[&key(SOURCE)].session_id();
+    drop(source);
+    await_back_to_idle(&mut fixture.mgr, id).await;
+    assert!(
+        fixture.mgr.peers[&key(SOURCE)]
+            .handle()
+            .session_end_retention()
+            .theirs
+    );
+    await_retention(&fixture.rib_tx, fixture.source_peer, 1).await;
+    await_loc_rib_count(&fixture.rib_tx, 1).await;
+    fixture
+}
+
+/// The observer has received the row, and the caller holds the connection open.
+async fn established_source(
+    config: PeerManagerNeighborConfig,
+    open: OpenMessage,
+) -> (Retained, TcpStream) {
     let (mut mgr, rib_tx, rib_task) = manager_with_rib();
     let updates = register_observer(&rib_tx).await;
     let mut observer = Observer {
@@ -401,10 +460,8 @@ async fn retained_source() -> Retained {
         withdrawn: BTreeSet::new(),
     };
 
-    mgr.add_peer(make_config(SOURCE, SOURCE_ASN), false)
-        .await
-        .unwrap();
-    let (mut source, source_session) = establish_source(&mut mgr).await;
+    mgr.add_peer(config, false).await.unwrap();
+    let (mut source, source_session) = establish_source_with(&mut mgr, open).await;
     let source_peer = mgr.rib_peer_of(&key(SOURCE));
 
     send_bgp_message(&mut source, &peer_update([198, 51, 100, 0], None)).await;
@@ -427,25 +484,262 @@ async fn retained_source() -> Retained {
     await_loc_rib_count(&rib_tx, 1).await;
     observer.await_advertised(prefix()).await;
 
-    drop(source);
-    await_back_to_idle(&mut mgr, source_session).await;
-    assert!(
-        mgr.peers[&key(SOURCE)]
-            .handle()
-            .session_end_retention()
-            .theirs,
-        "the real session's own end retained its routes"
+    assert_eq!(
+        mgr.peers[&key(SOURCE)].session_id(),
+        source_session,
+        "the fixture keeps the session that established"
     );
-    await_retention(&rib_tx, source_peer, 1).await;
-    await_loc_rib_count(&rib_tx, 1).await;
 
-    Retained {
-        mgr,
-        rib_tx,
-        rib_task,
-        observer,
-        source_peer,
+    (
+        Retained {
+            mgr,
+            rib_tx,
+            rib_task,
+            observer,
+            source_peer,
+        },
+        source,
+    )
+}
+
+/// Install a static source whose real session dials `listener`, so the test
+/// can re-establish the same actor after the manager detached it. The remote
+/// address is the listener's own loopback address, so session notifications
+/// still carry the neighbor key the manager knows.
+fn insert_dialing_source(
+    mgr: &mut PeerManager,
+    listener: &TcpListener,
+) -> (mpsc::Sender<PeerCommand>, PeerId) {
+    let peer = key(SOURCE);
+    let mut transport = mgr.build_transport_config(&make_config(SOURCE, SOURCE_ASN));
+    transport.remote_addr = listener.local_addr().expect("bound listener");
+    let rib_peer = PeerId::from_addr(SOURCE);
+    transport.rib_peer = RibPeerSlot::assigned(rib_peer);
+    let session_id = mgr.allocate_session_id();
+    let handle = PeerHandle::spawn_with_identity(
+        transport.clone(),
+        mgr.metrics.clone(),
+        mgr.rib_tx.clone(),
+        None,
+        None,
+        Some(mgr.session_notify_tx.clone()),
+        None,
+        None,
+        None,
+        false,
+        SessionIdentity::primary(session_id),
+    );
+    let commands = handle.commands_sender();
+    let hold_time = Some(transport.peer.hold_time);
+    mgr.peers.insert(
+        peer.clone(),
+        ManagedPeer::new(
+            handle,
+            session_id,
+            ManagedPeerState {
+                admin_down: None,
+                policy_known_down: false,
+                import_install_unknown: false,
+                export_install_unknown: false,
+                remote_asn: SOURCE_ASN,
+                description: "dialing source".to_string(),
+                peer_group: None,
+                enabled: true,
+                hold_time,
+                max_prefixes: None,
+                max_prefix_restart_seconds: None,
+                transport_config: transport,
+                import_policy: None,
+                export_policy: None,
+                pending_inbound: None,
+                is_dynamic: false,
+                rfc8212_external: false,
+                tcp_ao_protected: false,
+                accepted_dynamic_range: None,
+                pending_refresh: false,
+                pending_export_apply: false,
+                tcp_ao_rotation: TcpAoRotationStatus::default(),
+                advertise_graceful_shutdown: false,
+            },
+        ),
+    );
+    mgr.rib_peers
+        .insert(peer.clone(), RibPeerSlot::assigned(rib_peer));
+    mgr.register_session(session_id, &peer);
+    mgr.retain_neighbor_counters(&peer);
+    (commands, rib_peer)
+}
+
+/// Accept one of `listener`'s connections and finish the BGP handshake from
+/// the remote side.
+async fn dialed_handshake(listener: &TcpListener) -> TcpStream {
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("the source actor dials its listener")
+        .expect("the listener accepts the source actor");
+    let mut buffer = BytesMut::new();
+    assert!(
+        matches!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                read_bgp_message(&mut stream, &mut buffer),
+            )
+            .await
+            .expect("the source actor sends its OPEN"),
+            Message::Open(_)
+        ),
+        "the dialed session opens with OPEN"
+    );
+    send_bgp_message(&mut stream, &Message::Open(graceful_open(SOURCE_ASN))).await;
+    send_bgp_message(&mut stream, &Message::Keepalive).await;
+    stream
+}
+
+async fn await_dialed_established(commands: &mpsc::Sender<PeerCommand>) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if PeerHandle::query_state_with(commands.clone(), Duration::from_secs(1))
+                .await
+                .is_some_and(|state| state.fsm_state == SessionState::Established)
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the source actor reaches Established");
+}
+
+/// The replacement begins detaching an actor that still holds an earlier
+/// connection's retention, and the same actor reaches Established before the
+/// replacement's stop is sent. The stop's own N-bit Cease creates new
+/// retention under the same session id; the detach-time capture must not end
+/// it. A real actor and RIB, with the manager's own detach/settle order.
+#[tokio::test]
+async fn a_stop_after_reestablishing_the_detached_actor_keeps_its_new_retention() {
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+    let updates = register_observer(&rib_tx).await;
+    let mut observer = Observer {
+        updates,
+        routes: BTreeSet::new(),
+        withdrawn: BTreeSet::new(),
+    };
+    let listener = TcpListener::bind((SOURCE, 0)).await.unwrap();
+    let (commands, source_peer) = insert_dialing_source(&mut mgr, &listener);
+
+    commands.send(PeerCommand::Start).await.unwrap();
+    let mut source = dialed_handshake(&listener).await;
+    await_dialed_established(&commands).await;
+    send_bgp_message(&mut source, &peer_update([198, 51, 100, 0], None)).await;
+    send_bgp_message(
+        &mut source,
+        &Message::Update(UpdateMessage::build(
+            &[],
+            &[],
+            &[],
+            true,
+            false,
+            Ipv4UnicastMode::Body,
+        )),
+    )
+    .await;
+    await_loc_rib_count(&rib_tx, 1).await;
+    observer.await_advertised(prefix()).await;
+
+    // The earlier connection is gone; the actor holds retention under its
+    // session id, which is what a detach-time capture would name.
+    drop(source);
+    await_retention(&rib_tx, source_peer, 1).await;
+
+    let changed = make_config(SOURCE, SOURCE_ASN + 1);
+    let prepared = mgr
+        .prepare_delete(key(SOURCE), false, None, Some(&changed))
+        .await
+        .unwrap();
+    let detached = mgr.detach_prepared(prepared, false, None).unwrap();
+
+    // The same actor establishes while the replacement is between detach and
+    // its stop. Its stop then retains under the same session id.
+    commands.send(PeerCommand::Start).await.unwrap();
+    let _source = dialed_handshake(&listener).await;
+    await_dialed_established(&commands).await;
+
+    mgr.delete_detached_peers(vec![detached]).await;
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
     }
+    assert_eq!(
+        peer_retention(&rib_tx, source_peer).await.stale_routes,
+        1,
+        "the stop's own Established teardown retention survives the replacement"
+    );
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(loc_rib_count(&rib_tx).await, 1);
+    observer.drain();
+    assert!(
+        observer.routes.contains(&prefix()),
+        "the downstream row survives"
+    );
+    assert!(
+        !observer.withdrawn.contains(&prefix()),
+        "no withdrawal reaches the observer"
+    );
+    rib_task.abort();
+}
+
+#[tokio::test]
+async fn an_established_rebuild_keeps_its_stop_retention_and_the_next_rebuild_purges_it() {
+    let (mut fixture, _source) =
+        established_source(make_config(SOURCE, SOURCE_ASN), graceful_open(SOURCE_ASN)).await;
+
+    // The old actor is Established when the rebuild stops it: its own
+    // teardown retains the row under its original session id.
+    let changed = make_config(SOURCE, SOURCE_ASN + 1);
+    let outcome = fixture
+        .mgr
+        .reconcile_peers(Vec::new(), Vec::new(), vec![changed])
+        .await;
+    assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+    assert_eq!(
+        await_retention(&fixture.rib_tx, fixture.source_peer, 1)
+            .await
+            .stale_routes,
+        1,
+        "the Established rebuild keeps the rows its stop retained"
+    );
+    assert_eq!(loc_rib_count(&fixture.rib_tx).await, 1);
+    fixture.observer.drain();
+    assert!(
+        fixture.observer.routes.contains(&prefix()),
+        "the observer still holds the retained row"
+    );
+    assert!(
+        !fixture.observer.withdrawn.contains(&prefix()),
+        "the Established rebuild withdraws nothing"
+    );
+
+    // The replacement has not reconnected. It must have inherited the
+    // retention under the original owner session id, so a second rebuild
+    // still ends those rows and withdraws the downstream advertisement.
+    let changed = make_config(SOURCE, SOURCE_ASN + 2);
+    let outcome = fixture
+        .mgr
+        .reconcile_peers(Vec::new(), Vec::new(), vec![changed])
+        .await;
+    assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+    fixture.observer.await_withdrawn(prefix()).await;
+    assert_eq!(
+        await_retention(&fixture.rib_tx, fixture.source_peer, 0)
+            .await
+            .stale_routes,
+        0,
+        "the second rebuild ends the retention the first one carried"
+    );
+    await_loc_rib_count(&fixture.rib_tx, 0).await;
+    fixture.rib_task.abort();
 }
 
 #[tokio::test]
@@ -470,8 +764,12 @@ async fn session_reset_reload_purges_gr_retained_routes() {
     fixture.rib_task.abort();
 }
 
+/// The manager sends no `UpdateImportPolicy` when the resolved chain equals
+/// the one it records, so this transaction never reaches the actor seam at
+/// all. It pins the manager's no-delta path; the seam's equal-install guard
+/// is pinned directly by [`equal_import_install_through_actor_keeps_retention`].
 #[tokio::test]
-async fn unchanged_policy_reload_keeps_the_retained_row_advertised() {
+async fn equal_resolved_policy_reload_sends_no_session_change_and_keeps_retention() {
     let mut fixture = retained_source().await;
 
     fixture
@@ -485,32 +783,7 @@ async fn unchanged_policy_reload_keeps_the_retained_row_advertised() {
         .await
         .expect("an unchanged import chain applies");
 
-    // RIB-side positive state, behind the reload's own commands.
-    assert_eq!(
-        await_retention(&fixture.rib_tx, fixture.source_peer, 1)
-            .await
-            .stale_routes,
-        1,
-        "an unchanged reload keeps the retention"
-    );
-    assert_eq!(
-        advertised_count(&fixture.rib_tx, observer_peer()).await,
-        1,
-        "the RIB still advertises the retained row"
-    );
-    await_loc_rib_count(&fixture.rib_tx, 1).await;
-
-    // The advertised-count reply is behind any update the RIB queued here,
-    // so draining now sees the observer's current view.
-    fixture.observer.drain();
-    assert!(
-        fixture.observer.routes.contains(&prefix()),
-        "the observer still holds the row"
-    );
-    assert!(
-        !fixture.observer.withdrawn.contains(&prefix()),
-        "an unchanged reload sends no withdrawal"
-    );
+    assert_retention_and_advertisement_unchanged(&mut fixture).await;
     fixture.rib_task.abort();
 }
 
@@ -536,6 +809,187 @@ async fn tightened_import_reload_withdraws_gr_retained_routes() {
             .stale_routes,
         0,
         "the rows the new chain denies are purged"
+    );
+    await_loc_rib_count(&fixture.rib_tx, 0).await;
+    fixture.rib_task.abort();
+}
+
+/// The second target of a failed multi-peer apply. It answers the preflight
+/// probe from Idle and the apply probe from Established without Route
+/// Refresh, so the retained source above already acknowledged the changed
+/// chain when this member's install is refused.
+const FAILING: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9));
+
+#[tokio::test]
+async fn failed_multi_peer_import_apply_keeps_gr_retained_routes() {
+    let mut fixture = retained_source().await;
+    let _ = install_import_recording_peer_at(&mut fixture.mgr, &key(FAILING), false, 1, None);
+
+    let failure = fixture
+        .mgr
+        .apply_resolved_policy_snapshot_classified(
+            vec![
+                ResolvedPeerPolicy {
+                    address: SOURCE,
+                    interface: None,
+                    import_policy: Some(deny_policy_chain()),
+                    export_policy: None,
+                },
+                ResolvedPeerPolicy {
+                    address: FAILING,
+                    interface: None,
+                    import_policy: Some(deny_policy_chain()),
+                    export_policy: None,
+                },
+            ],
+            false,
+        )
+        .await
+        .expect_err("the second member refuses the import change");
+    assert_eq!(
+        failure.kind,
+        PolicySnapshotFailureKind::FullyCompensated,
+        "the source's prior chain was restored: {}",
+        failure.message
+    );
+
+    assert_retention_and_advertisement_unchanged(&mut fixture).await;
+    fixture.rib_task.abort();
+}
+
+async fn assert_retention_and_advertisement_unchanged(fixture: &mut Retained) {
+    assert_eq!(
+        peer_retention(&fixture.rib_tx, fixture.source_peer)
+            .await
+            .stale_routes,
+        1,
+        "the RIB still holds the original row"
+    );
+    assert_eq!(loc_rib_count(&fixture.rib_tx).await, 1);
+    assert_eq!(advertised_count(&fixture.rib_tx, observer_peer()).await, 1);
+    // The query reply fences anything the RIB has already queued for this observer.
+    fixture.observer.drain();
+    assert!(fixture.observer.routes.contains(&prefix()));
+    assert!(!fixture.observer.withdrawn.contains(&prefix()));
+}
+
+async fn send_import_install(
+    fixture: &Retained,
+    policy: Option<PolicyChain>,
+    install: rustbgpd_transport::ImportPolicyInstall,
+) -> Result<(), rustbgpd_transport::PeerCommandError> {
+    let commands = fixture.mgr.peers[&key(SOURCE)].handle().commands_sender();
+    PeerHandle::update_import_policy_via(commands, policy, install).await
+}
+
+#[tokio::test]
+async fn equal_import_install_through_actor_keeps_retention() {
+    let mut fixture = retained_source().await;
+
+    // The manager never sends this command for an equal chain; the actor must
+    // keep the guard if one is sent directly.
+    send_import_install(
+        &fixture,
+        None,
+        rustbgpd_transport::ImportPolicyInstall::Change,
+    )
+    .await
+    .expect("an equal chain installs");
+    assert_retention_and_advertisement_unchanged(&mut fixture).await;
+    fixture.rib_task.abort();
+}
+
+#[tokio::test]
+async fn changed_import_install_through_actor_keeps_retention_until_commit() {
+    let mut fixture = retained_source().await;
+
+    send_import_install(
+        &fixture,
+        Some(deny_policy_chain()),
+        rustbgpd_transport::ImportPolicyInstall::Change,
+    )
+    .await
+    .expect("a changed chain installs on a non-Established session");
+    assert_retention_and_advertisement_unchanged(&mut fixture).await;
+    fixture.rib_task.abort();
+}
+
+#[tokio::test]
+async fn restore_import_install_through_actor_never_ends_retention() {
+    let mut fixture = retained_source().await;
+
+    // A restore installs a chain that differs from the session's, so the
+    // change test would fire if the install kind were not checked.
+    send_import_install(
+        &fixture,
+        Some(deny_policy_chain()),
+        rustbgpd_transport::ImportPolicyInstall::Restore,
+    )
+    .await
+    .expect("a restore installs on a non-Established session");
+    assert_retention_and_advertisement_unchanged(&mut fixture).await;
+    fixture.rib_task.abort();
+}
+
+#[tokio::test]
+async fn single_peer_import_hot_apply_purges_gr_retained_routes() {
+    let mut fixture = retained_source().await;
+
+    // A single-peer edit is its own commit: there is no later member whose
+    // failure could roll it back, so the change ends retention at once.
+    fixture
+        .mgr
+        .update_runtime_policies(SOURCE, Some(deny_policy_chain()), None)
+        .await
+        .expect("the single-peer import edit applies");
+
+    fixture.observer.await_withdrawn(prefix()).await;
+    assert_eq!(
+        await_retention(&fixture.rib_tx, fixture.source_peer, 0)
+            .await
+            .stale_routes,
+        0,
+        "a committed single-peer import change purges the retained rows"
+    );
+    await_loc_rib_count(&fixture.rib_tx, 0).await;
+    fixture.rib_task.abort();
+}
+
+#[tokio::test]
+async fn llgr_phase_import_change_purges_retained_routes() {
+    let mut config = make_config(SOURCE, SOURCE_ASN);
+    config.llgr_stale_time = 300;
+    let mut fixture = retained_source_with(config, graceful_open_llgr(SOURCE_ASN)).await;
+
+    // The family is LLGR-only, so the route is held in the LLGR phase with no
+    // GR timer: a surviving deadline beyond the 120 s restart time proves it.
+    let retention = await_retention(&fixture.rib_tx, fixture.source_peer, 1).await;
+    let remaining = retention
+        .next_deadline
+        .expect("LLGR retention arms a timer")
+        .saturating_duration_since(tokio::time::Instant::now());
+    assert!(
+        remaining > Duration::from_secs(200),
+        "the row is retained in the LLGR phase, not the 120 s GR phase: {remaining:?}"
+    );
+
+    fixture
+        .mgr
+        .apply_resolved_policy_snapshot(vec![ResolvedPeerPolicy {
+            address: SOURCE,
+            interface: None,
+            import_policy: Some(deny_policy_chain()),
+            export_policy: None,
+        }])
+        .await
+        .expect("the tightened import chain applies");
+
+    assert_eq!(
+        await_retention(&fixture.rib_tx, fixture.source_peer, 0)
+            .await
+            .stale_routes,
+        0,
+        "a changed import ends LLGR retention too"
     );
     await_loc_rib_count(&fixture.rib_tx, 0).await;
     fixture.rib_task.abort();

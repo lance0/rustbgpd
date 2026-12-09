@@ -10,6 +10,25 @@ use tokio::sync::{Notify, mpsc};
 use super::{ManagedPeer, ManagedPeerState, PeerManager};
 use crate::config::ResolvedNeighbor;
 
+/// A stub with no retained input acknowledges the replacement stop before exiting.
+pub(crate) fn acknowledge_test_shutdown(command: PeerCommand) -> PeerCommand {
+    match command {
+        PeerCommand::ShutdownForReplacement {
+            purged,
+            reason,
+            hard_reset,
+        } => {
+            let _ = purged.send(());
+            if hard_reset {
+                PeerCommand::Stop { reason }
+            } else {
+                PeerCommand::Shutdown
+            }
+        }
+        command => command,
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct EstablishedPolicyPeerAcks {
     state_queries: Arc<AtomicU32>,

@@ -591,6 +591,7 @@ impl PeerManager {
                     "dynamic rollback primary",
                     handle,
                     Some(super::lifecycle::FinalStop(None)),
+                    false,
                     tokio::time::Instant::now() + super::PEER_LIFECYCLE_COMMAND_TIMEOUT,
                 )
                 .await;

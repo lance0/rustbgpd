@@ -11,6 +11,7 @@ fn context() -> PolicySnapshotContext {
         operator_reads: OperatorReadAdmission::Served,
         install: rustbgpd_transport::ImportPolicyInstall::Change,
         reset_sessions: Vec::new(),
+        retention_purges: Vec::new(),
     }
 }
 
@@ -72,6 +73,7 @@ impl PeerManager {
             Some(&mut context.clean_state_window),
             None,
             context.operator_reads,
+            None,
             None,
             None,
         )
