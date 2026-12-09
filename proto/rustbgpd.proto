@@ -1618,7 +1618,9 @@ message PolicyStatement {
   optional string match_next_hop = 22;
   optional string match_aspa_validation = 23;
   // Supported EVPN route type match (1-6). u32 wire-shape because
-  // proto3 lacks u8; only the low byte is consumed. 0 / unset = no match.
+  // proto3 lacks u8; only the low byte is consumed. Unset = no
+  // route-type condition; an explicit value outside 1-6 (including 0)
+  // is rejected as invalid input.
   optional uint32 match_evpn_route_type = 24;
 }
 

@@ -152,6 +152,20 @@ fn parse_policy_statements(
             None
         };
 
+        // Supported EVPN route types are 1..=6 (RFC 7432 §7 / RFC 9136 /
+        // RFC 9251). 0 is out of range: a term whose only condition is 0
+        // would never match, so it is rejected rather than silently dead.
+        // Shared by TOML parsing and the runtime gRPC policy surface.
+        if let Some(route_type) = e.match_evpn_route_type
+            && !(1..=6).contains(&route_type)
+        {
+            return Err(ConfigError::InvalidPolicyEntry {
+                reason: format!(
+                    "match_evpn_route_type ({route_type}) is outside the supported range 1-6"
+                ),
+            });
+        }
+
         if let (Some(ge), Some(le)) = (e.match_as_path_length_ge, e.match_as_path_length_le)
             && ge > le
         {

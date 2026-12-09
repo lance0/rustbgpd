@@ -43,9 +43,17 @@ pub(crate) fn proto_statement_to_input(
         })
         .transpose()?;
 
-    // Supported EVPN route types are 1..=6; reserve headroom for
-    // future route types by accepting up to 0xFF without an
-    // upper-bound check. Reject only outright type-mismatch (>u8).
+    // Supported EVPN route types are 1..=6 (RFC 7432 §7 / RFC 9136 /
+    // RFC 9251). The field has presence, so an explicit 0 is
+    // distinguishable from unset and is rejected like any other
+    // out-of-range value rather than silently matching nothing.
+    if let Some(value) = statement.match_evpn_route_type
+        && !(1..=6).contains(&value)
+    {
+        return Err(Status::invalid_argument(format!(
+            "match_evpn_route_type {value} is outside the supported range 1-6"
+        )));
+    }
     let match_evpn_route_type = statement
         .match_evpn_route_type
         .map(u8::try_from)
