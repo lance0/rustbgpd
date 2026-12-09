@@ -5,6 +5,13 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
 
 ## Unreleased
 
+- Add `UpdateValidationOptions::allow_scoped_unspecified_link_local_next_hop`
+  (default off). When set, unicast `MP_REACH_NLRI` validation accepts the
+  32-octet `[::, fe80::/10]` next hop that BIRD sends by default on
+  link-local sessions, for IPv6 and, with
+  `allow_ipv4_link_local_mp_reach_next_hop`, for IPv4 over Extended Next Hop.
+  A bare `::`, `::` with a non-link-local second half and other SAFIs stay
+  invalid. Default validation is unchanged.
 - Encoding a `PathAttribute::Unknown` now clears the four reserved low flag
   bits (RFC 4271 §4.3: they MUST be zero when sent). An opaque attribute
   received with them set, such as an unrecognized optional-transitive

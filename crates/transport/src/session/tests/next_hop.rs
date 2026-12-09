@@ -5135,3 +5135,153 @@ async fn dropped_ipv6_next_hop_warns_once_across_outbound_slices() {
         );
     }
 }
+
+/// Raw unicast UPDATE with ORIGIN, `AS_PATH` and an `MP_REACH_NLRI` carrying
+/// `next_hop` verbatim as its next-hop field, so malformed lengths and
+/// values reach the receive path exactly as a peer would send them.
+fn raw_unicast_mp_reach_update(afi: Afi, next_hop: &[Ipv6Addr], pad: usize) -> UpdateMessage {
+    let mut attrs = vec![0x40, 1, 1, 0]; // ORIGIN = IGP
+    attrs.extend([0x40, 2, 6, 2, 1, 0, 0, 0xFD, 0xEA]); // AS_PATH seq [65002]
+    let mut mp = vec![0, if afi == Afi::Ipv4 { 1 } else { 2 }, 1];
+    let nh_len = next_hop.len() * 16 + pad;
+    mp.push(u8::try_from(nh_len).unwrap());
+    for address in next_hop {
+        mp.extend(address.octets());
+    }
+    mp.extend(std::iter::repeat_n(0, pad));
+    mp.push(0); // reserved
+    if afi == Afi::Ipv4 {
+        mp.extend([24, 10, 0, 0]); // 10.0.0.0/24
+    } else {
+        mp.extend([64, 0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 0]); // 2001:db8:1::/64
+    }
+    attrs.extend([0x80, 14, u8::try_from(mp.len()).unwrap()]);
+    attrs.extend(mp);
+    UpdateMessage {
+        withdrawn_routes: Bytes::new(),
+        path_attributes: Bytes::from(attrs),
+        nlri: Bytes::new(),
+    }
+}
+
+fn unicast_prefix(afi: Afi) -> Prefix {
+    if afi == Afi::Ipv4 {
+        Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24))
+    } else {
+        Prefix::V6(Ipv6Prefix::new("2001:db8:1::".parse().unwrap(), 64))
+    }
+}
+
+/// BIRD's default next hop on a link-local session is the 32-octet
+/// `[::, fe80::x]` form, and BIRD never negotiates capability 77. A scoped
+/// session imports it with the link-local next hop on its interface, and
+/// `::` never reaches selection or export.
+#[tokio::test]
+async fn scoped_session_without_capability_77_accepts_unspecified_global_link_local_pair() {
+    let unspecified = Ipv6Addr::UNSPECIFIED;
+    let link_local: Ipv6Addr = "fe80::2".parse().unwrap();
+    for afi in [Afi::Ipv4, Afi::Ipv6] {
+        let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+        configure_scoped_link_local_peer(&mut session);
+        let mut neg = negotiated_session(65002, true);
+        neg.negotiated_families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+        assert!(!neg.link_local_next_hop);
+        session.negotiated = Some(Arc::new(neg));
+        session
+            .process_update(raw_unicast_mp_reach_update(
+                afi,
+                &[unspecified, link_local],
+                0,
+            ))
+            .await;
+        let RibUpdate::RoutesReceived { announced, .. } = rib_rx.try_recv().unwrap() else {
+            panic!("expected routes");
+        };
+        assert_eq!(announced.len(), 1, "{afi:?}");
+        let route = &announced[0];
+        assert_eq!(route.prefix, unicast_prefix(afi));
+        assert_eq!(route.next_hop, IpAddr::V6(link_local));
+        assert_eq!(route.link_local_next_hop, None);
+        let scope = route.next_hop_scope.as_ref().expect("interface scope");
+        assert_eq!((scope.interface.as_ref(), scope.ifindex), ("eth1", 7));
+        assert_single_malformed_disposition(&session, "none");
+
+        // Export from the stored route: never `::`, never the link-local
+        // off its link.
+        for remote_asn in [65003, 65001] {
+            let (mut global, _rx) = make_test_session_with_rib(65001, remote_asn);
+            global.config.local_ipv6_nexthop = Some("2001:db8::ffff".parse().unwrap());
+            let mut neg = negotiated_session(remote_asn, true);
+            neg.negotiated_families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+            global.negotiated = Some(Arc::new(neg));
+            let profile = export::SessionExportProfile::capture(&global);
+            let result = profile.prepare_unicast_candidate(route, None);
+            if remote_asn == 65001 {
+                // iBGP keeps the next hop, which is usable only on its link.
+                assert!(matches!(
+                    result,
+                    Err(ExportProbeError::LinkLocalNextHopScope)
+                ));
+            } else if afi == Afi::Ipv6 {
+                let Ok(export::PreparedUnicastCandidate::Mp {
+                    next_hop,
+                    link_local_next_hop,
+                    ..
+                }) = result
+                else {
+                    panic!("expected an IPv6 MP_REACH to the eBGP peer");
+                };
+                assert_eq!(next_hop, "2001:db8::ffff".parse::<IpAddr>().unwrap());
+                assert_eq!(link_local_next_hop, None);
+            }
+        }
+    }
+}
+
+/// The relaxation is only for a link-local second half on a scoped
+/// session; every other unspecified or link-local-only form stays
+/// treat-as-withdraw, and a malformed length is still rejected.
+#[tokio::test]
+async fn unspecified_or_link_local_only_next_hop_stays_invalid_outside_scoped_pair() {
+    let unspecified = Ipv6Addr::UNSPECIFIED;
+    let link_local: Ipv6Addr = "fe80::2".parse().unwrap();
+    let global: Ipv6Addr = "2001:db8::2".parse().unwrap();
+    let cases: [(bool, &[Ipv6Addr], usize, &str); 6] = [
+        (false, &[unspecified, link_local], 0, "treat_as_withdraw"),
+        (true, &[unspecified], 0, "treat_as_withdraw"),
+        (true, &[unspecified, global], 0, "treat_as_withdraw"),
+        (true, &[link_local], 0, "treat_as_withdraw"),
+        (true, &[unspecified, link_local], 8, "session_reset"),
+        (
+            true,
+            &[unspecified, link_local, unspecified],
+            0,
+            "session_reset",
+        ),
+    ];
+    for (scoped, next_hop, pad, disposition) in cases {
+        let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+        if scoped {
+            configure_scoped_link_local_peer(&mut session);
+        }
+        let (client, _server) = connected_stream_pair().await;
+        session.test_install_stream(client);
+        establish_test_session(&mut session, 65002).await;
+        let mut neg = negotiated_session(65002, true);
+        neg.negotiated_families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+        install_test_negotiated_session(&mut session, neg);
+        rfc7606_drain(&mut rib_rx);
+        session
+            .process_update(raw_unicast_mp_reach_update(Afi::Ipv6, next_hop, pad))
+            .await;
+        while let Ok(message) = rib_rx.try_recv() {
+            if let RibUpdate::RoutesReceived { announced, .. } = message {
+                assert!(
+                    announced.is_empty(),
+                    "scoped={scoped} {next_hop:?} pad={pad} must not install"
+                );
+            }
+        }
+        assert_single_malformed_disposition(&session, disposition);
+    }
+}

@@ -105,6 +105,14 @@ pub struct UpdateValidationOptions {
     /// capability 77 negotiation. IPv4 also requires Extended Next Hop and
     /// `allow_ipv4_link_local_mp_reach_next_hop` to be set.
     pub link_local_next_hop: bool,
+    /// Permit a 32-octet unicast next hop whose global half is unspecified
+    /// (`::`) and whose second half is link-local, as BIRD sends by default on
+    /// link-local sessions (RFC 2545 §3 32-octet form). Set this only on a
+    /// scoped link-local session, which supplies the interface for the
+    /// link-local address. IPv4 also requires
+    /// `allow_ipv4_link_local_mp_reach_next_hop`. A bare `::`, or `::` with a
+    /// non-link-local second half, stays invalid.
+    pub allow_scoped_unspecified_link_local_next_hop: bool,
 }
 /// Well-known attribute type codes that MUST be present when NLRI is advertised.
 const MANDATORY_ATTRS: &[u8] = &[attr_type::ORIGIN, attr_type::AS_PATH];
@@ -198,11 +206,16 @@ pub fn validate_update_attributes_with_context(
                     )
                     && mp.safi == Safi::Unicast
                     && (mp.afi != crate::capability::Afi::Ipv4 || allow_link_local_primary);
+                let unspecified_with_link_local = options
+                    .allow_scoped_unspecified_link_local_next_hop
+                    && mp.safi == Safi::Unicast
+                    && (mp.afi == crate::capability::Afi::Ipv6 || allow_link_local_primary);
                 check_mp_reach_next_hop(
                     mp.next_hop,
                     mp.link_local_next_hop,
                     allow_link_local_primary,
                     negotiated_link_local,
+                    unspecified_with_link_local,
                 )
             }
             _ => Ok(()),
@@ -342,6 +355,7 @@ fn check_mp_reach_next_hop(
     link_local: Option<std::net::Ipv6Addr>,
     allow_link_local_primary: bool,
     negotiated_link_local: bool,
+    unspecified_with_link_local: bool,
 ) -> Result<(), UpdateError> {
     match addr {
         IpAddr::V4(v4) => check_next_hop(v4)?,
@@ -350,6 +364,9 @@ fn check_mp_reach_next_hop(
                 true
             } else if allow_link_local_primary && is_ipv6_link_local(&v6) {
                 link_local.is_some_and(|ll| ll == v6)
+            } else if unspecified_with_link_local && v6.is_unspecified() {
+                // The second half is checked for fe80::/10 below.
+                link_local.is_some()
             } else {
                 is_valid_ipv6_nexthop(&v6)
             };
@@ -838,6 +855,75 @@ mod tests {
         );
     }
     #[test]
+    fn unspecified_global_with_link_local_requires_scoped_opt_in() {
+        use crate::attribute::MpReachNlri;
+        use crate::capability::Afi;
+        let attrs = |afi, safi, next_hop: &str, link_local: Option<&str>| {
+            vec![
+                PathAttribute::Origin(Origin::Igp),
+                PathAttribute::AsPath(AsPath {
+                    segments: vec![AsPathSegment::AsSequence(vec![65001])],
+                }),
+                PathAttribute::MpReachNlri(Box::new(MpReachNlri {
+                    afi,
+                    safi,
+                    next_hop: next_hop.parse().unwrap(),
+                    link_local_next_hop: link_local.map(|ll| ll.parse().unwrap()),
+                    announced: vec![],
+                    flowspec_announced: vec![],
+                    evpn_announced: vec![],
+                    bgpls_announced: vec![],
+                    labeled_announced: vec![],
+                    vpn_announced: vec![],
+                    rtc_announced: vec![],
+                    vpn_flowspec_announced: vec![],
+                })),
+            ]
+        };
+        let scoped = |enhe| UpdateValidationOptions {
+            allow_scoped_unspecified_link_local_next_hop: true,
+            allow_ipv4_link_local_mp_reach_next_hop: enhe,
+            ..Default::default()
+        };
+        let check = |attrs: &[PathAttribute], options| {
+            validate_update_attributes_with_options(attrs, true, false, true, options)
+        };
+        // BIRD's default 32-octet form on a scoped session.
+        let ipv6 = attrs(Afi::Ipv6, Safi::Unicast, "::", Some("fe80::2"));
+        assert!(check(&ipv6, scoped(false)).is_ok());
+        let ipv4 = attrs(Afi::Ipv4, Safi::Unicast, "::", Some("fe80::2"));
+        assert!(check(&ipv4, scoped(true)).is_ok());
+        // Rejected without the opt-in, for IPv4 without Extended Next Hop
+        // context, for other SAFIs, and without a link-local second half.
+        let rejected = [
+            (ipv6.clone(), UpdateValidationOptions::default()),
+            (ipv4, scoped(false)),
+            (
+                attrs(Afi::Ipv6, Safi::LabeledUnicast, "::", Some("fe80::2")),
+                scoped(false),
+            ),
+            (attrs(Afi::Ipv6, Safi::Unicast, "::", None), scoped(true)),
+            (
+                attrs(Afi::Ipv6, Safi::Unicast, "::", Some("2001:db8::2")),
+                scoped(true),
+            ),
+            (
+                attrs(Afi::Ipv6, Safi::Unicast, "::", Some("::")),
+                scoped(true),
+            ),
+            // A bare link-local still needs capability 77.
+            (
+                attrs(Afi::Ipv6, Safi::Unicast, "fe80::2", None),
+                scoped(true),
+            ),
+        ];
+        for (attrs, options) in rejected {
+            let error = check(&attrs, options).unwrap_err();
+            assert_eq!(error.subcode, update_subcode::INVALID_NEXT_HOP);
+            assert_eq!(error.disposition, ErrorDisposition::TreatAsWithdraw);
+        }
+    }
+    #[test]
     fn negotiated_link_local_ipv4_requires_extended_next_hop_context() {
         use crate::attribute::MpReachNlri;
         use crate::capability::Afi;
@@ -871,6 +957,7 @@ mod tests {
                     UpdateValidationOptions {
                         link_local_next_hop: true,
                         allow_ipv4_link_local_mp_reach_next_hop: enhe,
+                        ..Default::default()
                     },
                 );
                 assert_eq!(result.is_ok(), afi == Afi::Ipv6 || enhe);

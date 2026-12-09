@@ -294,8 +294,10 @@ cargo run -p rustbgpd-wire --features tokio-codec --example tokio_codec
 - **`UpdateValidationOptions`** (`#[non_exhaustive]`; start from `default()`) —
   opt-in relaxations for `validate_update_attributes_with_options`, e.g.
   accepting a link-local-primary IPv4 `MP_REACH_NLRI` next-hop on a scoped
-  unnumbered session (RFC 8950) or, with `link_local_next_hop`, a link-local
-  unicast next hop after capability 77 negotiation
+  unnumbered session (RFC 8950), with `link_local_next_hop`, a link-local
+  unicast next hop after capability 77 negotiation, or, with
+  `allow_scoped_unspecified_link_local_next_hop`, the 32-octet
+  `[::, link-local]` unicast next hop on a scoped link-local session
 - **`DecodeError`** / **`EncodeError`** — structured error types via `thiserror`
 - **`UpdateMessage::build`** / **`UpdateMessage::try_build`** — build a wire
   UPDATE from typed components; `try_build` is the fallible counterpart that

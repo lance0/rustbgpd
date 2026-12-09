@@ -1904,6 +1904,35 @@ impl PeerSession {
             MalformedUpdateReason::OptionalAttribute,
         ))
     }
+    /// RFC 2545 §3 32-octet unicast next hops on a scoped link-local
+    /// session, after validation and before ASPA, policy and the RIB. The
+    /// unspecified-plus-link-local form (BIRD's default) becomes the
+    /// link-local alone on every scoped session, so `::` never reaches
+    /// selection or export. With capability 77 the draft also prefers the
+    /// second slot of a link-local-plus-link-local pair. The receiving
+    /// interface scope is attached at import.
+    fn normalize_scoped_link_local_next_hops(&self, parsed: &mut ParsedUpdate) {
+        if !self.is_scoped_link_local_peer() {
+            return;
+        }
+        let negotiated = self
+            .negotiated
+            .as_ref()
+            .is_some_and(|n| n.link_local_next_hop);
+        for attr in &mut parsed.attributes {
+            if let PathAttribute::MpReachNlri(mp) = attr
+                && mp.safi == Safi::Unicast
+                && matches!(mp.afi, Afi::Ipv4 | Afi::Ipv6)
+                && let IpAddr::V6(primary) = mp.next_hop
+                && (primary.is_unspecified() || (negotiated && is_ipv6_link_local(&primary)))
+                && let Some(link_local) = mp.link_local_next_hop
+                && is_ipv6_link_local(&link_local)
+            {
+                mp.next_hop = IpAddr::V6(link_local);
+                mp.link_local_next_hop = None;
+            }
+        }
+    }
     pub(super) fn is_scoped_link_local_peer(&self) -> bool {
         matches!(self.peer_ip, IpAddr::V6(v6) if is_ipv6_link_local(&v6))
             && self.config.peer_interface.is_some()
@@ -2547,28 +2576,6 @@ impl PeerSession {
             })
             .collect();
         let mut parsed = revised.update;
-        // The draft prefers the second slot in legacy LL+LL and ::+LL forms.
-        // Normalize before validation and policy, preserving interface scope.
-        if self.is_scoped_link_local_peer()
-            && self
-                .negotiated
-                .as_ref()
-                .is_some_and(|n| n.link_local_next_hop)
-        {
-            for attr in &mut parsed.attributes {
-                if let PathAttribute::MpReachNlri(mp) = attr
-                    && mp.safi == Safi::Unicast
-                    && matches!(mp.afi, Afi::Ipv4 | Afi::Ipv6)
-                    && let IpAddr::V6(primary) = mp.next_hop
-                    && (primary.is_unspecified() || is_ipv6_link_local(&primary))
-                    && let Some(link_local) = mp.link_local_next_hop
-                    && is_ipv6_link_local(&link_local)
-                {
-                    mp.next_hop = IpAddr::V6(link_local);
-                    mp.link_local_next_hop = None;
-                }
-            }
-        }
         for (route_type, discarded) in evpn_discarded {
             self.record_evpn_discard(route_type, discarded);
         }
@@ -2656,6 +2663,8 @@ impl PeerSession {
                 .negotiated
                 .as_ref()
                 .is_some_and(|n| n.link_local_next_hop);
+        validation_options.allow_scoped_unspecified_link_local_next_hop =
+            self.is_scoped_link_local_peer();
         let mut validation_payload: Option<(u8, Vec<u8>)> = None;
         // The session-reset next-hop length check runs first so a weaker
         // validation error cannot mask it (RFC 7606 §3 (h)).
@@ -2818,6 +2827,7 @@ impl PeerSession {
             .await;
             return;
         }
+        self.normalize_scoped_link_local_next_hops(&mut parsed);
         // draft-ietf-sidrops-aspa-verification-31 §5.1: rustbgpd applies the
         // RFC 4271 §6.3 first-AS check before ASPA verification and treats a
         // mismatch with the negotiated eBGP neighbor AS as withdraw (RFC 7606). For
