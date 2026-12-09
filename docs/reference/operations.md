@@ -2346,9 +2346,11 @@ For `authoritative_cohort`, a refused cohort counts once per batch command.
 If 700 members of one cohort are submitted in seven batches of 100 and each
 batch refuses the move, the counter rises by seven, not one or 700. A shared
 move that succeeds adds zero. `ineligible_shape` covers mixed destinations
-within a source group, no members ready for a shared move, incompatible group
-keys, an occupied destination with a dataset-dependent policy, a per-client-best
-source that cannot use a speculative destination, or an empty cohort.
+within a source group, incompatible group keys, an occupied destination with
+a dataset-dependent policy, a per-client-best source that cannot use a
+speculative destination, or an empty cohort. When no member is ready for a
+shared move, the batch counts `ineligible_shape` only if it did not already
+count an admission-proof refusal for that cohort.
 `slot_busy` means another job held the needed slot. `unpublished_table` means
 the source table was absent. `inventory_rejected` means the source had
 OTC-blocked routes or the shared delta could not represent the members'
@@ -2358,8 +2360,11 @@ control communities are unchanged move with the shared cohort under shared
 rules. `rs_control_member` counts each route-server member that the shared
 move hands to its own whole-table resync instead: one held by selection
 deferral, or one holding an exact-export refusal, while the moved routes
-carry RFC 7947 control communities. These decisions are separate from an earlier `clean_transition`
-handoff, if there was one.
+carry RFC 7947 control communities. A held member whose admission proof was
+refused takes the paced per-member policy change instead. Each such handback
+counts once under `peer_limit`, `daemon_limit` or `allocation_failure`, even
+when other members move together. These decisions are separate from an earlier
+`clean_transition` handoff, if there was one.
 
 #### Upgrading policy-transition dashboards
 

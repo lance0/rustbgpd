@@ -624,4 +624,104 @@ async fn a_drained_writer_retries_before_another_same_family_replay_finishes() {
     }
 }
 
+/// OLD denies a received IPv6 row and NEW permits it during the hold; both refused successors lack it until release.
+#[test]
+fn refused_held_movers_receive_a_newly_permitted_ipv6_row_only_at_release() {
+    let (mut fleet, [mut refused_a, mut refused_b]) = seed(0, true);
+    let added = Prefix::V6(Ipv6Prefix::new("2001:db8:54::".parse().unwrap(), 48));
+    let expected: HashSet<_> = refused_a.routes.keys().copied().collect();
+    assert!(expected.contains(&(added, 0)));
+    // OLD denies the received row outright: neither successor has it.
+    replace(
+        &mut fleet.manager,
+        &fleet.members,
+        &deny_prefixes_chain(&[added]),
+    );
+    refused_a.read(&mut fleet.receivers[0]);
+    refused_b.read(&mut fleet.receivers[1]);
+    assert!(
+        !refused_a.routes.contains_key(&(added, 0)) && !refused_b.routes.contains_key(&(added, 0)),
+        "OLD still carried the denied row"
+    );
+    // Populate NEW before the hold: its shared delta really contains `added`.
+    let next = community_chain(NEW);
+    replace(&mut fleet.manager, &fleet.members[3..], &next);
+    configure(&mut fleet, &[(FIRST, &[V6])]);
+    let (messages, _waiter_rx) = waiter(FIRST, 11, &[V6]);
+    for message in messages {
+        fleet.manager.handle_update(message);
+    }
+    assert!(fleet.manager.selection_deferred(V6));
+    let m = &mut fleet.manager;
+    m.pending_group_admitted.set_test_peer_limit(0);
+    for &peer in &fleet.members[..2] {
+        m.release_group_admitted_keys(peer);
+        assert!(!m.capture_group_admitted_keys_for_send(peer));
+        assert!(m.admission_proof_refused(peer));
+    }
+    m.pending_group_admitted
+        .set_test_peer_limit(crate::manager::update_groups::admitted_recovery::PEER_LIMIT_BYTES);
+    refused_a.read(&mut fleet.receivers[0]);
+    refused_b.read(&mut fleet.receivers[1]);
+    refused_a.order.clear();
+    refused_b.order.clear();
+    let deferred = m
+        .apply_export_policy_replacements_deferring_residual(batch_replacements(
+            &fleet.members[..3],
+            &next,
+        ))
+        .unwrap();
+    refused_a.read(&mut fleet.receivers[0]);
+    refused_b.read(&mut fleet.receivers[1]);
+    let assert_held = |client: &Client| {
+        assert!(
+            !client
+                .order
+                .iter()
+                .any(|&(announce, p, _)| announce && matches!(p, Prefix::V6(_))),
+            "ordinary IPv6 announcement before release"
+        );
+        assert!(!client.routes.contains_key(&(added, 0)));
+    };
+    assert_held(&refused_a);
+    assert_held(&refused_b);
+    assert_eq!(deferred.as_slice(), &fleet.members[..2]);
+    let receipt = m.authoritative_transition_receipts.last().unwrap();
+    assert_eq!((receipt.shared_members, receipt.deferred_members), (1, 2));
+    finish_paced_replacements(m, deferred, &next);
+    refused_a.read(&mut fleet.receivers[0]);
+    refused_b.read(&mut fleet.receivers[1]);
+    assert_held(&refused_a);
+    assert_held(&refused_b);
+    m.handle_update(eor(FIRST, 11, V6));
+    for _ in 0..POLLS {
+        refused_a.read(&mut fleet.receivers[0]);
+        refused_b.read(&mut fleet.receivers[1]);
+        let release = m.unicast_release_runnable();
+        let late = m.next_late_release_join().is_some();
+        let tick = m.resync_tick_pending();
+        if !release && !late && !tick {
+            break;
+        }
+        if release {
+            m.advance_unicast_release();
+        }
+        if late {
+            m.recover_late_release_join();
+        }
+        if tick {
+            m.resync_dirty_peers_bounded();
+        }
+    }
+    refused_a.read(&mut fleet.receivers[0]);
+    refused_b.read(&mut fleet.receivers[1]);
+    for client in [&refused_a, &refused_b] {
+        assert_eq!(
+            client.routes.keys().copied().collect::<HashSet<_>>(),
+            expected
+        );
+        assert_eq!(client.routes[&(added, 0)], (peer_v4(SOURCE), vec![NEW]));
+    }
+}
+
 mod retry_rotation;

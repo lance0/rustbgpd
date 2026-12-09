@@ -3,6 +3,7 @@
 //! unknown, never stale in either direction.
 
 use super::*;
+use crate::update::OutboundRouteUpdate;
 
 fn reconnect(notification: bool) -> Op {
     Op::Reconnect {
@@ -191,4 +192,127 @@ fn proofless_withdrawal_needs_local_provenance() {
     assert_eq!(plan(&[stale]), None, "an unproven withdrawal");
     assert_eq!(plan(&[local, stale]), None, "one unproven key in the page");
     assert_eq!(plan(&[]), Some(receipt), "a marker moves nothing");
+}
+
+fn drain_successor(
+    rx: &mut mpsc::Receiver<OutboundRouteUpdate>,
+    wire: &mut HashSet<(Prefix, u32)>,
+    released: bool,
+) {
+    while let Ok(update) = rx.try_recv().map(delivered) {
+        for key in update.unicast_withdrawals() {
+            // Release without proof can repeat the withdrawal of the host
+            // this session received. No other absent identity qualifies.
+            assert!(
+                wire.remove(key) || (released && *key == (prefix(0), 0)),
+                "withdrew unadmitted identity {key:?}"
+            );
+        }
+        for (i, row) in update.announce.iter().enumerate() {
+            if update.announces(i) {
+                wire.insert((row.prefix, row.path_id));
+            }
+        }
+    }
+}
+
+/// A reconnect retains only its local host during the hold. Moving it must
+/// not debit a frozen group row the new session never received.
+#[test]
+fn proofless_cohort_move_keeps_the_successor_receipt_honest() {
+    use super::super::update_groups::{batch_replacements, finish_paced_replacements};
+    let mut h = Harness::new(refusal_config(false, false));
+    let rt = Rc::clone(&h.rt);
+    let _clock = rt.enter();
+    let sibling = Ipv4Addr::new(192, 0, 2, 94);
+    let _sibling_writer = connect(&mut h.manager, sibling, 64, false, false);
+    start_hold(&mut h, &[received(1)]).unwrap();
+    for op in [
+        Op::RefuseProof {
+            required: false,
+            cause: RefusalCause::PeerLimit,
+        },
+        inject_path(0, 1),
+        reconnect(true),
+        Op::Drain,
+    ] {
+        h.apply(&op);
+        h.observe().unwrap();
+        if matches!(op, Op::Drain) {
+            h.drain().unwrap();
+        }
+    }
+    let peer = peer_v4(OBSERVER);
+    assert!(h.manager.selection_deferred(FAMILY));
+    assert_eq!(
+        h.manager.group_recovery_fallback(peer),
+        Some(crate::manager::update_groups::RecoveryFallbackCause::PeerLimit)
+    );
+    assert!(!h.manager.dirty_peers.contains(&peer));
+    assert!(h.manager.grouped_member_of(peer).is_some());
+    assert_eq!(
+        h.manager.grouped_member_of(peer),
+        h.manager.grouped_member_of(peer_v4(sibling))
+    );
+    let mut wire: HashSet<_> = h.wire.keys().copied().collect();
+    assert_eq!(wire, HashSet::from([(prefix(0), 0)]));
+    assert_eq!(
+        h.manager.initial_group_admitted_counts(peer),
+        Some([1, 0, 0, 0, 1, 0, 1, 0])
+    );
+    let policy = deny_prefixes_chain(&[prefix(0)]);
+    let cohort = [peer, peer_v4(sibling)];
+    let deferred = h
+        .manager
+        .apply_export_policy_replacements_deferring_residual(batch_replacements(&cohort, &policy))
+        .unwrap();
+    assert_eq!(deferred, cohort);
+    drain_successor(&mut h.rx, &mut wire, false);
+    assert_eq!(wire, HashSet::from([(prefix(0), 0)]));
+    finish_paced_replacements(&mut h.manager, deferred, &policy);
+    drain_successor(&mut h.rx, &mut wire, false);
+    assert!(wire.is_empty(), "the paced command must withdraw the host");
+    if let Some(receipt) = h.manager.initial_group_admitted_counts(peer) {
+        assert_eq!(
+            receipt, [0; 8],
+            "a retained receipt must match the empty wire"
+        );
+    }
+    h.manager
+        .distribute_scoped_resync([peer], HashMap::new(), false);
+    drain_successor(&mut h.rx, &mut wire, false);
+    assert!(wire.is_empty());
+    h.manager.handle_update(RibUpdate::EndOfRib {
+        peer: peer_v4(WAITER),
+        session_id: WAITER_SESSION,
+        afi: FAMILY.0,
+        safi: FAMILY.1,
+    });
+    for _ in 0..16 {
+        drain_successor(&mut h.rx, &mut wire, true);
+        let release = h.manager.unicast_release_runnable();
+        let tick = h.manager.resync_tick_pending();
+        if !release && !tick {
+            break;
+        }
+        if release {
+            h.manager.advance_unicast_release();
+        }
+        if tick {
+            h.manager.resync_dirty_peers_bounded();
+        }
+    }
+    drain_successor(&mut h.rx, &mut wire, true);
+    assert_eq!(
+        wire,
+        HashSet::from([(prefix(1), 0)]),
+        "release delivered the received row the successor never had"
+    );
+    if let Some(receipt) = h.manager.initial_group_admitted_counts(peer) {
+        assert_eq!(
+            receipt,
+            [1, 0, 0, 0, 1, 0, 1, 0],
+            "a retained receipt must match the released wire"
+        );
+    }
 }

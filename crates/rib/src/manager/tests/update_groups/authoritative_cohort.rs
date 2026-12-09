@@ -4,6 +4,8 @@
 use super::*;
 use crate::manager::initial_member_replay::PacedFallbackCause;
 
+mod deferred_refused_work;
+
 /// An RFC 7947 control administrator distinct from `community_chain`'s
 /// 65000-administered tags, so only the injected row is control-tagged.
 const CONTROL_ASN: u32 = 64_500;
