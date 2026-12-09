@@ -1401,6 +1401,7 @@ policy chain_default_permit {
                 default_action: rustbgpd_policy::PolicyAction::Permit,
             },
             rpol: Some(compiled),
+            honor_tail: false,
         }]);
 
     let (tx, rx) = mpsc::channel(64);

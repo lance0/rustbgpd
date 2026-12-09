@@ -128,6 +128,7 @@ fn named_permit_chain() -> PolicyChain {
             default_action: PolicyAction::Permit,
         },
         rpol: None,
+        honor_tail: false,
     }])
 }
 

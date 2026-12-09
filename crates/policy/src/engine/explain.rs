@@ -121,6 +121,10 @@ pub struct ChainStatementTrace {
 /// path. `None` / empty chains return `Permit` with no steps, matching
 /// `evaluate_chain_with_attribution`'s implicit-permit contract.
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one walk mirroring the live chain walk member by member; splitting would decouple them"
+)]
 pub fn explain_chain_statements(
     chain: Option<&PolicyChain>,
     ctx: &RouteContext<'_>,
@@ -176,6 +180,21 @@ pub fn explain_chain_statements(
             }
             continue;
         }
+        // Same honor-tail context as the live walk.
+        let tail = if named.honor_tail {
+            super::honor_tail_communities(
+                ctx.communities,
+                Some(&accumulated),
+                super::honor_marker(&named.policy),
+            )
+        } else {
+            None
+        };
+        let tail_ctx = tail.as_deref().map(|communities| RouteContext {
+            communities,
+            ..*ctx
+        });
+        let ctx = tail_ctx.as_ref().unwrap_or(ctx);
         let matched = named.policy.entries.iter().position(|e| e.matches(ctx));
         let (statement_index, mut action, matched_conditions, mut modifications) = match matched {
             Some(index) => {

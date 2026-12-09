@@ -713,6 +713,40 @@ impl RouteModifications {
     }
 }
 
+/// The standard communities an honor tail reads: the received ones plus
+/// the `staged` adds. Staged removes are not subtracted, so an operator
+/// remove cannot hide a received marker from the tail. `None` (read the
+/// received slice as is) unless the adds carry the tail's `marker` and the
+/// received communities lack it, so a route tagged with other communities
+/// allocates nothing. A tail of another shape (`marker` `None`) takes the
+/// union whenever anything is staged. The live walk, the dry run and
+/// explain share this, so they cannot disagree.
+pub(crate) fn honor_tail_communities(
+    received: &[u32],
+    staged: Option<&RouteModifications>,
+    marker: Option<u32>,
+) -> Option<Vec<u32>> {
+    let added = &staged?.communities_add;
+    let changes_match = match marker {
+        Some(marker) => added.contains(&marker) && !received.contains(&marker),
+        None => !added.is_empty(),
+    };
+    changes_match.then(|| [received, added.as_slice()].concat())
+}
+
+/// The one standard community an honor tail matches: its single
+/// statement's single `match_community` criterion. `None` for any other
+/// shape.
+pub(crate) fn honor_marker(policy: &Policy) -> Option<u32> {
+    match policy.entries.as_slice() {
+        [statement] => match statement.match_community.as_slice() {
+            [CommunityMatch::Standard { value }] => Some(*value),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Merge add/remove lists where equality is exact and later policy wins.
 fn merge_exact_list<T: Clone + Eq + Hash>(
     current_add: &mut Vec<T>,
@@ -1408,9 +1442,25 @@ pub struct NamedPolicy {
     /// of the same `.rpol` source compare equal, an edited file
     /// compares unequal.
     pub rpol: Option<Arc<CompiledChain>>,
+    /// A built-in RFC 7999 / RFC 8326 honor tail appended by the config
+    /// resolver ([`honor_tail`](Self::honor_tail)). Its guards read the
+    /// received standard communities plus those earlier members staged
+    /// to add, so a policy-added `BLACKHOLE` or `GRACEFUL_SHUTDOWN` is
+    /// honored like a received one. Every configured policy is `false`
+    /// and reads the original route.
+    pub honor_tail: bool,
 }
 
 impl NamedPolicy {
+    /// A built-in honor tail; see [`honor_tail`](Self#structfield.honor_tail).
+    #[must_use]
+    pub fn honor_tail(policy: Policy) -> Self {
+        Self {
+            honor_tail: true,
+            ..Self::from(policy)
+        }
+    }
+
     /// An `.rpol`-backed chain member: `compiled` must be a
     /// single-policy chain from `RpolFile::compile_policy`.
     #[must_use]
@@ -1422,6 +1472,7 @@ impl NamedPolicy {
                 default_action: PolicyAction::Permit,
             },
             rpol: Some(compiled),
+            honor_tail: false,
         }
     }
 }
@@ -1432,6 +1483,7 @@ impl From<Policy> for NamedPolicy {
             name: None,
             policy,
             rpol: None,
+            honor_tail: false,
         }
     }
 }

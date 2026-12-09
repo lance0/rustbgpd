@@ -49,4 +49,16 @@ fuzz_target!(|bytes: [u8; 8]| {
         assert_eq!(deny_index + 1, trace.steps.len());
     }
     assert_eq!(trace.action, live.action);
+    let compiled = chain.compiled();
+    let mut hits = compiled.zero_term_hits();
+    assert_eq!(compiled.evaluate_recording_hits(&context, &mut hits), live);
+    // A full walk (no deny): explain and the dry run agree on which
+    // statement each member matched, honor tails included.
+    if trace.steps.len() == chain.policies.len() {
+        for (step, policy_hits) in trace.steps.iter().zip(&hits) {
+            if let Some(index) = step.statement_index {
+                assert!(policy_hits[index] > 0, "explain matched an unhit statement");
+            }
+        }
+    }
 });

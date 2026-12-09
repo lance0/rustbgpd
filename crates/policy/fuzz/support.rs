@@ -81,6 +81,7 @@ pub fn toml_chain(recipe: &ChainRecipe) -> PolicyChain {
                 default_action: PolicyAction::Permit,
             },
             rpol: None,
+            honor_tail: false,
         });
     }
     let mut chain = PolicyChain::default();
@@ -122,7 +123,80 @@ policy donor {
             Arc::new(donor.clone()),
         ));
     }
+    if recipe.selector & 1 == 1 {
+        push_honor_tails(&mut chain, recipe.selector);
+    }
     chain
+}
+
+/// Stage an add of one honor marker (then sometimes a later remove of it)
+/// and end the chain with the resolver's two built-in honor tails, so
+/// parity fuzzing reaches tails reading staged adds.
+fn push_honor_tails(chain: &mut PolicyChain, selector: u8) {
+    use rustbgpd_wire::{COMMUNITY_BLACKHOLE, COMMUNITY_GRACEFUL_SHUTDOWN, COMMUNITY_NO_ADVERTISE};
+
+    let marker = if selector & 2 == 0 {
+        COMMUNITY_BLACKHOLE
+    } else {
+        COMMUNITY_GRACEFUL_SHUTDOWN
+    };
+    let permit = |match_community: Option<u32>, modifications| Policy {
+        entries: vec![PolicyStatement {
+            prefix: None,
+            ge: None,
+            le: None,
+            action: PolicyAction::Permit,
+            match_community: match_community
+                .map(|value| CommunityMatch::Standard { value })
+                .into_iter()
+                .collect(),
+            match_as_path: None,
+            match_neighbor_set: None,
+            match_route_type: None,
+            match_evpn_route_type: None,
+            match_rpki_validation: None,
+            match_aspa_validation: None,
+            match_as_path_length_ge: None,
+            match_as_path_length_le: None,
+            match_local_pref_ge: None,
+            match_local_pref_le: None,
+            match_med_ge: None,
+            match_med_le: None,
+            match_next_hop: None,
+            modifications,
+        }],
+        default_action: PolicyAction::Permit,
+    };
+    chain.policies.push(NamedPolicy::from(permit(
+        None,
+        RouteModifications {
+            communities_add: vec![marker],
+            ..RouteModifications::default()
+        },
+    )));
+    if selector & 4 != 0 {
+        chain.policies.push(NamedPolicy::from(permit(
+            None,
+            RouteModifications {
+                communities_remove: vec![marker],
+                ..RouteModifications::default()
+            },
+        )));
+    }
+    chain.policies.push(NamedPolicy::honor_tail(permit(
+        Some(COMMUNITY_GRACEFUL_SHUTDOWN),
+        RouteModifications {
+            set_local_pref: Some(0),
+            ..RouteModifications::default()
+        },
+    )));
+    chain.policies.push(NamedPolicy::honor_tail(permit(
+        Some(COMMUNITY_BLACKHOLE),
+        RouteModifications {
+            communities_add: vec![COMMUNITY_BLACKHOLE, COMMUNITY_NO_ADVERTISE],
+            ..RouteModifications::default()
+        },
+    )));
 }
 
 pub fn assert_ids_resolve(compiled: &rustbgpd_policy::ir::CompiledChain) {

@@ -372,6 +372,7 @@ pub(super) fn resolve_chain_with_store(
                     name: Some(name.clone()),
                     policy: parse_named_policy(name, cfg, neighbor_sets, peer_groups)?,
                     rpol: None,
+                    honor_tail: false,
                 }
             } else {
                 resolve_rpol_chain_ref(name, rpol, datasets, store, local_asn)?

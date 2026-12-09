@@ -385,6 +385,7 @@ fn named_deny_policy_chain(names: &[Option<&str>]) -> PolicyChain {
                     default_action: PolicyAction::Deny,
                 },
                 rpol: None,
+                honor_tail: false,
             })
             .collect(),
     )

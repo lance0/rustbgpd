@@ -909,6 +909,7 @@ async fn reserved_rfc8212_export_deny_is_attributed_separately() {
             default_action: PolicyAction::Deny,
         },
         rpol: None,
+        honor_tail: false,
     }]);
     let _rx_s = explain_peer_up(
         &tx,

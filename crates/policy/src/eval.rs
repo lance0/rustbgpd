@@ -26,12 +26,12 @@ use std::sync::Arc;
 use crate::datasets::{DatasetData, DatasetSnapshot, MAX_UNIT_DATASETS};
 use crate::engine::{
     AsPathPrepend, IMPLICIT_LOCAL_PREF, IMPLICIT_MED, PolicyAction, PolicyEvaluation, PolicyResult,
-    PrependAs, PrependAsn, RouteContext, RouteModifications,
+    PrependAs, PrependAsn, RouteContext, RouteModifications, honor_tail_communities,
 };
 use crate::ir::{
     ArithOp, Cmp, CommunityAttribute, CommunityAttributes, CompiledChain, CompiledPolicy,
-    DatasetProbe, ForEachNode, LoopSource, MatchExpr, OptionalField, Term, TermAction,
-    TermActionView, ValidationDimension, ValueCmpOp, ValueExpr, ValueField,
+    DatasetProbe, ForEachNode, LoopSource, MatchExpr, OptionalField, PolicySource, Term,
+    TermAction, TermActionView, ValidationDimension, ValueCmpOp, ValueExpr, ValueField,
     is_well_known_community,
 };
 use crate::sets::{CommunitySet, prefix_entry_matches};
@@ -1192,6 +1192,21 @@ enum PolicyDecision<'a> {
     },
 }
 
+/// The communities a built-in honor tail reads ([`PolicySource::HonorTail`]),
+/// or `None` for every other policy and whenever the received slice suffices.
+fn honor_tail_context(
+    policy: &CompiledPolicy,
+    ctx: &RouteContext<'_>,
+    staged: Option<&RouteModifications>,
+) -> Option<Vec<u32>> {
+    match policy.source {
+        PolicySource::HonorTail { marker } => {
+            honor_tail_communities(ctx.communities, staged, marker)
+        }
+        _ => None,
+    }
+}
+
 impl CompiledChain {
     /// Evaluate a route against this chain. Identical to
     /// [`evaluate_with_attribution`](Self::evaluate_with_attribution)
@@ -1609,6 +1624,13 @@ impl CompiledChain {
             // members staged.
             let mut continued: Option<RouteModifications> =
                 (!accumulated.is_empty()).then(|| std::mem::take(&mut accumulated));
+            // An honor tail reads the received communities plus the staged adds.
+            let tail = honor_tail_context(policy, ctx, continued.as_ref());
+            let tail_ctx = tail.as_deref().map(|communities| RouteContext {
+                communities,
+                ..*ctx
+            });
+            let ctx = tail_ctx.as_ref().unwrap_or(ctx);
             // `Some(None)` = permit with no deciding-term mods;
             // `None` after the loop = fell through to default_action.
             let mut permit_mods: Option<Option<RouteModifications>> = None;
@@ -1847,6 +1869,13 @@ impl CompiledChain {
         seed: Option<RouteModifications>,
     ) -> PolicyDecision<'a> {
         let mut continued: Option<RouteModifications> = seed;
+        // An honor tail reads the received communities plus the staged adds.
+        let tail = honor_tail_context(policy, ctx, continued.as_ref());
+        let tail_ctx = tail.as_deref().map(|communities| RouteContext {
+            communities,
+            ..*ctx
+        });
+        let ctx = tail_ctx.as_ref().unwrap_or(ctx);
         // LAN-302: the `let`-binding register file, materialized (one
         // stack zeroing, no heap) only when the walk reaches a Bind
         // term — binding-free policies never touch it.

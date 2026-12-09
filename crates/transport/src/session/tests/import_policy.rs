@@ -462,6 +462,7 @@ async fn import_decision_cache_records_deny_and_permit_for_explain() {
             default_action: PolicyAction::Permit,
         },
         rpol: None,
+        honor_tail: false,
     }]);
     let mut session = PeerSession::new(
         config,
@@ -846,6 +847,7 @@ async fn query_import_policy_term_hits_snapshots_without_counting() {
             default_action: PolicyAction::Permit,
         },
         rpol: None,
+        honor_tail: false,
     }]);
     install(&mut session, chain.clone()).await;
 
@@ -1051,6 +1053,7 @@ async fn explain_statement_trace_attributes_hit_and_skips_stale() {
             default_action: PolicyAction::Permit,
         },
         rpol: None,
+        honor_tail: false,
     }]);
     let mut session = PeerSession::new(
         config,
@@ -1354,11 +1357,10 @@ async fn explain_trace_renders_as_path_from_the_cached_typed_value() {
     };
     let chain = PolicyChain::from_named(vec![NamedPolicy {
         name: Some("as-path-explain".to_string()),
-        policy: Policy {
+        ..NamedPolicy::from(Policy {
             entries: vec![permit_stmt],
             default_action: PolicyAction::Deny,
-        },
-        rpol: None,
+        })
     }]);
     let mut session = PeerSession::new(
         config,
