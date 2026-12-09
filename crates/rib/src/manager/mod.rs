@@ -6307,6 +6307,12 @@ impl RibManager {
                         .iter()
                         .filter_map(|&(afi, safi)| rustbgpd_wire::family_label(afi, safi)),
                 );
+                // Same ordering guarantee for the RIB-written outbound-drop
+                // event counter: seeded at 0 so its `increase(...) > 0`
+                // alert sees the first event, and re-seeded here because an
+                // earlier identity's deletion may have reaped the label
+                // since this session started.
+                self.metrics.seed_rib_outbound_route_drops(&peer.label());
                 self.pending_peer_source_context
                     .insert((peer, session_id), context);
             }

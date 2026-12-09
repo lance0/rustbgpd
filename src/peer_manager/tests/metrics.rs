@@ -185,6 +185,70 @@ async fn new_peer_provisioning_seeds_truth_before_start_and_never_post_zeros() {
 }
 
 #[test]
+fn truth_provisioning_seeds_increase_alert_counters_at_zero() {
+    // The `increase(... > 0)` event alerts cannot see the increment
+    // that creates a series, so a first event without a seeded zero
+    // series never pages. Provisioning must publish
+    // `counter{peer="…"} 0` for every counter in the peer manager's
+    // own families, exactly as it already does for
+    // bgp_session_task_crashes_total. bgp_outbound_route_drops_total is
+    // RIB-written; the RIB seeds it when it binds the session's source
+    // context (crates/rib), after any earlier deletion under the label.
+    let mgr = test_peer_manager();
+    let metrics = mgr.metrics.clone();
+    let peer_key = key("192.0.2.77".parse().unwrap());
+    mgr.seed_peer_truth_metrics(&peer_key, true);
+
+    for family_name in [
+        "bgp_send_hold_expirations_total",
+        "bgp_max_prefix_exceeded_total",
+    ] {
+        assert_eq!(
+            peer_counter_value(&metrics, family_name, "192.0.2.77"),
+            Some(0.0),
+            "{family_name} must be seeded at 0 per peer"
+        );
+    }
+    assert_eq!(
+        peer_counter_value(&metrics, "bgp_outbound_route_drops_total", "192.0.2.77"),
+        None,
+        "the RIB writers own this family; it must not be seeded at provisioning"
+    );
+
+    // Peer removal reaps the seeded series together with their siblings.
+    metrics.reap_peer_series("192.0.2.77");
+    for family_name in [
+        "bgp_send_hold_expirations_total",
+        "bgp_max_prefix_exceeded_total",
+    ] {
+        assert_eq!(
+            peer_counter_value(&metrics, family_name, "192.0.2.77"),
+            None,
+            "{family_name} must be reaped with the peer"
+        );
+    }
+}
+
+/// The `counter{peer="…"} 0` value of one per-peer family, or `None` when
+/// the series does not exist.
+fn peer_counter_value(metrics: &BgpMetrics, family_name: &str, peer: &str) -> Option<f64> {
+    metrics
+        .registry()
+        .gather()
+        .into_iter()
+        .find(|family| family.name() == family_name)
+        .and_then(|family| {
+            family.get_metric().iter().find_map(|metric| {
+                metric
+                    .get_label()
+                    .iter()
+                    .any(|label| label.name() == "peer" && label.value() == peer)
+                    .then(|| metric.get_counter().get_value())
+            })
+        })
+}
+
+#[test]
 fn static_add_routes_start_through_truth_provisioning_before_install() {
     let source = include_str!("../lifecycle.rs");
     let body = source
@@ -301,8 +365,13 @@ fn seed_peer_metric_series(metrics: &BgpMetrics, peer_label: &str) {
     // ADR-0112: peer creation materializes both directional gauges so a
     // healthy peer has a 0 series to alert on rather than an absent one. The
     // direct-insert test helpers bypass that path, so seed them here to keep
-    // the reap accounting comparable to production.
+    // the reap accounting comparable to production. The provisioning path
+    // likewise seeds the peer-manager's per-peer event counters at 0 (so
+    // `increase()` alerts see a first event); seed them the same way here.
+    // The RIB-written bgp_outbound_route_drops_total is seeded by the RIB at
+    // session source-context bind, not here.
     metrics.set_rfc8212_missing_policy(peer_label, false, false);
+    metrics.seed_per_peer_alert_counters(peer_label);
 }
 
 /// Every distinct `peer` label value in the registry.
