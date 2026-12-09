@@ -119,7 +119,7 @@ async fn forwarding_state_transaction_stage_commit_rollback_and_reload_publicati
         tx.send(PeerManagerCommand::CommitConfigSnapshotStage { reply })
             .await
             .unwrap();
-        done.await.unwrap();
+        done.await.unwrap().unwrap();
         assert_eq!(
             roles.kernel_families(),
             after,

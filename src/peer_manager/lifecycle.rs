@@ -1827,6 +1827,8 @@ impl PeerManager {
         &mut self,
         config: PeerManagerNeighborConfig,
     ) -> Result<(), PeerLifecycleError> {
+        use rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome;
+
         let peer = PeerKey::new(config.address, config.interface.clone());
         if self
             .peers
@@ -1838,8 +1840,11 @@ impl PeerManager {
                 "hot update target {peer} is a dynamic peer; reload reconciles static neighbors only"
             )));
         }
-        self.hot_update_peer_in_place(config, rustbgpd_transport::ImportPolicyInstall::Change)
-            .await
+        match self.hot_update_peer_in_place_owned(config).await {
+            OwnedHotUpdatePeerOutcome::Success => Ok(()),
+            OwnedHotUpdatePeerOutcome::RejectedNoEffect(error)
+            | OwnedHotUpdatePeerOutcome::KnownDivergence(error) => Err(error),
+        }
     }
 
     pub(super) async fn hot_update_peer_owned(
@@ -1864,7 +1869,29 @@ impl PeerManager {
 
     /// Classified in-place application for preflighted static or dynamic peers.
     /// External `HotUpdatePeer` commands retain the static-only guard above.
+    /// This is a standalone commit; nested callers use
+    /// [`Self::hot_update_peer_in_place_owned_inner`] and their outer scope
+    /// settles.
     pub(super) async fn hot_update_peer_in_place_owned(
+        &mut self,
+        config: PeerManagerNeighborConfig,
+    ) -> rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome {
+        use rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome;
+
+        self.begin_import_retention_scope();
+        let outcome = self.hot_update_peer_in_place_owned_inner(config).await;
+        let committed = matches!(outcome, OwnedHotUpdatePeerOutcome::Success);
+        match self.end_import_retention_scope(committed).await {
+            Ok(()) => outcome,
+            Err(failure) => OwnedHotUpdatePeerOutcome::KnownDivergence(
+                PeerLifecycleError::Internal(failure.message),
+            ),
+        }
+    }
+
+    /// [`Self::hot_update_peer_in_place_owned`] without its own scope: a
+    /// reload generation collects the claim and settles at its commit point.
+    pub(super) async fn hot_update_peer_in_place_owned_inner(
         &mut self,
         config: PeerManagerNeighborConfig,
     ) -> rustbgpd_api::peer_types::OwnedHotUpdatePeerOutcome {
@@ -1990,7 +2017,7 @@ impl PeerManager {
         // A later knob or refresh failure can leave session effects applied
         // before bookkeeping. Owned callers must classify that as divergence.
         if policies_changed {
-            self.update_runtime_policies_fatal(
+            self.update_runtime_policies_in_place(
                 peer.clone(),
                 config.import_policy.clone(),
                 config.export_policy.clone(),

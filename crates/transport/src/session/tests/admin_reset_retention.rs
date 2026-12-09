@@ -542,6 +542,74 @@ async fn a_replacement_shutdown_keeps_retention_its_established_stop_creates() {
     );
 }
 
+/// Drive a fresh connection to `state` with Graceful Restart configured; the
+/// N bit is negotiated when the peer's OPEN arrives. Returns the peer end.
+async fn replacement_stop_peer(state: SessionState) -> (PeerSession, TcpStream) {
+    let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+    session.config.peer.graceful_restart = true;
+    session.fsm = rustbgpd_fsm::Session::new(session.config.peer.clone());
+    let (client, peer) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    session.drive_fsm(Event::ManualStart).await;
+    assert_eq!(session.fsm.state(), SessionState::OpenSent);
+    if state == SessionState::OpenConfirm {
+        session
+            .drive_fsm(Event::OpenReceived(notification_gr_open(false)))
+            .await;
+        assert_eq!(session.fsm.state(), SessionState::OpenConfirm);
+    }
+    (session, peer)
+}
+
+/// A replacement that disables the peer stops like a final `Stop` in every
+/// state, not only Established: in OpenSent/OpenConfirm the FSM stop is what
+/// sends the Cease before TCP closes, and under the N bit it is a Hard Reset
+/// (RFC 8538 §5.1) so a Notification-GR helper does not keep our routes.
+/// Mutation-red: dropping the `hard_reset` term from the guard closes TCP
+/// with no NOTIFICATION, and the peer read fails at EOF.
+#[tokio::test(start_paused = true)]
+async fn a_disabling_replacement_outside_established_sends_its_cease() {
+    let communication = rustbgpd_wire::notification::encode_shutdown_communication("disabled");
+    for state in [SessionState::OpenSent, SessionState::OpenConfirm] {
+        let (mut session, mut peer) = replacement_stop_peer(state).await;
+        let (purged, mut receipt) = oneshot::channel();
+        assert_eq!(
+            session
+                .handle_command(PeerCommand::ShutdownForReplacement {
+                    reason: Some(communication.clone()),
+                    hard_reset: true,
+                    purged,
+                })
+                .await,
+            ControlFlow::Break(()),
+            "{state:?}: the replacement command ends the actor"
+        );
+        assert!(
+            receipt.try_recv().is_ok(),
+            "{state:?}: the actor reports the replacement purge before stopping"
+        );
+
+        let wire = read_until_notification(&mut peer).await;
+        assert_eq!(wire.code, NotificationCode::Cease);
+        let (subcode, data) = if state == SessionState::OpenConfirm {
+            let mut data = vec![
+                NotificationCode::Cease.as_u8(),
+                cease_subcode::ADMINISTRATIVE_SHUTDOWN,
+            ];
+            data.extend_from_slice(&communication);
+            (cease_subcode::HARD_RESET, data)
+        } else {
+            (
+                cease_subcode::ADMINISTRATIVE_SHUTDOWN,
+                communication.to_vec(),
+            )
+        };
+        assert_eq!(wire.subcode, subcode, "{state:?}: wire subcode");
+        assert_eq!(wire.data.as_ref(), data.as_slice(), "{state:?}: wire data");
+        assert_eq!(session.fsm.state(), SessionState::Idle);
+    }
+}
+
 /// Guard: every teardown that is not an administrative reset or a final stop
 /// keeps its retention under the N bit: a TCP loss, a hold-timer expiry, a
 /// graceful NOTIFICATION from the peer, a stop for a peer expected back (a

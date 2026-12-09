@@ -267,7 +267,13 @@ impl PeerSession {
             "shutdown requested"
         );
         self.hard_reset_teardown = hard_reset;
-        if self.fsm.state() == SessionState::Established {
+        // A non-disabling replacement outside Established stops like
+        // `Shutdown`, without a NOTIFICATION, as before. A hard-reset
+        // replacement stops like `Stop` in every state: in OpenSent and
+        // OpenConfirm the FSM stop is what sends the Cease, wrapped in a Hard
+        // Reset under the N bit, before TCP closes. Skipping it closes
+        // silently and a Notification-GR helper may keep our routes.
+        if hard_reset || self.fsm.state() == SessionState::Established {
             if self.drain_outbound_before_close().await {
                 self.finish_drain_teardown().await;
             } else {

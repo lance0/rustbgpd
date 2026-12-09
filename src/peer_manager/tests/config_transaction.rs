@@ -1357,7 +1357,7 @@ async fn staged_snapshot_fences_dynamic_accept_and_restore_reaps_candidate_dynam
     tx.send(PeerManagerCommand::CommitConfigSnapshotStage { reply: commit_tx })
         .await
         .unwrap();
-    commit_rx.await.unwrap();
+    commit_rx.await.unwrap().unwrap();
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let listener_addr = listener.local_addr().unwrap();
@@ -1605,7 +1605,7 @@ async fn policy_route_series_retire_only_when_a_staged_snapshot_commits() {
     tx.send(PeerManagerCommand::CommitConfigSnapshotStage { reply: commit_tx })
         .await
         .unwrap();
-    commit_rx.await.unwrap();
+    commit_rx.await.unwrap().unwrap();
     assert_eq!(
         policy_route_counter(&metrics, "192.0.2.142", "staged-old", "import", "deny"),
         None,

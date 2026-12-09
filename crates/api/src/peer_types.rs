@@ -1109,8 +1109,11 @@ pub enum PeerManagerCommand {
     /// provisional and refuses dynamic inbound accepts that would be born from
     /// candidate-only ranges.
     CommitConfigSnapshotStage {
-        /// Reply is sent after the staged marker is cleared.
-        reply: oneshot::Sender<()>,
+        /// Sent after publication and settlement. An error means the persisted
+        /// policy's retained-route withdrawals could not all be confirmed.
+        reply: oneshot::Sender<
+            Result<(), crate::runtime_config_settlement::RuntimeConfigPolicyFailureCode>,
+        >,
     },
     /// Return the current normalized runtime config snapshot as TOML.
     ///

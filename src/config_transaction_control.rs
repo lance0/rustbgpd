@@ -4169,15 +4169,28 @@ async fn commit_config_snapshot_stage(
                 RuntimeConfigFenceReason::KnownDivergence,
             )
         })?;
-    reply_rx.await.map_err(|_| {
-        ApplyFailure::fenced(
-            ConfigTransactionApplyError::Unavailable(
-                "peer manager accepted config snapshot finalization but dropped its reply"
-                    .to_string(),
-            ),
-            RuntimeConfigFenceReason::AcknowledgementLost,
-        )
-    })
+    reply_rx
+        .await
+        .map_err(|_| {
+            ApplyFailure::fenced(
+                ConfigTransactionApplyError::Unavailable(
+                    "peer manager accepted config snapshot finalization but dropped its reply"
+                        .to_string(),
+                ),
+                RuntimeConfigFenceReason::AcknowledgementLost,
+            )
+        })?
+        .map_err(|code| {
+            // The candidate is already durable. A missed purge is not a
+            // compensated edit and must not be reported as a clean commit.
+            ApplyFailure::fenced(
+                ConfigTransactionApplyError::Internal(format!(
+                    "persisted policy has unconfirmed retained-route withdrawals: {}",
+                    code.as_str()
+                )),
+                RuntimeConfigFenceReason::KnownDivergence,
+            )
+        })
 }
 
 async fn rollback_snapshot_after_error(

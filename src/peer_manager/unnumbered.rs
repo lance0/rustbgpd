@@ -1192,7 +1192,9 @@ impl PeerManager {
         if targets.is_empty() {
             return Ok(Vec::new());
         }
-        self.apply_resolved_policy_snapshot_with_prestage_reads(
+        // A catalog edit owns the commit point; these deltas are one step of
+        // it and must keep their claims through the group change that follows.
+        self.apply_resolved_policy_snapshot_nested(
             targets,
             true,
             super::OperatorReadAdmission::Served,

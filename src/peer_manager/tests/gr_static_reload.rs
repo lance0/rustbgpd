@@ -8,6 +8,8 @@
 //! are about what the RIB advertised and withdrew, not about a test channel
 //! that merely stayed empty.
 
+mod staged_commit;
+
 use super::collision::{peer_update, read_bgp_message, send_bgp_message};
 use super::*;
 
@@ -135,6 +137,41 @@ fn manager_with_rib() -> (
         tokio::spawn(RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new()).run());
     let mut mgr = test_peer_manager();
     mgr.rib_tx = rib_tx.clone();
+    (mgr, rib_tx, rib_task)
+}
+
+/// [`manager_with_rib`] starting from a loaded configuration, so a peer's
+/// resolved group and neighbor records exist before a catalog edit or a
+/// reload generation compares against them.
+fn manager_with_rib_for(
+    config: Config,
+) -> (
+    PeerManager,
+    mpsc::Sender<RibUpdate>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (rib_tx, rib_rx) = mpsc::channel(64);
+    let (_query_tx, query_rx) = mpsc::channel(4);
+    let rib_task =
+        tokio::spawn(RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new()).run());
+    let (_tx, rx) = mpsc::channel(16);
+    let mgr = PeerManager::new_with_config(
+        rx,
+        mpsc::channel(1).1,
+        config.global.asn,
+        config
+            .global
+            .router_id
+            .parse()
+            .expect("configured router id"),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx.clone(),
+        None,
+        None,
+        config,
+    );
     (mgr, rib_tx, rib_task)
 }
 
@@ -432,7 +469,30 @@ async fn retained_source() -> Retained {
 }
 
 async fn retained_source_with(config: PeerManagerNeighborConfig, open: OpenMessage) -> Retained {
-    let (mut fixture, source) = Box::pin(established_source(config, open)).await;
+    let (fixture, source) = Box::pin(established_source(config, open)).await;
+    retained_after_established(fixture, source).await
+}
+
+/// A retained source whose manager starts from `manager_config`, so the
+/// source is a member of a configured peer group before the test edits it.
+async fn retained_source_in_group(manager_config: Config) -> Retained {
+    let mut source_config = make_config(SOURCE, SOURCE_ASN);
+    source_config.peer_group = Some("edge".to_string());
+    let (mgr, rib_tx, rib_task) = manager_with_rib_for(manager_config);
+    let (fixture, source) = Box::pin(established_source_on(
+        mgr,
+        rib_tx,
+        rib_task,
+        source_config,
+        graceful_open(SOURCE_ASN),
+    ))
+    .await;
+    retained_after_established(fixture, source).await
+}
+
+/// Drop the source's transport and wait for the RIB to hold its row as
+/// graceful-restart retention.
+async fn retained_after_established(mut fixture: Retained, source: TcpStream) -> Retained {
     let id = fixture.mgr.peers[&key(SOURCE)].session_id();
     drop(source);
     await_back_to_idle(&mut fixture.mgr, id).await;
@@ -452,7 +512,17 @@ async fn established_source(
     config: PeerManagerNeighborConfig,
     open: OpenMessage,
 ) -> (Retained, TcpStream) {
-    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+    let (mgr, rib_tx, rib_task) = manager_with_rib();
+    Box::pin(established_source_on(mgr, rib_tx, rib_task, config, open)).await
+}
+
+async fn established_source_on(
+    mut mgr: PeerManager,
+    rib_tx: mpsc::Sender<RibUpdate>,
+    rib_task: tokio::task::JoinHandle<()>,
+    config: PeerManagerNeighborConfig,
+    open: OpenMessage,
+) -> (Retained, TcpStream) {
     let updates = register_observer(&rib_tx).await;
     let mut observer = Observer {
         updates,
@@ -818,12 +888,12 @@ async fn tightened_import_reload_withdraws_gr_retained_routes() {
 /// probe from Idle and the apply probe from Established without Route
 /// Refresh, so the retained source above already acknowledged the changed
 /// chain when this member's install is refused.
-const FAILING: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9));
+const REFUSING: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9));
 
 #[tokio::test]
 async fn failed_multi_peer_import_apply_keeps_gr_retained_routes() {
     let mut fixture = retained_source().await;
-    let _ = install_import_recording_peer_at(&mut fixture.mgr, &key(FAILING), false, 1, None);
+    let _ = install_import_recording_peer_at(&mut fixture.mgr, &key(REFUSING), false, 1, None);
 
     let failure = fixture
         .mgr
@@ -836,7 +906,7 @@ async fn failed_multi_peer_import_apply_keeps_gr_retained_routes() {
                     export_policy: None,
                 },
                 ResolvedPeerPolicy {
-                    address: FAILING,
+                    address: REFUSING,
                     interface: None,
                     import_policy: Some(deny_policy_chain()),
                     export_policy: None,
@@ -992,5 +1062,258 @@ async fn llgr_phase_import_change_purges_retained_routes() {
         "a changed import ends LLGR retention too"
     );
     await_loc_rib_count(&fixture.rib_tx, 0).await;
+    fixture.rib_task.abort();
+}
+
+/// The configured shape the peer-group and reload-generation regressions
+/// share: the source is a member of `edge`, and `REFUSING` sits in the same
+/// group but is driven by a stub session rather than a real one.
+const GROUP_RELOAD_TOML: &str = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+prometheus_addr = "0.0.0.0:9179"
+log_format = "json"
+
+[peer_groups.edge]
+hold_time = 90
+
+[policy.definitions.deny-all]
+default_action = "deny"
+
+[[neighbors]]
+address = "127.0.0.7"
+remote_asn = 65002
+peer_group = "edge"
+
+[[neighbors]]
+address = "127.0.0.9"
+remote_asn = 65002
+peer_group = "edge"
+"#;
+
+/// A stub session whose command queue is filled after it acknowledges the
+/// one import install, so every later ordered command blocks in `send`.
+const PURGE_WEDGED: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 10));
+
+/// A `SetPeerGroup` event that moves `edge` onto the deny-all named chain.
+/// Every other field is the group's current definition, so the change is
+/// exactly the import chain, which the reload matrix classifies hot.
+fn edge_deny_all_event(mgr: &PeerManager) -> rustbgpd_api::peer_types::ConfigEvent {
+    let mut definition =
+        crate::policy_admin::config_peer_group_to_api(&mgr.current_config.peer_groups["edge"]);
+    definition.import_policy_chain = vec!["deny-all".to_string()];
+    rustbgpd_api::peer_types::ConfigEvent::SetPeerGroup {
+        name: "edge".to_string(),
+        definition,
+        ack: None,
+    }
+}
+
+/// A peer-group hot edit applies its members one at a time. When a later
+/// member refuses, the earlier member's forward import change is rolled
+/// back — but the retained rows it denied are gone, so the edit must not
+/// purge them until the whole cohort commits. This is the peer-group
+/// commit-point regression: on the pre-fix tree the first member's rows are
+/// purged during its own apply and the reported `FullyCompensated` rollback
+/// cannot bring them back.
+#[tokio::test]
+async fn peer_group_hot_edit_refused_by_a_later_member_keeps_gr_retained_routes() {
+    use rustbgpd_api::peer_types::OwnedCatalogMutationOutcome;
+
+    let mut fixture = retained_source_in_group(load_test_config(GROUP_RELOAD_TOML)).await;
+    let prior_config = fixture.mgr.current_config.clone();
+    let _ = install_import_recording_peer_at(&mut fixture.mgr, &key(REFUSING), false, 0, None);
+
+    let outcome = fixture
+        .mgr
+        .apply_peer_group_change_owned(edge_deny_all_event(&fixture.mgr), keys([SOURCE, REFUSING]))
+        .await;
+    let OwnedCatalogMutationOutcome::FullyCompensated(CatalogMutationError::FailedPrecondition(
+        message,
+    )) = outcome
+    else {
+        panic!("a refused later member must fully compensate: {outcome:?}");
+    };
+    assert!(message.contains("prior peers restored"), "{message}");
+    assert_eq!(
+        fixture.mgr.current_config, prior_config,
+        "a compensated group edit must not advance the stored definition"
+    );
+
+    // The source acknowledged the changed chain and was rolled back to the
+    // prior one. Its rows were accepted under that prior chain and must
+    // still be retained and advertised at the receiver.
+    assert_retention_and_advertisement_unchanged(&mut fixture).await;
+    fixture.rib_task.abort();
+}
+
+/// The success control for the regression above: with every member
+/// accepting, the cohort commits and the retained rows are purged at the
+/// commit point, so the downstream row is withdrawn.
+#[tokio::test]
+async fn peer_group_hot_edit_success_purges_gr_retained_routes() {
+    use rustbgpd_api::peer_types::OwnedCatalogMutationOutcome;
+
+    let mut fixture = retained_source_in_group(load_test_config(GROUP_RELOAD_TOML)).await;
+    let _ = install_import_recording_peer_at(&mut fixture.mgr, &key(REFUSING), true, 0, None);
+
+    let outcome = fixture
+        .mgr
+        .apply_peer_group_change_owned(edge_deny_all_event(&fixture.mgr), keys([SOURCE, REFUSING]))
+        .await;
+    assert!(
+        matches!(outcome, OwnedCatalogMutationOutcome::Success),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        fixture.mgr.current_config.peer_groups["edge"].import_policy_chain,
+        vec!["deny-all".to_string()],
+        "a committed group edit advances the stored definition"
+    );
+
+    fixture.observer.await_withdrawn(prefix()).await;
+    assert_eq!(
+        await_retention(&fixture.rib_tx, fixture.source_peer, 0)
+            .await
+            .stale_routes,
+        0,
+        "a committed group edit purges the rows its chain denies"
+    );
+    await_loc_rib_count(&fixture.rib_tx, 0).await;
+    fixture.rib_task.abort();
+}
+
+/// A reload generation whose policy step commits and whose later hot step
+/// refuses must restore the prior chains. The retained rows the policy step
+/// denied are restored semantically only if the purge waited for the whole
+/// generation; a failure after step 1 reports `FullyCompensated`, so the
+/// rows must still be retained and advertised.
+#[tokio::test]
+async fn reload_generation_failing_after_the_policy_step_keeps_gr_retained_routes() {
+    use crate::config::{PreparedDatasetGeneration, plan_reload_peer_actions};
+    use crate::peer_manager::generation::ReloadGenerationOutcome;
+
+    let mut fixture = retained_source_in_group(load_test_config(GROUP_RELOAD_TOML)).await;
+    let _ = install_import_recording_peer_at(&mut fixture.mgr, &key(REFUSING), true, 0, None);
+
+    let mut candidate = fixture.mgr.current_config.clone();
+    candidate
+        .peer_groups
+        .get_mut("edge")
+        .expect("configured group")
+        .import_policy_chain = vec!["deny-all".to_string()];
+    // A hot knob change lands in step 3, after the policy snapshot. The
+    // refusal makes that step fail without effect, so the generation takes
+    // its compensating unwind instead of fencing.
+    candidate
+        .neighbors
+        .all_mut()
+        .find(|neighbor| neighbor.address == REFUSING.to_string())
+        .expect("configured member")
+        .max_prefixes = Some(1_000);
+    fixture.mgr.inject_hot_update_refusals.insert(key(REFUSING));
+
+    let actions = plan_reload_peer_actions(&fixture.mgr.current_config, &candidate)
+        .expect("the candidate plans");
+    let outcome = Box::pin(fixture.mgr.apply_reload_generation(
+        candidate,
+        actions,
+        PreparedDatasetGeneration::default(),
+    ))
+    .await;
+    let ReloadGenerationOutcome::FullyCompensated(message) = outcome else {
+        panic!("a refused post-policy step must fully compensate: {outcome:?}");
+    };
+    assert!(message.contains("hot update"), "{message}");
+
+    assert_retention_and_advertisement_unchanged(&mut fixture).await;
+    fixture.rib_task.abort();
+}
+
+/// A forward import change on a GR-retained Idle session binds the purge to
+/// that retention. When the ordered purge cannot even reach the session's
+/// command queue, the apply must stay unclean, and a content-equal retry
+/// must not report success while the claim is still bound: the rows the
+/// committed chain denies would remain accepted and advertised.
+///
+/// The wedged session below admits and acknowledges the one import install,
+/// then fills its single queue slot so the later purge send blocks before
+/// admission. Its retention claim is inherited from a real session that
+/// bound one, so the manager observes the same outstanding obligation a
+/// production actor publishes.
+#[tokio::test]
+async fn content_equal_retry_with_an_unconfirmed_purge_is_not_reported_clean() {
+    use rustbgpd_transport::ImportPolicyInstall;
+
+    let fixture = retained_source().await;
+    send_import_install(
+        &fixture,
+        Some(named_deny_policy_chain(&[Some("held")])),
+        ImportPolicyInstall::Change,
+    )
+    .await
+    .expect("the retained Idle session acknowledges a forward import install");
+    assert!(
+        fixture.mgr.peers[&key(SOURCE)]
+            .handle()
+            .capture_import_retention_purge(),
+        "the acknowledged change binds its purge"
+    );
+    let retained_state = fixture.mgr.peers[&key(SOURCE)]
+        .handle()
+        .retained_connection_state();
+
+    let (stub_tx, mut stub_rx) = mpsc::channel::<PeerCommand>(1);
+    let filler_tx = stub_tx.clone();
+    let task = tokio::spawn(async move {
+        while let Some(command) = stub_rx.recv().await {
+            if let PeerCommand::UpdateImportPolicy { reply, .. } = command {
+                // Occupy the only queue slot before acknowledging, so the
+                // manager's next ordered command blocks in `send`.
+                let (filler_reply, _filler_rx) = oneshot::channel();
+                let _ = filler_tx
+                    .send(PeerCommand::QueryState {
+                        reply: filler_reply,
+                    })
+                    .await;
+                let _ = reply.send(Ok(()));
+                break;
+            }
+        }
+        std::future::pending::<Result<(), rustbgpd_transport::TransportError>>().await
+    });
+    let handle = PeerHandle::from_parts(stub_tx, task);
+    handle.inherit_retained_connection(&retained_state);
+
+    let mut mgr = test_peer_manager();
+    insert_test_managed_peer(&mut mgr, PURGE_WEDGED, handle, false);
+    let prior = named_deny_policy_chain(&[Some("prior")]);
+    mgr.peers.get_mut(&key(PURGE_WEDGED)).unwrap().import_policy = Some(prior);
+    let next = named_deny_policy_chain(&[Some("next")]);
+
+    let message = mgr
+        .update_runtime_policies(PURGE_WEDGED, Some(next.clone()), None)
+        .await
+        .expect_err("the committed purge cannot be admitted");
+    assert!(!message.is_empty(), "the failure names its cause");
+    assert!(
+        mgr.peers[&key(PURGE_WEDGED)]
+            .handle()
+            .capture_import_retention_purge(),
+        "the unconfirmed purge stays outstanding"
+    );
+
+    let retry = mgr
+        .update_runtime_policies(PURGE_WEDGED, Some(next), None)
+        .await;
+    assert!(
+        retry.is_err(),
+        "a content-equal retry must drain the outstanding purge or report the apply \
+         as not clean, not report success while denied rows stay retained"
+    );
     fixture.rib_task.abort();
 }

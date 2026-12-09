@@ -1110,6 +1110,21 @@ pub struct PeerManager {
     /// config transaction. Consumed only by commit; restore/replacement clear
     /// it without retiring series.
     staged_policy_routes_prior: Option<policy::InstalledPolicyRoutesReachability>,
+    /// Import changes a session acknowledged for a forward chain, waiting for
+    /// the outer operation's commit point to end the GR/LLGR retention they
+    /// predate. Inner applies only append; the explicit outer entry drains or
+    /// drops them. A config-staged transaction keeps them past its apply
+    /// commands for the persistence boundary's commit.
+    pending_import_retention: BTreeSet<PeerKey>,
+    /// Committed claims whose ordered purge was not confirmed. A retry that
+    /// changes nothing collects no new claim, so every later commit also
+    /// retries these; the actor drops an entry once its claim is gone or a
+    /// newer retention supersedes it.
+    outstanding_import_retention: BTreeSet<PeerKey>,
+    /// True inside an explicit outer import-retention scope. Inner applies
+    /// never open one; honor fan-outs consult it so they cannot drain a
+    /// transaction they run inside.
+    import_retention_scope_open: bool,
     /// Resolved dynamic neighbor ranges for prefix-based auto-accept.
     dynamic_ranges: Vec<DynamicRange>,
     /// Current number of active dynamic peers (for limit enforcement).
@@ -2326,6 +2341,9 @@ impl PeerManager {
             policy_event_history: VecDeque::new(),
             config_snapshot_staged: false,
             staged_policy_routes_prior: None,
+            pending_import_retention: BTreeSet::new(),
+            outstanding_import_retention: BTreeSet::new(),
+            import_retention_scope_open: false,
             dynamic_ranges: Self::parse_dynamic_ranges(&current_config),
             dynamic_peer_count: 0,
             neighbor_counters: BTreeMap::new(),
@@ -3139,7 +3157,8 @@ impl PeerManager {
                     self.reap_retired_policy_routes(&prior);
                 }
                 self.config_snapshot_staged = false;
-                let _ = reply.send(());
+                let result = boxed(|| self.commit_import_retention()).await;
+                let _ = reply.send(result.map_err(|failure| failure.code));
             }
             PeerManagerCommand::RuntimeConfigSnapshot { reply } => {
                 let result = raw_config_document_bounded(&mut self.current_config)
@@ -3750,6 +3769,9 @@ impl PeerManager {
                             self.local_forwarding_state.publish_fib(&self.current_config.fib_tables);
                             self.config_snapshot_staged = false;
                             self.staged_policy_routes_prior = None;
+                            // A staged transaction's claims belong to a
+                            // snapshot this replacement supersedes.
+                            self.discard_pending_import_retention();
                         // #338: rebuild the live dynamic-neighbor accept-matcher so
                         // [[dynamic_neighbors]] edits applied via SIGHUP take effect
                         // (previously only `current_config` was swapped). The shared
@@ -3846,6 +3868,9 @@ impl PeerManager {
                             reply,
                         }) => {
                             self.staged_policy_routes_prior = None;
+                            // A new stage supersedes any earlier staged
+                            // transaction that never reached a commit.
+                            self.discard_pending_import_retention();
                             let policy_routes_prior =
                                 self.installed_policy_routes_reachability();
                             let result = match scope {
@@ -3904,6 +3929,9 @@ impl PeerManager {
                             );
                             self.config_snapshot_staged = false;
                             self.staged_policy_routes_prior = None;
+                            // The transaction never reached its commit point;
+                            // its restore already cleared the actors' claims.
+                            self.discard_pending_import_retention();
                             self.metrics.record_policy_generation_loaded();
                             if rollback.scope == TransactionConfigScope::Full {
                                 self.reap_dynamic_peers_not_allowed_by_current_ranges()
