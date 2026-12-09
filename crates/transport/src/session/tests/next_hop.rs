@@ -4960,8 +4960,8 @@ async fn injected_self_route_never_exports_the_unspecified_sentinel() {
 }
 
 /// A dual-stack export policy's IPv6 next hop cannot apply to classic IPv4
-/// NLRI without Extended Next Hop, so a learned route falls back to its
-/// stored `NEXT_HOP`. The drop is reported once per export pass, not once
+/// NLRI without Extended Next Hop, so a learned route falls back to the
+/// default next hop: its stored `NEXT_HOP` toward this iBGP peer. The drop is reported once per export pass, not once
 /// per route; exact-export probes and an applied override report nothing.
 #[tokio::test]
 async fn dropped_ipv6_next_hop_override_warns_once_per_export_pass() {
@@ -5021,6 +5021,77 @@ async fn dropped_ipv6_next_hop_override_warns_once_per_export_pass() {
                 .contains(&PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2))),
             "the stored NEXT_HOP is the fallback"
         );
+    }
+}
+
+/// Without Extended Next Hop, an export-policy IPv6 next hop on a learned
+/// IPv4 route takes the default next hop on the wire, as if no policy set
+/// one: self toward an ordinary eBGP peer, the stored `NEXT_HOP` toward iBGP
+/// and route-server clients. It must never send the received next hop to an
+/// eBGP peer. With Extended Next Hop the IPv6 value goes in `MP_REACH_NLRI`.
+#[tokio::test]
+async fn ipv6_next_hop_override_without_extended_nexthop_uses_the_default_next_hop() {
+    use rustbgpd_policy::NextHopAction;
+
+    let v6: IpAddr = "2001:db8::1".parse().unwrap();
+    let v6_override = Some(NextHopAction::Specific(v6));
+    let stored = Ipv4Addr::new(10, 0, 0, 2);
+    for (remote_asn, route_server_client) in [(65002, false), (65001, false), (65002, true)] {
+        for extended_nexthop in [false, true] {
+            let case = format!(
+                "remote AS {remote_asn}, route server client {route_server_client}, \
+                 Extended Next Hop {extended_nexthop}"
+            );
+            let (mut session, _rib_rx) = make_test_session_with_rib(65001, remote_asn);
+            session.config.route_server_client = route_server_client;
+            let (client, mut server) = connected_stream_pair().await;
+            session.test_install_stream(client);
+            session.negotiated = Some(Arc::new(negotiated_session(remote_asn, extended_nexthop)));
+            let profile = session.publish_export_profile();
+            let local_ipv4 = profile.local_ipv4().unwrap();
+            assert_ne!(local_ipv4, stored, "{case}");
+            export::IPV6_NEXT_HOP_FALLBACKS.with(|count| count.set(0));
+
+            let mut update = empty_outbound_update();
+            update.exact_export_snapshot = Some(profile);
+            update.announce = vec![make_route(100)].into();
+            update.next_hop_override = vec![v6_override.clone()].into();
+            session.send_route_update(update);
+            let Message::Update(msg) = read_single_bgp_message(&mut server).await else {
+                panic!("{case}: expected UPDATE");
+            };
+            let parsed = msg.parse(true, false, &[]).unwrap();
+            let next_hops: Vec<_> = parsed
+                .attributes
+                .iter()
+                .filter_map(|attr| match attr {
+                    PathAttribute::NextHop(next_hop) => Some(*next_hop),
+                    _ => None,
+                })
+                .collect();
+            let mp_next_hop = parsed.attributes.iter().find_map(|attr| match attr {
+                PathAttribute::MpReachNlri(mp) => Some((mp.afi, mp.next_hop)),
+                _ => None,
+            });
+            if extended_nexthop {
+                assert_eq!(mp_next_hop, Some((Afi::Ipv4, v6)), "{case}");
+                assert!(next_hops.is_empty(), "{case}");
+            } else {
+                let expected = if remote_asn != 65001 && !route_server_client {
+                    local_ipv4
+                } else {
+                    stored
+                };
+                assert_eq!(parsed.announced.len(), 1, "{case}");
+                assert_eq!(mp_next_hop, None, "{case}");
+                assert_eq!(next_hops, vec![expected], "{case}");
+            }
+            assert_eq!(
+                export::IPV6_NEXT_HOP_FALLBACKS.with(std::cell::Cell::get),
+                usize::from(!extended_nexthop),
+                "{case}"
+            );
+        }
     }
 }
 
