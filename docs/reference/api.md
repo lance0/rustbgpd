@@ -1891,6 +1891,12 @@ without a new `md5_password`; set `has_md5_password = false` with no
 `md5_password` to clear it explicitly. Use the configuration file or write-side
 source of truth to inspect credential material.
 
+`GetPeerGroup` and `SetPeerGroup` preserve an empty `families` list. A member
+without its own family list then defaults to IPv4 unicast for an IPv4 peer
+address, or IPv4 and IPv6 unicast for an IPv6 peer address. The same default
+applies to dynamic neighbors. To configure IPv4 unicast alone for every
+member, set `families` to `["ipv4_unicast"]` explicitly.
+
 `PeerGroupDefinition.required_families` is the raw group list returned by
 peer-group CRUD. An empty neighbor list inherits it and cannot clear it; a
 non-empty neighbor list overrides it. Every effective requirement must be a

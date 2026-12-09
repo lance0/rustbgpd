@@ -115,18 +115,17 @@ fn proto_definition_to_input(
         .into_iter()
         .map(proto_statement_to_input)
         .collect::<Result<Vec<_>, _>>()?;
-    let families = parse_families_proto(&definition.families)?
-        .into_iter()
-        .map(|(afi, safi)| family_to_string(afi, safi))
-        .collect();
-    let required_families = if definition.required_families.is_empty() {
-        Vec::new()
-    } else {
-        parse_families_proto(&definition.required_families)?
+    let group_families = |labels: &[String]| -> Result<Vec<String>, Status> {
+        if labels.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(parse_families_proto(labels)?
             .into_iter()
             .map(|(afi, safi)| family_to_string(afi, safi))
-            .collect()
+            .collect())
     };
+    let families = group_families(&definition.families)?;
+    let required_families = group_families(&definition.required_families)?;
     let remove_private_as = definition
         .remove_private_as
         .as_deref()
@@ -1495,7 +1494,6 @@ mod tests {
                 Request::new(proto::SetPeerGroupRequest {
                     name: "ix-members".into(),
                     definition: Some(proto::PeerGroupDefinition {
-                        families: vec!["ipv4_unicast".into()],
                         route_server_client: Some(true),
                         ..Default::default()
                     }),
@@ -1523,7 +1521,7 @@ mod tests {
             } => {
                 assert_eq!(name, "ix-members");
                 assert_eq!(definition.md5_password, None);
-                assert_eq!(definition.families, vec!["ipv4_unicast"]);
+                assert_eq!(definition.families, Vec::<String>::new());
                 assert!(
                     matches!(peer_rx.try_recv(), Err(TryRecvError::Empty)),
                     "the peer group must not change before the write is staged"
@@ -1541,7 +1539,7 @@ mod tests {
             } => {
                 assert_eq!(name, "ix-members");
                 assert_eq!(definition.md5_password, None);
-                assert_eq!(definition.families, vec!["ipv4_unicast"]);
+                assert_eq!(definition.families, Vec::<String>::new());
                 assert_eq!(definition.route_server_client, Some(true));
                 reply
                     .send(OwnedCatalogMutationOutcome::Success)
