@@ -641,10 +641,6 @@ impl SessionExportProfile {
         let is_ebgp = self.is_ebgp();
         let force_next_hop_self =
             matches!(nh_override, Some(rustbgpd_policy::NextHopAction::Self_));
-        let policy_set_specific = matches!(
-            nh_override,
-            Some(rustbgpd_policy::NextHopAction::Specific(_))
-        );
         let route_server_client = self.route_server_client;
         let mut attrs = Vec::new();
         for attr in route.attributes.iter() {
@@ -673,13 +669,13 @@ impl SessionExportProfile {
                 }
                 PathAttribute::NextHop(_) => {
                     // An IPv4 policy rewrite is the effective next hop even if
-                    // the caller did not fold it into the attributes.
+                    // the caller did not fold it into the attributes. An IPv6
+                    // one cannot apply to the classic NEXT_HOP (RFC 8950 §4),
+                    // so it takes the default below, as if no policy set one.
                     if let Some(rustbgpd_policy::NextHopAction::Specific(IpAddr::V4(next_hop))) =
                         nh_override
                     {
                         attrs.push(PathAttribute::NextHop(*next_hop));
-                    } else if policy_set_specific && !self_route {
-                        attrs.push(attr.clone());
                     } else if force_next_hop_self || self_route || (is_ebgp && !route_server_client)
                     {
                         match local_ipv4 {
@@ -4014,6 +4010,8 @@ mod tests {
         let injected = injected_self_route(prefix);
         let self_ = rustbgpd_policy::NextHopAction::Self_;
         let specific = rustbgpd_policy::NextHopAction::Specific(IpAddr::V4(explicit));
+        // An IPv6 override cannot apply to classic NLRI; it takes the default.
+        let v6 = rustbgpd_policy::NextHopAction::Specific("2001:db8::1".parse().unwrap());
         // `None`: refused for want of a local IPv4 address.
         let refused = None;
         for (remote_asn, route_server_client, route, next_hop_override, expected) in [
@@ -4030,6 +4028,11 @@ mod tests {
             (65_001, false, &injected, None, refused),
             (65_002, true, &injected, None, refused),
             (65_001, false, &injected, Some(&specific), Some(explicit)),
+            // An IPv6 override falls back to the default: self (refused here)
+            // for eBGP, the received next hop for iBGP and route-server clients.
+            (65_002, false, &learned, Some(&v6), refused),
+            (65_001, false, &learned, Some(&v6), Some(received)),
+            (65_002, true, &learned, Some(&v6), Some(received)),
         ] {
             let peer = PeerConfig::new(65_001, remote_asn, router_id);
             let mut config = TransportConfig::new(peer, "[2001:db8::2]:179".parse().unwrap());

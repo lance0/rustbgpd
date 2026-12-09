@@ -4520,8 +4520,13 @@ at config load, reload and API policy edits; IPv4 and IPv6 link-local
 addresses are accepted. `.rpol` `set next-hop` applies the same rule.
 
 `set_next_hop` follows the route's address family. An IPv6 address on an IPv4
-unicast route is an RFC 8950 next hop. An IPv4 address does not apply to an
-IPv6 unicast route, whose `MP_REACH_NLRI` next hop must be IPv6 (RFC 2545
+unicast route is an RFC 8950 next hop, sent in `MP_REACH_NLRI` only toward a
+peer that negotiated Extended Next Hop. Toward any other peer the route takes
+its default next hop, as if the policy set none: self for an ordinary eBGP
+peer (withheld as `missing_ipv4_next_hop` on IPv6 transport, which has no
+local IPv4 address), the stored next hop for iBGP and route-server clients; a
+warning reports the export pass. An IPv4 address does not apply to an IPv6
+unicast route, whose `MP_REACH_NLRI` next hop must be IPv6 (RFC 2545
 §3); the route keeps its next hop, as with FRR's `set ip next-hop`.
 rustbgpd does not originate 6PE or 6VPE routes and never converts an IPv4
 `set_next_hop` into an IPv4-mapped IPv6 address. To set one deliberately, give
