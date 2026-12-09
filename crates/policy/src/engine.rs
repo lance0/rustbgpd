@@ -713,6 +713,19 @@ impl RouteModifications {
     }
 }
 
+/// The standard communities an honor tail reads: the received ones plus
+/// those `staged` adds, or `None` when nothing is staged (the received
+/// slice is used as is). Staged removes are not subtracted, so an operator
+/// remove cannot hide a received marker from the tail. The live walk, the
+/// dry run and explain share this, so they cannot disagree.
+pub(crate) fn honor_tail_communities(
+    received: &[u32],
+    staged: Option<&RouteModifications>,
+) -> Option<Vec<u32>> {
+    let added = &staged?.communities_add;
+    (!added.is_empty()).then(|| [received, added.as_slice()].concat())
+}
+
 /// Merge add/remove lists where equality is exact and later policy wins.
 fn merge_exact_list<T: Clone + Eq + Hash>(
     current_add: &mut Vec<T>,
@@ -1408,9 +1421,25 @@ pub struct NamedPolicy {
     /// of the same `.rpol` source compare equal, an edited file
     /// compares unequal.
     pub rpol: Option<Arc<CompiledChain>>,
+    /// A built-in RFC 7999 / RFC 8326 honor tail appended by the config
+    /// resolver ([`honor_tail`](Self::honor_tail)). Its guards read the
+    /// received standard communities plus those earlier members staged
+    /// to add, so a policy-added `BLACKHOLE` or `GRACEFUL_SHUTDOWN` is
+    /// honored like a received one. Every configured policy is `false`
+    /// and reads the original route.
+    pub honor_tail: bool,
 }
 
 impl NamedPolicy {
+    /// A built-in honor tail; see [`honor_tail`](Self#structfield.honor_tail).
+    #[must_use]
+    pub fn honor_tail(policy: Policy) -> Self {
+        Self {
+            honor_tail: true,
+            ..Self::from(policy)
+        }
+    }
+
     /// An `.rpol`-backed chain member: `compiled` must be a
     /// single-policy chain from `RpolFile::compile_policy`.
     #[must_use]
@@ -1422,6 +1451,7 @@ impl NamedPolicy {
                 default_action: PolicyAction::Permit,
             },
             rpol: Some(compiled),
+            honor_tail: false,
         }
     }
 }
@@ -1432,6 +1462,7 @@ impl From<Policy> for NamedPolicy {
             name: None,
             policy,
             rpol: None,
+            honor_tail: false,
         }
     }
 }

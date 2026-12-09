@@ -81,6 +81,7 @@ pub fn toml_chain(recipe: &ChainRecipe) -> PolicyChain {
                 default_action: PolicyAction::Permit,
             },
             rpol: None,
+            honor_tail: false,
         });
     }
     let mut chain = PolicyChain::default();

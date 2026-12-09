@@ -409,3 +409,209 @@ import_policy_chain = ["strip-communities"]
         "tail add should cancel earlier removes for BLACKHOLE / NO_ADVERTISE"
     );
 }
+
+/// Resolve the import chain of an EBGP (`65002`) or iBGP (`65001`) neighbor
+/// with `knobs` in `[global]`, the TOML policy `definitions` and `chain`.
+fn honor_import_chain(
+    knobs: &str,
+    definitions: &str,
+    chain: &str,
+    peer_asn: u32,
+) -> rustbgpd_policy::PolicyChain {
+    let toml = format!(
+        r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+{knobs}
+
+[global.telemetry]
+log_format = "json"
+
+{definitions}
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = {peer_asn}
+hold_time = 90
+import_policy_chain = [{chain}]
+"#
+    );
+    let cfg = parse(&toml).unwrap();
+    let (import, _export) = cfg
+        .effective_policy_chains_for_neighbor(&cfg.neighbors[0])
+        .unwrap();
+    import.expect("an operator import chain is configured")
+}
+
+const ADD_BLACKHOLE: &str = r#"
+[policy.definitions.add-blackhole]
+default_action = "permit"
+
+  [[policy.definitions.add-blackhole.statements]]
+  prefix = "192.0.2.1/32"
+  action = "permit"
+  set_community_add = ["BLACKHOLE"]
+"#;
+
+/// Evaluate `chain` on a received `192.0.2.1/32` carrying `received`
+/// through the live walk, and check that the dry run and explain agree
+/// with it, including on whether the trailing member matched.
+fn evaluate_honor_chain(
+    chain: &rustbgpd_policy::PolicyChain,
+    received: &[u32],
+) -> rustbgpd_policy::PolicyResult {
+    let ctx = rustbgpd_policy::RouteContext {
+        communities: received,
+        ..route_server_test_context(
+            route_server_test_prefix("192.0.2.1/32"),
+            rustbgpd_wire::RpkiValidation::NotFound,
+            rustbgpd_wire::AspaValidation::Unknown,
+        )
+    };
+    let live = chain.evaluate(&ctx);
+    let compiled = chain.compiled();
+    let mut hits = compiled.zero_term_hits();
+    assert_eq!(
+        compiled.evaluate_recording_hits(&ctx, &mut hits),
+        live,
+        "dry run matches the live walk"
+    );
+    let trace = rustbgpd_policy::explain_chain_statements(Some(chain), &ctx);
+    assert_eq!(trace.action, live.action, "explain matches the live walk");
+    let tail = trace.steps.last().expect("explain walks the chain");
+    assert_eq!(
+        tail.statement_index.is_some(),
+        hits.last().expect("chain has members")[0] > 0,
+        "explain and the dry run agree on whether the tail matched"
+    );
+    live
+}
+
+#[test]
+fn honor_blackhole_scopes_a_policy_added_blackhole() {
+    let chain = honor_import_chain(
+        "honor_blackhole = true",
+        ADD_BLACKHOLE,
+        r#""add-blackhole""#,
+        65002,
+    );
+    let result = evaluate_honor_chain(&chain, &[]);
+    assert_eq!(result.action, rustbgpd_policy::PolicyAction::Permit);
+    assert!(
+        result
+            .modifications
+            .communities_add
+            .contains(&rustbgpd_wire::COMMUNITY_NO_ADVERTISE),
+        "a policy-added BLACKHOLE must stay local: {:?}",
+        result.modifications.communities_add
+    );
+    assert!(
+        result
+            .modifications
+            .communities_add
+            .contains(&rustbgpd_wire::COMMUNITY_BLACKHOLE)
+    );
+}
+
+#[test]
+fn honor_blackhole_scopes_an_rpol_added_blackhole() {
+    let dir = rpol_config_dir(
+        "policy add-blackhole { default-action accept term rtbh { add community BLACKHOLE } }",
+        r#""add-blackhole""#,
+    );
+    let path = dir.path().join("config.toml");
+    let toml = fs::read_to_string(&path).unwrap().replacen(
+        "listen_port = 179\n",
+        "listen_port = 179\nhonor_blackhole = true\n",
+        1,
+    );
+    fs::write(&path, toml).unwrap();
+    let config = load_dir(&dir).expect("rpol config loads");
+    let (import, _) = config
+        .effective_policy_chains_for_neighbor(&config.neighbors[0])
+        .unwrap();
+    let result = evaluate_honor_chain(&import.expect("configured chain"), &[]);
+    assert!(
+        result
+            .modifications
+            .communities_add
+            .contains(&rustbgpd_wire::COMMUNITY_NO_ADVERTISE),
+        "an rpol-added BLACKHOLE must stay local: {:?}",
+        result.modifications.communities_add
+    );
+}
+
+#[test]
+fn honor_graceful_shutdown_demotes_a_policy_added_gshut() {
+    let chain = honor_import_chain(
+        "honor_graceful_shutdown = true",
+        r#"
+[policy.definitions.add-gshut]
+default_action = "permit"
+
+  [[policy.definitions.add-gshut.statements]]
+  prefix = "192.0.2.1/32"
+  action = "permit"
+  set_local_pref = 300
+  set_community_add = ["GRACEFUL_SHUTDOWN"]
+"#,
+        r#""add-gshut""#,
+        65002,
+    );
+    let result = evaluate_honor_chain(&chain, &[]);
+    assert_eq!(result.modifications.set_local_pref, Some(0));
+}
+
+#[test]
+fn honor_tails_ignore_an_add_a_later_policy_removes() {
+    let chain = honor_import_chain(
+        "honor_blackhole = true\nhonor_graceful_shutdown = true",
+        r#"
+[policy.definitions.add-markers]
+default_action = "permit"
+
+  [[policy.definitions.add-markers.statements]]
+  prefix = "192.0.2.1/32"
+  action = "permit"
+  set_community_add = ["BLACKHOLE", "GRACEFUL_SHUTDOWN"]
+
+[policy.definitions.remove-markers]
+default_action = "permit"
+
+  [[policy.definitions.remove-markers.statements]]
+  prefix = "192.0.2.1/32"
+  action = "permit"
+  set_community_remove = ["BLACKHOLE", "GRACEFUL_SHUTDOWN"]
+"#,
+        r#""add-markers", "remove-markers""#,
+        65002,
+    );
+    let result = evaluate_honor_chain(&chain, &[]);
+    assert!(
+        !result
+            .modifications
+            .communities_add
+            .contains(&rustbgpd_wire::COMMUNITY_NO_ADVERTISE),
+        "a canceled add must not fire the tail: {:?}",
+        result.modifications
+    );
+    assert_eq!(result.modifications.set_local_pref, None);
+}
+
+#[test]
+fn policy_added_blackhole_is_untouched_without_an_honor_tail() {
+    for (knobs, peer_asn) in [
+        ("honor_blackhole = false", 65002),
+        ("honor_blackhole = true", 65001),
+    ] {
+        let chain = honor_import_chain(knobs, ADD_BLACKHOLE, r#""add-blackhole""#, peer_asn);
+        let result = evaluate_honor_chain(&chain, &[]);
+        assert_eq!(
+            result.modifications.communities_add,
+            vec![rustbgpd_wire::COMMUNITY_BLACKHOLE],
+            "{knobs}, AS{peer_asn}: no tail, the operator's add stands alone"
+        );
+    }
+}

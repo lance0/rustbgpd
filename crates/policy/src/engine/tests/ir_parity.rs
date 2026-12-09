@@ -561,6 +561,7 @@ fn named(name: &str, policy: Policy) -> NamedPolicy {
         name: Some(name.to_string()),
         policy,
         rpol: None,
+        honor_tail: false,
     }
 }
 

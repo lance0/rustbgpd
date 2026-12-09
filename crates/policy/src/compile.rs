@@ -257,7 +257,11 @@ pub fn compile_chain(chain: &PolicyChain, store: &mut SetStore) -> CompiledChain
                 .map(|statement| compile_statement(statement, store, &mut sets))
                 .collect(),
             default_action: named.policy.default_action,
-            source: PolicySource::Toml,
+            source: if named.honor_tail {
+                PolicySource::HonorTail
+            } else {
+                PolicySource::Toml
+            },
             // First match decides, so one statement's prepends apply.
             prepend_bound: named
                 .policy
@@ -730,6 +734,7 @@ policy bogon-filter {
                 default_action: PolicyAction::Permit,
             },
             rpol: None,
+            honor_tail: false,
         }
     }
 

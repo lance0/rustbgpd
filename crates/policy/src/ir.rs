@@ -1150,6 +1150,10 @@ pub enum PolicySource {
     /// Compiled from `.rpol` source (the language frontend,
     /// [`crate::rpol`]).
     Rpol,
+    /// A built-in honor tail ([`crate::NamedPolicy::honor_tail`]),
+    /// compiled like TOML. Its guards read the received standard
+    /// communities plus the adds earlier members staged.
+    HonorTail,
 }
 
 /// One compiled policy: ordered terms with first-match-wins semantics

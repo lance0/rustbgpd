@@ -386,6 +386,7 @@ pub(crate) mod test_support {
                 default_action: PolicyAction::Deny,
             },
             rpol: None,
+            honor_tail: false,
         }])
     }
 

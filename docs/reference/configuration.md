@@ -361,7 +361,10 @@ session knowing that traffic has already shifted.
 The implicit rule sits at the **end** of the resolved chain so it wins the
 last-writer accumulation against any operator policy that also sets
 `LOCAL_PREF`. Operator denies still short-circuit normally — denied routes
-don't survive to the demotion step.
+don't survive to the demotion step. The match sees the received communities
+plus any that earlier import policy adds, so a policy that adds
+`GRACEFUL_SHUTDOWN` demotes the route too; an add that a later policy removes
+does not count.
 
 iBGP peers (`remote_asn == global.asn`) are exempt because `LOCAL_PREF` is
 preserved within an AS; re-applying the demotion per iBGP hop would clobber
@@ -419,7 +422,11 @@ control-plane scoping behavior rustbgpd can enforce today: it preserves the
 `BLACKHOLE` marker and adds `NO_ADVERTISE` at the chain tail so a blackhole
 request is not propagated to other peers. RFC 1997 egress enforcement happens
 before export policy, so `set_community_remove = ["NO_ADVERTISE"]` cannot make
-the scoped route exportable. The post-policy result is checked as well, so a
+the scoped route exportable. The match sees the received communities plus
+any that earlier import policy adds, so a `BLACKHOLE` added by operator policy
+(for example, one translating a customer's blackhole community) is scoped the
+same way; an add that a later policy removes does not count. The post-policy
+result is checked as well, so a
 policy that adds `NO_ADVERTISE` suppresses the modified route instead of
 advertising it. Earlier operator denies still short-circuit normally. There
 is no per-route escape hatch while the knob is enabled: chain evaluation

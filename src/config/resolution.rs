@@ -293,6 +293,8 @@ impl Config {
     /// tail flips the precedence: operator policy still gets to deny
     /// (short-circuits), but any route that survives the chain as `Permit`
     /// has the canonical `local_pref = 0` in the accumulated modifications.
+    /// Pushed as a [`NamedPolicy::honor_tail`], so a `GRACEFUL_SHUTDOWN`
+    /// added by earlier import policy is honored too.
     fn build_implicit_gshut_policy() -> Policy {
         Policy {
             entries: vec![PolicyStatement {
@@ -335,6 +337,10 @@ impl Config {
     /// egress enforcement runs before export policy, so a policy cannot make
     /// the scoped route exportable by removing `NO_ADVERTISE`. Kernel discard
     /// route installation is a separate `install_blackhole_discard` opt-in.
+    /// Pushed as a [`NamedPolicy::honor_tail`], so a `BLACKHOLE` added by
+    /// earlier import policy is scoped too: the discard reconciler reads the
+    /// post-policy route, so it would otherwise install a discard for a
+    /// route still exported without `NO_ADVERTISE`.
     fn build_implicit_blackhole_policy() -> Policy {
         Policy {
             entries: vec![PolicyStatement {
@@ -739,12 +745,12 @@ impl Config {
                 if self.global.honor_graceful_shutdown {
                     chain
                         .policies
-                        .push(Self::build_implicit_gshut_policy().into());
+                        .push(NamedPolicy::honor_tail(Self::build_implicit_gshut_policy()));
                 }
                 if self.global.honor_blackhole {
-                    chain
-                        .policies
-                        .push(Self::build_implicit_blackhole_policy().into());
+                    chain.policies.push(NamedPolicy::honor_tail(
+                        Self::build_implicit_blackhole_policy(),
+                    ));
                 }
                 Some(chain)
             } else {
@@ -1727,6 +1733,7 @@ pub(crate) fn reserved_rfc8212_deny_chain(name: &str) -> PolicyChain {
             default_action: PolicyAction::Deny,
         },
         rpol: None,
+        honor_tail: false,
     }])
 }
 

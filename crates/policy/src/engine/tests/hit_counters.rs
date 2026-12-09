@@ -101,6 +101,7 @@ fn toml_terms_have_no_name_and_still_count() {
             default_action: PolicyAction::Deny,
         },
         rpol: None,
+        honor_tail: false,
     }]);
     // No ge/le on the statement = exact-length prefix match.
     let _ = chain.evaluate_with_attribution(&route(
