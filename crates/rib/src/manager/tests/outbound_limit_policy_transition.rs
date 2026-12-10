@@ -930,3 +930,401 @@ async fn clean_limit_proof_requires_complete_family_state_without_retained_work(
         "incomplete family cannot share"
     );
 }
+
+/// Resolve the limit from the peer-group config exactly as a grouped
+/// member receives it on a reload, then drive it through the forward
+/// policy move and the restore paths.
+fn grouped_lab(group: &str, cap: u32, rows: &[(u8, u32)]) -> Lab {
+    let mut lab = Lab::new(Limit::None, false, &community_chain(OLD));
+    for peer in lab.peers {
+        lab.manager.handle_update(RibUpdate::SetPeerPolicyContext {
+            peer,
+            session_id: 0,
+            peer_group: Some(group.to_string()),
+        });
+    }
+    prepare(
+        &mut lab.manager,
+        40,
+        limit_config(&[], &[(group, Some(cap), None)]),
+    )
+    .expect("group limit preflight");
+    apply(&mut lab.manager, 40, true).expect("group limit activation");
+    lab.announce("group limit live", rows);
+    lab
+}
+
+/// Forward authoritative move for grouped members, then drain the returned
+/// deferred list through `ApplyPacedExportPolicies`.
+fn forward_authoritative_and_paced(lab: &mut Lab, policy: &PolicyChain) {
+    let replacements: Vec<_> = lab
+        .peers
+        .iter()
+        .map(|&peer| PeerExportPolicyReplacement {
+            original_registration: None,
+            peer,
+            export_policy: Some(policy.clone()),
+        })
+        .collect();
+    let (reply, mut response) = oneshot::channel();
+    lab.manager
+        .handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements,
+            reply,
+        });
+    let deferred = response
+        .try_recv()
+        .expect("authoritative forward reply")
+        .expect("authoritative forward applied");
+    assert_eq!(
+        deferred,
+        lab.peers.to_vec(),
+        "both group-limited members defer to paced apply"
+    );
+    lab.apply_returned(deferred, policy);
+}
+
+/// Walk `RestorePacedExportPolicies` with the peer manager's initial
+/// `window = 1` and tail-chaining contract (`policy.rs`), interleaved with
+/// resync ticks until every deferred member settles.
+fn restore_paced_like_peer_manager(
+    lab: &mut Lab,
+    mut paced: Vec<PeerId>,
+    policy: &PolicyChain,
+    step: &str,
+) {
+    let mut cost = None;
+    let mut window = 1_usize;
+    let mut rounds = 0_usize;
+    while !paced.is_empty() {
+        rounds += 1;
+        assert!(rounds < 10, "{step}: restore walk must settle");
+        let take = window.min(paced.len());
+        let batch: Vec<_> = paced[..take]
+            .iter()
+            .map(|&peer| PeerExportPolicyReplacement {
+                original_registration: None,
+                peer,
+                export_policy: Some(policy.clone()),
+            })
+            .collect();
+        let (reply, mut result) = oneshot::channel();
+        lab.manager
+            .handle_update(RibUpdate::RestorePacedExportPolicies {
+                replacements: batch,
+                cost,
+                reply,
+            });
+        let outcome = result
+            .try_recv()
+            .expect("paced restore reply")
+            .expect("paced restore ok");
+        assert!(outcome.applied > 0, "{step}: paced restore makes progress");
+        assert!(outcome.skipped.is_empty(), "{step}: no member skipped");
+        let rest = paced.split_off(take);
+        paced = outcome.pending;
+        paced.extend(rest);
+        cost = outcome.cost;
+        window = outcome.applied.saturating_mul(2).max(1);
+        lab.ticks(step);
+    }
+}
+
+/// Production rollback via `RestorePeerExportPolicies` (falling back to
+/// `RestorePeerExportPoliciesAuthoritatively` if handed off), followed by
+/// the paced restore walk for deferred members.
+async fn restore_via_clean_and_paced(lab: &mut Lab, policy: &PolicyChain, step: &str) {
+    let replacements: Vec<_> = lab
+        .peers
+        .iter()
+        .map(|&peer| PeerExportPolicyReplacement {
+            original_registration: None,
+            peer,
+            export_policy: Some(policy.clone()),
+        })
+        .collect();
+    let (tx, rx) = mpsc::channel(4);
+    lab.manager.rx = rx;
+    let (_tx, idle) = mpsc::channel(1);
+    let spare = RibManager::new(idle, dummy_query_rx(), None, None, BgpMetrics::new());
+    let actor = tokio::spawn(std::mem::replace(&mut lab.manager, spare).run_actor());
+    let (reply, response) = oneshot::channel();
+    tx.try_send(RibUpdate::RestorePeerExportPolicies {
+        replacements: replacements.clone(),
+        reply,
+    })
+    .unwrap();
+    let outcome = response
+        .await
+        .expect("clean restore reply")
+        .expect("clean restore ok");
+    drop(tx);
+    lab.manager = actor.await.unwrap();
+    let receipts = match outcome {
+        crate::update::ExportPolicyRestoreOutcome::Committed(receipts) => receipts,
+        crate::update::ExportPolicyRestoreOutcome::RequiresAuthoritativeRestore => {
+            let (reply, mut auth_rx) = oneshot::channel();
+            lab.manager
+                .handle_update(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+                    replacements,
+                    reply,
+                });
+            auth_rx
+                .try_recv()
+                .expect("authoritative restore reply")
+                .expect("authoritative restore ok")
+        }
+    };
+    let paced: Vec<PeerId> = receipts
+        .into_iter()
+        .filter_map(|receipt| match receipt {
+            crate::update::PeerExportPolicyRestoreReceipt::Deferred { peer } => Some(peer),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        paced.len(),
+        lab.peers.len(),
+        "{step}: both group-limited members defer to paced restore"
+    );
+    restore_paced_like_peer_manager(lab, paced, policy, step);
+}
+
+/// Production rollback via `RestorePeerExportPoliciesAuthoritatively`
+/// followed by the paced restore walk for deferred members.
+fn restore_via_authoritative_and_paced(lab: &mut Lab, policy: &PolicyChain, step: &str) {
+    let replacements: Vec<_> = lab
+        .peers
+        .iter()
+        .map(|&peer| PeerExportPolicyReplacement {
+            original_registration: None,
+            peer,
+            export_policy: Some(policy.clone()),
+        })
+        .collect();
+    let (reply, mut auth_rx) = oneshot::channel();
+    lab.manager
+        .handle_update(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+            replacements,
+            reply,
+        });
+    let receipts = auth_rx
+        .try_recv()
+        .expect("authoritative restore reply")
+        .expect("authoritative restore ok");
+    let paced: Vec<PeerId> = receipts
+        .into_iter()
+        .filter_map(|receipt| match receipt {
+            crate::update::PeerExportPolicyRestoreReceipt::Deferred { peer } => Some(peer),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        paced.len(),
+        lab.peers.len(),
+        "{step}: both group-limited members defer to paced restore"
+    );
+    restore_paced_like_peer_manager(lab, paced, policy, step);
+}
+
+/// A peer-group-inherited limit stays with a grouped member through the
+/// forward export-policy move and both Restore paths (`RestorePeerExportPolicies`
+/// and `RestorePeerExportPoliciesAuthoritatively` -> `RestorePacedExportPolicies`):
+/// the admitted set, wire routes, tags, and blocked state stay exact at every
+/// step, and the cap keeps blocking the excess.
+///
+/// Red: skipping peer-group resolution (`resolve_outbound_limits`) leaves both
+/// members unlimited and sends all three prefixes; skipping the limit deferral
+/// guard in `apply_export_policy_replacements_synchronously_inner` lets the
+/// shared transition advertise the blocked excess across the move.
+#[tokio::test]
+async fn peer_group_inherited_limit_survives_export_policy_move_and_restore() {
+    let group = "clients";
+    let mut lab = grouped_lab(group, 2, &[(1, 100), (2, 100), (3, 100)]);
+    // The cap admits exactly two of the three prefixes; which two depends
+    // on the paced build order, so the exact set is derived once and then
+    // pinned through the move and both restore paths.
+    let admitted = lab.holds(LIMITED);
+    assert_eq!(admitted.len(), 2, "the group cap holds at two");
+    for index in [LIMITED, SIBLING] {
+        assert_eq!(lab.holds(index), admitted, "member {index} holds the cap");
+        assert_eq!(lab.row(index).1, Some(2), "member {index} group cap");
+        assert!(lab.row(index).2, "member {index} blocks the excess");
+        lab.assert_admitted(index, &admitted);
+        assert_eq!(lab.listed(index), admitted, "member {index} listed");
+    }
+
+    // Forward move + clean-entry restore path.
+    forward_authoritative_and_paced(&mut lab, &community_chain(NEW));
+    lab.read("forward-1");
+    for index in [LIMITED, SIBLING] {
+        assert_eq!(lab.holds(index), admitted, "forward-1: member {index}");
+        assert_eq!(lab.row(index).1, Some(2), "forward-1: cap {index}");
+        assert!(lab.row(index).2, "forward-1: blocking {index}");
+        lab.assert_admitted(index, &admitted);
+        assert_eq!(lab.listed(index), admitted, "forward-1: listed {index}");
+        assert!(
+            lab.held[index].values().all(|tags| tags.contains(&NEW)),
+            "forward-1: member {index} carries the new attributes"
+        );
+    }
+
+    restore_via_clean_and_paced(&mut lab, &community_chain(OLD), "restore-clean").await;
+    lab.read("restored-clean");
+    for index in [LIMITED, SIBLING] {
+        assert_eq!(
+            lab.manager.export_chains.get(&lab.peers[index]),
+            Some(&Some(community_chain(OLD))),
+            "restore-clean: member {index} chain restored"
+        );
+        assert_eq!(lab.holds(index), admitted, "restore-clean: member {index}");
+        assert_eq!(lab.row(index).1, Some(2), "restore-clean: cap {index}");
+        assert!(lab.row(index).2, "restore-clean: blocking {index}");
+        lab.assert_admitted(index, &admitted);
+        assert_eq!(lab.listed(index), admitted, "restore-clean: listed {index}");
+        assert!(
+            lab.held[index].values().all(|tags| tags.contains(&OLD)),
+            "restore-clean: member {index} carries the old attributes"
+        );
+    }
+
+    // Second forward move + authoritative-entry restore path.
+    forward_authoritative_and_paced(&mut lab, &community_chain(NEW));
+    lab.read("forward-2");
+    restore_via_authoritative_and_paced(&mut lab, &community_chain(OLD), "restore-authoritative");
+    lab.read("restored-authoritative");
+    for index in [LIMITED, SIBLING] {
+        assert_eq!(
+            lab.manager.export_chains.get(&lab.peers[index]),
+            Some(&Some(community_chain(OLD))),
+            "restore-authoritative: member {index} chain restored"
+        );
+        assert_eq!(
+            lab.holds(index),
+            admitted,
+            "restore-authoritative: member {index}"
+        );
+        assert_eq!(
+            lab.row(index).1,
+            Some(2),
+            "restore-authoritative: cap {index}"
+        );
+        assert!(lab.row(index).2, "restore-authoritative: blocking {index}");
+        lab.assert_admitted(index, &admitted);
+        assert_eq!(
+            lab.listed(index),
+            admitted,
+            "restore-authoritative: listed {index}"
+        );
+        assert!(
+            lab.held[index].values().all(|tags| tags.contains(&OLD)),
+            "restore-authoritative: member {index} carries the old attributes"
+        );
+    }
+}
+
+/// One reload transaction changes a grouped member's outbound limit and
+/// its export policy together. On rollback, the export-policy move is
+/// restored while the prepared limit is discarded, leaving the cap,
+/// blocked state, and every member's routes unchanged. Forward, both
+/// committed states move together: the raised cap admits the blocked
+/// prefix and sends it under the new chain, clearing the blocked state.
+///
+/// Red: skipping peer-group resolution (`resolve_outbound_limits`) leaves
+/// both members unlimited; skipping the limit deferral guard in
+/// `apply_export_policy_replacements_synchronously_inner` advertises the
+/// blocked excess during the export-policy move before activation.
+#[tokio::test]
+async fn one_reload_transaction_moves_the_limit_and_the_export_policy_together() {
+    let group = "clients";
+    let mut lab = grouped_lab(group, 1, &[(1, 100), (2, 100)]);
+    let one = lab.holds(LIMITED);
+    assert_eq!(one.len(), 1, "FIXTURE: the cap holds at one");
+    for index in [LIMITED, SIBLING] {
+        assert_eq!(lab.holds(index), one, "FIXTURE: member {index} at cap");
+        assert_eq!(lab.row(index).1, Some(1), "FIXTURE: cap {index}");
+        assert!(lab.row(index).2, "FIXTURE: member {index} blocking at cap");
+        lab.assert_admitted(index, &one);
+        assert_eq!(lab.listed(index), one, "FIXTURE: listed {index}");
+    }
+
+    // Rollback: prepare the limit raise, move the export policy, then roll
+    // back both the policy and the prepared limit transaction.
+    prepare(
+        &mut lab.manager,
+        41,
+        limit_config(&[], &[(group, Some(2), None)]),
+    )
+    .expect("raise preflight");
+    forward_authoritative_and_paced(&mut lab, &community_chain(NEW));
+    lab.read("moved");
+    for index in [LIMITED, SIBLING] {
+        assert_eq!(lab.holds(index), one, "pre-rollback: cap still holds");
+        assert!(
+            lab.held[index].values().all(|tags| tags.contains(&NEW)),
+            "pre-rollback: member {index} under new chain"
+        );
+    }
+    restore_via_clean_and_paced(&mut lab, &community_chain(OLD), "rollback ticks").await;
+    apply(&mut lab.manager, 41, false).expect("discard prepared limit on rollback");
+    lab.read("rolled back");
+    for index in [LIMITED, SIBLING] {
+        assert_eq!(
+            lab.manager.export_chains.get(&lab.peers[index]),
+            Some(&Some(community_chain(OLD))),
+            "rollback: member {index} chain restored"
+        );
+        assert_eq!(
+            lab.holds(index),
+            one,
+            "rollback: member {index} keeps its route"
+        );
+        assert_eq!(lab.row(index).1, Some(1), "rollback: cap stays one");
+        assert!(lab.row(index).2, "rollback: member {index} stays blocking");
+        lab.assert_admitted(index, &one);
+        assert_eq!(lab.listed(index), one, "rollback: listed {index}");
+        assert!(
+            lab.held[index].values().all(|tags| tags.contains(&OLD)),
+            "rollback: member {index} restored to the old chain"
+        );
+    }
+    assert!(
+        apply(&mut lab.manager, 41, true).is_err(),
+        "rollback discarded prepared transaction 41"
+    );
+
+    // Forward: prepare the raise, move the policy inside the same reload
+    // transaction, then activate; the blocked prefix is admitted and
+    // sent under the new chain, clearing the blocked flag.
+    prepare(
+        &mut lab.manager,
+        42,
+        limit_config(&[], &[(group, Some(2), None)]),
+    )
+    .expect("raise preflight");
+    forward_authoritative_and_paced(&mut lab, &community_chain(NEW));
+    lab.read("forward-moved");
+    apply(&mut lab.manager, 42, true).expect("raise activation");
+    lab.ticks("raise ticks");
+    lab.read("raised");
+    let both = BTreeSet::from([prefix(1), prefix(2)]);
+    for index in [LIMITED, SIBLING] {
+        assert_eq!(
+            lab.manager.export_chains.get(&lab.peers[index]),
+            Some(&Some(community_chain(NEW))),
+            "forward: member {index} under new chain"
+        );
+        assert_eq!(lab.holds(index), both, "forward: member {index}");
+        assert_eq!(lab.row(index).1, Some(2), "forward: cap {index}");
+        assert!(
+            !lab.row(index).2,
+            "forward: member {index} no longer blocks"
+        );
+        lab.assert_admitted(index, &both);
+        assert_eq!(lab.listed(index), both, "forward: listed {index}");
+        assert!(
+            lab.held[index].values().all(|tags| tags.contains(&NEW)),
+            "forward: member {index} under the new chain"
+        );
+    }
+}
