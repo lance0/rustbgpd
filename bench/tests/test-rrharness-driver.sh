@@ -8,7 +8,7 @@ if [[ -z ${RRHARNESS_DRIVER_TEST_WORKTREE:-} ]]; then
   origin=$(git rev-parse --show-toplevel)
   worktree=$(mktemp -d "${TMPDIR:-/tmp}/rrharness-driver-test.XXXXXX")
   rmdir "$worktree"
-  # shellcheck disable=SC2317 # Invoked indirectly by the trap below.
+  # shellcheck disable=SC2317,SC2329 # Invoked indirectly by the trap below.
   cleanup_worktree() {
     git -C "$origin" worktree remove --force "$worktree" >/dev/null 2>&1 || true
   }
@@ -86,6 +86,67 @@ rg -F 'receipt_status=regression-gate-passed' "$driver" >/dev/null || {
   printf 'rrharness driver does not report the regression-gate receipt status\n' >&2
   exit 1
 }
+
+"$driver" --validate-only --base "$base" --head "$head" --profile >/dev/null
+rg -F -- '--profile' <<<"$("$driver" --help)" >/dev/null || {
+  printf 'rrharness driver help does not document --profile\n' >&2
+  exit 1
+}
+
+# Execute the capability probe against fake instruments. A pre-contract binary
+# that ignores trailing arguments, samples by default, or omits the folded
+# profile must be refused before any matrix cell runs.
+(
+  scratch=$(mktemp -d "${TMPDIR:-/tmp}/rrharness-probe.XXXXXX")
+  trap 'rm -rf "$scratch"' EXIT
+  mkdir "$scratch/bin"
+  printf '#!/bin/sh\nshift 2\nexec "$@"\n' >"$scratch/bin/taskset"
+  chmod +x "$scratch/bin/taskset"
+  PATH="$scratch/bin:$PATH"
+  # shellcheck disable=SC2034 # Read by the extracted probe function.
+  core=0
+  # shellcheck disable=SC2317,SC2329 # Called by the extracted probe function.
+  eval "$(sed -n '/^verify_profile_contract() {/,/^}$/p' "$driver")"
+
+  write_probe() {
+    local name=$1 body=$2
+    printf '#!/usr/bin/env bash\nset -euo pipefail\n%s\n' "$body" >"$scratch/$name"
+    chmod +x "$scratch/$name"
+  }
+  # The fake binary bodies are literal script text, not test-shell expansions.
+  # shellcheck disable=SC2016
+  write_probe off-ok '[[ ${*: -1} != --profile ]] || exit 9; printf "profiling off\n"'
+  # shellcheck disable=SC2016
+  write_probe on-ok '[[ ${*: -1} == --profile ]] || exit 9; printf "profiling on\n"; printf "x\n" >"$5.folded"'
+  # shellcheck disable=SC2016
+  write_probe on-no-folded 'printf "profiling on\n"'
+  # shellcheck disable=SC2016
+  write_probe folded-without-flag 'printf "profiling off\n"; printf "x\n" >"$5.folded"'
+  write_probe silent ':'
+  write_probe failing 'exit 1'
+
+  expect_probe() {
+    local expected=$1 label=$2 binary=$3 rc=0
+    (verify_profile_contract base "$binary") >/dev/null 2>&1 || rc=$?
+    [[ $rc -eq $expected ]] || {
+      printf '%s\n' "capability probe returned $rc instead of $expected: $label" >&2
+      exit 1
+    }
+  }
+  # shellcheck disable=SC2034 # Read by the extracted probe function.
+  profiling=off
+  expect_probe 0 'unprofiled contract binary' "$scratch/off-ok"
+  expect_probe 1 'profiled binary under the unprofiled default' "$scratch/on-ok"
+  expect_probe 1 'folded output without the requested flag' "$scratch/folded-without-flag"
+  expect_probe 1 'binary without a profiling mode line' "$scratch/silent"
+  expect_probe 1 'failing binary' "$scratch/failing"
+  # shellcheck disable=SC2034 # Read by the extracted probe function.
+  profiling=on
+  expect_probe 0 'profiled contract binary' "$scratch/on-ok"
+  expect_probe 1 'unprofiled binary under --profile' "$scratch/off-ok"
+  expect_probe 1 'missing folded profile' "$scratch/on-no-folded"
+  expect_probe 1 'binary without a profiling mode line' "$scratch/silent"
+)
 
 # The driver writes results.csv's header itself; it must name every parser
 # column (including the trailing cgroup ones) or the extra fields go unnamed.

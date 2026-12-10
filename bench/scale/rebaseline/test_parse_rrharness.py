@@ -15,6 +15,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from parse_rrharness import (  # noqa: E402
+    CGROUP_RESULT_FIELDS,
+    CURRENT_RESULT_FIELDS,
     EXPECTED_SHAPES,
     LEGACY_RESULT_FIELDS,
     PEAK_RESULT_FIELDS,
@@ -41,6 +43,13 @@ class RrHarnessParserTests(unittest.TestCase):
             self.fail("parser unexpectedly accepted invalid input")
         return result
 
+    PROFILE_ARGUMENTS = {
+        "both": (True, True),
+        "folded": (True, False),
+        "classified": (False, True),
+        "none": (False, False),
+    }
+
     def parse_cell(
         self,
         directory: Path,
@@ -48,20 +57,29 @@ class RrHarnessParserTests(unittest.TestCase):
         *,
         mode: str = "flood",
         cgroup_text: str | None = None,
+        profiling: str | None = "on",
+        profiles: str = "both",
         success: bool = True,
     ) -> Path:
         extra: list[str] = []
+        if profiling is not None:
+            log_text = f"profiling {profiling}\n{log_text}"
         if cgroup_text is not None:
             cgroup = directory / "cell.cgroup"
             cgroup.write_text(cgroup_text, encoding="utf-8")
-            extra = ["--cgroup", str(cgroup)]
+            extra += ["--cgroup", str(cgroup)]
         log = directory / "cell.log"
         folded = directory / "cell.folded"
         classified = directory / "cell.cpu.tsv"
         output = directory / "cell.csv"
         log.write_text(log_text, encoding="utf-8")
-        folded.write_bytes((FIXTURES / "cpu.folded").read_bytes())
-        classified.write_bytes((FIXTURES / "cpu.expected.tsv").read_bytes())
+        want_folded, want_classified = self.PROFILE_ARGUMENTS[profiles]
+        if want_folded:
+            folded.write_bytes((FIXTURES / "cpu.folded").read_bytes())
+            extra += ["--folded", str(folded)]
+        if want_classified:
+            classified.write_bytes((FIXTURES / "cpu.expected.tsv").read_bytes())
+            extra += ["--classified", str(classified)]
         self.run_parser(
             "parse",
             "--mode",
@@ -78,13 +96,9 @@ class RrHarnessParserTests(unittest.TestCase):
             "first",
             "--log",
             str(log),
-            "--folded",
-            str(folded),
-            "--classified",
-            str(classified),
+            *extra,
             "--output",
             str(output),
-            *extra,
             success=success,
         )
         return output
@@ -108,9 +122,11 @@ rss_end_mib 210
             with output.open(newline="", encoding="utf-8") as handle:
                 rows = list(csv.DictReader(handle))
             self.assertEqual(len(rows), 1)
+            self.assertEqual(tuple(rows[0]), RESULT_FIELDS)
             self.assertEqual(rows[0]["rate_name"], "blocks_per_s")
             self.assertEqual(rows[0]["rate"], "2.100000000")
             self.assertEqual(rows[0]["total_samples"], "105")
+            self.assertEqual(rows[0]["profiling"], "on")
 
     FLOOD_LOG = """# flood clients=256 prefixes=100000 secs=20
 rss_established_mib 100
@@ -134,7 +150,7 @@ rss_end_mib 210
             output = self.parse_cell(directory, self.FLOOD_LOG, cgroup_text=valid)
             with output.open(newline="", encoding="utf-8") as handle:
                 reader = csv.DictReader(handle)
-                self.assertEqual(tuple(reader.fieldnames or ())[-8:], RESULT_FIELDS[-8:])
+                self.assertEqual(tuple(reader.fieldnames or ())[-9:-1], CGROUP_RESULT_FIELDS)
                 row = next(reader)
             self.assertEqual(row["cg_peak_mib"], "300.000")
             self.assertEqual(row["cg_settled_current_mib"], "200.000")
@@ -144,7 +160,7 @@ rss_end_mib 210
             with self.parse_cell(directory, self.FLOOD_LOG).open(encoding="utf-8") as handle:
                 row = next(csv.DictReader(handle))
             self.assertEqual((row["cg_peak_mib"], row["cg_settled_current_mib"]), ("", ""))
-            self.assertTrue(all(row[field] == "" for field in RESULT_FIELDS[-8:]))
+            self.assertTrue(all(row[field] == "" for field in CGROUP_RESULT_FIELDS))
             for bad in (
                 valid.replace("cg_swap_max 0", "cg_swap_max max"),
                 valid.replace("cg_settled_current_bytes 209715200", "cg_settled_current_bytes "),
@@ -209,7 +225,8 @@ rss_end_mib 210
             self.assertFalse(output.exists())
 
     def test_rejects_unknown_duplicate_missing_and_nonfinite_metrics(self) -> None:
-        valid = """# flood clients=256 prefixes=100000 secs=20
+        valid = """profiling on
+# flood clients=256 prefixes=100000 secs=20
 rss_established_mib 100
 cold_staged_s 1.250
 cold_drained_s 0.750
@@ -227,6 +244,9 @@ rss_end_mib 210
             valid.replace("mgr_cpu_s 10.000", "mgr_cpu_s NaN"),
             valid.replace("mgr_busy_frac 0.500", "mgr_busy_frac 1.500"),
             valid.replace("# flood", "# flood\n# flood", 1),
+            valid.replace("profiling on\n", "", 1),
+            valid + "profiling on\n",
+            valid.replace("profiling on", "profiling maybe", 1),
         )
         with tempfile.TemporaryDirectory() as directory_text:
             directory = Path(directory_text)
@@ -265,6 +285,42 @@ rss_end_mib 210
                     )
                     self.assertFalse(output.exists())
 
+    def test_unprofiled_cell_records_blank_profile_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as directory_text:
+            directory = Path(directory_text)
+            output = self.parse_cell(
+                directory, self.FLOOD_LOG, profiling="off", profiles="none"
+            )
+            with output.open(newline="", encoding="utf-8") as handle:
+                row = next(csv.DictReader(handle))
+            self.assertEqual(row["profiling"], "off")
+            self.assertEqual(row["folded_sha256"], "")
+            self.assertEqual(row["classified_sha256"], "")
+            self.assertEqual(row["total_samples"], "")
+            self.assertEqual(row["rate"], "2.100000000")
+
+    def test_rejects_profile_mode_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as directory_text:
+            directory = Path(directory_text)
+            for profiling, profiles in (
+                ("on", "none"),
+                ("on", "folded"),
+                ("on", "classified"),
+                ("off", "both"),
+                ("off", "folded"),
+                ("off", "classified"),
+            ):
+                with self.subTest(profiling=profiling, profiles=profiles):
+                    (directory / "cell.csv").unlink(missing_ok=True)
+                    output = self.parse_cell(
+                        directory,
+                        self.FLOOD_LOG,
+                        profiling=profiling,
+                        profiles=profiles,
+                        success=False,
+                    )
+                    self.assertFalse(output.exists())
+
     def write_matrix(
         self,
         path: Path,
@@ -272,10 +328,12 @@ rss_end_mib 210
         *,
         head_multiplier: float = 1.16,
         fields: tuple[str, ...] = RESULT_FIELDS,
+        profiling: str = "on",
         cg_peak: object = 512,
         cg_settled: object = 256,
     ) -> None:
         raw_dir.mkdir()
+        profiled = profiling == "on"
         rows: list[dict[str, object]] = []
         for mode, clients, candidates, prefixes, seconds in sorted(EXPECTED_SHAPES):
             for repetition in (1, 2):
@@ -287,8 +345,9 @@ rss_end_mib 210
                     )
                     folded = raw_dir / f"{cell}.folded"
                     classified = raw_dir / f"{cell}.cpu.tsv"
-                    folded.write_text(f"folded {cell}\n", encoding="utf-8")
-                    classified.write_text(f"classified {cell}\n", encoding="utf-8")
+                    if profiled:
+                        folded.write_text(f"folded {cell}\n", encoding="utf-8")
+                        classified.write_text(f"classified {cell}\n", encoding="utf-8")
                     (raw_dir / f"{cell}.log").write_text("validated log\n", encoding="utf-8")
                     (raw_dir / f"{cell}.stderr").write_bytes(b"")
                     rows.append(
@@ -318,14 +377,24 @@ rss_end_mib 210
                             "work_units": 100,
                             "mgr_cpu_s": 10,
                             "mgr_busy_frac": 0.5,
-                            "folded_sha256": hashlib.sha256(folded.read_bytes()).hexdigest(),
-                            "classified_sha256": hashlib.sha256(
-                                classified.read_bytes()
-                            ).hexdigest(),
-                            "total_samples": 100,
+                            "folded_sha256": (
+                                hashlib.sha256(folded.read_bytes()).hexdigest()
+                                if profiled
+                                else ""
+                            ),
+                            "classified_sha256": (
+                                hashlib.sha256(classified.read_bytes()).hexdigest()
+                                if profiled
+                                else ""
+                            ),
+                            "total_samples": 100 if profiled else "",
                             "cg_peak_mib": cg_peak,
                             "cg_settled_current_mib": cg_settled,
-                            **{field: ("" if cg_peak == cg_settled == "" else 1) for field in RESULT_FIELDS[-6:]},
+                            **{
+                                field: ("" if cg_peak == cg_settled == "" else 1)
+                                for field in RESULT_FIELDS[-7:-1]
+                            },
+                            "profiling": profiling,
                         }
                     )
         with path.open("w", newline="", encoding="utf-8") as handle:
@@ -342,7 +411,13 @@ rss_end_mib 210
             self.write_matrix(current, directory / "current-raw")
             rows = read_results(current)
             self.assertEqual({(row["cg_peak_mib"], row["cg_settled_current_mib"]) for row in rows}, {("512", "256")})
+            self.assertTrue(all(row["profiling"] == "on" for row in rows))
             self.assertTrue(all(None not in row for row in rows), "unnamed extra fields")
+            historical = directory / "historical-current.csv"
+            self.write_matrix(
+                historical, directory / "historical-current-raw", fields=CURRENT_RESULT_FIELDS
+            )
+            self.assertTrue(all("profiling" not in row for row in read_results(historical)))
             partial = directory / "partial.csv"
             rows[0]["cg_settled_anon_mib"] = ""
             with partial.open("w", newline="", encoding="utf-8") as handle:
@@ -363,11 +438,56 @@ rss_end_mib 210
             with self.assertRaises(ValueError):
                 read_results(directory / "mixed.csv")
 
+    def test_rejects_mixed_profiling_schema_and_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory_text:
+            directory = Path(directory_text)
+            on_matrix = directory / "on.csv"
+            off_matrix = directory / "off.csv"
+            self.write_matrix(on_matrix, directory / "on-raw")
+            self.write_matrix(off_matrix, directory / "off-raw", profiling="off")
+            on_rows = read_results(on_matrix)
+            off_rows = read_results(off_matrix)
+
+            def rewrite(name: str, rows: list[dict[str, str]]) -> Path:
+                path = directory / name
+                with path.open("w", newline="", encoding="utf-8") as handle:
+                    writer = csv.DictWriter(
+                        handle, fieldnames=RESULT_FIELDS, lineterminator="\n"
+                    )
+                    writer.writeheader()
+                    writer.writerows(rows)
+                return path
+
+            mixed_mode = rewrite("mixed-mode.csv", [*on_rows[:8], *off_rows[:8]])
+            with self.assertRaisesRegex(ValueError, "mix profiling modes"):
+                read_results(mixed_mode)
+            fake_off = [dict(row) for row in off_rows]
+            fake_off[0]["total_samples"] = "1"
+            with self.assertRaisesRegex(ValueError, "unprofiled row carries"):
+                read_results(rewrite("fake-off.csv", fake_off))
+            missing_on = [dict(row) for row in on_rows]
+            missing_on[0]["classified_sha256"] = ""
+            with self.assertRaisesRegex(ValueError, "profiled row is missing"):
+                read_results(rewrite("missing-on.csv", missing_on))
+            text = on_matrix.read_text(encoding="utf-8").splitlines()
+            short_rows = directory / "short-rows.csv"
+            short_rows.write_text(
+                "\n".join(
+                    [text[0], *(",".join(line.split(",")[:-1]) for line in text[1:])]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "row width"):
+                read_results(short_rows)
+
     def test_matrix_accepts_legacy_header_and_rejects_bad_cgroup_column(self) -> None:
         with tempfile.TemporaryDirectory() as directory_text:
             directory = Path(directory_text)
             for name, kwargs, success in (
                 ("legacy", {"fields": LEGACY_RESULT_FIELDS}, True),
+                ("current", {"fields": CURRENT_RESULT_FIELDS}, True),
+                ("unprofiled", {"profiling": "off"}, True),
                 ("blank", {"cg_peak": "", "cg_settled": ""}, True),
                 ("half-peak", {"cg_peak": ""}, False),
                 ("half-settled", {"cg_settled": ""}, False),
@@ -641,6 +761,91 @@ rss_end_mib 210
                 success=False,
             )
             self.assertIn("fail-regression", comparison.read_text(encoding="utf-8"))
+
+    def test_compare_accepts_unprofiled_matrix_without_profile_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as directory_text:
+            directory = Path(directory_text)
+            matrix = directory / "matrix.csv"
+            raw_dir = directory / "raw"
+            comparison = directory / "comparison.csv"
+            self.write_matrix(matrix, raw_dir, profiling="off")
+            self.assertFalse(any(raw_dir.glob("*.folded")))
+            self.assertFalse(any(raw_dir.glob("*.cpu.tsv")))
+            self.run_parser(
+                "compare",
+                "--input",
+                str(matrix),
+                "--raw-dir",
+                str(raw_dir),
+                "--output",
+                str(comparison),
+            )
+            with comparison.open(newline="", encoding="utf-8") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual(len(rows), 8)
+            self.assertEqual({row["verdict"] for row in rows}, {"pass"})
+
+    def test_compare_rejects_unprofiled_profile_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as directory_text:
+            directory = Path(directory_text)
+            matrix = directory / "matrix.csv"
+            raw_dir = directory / "raw"
+            comparison = directory / "comparison.csv"
+            self.write_matrix(matrix, raw_dir, profiling="off")
+            stray = raw_dir / "flood-256-0-100000-rep1-base.folded"
+            stray.write_text("stray\n", encoding="utf-8")
+            self.run_parser(
+                "compare",
+                "--input",
+                str(matrix),
+                "--raw-dir",
+                str(raw_dir),
+                "--output",
+                str(comparison),
+                success=False,
+            )
+            self.assertFalse(comparison.exists())
+            stray.unlink()
+            with matrix.open(newline="", encoding="utf-8") as handle:
+                rows = list(csv.DictReader(handle))
+            rows[0]["total_samples"] = "1"
+            with matrix.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(
+                    handle, fieldnames=RESULT_FIELDS, lineterminator="\n"
+                )
+                writer.writeheader()
+                writer.writerows(rows)
+            self.run_parser(
+                "compare",
+                "--input",
+                str(matrix),
+                "--raw-dir",
+                str(raw_dir),
+                "--output",
+                str(comparison),
+                success=False,
+            )
+            self.assertFalse(comparison.exists())
+
+    def test_compare_rejects_missing_profiled_artifact(self) -> None:
+        with tempfile.TemporaryDirectory() as directory_text:
+            directory = Path(directory_text)
+            matrix = directory / "matrix.csv"
+            raw_dir = directory / "raw"
+            comparison = directory / "comparison.csv"
+            self.write_matrix(matrix, raw_dir)
+            (raw_dir / "flood-256-0-100000-rep1-base.folded").unlink()
+            self.run_parser(
+                "compare",
+                "--input",
+                str(matrix),
+                "--raw-dir",
+                str(raw_dir),
+                "--output",
+                str(comparison),
+                success=False,
+            )
+            self.assertFalse(comparison.exists())
 
     def test_matrix_rejects_retained_profile_mutation(self) -> None:
         with tempfile.TemporaryDirectory() as directory_text:

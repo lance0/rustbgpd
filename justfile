@@ -483,7 +483,7 @@ bench-rrharness mode *args:
     env -u CARGO_TARGET_DIR cargo build --profile scale --locked -p rrharness
     exec taskset -c "$core" target/scale/rrharness "$@"
 
-# A/B the fixed rrharness flood/churn matrix between two refs with compare-rrharness.sh, pinned to RUSTBGPD_BENCH_CORE when set.
+# A/B the fixed rrharness flood/churn matrix between two refs with compare-rrharness.sh, pinned to RUSTBGPD_BENCH_CORE when set. Timed runs are unprofiled by default; pass --profile after the refs for folded CPU profiles.
 [positional-arguments]
 bench-compare-rrharness base head *args:
     #!/usr/bin/env bash
