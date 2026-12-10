@@ -380,11 +380,15 @@ async fn a_ready_refresh_answer_applies_its_first_chunk_before_yielding_for_opti
         );
         measured.push((answers, lag, marker_poll));
     }
+    // With an unspent budget every reply settles in the first poll, so this
+    // cannot tell whether an admission started its own chunk. The unit-level
+    // `optional_retirement_keeps_query_seams_and_one_chunk_per_unit` and the
+    // `retirement_chunk_start_*` cases pin that rule.
     for (answers, lag, marker_poll) in measured {
         assert_eq!(
             lag,
             vec![0; usize::from(answers)],
-            "the admitted FIFO replies each finish their chunk before yielding"
+            "each reply settles in the poll that dispatched it"
         );
         assert_eq!(
             marker_poll, 1,

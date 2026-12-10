@@ -5804,7 +5804,7 @@ impl RibManager {
         if !self.traced_route_chunk() {
             let parked = self.first_group_deferred_intents.len();
             // A read-ahead that hashed rows or probed tables takes this
-            // poll: it admits nothing, serves the queries below and yields.
+            // unit: it admits nothing and serves the queries below.
             let (update, read, fifo) = match self.take_overtake(RibInboundOvertakeSeam::Drain) {
                 Overtake::Admit(update) => (Some((*update).into()), false, false),
                 Overtake::Read => (None, true, false),
