@@ -345,11 +345,11 @@ impl PeerSession {
         }
         loop {
             self.expire_refresh_accounting_windows()?;
+            #[cfg(test)]
+            HELD_REFRESH_END_SCANS.with(|scans| scans.set(scans.get() + 1));
             if !self.refresh_boundary_held() {
                 return Ok(());
             }
-            #[cfg(test)]
-            HELD_REFRESH_END_SCANS.with(|scans| scans.set(scans.get() + 1));
             let mut applied = false;
             for index in 0..self.rib_backlog.len() {
                 let then = &mut self.rib_backlog[index].1;
