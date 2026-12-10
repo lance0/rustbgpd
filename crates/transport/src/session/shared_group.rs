@@ -506,7 +506,6 @@ pub(super) fn encode_shared_unicast_slice<'r>(
     indices: &[usize],
 ) -> Option<Vec<SharedAnnounceChunk>> {
     let max_len = usize::from(rustbgpd_wire::MAX_MESSAGE_LEN);
-    let local_ipv4 = export.local_ipv4();
     let mut index: HashMap<SharedGroupKey, usize> = HashMap::default();
     let mut groups: Vec<SharedGroup> = Vec::new();
     for &i in indices {
@@ -519,8 +518,7 @@ pub(super) fn encode_shared_unicast_slice<'r>(
         }
         let nh_override = next_hop_override.get(i).and_then(Option::as_ref);
         let rule = rules.get(i).copied().unwrap_or(0);
-        let attrs =
-            export.prepared_unicast_attributes_cached(cache, route, local_ipv4, nh_override);
+        let attrs = export.prepared_unicast_attributes_cached(cache, route, nh_override);
         // `finish_unicast_candidate` picks IPv4-body vs MP_REACH from the
         // profile's Extended Next Hop state itself, so this match covers
         // both per-session grouping branches without re-deriving the mode.

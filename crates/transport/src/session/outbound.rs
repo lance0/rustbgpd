@@ -1903,7 +1903,6 @@ impl PeerSession {
             }
         }
         let use_extended_nexthop_ipv4 = export.use_extended_nexthop_ipv4();
-        let local_ipv4 = export.local_ipv4();
         // Split withdrawals by address family, filtering by negotiated families
         let mut v4_body_withdraw: Vec<Ipv4NlriEntry> = Vec::new();
         let mut v4_body_sources = Vec::new();
@@ -2106,7 +2105,6 @@ impl PeerSession {
                 let cached_attrs = export.prepared_unicast_attributes_cached(
                     &mut prepared_attr_cache,
                     route,
-                    local_ipv4,
                     *nh_override,
                 );
                 match export.finish_unicast_candidate(route, *nh_override, cached_attrs) {
@@ -2254,7 +2252,6 @@ impl PeerSession {
             let cached_attrs = export.prepared_unicast_attributes_cached(
                 &mut prepared_attr_cache,
                 route,
-                local_ipv4,
                 nh_override,
             );
             let prepared = match export.finish_unicast_candidate(route, nh_override, cached_attrs) {
