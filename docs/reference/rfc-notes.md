@@ -683,6 +683,16 @@ one or two seconds" (§6.2). We enforce it.
 An optional per-neighbor or peer-group `min_hold_time` raises that acceptance
 floor and also rejects a zero proposal with NOTIFICATION (2, 6).
 
+When the two OPENs negotiate zero, rustbgpd sends no periodic BGP KEEPALIVEs.
+Instead it enables TCP keepalive on that socket. On Linux, probes start after
+60 seconds idle, with a 10-second interval and a six-probe limit.
+`TCP_USER_TIMEOUT` is 120 seconds, which also bounds how long transmitted
+data can remain unacknowledged. These settings allow several missed probes
+before a transport failure and do not depend on BGP sending an UPDATE.
+The probes are visible on the wire. They test the TCP path, not the remote
+BGP process: a host that still acknowledges probes can keep the session up.
+Non-zero negotiations leave the socket's liveness settings unchanged.
+
 ---
 
 ## RFC 7606 — Revised BGP UPDATE Error Handling
@@ -2249,11 +2259,10 @@ or finite.
 - **Detection shape (documented deviation from §4.3's letter):** the
   RFC models a free-running timer restarted on every sent message; we
   run a per-write deadline that only ticks while a write is pending.
-  The trigger condition is equivalent — a wedged peer stalls the
-  pending write, which times out — and the variant cannot fire on an
-  idle session, so the §4.3 "stop when negotiated HoldTime is zero"
-  rule is unnecessary and protection stays active with keepalives
-  disabled. FRR's SendQ-progress check is the same shape.
+  A write that stops progressing can therefore time out even with
+  a negotiated HoldTime of zero. The send hold timer does not detect an
+  idle, unreachable peer; [TCP keepalive](#hold-time-floor) handles that
+  case when HoldTime is zero.
 - **Expiry actions (§4.3, Event 29 §4.2):** teardown reuses the
   TCP-failure path — session down, TCP close, `ConnectRetryCounter`
   increment, transition to Idle — **without** sending a NOTIFICATION.

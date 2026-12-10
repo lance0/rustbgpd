@@ -620,18 +620,18 @@ resolved.
   free-running timer.** The RFC models a `SendHoldTimer` restarted on
   every sent message; rustbgpd instead bounds each individual
   `write_all + flush` in the writer task by the configured
-  `send_hold_time`. The trigger condition is equivalent — a peer that
-  stops draining its socket stalls the pending write, which then times
-  out — and the per-write shape cannot false-fire on an idle session
-  (so protection stays active even with `hold_time = 0`, where the RFC
-  would stop its timer). Two practical consequences: detection starts
-  only once the kernel send buffer stops accepting bytes (shared by
-  every implementation of this mechanism — FRR's SendQ-progress check
-  measures the same way), and a `send_hold_time` config change applies
-  to sessions established after the change, not to the currently
-  running writer. No NOTIFICATION is sent on expiry (optional per
-  §4.3; the socket is by definition not draining). Details in
-  `docs/reference/rfc-notes.md` (RFC 9687 section).
+  `send_hold_time`. Detection starts only once the kernel stops accepting
+  bytes; it cannot detect an idle, unreachable peer. For a negotiated
+  `hold_time` of zero, [TCP keepalive](rfc-notes.md#hold-time-floor) checks
+  the idle connection separately. Changing `send_hold_time` affects new
+  sessions, not the running writer. Send-hold expiry closes the socket
+  without a NOTIFICATION (optional under §4.3).
+
+  Once a session starts an ordinary close, the writer has a single 250 ms
+  budget, even when `send_hold_time = 0`. The budget includes a write already
+  in progress and the closing NOTIFICATION. If a frame cannot finish in
+  time, the writer closes the socket rather than appending a NOTIFICATION
+  to a partial frame. See [RFC 9687 implementation notes](rfc-notes.md#rfc-9687--send-hold-timer).
 
 - **BMP Adj-RIB-In/Adj-RIB-Out streams have no automatic table dump on
   collector (re)connect.** A collector that connects mid-life receives

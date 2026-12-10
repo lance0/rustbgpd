@@ -15,6 +15,7 @@ use std::net::SocketAddr;
 use std::num::NonZeroU8;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+use std::time::Duration;
 
 use crate::config::{TCP_AO_MAX_INSPECT_KEYS, TcpAoAlgorithm};
 #[cfg(target_os = "linux")]
@@ -32,6 +33,40 @@ pub(crate) fn interface_index(name: &str) -> Option<u32> {
     // call; `if_nametoindex` only reads it and returns 0 on failure.
     let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
     (index != 0).then_some(index)
+}
+
+/// Check an idle path without periodic BGP messages. Allow six missed probes
+/// before closing; use the same two-minute window for unacknowledged data.
+pub(crate) fn arm_zero_hold_liveness(socket: &tokio::net::TcpStream) -> io::Result<()> {
+    let socket = socket2::SockRef::from(socket);
+    let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60));
+    #[cfg(any(
+        target_os = "android",
+        target_os = "dragonfly",
+        target_os = "emscripten",
+        target_os = "freebsd",
+        target_os = "fuchsia",
+        target_os = "illumos",
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "netbsd",
+        target_os = "cygwin",
+        target_os = "nuttx",
+        target_os = "windows",
+        all(target_os = "wasi", not(target_env = "p1")),
+    ))]
+    let keepalive = keepalive
+        .with_interval(Duration::from_secs(10))
+        .with_retries(6);
+    socket.set_tcp_keepalive(&keepalive)?;
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "fuchsia",
+        target_os = "cygwin"
+    ))]
+    socket.set_tcp_user_timeout(Some(Duration::from_secs(120)))?;
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

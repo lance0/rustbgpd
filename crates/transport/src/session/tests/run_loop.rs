@@ -759,6 +759,34 @@ async fn saturation_teardown_from_run_loop_ceases_closes_and_deregisters() {
 
 const WEDGED_BACKLOG: usize = 256;
 
+fn backlog_update() -> Bytes {
+    let mut frame = vec![0u8; 4096];
+    frame[..16].fill(0xff);
+    frame[16..18].copy_from_slice(&4096u16.to_be_bytes());
+    frame[18] = 2;
+    Bytes::from(frame)
+}
+
+fn assert_backlog_cut(wire: &[u8], queued: usize) {
+    let frame = backlog_update();
+    let first_update = wire
+        .windows(19)
+        .position(|header| header == &frame[..19])
+        .expect("the writer started sending the queued UPDATEs");
+    let sent = &wire[first_update..];
+    assert!(
+        sent.len().div_ceil(frame.len()) < queued,
+        "backlog must be cut"
+    );
+    for part in sent.chunks(frame.len()) {
+        assert_eq!(
+            part,
+            &frame[..part.len()],
+            "only the queued UPDATEs or a final prefix of one may reach the wire"
+        );
+    }
+}
+
 /// An Established session whose writer is wedged behind a stopped reader,
 /// with [`WEDGED_BACKLOG`] 4 KiB UPDATE frames still queued: small socket
 /// buffers fill after a few frames, so any close runs with a real backlog.
@@ -787,11 +815,7 @@ async fn wedged_session_with_backlog() -> (
     session.config.peer.send_hold_time = 0;
     session.test_install_stream(server);
     establish_test_session(&mut session, 65002).await;
-    let mut frame = vec![0u8; 4096];
-    frame[..16].fill(0xff);
-    frame[16..18].copy_from_slice(&4096u16.to_be_bytes());
-    frame[18] = 2;
-    let frame = Bytes::from(frame);
+    let frame = backlog_update();
     for _ in 0..WEDGED_BACKLOG {
         session.enqueue_bulk_encoded(frame.clone(), false).unwrap();
     }
@@ -916,8 +940,8 @@ async fn ordinary_closes_flush_queued_updates_then_end_with_the_notification() {
 }
 
 /// An administrative stop whose backlog cannot drain within the close flush
-/// budget discards the rest, still ends with the Cease, and leaves the
-/// queue-depth gauge at zero: the session actor stays alive after a stop, so
+/// budget abandons its pending write and leaves the queue-depth gauge at
+/// zero: the session actor stays alive after a stop, so
 /// a stale sample would otherwise persist. The paused clock passes the
 /// budget while the peer is not reading.
 #[tokio::test(start_paused = true)]
@@ -938,14 +962,7 @@ async fn stop_past_the_flush_budget_discards_the_backlog_and_clears_the_queue_ga
 
     let mut wire = Vec::new();
     peer.read_to_end(&mut wire).await.unwrap();
-    let frames = parse_wire_frames(&wire);
-    let (last_type, last) = frames.last().expect("frames on the wire");
-    assert_eq!(*last_type, 3, "the NOTIFICATION must be the final frame");
-    assert_eq!(&last[19..21], &[6, cease_subcode::ADMINISTRATIVE_SHUTDOWN]);
-    assert!(
-        frames.iter().filter(|(msg_type, _)| *msg_type == 2).count() < WEDGED_BACKLOG,
-        "the backlog left after the budget must be discarded"
-    );
+    assert_backlog_cut(&wire, WEDGED_BACKLOG);
     assert_eq!(
         metrics.peer_outbound_queue_depth(&label),
         0,
@@ -1119,8 +1136,8 @@ async fn administrative_closes_drain_a_queued_withdraw_before_the_cease() {
 /// The close drain shares the writer's flush budget instead of adding its
 /// own: with the writer's queue full behind a peer that is not reading, the
 /// drain cannot admit the queued withdraw, gives up at the budget, and the
-/// writer, whose budget started when the drain did, discards its backlog
-/// and still ends with the Cease.
+/// writer, whose budget started when the drain did, abandons the blocked
+/// write without appending a Cease to a possibly partial frame.
 #[tokio::test(start_paused = true)]
 async fn close_drain_shares_the_flush_budget_with_the_writer() {
     let (mut session, cmd_tx, _rib_rx, mut peer) = wedged_session_with_backlog().await;
@@ -1154,29 +1171,20 @@ async fn close_drain_shares_the_flush_budget_with_the_writer() {
     session
         .deferred_commands
         .push_back(PeerCommand::Stop { reason: None });
+    let mut completed = session.writer_completed.clone().unwrap();
     let session_task = tokio::spawn(async move { session.run().await });
-    // Virtual time: this wakes only once every task is idle, after the drain
-    // has hit its deadline and queued the Cease. The peer reads only then.
-    tokio::time::sleep(writer::CLOSE_FLUSH_BUDGET + Duration::from_millis(1)).await;
+    // Until the writer exits nobody reads the peer socket. A new 250 ms
+    // budget after the pre-close drain would miss this deadline.
+    tokio::time::timeout(
+        writer::CLOSE_FLUSH_BUDGET + Duration::from_millis(1),
+        async { while completed.changed().await.is_ok() {} },
+    )
+    .await
+    .expect("the drain and writer share one close deadline");
 
     let mut wire = Vec::new();
     peer.read_to_end(&mut wire).await.unwrap();
-    let frames = parse_wire_frames(&wire);
-    let (last_type, last) = frames.last().expect("frames on the wire");
-    assert_eq!(*last_type, 3, "the NOTIFICATION must be the final frame");
-    assert_eq!(&last[19..21], &[6, cease_subcode::ADMINISTRATIVE_SHUTDOWN]);
-    let updates = frames.iter().filter(|(msg_type, _)| *msg_type == 2).count();
-    assert!(
-        updates < queued,
-        "the writer must discard its backlog at the shared budget, not flush all {queued} frames"
-    );
-    assert!(
-        !frames
-            .iter()
-            .any(|(msg_type, frame)| *msg_type == 2
-                && u16::from_be_bytes([frame[19], frame[20]]) > 0),
-        "a withdraw that could not be admitted within the budget is not sent"
-    );
+    assert_backlog_cut(&wire, queued);
 
     cmd_tx.send(PeerCommand::Shutdown).await.unwrap();
     session_task

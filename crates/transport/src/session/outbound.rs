@@ -1076,14 +1076,20 @@ impl PeerSession {
             return false;
         }
         let started = tokio::time::Instant::now();
-        if let Some(close_started) = &self.writer_close_started {
-            let _ = close_started.set(started);
-        }
-        let deadline = started + super::writer::CLOSE_FLUSH_BUDGET;
+        let deadline = self
+            .writer_close_started
+            .as_ref()
+            .map_or(started, |close| close.start(started))
+            + super::writer::CLOSE_FLUSH_BUDGET;
         let drain = async {
             while tokio::time::Instant::now() < deadline {
                 if let Some(pending) = self.pending_outbound.as_ref() {
                     pending.ready(self.writer_bulk_tx.as_ref()).await;
+                    // Writer expiry also wakes this wait. Do not classify
+                    // its closed queue as an admission failure (Cease/8).
+                    if tokio::time::Instant::now() >= deadline {
+                        break;
+                    }
                     self.advance_pending_outbound();
                     tokio::task::yield_now().await;
                     continue;

@@ -2412,10 +2412,18 @@ mod shared_group_encode;
 mod shared_group_operator;
 mod state_query;
 mod tcp_ao;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "fuchsia",
+    target_os = "cygwin"
+))]
+mod tcp_liveness;
 mod tcp_mss;
 mod update_group_wire_parity;
 mod vpn;
 mod vpn_flowspec;
+mod writer_close;
 
 mod recovery;
 mod replay;
