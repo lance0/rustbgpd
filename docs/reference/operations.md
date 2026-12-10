@@ -1572,8 +1572,10 @@ accepting while all 64 concurrent handshake slots are busy. If stalled
 clients hold every slot, detection waits for the first handshake to finish
 or hit its 10 s timeout, which adds up to 10 s.
 
-No restart begins after coordinated shutdown has started. A listener that
-cannot bind or start at startup still fails startup.
+No restart begins after coordinated shutdown has started. A gRPC listener that
+cannot bind or start at startup, or a metrics/readiness listener that cannot
+bind at startup, still fails startup (once bound, a metrics/readiness first-run
+start failure retries in place on the kept socket).
 
 ### RIB manager or peer manager exits unexpectedly
 
@@ -4904,11 +4906,10 @@ runtime apply success;
 config-file persistence is separate. Session state-change events use a bounded
 observability channel separate from the lossless TCP collision-coordination
 path, so a saturated watch stream can miss lifecycle events without blocking
-BGP collision handling. If the client falls behind a bounded route, session,
-EVPN, per-route dataplane, or BFD source stream, `events watch` prints a
-`stream_lagged` warning with the missed count; treat subsequent output as a
-live tail after a gap. Policy and peerless dataplane lag is metric-only, with
-no in-band warning. Use `--backfill N`
+BGP collision handling. If the client falls behind any bounded live source
+stream (route, session, policy, dataplane summary or per-route, EVPN, or BFD),
+`events watch` prints a `stream_lagged` warning with the missed count; treat
+subsequent output as a live tail after a gap. Use `--backfill N`
 to print recent matching route history before the live tail starts. Backfill
 is route-history only; session, policy, EVPN, dataplane, and BFD events are not
 backfilled from process-local history through the live stream command. Use

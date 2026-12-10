@@ -275,12 +275,14 @@ gRPC request
 
 ### Startup
 
-Every Unix signal handler (SIGINT, SIGTERM, SIGHUP) is registered before any
-step below binds or spawns an externally reachable service — the gRPC server,
-the BGP listener, the metrics/readiness listener, or gNMI dial-out. A signal
-delivered during startup stays pending until the select loop begins, so a
-SIGTERM in that window is retained and honored as a graceful shutdown instead
-of taking its default process action. The ordering is a contract, asserted by
+Once the runtime starts (`run()`), after config loading and logging
+initialization, every Unix signal handler (SIGINT, SIGTERM, SIGHUP) is
+registered before any step below binds or spawns an externally reachable
+service — the gRPC server, the BGP listener, the metrics/readiness listener, or
+gNMI dial-out. A signal delivered during that startup window stays pending until
+the select loop begins, so a SIGTERM once the runtime starts is retained and
+honored as a graceful shutdown instead of taking its default process action.
+The ordering is a contract, asserted by
 `signal_handlers_are_registered_before_external_reachability`.
 
 1. `main.rs` loads and validates the TOML config, initializes logging and

@@ -1052,7 +1052,7 @@ fn live_event_type_mask(event_type: BgpEventType) -> u8 {
         BgpEventType::BfdSessionUp
         | BgpEventType::BfdSessionDown
         | BgpEventType::BfdSessionStateChanged => 32,
-        BgpEventType::StreamLagged => 1 | 2 | 8 | 16 | 32,
+        BgpEventType::StreamLagged => 1 | 2 | 4 | 8 | 16 | 32,
     }
 }
 
@@ -2990,7 +2990,7 @@ mod tests {
                 30..=33 => 8,
                 40..=42 => 16,
                 50..=52 => 32,
-                100 => 1 | 2 | 8 | 16 | 32,
+                100 => 1 | 2 | 4 | 8 | 16 | 32,
                 0 => 0,
                 _ => unreachable!("known enum value covered"),
             };
@@ -2999,7 +2999,8 @@ mod tests {
         let policy = [EventCategory::Policy as i32];
         assert!(validate_category_event_types(&policy, &[22, 100]).is_ok());
         assert!(validate_category_event_types(&[1, 2], &[1]).is_ok());
-        assert!(validate_category_event_types(&policy, &[100]).is_err());
+        assert!(validate_category_event_types(&policy, &[100]).is_ok());
+        assert!(validate_category_event_types(&policy, &[1]).is_err());
     }
 
     #[test]
