@@ -51,13 +51,9 @@ const ROUTE_EVENT_DEBOUNCE: Duration = Duration::from_millis(200);
 const RIB_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 const PLANNING_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
-/// Ceiling for one kernel FIB apply request. Netlink acknowledgements are
-/// local and normally immediate; a reply that never arrives (lost ACK,
-/// overrun, reset request socket) must not wedge the worker. Kept below
-/// [`SHUTDOWN_TIMEOUT`] so a drain that loses one reply still finishes
-/// inside the shutdown budget. A timed-out request has an unknown kernel
-/// outcome, so the pass records its target write-ahead and stops issuing
-/// further ops instead of multiplying the wait.
+/// Bounds one route write, including writes during shutdown. The drain's
+/// opening kernel dump has a separate deadline; this is not a bound on the
+/// whole drain.
 const FIB_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Runtime config resolved from `[[fib_tables]]`.
@@ -1268,10 +1264,10 @@ where
     )
     .await;
     if outcome.owned_changed || outcome.write_ahead_persisted || in_flight_resolved {
-        // A failure here is counted and logged by `persist_owned_state`. The
-        // file on disk is then the write-ahead record (or the last good
-        // state), which still names every row the kernel may hold, so the
-        // next successful write converges it.
+        // This cleanup drops unattempted targets from the batch receipt. If
+        // the process stops before it runs, or publication fails and the
+        // batch receipt survives, restart may claim a matching BGP row that
+        // another writer installed for an unattempted target.
         let _ = persist_owned_state(config, owned, metrics);
     }
     let mut statuses = build_statuses(
@@ -1418,10 +1414,8 @@ where
         outcome.write_ahead_persisted = result.is_ok();
         result.err()
     });
-    // Set after one request exceeds its deadline: the dependency may never
-    // answer again, so this pass stops issuing kernel ops instead of paying
-    // the deadline once per remaining op. The skipped ops are recorded as
-    // unknown, never as installed or withdrawn.
+    // Stop after the first unconfirmed request rather than waiting once per
+    // remaining route on an unresponsive dependency.
     let mut dependency_unresponsive = false;
     for op in &plan.ops {
         fib.worker_progress().checkpoint();
@@ -1467,12 +1461,8 @@ where
             continue;
         }
         if dependency_unresponsive {
-            // An earlier request already returned an unconfirmed outcome.
-            // This op was never sent: it gains no ownership, no kernel
-            // failure, and no event, so a later pass cannot mistake another
-            // writer's matching row for ours. A held unresolved route keeps
-            // that single status; anything else is reported as deferred, and
-            // no false Installed status is emitted.
+            // No request was sent. Leave in-memory ownership unchanged so
+            // the post-pass receipt rewrite excludes this target.
             if !unresolved.routes.contains_key(&route.key) {
                 outcome.failed_keys.insert(route.key);
                 outcome.failures.push(status_for_route(
@@ -1660,14 +1650,9 @@ fn skips_unchanged_hold(op: &FibOp, unresolved: &UnresolvedHolds, retry_held: &H
         && !retry_held.includes(route.key)
 }
 
-/// The owned state to persist before a pass sends `attempted` Add/Replace ops
-/// to the kernel, or `None` when the current owned state already records
-/// every target. A new key is recorded as owned; a key owned at another
-/// target keeps that value and records the new one as its in-flight
-/// alternate, so restart adopts whichever of the two the kernel holds. A
-/// recorded target that never reached the kernel is harmless: restart finds
-/// no row (re-add or idempotent remove) or a row that does not match
-/// (reported as drifted, never deleted).
+/// Prepare ownership for the batch. A replacement keeps the prior target
+/// plus an in-flight alternate. Only the post-pass rewrite can distinguish
+/// targets never attempted from those for which an ACK was lost.
 fn write_ahead_owned_state<'a>(
     owned: &FibOwnedState,
     attempted: impl Iterator<Item = &'a FibOp>,
@@ -6943,6 +6928,76 @@ metric = 200
             .find(|family| family.name() == "bgp_fib_owned_state_persist_failures_total")
             .and_then(|family| family.get_metric().first().cloned())
             .map_or(0.0, |metric| metric.get_counter().get_value())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_after_cleanup_preserves_unattempted_bgp_rows() {
+        for previous in [None, Some(ip("192.0.2.99"))] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = config();
+            config.owned_state_path = Some(dir.path().join("fib-owned.json"));
+            let first = fib_route(v4(24), ip("192.0.2.1"));
+            let skipped = fib_route(v4(25), ip("192.0.2.2"));
+            let mut owned = FibOwnedState::default();
+            let mut fib = FakeFib::default();
+            if let Some(hop) = previous {
+                let old = fib_route(v4(25), hop);
+                fib.kernel.routes.insert(
+                    old.key,
+                    FibKernelRoute {
+                        target: old.target.clone(),
+                        protocol: FibKernelProtocol::Bgp,
+                    },
+                );
+                owned.routes.insert(old.key, old);
+            }
+            fib.hang_next_apply = true;
+            let test_metrics = metrics();
+            let (status, _) = watch::channel(Arc::default());
+            reconcile_once(
+                &config,
+                &rib_with_routes(vec![
+                    route(first.key.prefix, ip("192.0.2.1")),
+                    route(skipped.key.prefix, ip("192.0.2.2")),
+                ]),
+                &mut fib,
+                &test_metrics,
+                &status,
+                &mut owned,
+                &CancellationToken::new(),
+            )
+            .await;
+            assert!(matches!(fib.applied.as_slice(), [FibOp::Add(row)] if row.key == first.key));
+            assert_eq!(persist_failures(&test_metrics).to_bits(), 0.0_f64.to_bits());
+
+            let mut restarted = load_owned_state(&config);
+            // Another BGP writer now owns exactly the forwarding value the
+            // second operation would have installed. Protocol alone cannot distinguish it.
+            fib.kernel.routes.insert(
+                skipped.key,
+                FibKernelRoute {
+                    target: skipped.target.clone(),
+                    protocol: FibKernelProtocol::Bgp,
+                },
+            );
+            fib.applied.clear();
+            reconcile_once(
+                &config,
+                &rib_with_routes(Vec::new()),
+                &mut fib,
+                &test_metrics,
+                &status,
+                &mut restarted,
+                &CancellationToken::new(),
+            )
+            .await;
+            assert!(
+                fib.kernel.routes.contains_key(&skipped.key),
+                "restart withdrew the unattempted target (previous hop {previous:?})"
+            );
+            assert!(!fib.kernel.routes.contains_key(&first.key));
+            assert!(restarted.routes.is_empty());
+        }
     }
 
     #[tokio::test]
