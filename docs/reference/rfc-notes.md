@@ -684,11 +684,10 @@ An optional per-neighbor or peer-group `min_hold_time` raises that acceptance
 floor and also rejects a zero proposal with NOTIFICATION (2, 6).
 
 When the two OPENs negotiate zero, rustbgpd sends no periodic BGP KEEPALIVEs.
-Instead it enables TCP keepalive on that socket. On Linux, probes start after
-60 seconds idle, with a 10-second interval and a six-probe limit.
-`TCP_USER_TIMEOUT` is 120 seconds, which also bounds how long transmitted
-data can remain unacknowledged. These settings allow several missed probes
-before a transport failure and do not depend on BGP sending an UPDATE.
+On Linux, the socket sends TCP keepalive probes after 60 idle seconds, at
+10-second intervals. Six unanswered probes detect a lost idle path in about
+120 seconds. Stalled writes remain subject to `send_hold_time` (480 seconds
+by default at hold time zero).
 The probes are visible on the wire. They test the TCP path, not the remote
 BGP process: a host that still acknowledges probes can keep the session up.
 Non-zero negotiations leave the socket's liveness settings unchanged.

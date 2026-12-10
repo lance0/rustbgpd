@@ -1144,6 +1144,12 @@ impl PeerSession {
                     );
                     // Negotiation stops the initial Hold timer here. Do not
                     // wait for Established: the remote KEEPALIVE may never arrive.
+                    // A refused socket option fails closed after this
+                    // transition's observers below, so OpenConfirm is still
+                    // published; the connection is abandoned afterwards.
+                    #[cfg(target_os = "linux")]
+                    let mut tcp_liveness_failed = false;
+                    #[cfg(target_os = "linux")]
                     if new == SessionState::OpenConfirm
                         && self
                             .fsm
@@ -1167,10 +1173,7 @@ impl PeerSession {
                                 "TCP liveness socket options failed with negotiated hold time 0: \
                                  {error}"
                             ));
-                            self.abort_connection().await;
-                            self.handle_tcp_disconnect();
-                            follow_up.push(Event::TcpConnectionFails);
-                            return follow_up;
+                            tcp_liveness_failed = true;
                         }
                     }
 
@@ -1278,6 +1281,17 @@ impl PeerSession {
                                 "failed to send BackToIdle notification"
                             );
                         }
+                    }
+
+                    // The socket liveness options were refused. Fail the
+                    // connection only now that OpenConfirm's observers have
+                    // run, and emit no further state from this turn.
+                    #[cfg(target_os = "linux")]
+                    if tcp_liveness_failed {
+                        self.abort_connection().await;
+                        self.handle_tcp_disconnect();
+                        follow_up.push(Event::TcpConnectionFails);
+                        return follow_up;
                     }
 
                     // Auto-restart: when the FSM falls back to Idle after

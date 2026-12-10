@@ -30,10 +30,11 @@ async fn install_stalled_writer(session: &mut PeerSession) -> tokio::sync::onesh
 }
 
 /// A hold timer expiry with the send hold timer disabled (`send_hold_time =
-/// 0`) must still end the writer within the close budget. The session queues
-/// its Hold Timer Expired NOTIFICATION, closes TCP, and retains `writer_join`;
-/// a stalled in-process sink must not keep that join (and `join_closed_writer`)
-/// pending. Without the bound the writer waits on the stalled frame forever.
+/// 0`) must still end the writer within the absolute close-write bound. The
+/// session queues its Hold Timer Expired NOTIFICATION, closes TCP, and retains
+/// `writer_join`; a stalled in-process sink must not keep that join (and
+/// `join_closed_writer`) pending. Without the bound the writer waits on the
+/// stalled frame forever.
 #[tokio::test(start_paused = true)]
 async fn hold_timer_expiry_joins_a_stalled_writer_with_the_send_hold_disabled() {
     let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
@@ -65,12 +66,16 @@ async fn hold_timer_expiry_joins_a_stalled_writer_with_the_send_hold_disabled() 
         .writer_join
         .take()
         .expect("the session retains writer_join for its close");
-    // One bounded wait from the close: the writer's own budget timer fires
-    // first when the bound works; otherwise this expires instead.
-    let exit = tokio::time::timeout(writer::CLOSE_FLUSH_BUDGET + Duration::from_millis(50), join)
+    // One bounded wait from the close: the writer's own 450 ms close-write
+    // deadline fires first when the bound works; otherwise this expires
+    // instead.
+    let exit = tokio::time::timeout(Duration::from_secs(1), join)
         .await
-        .expect("the close budget must end a stalled writer with the send hold disabled")
+        .expect("the close-write bound must end a stalled writer with the send hold disabled")
         .unwrap();
-    assert!(exit.is_ok(), "budget expiry is a local close: {exit:?}");
+    assert!(
+        matches!(exit, Err(writer::WriterExit::CloseWriteExpired)),
+        "the stalled close write must expire as a local close: {exit:?}"
+    );
     assert_eq!(metrics.peer_outbound_queue_depth(&label), 0);
 }

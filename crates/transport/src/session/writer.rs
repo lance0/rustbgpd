@@ -42,12 +42,10 @@
 //! frame too (RFC 4271 §4.5): the writer flushes the bulk frames queued
 //! before it within a bounded budget, discards the rest, writes the
 //! NOTIFICATION, and writes nothing after it (see
-//! `WriterTask::close_with_notification`). One absolute
-//! [`CLOSE_FLUSH_BUDGET`] from the session's close covers the whole close,
-//! including a write already in flight when the close starts: that write is
-//! abandoned at the deadline, and since it may be partial the NOTIFICATION
-//! is then skipped. Priority preemption applies to KEEPALIVE, OPEN and
-//! ROUTE-REFRESH frames only.
+//! `WriterTask::close_with_notification`). The bulk drain and final write
+//! have separate deadlines measured from the same close. A write still
+//! pending at the later deadline may be partial; nothing follows it.
+//! Priority preemption applies to KEEPALIVE, OPEN and ROUTE-REFRESH only.
 //!
 //! # Bulk write coalescing (LAN-332)
 //!
@@ -116,6 +114,9 @@ pub(super) enum WriterExit {
         /// The configured `SendHoldTime` that elapsed.
         limit: Duration,
     },
+    /// Ordinary close abandoned a pending write rather than appending data
+    /// after a possibly partial frame.
+    CloseWriteExpired,
     /// Session-requested hard close after a local `Cease/8`:
     /// the queued bulk backlog was discarded — never drained — the
     /// Cease was flushed best-effort within [`TEARDOWN_LINGER`], and
@@ -304,21 +305,14 @@ impl WriterBytes {
     }
 }
 
-/// The whole ordinary close, from the instant the session starts it: one
-/// absolute budget for a write already in flight, the drain of queued bulk
-/// frames ahead of the NOTIFICATION, and the NOTIFICATION itself. The peer
-/// manager gives a shutting-down session 500 ms before aborting it (and the
-/// writer with it), so the writer is done with half that to spare.
-///
-/// A peer that keeps reading, however slowly, still gets the queued updates
-/// its share of the budget allows and then the NOTIFICATION. A write that
-/// cannot finish by the deadline is abandoned: it may have left part of a
-/// frame on the wire, so nothing follows it and the writer closes without the
-/// NOTIFICATION. Error NOTIFICATIONs have no outer deadline and use the same
-/// budget. An administrative close also spends this budget, not a second one,
-/// draining the updates the RIB had queued for the session
-/// (`PeerSession::drain_outbound_before_close`).
+/// Stop taking bulk frames 250 ms after close begins. The session's
+/// pre-close drain and the writer's drain share this cutoff.
 pub(super) const CLOSE_FLUSH_BUDGET: Duration = Duration::from_millis(250);
+
+/// Give the in-flight write and final NOTIFICATION until 450 ms from the
+/// same close, below the manager's 500 ms shutdown abort. A writable
+/// NOTIFICATION still follows the last whole frame after the bulk cutoff.
+const CLOSE_WRITE_LIMIT: Duration = Duration::from_millis(450);
 
 /// Whether a queued frame is a BGP NOTIFICATION (type 3).
 fn is_notification(frame: &[u8]) -> bool {
@@ -600,6 +594,7 @@ fn spawn_with(
         refresh_pending: refresh_pending.clone(),
         keepalive_rx,
         teardown_rx,
+        close_rx: close_started.0.subscribe(),
         close_started: close_started.clone(),
         metrics,
         peer_label,
@@ -621,14 +616,14 @@ fn spawn_with(
     }
 }
 
-/// The session drain and writer share one deadline, even if the NOTIFICATION
-/// is dequeued before the session closes its channels.
+/// Both cutoffs run from the first close stamp, whether the writer or the
+/// session observes the close first.
 #[derive(Clone)]
 pub(super) struct CloseStarted(watch::Sender<Option<tokio::time::Instant>>);
 
 impl CloseStarted {
-    pub(super) fn start(&self, mut instant: tokio::time::Instant) -> tokio::time::Instant {
-        self.0.send_if_modified(|started| {
+    fn set(&self, mut instant: tokio::time::Instant) -> Result<(), tokio::time::Instant> {
+        if self.0.send_if_modified(|started| {
             if let Some(first) = *started {
                 instant = first;
                 false
@@ -636,8 +631,15 @@ impl CloseStarted {
                 *started = Some(instant);
                 true
             }
-        });
-        instant
+        }) {
+            Ok(())
+        } else {
+            Err(instant)
+        }
+    }
+
+    pub(super) fn start(&self, instant: tokio::time::Instant) -> tokio::time::Instant {
+        self.set(instant).err().unwrap_or(instant)
     }
 }
 
@@ -650,6 +652,7 @@ struct WriterTask {
     refresh_pending: RefreshPending,
     keepalive_rx: watch::Receiver<Option<Duration>>,
     teardown_rx: watch::Receiver<bool>,
+    close_rx: watch::Receiver<Option<tokio::time::Instant>>,
     close_started: CloseStarted,
     metrics: BgpMetrics,
     peer_label: String,
@@ -683,24 +686,15 @@ async fn teardown_requested(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-/// Resolve when a closing writer's absolute budget expires: the instant the
-/// session stamps the close plus [`CLOSE_FLUSH_BUDGET`]. Pends forever when no
-/// close is stamped. A hard teardown owns the close once signalled, so the
-/// budget must not cut its linger short.
-async fn close_budget_deadline(
-    mut close_started: watch::Receiver<Option<tokio::time::Instant>>,
-    teardown: watch::Receiver<bool>,
-) {
-    // The writer retains a sender for the duration of this select.
+/// A write already pending when the session starts closing must wake even
+/// with send hold disabled. The writer holds the sender until it exits.
+async fn close_write_deadline(close_started: &mut watch::Receiver<Option<tokio::time::Instant>>) {
     let started = close_started
         .wait_for(Option::is_some)
         .await
         .expect("writer owns the close sender")
         .expect("waited for the close timestamp");
-    tokio::time::sleep_until(started + CLOSE_FLUSH_BUDGET).await;
-    if *teardown.borrow() {
-        std::future::pending::<()>().await;
-    }
+    tokio::time::sleep_until(started + CLOSE_WRITE_LIMIT).await;
 }
 
 /// Apply the RFC 9687 send-hold bound to a write when configured.
@@ -720,28 +714,6 @@ impl WriterTask {
         #[cfg(all(target_os = "linux", feature = "bench-internals", not(test)))]
         configure_bench_unsent_threshold(self.write_half.as_ref(), &self.peer_label)
             .map_err(WriterExit::Io)?;
-        // Race the whole run, not each frame: a write already in progress
-        // must wake on close, even when send hold is disabled.
-        let close_started = self.close_started.0.subscribe();
-        let teardown = self.teardown_rx.clone();
-        // The expiry arm is first: at the deadline a run loop that is ready
-        // to write one more frame must stop, not extend the close.
-        let (result, budget_expired) = tokio::select! {
-            biased;
-            () = close_budget_deadline(close_started, teardown) => (Ok(()), true),
-            result = self.run_loop() => (result, false),
-        };
-        if budget_expired {
-            debug!(
-                peer = %self.peer_label,
-                budget_ms = CLOSE_FLUSH_BUDGET.as_millis(),
-                "writer: close flush budget expired, abandoning the in-flight frame and closing"
-            );
-        }
-        result
-    }
-
-    async fn run_loop(&mut self) -> Result<(), WriterExit> {
         let mut bulk_open = true;
         let mut priority_open = true;
         let mut cadence_open = true;
@@ -872,12 +844,8 @@ impl WriterTask {
     /// NOTIFICATION; the writer waits for that, discarding anything queued
     /// later, so the session observes its exit only after the close.
     ///
-    /// The drain shares the writer's one absolute [`CLOSE_FLUSH_BUDGET`],
-    /// stamped by the session (or here, if the NOTIFICATION is dequeued
-    /// first). A write the deadline abandons may have left part of a frame on
-    /// the wire, so the writer closes without the NOTIFICATION or anything
-    /// else after it; [`WriterTask::run`] cancels the whole run at that
-    /// deadline.
+    /// Both cutoffs start with the first close stamp. Crossing the bulk
+    /// cutoff between whole frames does not suppress the NOTIFICATION.
     async fn close_with_notification(&mut self, notification: Bytes) -> Result<(), WriterExit> {
         // The budget runs from the close, so a batch already in flight counts
         // against it. The session stamps the instant in `close_tcp`, just
@@ -890,9 +858,6 @@ impl WriterTask {
             };
             self.write_message(&frame).await?;
             self.record_bulk_completed(frame.len())?;
-        }
-        if !*self.teardown_rx.borrow() && tokio::time::Instant::now() >= deadline {
-            return Ok(());
         }
         self.write_message(&notification).await?;
         let (mut bulk_open, mut priority_open, mut teardown_open) = (true, true, true);
@@ -917,14 +882,15 @@ impl WriterTask {
     /// whole bulk frames), bounded by the RFC 9687 send hold timer
     /// when configured, and raced against the session's hard-teardown
     /// signal — a writer wedged mid-write on a saturated TCP window
-    /// must not delay the teardown indefinitely. A close budget expiry
-    /// cancels the whole writer instead (see [`WriterTask::run`]).
+    /// must not delay the teardown indefinitely. Only a pending write can be
+    /// abandoned at the ordinary close limit; a ready write wins the race.
     async fn write_message(&mut self, bytes: &Bytes) -> Result<(), WriterExit> {
         #[cfg(test)]
         LAST_WRITE_START.with(|start| start.set(Some(tokio::time::Instant::now())));
         let Self {
             write_half,
             teardown_rx,
+            close_rx,
             send_hold_time,
             peer_label,
             #[cfg(all(target_os = "linux", feature = "bench-internals"))]
@@ -958,6 +924,10 @@ impl WriterTask {
                 biased;
                 result = bounded_write => Some(result),
                 () = teardown_requested(teardown_rx) => None,
+                () = close_write_deadline(close_rx) => {
+                    debug!(peer = %peer_label, "closing write stalled; closing without further frames");
+                    return Err(WriterExit::CloseWriteExpired);
+                }
             }
         };
         #[cfg(all(target_os = "linux", feature = "bench-internals"))]
@@ -1168,9 +1138,7 @@ mod tests {
     }
 
     /// A writer wedged behind a peer that has stopped reading, with
-    /// [`SLOW_PEER_FRAMES`] 4 KiB UPDATEs and then a Cease queued. The
-    /// writer is parked inside its first bulk write when this returns, so a
-    /// close test starts from a known in-flight frame.
+    /// [`SLOW_PEER_FRAMES`] 4 KiB UPDATEs and then a Cease queued.
     async fn wedged_writer_with_cease() -> (WriterHandle, TcpStream, OwnedReadHalf) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1192,32 +1160,23 @@ mod tests {
             "slow-peer".into(),
             None,
         );
-        let update = Bytes::from(backlog_frame());
+        let mut update = vec![0u8; 4096];
+        update[..16].fill(0xff);
+        update[16..18].copy_from_slice(&4096u16.to_be_bytes());
+        update[18] = 2;
+        let update = Bytes::from(update);
         for _ in 0..SLOW_PEER_FRAMES {
             handle.bulk_tx.send(update.clone()).await.unwrap();
         }
-        wait_for_parked_write().await;
         let mut cease = vec![0xffu8; 16];
         cease.extend_from_slice(&[0, 21, 3, 6, 2]);
         handle.priority_tx.send(Bytes::from(cease)).unwrap();
         (handle, peer, read)
     }
 
-    /// Yield until the writer task is inside a write. The peer is not
-    /// reading, so that write cannot complete; the test can then start a
-    /// close with a frame known to be in flight.
-    async fn wait_for_parked_write() {
-        for _ in 0..1_000 {
-            if LAST_WRITE_START.get().is_some() {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-        panic!("writer never started a write");
-    }
-
-    /// Read to EOF, advancing the paused clock by `step` after each read.
-    async fn read_to_eof(peer: &mut TcpStream, step: Duration) -> Vec<u8> {
+    /// Read to EOF, advancing the paused clock by `step` after each read, and
+    /// return the frame types seen, checking every frame is whole.
+    async fn read_frame_types(peer: &mut TcpStream, step: Duration) -> Vec<u8> {
         let mut wire = Vec::new();
         let mut chunk = [0u8; 4096];
         loop {
@@ -1228,34 +1187,38 @@ mod tests {
             wire.extend_from_slice(&chunk[..n]);
             tokio::time::advance(step).await;
         }
-        wire
-    }
-
-    /// Types of the whole frames in `wire`, in order. A write abandoned at
-    /// the close budget may end mid-frame, so an incomplete tail is ignored:
-    /// it is a truncated PDU, and nothing may follow it.
-    fn whole_frame_types(wire: &[u8]) -> Vec<u8> {
         let mut types = Vec::new();
-        let mut rest = wire;
-        while rest.len() >= 19 {
+        let mut rest = wire.as_slice();
+        while !rest.is_empty() {
             let len = usize::from(u16::from_be_bytes([rest[16], rest[17]]));
-            if len < 19 || rest.len() < len {
-                break;
-            }
             types.push(rest[18]);
             rest = &rest[len..];
         }
         types
     }
 
-    /// A slow peer that keeps reading cannot hold the writer past the close
-    /// budget: once [`CLOSE_FLUSH_BUDGET`] is spent, the in-flight write is
-    /// abandoned, the rest is discarded, and nothing is appended after a
-    /// possibly partial frame. The paused clock moves only when this reader
-    /// advances it between reads, so the budget expires after a fixed amount
-    /// of reading.
+    fn assert_cease_last_and_backlog_cut(types: &[u8]) {
+        assert_eq!(
+            types.last(),
+            Some(&3),
+            "the NOTIFICATION must be the final frame"
+        );
+        let count = |kind: u8| types.iter().fold(0, |n, &t| n + usize::from(t == kind));
+        assert_eq!(count(3), 1);
+        let flushed = count(2);
+        assert!(
+            flushed < SLOW_PEER_FRAMES,
+            "the backlog must be cut at the budget, but all {flushed} frames were flushed"
+        );
+    }
+
+    /// A slow peer that keeps reading cannot hold the Cease hostage behind a
+    /// large backlog: once [`CLOSE_FLUSH_BUDGET`] is spent, the writer
+    /// discards the queued frames and still ends with the NOTIFICATION. The
+    /// paused clock moves only when this reader advances it between reads,
+    /// so the budget expires after a fixed amount of reading.
     #[tokio::test(start_paused = true)]
-    async fn close_flush_budget_cuts_the_backlog_and_writes_nothing_after_it() {
+    async fn close_flush_budget_discards_the_backlog_and_still_ends_with_the_notification() {
         let (handle, mut peer, _read) = wedged_writer_with_cease().await;
         let WriterHandle {
             bulk_tx,
@@ -1264,33 +1227,18 @@ mod tests {
             ..
         } = handle;
         drop((bulk_tx, priority_tx));
-        let wire = read_to_eof(&mut peer, Duration::from_millis(25)).await;
+        let types = read_frame_types(&mut peer, Duration::from_millis(25)).await;
         assert!(join.await.unwrap().is_ok());
-        let types = whole_frame_types(&wire);
-        assert!(
-            types.len() < SLOW_PEER_FRAMES,
-            "the backlog must be cut at the budget, not flushed"
-        );
-        assert!(
-            !types.contains(&3),
-            "no NOTIFICATION may follow an abandoned, possibly partial write"
-        );
-        let frame = backlog_frame();
-        for part in wire.chunks(frame.len()) {
-            assert_eq!(
-                part,
-                &frame[..part.len()],
-                "only whole UPDATEs or a final prefix may reach the wire"
-            );
-        }
+        assert_cease_last_and_backlog_cut(&types);
     }
 
-    /// One absolute budget runs from the session's close: a write already in
-    /// flight when the close is stamped is abandoned at the deadline, so the
-    /// writer joins without starting a fresh budget's worth of flushing and
-    /// without writing the NOTIFICATION after a possibly partial frame.
+    /// The budget runs from the session's close, not from when the writer
+    /// reaches the NOTIFICATION, so time spent finishing a batch that was
+    /// already in flight counts against it. Here the whole budget passes
+    /// while the peer is not reading; once it reads, the writer must not
+    /// start a fresh budget's worth of flushing.
     #[tokio::test(start_paused = true)]
-    async fn close_flush_budget_abandons_the_write_in_flight_at_the_close() {
+    async fn close_flush_budget_counts_the_write_in_flight_at_the_close() {
         let (handle, mut peer, _read) = wedged_writer_with_cease().await;
         let WriterHandle {
             bulk_tx,
@@ -1301,27 +1249,39 @@ mod tests {
             join,
             ..
         } = handle;
-        // The session's close starts the budget while the writer is parked
-        // in a bulk write; the peer does not read, so that write cannot
-        // finish before the deadline.
-        close_started.start(tokio::time::Instant::now());
+        // The session's close starts the budget while the writer is still
+        // parked in a bulk write.
+        close_started.set(tokio::time::Instant::now()).unwrap();
         drop((bulk_tx, priority_tx, keepalive_tx, teardown_tx));
         tokio::time::advance(CLOSE_FLUSH_BUDGET + Duration::from_millis(1)).await;
-        let exit = tokio::time::timeout(Duration::from_secs(1), join)
+        let types = read_frame_types(&mut peer, Duration::ZERO).await;
+        assert!(join.await.unwrap().is_ok());
+        assert_cease_last_and_backlog_cut(&types);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_partial_update_is_not_followed_by_a_notification() {
+        // Only a prefix fits. Reading one byte proves the write began;
+        // even after the read the rest of the frame cannot fit.
+        let (sink, mut reader) = tokio::io::duplex(32);
+        let handle = spawn_with(Box::new(sink), 2, BgpMetrics::new(), "partial".into(), None);
+        let update = Bytes::from(backlog_frame());
+        handle.bulk_tx.send(update.clone()).await.unwrap();
+        let first = reader.read_u8().await.unwrap();
+        let mut cease = vec![0xff; 16];
+        cease.extend_from_slice(&[0, 21, 3, 6, 2]);
+        handle.priority_tx.send(Bytes::from(cease)).unwrap();
+        handle.close_started.start(tokio::time::Instant::now());
+        drop((handle.bulk_tx, handle.priority_tx));
+        let exit = tokio::time::timeout(Duration::from_millis(500), handle.join)
             .await
-            .expect("the close budget bounds the in-flight write")
+            .unwrap()
             .unwrap();
-        assert!(exit.is_ok(), "budget expiry is a local close: {exit:?}");
-        let wire = read_to_eof(&mut peer, Duration::ZERO).await;
-        let types = whole_frame_types(&wire);
-        assert!(
-            types.len() < SLOW_PEER_FRAMES,
-            "the in-flight batch must be abandoned at the budget, not finished"
-        );
-        assert!(
-            !types.contains(&3),
-            "no NOTIFICATION may follow an abandoned, possibly partial write"
-        );
+        assert!(matches!(exit, Err(WriterExit::CloseWriteExpired)));
+        let mut received = vec![first];
+        reader.read_to_end(&mut received).await.unwrap();
+        assert!(received.len() < update.len());
+        assert_eq!(received.as_slice(), &update[..received.len()]);
     }
 
     /// With the send hold timer disabled (`send_hold_time = 0`), the close
@@ -1366,11 +1326,11 @@ mod tests {
         drop((bulk_tx, priority_tx));
         // One bounded wait from the close: the writer's own budget timer fires
         // first when the bound works; otherwise this expires instead.
-        let exit = tokio::time::timeout(CLOSE_FLUSH_BUDGET + Duration::from_millis(50), join)
+        let exit = tokio::time::timeout(Duration::from_millis(500), join)
             .await
             .expect("the close budget must end a stalled write with the send hold disabled")
             .unwrap();
-        assert!(exit.is_ok(), "budget expiry is a local close: {exit:?}");
+        assert!(matches!(exit, Err(WriterExit::CloseWriteExpired)));
         assert_eq!(metrics.peer_outbound_queue_depth("stalled-peer"), 0);
     }
 

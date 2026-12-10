@@ -73,10 +73,6 @@ fn assert_zero_hold_liveness(session: &PeerSession) {
         Duration::from_secs(10),
     );
     assert_eq!(socket.tcp_keepalive_retries().expect("read TCP_KEEPCNT"), 6,);
-    assert_eq!(
-        socket.tcp_user_timeout().expect("read TCP_USER_TIMEOUT"),
-        Some(Duration::from_secs(120)),
-    );
 }
 
 /// The peer proposes 0 while the local side proposes the default nonzero
@@ -120,7 +116,7 @@ async fn zero_local_hold_time_arms_tcp_liveness_against_a_nonzero_peer() {
     assert_zero_hold_liveness(&session);
 }
 
-/// A nonzero negotiation leaves both socket liveness options at their defaults.
+/// A nonzero negotiation leaves TCP keepalive off.
 #[tokio::test]
 async fn nonzero_negotiation_leaves_tcp_liveness_to_the_bgp_timers() {
     let (session, _server) = open_confirm_session(90, 90).await;
@@ -131,5 +127,56 @@ async fn nonzero_negotiation_leaves_tcp_liveness_to_the_bgp_timers() {
             .expect("read SO_KEEPALIVE"),
         "a nonzero hold time must not enable keepalive probes"
     );
-    assert_eq!(socket_options(&session).tcp_user_timeout().unwrap(), None);
+}
+
+/// A refused liveness socket option must not skip the `OpenConfirm` observers:
+/// the state metric, lifecycle publication and collision notification run
+/// before the connection is failed, and `Established` is never published.
+#[tokio::test]
+async fn refused_liveness_options_still_publish_open_confirm() {
+    let (lifecycle_tx, mut lifecycle_rx) = mpsc::channel(32);
+    let (notify_tx, mut notify_rx) = crate::session_notification_channel(BgpMetrics::new());
+    let mut session = make_test_session_with_lifecycle(BgpMetrics::new(), Some(lifecycle_tx));
+    session.session_notify_tx = Some(notify_tx);
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    session.drive_fsm(Event::ManualStart).await;
+    // The connection is gone before the negotiated zero hold time can arm the
+    // socket options, so that step fails closed.
+    session.read_half = None;
+    session.drive_fsm(Event::OpenReceived(peer_open(0))).await;
+
+    assert_eq!(
+        session.fsm.state(),
+        SessionState::Idle,
+        "a refused liveness option still ends in Idle"
+    );
+    let first = notify_rx
+        .try_recv()
+        .expect("OpenConfirm's collision notification is not skipped");
+    assert!(
+        matches!(first, SessionNotification::OpenReceived { .. }),
+        "expected OpenReceived first, got {first:?}"
+    );
+
+    let states: Vec<SessionState> = std::iter::from_fn(|| lifecycle_rx.try_recv().ok())
+        .map(|SessionLifecycleNotification::StateChanged { new, .. }| new)
+        .collect();
+    assert_eq!(
+        states
+            .iter()
+            .filter(|state| **state == SessionState::OpenConfirm)
+            .count(),
+        1,
+        "OpenConfirm is published exactly once: {states:?}"
+    );
+    let open_confirm = states
+        .iter()
+        .position(|state| *state == SessionState::OpenConfirm)
+        .expect("OpenConfirm must be published before the connection fails");
+    assert!(!states.contains(&SessionState::Established));
+    assert!(
+        states[open_confirm..].contains(&SessionState::Idle),
+        "the failed connection still publishes its return to Idle: {states:?}"
+    );
 }

@@ -15,6 +15,7 @@ use std::net::SocketAddr;
 use std::num::NonZeroU8;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 use crate::config::{TCP_AO_MAX_INSPECT_KEYS, TcpAoAlgorithm};
@@ -35,38 +36,17 @@ pub(crate) fn interface_index(name: &str) -> Option<u32> {
     (index != 0).then_some(index)
 }
 
-/// Check an idle path without periodic BGP messages. Allow six missed probes
-/// before closing; use the same two-minute window for unacknowledged data.
+/// Check an idle path without periodic BGP messages: six missed probes at a
+/// ten-second interval expire a blackholed idle path after about two minutes.
+/// Send-hold, not this option, bounds stalled writes.
+#[cfg(target_os = "linux")]
 pub(crate) fn arm_zero_hold_liveness(socket: &tokio::net::TcpStream) -> io::Result<()> {
     let socket = socket2::SockRef::from(socket);
-    let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60));
-    #[cfg(any(
-        target_os = "android",
-        target_os = "dragonfly",
-        target_os = "emscripten",
-        target_os = "freebsd",
-        target_os = "fuchsia",
-        target_os = "illumos",
-        target_vendor = "apple",
-        target_os = "linux",
-        target_os = "netbsd",
-        target_os = "cygwin",
-        target_os = "nuttx",
-        target_os = "windows",
-        all(target_os = "wasi", not(target_env = "p1")),
-    ))]
-    let keepalive = keepalive
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
         .with_interval(Duration::from_secs(10))
         .with_retries(6);
-    socket.set_tcp_keepalive(&keepalive)?;
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "fuchsia",
-        target_os = "cygwin"
-    ))]
-    socket.set_tcp_user_timeout(Some(Duration::from_secs(120)))?;
-    Ok(())
+    socket.set_tcp_keepalive(&keepalive)
 }
 
 #[cfg(target_os = "linux")]

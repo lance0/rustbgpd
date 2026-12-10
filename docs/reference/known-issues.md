@@ -622,16 +622,16 @@ resolved.
   `write_all + flush` in the writer task by the configured
   `send_hold_time`. Detection starts only once the kernel stops accepting
   bytes; it cannot detect an idle, unreachable peer. For a negotiated
-  `hold_time` of zero, [TCP keepalive](rfc-notes.md#hold-time-floor) checks
-  the idle connection separately. Changing `send_hold_time` affects new
+  `hold_time` of zero on Linux, [TCP keepalive](rfc-notes.md#hold-time-floor)
+  checks the idle connection separately. Changing `send_hold_time` affects new
   sessions, not the running writer. Send-hold expiry closes the socket
   without a NOTIFICATION (optional under §4.3).
 
-  Once a session starts an ordinary close, the writer has a single 250 ms
-  budget, even when `send_hold_time = 0`. The budget includes a write already
-  in progress and the closing NOTIFICATION. If a frame cannot finish in
-  time, the writer closes the socket rather than appending a NOTIFICATION
-  to a partial frame. See [RFC 9687 implementation notes](rfc-notes.md#rfc-9687--send-hold-timer).
+  On an ordinary close, the writer stops taking bulk frames after 250 ms
+  and sends the closing NOTIFICATION. If a write is still pending 450 ms
+  from the start of the close, the writer closes the socket without writing
+  anything after a possibly partial frame, even with `send_hold_time = 0`.
+  See [RFC 9687 implementation notes](rfc-notes.md#rfc-9687--send-hold-timer).
 
 - **BMP Adj-RIB-In/Adj-RIB-Out streams have no automatic table dump on
   collector (re)connect.** A collector that connects mid-life receives

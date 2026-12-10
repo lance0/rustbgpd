@@ -1085,8 +1085,7 @@ impl PeerSession {
             while tokio::time::Instant::now() < deadline {
                 if let Some(pending) = self.pending_outbound.as_ref() {
                     pending.ready(self.writer_bulk_tx.as_ref()).await;
-                    // Writer expiry also wakes this wait. Do not classify
-                    // its closed queue as an admission failure (Cease/8).
+                    // Capacity arriving at the cutoff does not extend the drain.
                     if tokio::time::Instant::now() >= deadline {
                         break;
                     }
