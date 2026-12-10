@@ -222,9 +222,8 @@ impl PeerSession {
 
     /// A changed install on an Established session owes a Route Refresh on
     /// this connection for every family the peer can actually be asked to
-    /// replay. Excluded families have nothing to replay, so they never arm
-    /// the claim. [`Self::send_route_refresh`] closes it family by family as
-    /// the requests are actually admitted.
+    /// replay. Each family's debt ends when a local or RIB-initiated
+    /// refresh request is admitted to the writer.
     fn record_import_refresh_debt(&self) {
         let families = self
             .negotiated_families()
@@ -361,9 +360,7 @@ impl PeerSession {
     /// replays the family under the installed import chain, so an import
     /// change stops owing that family here.
     pub(super) fn send_route_refresh(&mut self, afi: Afi, safi: Safi) -> Result<(), String> {
-        if !requests_route_refresh((afi, safi)) {
-            debug!(peer = %self.peer_label, ?afi, ?safi, "ROUTE-REFRESH not sent: received VPN FlowSpec is discarded");
-        } else {
+        if requests_route_refresh((afi, safi)) {
             let family = (afi as u16, safi as u8);
             let writer_open = self
                 .writer_priority_tx
@@ -387,6 +384,9 @@ impl PeerSession {
                 self.metrics
                     .record_message_sent(&self.peer_label, "route_refresh");
             }
+        } else {
+            debug!(peer = %self.peer_label, ?afi, ?safi, "ROUTE-REFRESH not sent: received VPN FlowSpec is discarded");
+            return Ok(());
         }
         self.gr_retained_connection
             .note_import_refresh_admitted(afi, safi);

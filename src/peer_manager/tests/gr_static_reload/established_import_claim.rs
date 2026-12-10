@@ -9,6 +9,7 @@
 use super::*;
 
 use rustbgpd_rib::route::{AspaContextId, ReceivedAt};
+use rustbgpd_rib::update::ExportPolicyCohortOutcome;
 use rustbgpd_rib::{AttrSet, Route, RouteOrigin};
 use rustbgpd_transport::ImportPolicyInstall;
 use rustbgpd_wire::{AspaValidation, Origin, PathAttribute, RpkiValidation};
@@ -83,10 +84,20 @@ async fn seed_accepted_row(rib_tx: &mpsc::Sender<RibUpdate>, peer: PeerId, sessi
     await_loc_rib_count(rib_tx, 1).await;
 }
 
-async fn established_rows() -> (RetainedRows, TcpStream) {
+fn established_rows() -> impl Future<Output = (RetainedRows, TcpStream)> {
+    let (mgr, rib_tx, rib_task) = manager_with_rib();
+    Box::pin(established_rows_on(mgr, rib_tx, rib_task))
+}
+
+/// [`established_rows`] on a manager whose RIB channel the caller owns, so a
+/// test can gate or observe the manager's RIB traffic.
+async fn established_rows_on(
+    mut mgr: PeerManager,
+    rib_tx: mpsc::Sender<RibUpdate>,
+    rib_task: tokio::task::JoinHandle<()>,
+) -> (RetainedRows, TcpStream) {
     let mut open = graceful_open(SOURCE_ASN);
     open.capabilities.push(Capability::RouteRefresh);
-    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
     mgr.add_peer(make_config(SOURCE, SOURCE_ASN), false)
         .await
         .unwrap();
@@ -102,6 +113,64 @@ async fn established_rows() -> (RetainedRows, TcpStream) {
         },
         source,
     )
+}
+
+/// One cohort transition's reply, recorded for the test instead of delivered:
+/// the test releases the walk by sending it after its mid-walk observation.
+struct HeldTransition {
+    reply: oneshot::Sender<Result<ExportPolicyCohortOutcome, String>>,
+    outcome: Result<ExportPolicyCohortOutcome, String>,
+}
+
+/// Forward every manager RIB update to the real RIB immediately, except the
+/// one cohort export-policy transition, whose reply is recorded instead of
+/// delivered. Holding only that reply leaves the sessions' own RIB traffic —
+/// including a dropped connection's retention — flowing while the walk waits.
+fn gated_rib(
+    real: mpsc::Sender<RibUpdate>,
+) -> (
+    mpsc::Sender<RibUpdate>,
+    mpsc::UnboundedReceiver<HeldTransition>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (manager_tx, mut manager_rx) = mpsc::channel(64);
+    let (held_tx, held_rx) = mpsc::unbounded_channel();
+    let forward = tokio::spawn(async move {
+        while let Some(update) = manager_rx.recv().await {
+            match update {
+                RibUpdate::ReplacePeerExportPolicies {
+                    preparation,
+                    replacements,
+                    reply,
+                } => {
+                    let (ack_tx, ack_rx) = oneshot::channel();
+                    let forwarded = real
+                        .send(RibUpdate::ReplacePeerExportPolicies {
+                            preparation,
+                            replacements,
+                            reply: ack_tx,
+                        })
+                        .await;
+                    if forwarded.is_err() {
+                        return;
+                    }
+                    let held = held_tx.clone();
+                    tokio::spawn(async move {
+                        let outcome = ack_rx.await.unwrap_or_else(|_| {
+                            Err("RIB dropped the transition reply".to_string())
+                        });
+                        let _ = held.send(HeldTransition { reply, outcome });
+                    });
+                }
+                other => {
+                    if real.send(other).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    (manager_tx, held_rx, forward)
 }
 
 /// The transaction's one forward install: a changed chain acknowledged while
@@ -254,4 +323,112 @@ async fn a_restore_disarms_the_change_before_a_later_commit() {
     commit_scope(&mut fixture.mgr).await;
     assert_rows_retained(&fixture).await;
     fixture.rib_task.abort();
+}
+
+/// A second cohort member, driven by the recording session stub, so the
+/// cohort partitions on two agreeing export-policy moves without a second
+/// real TCP fixture.
+const MEMBER: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 10));
+
+/// The same change and disconnect, but through the real cohort apply instead
+/// of a hand-recorded claim. The source's transport ends while the walk is
+/// held at its cohort RIB transition: every member's import install has been
+/// acknowledged and recorded by the walk itself, and the deferred Route
+/// Refreshes are still ahead. The real staging/commit boundary the caller
+/// owns (`apply_resolved_policy_snapshot_classified`) must then end the
+/// retention the install's own connection created.
+///
+/// Pre-fix the Established install binds no claim, the walk records nothing,
+/// and the commit has nothing to purge, so the retained row stays stale.
+#[tokio::test]
+async fn a_cohort_change_racing_the_disconnect_is_ended_at_the_real_commit() {
+    let (mut mgr, real_tx, rib_task) = manager_with_rib();
+    let (manager_tx, mut held_transition, forward_task) = gated_rib(real_tx);
+    // The fixture seeds and queries through the same gated channel the
+    // manager and its sessions use, so every command keeps its send order.
+    mgr.rib_tx = manager_tx.clone();
+    let rib_tx = manager_tx;
+    let (mut fixture, source) = Box::pin(established_rows_on(mgr, rib_tx.clone(), rib_task)).await;
+    let _ = install_import_recording_peer_at(&mut fixture.mgr, &key(MEMBER), true, 0, None);
+    let source_peer = fixture.source_peer;
+    let source_commands = fixture.mgr.peers[&key(SOURCE)].handle().commands_sender();
+
+    let targets = vec![
+        ResolvedPeerPolicy {
+            address: SOURCE,
+            interface: None,
+            import_policy: Some(permit_chain()),
+            export_policy: Some(permit_chain()),
+        },
+        ResolvedPeerPolicy {
+            address: MEMBER,
+            interface: None,
+            import_policy: None,
+            export_policy: Some(permit_chain()),
+        },
+    ];
+
+    let walk = Box::pin(
+        fixture
+            .mgr
+            .apply_resolved_policy_snapshot_classified(targets, false),
+    );
+    let release_after_positive_down = async {
+        let HeldTransition { reply, outcome } =
+            tokio::time::timeout(Duration::from_secs(10), held_transition.recv())
+                .await
+                .expect("the cohort reaches its RIB transition")
+                .expect("the RIB gate stays live");
+        drop(source);
+        // A returned non-Established state is the actor's own report that this
+        // connection published its retention; a timed-out query is not.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let state =
+                    PeerHandle::query_state_with(source_commands.clone(), Duration::from_secs(1))
+                        .await;
+                if state.is_some_and(|state| state.fsm_state != SessionState::Established) {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the source reports its retention after its transport drops");
+        assert_eq!(
+            await_retention(&rib_tx, source_peer, 1).await.stale_routes,
+            1,
+            "the RIB retains the row under the connection that dropped"
+        );
+        await_loc_rib_count(&rib_tx, 1).await;
+        reply
+            .send(outcome)
+            .expect("the walk still awaits its cohort reply");
+    };
+    let (applied, ()) = tokio::join!(walk, release_after_positive_down);
+    applied.expect("the cohort commits");
+
+    // The deferred refresh skipped the now-Idle source, so only the commit
+    // ends the retention the interrupted install already bound.
+    assert_eq!(
+        await_retention(&rib_tx, source_peer, 0).await.stale_routes,
+        0,
+        "the committing cohort purges the retention its changed import created"
+    );
+    await_loc_rib_count(&rib_tx, 0).await;
+
+    // The walk held the source's BackToIdle notice; handling it now must not
+    // restore the purged retention.
+    while let Ok(notice) = fixture.mgr.session_notify_rx.try_recv() {
+        fixture.mgr.handle_session_notification(notice).await;
+    }
+    assert_eq!(
+        peer_retention(&rib_tx, source_peer).await.stale_routes,
+        0,
+        "the held BackToIdle notice does not restore the purged retention"
+    );
+    await_loc_rib_count(&rib_tx, 0).await;
+
+    fixture.rib_task.abort();
+    forward_task.abort();
 }
