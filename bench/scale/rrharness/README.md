@@ -21,11 +21,12 @@ bucketing.
 
 Per run it reports RSS at each phase, cold stage/drain times, sustained
 throughput (blocks or waves), and the manager thread's CPU-seconds and busy
-fraction. Sampling is **off by default**. For CPU attribution, append `--profile`
-to write sorted folded stacks to `<out>.folded` (root-to-leaf stack order:
-`thread<TAB>frame;frame;...<TAB>count`). This diagnostic uses an in-process
-signal-handler unwinder that can segfault; do not compare a profiled run with
-an unprofiled run. Classify a successful diagnostic with
+fraction. Sampling is **off by default**. For CPU attribution, build with
+`RUSTFLAGS="-C force-frame-pointers=yes"` and append `--profile` to write
+sorted folded stacks to `<out>.folded` (root-to-leaf stack order:
+`thread<TAB>frame;frame;...<TAB>count`). Sampling uses `pprof`'s
+frame-pointer unwinder inside `SIGPROF`; do not compare a profiled run with
+an unprofiled run. Classify a diagnostic profile with
 `../rebaseline/classify_cpu.py`; the committed map and fixtures are documented
 in [`../rebaseline/README.md`](../rebaseline/README.md).
 
@@ -177,6 +178,8 @@ with the profiling profile to retain folded-stack line tables:
 
 ```text
 cargo build --profile scale --locked -p rrharness
+# For --profile diagnostic runs (retains full frame-pointer call stacks):
+RUSTFLAGS="-C force-frame-pointers=yes" cargo build --profile scale --locked -p rrharness
 ./target/scale/rrharness <mode> <args...>
 ```
 
