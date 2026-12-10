@@ -1555,11 +1555,6 @@ struct ReplayClaim {
     /// The newest uncommitted install's families. An empty roster can
     /// replace the committed one at commit, but cannot erase it on restore.
     provisional: Option<Vec<FamilyReplay>>,
-    /// Whether `committed` came from an unacknowledged forward install: if
-    /// this connection ends before a retry or restore settles it, the actor
-    /// carries `UnackedDown` across reconnect so later connections withdraw
-    /// on drop too.
-    unacked: bool,
 }
 
 impl ReplayClaim {
@@ -1590,13 +1585,6 @@ enum ImportClaim {
     Replay(ReplayClaim),
     /// The current retention must end when the enclosing operation commits.
     Bound,
-    /// A changed forward install applied while the session was down whose
-    /// acknowledgement could not be delivered. `bound` preserves any prior
-    /// retention's purge claim while down; when this actor next enters
-    /// Established, the new connection arms committed replay debt so rows
-    /// accepted under the unacknowledged chain are withdrawn on drop until a
-    /// retry or restore settles it.
-    UnackedDown { bound: bool },
 }
 
 #[derive(Debug, Default)]
@@ -1604,6 +1592,12 @@ struct RetainedConnectionValue {
     retained: Option<crate::session::RetainedConnection>,
     /// Even clearing retention is actor progress that inheritance must preserve.
     session_written: bool,
+    /// A changed forward import-policy install applied while its requester
+    /// stopped waiting (lost acknowledgement). Its lifetime follows the
+    /// unrecorded chain on this actor (cleared only by commit, acknowledged
+    /// equal retry while down, restore, or actor exit), never by disconnect,
+    /// reconnect, or retention-only purge.
+    unacked_install: bool,
     claim: ImportClaim,
 }
 
@@ -1675,16 +1669,16 @@ impl RetainedConnectionState {
     }
 
     /// Clear prior connection retention as a new Established connection starts.
-    /// If an unacknowledged forward import change was applied while down, arm
-    /// committed replay debt for `families` under the same lock so rows
-    /// accepted under that unacknowledged chain are withdrawn on drop until a
-    /// retry or restore settles it.
+    /// If an unacknowledged forward import change is still installed on this
+    /// actor, arm provisional replay debt for `families` under the same lock
+    /// while preserving `unacked_install` so rows accepted under the
+    /// unacknowledged chain are withdrawn on drop until a retry or restore
+    /// settles it.
     pub(crate) fn begin_established(&self, families: impl IntoIterator<Item = (Afi, Safi)>) {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let unacked_down = matches!(&current.claim, ImportClaim::UnackedDown { .. });
         current.retained = None;
         current.session_written = true;
-        current.claim = if unacked_down {
+        current.claim = if current.unacked_install {
             let roster: Vec<_> = families
                 .into_iter()
                 .map(|family| FamilyReplay {
@@ -1693,12 +1687,11 @@ impl RetainedConnectionState {
                 })
                 .collect();
             if roster.is_empty() {
-                ImportClaim::UnackedDown { bound: false }
+                ImportClaim::None
             } else {
                 ImportClaim::Replay(ReplayClaim {
-                    committed: roster,
-                    provisional: None,
-                    unacked: true,
+                    committed: Vec::new(),
+                    provisional: Some(roster),
                 })
             }
         } else {
@@ -1708,11 +1701,9 @@ impl RetainedConnectionState {
 
     /// Write the retention value generically: a carrier refresh updates the
     /// stamp of the retention already named, and existing callers seed one.
-    /// A retention-less write is always an actor transition (a new
-    /// Established epoch, an administrative purge, this actor's own late
-    /// end), so it invalidates any claim even when the cell was already
-    /// empty. Only a changed install while down or a retaining end can bind
-    /// a claim; this generic provenance write cannot.
+    /// A retention-less write clears the retained connection and any bound
+    /// claim naming it, while preserving `unacked_install` because a
+    /// retention-only purge does not restore an unacknowledged import policy.
     pub(crate) fn set(&self, retained: Option<crate::session::RetainedConnection>) {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if retained.is_none() {
@@ -1744,20 +1735,11 @@ impl RetainedConnectionState {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         current.session_written = true;
         let Some(retained) = retained else {
-            let keep_unacked = matches!(
-                &current.claim,
-                ImportClaim::UnackedDown { .. }
-                    | ImportClaim::Replay(ReplayClaim { unacked: true, .. })
-            );
             current.retained = None;
-            current.claim = if keep_unacked {
-                ImportClaim::UnackedDown { bound: false }
-            } else {
-                ImportClaim::None
-            };
+            current.claim = ImportClaim::None;
             return false;
         };
-        if let ImportClaim::Replay(claim) = &mut current.claim {
+        let provisional_outstanding = if let ImportClaim::Replay(claim) = &mut current.claim {
             let now = Instant::now();
             let mut outstanding = |roster: &mut Vec<FamilyReplay>| {
                 roster.retain(|replay| {
@@ -1778,21 +1760,24 @@ impl RetainedConnectionState {
                 !roster.is_empty()
             };
             if outstanding(&mut claim.committed) {
-                let keep_unacked = claim.unacked;
                 current.retained = None;
-                current.claim = if keep_unacked {
-                    ImportClaim::UnackedDown { bound: false }
-                } else {
-                    ImportClaim::None
-                };
+                current.claim = ImportClaim::None;
                 return false;
             }
-            current.claim = if claim.provisional.as_mut().is_some_and(outstanding) {
-                ImportClaim::Bound
-            } else {
-                ImportClaim::None
-            };
+            claim.provisional.as_mut().is_some_and(outstanding)
+        } else {
+            false
+        };
+        if current.unacked_install {
+            current.retained = None;
+            current.claim = ImportClaim::None;
+            return false;
         }
+        current.claim = if provisional_outstanding {
+            ImportClaim::Bound
+        } else {
+            ImportClaim::None
+        };
         current.retained = Some(retained);
         true
     }
@@ -1804,6 +1789,7 @@ impl RetainedConnectionState {
     pub fn take(&self) -> Option<u64> {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         // A stopped actor owes no refresh either, whether or not it retained.
+        current.unacked_install = false;
         current.claim = ImportClaim::None;
         let retained = current.retained.take()?;
         current.session_written = true;
@@ -1827,42 +1813,19 @@ impl RetainedConnectionState {
     /// the manager's commit (keeping any bound retention purge).
     pub(crate) fn acknowledge_unacked_down(&self) {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let ImportClaim::UnackedDown { bound } = current.claim {
-            current.claim = if bound && current.retained.is_some() {
-                ImportClaim::Bound
-            } else {
-                ImportClaim::None
-            };
-        }
+        current.unacked_install = false;
     }
 
     /// Record that a changed forward install could not deliver its
-    /// acknowledgement to the requester: an Established session commits its
-    /// provisional replay debt itself (and retains `UnackedDown` if it ends
-    /// before a retry settles it); a down session records `UnackedDown` while
-    /// preserving any bound retention so the next Established connection
-    /// withdraws on drop instead of retaining rows accepted under the
-    /// unacknowledged chain.
+    /// acknowledgement to the requester. Preserves any prior committed replay
+    /// obligation, provisional roster, or bound retention so a later restore
+    /// still invalidates replay evidence collected under the unacknowledged
+    /// chain and reinstates any earlier committed obligation, while a
+    /// disconnect withholds GR and preserves `unacked_install` across
+    /// reconnects until a retry or restore settles it.
     pub(crate) fn commit_unacknowledged_import_claim(&self) {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        match &mut current.claim {
-            ImportClaim::Replay(claim) => {
-                if let Some(provisional) = claim.provisional.take() {
-                    claim.committed = provisional;
-                }
-                claim.unacked = true;
-                if claim.committed.is_empty() {
-                    current.claim = ImportClaim::UnackedDown { bound: false };
-                }
-            }
-            ImportClaim::Bound => {
-                current.claim = ImportClaim::UnackedDown { bound: true };
-            }
-            ImportClaim::None => {
-                current.claim = ImportClaim::UnackedDown { bound: false };
-            }
-            ImportClaim::UnackedDown { .. } => {}
-        }
+        current.unacked_install = true;
     }
 
     /// Record a changed install this Established connection acknowledged and
@@ -1883,16 +1846,13 @@ impl RetainedConnectionState {
             return;
         }
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let (committed, unacked) = match &mut current.claim {
-            ImportClaim::Replay(claim) => (std::mem::take(&mut claim.committed), claim.unacked),
-            ImportClaim::None | ImportClaim::Bound | ImportClaim::UnackedDown { .. } => {
-                (Vec::new(), false)
-            }
+        let committed = match &mut current.claim {
+            ImportClaim::Replay(claim) => std::mem::take(&mut claim.committed),
+            ImportClaim::None | ImportClaim::Bound => Vec::new(),
         };
         current.claim = ImportClaim::Replay(ReplayClaim {
             committed,
             provisional: Some(roster),
-            unacked,
         });
     }
 
@@ -1959,9 +1919,10 @@ impl RetainedConnectionState {
     /// back here, so its obligation stays.
     pub(crate) fn restore_import_replay_debt(&self) {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let was_unacked = std::mem::take(&mut current.unacked_install);
         let clear = match &mut current.claim {
             ImportClaim::Replay(claim) => {
-                if claim.provisional.take().is_some() {
+                if claim.provisional.take().is_some() || was_unacked {
                     for replay in &mut claim.committed {
                         replay.progress = ReplayProgress::Awaiting;
                     }
@@ -1970,7 +1931,7 @@ impl RetainedConnectionState {
                     false
                 }
             }
-            ImportClaim::None | ImportClaim::Bound | ImportClaim::UnackedDown { .. } => true,
+            ImportClaim::None | ImportClaim::Bound => true,
         };
         if clear {
             current.claim = ImportClaim::None;
@@ -2016,7 +1977,7 @@ impl RetainedConnectionState {
                 roster.remove(index);
                 claim.committed.is_empty() && claim.provisional.as_ref().is_none_or(Vec::is_empty)
             }
-            ImportClaim::None | ImportClaim::Bound | ImportClaim::UnackedDown { .. } => false,
+            ImportClaim::None | ImportClaim::Bound => false,
         };
         if settled {
             current.claim = ImportClaim::None;
@@ -2025,20 +1986,22 @@ impl RetainedConnectionState {
 
     pub(crate) fn import_purge(&self) -> bool {
         let current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        matches!(
-            &current.claim,
-            ImportClaim::Bound | ImportClaim::UnackedDown { bound: true }
-        )
+        matches!(&current.claim, ImportClaim::Bound)
     }
 
-    /// Any live claim: a retention already bound to the change, or an
-    /// Established install still owing its replay.
+    /// Any claim or unresolved lost-acknowledgement install that needs the
+    /// enclosing operation's commit to settle it.
+    pub(crate) fn needs_import_claim_settlement(&self) -> bool {
+        let current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        current.unacked_install || !matches!(&current.claim, ImportClaim::None)
+    }
+
+    /// Test-support: any live claim (a retention bound to the change, or an
+    /// Established install still owing its replay).
+    #[cfg(test)]
     pub(crate) fn import_retention_claim(&self) -> bool {
         let current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        !matches!(
-            &current.claim,
-            ImportClaim::None | ImportClaim::UnackedDown { bound: false }
-        )
+        !matches!(&current.claim, ImportClaim::None)
     }
 
     /// Test-support: whether the committed chain still owes a replay,
@@ -2048,31 +2011,23 @@ impl RetainedConnectionState {
         let current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         match &current.claim {
             ImportClaim::Replay(claim) => !claim.committed.is_empty(),
-            ImportClaim::Bound | ImportClaim::UnackedDown { bound: true } => true,
-            ImportClaim::None | ImportClaim::UnackedDown { bound: false } => false,
+            ImportClaim::Bound => true,
+            ImportClaim::None => false,
         }
     }
 
     /// The outer commit's decision for one peer: report whether a retention
-    /// is already bound and owes the ordered purge, and keep any live replay
-    /// claim. A provisional roster becomes the committed obligation; the
-    /// manager may have armed `pending_refresh` when it could not deliver
-    /// the refresh, so the peer can still owe the replay. Cancelling here
-    /// was the race that let a later drop retain rows the installed chain
-    /// denies.
+    /// is already bound and owes the ordered purge, clear any unresolved
+    /// lost-acknowledgement marker now that the manager records the chain,
+    /// and keep any live replay claim for this connection.
     pub(crate) fn commit_import_claim(&self) -> bool {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        current.unacked_install = false;
         let (purge, clear) = match &mut current.claim {
             ImportClaim::Bound => (true, false),
-            ImportClaim::UnackedDown { bound: true } => {
-                current.claim = ImportClaim::Bound;
-                (true, false)
-            }
-            ImportClaim::UnackedDown { bound: false } => (false, true),
             ImportClaim::Replay(claim) => {
                 if let Some(provisional) = claim.provisional.take() {
                     claim.committed = provisional;
-                    claim.unacked = false;
                 }
                 (false, claim.committed.is_empty())
             }
@@ -2092,7 +2047,7 @@ impl RetainedConnectionState {
                 let roster = claim.provisional.as_ref().unwrap_or(&claim.committed);
                 Some(roster.iter().map(|replay| replay.family).collect())
             }
-            ImportClaim::None | ImportClaim::Bound | ImportClaim::UnackedDown { .. } => None,
+            ImportClaim::None | ImportClaim::Bound => None,
         }
     }
 
@@ -2104,13 +2059,7 @@ impl RetainedConnectionState {
     pub(crate) fn inherit(&self, previous: &Self) {
         let (retained, bound) = {
             let value = previous.0.lock().unwrap_or_else(PoisonError::into_inner);
-            (
-                value.retained,
-                matches!(
-                    &value.claim,
-                    ImportClaim::Bound | ImportClaim::UnackedDown { bound: true }
-                ),
-            )
+            (value.retained, matches!(&value.claim, ImportClaim::Bound))
         };
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if !current.session_written {
@@ -3143,7 +3092,7 @@ impl PeerHandle {
     #[doc(hidden)]
     #[must_use]
     pub fn capture_import_retention_claim(&self) -> bool {
-        self.gr_retained_connection.import_retention_claim()
+        self.gr_retained_connection.needs_import_claim_settlement()
     }
 
     /// The outer commit point's decision for one peer. A live awaiting claim

@@ -515,7 +515,7 @@ async fn an_honor_install_whose_reply_timed_out_withdraws_on_drop() {
     // it until the manager's deadline has expired, then forward that exact
     // command (with the manager's original reply sender) to the real session.
     let (proxy_tx, mut proxy_rx) = mpsc::channel(16);
-    let real_commands = fixture
+    let forward_commands = fixture
         .mgr
         .peers
         .handle_mut(&key(SOURCE))
@@ -523,7 +523,6 @@ async fn an_honor_install_whose_reply_timed_out_withdraws_on_drop() {
         .replace_commands_for_test(proxy_tx);
     let (admitted_tx, mut admitted_rx) = oneshot::channel();
     let (release_tx, release_rx) = oneshot::channel();
-    let forward_commands = real_commands.clone();
     let proxy_task = tokio::spawn(async move {
         let mut admitted_tx = Some(admitted_tx);
         let mut release_rx = Some(release_rx);
@@ -559,10 +558,12 @@ async fn an_honor_install_whose_reply_timed_out_withdraws_on_drop() {
     assert_eq!(managed.import_policy, prior, "bookkeeping keeps the prior");
 
     // Release the exact admitted command to the real session; its reply
-    // channel was closed by the manager on timeout.
+    // channel was closed by the manager on timeout. Send the barrier query
+    // through the proxy so FIFO ordering guarantees it follows the released
+    // install into the real command queue.
     release_tx.send(()).expect("proxy still holds the command");
-    // The command queue is FIFO: this answer follows the released install.
-    let state = PeerHandle::query_state_with(real_commands, Duration::from_secs(1))
+    let proxy_commands = fixture.mgr.peers[&key(SOURCE)].handle().commands_sender();
+    let state = PeerHandle::query_state_with(proxy_commands, Duration::from_secs(1))
         .await
         .expect("the source answers after the gated install drains");
     assert_eq!(state.fsm_state, SessionState::Established);
