@@ -573,9 +573,12 @@ impl RtrClient {
         self.max_records = max_records;
         // A configured per-cache cap above the default transaction cap
         // raises the transaction cap with it: the fixed 4M default would
-        // refuse a config the operator raised on purpose. The
-        // wire-byte budget still bounds worst-case collection memory
-        // (256 MiB holds about 13M IPv4 PDUs).
+        // refuse a config the operator raised on purpose. The wire-byte
+        // budget backstops the raise only once both caps exceed about
+        // 22M records: it allows 22M of the 12-byte ASPA withdrawal
+        // PDUs (the smallest), and staged records run about 2.7x wire
+        // size (32 B per 12 B withdrawal, 24 B per 20 B IPv4 PDU), which
+        // is about 716 MB, or up to about 1 GB with Vec growth.
         self.max_transaction_records = MAX_TRANSACTION_RECORDS.max(max_records);
         self.record_budget = budget;
         self
