@@ -76,6 +76,15 @@ pub enum DataplaneError {
         dst: IpAddr,
     },
 
+    /// The netlink request was admitted but its kernel outcome is
+    /// unknown — the reply stream closed, the deadline expired, or the
+    /// reply was malformed. The write may or may not have landed, so
+    /// the actor retains the attempted operation and settles it against
+    /// a fresh complete snapshot before any dependent write, reap, or
+    /// drain. Transient class: settlement decides retry vs. completion.
+    #[error("kernel outcome unconfirmed: {0}")]
+    Unconfirmed(String),
+
     /// Generic kernel-side error not classified above. Retried on the
     /// failed-op backoff schedule.
     #[error("kernel error: {0}")]
@@ -88,7 +97,7 @@ impl DataplaneError {
     #[must_use]
     pub fn class(&self) -> FailureClass {
         match self {
-            Self::Io(_) | Self::Other(_) => FailureClass::Transient,
+            Self::Io(_) | Self::Unconfirmed(_) | Self::Other(_) => FailureClass::Transient,
             Self::InvalidArgument(_)
             | Self::LinkNotFound { .. }
             | Self::KernelTooOld { .. }

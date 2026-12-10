@@ -41,18 +41,8 @@ use tokio::sync::mpsc;
 /// on the next pass rather than lost (the #476 evpn-linux pattern).
 const KERNEL_ROUTE_EVENT_BUFFER: usize = 64;
 
-/// Kernel-side filtering available for route dump requests made on a
-/// `NETLINK_ROUTE` socket.
 #[cfg(target_os = "linux")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RouteDumpCapability {
-    /// The kernel rejected `NETLINK_GET_STRICT_CHK`; callers must retain the
-    /// legacy full-family dump and filter responses in userspace.
-    GlobalOnly,
-    /// Strict dump checking is enabled, so `RTM_GETROUTE` table filters are
-    /// enforced by the kernel.
-    KernelTableFiltered,
-}
+pub(crate) use rustbgpd_evpn_linux::linux::netlink_request::RouteDumpCapability;
 
 /// Multicast group ID for IPv4 route-table changes — enum value
 /// `RTNLGRP_IPV4_ROUTE` from `<linux/rtnetlink.h>` (value `7`).

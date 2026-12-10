@@ -207,6 +207,7 @@ struct InjectedFailure {
 enum ErrorTemplate {
     Io,
     Other(String),
+    LostReply { applied: bool },
     KernelTooOld,
 }
 
@@ -215,6 +216,7 @@ impl ErrorTemplate {
         match self {
             Self::Io => DataplaneError::Io(std::io::Error::other("injected I/O failure")),
             Self::Other(s) => DataplaneError::Other(s.clone()),
+            Self::LostReply { .. } => DataplaneError::Unconfirmed("injected lost reply".into()),
             Self::KernelTooOld => DataplaneError::KernelTooOld {
                 feature: "injected feature".to_string(),
             },
@@ -381,10 +383,6 @@ impl InMemoryDataplane {
     /// Synchronous half of `apply` — does the fail-injection lookup
     /// and the kernel-state mutation under the same lock so the test
     /// can't observe a partially-applied op.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one arm per operation shape keeps the in-memory dispatch mirror readable"
-    )]
     fn apply_inner(&self, op: &DataplaneOp) -> Result<(), DataplaneError> {
         let mut state = self.state.lock().expect("poisoned");
         state.apply_count += 1;
@@ -395,9 +393,19 @@ impl InMemoryDataplane {
             Some(target) => target == op,
         }) {
             let failure = state.failures.remove(idx).unwrap();
+            if matches!(failure.error, ErrorTemplate::LostReply { applied: true }) {
+                Self::apply_to_kernel(&mut state, op)?;
+            }
             return Err(failure.error.realize());
         }
+        Self::apply_to_kernel(&mut state, op)
+    }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per operation shape keeps the in-memory dispatch mirror readable"
+    )]
+    fn apply_to_kernel(state: &mut State, op: &DataplaneOp) -> Result<(), DataplaneError> {
         match op {
             DataplaneOp::AddPeerSyncFdb {
                 vni,
@@ -1538,6 +1546,18 @@ impl InMemoryHandle {
             .push_back(InjectedFailure {
                 target,
                 error: ErrorTemplate::Other(msg.to_owned()),
+            });
+    }
+
+    /// Lose the reply to the next matching mutation, with or without changing the kernel.
+    pub fn inject_lost_reply(&self, op: DataplaneOp, applied: bool) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .failures
+            .push_back(InjectedFailure {
+                target: Some(op),
+                error: ErrorTemplate::LostReply { applied },
             });
     }
 

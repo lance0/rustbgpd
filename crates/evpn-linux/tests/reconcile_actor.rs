@@ -7443,3 +7443,205 @@ async fn peer_sync_local_takeover_survives_withdrawal_and_shutdown() {
         "peer-only ownership must trigger shutdown drain"
     );
 }
+
+mod fdb_request_recovery {
+    use super::*;
+
+    fn desired(entries: &[(u8, &str)]) -> RemoteMacTable {
+        let mut rows = RemoteMacTable::builder();
+        for &(id, dst) in entries {
+            rows.insert(vni(100), mac(id), entry(dst, None)).unwrap();
+        }
+        rows.build()
+    }
+
+    async fn lost_add(applied: bool) -> (Harness, EvpnInstanceTable) {
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+        h.handle.inject_lost_reply(
+            DataplaneOp::AddRemoteFdb {
+                vni: vni(100),
+                mac: mac(1),
+                vlan: None,
+                dst: ipa("10.0.0.2"),
+            },
+            applied,
+        );
+        h.intent_tx
+            .send(intent(
+                1,
+                instances.clone(),
+                desired(&[(1, "10.0.0.2"), (2, "10.0.0.3")]),
+            ))
+            .unwrap();
+        let first = wait_for_generation(&mut h, 1).await;
+        assert_eq!(first.failed.len(), 1);
+        assert_eq!(h.handle.kernel_has_fdb(vni(100), mac(1)), applied);
+        (h, instances)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_dump_cannot_settle_applied_write_after_withdrawal() {
+        let (mut h, instances) = lost_add(true).await;
+        assert!(
+            !h.handle.kernel_has_fdb(vni(100), mac(2)),
+            "later FDB write ran without a fresh dump"
+        );
+        h.handle.inject_snapshot_dump_failure();
+        h.intent_tx
+            .send(intent(2, instances.clone(), desired(&[(2, "10.0.0.3")])))
+            .unwrap();
+        wait_for_generation(&mut h, 2).await;
+        assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+        assert!(!h.handle.kernel_has_fdb(vni(100), mac(2)));
+        h.intent_tx
+            .send(intent(3, instances, desired(&[(2, "10.0.0.3")])))
+            .unwrap();
+        wait_for_generation(&mut h, 3).await;
+        assert!(
+            !h.handle.kernel_has_fdb(vni(100), mac(1)),
+            "withdrawn applied row leaked"
+        );
+        assert!(h.handle.kernel_has_fdb(vni(100), mac(2)));
+        h.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unapplied_write_converges_to_replacement_intent() {
+        let (mut h, instances) = lost_add(false).await;
+        h.intent_tx
+            .send(intent(2, instances, desired(&[(1, "10.0.0.9")])))
+            .unwrap();
+        wait_for_generation(&mut h, 2).await;
+        assert_eq!(
+            h.handle
+                .kernel_snapshot()
+                .find_fdb(vni(100), mac(1))
+                .and_then(|row| row.dst),
+            Some(ipa("10.0.0.9"))
+        );
+        h.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_overlay_remove_waits_for_dump_before_peer_sync_install() {
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        setup_peer_sync(&h);
+        h.handle
+            .pre_load_fdb(vni(100), extern_learn_row(mac(1), "10.0.0.2"));
+        h.handle.inject_lost_reply(
+            DataplaneOp::RemoveRemoteFdb {
+                vni: vni(100),
+                mac: mac(1),
+                vlan: None,
+            },
+            true,
+        );
+        h.intent_tx.send(peer_sync_intent(1)).unwrap();
+        let first = wait_for_generation(&mut h, 1).await;
+        assert_eq!(first.failed.len(), 1);
+        assert!(!h.handle.kernel_has_fdb(vni(100), mac(1)));
+        assert!(h.handle.kernel_snapshot().local_fdb.is_empty());
+        h.intent_tx.send(peer_sync_intent(2)).unwrap();
+        wait_for_generation(&mut h, 2).await;
+        assert!(
+            h.handle
+                .kernel_snapshot()
+                .local_fdb
+                .contains_key(&(vni(100), None, mac(1)))
+        );
+        h.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn withdrawn_flood_destination_is_removed_after_lost_append_reply() {
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+        h.handle.inject_lost_reply(
+            DataplaneOp::AddFloodFdb {
+                vni: vni(100),
+                dst: ipa("10.0.0.2"),
+            },
+            true,
+        );
+        h.intent_tx
+            .send(intent(
+                1,
+                inst.clone(),
+                flood_table(&["10.0.0.2", "10.0.0.3"]),
+            ))
+            .unwrap();
+        let first = wait_for_generation(&mut h, 1).await;
+        assert_eq!(first.failed.len(), 1);
+        assert_eq!(
+            h.handle.kernel_flood_dsts(vni(100)),
+            flood_set(&["10.0.0.2"])
+        );
+        h.intent_tx
+            .send(intent(2, inst, flood_table(&["10.0.0.3"])))
+            .unwrap();
+        wait_for_generation(&mut h, 2).await;
+        assert_eq!(
+            h.handle.kernel_flood_dsts(vni(100)),
+            flood_set(&["10.0.0.3"])
+        );
+        h.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unknown_flood_reap_defers_unicast_reap_until_next_dump() {
+        let mut h = Harness::spawn(ReconcileActorConfig {
+            fdb_adoption_reap_deferral: Duration::ZERO,
+            ..ReconcileActorConfig::for_tests()
+        });
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        let dst = ipa("10.0.0.2");
+        h.handle.pre_load_flood_row(vni(100), dst, true);
+        h.handle
+            .pre_load_fdb(vni(100), extern_learn_row(mac(1), "10.0.0.3"));
+        h.handle
+            .inject_lost_reply(DataplaneOp::RemoveFloodFdb { vni: vni(100), dst }, true);
+        let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+        for generation in [1, 2] {
+            h.intent_tx
+                .send(intent(generation, inst.clone(), RemoteMacTable::new()))
+                .unwrap();
+            wait_for_generation(&mut h, generation).await;
+            assert!(h.handle.kernel_flood_dsts(vni(100)).is_empty());
+            assert_eq!(h.handle.kernel_has_fdb(vni(100), mac(1)), generation == 1);
+        }
+        h.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_settles_applied_write_and_spares_foreign_replacement() {
+        let mut other_vlan = extern_learn_row(mac(1), "10.0.0.2");
+        other_vlan.vlan = Some(22);
+        for replacement in [
+            None,
+            Some(foreign_fdb_entry(mac(1), "10.0.0.2")),
+            Some(extern_learn_row(mac(1), "10.0.0.9")),
+            Some(other_vlan),
+        ] {
+            let (h, _) = lost_add(true).await;
+            let handle = h.handle.clone();
+            if let Some(row) = &replacement {
+                handle.pre_load_fdb(vni(100), row.clone());
+            }
+            h.shutdown.cancel();
+            tokio::time::timeout(Duration::from_secs(2), h.actor_join)
+                .await
+                .unwrap()
+                .unwrap();
+            let snap = handle.kernel_snapshot();
+            for vlan in [None, Some(22)] {
+                assert_eq!(
+                    snap.find_fdb_in_vlan(vni(100), mac(1), vlan),
+                    replacement.as_ref().filter(|row| row.vlan == vlan)
+                );
+            }
+        }
+    }
+}
