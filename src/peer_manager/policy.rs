@@ -2104,14 +2104,11 @@ impl PeerManager {
         self.commit_import_retention().await
     }
 
-    /// End the GR/LLGR retention every committed forward import change
-    /// predated, plus any earlier committed claim whose ordered purge was
-    /// not confirmed. A retry that changes nothing collects no new claim,
-    /// so outstanding claims are retried here too. The command travels
-    /// through each session's ordered queue, so its own earlier RIB messages
-    /// stay ahead of the end; the actor re-checks the claim it bound at the
-    /// install, so a later retention, a new Established or a restore is never
-    /// ended by an older claim.
+    /// Settle the import changes at this commit and retry earlier unconfirmed
+    /// purges. An actor may have retained the old routes either before the
+    /// install or after it, if its connection ended before refresh dispatch
+    /// completed. The actor rechecks the bound claim on its ordered queue;
+    /// its own earlier RIB messages stay ahead of the end.
     ///
     /// Every claim is attempted. A session that cannot confirm its ordered
     /// end leaves runtime state unknown: the policy edit committed, but
@@ -2168,7 +2165,7 @@ impl PeerManager {
         let Some(managed) = self.peers.get(peer_key) else {
             return Ok(());
         };
-        if !managed.handle().capture_import_retention_purge() {
+        if !managed.handle().commit_import_retention_claim() {
             return Ok(());
         }
         let commands = managed.handle().commands_sender();
@@ -2203,17 +2200,17 @@ impl PeerManager {
     /// failed transaction drops the claim with its scope instead of purging
     /// rows the restore put back.
     ///
-    /// Only an actor that publishes a real claim is recorded: an import
-    /// change at an Established session binds no retention, so recording it
-    /// would add a peer key that can never settle.
-    fn record_import_retention(&mut self, claimed: bool, peer_key: &PeerKey) {
+    /// Include an Established install that still awaits refresh. The cohort
+    /// can record it before classifying the peer, and the actor can bind it
+    /// to retention any time before the outer commit.
+    pub(super) fn record_import_retention(&mut self, claimed: bool, peer_key: &PeerKey) {
         if !claimed {
             return;
         }
         if self
             .peers
             .get(peer_key)
-            .is_some_and(|managed| managed.handle().capture_import_retention_purge())
+            .is_some_and(|managed| managed.handle().capture_import_retention_claim())
         {
             self.pending_import_retention.insert(peer_key.clone());
         }
@@ -3323,10 +3320,8 @@ impl PeerManager {
                     .expect("cohort peer existed after import hot-apply")
                     .import_policy
                     .clone_from(&target.import_policy);
-                // The session acknowledged the new chain. Its actor bound the
-                // purge to whatever retention predated it; irrevocable, so it
-                // is recorded now and ended only at the outer transaction's
-                // commit point, never by a restore.
+                // Refresh follows the cohort RIB step. Record the install
+                // now even if its connection has not yet entered retention.
                 if context.install == rustbgpd_transport::ImportPolicyInstall::Change {
                     self.record_import_retention(true, peer_key);
                 }
@@ -6297,8 +6292,7 @@ impl PeerManager {
         if !import_apply_failed {
             self.drain_operator_queries(operator_reads).await;
         }
-        // The session acknowledged a forward change; record its claim only
-        // if its actor actually bound a retention to purge.
+        // Only an acknowledged forward install can introduce a claim.
         let retention_claim = import_changed
             && install == rustbgpd_transport::ImportPolicyInstall::Change
             && !import_apply_failed;

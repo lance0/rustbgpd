@@ -220,6 +220,22 @@ impl PeerSession {
         }
     }
 
+    /// A changed install on an Established session owes a Route Refresh on
+    /// this connection for every family the peer can actually be asked to
+    /// replay. Excluded families have nothing to replay, so they never arm
+    /// the claim. [`Self::send_route_refresh`] closes it family by family as
+    /// the requests are actually admitted.
+    fn record_import_refresh_debt(&self) {
+        let families = self
+            .negotiated_families()
+            .iter()
+            .copied()
+            .filter(|family| requests_route_refresh(*family))
+            .collect();
+        self.gr_retained_connection
+            .begin_import_refresh_debt(families);
+    }
+
     /// Purge the routes an earlier close left retained, as an owner-checked
     /// late end. Unlike [`Self::purge_retained_routes`], this survives the
     /// actor's later cancellation and is discarded by the RIB unless the
@@ -341,35 +357,39 @@ impl PeerSession {
     ///
     /// A family [`requests_route_refresh`] excludes is never requested: an
     /// inbound soft reset has nothing to replay and succeeds without a
-    /// message.
+    /// message. Every successful path is one admission boundary: the peer
+    /// replays the family under the installed import chain, so an import
+    /// change stops owing that family here.
     pub(super) fn send_route_refresh(&mut self, afi: Afi, safi: Safi) -> Result<(), String> {
         if !requests_route_refresh((afi, safi)) {
             debug!(peer = %self.peer_label, ?afi, ?safi, "ROUTE-REFRESH not sent: received VPN FlowSpec is discarded");
-            return Ok(());
-        }
-        let family = (afi as u16, safi as u8);
-        let writer_open = self
-            .writer_priority_tx
-            .as_ref()
-            .is_some_and(|tx| !tx.is_closed());
-        let pending = self.writer_refresh_pending.clone().filter(|_| writer_open);
-        if pending
-            .as_ref()
-            .is_some_and(|pending| !pending.claim(family))
-        {
-            debug!(peer = %self.peer_label, ?afi, ?safi, "ROUTE-REFRESH already queued");
-            return Ok(());
-        }
-        let msg = Message::RouteRefresh(RouteRefreshMessage::new(afi, safi));
-        if let Err(error) = self.enqueue_priority(&msg) {
-            if let Some(pending) = pending {
-                pending.release(family);
+        } else {
+            let family = (afi as u16, safi as u8);
+            let writer_open = self
+                .writer_priority_tx
+                .as_ref()
+                .is_some_and(|tx| !tx.is_closed());
+            let pending = self.writer_refresh_pending.clone().filter(|_| writer_open);
+            if pending
+                .as_ref()
+                .is_some_and(|pending| !pending.claim(family))
+            {
+                debug!(peer = %self.peer_label, ?afi, ?safi, "ROUTE-REFRESH already queued");
+            } else {
+                let msg = Message::RouteRefresh(RouteRefreshMessage::new(afi, safi));
+                if let Err(error) = self.enqueue_priority(&msg) {
+                    if let Some(pending) = pending {
+                        pending.release(family);
+                    }
+                    return Err(error.to_string());
+                }
+                info!(peer = %self.peer_label, ?afi, ?safi, "sent ROUTE-REFRESH");
+                self.metrics
+                    .record_message_sent(&self.peer_label, "route_refresh");
             }
-            return Err(error.to_string());
         }
-        info!(peer = %self.peer_label, ?afi, ?safi, "sent ROUTE-REFRESH");
-        self.metrics
-            .record_message_sent(&self.peer_label, "route_refresh");
+        self.gr_retained_connection
+            .note_import_refresh_admitted(afi, safi);
         Ok(())
     }
 
@@ -1994,11 +2014,22 @@ impl PeerSession {
                 // transaction commits, through
                 // [`PeerCommand::PurgeImportRetention`]. A restore reinstates
                 // the chain those rows were accepted under and never owes it.
+                //
+                // An Established install owes a Route Refresh instead. Its
+                // claim is the refreshable families of this connection's
+                // epoch: if the session drops before they are admitted, the
+                // retention this same epoch creates becomes the purge
+                // target. Every Established transition and every
+                // non-retaining end clears the claim, so it cannot name
+                // another connection.
                 match install {
                     ImportPolicyInstall::Change
                         if changes_chain && self.fsm.state() != SessionState::Established =>
                     {
                         self.gr_retained_connection.bind_import_purge();
+                    }
+                    ImportPolicyInstall::Change if changes_chain => {
+                        self.record_import_refresh_debt();
                     }
                     ImportPolicyInstall::Restore => {
                         self.gr_retained_connection.clear_import_purge();

@@ -805,13 +805,15 @@ pub enum PeerCommand {
         /// Reply channel for success/failure.
         reply: oneshot::Sender<Result<(), PeerCommandError>>,
     },
-    /// End GR/LLGR retention an acknowledged forward import change owes, if
-    /// the claim still names the retention that predated it. The peer
+    /// End GR/LLGR retention an acknowledged forward import change owes: the
+    /// retention that predated the install, or the one the connection created
+    /// when it dropped before its Route Refresh was admitted. The peer
     /// manager sends this only after the whole policy transaction committed,
     /// through this session's ordered queue: the session's own earlier RIB
     /// messages, including a `PeerGracefulRestart` still held in its backlog,
-    /// reach the RIB ahead of the end. A later retention, a new Established,
-    /// a restore or a stop clears the claim and the command does nothing.
+    /// reach the RIB ahead of the end. Another connection's retention, a new
+    /// Established, a restore or a stop clears the claim and the command does
+    /// nothing.
     PurgeImportRetention {
         /// Reply channel for success/failure.
         reply: oneshot::Sender<Result<(), PeerCommandError>>,
@@ -1504,23 +1506,39 @@ pub struct WarmCheckpointSessionState {
     pub add_path_receive_families: Vec<(Afi, Safi)>,
 }
 
-/// Link provenance of routes retained under GR/LLGR after this actor's TCP loss.
-/// Keep a clone through actor shutdown, then transfer its final value before
-/// an untouched replacement progresses. Collision candidates keep independent state.
+/// Link provenance of routes retained under GR/LLGR after this actor's TCP
+/// loss, plus any acknowledged import change that still owes such a
+/// retention's end. Keep a clone through actor shutdown, then transfer its
+/// final value before an untouched replacement progresses. Collision
+/// candidates keep independent state.
 #[doc(hidden)]
 #[derive(Clone, Debug, Default)]
 pub struct RetainedConnectionState(Arc<Mutex<RetainedConnectionValue>>);
+
+/// What an acknowledged forward import change may still owe this actor's
+/// retention. The cell belongs to one session actor, and every Established
+/// transition and non-retaining end clears it, so a claim can only ever
+/// describe the connection this actor currently owns.
+#[derive(Debug, Default)]
+enum ImportClaim {
+    /// No acknowledged change still owes anything.
+    #[default]
+    None,
+    /// A changed install on the Established connection whose Route Refresh
+    /// has not been admitted for these families. Never empty: arms only for
+    /// families the peer can actually be asked to replay, and disarms when
+    /// the last one is admitted.
+    Awaiting(Vec<(Afi, Safi)>),
+    /// The current retention must end when the enclosing operation commits.
+    Bound,
+}
 
 #[derive(Debug, Default)]
 struct RetainedConnectionValue {
     retained: Option<crate::session::RetainedConnection>,
     /// Even clearing retention is actor progress that inheritance must preserve.
     session_written: bool,
-    /// An acknowledged forward import change that the manager has not yet
-    /// settled still owes this retention's end. The FSM clears the cell on
-    /// every Established transition, so a retention created after the change
-    /// starts without this flag; a restore and every end clear it too.
-    import_purge: bool,
+    claim: ImportClaim,
 }
 
 impl RetainedConnectionState {
@@ -1531,14 +1549,36 @@ impl RetainedConnectionState {
             .retained
     }
 
+    /// Write the retention value generically: a carrier refresh updates the
+    /// stamp of the retention already named, and existing callers seed one.
+    /// A retention-less write is always an actor transition (a new
+    /// Established epoch, an administrative purge, this actor's own late
+    /// end), so it invalidates any claim even when the cell was already
+    /// empty. A claim never becomes bound here; only
+    /// [`Self::finish_connection`] does that.
     pub(crate) fn set(&self, retained: Option<crate::session::RetainedConnection>) {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        // Retention starts only after an Established transition cleared the
-        // cell, so an obligation cannot survive into a later retention. A
-        // same-retention write (a carrier refresh) changes no presence and
-        // keeps an outstanding claim.
-        if current.retained.is_some() != retained.is_some() {
-            current.import_purge = false;
+        if retained.is_none() {
+            current.claim = ImportClaim::None;
+        }
+        current.retained = retained;
+        current.session_written = true;
+    }
+
+    /// Publish what this connection's Established period left retained, as
+    /// the FSM ends it. This is the one write that turns an awaiting change
+    /// into a bound claim, and it can only ever describe this connection:
+    /// every Established transition and non-retaining end has already
+    /// cleared the cell's claim. A non-retaining end clears it instead.
+    pub(crate) fn finish_connection(&self, retained: Option<crate::session::RetainedConnection>) {
+        let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match retained {
+            Some(_) => {
+                if matches!(&current.claim, ImportClaim::Awaiting(_)) {
+                    current.claim = ImportClaim::Bound;
+                }
+            }
+            None => current.claim = ImportClaim::None,
         }
         current.retained = retained;
         current.session_written = true;
@@ -1550,48 +1590,116 @@ impl RetainedConnectionState {
     #[doc(hidden)]
     pub fn take(&self) -> Option<u64> {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // A stopped actor owes no refresh either, whether or not it retained.
+        current.claim = ImportClaim::None;
         let retained = current.retained.take()?;
         current.session_written = true;
-        current.import_purge = false;
         Some(retained.session_id)
     }
 
     /// Bind the retention this cell holds as the one a forward import change
-    /// must end. False when there is no retention to end.
+    /// must end. The install ran while the session was not Established, so no
+    /// awaiting change can survive it.
     pub(crate) fn bind_import_purge(&self) {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        current.import_purge = current.retained.is_some();
+        current.claim = if current.retained.is_some() {
+            ImportClaim::Bound
+        } else {
+            ImportClaim::None
+        };
     }
 
-    /// Drop an unfired import purge obligation: a restore reinstates the
-    /// chain the retained rows were accepted under.
+    /// Record a changed install this Established connection acknowledged and
+    /// still owes a Route Refresh for `families`. The caller passes only
+    /// families the peer can actually be asked to replay, so an empty set
+    /// arms nothing. Replacing an earlier set is intentional: the newest
+    /// chain must re-evaluate every such family.
+    pub(crate) fn begin_import_refresh_debt(&self, families: Vec<(Afi, Safi)>) {
+        let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        current.claim = if families.is_empty() {
+            ImportClaim::None
+        } else {
+            ImportClaim::Awaiting(families)
+        };
+    }
+
+    /// One family's Route Refresh was actually admitted under the installed
+    /// chain, so the peer replays it and the change no longer owes it.
+    /// Admission happens here in the actor; a caller's timeout or lost reply
+    /// is not evidence either way, and a refused or failed enqueue never
+    /// reaches this call.
+    pub(crate) fn note_import_refresh_admitted(&self, afi: Afi, safi: Safi) {
+        let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let emptied = match &mut current.claim {
+            ImportClaim::Awaiting(owed) => {
+                owed.retain(|family| *family != (afi, safi));
+                owed.is_empty()
+            }
+            ImportClaim::None | ImportClaim::Bound => return,
+        };
+        if emptied {
+            current.claim = ImportClaim::None;
+        }
+    }
+
+    /// Drop an unfired import claim: a restore reinstates the chain the
+    /// retained rows were accepted under, and an awaiting install it disarms
+    /// owes no end.
     pub(crate) fn clear_import_purge(&self) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .import_purge = false;
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).claim = ImportClaim::None;
     }
 
     pub(crate) fn import_purge(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .import_purge
+        let current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        matches!(&current.claim, ImportClaim::Bound)
+    }
+
+    /// Any live claim: a retention already bound to the change, or an
+    /// Established install still owing its Route Refresh.
+    pub(crate) fn import_retention_claim(&self) -> bool {
+        let current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        !matches!(&current.claim, ImportClaim::None)
+    }
+
+    /// The outer commit's decision for one peer: cancel a live awaiting claim
+    /// that never became a retention, and report whether a retention is
+    /// already bound and owes the ordered purge.
+    pub(crate) fn commit_import_claim(&self) -> bool {
+        let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(&current.claim, ImportClaim::Bound) {
+            return true;
+        }
+        current.claim = ImportClaim::None;
+        false
+    }
+
+    #[cfg(test)]
+    pub(crate) fn import_refresh_owed(&self) -> Option<Vec<(Afi, Safi)>> {
+        let current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match &current.claim {
+            ImportClaim::Awaiting(owed) => Some(owed.clone()),
+            ImportClaim::None | ImportClaim::Bound => None,
+        }
     }
 
     /// Carry a stopped predecessor's retention into a replacement that has
-    /// not written its own state. The same retained connection keeps an
-    /// outstanding claim; a retention or an end this successor creates
-    /// clears it on its own.
-    fn inherit(&self, previous: &Self) {
-        let (retained, import_purge) = {
+    /// not written its own state. The same retained connection keeps a bound
+    /// claim; an awaiting one never transfers, because only the connection
+    /// that acknowledged the install can owe its refresh. A retention or an
+    /// end this successor creates clears the inherited claim on its own.
+    pub(crate) fn inherit(&self, previous: &Self) {
+        let (retained, bound) = {
             let value = previous.0.lock().unwrap_or_else(PoisonError::into_inner);
-            (value.retained, value.import_purge)
+            (value.retained, matches!(&value.claim, ImportClaim::Bound))
         };
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if !current.session_written {
             current.retained = retained;
-            current.import_purge = import_purge;
+            current.claim = if bound {
+                ImportClaim::Bound
+            } else {
+                ImportClaim::None
+            };
         }
     }
 }
@@ -2593,16 +2701,40 @@ impl PeerHandle {
         self.gr_retained_connection.inherit(previous);
     }
 
-    /// Whether an acknowledged forward import change still owes this
-    /// retention's end, read from the actor's published cell. False when no
-    /// purge is owed: no retention predated the change, or a later
-    /// retention, an Established transition, a restore or a stop superseded
-    /// it. The actor re-checks the flag when the ordered purge command
-    /// arrives, so this read only decides whether to send it.
+    /// Whether an acknowledged forward import change still owes a retention's
+    /// end, read from the actor's published cell. True only when a retention
+    /// exists and is already bound to the change. False when no purge is owed:
+    /// no retention predated the change, the Established install still owes
+    /// its Route Refresh, or a later retention, an Established transition, a
+    /// restore or a stop superseded it. The actor re-checks the flag when the
+    /// ordered purge command arrives, so this read only decides whether to
+    /// send it.
     #[doc(hidden)]
     #[must_use]
     pub fn capture_import_retention_purge(&self) -> bool {
         self.gr_retained_connection.import_purge()
+    }
+
+    /// Whether an import change still owes this session something: a
+    /// retention already bound to it, or a changed install this Established
+    /// connection acknowledged whose Route Refresh has not been admitted.
+    /// The manager records outer-scope membership from this; only
+    /// [`Self::commit_import_retention_claim`] decides whether a purge is due.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn capture_import_retention_claim(&self) -> bool {
+        self.gr_retained_connection.import_retention_claim()
+    }
+
+    /// The outer commit point's decision for one peer. A live awaiting claim
+    /// (an Established install the session never got to refresh) is cancelled
+    /// atomically, so a retention this connection creates later cannot be
+    /// ended by this older commit. The return value is true only when a
+    /// retention is already bound and the ordered purge is due.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn commit_import_retention_claim(&self) -> bool {
+        self.gr_retained_connection.commit_import_claim()
     }
 
     /// Keep the registration publication readable after joining this actor.

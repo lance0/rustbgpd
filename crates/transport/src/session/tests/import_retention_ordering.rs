@@ -207,3 +207,148 @@ async fn an_equal_import_install_binds_no_purge_claim() {
         "nothing ends the retained rows"
     );
 }
+
+/// A changed install on an Established connection owes a Route Refresh only
+/// for families the peer can actually be asked to replay. Received VPN
+/// FlowSpec is discarded on arrival, so it never arms the claim, and a
+/// negotiated set with nothing requestable arms nothing at all.
+#[tokio::test]
+async fn an_established_install_owes_only_refreshable_families() {
+    for (negotiated_families, expected) in [
+        (
+            vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv4, Safi::FlowSpecVpn)],
+            Some(vec![(Afi::Ipv4, Safi::Unicast)]),
+        ),
+        (vec![(Afi::Ipv4, Safi::FlowSpecVpn)], None),
+    ] {
+        let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+        let mut negotiated = negotiated_session(65002, false);
+        negotiated.peer_route_refresh = true;
+        negotiated.negotiated_families = negotiated_families;
+        install_test_negotiated_session(&mut session, negotiated);
+        enter_test_fsm_established(&mut session);
+
+        let (reply, reply_rx) = oneshot::channel();
+        let flow = session
+            .handle_command(PeerCommand::UpdateImportPolicy {
+                policy: Some(Box::new(deny_chain())),
+                install: crate::ImportPolicyInstall::Change,
+                reply,
+            })
+            .await;
+        assert!(flow.is_continue());
+        assert!(matches!(reply_rx.await, Ok(Ok(()))));
+        assert_eq!(
+            session.gr_retained_connection.import_refresh_owed(),
+            expected,
+            "only refreshable negotiated families can be owed"
+        );
+        assert_eq!(
+            session.gr_retained_connection.import_retention_claim(),
+            expected.is_some()
+        );
+    }
+}
+
+/// The claim cell's own lifecycle: partial and full admission, the retaining
+/// end of the connection that armed it, the epoch and non-retaining ends that
+/// clear it, the commit that closes a live awaiting claim, a restore, a
+/// carrier write, and inheritance.
+#[test]
+fn import_claim_controls() {
+    let retained = || crate::session::RetainedConnection {
+        connection: None,
+        ebgp: true,
+        session_id: 7,
+    };
+    let cell = crate::handle::RetainedConnectionState::default();
+
+    assert!(!cell.import_retention_claim());
+    cell.begin_import_refresh_debt(Vec::new());
+    assert!(
+        !cell.import_retention_claim(),
+        "an empty debt is never armed"
+    );
+
+    cell.begin_import_refresh_debt(vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)]);
+    assert_eq!(
+        cell.import_refresh_owed(),
+        Some(vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)])
+    );
+    cell.note_import_refresh_admitted(Afi::Ipv4, Safi::Unicast);
+    assert_eq!(
+        cell.import_refresh_owed(),
+        Some(vec![(Afi::Ipv6, Safi::Unicast)]),
+        "one admission leaves the rest owed"
+    );
+    cell.note_import_refresh_admitted(Afi::Ipv6, Safi::Unicast);
+    assert!(
+        !cell.import_retention_claim(),
+        "a full dispatch disarms the claim"
+    );
+    assert!(!cell.import_purge());
+
+    cell.begin_import_refresh_debt(vec![(Afi::Ipv4, Safi::Unicast)]);
+    cell.finish_connection(None);
+    assert!(
+        !cell.import_retention_claim(),
+        "a non-retaining end owes no end"
+    );
+
+    cell.begin_import_refresh_debt(vec![(Afi::Ipv4, Safi::Unicast)]);
+    cell.finish_connection(Some(retained()));
+    assert!(
+        cell.import_purge(),
+        "the retaining end binds the awaiting claim"
+    );
+    assert!(
+        cell.commit_import_claim(),
+        "the commit purges a bound retention"
+    );
+
+    cell.set(Some(retained()));
+    assert!(cell.import_purge(), "a carrier write keeps the bound claim");
+    cell.set(None);
+    assert!(
+        !cell.import_retention_claim(),
+        "a new Established epoch clears the bound claim"
+    );
+
+    cell.begin_import_refresh_debt(vec![(Afi::Ipv4, Safi::Unicast)]);
+    assert!(
+        !cell.commit_import_claim(),
+        "an awaiting claim has no retention to purge"
+    );
+    assert!(
+        !cell.import_retention_claim(),
+        "the commit closed the awaiting claim"
+    );
+    cell.finish_connection(Some(retained()));
+    assert!(
+        !cell.import_purge(),
+        "a later retention is not the old commit's"
+    );
+
+    cell.bind_import_purge();
+    assert!(cell.import_purge());
+    cell.clear_import_purge();
+    assert!(
+        !cell.import_retention_claim(),
+        "a restore disarms the claim"
+    );
+
+    let predecessor = crate::handle::RetainedConnectionState::default();
+    let successor = crate::handle::RetainedConnectionState::default();
+    predecessor.begin_import_refresh_debt(vec![(Afi::Ipv4, Safi::Unicast)]);
+    successor.inherit(&predecessor);
+    assert!(
+        !successor.import_retention_claim(),
+        "an awaiting claim never transfers"
+    );
+    predecessor.finish_connection(Some(retained()));
+    successor.inherit(&predecessor);
+    assert!(
+        successor.import_purge(),
+        "a bound claim survives a legitimate handoff"
+    );
+}

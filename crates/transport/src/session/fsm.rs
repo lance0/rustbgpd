@@ -1749,15 +1749,18 @@ impl PeerSession {
                     // this transport loss can still purge them. The session
                     // id is published even when no connection stamp could be
                     // taken: the RIB retains the rows either way, and purge
-                    // ownership must not depend on link identity.
+                    // ownership must not depend on link identity. Publishing
+                    // this connection's retention is also the only point
+                    // that binds a changed install's still-unrefreshed claim
+                    // to it; a non-retaining end and the next Established
+                    // epoch both clear that claim instead.
                     let ebgp = self.peer_is_ebgp();
-                    self.gr_retained_connection.set(gr_update.as_ref().map(|_| {
-                        super::RetainedConnection {
+                    self.gr_retained_connection
+                        .finish_connection(gr_update.as_ref().map(|_| super::RetainedConnection {
                             connection: self.connection,
                             ebgp,
                             session_id: self.session_identity.id,
-                        }
-                    }));
+                        }));
 
                     self.negotiated = None;
                     self.ipv6_unicast_withheld = false;
