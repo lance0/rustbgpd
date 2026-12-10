@@ -50,6 +50,9 @@ out=$(pkg_install "$old" 2>&1) || { echo "$out"; fail "install failed"; }
 echo "$out"
 grep -q 'rustbgpd installed' <<<"$out" || fail "fresh install printed no install notice"
 
+[ "$(stat -c '%a %U:%G' /etc/rustbgpd)" = "770 root:rustbgpd" ] \
+    || fail "/etc/rustbgpd permissions after install: $(stat -c '%a %U:%G' /etc/rustbgpd)"
+
 # Debug lines give the priority check a level that journald would otherwise
 # store at the default PRIORITY=6.
 mkdir -p "$(dirname "$dropin")"
@@ -85,6 +88,8 @@ grep -qx '    systemctl restart rustbgpd.service' <<<"$out" \
 systemctl is-active --quiet rustbgpd.service || fail "upgrade stopped rustbgpd"
 [ "$(systemctl show -P MainPID rustbgpd.service)" = "$pid" ] \
     || fail "upgrade restarted rustbgpd"
+[ "$(stat -c '%a %U:%G' /etc/rustbgpd)" = "770 root:rustbgpd" ] \
+    || fail "/etc/rustbgpd permissions after upgrade: $(stat -c '%a %U:%G' /etc/rustbgpd)"
 
 echo "== remove"
 pkg_remove
@@ -94,10 +99,14 @@ fi
 if kill -0 "$pid" 2>/dev/null; then
     fail "daemon process $pid still running after removal"
 fi
-# A missing ExecStopPost binary fails the stop with 203/EXEC.
+# With `-` on ExecStopPost, a missing binary records 203/EXEC without failing
+# the unit; verify the release helper actually ran in this invocation's journal.
 if systemctl is-failed --quiet rustbgpd.service; then
     fail "rustbgpd stop failed during removal"
 fi
+journalctl --sync
+unit_log | grep -q 'no core-isolation receipt' \
+    || fail "rustbgpd ExecStopPost release helper did not run cleanly during removal"
 for link in "$wants/rustbgpd.service" "$wants/rustbgpd@lifecycle.service"; do
     if [ -e "$link" ] || [ -L "$link" ]; then
         fail "$link left enabled after removal"

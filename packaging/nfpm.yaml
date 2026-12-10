@@ -64,10 +64,13 @@ contents:
       mode: 0640
       owner: root
       group: rustbgpd
+  # Group-writable without a sticky bit so the rustbgpd service user can
+  # stage and atomically rename config.toml during config-mutating RPCs
+  # without chowning /etc/rustbgpd, and package upgrades keep that mode.
   - dst: /etc/rustbgpd
     type: dir
     file_info:
-      mode: 0750
+      mode: 0770
       owner: root
       group: rustbgpd
 

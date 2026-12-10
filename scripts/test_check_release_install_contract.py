@@ -21,8 +21,9 @@ EXE_LOOP = "for exe in rustbgpd rbgp rs-config-render birdwatcher-adapter; do"
 IMAGE_RUN = "run: docker run --rm --entrypoint birdwatcher-adapter"
 SYSTEMD_VERIFY = "systemd-analyze verify examples/systemd/rustbgpd-container.service"
 UNIT_ASSERT = 'grep -qxF "$directive" "$unit"'
-TEMPLATE_EXEC_ASSERT = "grep -qxF 'ExecStart=/usr/bin/rustbgpd /var/lib/rustbgpd/%i/activation/current/config.toml' \"$template\""
-STATUS_GUARD = "from scripts.check_release_install_contract import check_systemd_template, systemd_assignments, systemd_status_is_70"
+TEMPLATE_EXEC_ASSERT = "grep -qxF 'ExecStart=/usr/bin/rustbgpd --runtime-state-dir /var/lib/rustbgpd/%i /var/lib/rustbgpd/%i/activation/current/config.toml' \"$template\""
+TEMPLATE_STOP_POST_ASSERT = "grep -qxF 'ExecStopPost=-/usr/bin/rustbgpd --release-core-isolation --runtime-state-dir /var/lib/rustbgpd/%i' \"$template\""
+STATUS_GUARD = "from scripts.check_release_install_contract import check_systemd_core_isolation, check_systemd_template, systemd_assignments, systemd_status_is_70"
 MONITORING_MAPPING = "native monitoring mappings"
 GREP_ASSERT = 'if ! grep -qxF "$f" <<<"$entries"; then'
 TAR_SIZE_ASSERT = (
@@ -63,14 +64,14 @@ MUTATIONS = (
     ),
     (
         "scripts/build-packages.sh",
-        "-e 's|^ExecStopPost=/usr/local/bin/rustbgpd |ExecStopPost=/usr/bin/rustbgpd |' \\",
+        "-e 's|^ExecStopPost=-/usr/local/bin/rustbgpd |ExecStopPost=-/usr/bin/rustbgpd |' \\",
         "-e 's|^ExecStopPost=x|y|' \\",
         "native systemd staging",
     ),
     (
         contract.SYSTEMD_UNIT,
-        "ExecStopPost=/usr/local/bin/rustbgpd --release-core-isolation --runtime-state-dir /var/lib/rustbgpd",
         "ExecStopPost=-/usr/local/bin/rustbgpd --release-core-isolation --runtime-state-dir /var/lib/rustbgpd",
+        "ExecStopPost=/usr/local/bin/rustbgpd --release-core-isolation --runtime-state-dir /var/lib/rustbgpd",
         "systemd unit",
     ),
     (
@@ -78,6 +79,36 @@ MUTATIONS = (
         "ExecStart=/usr/local/bin/rustbgpd --runtime-state-dir /var/lib/rustbgpd /etc/rustbgpd/config.toml",
         "ExecStart=/usr/local/bin/rustbgpd /etc/rustbgpd/config.toml",
         "systemd unit",
+    ),
+    (
+        contract.SYSTEMD_TEMPLATE,
+        "ExecStart=/usr/local/bin/rustbgpd --runtime-state-dir /var/lib/rustbgpd/%i /var/lib/rustbgpd/%i/activation/current/config.toml",
+        "ExecStart=/usr/local/bin/rustbgpd /var/lib/rustbgpd/%i/activation/current/config.toml",
+        "systemd template",
+    ),
+    (
+        contract.SYSTEMD_TEMPLATE,
+        "ExecStopPost=-/usr/local/bin/rustbgpd --release-core-isolation --runtime-state-dir /var/lib/rustbgpd/%i",
+        "ExecStopPost=/usr/local/bin/rustbgpd --release-core-isolation --runtime-state-dir /var/lib/rustbgpd/%i",
+        "systemd template",
+    ),
+    (
+        contract.SYSTEMD_TEMPLATE,
+        "ExecStopPost=-/usr/local/bin/rustbgpd --release-core-isolation --runtime-state-dir /var/lib/rustbgpd/%i\n",
+        "",
+        "systemd template",
+    ),
+    (
+        "packaging/nfpm.yaml",
+        "      mode: 0770\n      owner: root\n      group: rustbgpd",
+        "      mode: 0750\n      owner: root\n      group: rustbgpd",
+        "native config directory",
+    ),
+    (
+        "packaging/nfpm.yaml",
+        "      mode: 0770\n      owner: root\n      group: rustbgpd",
+        "      mode: 1770\n      owner: root\n      group: rustbgpd",
+        "native config directory",
     ),
     (
         contract.SYSTEMD_TEMPLATE,
@@ -849,6 +880,7 @@ class ReleaseInstallContractTest(unittest.TestCase):
             (WORKFLOW, 'test -s "$tree/$file" || { echo "missing or empty: $tree/$file" >&2; exit 1; }'),
             (WORKFLOW, UNIT_ASSERT),
             (WORKFLOW, TEMPLATE_EXEC_ASSERT),
+            (WORKFLOW, TEMPLATE_STOP_POST_ASSERT),
             (WORKFLOW, "grep -qxF 'StateDirectory=rustbgpd/%i rustbgpd/%i/activation' \"$template\""),
             (WORKFLOW, "grep -qxF 'ReadWritePaths=/var/lib/rustbgpd/%i' \"$template\""),
         )

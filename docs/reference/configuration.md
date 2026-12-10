@@ -6112,7 +6112,9 @@ otherwise. Dropping an entry never raises a link. Held links are released:
 
 - on clean shutdown, after the EVPN sessions close;
 - after any exit by `rustbgpd --release-core-isolation --runtime-state-dir DIR`,
-  which the shipped systemd unit runs as `ExecStopPost=`. It does not read the
+  which both shipped systemd units (`rustbgpd.service` and `rustbgpd@.service`)
+  run as `ExecStopPost=-` (recording any helper failure in the journal without
+  restarting a cleanly stopped daemon). It does not read the
   config, refuses while a daemon holds the lock, exits 0 only when no owned link
   is left down, and exits 1 for a missing directory, an unreadable receipt or an
   ambiguous entry. Supervisors without a stop hook (plain containers, runit,
