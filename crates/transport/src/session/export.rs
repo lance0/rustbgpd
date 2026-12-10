@@ -1151,9 +1151,7 @@ impl SessionExportProfile {
     }
 
     fn prepared_attr_cache_key(
-        &self,
         route: &Route,
-        local_ipv4: Option<Ipv4Addr>,
         next_hop_override: Option<&rustbgpd_policy::NextHopAction>,
     ) -> PreparedAttrCacheKey {
         PreparedAttrCacheKey {
@@ -1162,27 +1160,27 @@ impl SessionExportProfile {
             route_next_hop: route.next_hop,
             origin_type: Self::route_origin_key(route.origin_type),
             peer_router_id: route.peer_router_id,
-            is_ebgp: self.is_ebgp(),
-            local_ipv4,
             next_hop_override: next_hop_override.into(),
         }
     }
 
-    /// Memoize route-varying inputs in one immutable profile; fixed fields are omitted, so never reuse across peers/generations; live and probe paths share this.
+    /// Memoize route-varying inputs in one immutable profile; fixed fields
+    /// (eBGP, the local IPv4 address and the rest of the profile) are
+    /// omitted, so never reuse across peers/generations; live and probe
+    /// paths share this.
     pub(super) fn prepared_unicast_attributes_cached<'c, 'r>(
         &self,
         cache: &'c mut PreparedAttrCache<'r>,
         route: &'r Route,
-        local_ipv4: Option<Ipv4Addr>,
         next_hop_override: Option<&rustbgpd_policy::NextHopAction>,
     ) -> &'c mut PreparedUnicastAttributes {
         #[cfg(debug_assertions)]
         cache.bind(self.owner_id, self.generation);
-        let key = self.prepared_attr_cache_key(route, local_ipv4, next_hop_override);
+        let key = Self::prepared_attr_cache_key(route, next_hop_override);
         cache.entries.entry(key).or_insert_with(|| {
             #[cfg(test)]
             PREPARED_UNICAST_BUNDLES.set(PREPARED_UNICAST_BUNDLES.get() + 1);
-            self.prepare_unicast_attribute_bundle(route, local_ipv4, next_hop_override)
+            self.prepare_unicast_attribute_bundle(route, self.local_ipv4(), next_hop_override)
         })
     }
 
@@ -1954,8 +1952,6 @@ pub(super) struct PreparedAttrCacheKey {
     route_next_hop: IpAddr,
     origin_type: u8,
     peer_router_id: Ipv4Addr,
-    is_ebgp: bool,
-    local_ipv4: Option<Ipv4Addr>,
     next_hop_override: NextHopOverrideKey,
 }
 
@@ -2580,7 +2576,6 @@ impl ExactExportSnapshot for SessionExportProfile {
         let mut length_cache: FastMap<UnicastProbeShapeKey, ExactExportResult> =
             FastMap::with_capacity_and_hasher(candidates.len(), FastState::default());
         checkpoint();
-        let local_ipv4 = self.local_ipv4();
         let results = candidates
             .iter()
             .copied()
@@ -2593,7 +2588,6 @@ impl ExactExportSnapshot for SessionExportProfile {
                     let attrs = self.prepared_unicast_attributes_cached(
                         &mut prepared_attr_cache,
                         route,
-                        local_ipv4,
                         next_hop_override,
                     );
                     self.probe_unicast_with_length_cache(
@@ -3451,10 +3445,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one cache-key matrix keeps scalar equivalence and every memo dimension together"
-    )]
     fn same_snapshot_batch_memoizes_only_complete_attr_keys() {
         let config = config_with_auth_secret("not-retained");
         let profile = SessionExportProfile::initial(&config, None, false);
@@ -3506,9 +3496,8 @@ mod tests {
         assert_eq!(batched, scalar, "batch must preserve scalar result order");
 
         let mut cache = PreparedAttrCache::default();
-        let local_ipv4 = profile.local_ipv4();
         for route in &routes {
-            profile.prepared_unicast_attributes_cached(&mut cache, route, local_ipv4, None);
+            profile.prepared_unicast_attributes_cached(&mut cache, route, None);
         }
         assert_eq!(
             cache.len(),
@@ -3518,18 +3507,12 @@ mod tests {
 
         let mut different_next_hop = routes[0].clone();
         different_next_hop.next_hop = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99));
-        profile.prepared_unicast_attributes_cached(
-            &mut cache,
-            &different_next_hop,
-            local_ipv4,
-            None,
-        );
+        profile.prepared_unicast_attributes_cached(&mut cache, &different_next_hop, None);
         assert_eq!(cache.len(), 2, "route next hop is part of the cache key");
 
         profile.prepared_unicast_attributes_cached(
             &mut cache,
             &routes[0],
-            local_ipv4,
             Some(&rustbgpd_policy::NextHopAction::Self_),
         );
         assert_eq!(cache.len(), 3, "next-hop action is part of the cache key");
@@ -3539,22 +3522,17 @@ mod tests {
             "2001:db8::".parse().unwrap(),
             64,
         ));
-        profile.prepared_unicast_attributes_cached(&mut cache, &different_afi, local_ipv4, None);
+        profile.prepared_unicast_attributes_cached(&mut cache, &different_afi, None);
         assert_eq!(cache.len(), 4, "address family is part of the cache key");
 
         let mut different_origin = routes[0].clone();
         different_origin.origin_type = rustbgpd_rib::RouteOrigin::Ebgp;
-        profile.prepared_unicast_attributes_cached(&mut cache, &different_origin, local_ipv4, None);
+        profile.prepared_unicast_attributes_cached(&mut cache, &different_origin, None);
         assert_eq!(cache.len(), 5, "route origin is part of the cache key");
 
         let mut different_router_id = routes[0].clone();
         different_router_id.peer_router_id = Ipv4Addr::new(192, 0, 2, 99);
-        profile.prepared_unicast_attributes_cached(
-            &mut cache,
-            &different_router_id,
-            local_ipv4,
-            None,
-        );
+        profile.prepared_unicast_attributes_cached(&mut cache, &different_router_id, None);
         assert_eq!(cache.len(), 6, "peer router ID is part of the cache key");
 
         for (expected_len, address) in [
@@ -3564,7 +3542,6 @@ mod tests {
             profile.prepared_unicast_attributes_cached(
                 &mut cache,
                 &routes[0],
-                local_ipv4,
                 Some(&rustbgpd_policy::NextHopAction::Specific(address)),
             );
             assert_eq!(
@@ -3664,10 +3641,10 @@ mod tests {
         let profile = SessionExportProfile::initial(&config, None, false);
         let route = prepared_attr_cache_test_route();
         let mut cache = PreparedAttrCache::default();
-        profile.prepared_unicast_attributes_cached(&mut cache, &route, profile.local_ipv4(), None);
+        profile.prepared_unicast_attributes_cached(&mut cache, &route, None);
         let mut other = profile.clone();
         other.owner_id = profile.owner_id + 1;
-        other.prepared_unicast_attributes_cached(&mut cache, &route, other.local_ipv4(), None);
+        other.prepared_unicast_attributes_cached(&mut cache, &route, None);
     }
 
     #[cfg(debug_assertions)]
@@ -3678,10 +3655,10 @@ mod tests {
         let profile = SessionExportProfile::initial(&config, None, false);
         let route = prepared_attr_cache_test_route();
         let mut cache = PreparedAttrCache::default();
-        profile.prepared_unicast_attributes_cached(&mut cache, &route, profile.local_ipv4(), None);
+        profile.prepared_unicast_attributes_cached(&mut cache, &route, None);
         let mut other = profile.clone();
         other.generation = profile.generation + 1;
-        other.prepared_unicast_attributes_cached(&mut cache, &route, other.local_ipv4(), None);
+        other.prepared_unicast_attributes_cached(&mut cache, &route, None);
     }
 
     fn as4_projection_snapshot(four_octet_as: bool) -> Arc<SessionExportProfile> {
@@ -4061,6 +4038,110 @@ mod tests {
                 (result, expected) => panic!("{case}: {result:?}, expected {expected:?}"),
             }
         }
+    }
+
+    /// IPv4 routes refused for want of a local IPv4 address prepare their
+    /// shared attribute set once, like the IPv6 routes beside them: the
+    /// bundle count does not grow with the route count.
+    #[test]
+    fn refused_ipv4_routes_prepare_shared_attributes_once() {
+        let bundles = |k: u8| {
+            let peer = PeerConfig::new(65_001, 65_002, Ipv4Addr::new(10, 0, 0, 1));
+            let config = TransportConfig::new(peer, "[2001:db8::2]:179".parse().unwrap());
+            let mut profile = SessionExportProfile::initial(
+                &config,
+                Some("2001:db8::10".parse().unwrap()),
+                false,
+            );
+            profile.four_octet_as = true;
+            assert!(profile.refuses_local_ipv4_next_hop());
+            let v4 = as4_projection_route(
+                Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24)),
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            );
+            let v6 = as4_projection_route(
+                Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(
+                    "2001:db8:100::".parse().unwrap(),
+                    48,
+                )),
+                "2001:db8::2".parse().unwrap(),
+            );
+            let routes = (0..k)
+                .flat_map(|i| {
+                    [
+                        Route {
+                            prefix: Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, i, 0), 24)),
+                            ..v4.clone()
+                        },
+                        Route {
+                            prefix: Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(
+                                Ipv6Addr::new(0x2001, 0xdb8, 0x100, u16::from(i), 0, 0, 0, 0),
+                                64,
+                            )),
+                            ..v6.clone()
+                        },
+                    ]
+                })
+                .collect::<Vec<_>>();
+            let candidates = routes
+                .iter()
+                .map(|route| ExactExportCandidate::Unicast {
+                    route,
+                    next_hop_override: None,
+                })
+                .collect::<Vec<_>>();
+            PREPARED_UNICAST_BUNDLES.take();
+            let results = profile.probe_announcements(&candidates);
+            for (route, result) in routes.iter().zip(&results) {
+                match route.prefix {
+                    Prefix::V4(_) => assert_eq!(
+                        result.as_ref().unwrap_err().code(),
+                        ExactExportErrorCode::MissingIpv4NextHop
+                    ),
+                    Prefix::V6(_) => assert!(result.is_ok(), "{result:?}"),
+                }
+            }
+            PREPARED_UNICAST_BUNDLES.take()
+        };
+        assert_eq!(bundles(8), 2, "one IPv4 and one IPv6 bundle at K = 8");
+        assert_eq!(bundles(32), 2, "one IPv4 and one IPv6 bundle at K = 32");
+    }
+
+    /// The cache key leaves out the profile's local IPv4 address, so a cache
+    /// must not outlive the profile it was bound to. A reconnect from a new
+    /// local address publishes a new generation, and the cache refuses it
+    /// instead of serving the `NEXT_HOP` it prepared for the old address.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "cache snapshot mismatch")]
+    fn prepared_attr_cache_rejects_a_profile_with_a_new_local_ipv4() {
+        let peer = PeerConfig::new(65_001, 65_002, Ipv4Addr::new(10, 0, 0, 1));
+        let config = TransportConfig::new(peer, "192.0.2.2:179".parse().unwrap());
+        let profile_from = |local: Ipv4Addr| {
+            let mut profile =
+                SessionExportProfile::initial(&config, Some(IpAddr::V4(local)), false);
+            profile.four_octet_as = true;
+            profile
+        };
+        let (old, new) = (Ipv4Addr::new(192, 0, 2, 10), Ipv4Addr::new(192, 0, 2, 20));
+        let route = as4_projection_route(
+            Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24)),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+        );
+        let encoder = SessionExportEncoder::new(profile_from(old));
+        let before = encoder.snapshot();
+        let mut cache = PreparedAttrCache::default();
+        let stale = before
+            .prepared_unicast_attributes_cached(&mut cache, &route, None)
+            .with_next_hop();
+        assert!(stale.contains(&PathAttribute::NextHop(old)));
+
+        let after = encoder.publish(profile_from(new));
+        let fresh = after
+            .prepared_unicast_attributes_cached(&mut PreparedAttrCache::default(), &route, None)
+            .with_next_hop();
+        assert!(fresh.contains(&PathAttribute::NextHop(new)));
+        after.prepared_unicast_attributes_cached(&mut cache, &route, None);
     }
 
     /// Next-hop self and injected self routes under Extended Next Hop use
