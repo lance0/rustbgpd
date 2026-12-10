@@ -37,11 +37,12 @@ const DEFAULT_PROTOCOL_NAME: &str = "BGP";
 const MAX_SUBSCRIPTIONS: usize = 16;
 const SUBSCRIBE_CHANNEL_DEPTH: usize = 16;
 /// Encoded-byte ceiling on queued `Subscribe` responses per stream (~1 MiB
-/// protobuf wire size, roughly 10 MiB of in-memory update structs). A single
-/// response wider than the ceiling is still admitted when the queue is empty so
-/// wide snapshots make progress; subsequent `SAMPLE`, `POLL`, and `ON_CHANGE`
-/// heartbeat renders pause before rendering until the client drains below the
-/// budget.
+/// protobuf wire size, roughly 10 MiB of in-memory update structs). A render
+/// is admitted while queued bytes are below this threshold and the 16-slot
+/// channel has space, so queued output is bounded to just under 1 MiB plus one
+/// full render; further `SAMPLE`, `POLL`, and `ON_CHANGE` heartbeat renders
+/// pause before rendering until the client drains below budget and frees a
+/// channel slot.
 const SUBSCRIBE_STREAM_MAX_QUEUED_BYTES: usize = 1024 * 1024;
 const MIN_PERIODIC_INTERVAL: Duration = Duration::from_secs(1);
 /// Upper bound on a client-requested `STREAM` sample or heartbeat interval.
@@ -262,7 +263,25 @@ impl StreamByteBudget {
     }
 
     fn release(&self, bytes: usize) {
-        self.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        let mut current = self.queued_bytes.load(Ordering::Acquire);
+        loop {
+            let next = current.saturating_sub(bytes);
+            match self.queued_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    debug_assert!(
+                        current >= bytes,
+                        "Subscribe stream byte budget underflowed releasing {bytes} bytes from {current}"
+                    );
+                    break;
+                }
+                Err(observed) => current = observed,
+            }
+        }
         self.notify.notify_waiters();
     }
 
@@ -935,18 +954,18 @@ impl GnmiService {
 
     /// POLL task: emit the initial data tree once, then a fresh snapshot per
     /// Poll request, until the client disconnects.
-    async fn run_poll(
-        self,
-        plan: SubscriptionPlan,
-        mut inbound: tonic::Streaming<gnmi::SubscribeRequest>,
-        tx: SubscribeSender,
-    ) {
+    async fn run_poll<S>(self, plan: SubscriptionPlan, mut inbound: S, tx: SubscribeSender)
+    where
+        S: Stream<Item = Result<gnmi::SubscribeRequest, Status>> + Unpin,
+    {
+        use tokio_stream::StreamExt as _;
+
         if !self.forward_snapshot(&plan, None, true, &tx, None).await {
             return;
         }
         loop {
-            match inbound.message().await {
-                Ok(Some(gnmi::SubscribeRequest {
+            match inbound.next().await {
+                Some(Ok(gnmi::SubscribeRequest {
                     request: Some(gnmi::subscribe_request::Request::Poll(_)),
                     ..
                 })) => {
@@ -957,7 +976,7 @@ impl GnmiService {
                         return;
                     }
                 }
-                Ok(Some(_)) => {
+                Some(Ok(_)) => {
                     let _ = tx
                         .send(Err(Status::invalid_argument(
                             "POLL subscription accepts only Poll requests after setup",
@@ -965,8 +984,8 @@ impl GnmiService {
                         .await;
                     return;
                 }
-                Ok(None) => return,
-                Err(err) => {
+                None => return,
+                Some(Err(err)) => {
                     let _ = tx.send(Err(err)).await;
                     return;
                 }
@@ -1172,6 +1191,10 @@ impl GnmiService {
         loop {
             let heartbeat_deadline =
                 next_heartbeat_deadline(heartbeat_snapshot.is_some(), &heartbeat_deadlines);
+            // Sample budget state once before select! so the heartbeat arm and
+            // its budget-wait companion are strictly complementary even if the
+            // receiver drains between guard evaluations.
+            let budget_ready = tx.has_budget();
             tokio::select! {
                 event = broadcast_rx.recv() => match event {
                     Ok(event) => {
@@ -1279,7 +1302,7 @@ impl GnmiService {
                     tokio::time::sleep_until(
                         heartbeat_deadline.expect("heartbeat arm is guarded"),
                     ).await;
-                }, if heartbeat_deadline.is_some() && tx.has_budget() => {
+                }, if heartbeat_deadline.is_some() && budget_ready => {
                     heartbeat_due = due_heartbeat_indices(&heartbeat_deadlines);
                     heartbeat_snapshot = Some(spawn_heartbeat_snapshot(
                         &self,
@@ -1287,7 +1310,7 @@ impl GnmiService {
                         heartbeat_due.clone(),
                     ));
                 },
-                () = tx.wait_until_budget_ready(), if heartbeat_deadline.is_some() && !tx.has_budget() => {},
+                () = tx.wait_until_budget_ready(), if heartbeat_deadline.is_some() && !budget_ready => {},
                 () = tx.closed() => return,
             }
         }
@@ -7440,17 +7463,15 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::ResourceExhausted);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn stream_sample_paused_reader_bounds_queued_bytes_and_recovers() {
+    fn wide_peer_service(peer_count: usize) -> (GnmiService, Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::atomic::AtomicUsize;
 
-        const PEER_COUNT: usize = 1_000;
         let render_count = Arc::new(AtomicUsize::new(0));
         let renders = Arc::clone(&render_count);
         let service = GnmiService::with_peer_snapshot(65001, "192.0.2.1", move || {
             let seq = renders.fetch_add(1, Ordering::SeqCst) + 1;
             async move {
-                Ok((0..PEER_COUNT)
+                Ok((0..peer_count)
                     .map(|i| {
                         let b2 = u8::try_from((i >> 8) & 0xff).unwrap();
                         let b3 = u8::try_from(i & 0xff).unwrap();
@@ -7463,6 +7484,13 @@ mod tests {
                     .collect())
             }
         });
+        (service, render_count)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_sample_paused_reader_bounds_queued_bytes_and_recovers() {
+        const PEER_COUNT: usize = 1_000;
+        let (service, render_count) = wide_peer_service(PEER_COUNT);
         let mut list = stream_sample_list(1_000_000_000);
         list.subscription[0].path = Some(all_neighbors_path());
         let plan = parse_subscription_list(&list).unwrap();
@@ -7494,11 +7522,19 @@ mod tests {
         // Recovery: draining the stalled snapshot + sync releases the byte
         // budget and delivers one fresh post-stall sample with no catch-up burst.
         let initial = rx.recv().await.unwrap().unwrap();
+        let initial_bytes = prost::Message::encoded_len(&initial);
         assert_eq!(subscribe_updates(initial).len(), PEER_COUNT * 10);
         let sync = rx.recv().await.unwrap().unwrap();
+        let sync_bytes = prost::Message::encoded_len(&sync);
         assert_eq!(
             sync.response,
             Some(gnmi::subscribe_response::Response::SyncResponse(true))
+        );
+        // Queued bytes while stalled must stay within budget + one full render.
+        assert!(
+            queued <= SUBSCRIBE_STREAM_MAX_QUEUED_BYTES + initial_bytes + sync_bytes,
+            "queued bytes {queued} exceeded budget + one render ({})",
+            SUBSCRIBE_STREAM_MAX_QUEUED_BYTES + initial_bytes + sync_bytes
         );
         assert_eq!(rx.queued_bytes(), 0);
 
@@ -7513,6 +7549,163 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert!(rx.try_recv().is_err());
+
+        drop(rx);
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn controlled_stream_sample_paused_reader_bounds_queued_bytes_and_recovers() {
+        const PEER_COUNT: usize = 1_000;
+        let (service, render_count) = wide_peer_service(PEER_COUNT);
+        let mut list = stream_sample_list(1_000_000_000);
+        list.subscription[0].path = Some(all_neighbors_path());
+        list.subscription[0].suppress_redundant = true;
+        list.subscription[0].heartbeat_interval = 2_000_000_000;
+        let plan = parse_subscription_list(&list).unwrap();
+        assert!(plan.stream_controls.is_some());
+        let (tx, mut rx) = subscribe_channel(SUBSCRIBE_CHANNEL_DEPTH);
+        let task = tokio::spawn(service.run_stream_sample(plan, tx));
+
+        rx.wait_until_non_empty().await;
+        for _ in 0..10 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+        }
+        assert_eq!(
+            render_count.load(Ordering::SeqCst),
+            1,
+            "stalled reader must pause controlled SAMPLE renders once queued bytes hit the budget"
+        );
+        let queued = rx.queued_bytes();
+        let initial = rx.recv().await.unwrap().unwrap();
+        let initial_bytes = prost::Message::encoded_len(&initial);
+        assert_eq!(subscribe_updates(initial).len(), PEER_COUNT * 10);
+        let sync = rx.recv().await.unwrap().unwrap();
+        let sync_bytes = prost::Message::encoded_len(&sync);
+        assert_eq!(
+            sync.response,
+            Some(gnmi::subscribe_response::Response::SyncResponse(true))
+        );
+        assert!(queued <= SUBSCRIBE_STREAM_MAX_QUEUED_BYTES + initial_bytes + sync_bytes);
+        assert_eq!(rx.queued_bytes(), 0);
+
+        // Draining wakes the stalled controlled SAMPLE loop and emits a fresh heartbeat/sample.
+        let recovered = rx.recv().await.unwrap().unwrap();
+        assert_ne!(subscribe_updates(recovered).len(), 0);
+        assert_eq!(render_count.load(Ordering::SeqCst), 2);
+
+        drop(rx);
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn poll_paused_reader_bounds_queued_bytes_and_recovers() {
+        const PEER_COUNT: usize = 1_000;
+        let (service, render_count) = wide_peer_service(PEER_COUNT);
+        let list = subscription_list(
+            gnmi::subscription_list::Mode::Poll,
+            gnmi::SubscriptionMode::TargetDefined,
+            all_neighbors_path(),
+        );
+        let plan = parse_subscription_list(&list).unwrap();
+        let (req_tx, req_rx) = tokio::sync::mpsc::channel(8);
+        let (tx, mut rx) = subscribe_channel(SUBSCRIBE_CHANNEL_DEPTH);
+        let task = tokio::spawn(service.run_poll(plan, ReceiverStream::new(req_rx), tx));
+
+        rx.wait_until_non_empty().await;
+        // Pipeline four Poll requests while the reader stays paused.
+        for _ in 0..4 {
+            req_tx
+                .send(Ok(gnmi::SubscribeRequest {
+                    request: Some(gnmi::subscribe_request::Request::Poll(gnmi::Poll {})),
+                    extension: Vec::new(),
+                }))
+                .await
+                .unwrap();
+        }
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            render_count.load(Ordering::SeqCst),
+            1,
+            "stalled POLL reader must pause pipelined Poll renders once queued bytes hit the budget"
+        );
+        let queued = rx.queued_bytes();
+
+        let initial = rx.recv().await.unwrap().unwrap();
+        let initial_bytes = prost::Message::encoded_len(&initial);
+        let sync = rx.recv().await.unwrap().unwrap();
+        let sync_bytes = prost::Message::encoded_len(&sync);
+        assert_eq!(
+            sync.response,
+            Some(gnmi::subscribe_response::Response::SyncResponse(true))
+        );
+        assert!(queued <= SUBSCRIBE_STREAM_MAX_QUEUED_BYTES + initial_bytes + sync_bytes);
+        assert_eq!(rx.queued_bytes(), 0);
+
+        // Draining unblocks the first pipelined Poll immediately.
+        let polled = rx.recv().await.unwrap().unwrap();
+        assert_eq!(subscribe_updates(polled).len(), PEER_COUNT * 10);
+        assert_eq!(render_count.load(Ordering::SeqCst), 2);
+
+        drop(req_tx);
+        drop(rx);
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn on_change_heartbeat_paused_reader_bounds_bytes_and_recovers_on_quiet_network() {
+        // 6,000 peers × 1 session-state leaf each exceeds 1 MiB encoded bytes
+        // on the initial ON_CHANGE snapshot (well below MAX_RENDER_UPDATES).
+        const PEER_COUNT: usize = 6_000;
+        let events = broadcast::channel(16).0;
+        let (service, render_count) = wide_peer_service(PEER_COUNT);
+        let service = service.with_test_session_events(&events);
+        let mut list = stream_on_change_list(neighbor_session_state_wildcard_path());
+        list.subscription[0].heartbeat_interval = 1_000_000_000;
+        let plan = parse_subscription_list(&list).unwrap();
+        let (tx, mut rx) = subscribe_channel(SUBSCRIBE_CHANNEL_DEPTH);
+        let task = tokio::spawn(service.run_on_change(plan, tx));
+
+        rx.wait_until_non_empty().await;
+        for _ in 0..5 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+        }
+        assert_eq!(
+            render_count.load(Ordering::SeqCst),
+            1,
+            "stalled ON_CHANGE reader must suppress heartbeat renders once queued bytes hit budget"
+        );
+        let queued = rx.queued_bytes();
+        assert!(
+            queued > SUBSCRIBE_STREAM_MAX_QUEUED_BYTES,
+            "6,000-peer ON_CHANGE snapshot must exceed 1 MiB (got {queued} bytes)"
+        );
+
+        // Drain the initial snapshot + sync with zero session events on a quiet
+        // network: the budget-wait arm must wake and fire the overdue heartbeat.
+        let initial = rx.recv().await.unwrap().unwrap();
+        let initial_bytes = prost::Message::encoded_len(&initial);
+        assert_eq!(subscribe_updates(initial).len(), PEER_COUNT);
+        let sync = rx.recv().await.unwrap().unwrap();
+        let sync_bytes = prost::Message::encoded_len(&sync);
+        assert_eq!(
+            sync.response,
+            Some(gnmi::subscribe_response::Response::SyncResponse(true))
+        );
+        assert!(queued <= SUBSCRIBE_STREAM_MAX_QUEUED_BYTES + initial_bytes + sync_bytes);
+        assert_eq!(rx.queued_bytes(), 0);
+
+        let heartbeat = rx.recv().await.unwrap().unwrap();
+        assert_eq!(subscribe_updates(heartbeat).len(), PEER_COUNT);
+        assert_eq!(render_count.load(Ordering::SeqCst), 2);
 
         drop(rx);
         task.await.unwrap();
