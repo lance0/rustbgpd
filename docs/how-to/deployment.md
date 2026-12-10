@@ -991,10 +991,19 @@ without touching the running container:
 docker run --rm \
   --user=root \
   --cap-drop=ALL \
+  --cap-add=NET_RAW \
   --mount=type=bind,source=/etc/rustbgpd,target=/etc/rustbgpd,readonly \
   ghcr.io/lance0/rustbgpd:0.86.0 \
   rustbgpd --check --strict /etc/rustbgpd/config.toml
 ```
+
+`--cap-add=NET_RAW` matters when the config uses interface-only neighbor
+discovery: the preflight's `--check` probes a raw socket, and
+`--cap-drop=ALL` alone makes it exit 1 there — the same requirement the
+daemon's own container run carries for those neighbors (see
+[kernel dataplane privileges](#kernel-dataplane-opt-in-privilege-drop-in)).
+Configs with only statically addressed neighbors can drop the flag from
+this preflight command.
 
 Only enable the service after that check succeeds:
 

@@ -25,8 +25,11 @@ EnvironmentFile=/etc/rustbgpd/rustbgpd-container.env
 # empty. The x-prefix keeps both test operands present after systemd expansion.
 ExecStartPre=/usr/bin/test x${RUSTBGPD_IMAGE} != x
 # Pull is best-effort so a registry outage does not hide a locally cached,
-# explicitly selected image. Remove a stale same-name container before start.
-ExecStartPre=-/usr/bin/docker pull ${RUSTBGPD_IMAGE}
+# explicitly selected image, but a stalled registry must not fail the start
+# either: systemd's default start timeout covers ExecStartPre regardless of
+# the "-" prefix, so the pull is bounded by `timeout` well inside the
+# explicit start budget below. Remove a stale same-name container before start.
+ExecStartPre=-/usr/bin/timeout 60 /usr/bin/docker pull ${RUSTBGPD_IMAGE}
 ExecStartPre=-/usr/bin/docker rm --force rustbgpd
 ExecStart=/usr/bin/docker run \
   --name=rustbgpd \
@@ -49,6 +52,9 @@ ExecStopPost=-/usr/bin/docker rm --force rustbgpd
 # exit 70 remain restartable while a clean SIGTERM/systemctl stop does not.
 Restart=on-failure
 RestartSec=5
+# The bounded pre-start pull plus docker rm fit well inside this budget;
+# without an explicit value systemd's 90 s default would cover them.
+TimeoutStartSec=2min
 # Docker owns the 32-minute daemon grace; systemd gets a one-minute outer
 # margin to observe docker stop and reap the attached client cleanly.
 TimeoutStopSec=33min

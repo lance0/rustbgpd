@@ -98,7 +98,7 @@ CONTAINER_DIRECTIVES = {
     ),
     ("Service", "ExecStartPre"): (
         "/usr/bin/test x${RUSTBGPD_IMAGE} != x",
-        "-/usr/bin/docker pull ${RUSTBGPD_IMAGE}",
+        "-/usr/bin/timeout 60 /usr/bin/docker pull ${RUSTBGPD_IMAGE}",
         "-/usr/bin/docker rm --force rustbgpd",
     ),
     ("Service", "ExecStart"): (CONTAINER_EXEC_START,),
@@ -113,6 +113,7 @@ CONTAINER_DIRECTIVES = {
     ),
     ("Service", "Restart"): ("on-failure",),
     ("Service", "RestartSec"): ("5",),
+    ("Service", "TimeoutStartSec"): ("2min",),
     ("Service", "TimeoutStopSec"): ("33min",),
     ("Install", "WantedBy"): ("multi-user.target",),
 }
