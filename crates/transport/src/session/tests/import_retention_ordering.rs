@@ -14,6 +14,7 @@ use super::*;
 use rustbgpd_policy::{Policy, PolicyAction, PolicyChain};
 use rustbgpd_rib::ingest_budget::FleetIngest;
 
+mod abandoned_install;
 mod basic_refresh;
 mod failback_refresh;
 

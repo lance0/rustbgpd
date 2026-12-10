@@ -497,3 +497,78 @@ async fn a_cohort_change_racing_the_disconnect_is_ended_at_the_real_commit() {
     fixture.rib_task.abort();
     forward_task.abort();
 }
+
+/// An honor-knob fan-out installs each peer's recomputed import chain as its
+/// own commit and advances the knob whatever each peer answered. Here the
+/// source session is stalled past the install deadline, so the manager
+/// records its install as unknown and leaves it out of the commit. The
+/// session then reaches the install it was sent, with nobody waiting for the
+/// reply, and runs the new chain with no replay requested.
+///
+/// A drop in that state must withdraw the source's rows: no commit and no
+/// restore will ever settle that install's provisional claim, so ordinary
+/// retention would keep rows that were never evaluated under the chain the
+/// session runs.
+#[tokio::test]
+async fn an_honor_install_whose_reply_timed_out_withdraws_on_drop() {
+    let (mut fixture, source) = established_rows().await;
+    let commands = fixture.mgr.peers[&key(SOURCE)].handle().commands_sender();
+    let prior = fixture.mgr.peers[&key(SOURCE)].import_policy.clone();
+
+    // Hold every command slot: the session cannot be handed the install
+    // inside the manager's deadline, as when it is parked on a blocked write.
+    let stalled = commands
+        .reserve_many(commands.max_capacity())
+        .await
+        .unwrap();
+    let partial = fixture
+        .mgr
+        .set_honor_blackhole(true, None)
+        .await
+        .expect_err("the stalled source does not acknowledge its install");
+    assert_eq!(partial.failed.len(), 1, "{partial}");
+    assert!(
+        fixture.mgr.current_config.global.honor_blackhole,
+        "the knob commits whatever the source answered"
+    );
+    let managed = &fixture.mgr.peers[&key(SOURCE)];
+    assert!(managed.import_install_unknown, "{partial}");
+    assert_eq!(managed.import_policy, prior, "bookkeeping keeps the prior");
+
+    // The stall ends and the session reaches the install the fan-out sent.
+    // Its requester is gone, so the acknowledgement has nowhere to go.
+    let neighbor = fixture
+        .mgr
+        .honor_neighbor(&fixture.mgr.current_config, &key(SOURCE), managed, None)
+        .expect("the source resolves under the committed knob");
+    let installed = fixture
+        .mgr
+        .current_config
+        .effective_policy_for_neighbor(&neighbor, managed.rfc8212_external)
+        .expect("the committed knob resolves the source's chains")
+        .import;
+    assert_ne!(
+        installed, prior,
+        "the knob changes the source's import chain"
+    );
+    drop(stalled);
+    let (reply, requester) = oneshot::channel();
+    drop(requester);
+    commands
+        .send(PeerCommand::UpdateImportPolicy {
+            policy: installed.map(Box::new),
+            install: ImportPolicyInstall::Change,
+            reply,
+        })
+        .await
+        .unwrap();
+    // The command queue is FIFO: this answer follows the install.
+    let state = PeerHandle::query_state_with(commands, Duration::from_secs(1))
+        .await
+        .expect("the source answers after its stall");
+    assert_eq!(state.fsm_state, SessionState::Established);
+    assert_eq!(loc_rib_count(&fixture.rib_tx).await, 1);
+
+    assert_drop_withdraws(&mut fixture, source).await;
+    fixture.rib_task.abort();
+}

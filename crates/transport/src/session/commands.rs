@@ -2055,7 +2055,20 @@ impl PeerSession {
                     ImportPolicyInstall::Change => {}
                 }
                 self.install_import_policy(policy);
-                let _ = reply.send(Ok(()));
+                // A requester that stopped waiting records this install as
+                // unknown and leaves the peer out of its commit, so neither
+                // a commit nor, for a standalone edit, a restore will settle
+                // the provisional replay armed above. The connection runs
+                // the chain regardless: commit the replay here, so a drop
+                // before it completes withdraws. A retention bound while the
+                // connection was down stays bound; its rows were accepted
+                // under the chain the requester still records.
+                if reply.send(Ok(())).is_err()
+                    && install == ImportPolicyInstall::Change
+                    && changes_chain
+                {
+                    self.gr_retained_connection.commit_import_claim();
+                }
                 ControlFlow::Continue(())
             }
             PeerCommand::PurgeImportRetention { reply } => {
