@@ -1640,8 +1640,8 @@ changes do not retroactively re-evaluate existing Adj-RIB-In state; use
 
 | RPC | Description |
 |-----|-------------|
-| `ListPolicies` | List all named policy definitions |
-| `GetPolicy` | Return one named policy definition |
+| `ListPolicies` | List named TOML policy definitions; excludes `.rpol` policies |
+| `GetPolicy` | Return one named TOML policy definition; does not look up `.rpol` policies |
 | `SetPolicy` | Create or replace a named policy definition |
 | `DeletePolicy` | Delete a named policy definition (rejected while referenced) |
 | `ListNeighborSets` / `GetNeighborSet` | List or fetch a named neighbor set |
@@ -1649,7 +1649,7 @@ changes do not retroactively re-evaluate existing Adj-RIB-In state; use
 | `GetGlobalPolicyChains` | Return global import/export chain assignments |
 | `SetGlobalImportChain` / `SetGlobalExportChain` | Replace the global chain assignment. Sessions positively down (Idle/Connect/Active) accept the chain for their next `PeerUp`. A changed import chain withdraws GR/LLGR-retained routes at commit if the connection was already down at install, or if it drops before the change commits with required Route Refresh requests still outstanding. An export-only change does not withdraw retained input. Ambiguous sessions (`SessionGone` / state-query timeout) fail closed with `INTERNAL` and full compensation. IPv4/IPv6-unicast Route Refresh requires an Established session with Route Refresh negotiated. |
 | `ClearGlobalImportChain` / `ClearGlobalExportChain` | Remove the global chain assignment |
-| `GetNeighborPolicyChains` | Return one neighbor's import/export chain assignments |
+| `GetNeighborPolicyChains` | Return the named chains assigned directly to one neighbor, not its effective policy |
 | `SetNeighborImportChain` / `SetNeighborExportChain` | Replace one neighbor's chain assignment; the chain also replaces that neighbor's inline `import_policy` / `export_policy` in the same direction, since the two are mutually exclusive. An empty `policy_names` returns `INVALID_ARGUMENT` with no change; use `ClearNeighborImportChain` / `ClearNeighborExportChain` to remove the assignment |
 | `ClearNeighborImportChain` / `ClearNeighborExportChain` | Remove one neighbor's chain assignment |
 | `ExplainImportPolicy` | Explain why a prefix was permitted / denied / withdrawn / evicted / stale / not-seen on import for a given neighbor, reading the per-session import-decision cache (ADR-0073). For `.rpol` chain members the statement trace names the deciding term and carries per-term trace lines (ADR-0096). An all-path query above 4096 matches returns `RESOURCE_EXHAUSTED`; specify `path_id` for a point lookup. A bounded read timeout returns `DEADLINE_EXCEEDED`, not synthetic `NO_SESSION`. Side-effect-free; IPv4/IPv6 unicast only. `SensitiveRead` tier. |
@@ -2414,10 +2414,11 @@ follows a continuation into a potentially changing table on its own. When more
 routes match, human output prints `Next page token: <token>`, `--json` adds
 `next_page_token` to its envelope, and the `rbgp-rib/1.1` JSON-lines `end`
 record carries the same field. Pass it back with `--page-token` and the same
-view, `--limit`, and filters for the next page; a table change between pages
-makes the daemon refuse the continuation with `ABORTED`, so restart without the
-token. Unbounded CLI listings retain the version-fenced full-walk behavior
-described above.
+view, `--limit`, filters, and output mode for the next page. Human output walks
+the live table: a table change does not return `ABORTED`. A matching row present
+throughout the walk appears exactly once; a row added behind the cursor is missed.
+JSON and JSON-lines output use fenced pages: if a mutation invalidates the
+continuation, restart without the token.
 
 `Route.validation_state` is the route's recorded RPKI origin-validation
 verdict, not a configuration/readiness sentinel. `not_found` means the

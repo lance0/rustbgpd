@@ -1704,7 +1704,7 @@ impl RibManager {
                 format!(
                     "peer negotiated Add-Path send (up to {add_path_send_max} paths); \
                      per-candidate advertisement is shown by ExplainBestPath / \
-                     `rbgp rib best <prefix> --explain --explain-peer`"
+                     `rbgp rib --prefix <prefix> --explain --explain-peer <peer>`"
                 ),
             );
         } else {
