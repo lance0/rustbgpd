@@ -144,6 +144,21 @@ pub(crate) async fn fetch_tui_route_page(
     Ok(response)
 }
 
+fn merge_rejected_routes_page(
+    acc: &mut ListRejectedRoutesResponse,
+    page: ListRejectedRoutesResponse,
+) {
+    acc.retention_enabled = page.retention_enabled;
+    acc.capacity = page.capacity;
+    acc.total_count = page.total_count;
+    acc.evictions_since_reset = match (acc.evictions_since_reset, page.evictions_since_reset) {
+        (Some(prev), Some(next)) => Some(prev.max(next)),
+        _ => None,
+    };
+    acc.routes.extend(page.routes);
+    acc.next_page_token.clear();
+}
+
 /// Fetch the selected peer's retained rejected routes for the TUI explorer.
 ///
 /// Pages `ListRejectedRoutes` until complete; the view applies family and
@@ -173,10 +188,7 @@ pub(crate) async fn fetch_tui_rejected_routes(
         }
         match &mut combined {
             None => combined = Some(page),
-            Some(acc) => {
-                acc.routes.extend(page.routes);
-                acc.next_page_token.clear();
-            }
+            Some(acc) => merge_rejected_routes_page(acc, page),
         }
         if next.is_empty() {
             break;
@@ -2678,10 +2690,7 @@ pub async fn rejected(connection: Connection, address: &str, json: bool) -> Resu
         let next = page.next_page_token.clone();
         match &mut combined {
             None => combined = Some(page),
-            Some(acc) => {
-                acc.routes.extend(page.routes);
-                acc.next_page_token.clear();
-            }
+            Some(acc) => merge_rejected_routes_page(acc, page),
         }
         if next.is_empty() {
             break;

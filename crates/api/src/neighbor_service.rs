@@ -2088,7 +2088,7 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
             Some((limit, after)) => crate::list_page::paginate_sorted_strings(
                 proto_ranges,
                 limit,
-                after.as_ref(),
+                after.as_deref(),
                 |range| range.prefix.as_str(),
                 "dynamic_neighbors",
                 "",

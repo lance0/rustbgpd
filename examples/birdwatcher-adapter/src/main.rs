@@ -2150,7 +2150,7 @@ async fn routes_filtered(
         let next = page.next_page_token.clone();
         match &mut combined {
             None => combined = Some(page),
-            Some(acc) => acc.routes.extend(page.routes),
+            Some(acc) => merge_rejected_routes_page(acc, page),
         }
         if next.is_empty() {
             break;
@@ -2173,6 +2173,21 @@ async fn routes_filtered(
 //      PolicyService.ListRejectedRoutes per peer, then a second
 //      ListNeighbors snapshot for an inventory-stability retry
 // ---------------------------------------------------------------------------
+
+fn merge_rejected_routes_page(
+    acc: &mut proto::ListRejectedRoutesResponse,
+    page: proto::ListRejectedRoutesResponse,
+) {
+    acc.retention_enabled = page.retention_enabled;
+    acc.capacity = page.capacity;
+    acc.total_count = page.total_count;
+    acc.evictions_since_reset = match (acc.evictions_since_reset, page.evictions_since_reset) {
+        (Some(prev), Some(next)) => Some(prev.max(next)),
+        _ => None,
+    };
+    acc.routes.extend(page.routes);
+    acc.next_page_token.clear();
+}
 
 /// The per-table neighbor facts checked by the inventory-stability retry:
 /// membership, session state, staleness, and the actor-authoritative retained count.
@@ -2244,7 +2259,7 @@ async fn routes_table_filtered(
                 let next = page.next_page_token.clone();
                 match &mut combined {
                     None => combined = Some(page),
-                    Some(acc) => acc.routes.extend(page.routes),
+                    Some(acc) => merge_rejected_routes_page(acc, page),
                 }
                 if next.is_empty() {
                     break;
@@ -2392,7 +2407,7 @@ async fn routes_protocol_large_community_wild_xy(
         let next = page.next_page_token.clone();
         match &mut combined {
             None => combined = Some(page),
-            Some(acc) => acc.routes.extend(page.routes),
+            Some(acc) => merge_rejected_routes_page(acc, page),
         }
         if next.is_empty() {
             break;
@@ -4335,6 +4350,75 @@ mod tests {
                 .unwrap()
                 .values()
                 .all(Value::is_null)
+        );
+    }
+
+    #[test]
+    fn merge_rejected_routes_page_refreshes_evictions_and_metadata() {
+        let mut combined = proto::ListRejectedRoutesResponse {
+            retention_enabled: true,
+            capacity: 1024,
+            evictions_since_reset: Some(0),
+            total_count: 2,
+            routes: vec![proto::RejectedRoute {
+                prefix: "203.0.113.1".into(),
+                ..Default::default()
+            }],
+            next_page_token: "tok".into(),
+            ..Default::default()
+        };
+        merge_rejected_routes_page(
+            &mut combined,
+            proto::ListRejectedRoutesResponse {
+                retention_enabled: true,
+                capacity: 2048,
+                evictions_since_reset: Some(1),
+                total_count: 3,
+                routes: vec![proto::RejectedRoute {
+                    prefix: "203.0.113.2".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        assert_eq!(combined.evictions_since_reset, Some(1));
+        assert_eq!(combined.capacity, 2048);
+        assert_eq!(combined.total_count, 3);
+        assert_eq!(combined.routes.len(), 2);
+        assert_eq!(combined.next_page_token, "");
+        assert_eq!(
+            retention_metadata(Some(&combined))["may_be_incomplete"],
+            true
+        );
+
+        // Session reset mid-walk keeps the observed eviction warning.
+        merge_rejected_routes_page(
+            &mut combined,
+            proto::ListRejectedRoutesResponse {
+                retention_enabled: true,
+                capacity: 2048,
+                evictions_since_reset: Some(0),
+                total_count: 3,
+                ..Default::default()
+            },
+        );
+        assert_eq!(combined.evictions_since_reset, Some(1));
+
+        // Unknown eviction count on a later page keeps completeness unknown.
+        merge_rejected_routes_page(
+            &mut combined,
+            proto::ListRejectedRoutesResponse {
+                retention_enabled: true,
+                capacity: 2048,
+                evictions_since_reset: None,
+                total_count: 3,
+                ..Default::default()
+            },
+        );
+        assert_eq!(combined.evictions_since_reset, None);
+        assert_eq!(
+            retention_metadata(Some(&combined))["may_be_incomplete"],
+            Value::Null
         );
     }
 

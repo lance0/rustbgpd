@@ -691,7 +691,7 @@ impl proto::peer_group_service_server::PeerGroupService for PeerGroupService {
             Some((limit, after)) => crate::list_page::paginate_sorted_strings(
                 proto_groups,
                 limit,
-                after.as_ref(),
+                after.as_deref(),
                 |pg| pg.name.as_str(),
                 "peer_groups",
                 "",
@@ -2723,5 +2723,114 @@ mod tests {
         }
         assert_eq!(pages, 3);
         assert_eq!(names, [long_a, long_b, long_c]);
+    }
+
+    #[tokio::test]
+    async fn list_peer_groups_long_name_cursor_deletion_does_not_skip_next_group() {
+        let def = proto_definition_to_input(sample_definition()).unwrap();
+        let shared = "g".repeat(2100);
+        let long_a = format!("{shared}-a");
+        let long_b = format!("{shared}-b");
+        let long_c = format!("{shared}-c");
+        let initial = vec![
+            NamedPeerGroupSnapshot {
+                name: long_a.clone(),
+                definition: def.clone(),
+            },
+            NamedPeerGroupSnapshot {
+                name: long_b.clone(),
+                definition: def.clone(),
+            },
+            NamedPeerGroupSnapshot {
+                name: long_c.clone(),
+                definition: def.clone(),
+            },
+        ];
+        let after_delete = vec![
+            NamedPeerGroupSnapshot {
+                name: long_b.clone(),
+                definition: def.clone(),
+            },
+            NamedPeerGroupSnapshot {
+                name: long_c.clone(),
+                definition: def,
+            },
+        ];
+
+        let (peer_tx, mut peer_rx) = mpsc::channel(16);
+        let svc = PeerGroupService::new(AuthTier::SensitiveRead, peer_tx, None, None);
+        tokio::spawn(async move {
+            let mut call = 0usize;
+            while let Some(cmd) = peer_rx.recv().await {
+                if let PeerManagerCommand::ListPeerGroups { reply } = cmd {
+                    call += 1;
+                    let snapshot = if call == 1 {
+                        initial.clone()
+                    } else {
+                        after_delete.clone()
+                    };
+                    let _ = reply.send(snapshot);
+                }
+            }
+        });
+
+        let p1 = PeerGroupServiceRpc::list_peer_groups(
+            &svc,
+            Request::new(proto::ListPeerGroupsRequest {
+                page_size: 1,
+                page_token: String::new(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            p1.peer_groups
+                .iter()
+                .map(|g| g.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![long_a.as_str()]
+        );
+        assert_ne!(p1.next_page_token, "");
+
+        // `long_a` is deleted before page 2; keyset resume must return `long_b`,
+        // not fall back to index 1 and skip to `long_c`.
+        let p2 = PeerGroupServiceRpc::list_peer_groups(
+            &svc,
+            Request::new(proto::ListPeerGroupsRequest {
+                page_size: 1,
+                page_token: p1.next_page_token,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            p2.peer_groups
+                .iter()
+                .map(|g| g.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![long_b.as_str()]
+        );
+        assert_ne!(p2.next_page_token, "");
+
+        let p3 = PeerGroupServiceRpc::list_peer_groups(
+            &svc,
+            Request::new(proto::ListPeerGroupsRequest {
+                page_size: 1,
+                page_token: p2.next_page_token,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            p3.peer_groups
+                .iter()
+                .map(|g| g.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![long_c.as_str()]
+        );
+        assert_eq!(p3.next_page_token, "");
     }
 }

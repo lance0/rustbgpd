@@ -305,6 +305,7 @@ pub(crate) struct MockState {
     pub(crate) list_peer_groups_calls: AtomicUsize,
     pub(crate) list_rejected_routes_response: Mutex<Vec<server_proto::RejectedRoute>>,
     pub(crate) list_rejected_routes_page_size: Mutex<Option<usize>>,
+    pub(crate) list_rejected_routes_evictions: Mutex<std::collections::VecDeque<Option<u64>>>,
     pub(crate) last_list_fib: Mutex<Option<server_proto::ListFibRoutesRequest>>,
     // Every ListBgpLsRibRoutes request, in order; canned pages are served by
     // request index, and an empty list serves one sample row.
@@ -3163,13 +3164,20 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
         let cap = *self.state.list_rejected_routes_page_size.lock().await;
         let (routes, next_page_token, total_count) =
             slice_mock_page(&all, req.page_size, &req.page_token, cap)?;
+        let evictions_since_reset = self
+            .state
+            .list_rejected_routes_evictions
+            .lock()
+            .await
+            .pop_front()
+            .flatten();
         Ok(Response::new(server_proto::ListRejectedRoutesResponse {
             peer_address,
             peer_interface,
             retention_enabled: true,
             capacity: 1024,
             routes,
-            evictions_since_reset: None,
+            evictions_since_reset,
             next_page_token,
             total_count,
         }))

@@ -1048,6 +1048,44 @@ mod tests {
         assert!(server.state.list_route_requests.lock().await.is_empty());
     }
 
+    #[tokio::test]
+    async fn rib_query_lane_rejected_refreshes_eviction_count_across_pages() {
+        let server = spawn_mock_server(None).await;
+        *server.state.list_rejected_routes_page_size.lock().await = Some(2);
+        *server.state.list_rejected_routes_response.lock().await = (1..=4_u8)
+            .map(|i| rustbgpd_api::proto::RejectedRoute {
+                prefix: format!("203.0.113.{i}"),
+                prefix_length: 32,
+                path_id: 0,
+                afi_safi: rustbgpd_api::proto::AddressFamily::Ipv4Unicast as i32,
+                reason: "policy_reject".into(),
+                ..Default::default()
+            })
+            .collect();
+        *server.state.list_rejected_routes_evictions.lock().await =
+            std::collections::VecDeque::from([Some(0), Some(1)]);
+
+        let connection = connect(&server.addr, None).await.unwrap();
+        let (lane, mut results) = spawn_rib_query_lane(connection);
+        let query = list_query(RibView::Rejected, RibFamily::Ipv4Unicast, None, "");
+
+        lane.query(4, "198.51.100.1".into(), query).unwrap();
+        let result = receive_result(&mut results).await;
+
+        let RibQueryResponse::Rejected(page) = result.result.unwrap() else {
+            panic!("expected rejected listing");
+        };
+        assert_eq!(page.routes.len(), 4);
+        assert_eq!(page.evictions_since_reset, Some(1));
+        assert_eq!(
+            server
+                .state
+                .list_rejected_route_calls
+                .load(Ordering::SeqCst),
+            2
+        );
+    }
+
     #[test]
     fn prefix_filter_matches_exact_and_longer_within_family() {
         let exact = PrefixFilter {

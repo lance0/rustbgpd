@@ -216,3 +216,46 @@ async fn cli_rejected_routes_pages_35k_rows_past_4mib_message_cap() {
     let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(body["rejected_routes"].as_array().unwrap().len(), ROWS);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_rejected_routes_refreshes_eviction_count_across_pages() {
+    let server = test_support::spawn_mock_server(None).await;
+    *server.state.list_rejected_routes_page_size.lock().await = Some(2);
+    *server.state.list_rejected_routes_response.lock().await = (1..=4_u8)
+        .map(|i| proto::RejectedRoute {
+            prefix: format!("203.0.113.{i}"),
+            prefix_length: 32,
+            path_id: 0,
+            afi_safi: proto::AddressFamily::Ipv4Unicast as i32,
+            reason: "policy_reject".into(),
+            ..Default::default()
+        })
+        .collect();
+
+    // JSON path: page 1 reports 0 evictions, page 2 reports 1 eviction.
+    *server.state.list_rejected_routes_evictions.lock().await =
+        std::collections::VecDeque::from([Some(0), Some(1)]);
+    let json_out = run(
+        &server.addr,
+        &["--json", "rib", "received", "198.51.100.1", "--rejected"],
+    );
+    assert!(json_out.status.success(), "{json_out:?}");
+    let body: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(body["evictions_since_reset"], 1);
+    assert_eq!(body["rejected_routes"].as_array().unwrap().len(), 4);
+
+    // Text path: page 1 reports 0 evictions, page 2 reports 1 eviction —
+    // the completeness warning must still appear.
+    *server.state.list_rejected_routes_evictions.lock().await =
+        std::collections::VecDeque::from([Some(0), Some(1)]);
+    let text_out = run(
+        &server.addr,
+        &["rib", "received", "198.51.100.1", "--rejected"],
+    );
+    assert!(text_out.status.success(), "{text_out:?}");
+    let stdout = String::from_utf8_lossy(&text_out.stdout);
+    assert!(
+        stdout.contains("WARNING: 1 older rejected route(s) were evicted"),
+        "expected completeness warning when later page reports evictions, got:\n{stdout}"
+    );
+}
