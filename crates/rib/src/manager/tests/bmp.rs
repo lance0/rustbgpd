@@ -1059,6 +1059,95 @@ async fn query_bmp_loc_rib_stats_counts_per_family() {
     handle.await.unwrap();
 }
 
+/// The periodic BMP Loc-RIB stats query reads the Loc-RIB's maintained
+/// family counts, not a table walk: at route-server scale neither the
+/// best-route map nor the VPN map may be iterated per 60-second tick.
+/// Red on the parent: the query walked both maps.
+#[test]
+fn bmp_loc_rib_stats_read_counters_not_a_table_walk() {
+    let (_tx, rx) = mpsc::channel(64);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let peer_addr = Ipv4Addr::new(10, 0, 0, 1);
+    let peer_id = peer_v4(peer_addr);
+    manager.handle_update(registering_peer_up(peer_id, 0));
+    manager.ribs.insert(peer_id, AdjRibIn::new(peer_id));
+    let v4 = make_route_with_lp(
+        Ipv4Prefix::new(Ipv4Addr::new(10, 1, 0, 0), 16),
+        peer_addr,
+        100,
+    );
+    let mut v6 = make_route_with_lp(
+        Ipv4Prefix::new(Ipv4Addr::new(10, 2, 0, 0), 16),
+        peer_addr,
+        100,
+    );
+    v6.prefix = Prefix::V6(Ipv6Prefix::new(Ipv6Addr::LOCALHOST, 128));
+    let mut w6 = make_vpn_rib_route(peer_addr, 42, 1042, 100);
+    w6.nlri.prefix = rustbgpd_wire::VpnPrefix::v6(Ipv6Addr::LOCALHOST, 128).unwrap();
+    manager.process_announce_chunk(peer_id, vec![v4, v6], None);
+    manager
+        .loc_rib
+        .insert_vpn(make_vpn_rib_route(peer_addr, 41, 1041, 100));
+    manager.loc_rib.insert_vpn(w6);
+
+    let (reply, mut rx_stats) = oneshot::channel();
+    let ((), counts) = crate::manager::tests::grouped_move_work::measured(|| {
+        manager.handle_update(RibUpdate::QueryBmpLocRibStats { reply });
+    });
+    assert_eq!(
+        counts.total("best route iter visits") + counts.total("vpn route iter visits"),
+        0,
+        "the stats query walked the tables"
+    );
+    assert_eq!(
+        rx_stats.try_recv().unwrap(),
+        vec![
+            (Afi::Ipv4 as u16, Safi::Unicast as u8, 1),
+            (Afi::Ipv6 as u16, Safi::Unicast as u8, 1),
+            (Afi::Ipv4 as u16, Safi::MplsVpn as u8, 1),
+            (Afi::Ipv6 as u16, Safi::MplsVpn as u8, 1),
+        ],
+        "the maintained counts equal the walked counts on a mixed table"
+    );
+}
+
+/// A mutation probe for the counter swap: two family slots crossed must
+/// change the reply. Red proof kept in the work notes: swapping
+/// `lens.unicast[0]` and `lens.unicast[1]` in the query turns this red
+/// (IPv4 reads 1 and IPv6 reads 1 the other way round).
+#[test]
+fn bmp_loc_rib_stats_reply_depends_on_the_family_slots() {
+    let (_tx, rx) = mpsc::channel(64);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let peer_addr = Ipv4Addr::new(10, 0, 0, 1);
+    let peer_id = peer_v4(peer_addr);
+    manager.handle_update(registering_peer_up(peer_id, 0));
+    manager.ribs.insert(peer_id, AdjRibIn::new(peer_id));
+    let v4 = make_route_with_lp(
+        Ipv4Prefix::new(Ipv4Addr::new(10, 1, 0, 0), 16),
+        peer_addr,
+        100,
+    );
+    let mut v6 = make_route_with_lp(
+        Ipv4Prefix::new(Ipv4Addr::new(10, 2, 0, 0), 16),
+        peer_addr,
+        100,
+    );
+    v6.prefix = Prefix::V6(Ipv6Prefix::new(Ipv6Addr::LOCALHOST, 128));
+    manager.process_announce_chunk(peer_id, vec![v4, v6], None);
+    let (reply, mut rx_stats) = oneshot::channel();
+    manager.handle_update(RibUpdate::QueryBmpLocRibStats { reply });
+    assert_eq!(
+        rx_stats.try_recv().unwrap(),
+        vec![
+            (Afi::Ipv4 as u16, Safi::Unicast as u8, 1),
+            (Afi::Ipv6 as u16, Safi::Unicast as u8, 1),
+            (Afi::Ipv4 as u16, Safi::MplsVpn as u8, 0),
+            (Afi::Ipv6 as u16, Safi::MplsVpn as u8, 0),
+        ]
+    );
+}
+
 /// Without the tap installed (no collector monitors `loc_rib`), best
 /// changes emit nothing and cost only the `is_some()` check — proven by
 /// the absence of any panic/blocking with no BMP channel at all, and

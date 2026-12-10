@@ -765,25 +765,32 @@ impl RibManager {
         &self,
         reply: tokio::sync::oneshot::Sender<Vec<(u16, u8, u64)>>,
     ) {
-        let (mut v4, mut v6) = (0u64, 0u64);
-        for route in self.loc_rib.iter() {
-            match route.prefix {
-                Prefix::V4(_) => v4 += 1,
-                Prefix::V6(_) => v6 += 1,
-            }
-        }
-        let (mut vpnv4, mut vpnv6) = (0u64, 0u64);
-        for route in self.loc_rib.iter_vpn() {
-            match route.family() {
-                rustbgpd_wire::VpnAddressFamily::V4 => vpnv4 += 1,
-                rustbgpd_wire::VpnAddressFamily::V6 => vpnv6 += 1,
-            }
-        }
+        // O(1) from the Loc-RIB's maintained per-family counts — the
+        // periodic 60-second BMP tick must not walk the whole best-path
+        // table. Counts best unicast and selected VPN routes per AFI,
+        // exactly what the table walks counted.
+        let lens = self.loc_rib.family_lens();
         let _ = reply.send(vec![
-            (Afi::Ipv4 as u16, Safi::Unicast as u8, v4),
-            (Afi::Ipv6 as u16, Safi::Unicast as u8, v6),
-            (Afi::Ipv4 as u16, Safi::MplsVpn as u8, vpnv4),
-            (Afi::Ipv6 as u16, Safi::MplsVpn as u8, vpnv6),
+            (
+                Afi::Ipv4 as u16,
+                Safi::Unicast as u8,
+                u64::try_from(lens.unicast[0]).unwrap_or(u64::MAX),
+            ),
+            (
+                Afi::Ipv6 as u16,
+                Safi::Unicast as u8,
+                u64::try_from(lens.unicast[1]).unwrap_or(u64::MAX),
+            ),
+            (
+                Afi::Ipv4 as u16,
+                Safi::MplsVpn as u8,
+                u64::try_from(lens.vpn[0]).unwrap_or(u64::MAX),
+            ),
+            (
+                Afi::Ipv6 as u16,
+                Safi::MplsVpn as u8,
+                u64::try_from(lens.vpn[1]).unwrap_or(u64::MAX),
+            ),
         ]);
     }
     pub(super) fn handle_query_evpn_routes_page(
