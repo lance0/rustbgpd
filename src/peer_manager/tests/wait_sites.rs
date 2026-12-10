@@ -2802,9 +2802,10 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
     ),
     (
         "lifecycle.rs::stop_and_shutdown_handle_until",
-        1,
-        "an owned future: callers poll a detached peer's stop chain under \
-         await_session_sweep, inside the shutdown's own deadline",
+        2,
+        "replacement shutdown or ordinary Stop, under the same absolute deadline: \
+         polled by the detached-peer sweep or the interface retirement round, \
+         not awaited inline by the manager",
     ),
     (
         "lifecycle.rs::provision_new_peer_session",
@@ -2857,6 +2858,13 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
         1,
         "no command wait: aborts the session task and joins the cancellation, which \
          completes at the task's next suspension point",
+    ),
+    (
+        "policy.rs::end_import_changed_retention_claim",
+        1,
+        "hot_apply_session_policy polls queue admission and reply together under \
+         await_with_readiness_budget (500 ms); readiness is served, ordinary \
+         operator reads stay fenced during the session step",
     ),
     (
         "policy.rs::try_apply_export_only_policy_cohort",
