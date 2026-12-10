@@ -501,7 +501,7 @@ impl RibManager {
                             path_id,
                             new: None,
                             local_source: None,
-                            old_source,
+                            old_source: prior_route.map(|r| r.peer),
                             prior_source_attrs:
                                 super::payload::capture_prior_source_attrs_with_route(
                                     group,
@@ -790,7 +790,7 @@ impl RibManager {
                         path_id,
                         new: None,
                         local_source: None,
-                        old_source,
+                        old_source: prior_route.map(|r| r.peer),
                         prior_source_attrs: super::payload::capture_prior_source_attrs_with_route(
                             group,
                             p,

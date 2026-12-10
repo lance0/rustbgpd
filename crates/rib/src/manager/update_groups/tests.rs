@@ -8284,10 +8284,31 @@ fn group_staging_single_lookup_clears_nonzero_path_id_residue() {
         assert!(
             out.deltas.iter().any(|d| d.prefix == p
                 && d.path_id == 7
-                && d.old_source == Some(OTHER1)
+                && d.old_source == Some(OTHER2)
                 && d.new.is_none()),
-            "per_client_best={per_client_best}: non-zero path_id 7 residue withdrawn"
+            "per_client_best={per_client_best}: non-zero path_id 7 residue withdrawn with its own OTHER2 source"
         );
+        // Member-level delivery: OTHER1 received path_id 7 (sourced from OTHER2)
+        // and must receive its withdrawal; OTHER2 was its source and skips it.
+        for (member, expects_residue_withdraw) in [(OTHER1, true), (MEMBER, true), (OTHER2, false)]
+        {
+            let mut announce = Vec::new();
+            let mut withdraw = Vec::new();
+            let mut nh_flags = Vec::new();
+            emit_group_deltas_for_member(
+                &out.deltas,
+                member,
+                None,
+                &mut announce,
+                &mut withdraw,
+                &mut nh_flags,
+            );
+            assert_eq!(
+                withdraw.contains(&(p, 7)),
+                expects_residue_withdraw,
+                "per_client_best={per_client_best} member={member}: path_id 7 residue withdraw delivery"
+            );
+        }
         let g = &manager.group_ribs[&gid];
         assert_eq!(g.table.path_ids_for_prefix(&p).as_slice(), &[0]);
         assert_eq!(g.family_totals, [1, 0, 0, 0]);
