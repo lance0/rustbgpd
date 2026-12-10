@@ -370,6 +370,24 @@ impl PeerSession {
             .any(|window| window.timeout_held)
     }
 
+    /// A same-session refresh boundary (`BoRR` or `EoRR`) is held for the
+    /// RIB. An UPDATE decoded past the hold would be counted before the
+    /// boundary's local effect applies in RIB order: against the old
+    /// window's identities when a `BoRR` is about to snapshot them (its
+    /// sweep would then forget what the RIB keeps), or against identities
+    /// an `EoRR` is about to sweep (a false max-prefix trip). Any family:
+    /// the pending frame's family is not known before decode, so this is
+    /// as conservative as the timed-out-window guard it joins.
+    pub(super) fn refresh_boundary_held(&self) -> bool {
+        self.rib_backlog.iter().any(|(_, then)| {
+            matches!(
+                then,
+                super::inbound::OnRibAdmission::BeginRefreshAccounting(..)
+                    | super::inbound::OnRibAdmission::EndRefreshAccounting(..)
+            )
+        })
+    }
+
     /// Test-only: every open window's deadline has passed.
     #[cfg(test)]
     pub(super) fn elapse_refresh_windows_for_test(&mut self) {

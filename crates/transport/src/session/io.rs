@@ -897,10 +897,12 @@ impl PeerSession {
             // Past a fleet-only hold the expiry still admits a liveness
             // frame (KEEPALIVE, NOTIFICATION), which touches no route
             // accounting. Any other frame waits in the read buffer while a
-            // timed-out window's correction is queued, so its prefixes are
-            // counted only after the sweep, exactly as in stream order.
+            // timed-out window's correction or a held refresh boundary
+            // (BoRR/EoRR) is queued, so its prefixes are counted only
+            // after the boundary's local effect applies in RIB order,
+            // exactly as in stream order.
             if past_hold
-                && self.refresh_correction_held()
+                && (self.refresh_correction_held() || self.refresh_boundary_held())
                 && !matches!(
                     self.read_buf.next_frame_type(),
                     Some(
