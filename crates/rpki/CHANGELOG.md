@@ -5,6 +5,14 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 
 **[Unreleased]**
 
+- `VrpTable::validate` binary-searches each covering group's auth vector
+  for the origin instead of scanning every entry, and
+  `VrpTable::covering_vrps` bulk-counts the non-authorizing tail once its
+  bounded row set is full. Results are unchanged, including for
+  duplicate origins with different max-lengths (one differential test
+  pins exact row and omitted equality against the previous scan on
+  randomized tables). No public API changes.
+
 - `RtrClient::with_record_limits` raises the per-transaction record cap
   with the configured per-cache cap when that cap exceeds the
   4,000,000-record default: a `max_records_per_cache` above the default
