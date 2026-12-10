@@ -286,6 +286,49 @@ async fn enter(session: &mut PeerSession, state: SessionState) -> Option<TcpStre
     Some(server)
 }
 
+#[tokio::test(start_paused = true)]
+async fn bfd_down_before_open_withdraws_the_retained_sessions_routes_once() {
+    for retention in [Retention::Gr, Retention::Llgr] {
+        for state in [
+            SessionState::Idle,
+            SessionState::Connect,
+            SessionState::Active,
+        ] {
+            let (mut rib, mut previous, _peer) = session_with_one_route(retention, false).await;
+            let peer = previous.rib_peer();
+            tcp_fails(&mut previous).await;
+            rib.release().await;
+            assert_eq!(rib.retained_stale(peer).await, 1);
+
+            // The reconnect has its own session ID but inherits the old retention.
+            let (mut session, _commands) =
+                super::abort_handoff::idle_session(previous.rib_tx.clone(), 2, Some(peer), None);
+            session
+                .gr_retained_connection
+                .set(previous.gr_retained_connection.get());
+            let _connection = enter(&mut session, state).await;
+            assert_eq!(session.fsm.state(), state);
+
+            let mark = rib.ends.len();
+            let _ = session.handle_command(PeerCommand::BfdDown).await;
+            rib.release().await;
+            assert_eq!(
+                &rib.ends[mark..],
+                &[("PeerDown", 1)],
+                "{state:?}, {retention:?}"
+            );
+            assert_eq!(rib.retained_stale(peer).await, 0);
+            assert_eq!(rib.loc_rib_count().await, 0);
+            assert_eq!(session.fsm.state(), SessionState::Idle);
+            assert!(session.reconnect_timer.is_none());
+
+            let _ = session.handle_command(PeerCommand::BfdDown).await;
+            rib.release().await;
+            assert_eq!(&rib.ends[mark..], &[("PeerDown", 1)], "no second end");
+        }
+    }
+}
+
 /// A session lost to a TCP failure leaves its routes retained (GR or LLGR).
 /// A reset or a final stop that reaches the session afterwards, in Idle or
 /// while it reconnects, purges them. A reset still brings the session back:

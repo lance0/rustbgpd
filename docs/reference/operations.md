@@ -3639,6 +3639,9 @@ running; `gr_awaiting_eor`: re-established, waiting for End-of-RIB before
 `gr_stale_routes_time` expires; `llgr`: long-lived stale), the time remaining
 until the RIB's next deadline for that family (GR expiry sweeps the routes or
 promotes them to LLGR; LLGR expiry sweeps them), and the stale-route count.
+If BFD takes the neighbor down while BGP is Idle, Connect or Active, rustbgpd
+withdraws the previous session's retained routes without waiting for either
+stale timer to expire.
 The count comes from counters the RIB maintains per family, so the neighbor
 list (`rbgp neighbor`, `--json` included) and `rbgp doctor` report it too
 without scanning any peer's received routes during a mass restart event. The

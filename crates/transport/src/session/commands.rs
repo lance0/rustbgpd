@@ -1776,6 +1776,15 @@ impl PeerSession {
             PeerCommand::BfdDown => {
                 self.stop_requested = true;
                 self.reconnect_timer = None;
+                // Before OPEN the FSM stops silently, without a SessionDown
+                // action. End only the previous session's retained routes.
+                if matches!(
+                    self.fsm.state(),
+                    SessionState::Idle | SessionState::Connect | SessionState::Active
+                ) && let Err(error) = self.purge_retained_routes_owner_checked()
+                {
+                    warn!(peer = %self.peer_label, %error, "BFD Down could not enqueue retained-route withdrawal");
+                }
                 self.drive_fsm(Event::BfdDown).await;
                 ControlFlow::Continue(())
             }
