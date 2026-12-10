@@ -454,8 +454,9 @@ impl RibManager {
                         let (prior_route, prior_handle) = if route.path_id == 0 {
                             (prior_prefix.route, prior_prefix.handle)
                         } else {
-                            let h = group.table.handle(&route.prefix, route.path_id);
-                            (group.table.get(&route.prefix, route.path_id), h)
+                            group
+                                .table
+                                .lookup_route_and_handle(&route.prefix, route.path_id)
                         };
                         let prior_source_attrs =
                             super::payload::capture_prior_source_attrs_with_route(
@@ -493,8 +494,7 @@ impl RibManager {
                         let (prior_route, prior_handle) = if path_id == 0 {
                             (prior_prefix.route, prior_prefix.handle)
                         } else {
-                            let h = group.table.handle(&p, path_id);
-                            (group.table.get(&p, path_id), h)
+                            group.table.lookup_route_and_handle(&p, path_id)
                         };
                         out.deltas.push(GroupDelta {
                             prefix: p,
@@ -734,8 +734,9 @@ impl RibManager {
                     let (prior_route, prior_handle) = if route.path_id == 0 {
                         (prior_prefix.route, prior_prefix.handle)
                     } else {
-                        let h = group.table.handle(&route.prefix, route.path_id);
-                        (group.table.get(&route.prefix, route.path_id), h)
+                        group
+                            .table
+                            .lookup_route_and_handle(&route.prefix, route.path_id)
                     };
                     if prior_route.is_some_and(|old| {
                         crate::manager::helpers::routes_equal_for_target(old, &route, group.is_ebgp)
@@ -782,8 +783,7 @@ impl RibManager {
                     let (prior_route, prior_handle) = if path_id == 0 {
                         (prior_prefix.route, prior_prefix.handle)
                     } else {
-                        let h = group.table.handle(&p, path_id);
-                        (group.table.get(&p, path_id), h)
+                        group.table.lookup_route_and_handle(&p, path_id)
                     };
                     out.deltas.push(GroupDelta {
                         prefix: p,

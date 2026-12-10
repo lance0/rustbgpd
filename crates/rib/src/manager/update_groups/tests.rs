@@ -5386,7 +5386,12 @@ fn source_control_passthrough_keeps_dense_residue_empty() {
             .0,
         &[CONTROL]
     );
-    assert!(group.rs_tag_transition(p, None).is_none());
+    let prior = group.table.lookup_prefix(&p);
+    assert!(
+        group
+            .rs_tag_transition_with_staged(p, prior.route, prior.handle, None)
+            .is_none()
+    );
 
     group.apply_delta(&withdraw_delta(p, Some(OTHER1)));
     assert_eq!(
@@ -5422,8 +5427,9 @@ fn source_control_modifying_mode_preserves_historical_residue_and_transition() {
 
     assert_eq!(group.source_attrs.len(), 1);
     assert_eq!(group.source_control((p, 0)).0, &[CONTROL]);
+    let prior = group.table.lookup_prefix(&p);
     let transition = group
-        .rs_tag_transition(p, None)
+        .rs_tag_transition_with_staged(p, prior.route, prior.handle, None)
         .expect("source tag removal is invisible post-policy");
     assert_eq!(
         source_control_input(transition.prior_source_attrs.as_ref()).0,
@@ -8176,44 +8182,53 @@ fn group_staging_looks_up_prior_row_once_per_staged_prefix_across_groups() {
             }
         };
 
-        let stage_and_assert_one_lookup = |m: &mut RibManager, phase: &str| {
+        let stage_and_assert_one_lookup = |m: &mut RibManager,
+                                           expected_old: Option<PeerId>,
+                                           phase: &str| {
             let changed = m.recompute_best(&scope);
             let mut memo = super::super::distribution::ExportMemo::default();
             let (before_lookups, before_staged) = work_counts();
-            m.stage_update_groups(&changed, &scope, &mut memo, None);
+            let outputs = m.stage_update_groups(&changed, &scope, &mut memo, None);
             let (after_lookups, after_staged) = work_counts();
-            let lookups = after_lookups - before_lookups;
-            let staged = after_staged - before_staged;
+            let (lookups, staged) = (after_lookups - before_lookups, after_staged - before_staged);
             assert_eq!(
                 staged,
                 group_count * prefixes.len(),
-                "k={group_count} {phase}: staged keys"
+                "k={group_count} {phase}"
             );
             assert_eq!(
                 lookups, staged,
-                "k={group_count} {phase}: expected 1 trie lookup per staged prefix, got {lookups}/{staged}"
+                "k={group_count} {phase}: got {lookups}/{staged}"
             );
+            for gid in 1..=group_count {
+                let deltas = &outputs[&gid].deltas;
+                assert_eq!(deltas.len(), prefixes.len());
+                assert!(
+                    deltas.iter().all(|d| d.old_source == expected_old),
+                    "k={group_count} gid={gid} {phase}: old_source must reflect prior row"
+                );
+            }
         };
 
         // 1. Fresh announce (absent -> OTHER1)
         for &p in &prefixes {
             seed(&mut manager, cand(p, OTHER1, 200));
         }
-        stage_and_assert_one_lookup(&mut manager, "announce");
+        stage_and_assert_one_lookup(&mut manager, None, "announce");
         assert_exact_counts(&manager, Some(OTHER1), "announce");
 
         // 2. Same-source replacement (OTHER1 LP 200 -> OTHER1 LP 250)
         for &p in &prefixes {
             seed(&mut manager, cand(p, OTHER1, 250));
         }
-        stage_and_assert_one_lookup(&mut manager, "same-source-replace");
+        stage_and_assert_one_lookup(&mut manager, Some(OTHER1), "same-source-replace");
         assert_exact_counts(&manager, Some(OTHER1), "same-source-replace");
 
         // 3. Source flip (OTHER1 -> OTHER2)
         for &p in &prefixes {
             seed(&mut manager, cand(p, OTHER2, 300));
         }
-        stage_and_assert_one_lookup(&mut manager, "source-flip");
+        stage_and_assert_one_lookup(&mut manager, Some(OTHER1), "source-flip");
         assert_exact_counts(&manager, Some(OTHER2), "source-flip");
 
         // 4. Withdrawal (OTHER2 -> absent)
@@ -8221,7 +8236,7 @@ fn group_staging_looks_up_prior_row_once_per_staged_prefix_across_groups() {
             unseed(&mut manager, OTHER1, p);
             unseed(&mut manager, OTHER2, p);
         }
-        stage_and_assert_one_lookup(&mut manager, "withdraw");
+        stage_and_assert_one_lookup(&mut manager, Some(OTHER2), "withdraw");
         assert_exact_counts(&manager, None, "withdraw");
     }
 }
@@ -8262,13 +8277,15 @@ fn group_staging_single_lookup_clears_nonzero_path_id_residue() {
         assert!(
             out.deltas.iter().any(|d| d.prefix == p
                 && d.path_id == 0
+                && d.old_source == Some(OTHER1)
                 && d.new.as_ref().is_some_and(|(r, _)| r.peer == OTHER3)),
-            "per_client_best={per_client_best}: path_id 0 replaced with OTHER3"
+            "per_client_best={per_client_best}: path_id 0 replaced with OTHER3 carrying prior OTHER1"
         );
         assert!(
-            out.deltas
-                .iter()
-                .any(|d| d.prefix == p && d.path_id == 7 && d.new.is_none()),
+            out.deltas.iter().any(|d| d.prefix == p
+                && d.path_id == 7
+                && d.old_source == Some(OTHER1)
+                && d.new.is_none()),
             "per_client_best={per_client_best}: non-zero path_id 7 residue withdrawn"
         );
         let g = &manager.group_ribs[&gid];
@@ -8282,7 +8299,14 @@ fn group_staging_single_lookup_clears_nonzero_path_id_residue() {
         unseed(&mut manager, OTHER3, p);
         let changed = manager.recompute_best(&scope);
         let mut memo = super::super::distribution::ExportMemo::default();
-        manager.stage_update_groups(&changed, &scope, &mut memo, None);
+        let withdraw_out = manager.stage_update_groups(&changed, &scope, &mut memo, None);
+        assert!(
+            withdraw_out[&gid].deltas.iter().any(|d| d.prefix == p
+                && d.path_id == 0
+                && d.old_source == Some(OTHER3)
+                && d.new.is_none()),
+            "per_client_best={per_client_best}: path_id 0 withdrawal carries prior OTHER3"
+        );
         let g = &manager.group_ribs[&gid];
         assert!(g.table.path_ids_for_prefix(&p).is_empty());
         assert_eq!(g.family_totals, [0, 0, 0, 0]);

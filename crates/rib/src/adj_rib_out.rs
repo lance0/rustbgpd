@@ -1119,8 +1119,20 @@ impl AdjRibOut {
 
     fn lookup_cell(&self, prefix: &Prefix) -> Option<&PathCell> {
         #[cfg(test)]
-        crate::manager::slice_timing::record_work("adj_rib_out_prefix_lookup", 1);
+        crate::manager::record_work("adj_rib_out_prefix_lookup", 1);
         self.prefix_path_ids.get(prefix)
+    }
+
+    /// Resolve a `(prefix, path_id)` route and its arena handle in a single
+    /// prefix-trie lookup (used for rare non-zero Add-Path residue paths).
+    pub(crate) fn lookup_route_and_handle(
+        &self,
+        prefix: &Prefix,
+        path_id: u32,
+    ) -> (Option<&Route>, Option<u32>) {
+        let handle = self.handle(prefix, path_id);
+        let route = handle.and_then(|h| self.routes.get(h));
+        (route, handle)
     }
 
     /// Resolve a prefix's single-best (`path_id = 0`) route and all advertised

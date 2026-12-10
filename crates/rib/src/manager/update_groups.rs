@@ -1914,16 +1914,6 @@ impl GroupRibOut {
     /// a difference policy erased post-policy — rs-control members'
     /// suppress/prepend verdicts may flip even though the shared wire
     /// form did not, so the pass records an [`RsTagTransition`].
-    #[cfg(test)]
-    fn rs_tag_transition(
-        &self,
-        prefix: Prefix,
-        source_attrs: Option<&Arc<AttrSet>>,
-    ) -> Option<RsTagTransition> {
-        let handle = self.table.handle(&prefix, 0);
-        self.rs_tag_transition_with_staged(prefix, self.table.get(&prefix, 0), handle, source_attrs)
-    }
-
     fn rs_tag_transition_with_staged(
         &self,
         prefix: Prefix,
