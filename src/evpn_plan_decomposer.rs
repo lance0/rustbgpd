@@ -545,6 +545,8 @@ pub(crate) fn decompose_evpn_runtime_candidate(
     let redefined_vnis = parse_vnis(&plan.evpn_instances.redefined)?;
     let deleted_vrfs: BTreeSet<&String> = plan.ip_vrfs.deleted.iter().collect();
     let added_vrfs: BTreeSet<&String> = plan.ip_vrfs.added.iter().collect();
+    let deleted_esis: BTreeSet<EthernetSegmentIdentifier> =
+        plan.ethernet_segments.deleted.iter().copied().collect();
 
     let cur_links = current.ip_vrfs().l2vni_link_map();
     let cand_links = candidate.ip_vrfs().l2vni_link_map();
@@ -586,7 +588,7 @@ pub(crate) fn decompose_evpn_runtime_candidate(
     {
         let mut shrunk_segments = Vec::new();
         for segment in working.segments.values() {
-            if plan.ethernet_segments.deleted.contains(&segment.esi) {
+            if deleted_esis.contains(&segment.esi) {
                 continue;
             }
             let shrunk: BTreeSet<EvpnInstanceId> = segment
@@ -680,16 +682,22 @@ pub(crate) fn decompose_evpn_runtime_candidate(
             "cannot decompose: duplicate planned Ethernet Segment redefine key {dup}"
         )));
     }
+    let candidate_segments: BTreeMap<EthernetSegmentIdentifier, &EthernetSegment> =
+        if redefined_esis.is_empty() {
+            BTreeMap::new()
+        } else {
+            candidate
+                .ethernet_segments()
+                .iter()
+                .map(|segment| (segment.esi, segment))
+                .collect()
+        };
     for esi in &redefined_esis {
-        let cand_row = candidate
-            .ethernet_segments()
-            .iter()
-            .find(|segment| segment.esi == *esi)
-            .ok_or_else(|| {
-                unsupported(format!(
-                    "candidate is missing planned redefined Ethernet Segment {esi}"
-                ))
-            })?;
+        let cand_row = candidate_segments.get(esi).copied().ok_or_else(|| {
+            unsupported(format!(
+                "candidate is missing planned redefined Ethernet Segment {esi}"
+            ))
+        })?;
         let working_seg = working.segments.get(esi).ok_or_else(|| {
             unsupported(format!(
                 "planned redefined Ethernet Segment {esi} is not committed"
