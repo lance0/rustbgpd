@@ -1544,3 +1544,97 @@ fn managed_netdevs_diff_marks_restart_required() {
     let text = format_config_diff(&diff);
     assert!(text.contains("[managed_netdevs] changed"));
 }
+
+#[test]
+fn evpn_ip_vrf_rejects_fib_table_id_collision() {
+    // An unmanaged [[evpn_ip_vrfs]] table_id equal to a [[fib_tables]]
+    // table_id: both install into the same kernel table with RTPROT_BGP
+    // and metric 0, so their route keys collide and each side fails
+    // closed on the other's rows. Rejected at load, before either side
+    // can install anything.
+    let toml = format!(
+        r#"{}
+[[fib_tables]]
+name = "edge"
+table_id = 100
+metric = 200
+
+[[evpn_ip_vrfs]]
+name = "tenant-blue"
+vni = 5000
+rd = "10.0.0.1:5000"
+route_targets = ["65000:5000"]
+local_vtep_ip = "10.0.0.1"
+router_mac = "02:00:00:00:00:01"
+vrf_device = "vrf-blue"
+l3vxlan_device = "l3vxlan5000"
+table_id = 100
+"#,
+        valid_toml()
+    );
+    match parse(&toml) {
+        Err(ConfigError::InvalidManagedNetdev { reason }) => {
+            assert!(
+                reason.contains("collides with a [[fib_tables]] table_id")
+                    && reason.contains("tenant-blue")
+                    && reason.contains("100"),
+                "unexpected collision reason: {reason}"
+            );
+        }
+        other => panic!("expected fib table_id collision rejection, got {other:?}"),
+    }
+
+    // A distinct IP-VRF table_id loads (replace the evpn_ip_vrfs row only).
+    let toml = toml.replace(
+        "vrf_device = \"vrf-blue\"\nl3vxlan_device = \"l3vxlan5000\"\ntable_id = 100",
+        "vrf_device = \"vrf-blue\"\nl3vxlan_device = \"l3vxlan5000\"\ntable_id = 5000",
+    );
+    let config =
+        parse(&toml).unwrap_or_else(|error| panic!("a distinct table_id must load: {error}"));
+    assert_eq!(config.evpn_ip_vrfs[0].table_id, 5000);
+    assert_eq!(config.fib_tables[0].table_id, 100);
+}
+
+#[test]
+fn evpn_ip_vrf_managed_binding_keeps_fib_collision_behavior() {
+    // A managed VRF whose table_id collides with a [[fib_tables]] table
+    // still fails on the managed-VRF check, and the IP-VRF bound to that
+    // VRF keeps today's behavior (rejected through the same shared
+    // table-space, with the managed-VRF diagnostic).
+    let toml = format!(
+        r#"{}
+[[fib_tables]]
+name = "edge"
+table_id = 100
+metric = 200
+
+[[evpn_ip_vrfs]]
+name = "tenant-blue"
+vni = 5000
+rd = "10.0.0.1:5000"
+route_targets = ["65000:5000"]
+local_vtep_ip = "10.0.0.1"
+router_mac = "02:00:00:00:00:01"
+vrf_device = "vrf-blue"
+l3vxlan_device = "l3vxlan5000"
+table_id = 100
+
+[managed_netdevs]
+owner_token = "leaf-1"
+
+[[managed_netdevs.vrfs]]
+name = "vrf-blue"
+table_id = 100
+"#,
+        valid_toml()
+    );
+    match parse(&toml) {
+        Err(ConfigError::InvalidManagedNetdev { reason }) => {
+            assert!(
+                reason.contains("managed VRF \"vrf-blue\": table_id 100 collides"),
+                "unexpected managed-VRF collision reason: {reason}"
+            );
+        }
+        other => panic!("expected managed-VRF collision rejection, got {other:?}"),
+    }
+}

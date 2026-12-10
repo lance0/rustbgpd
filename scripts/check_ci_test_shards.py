@@ -57,6 +57,7 @@ SHARDS = {
                 "mcp_smoke",
                 "mrt_real_differential",
                 "outbound_prefix_limits",
+                "peer_group_family_round_trip",
                 "peer_scoped_views_unknown_peer",
                 "policy_check_diagnostics",
                 "quickstart_dynamic_neighbor",

@@ -3450,6 +3450,53 @@ mod tests {
     }
 
     #[test]
+    fn proto_statement_rejects_out_of_range_match_evpn_route_type() {
+        // 0 alone, 0 alongside a prefix, and 7 are all rejected with
+        // INVALID_ARGUMENT naming the field and the value. 0 must not
+        // be treated as unset: the field has presence, and a dead term
+        // would silently change what a policy matches.
+        for (route_type, prefix) in [
+            (Some(0), None),
+            (Some(0), Some("10.0.0.0/8")),
+            (Some(7), None),
+        ] {
+            let proto = proto::PolicyStatement {
+                action: "permit".into(),
+                prefix: prefix.map(str::to_string),
+                match_evpn_route_type: route_type,
+                ..Default::default()
+            };
+            let error = proto_statement_to_input(proto)
+                .expect_err("an out-of-range match_evpn_route_type must be rejected");
+            assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+            let message = error.message();
+            assert!(message.contains("match_evpn_route_type"), "{message}");
+            assert!(
+                message.contains(&route_type.unwrap().to_string()),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn proto_statement_accepts_match_evpn_route_type_bounds() {
+        for route_type in [1u32, 6u32] {
+            let proto = proto::PolicyStatement {
+                action: "permit".into(),
+                match_evpn_route_type: Some(route_type),
+                ..Default::default()
+            };
+            let input = proto_statement_to_input(proto).unwrap_or_else(|error| {
+                panic!("route type {route_type} must be accepted: {error}")
+            });
+            assert_eq!(
+                input.match_evpn_route_type,
+                Some(u8::try_from(route_type).unwrap())
+            );
+        }
+    }
+
+    #[test]
     fn resolved_match_maps_statement_trace_to_proto_steps() {
         use rustbgpd_policy::{PolicyAction, StatementAttribution};
         use rustbgpd_transport::{CachedDecision, CachedOutcome, CachedPolicyContext};

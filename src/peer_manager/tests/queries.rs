@@ -855,6 +855,115 @@ log_format = "json"
 }
 
 #[tokio::test]
+async fn staged_fib_table_colliding_with_evpn_ip_vrf_is_rejected() {
+    // Runtime SetFibTable stages its candidate through
+    // `validate_structure`, so a table whose table_id equals an
+    // `[[evpn_ip_vrfs]]` table_id must be rejected on the same rule as
+    // config load: both would install routes into the same kernel
+    // table under conflicting ownership.
+    let mut config = load_test_config(
+        r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+[global.telemetry]
+prometheus_addr = "127.0.0.1:9179"
+log_format = "json"
+
+[[evpn_ip_vrfs]]
+name = "tenant-blue"
+vni = 5000
+rd = "10.0.0.1:5000"
+route_targets = ["65000:5000"]
+local_vtep_ip = "10.0.0.1"
+router_mac = "02:00:00:00:00:01"
+vrf_device = "vrf-blue"
+l3vxlan_device = "l3vxlan5000"
+table_id = 5000
+"#,
+    );
+    config.fib_tables = vec![crate::test_support::basic_fib_table("edge", 1000)];
+    let (tx, rx) = mpsc::channel(8);
+    let (_internal_tx, internal_rx) = mpsc::channel(1);
+    let (rib_tx, _rib_rx) = mpsc::channel(1);
+    let manager = PeerManager::new_with_config(
+        rx,
+        internal_rx,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx,
+        None,
+        None,
+        config,
+    );
+    let actor = tokio::spawn(manager.run());
+
+    // A staged table claiming the IP-VRF's table_id fails staging.
+    let table = crate::test_support::basic_fib_table("colliding", 5000);
+    let snapshot_table = rustbgpd_api::peer_types::FibTableSnapshot {
+        name: table.name.clone(),
+        table_id: table.table_id,
+        metric: table.metric,
+        families: table.families.clone(),
+        allowed_peer_groups: table.allowed_peer_groups.clone(),
+        allowed_neighbors: table.allowed_neighbors.clone(),
+        max_routes: table.max_routes,
+        maximum_paths: table.maximum_paths,
+        maximum_paths_ebgp: table.maximum_paths_ebgp,
+        maximum_paths_ibgp: table.maximum_paths_ibgp,
+    };
+    let (reply, receiver) = oneshot::channel();
+    tx.send(PeerManagerCommand::StageFibTables {
+        tables: vec![snapshot_table],
+        reply,
+    })
+    .await
+    .unwrap();
+    let error = receiver
+        .await
+        .expect("staging must reply")
+        .expect_err("a table colliding with an evpn_ip_vrfs table_id must be rejected");
+    assert!(
+        error.contains("collides with a [[fib_tables]] table_id"),
+        "unexpected rejection reason: {error}"
+    );
+    assert!(error.contains("tenant-blue"), "unexpected reason: {error}");
+
+    // A distinct table_id stages cleanly.
+    let table = crate::test_support::basic_fib_table("distinct", 1001);
+    let snapshot_table = rustbgpd_api::peer_types::FibTableSnapshot {
+        name: table.name.clone(),
+        table_id: table.table_id,
+        metric: table.metric,
+        families: table.families.clone(),
+        allowed_peer_groups: table.allowed_peer_groups.clone(),
+        allowed_neighbors: table.allowed_neighbors.clone(),
+        max_routes: table.max_routes,
+        maximum_paths: table.maximum_paths,
+        maximum_paths_ebgp: table.maximum_paths_ebgp,
+        maximum_paths_ibgp: table.maximum_paths_ibgp,
+    };
+    let (reply, receiver) = oneshot::channel();
+    tx.send(PeerManagerCommand::StageFibTables {
+        tables: vec![snapshot_table],
+        reply,
+    })
+    .await
+    .unwrap();
+    receiver
+        .await
+        .expect("staging must reply")
+        .expect("a distinct table_id must stage");
+
+    tx.send(PeerManagerCommand::Shutdown).await.unwrap();
+    actor.await.unwrap();
+}
+
+#[tokio::test]
 async fn validation_policy_posture_uses_installed_static_and_dynamic_truth() {
     use rustbgpd_api::peer_types::ValidationPolicyDisposition;
 

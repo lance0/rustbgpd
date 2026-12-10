@@ -2693,8 +2693,24 @@ fn validate_managed_ip_vrf_bindings(config: &Config) -> Result<(), ConfigError> 
         .iter()
         .map(|l3vxlan| (l3vxlan.name.as_str(), l3vxlan))
         .collect();
+    // An `[[evpn_ip_vrfs]]` row installs its Type-5 routes with
+    // `RTPROT_BGP` and metric 0, the same key a `[[fib_tables]]` table
+    // uses: whichever side installs first keeps the row and the other
+    // withholds, and a dump-to-apply race can overwrite. A row bound to
+    // a managed VRF shares that VRF's table_id and is rejected by the
+    // managed-VRF collision check in `validate_managed_netdevs` first.
+    let fib_table_ids: HashSet<u32> = config.fib_tables.iter().map(|t| t.table_id).collect();
 
     for ip_vrf in &config.evpn_ip_vrfs {
+        if fib_table_ids.contains(&ip_vrf.table_id) {
+            return Err(ConfigError::InvalidManagedNetdev {
+                reason: format!(
+                    "evpn_ip_vrfs[{}]: table_id {} collides with a [[fib_tables]] table_id",
+                    ip_vrf.name, ip_vrf.table_id
+                ),
+            });
+        }
+
         if let Some(vrf) = managed_vrfs.get(ip_vrf.vrf_device.as_str())
             && vrf.table_id != ip_vrf.table_id
         {

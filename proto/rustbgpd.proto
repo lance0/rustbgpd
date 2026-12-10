@@ -1539,6 +1539,8 @@ message PeerGroupDefinition {
   // one-hop policy (inbound TTL/Hop-Limit exactly 255).
   optional uint32 ttl_security_hops = 30;
   // Uses the same canonical family labels as NeighborConfig.families.
+  // An empty list leaves the group default unset. Members without their own
+  // list default to IPv4 unicast, plus IPv6 unicast for IPv6 peer addresses.
   repeated string families = 5;
   optional bool graceful_restart = 6;
   optional uint32 gr_restart_time = 7;
@@ -1616,7 +1618,9 @@ message PolicyStatement {
   optional string match_next_hop = 22;
   optional string match_aspa_validation = 23;
   // Supported EVPN route type match (1-6). u32 wire-shape because
-  // proto3 lacks u8; only the low byte is consumed. 0 / unset = no match.
+  // proto3 lacks u8; only the low byte is consumed. Unset = no
+  // route-type condition; an explicit value outside 1-6 (including 0)
+  // is rejected as invalid input.
   optional uint32 match_evpn_route_type = 24;
 }
 

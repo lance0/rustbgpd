@@ -1919,7 +1919,7 @@ fn attach_held_bfd_actor(manager: PeerManager, peer: IpAddr, gate: Gate) -> Peer
                     state: rustbgpd_bfd::SessionState::Down,
                     diagnostic: rustbgpd_bfd::Diagnostic::ControlDetectionTimeExpired,
                     remote_admin_down: false,
-                    resync: true,
+                    previous: None,
                 })
                 .collect();
             let _ = command.reply.send(acks);

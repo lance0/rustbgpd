@@ -1953,10 +1953,11 @@ use while the peer has it administratively down. Our local BFD session state
 stays `Down` in this case — the remote-AdminDown cause is tracked separately — so
 `GetBfdSessions` still shows `Down` and reports
 `remote_administrative_down = true`; the BGP coupling uses that cause to permit
-BGP.) Genuine failures — a detection timeout or a remote-signaled
-`Down` — still tear BGP down (non-strict) or keep it withheld (strict). A *local*
-operator disable/delete of the neighbor stops BGP through the normal lifecycle,
-not this path.
+BGP.) In non-strict mode, a detection timeout or remote-signaled `Down` tears
+BGP down only after BFD reached `Up`; a handshake timeout does not. Strict
+mode keeps BGP withheld. If the remote clears `AdminDown` while BFD remains
+`Down`, its administrative permit ends in both modes. A local operator disable
+or delete stops BGP through the normal neighbor lifecycle.
 
 A control packet selects its session by Your Discriminator (RFC 5880 §6.8.6),
 whatever its source address. Local discriminators are random, unique and
@@ -4463,7 +4464,7 @@ same entry are ANDed.
 | `match_as_path`          | string   | no*      | AS_PATH regex (Cisco/Quagga style, `_` = boundary)    |
 | `match_neighbor_set`     | string   | no*      | Named neighbor set matched against the evaluation peer |
 | `match_route_type`       | string   | no*      | Route source type: `"local"`, `"internal"`, `"external"` |
-| `match_evpn_route_type`  | u8       | no*      | EVPN route type (RFC 7432 §7 / RFC 9136 / RFC 9251): 1 EAD, 2 MAC/IP, 3 IMET, 4 Ethernet Segment, 5 IP Prefix, 6 SMET. Non-EVPN routes never match a set value |
+| `match_evpn_route_type`  | u8       | no*      | EVPN route type (RFC 7432 §7 / RFC 9136 / RFC 9251): 1 EAD, 2 MAC/IP, 3 IMET, 4 Ethernet Segment, 5 IP Prefix, 6 SMET (values outside 1-6, including 0, are rejected). Non-EVPN routes never match a set value |
 | `match_as_path_length_ge`| u32      | no*      | Minimum AS_PATH length to match (inclusive)           |
 | `match_as_path_length_le`| u32      | no*      | Maximum AS_PATH length to match (inclusive)           |
 | `match_local_pref_ge`    | u32      | no*      | Minimum `LOCAL_PREF` to match (inclusive)             |
@@ -6265,7 +6266,9 @@ the transition once per state change rather than every pass.
 - `local_vtep_ip` is a valid unicast IP (rejects unspecified / multicast / loopback).
 - `router_mac` is a unicast non-zero MAC.
 - `vrf_device` and `l3vxlan_device` are non-blank.
-- `table_id` is `> 0`.
+- `table_id` is `> 0` and does not collide with any `[[fib_tables]]`
+  `table_id`: both would install routes into the same kernel table
+  under conflicting ownership.
 - `overlay_index_mode` is `"interface_less"` (default), `"gateway_ip"`, or
   `"esi"`. `"gateway_ip"` is rejected at load unless at least one
   `[[evpn_instances]]` links to this IP-VRF via `ip_vrf` — the GW-IP

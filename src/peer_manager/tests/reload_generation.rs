@@ -8470,7 +8470,7 @@ async fn commit_keeps_the_crash_replacement_held_until_bfd_up() {
                 .map(|params| {
                     let mut ack = down(params.peer);
                     ack.revision = params.revision;
-                    ack.resync = true;
+                    ack.previous = None;
                     ack
                 })
                 .collect();
