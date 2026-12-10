@@ -203,12 +203,14 @@ mod tests {
     fn both_sides_derive_the_same_secret_from_shares_of_the_specified_lengths() {
         let client = X25519MLKEM768.start().unwrap();
         assert_eq!(client.group(), NamedGroup::X25519MLKEM768);
-        assert_eq!(client.pub_key().len(), 1184 + 32);
+        assert_eq!(client.pub_key().len(), ENCAPSULATION_KEY_LEN + X25519_LEN);
         let server = X25519MLKEM768.start_and_complete(client.pub_key()).unwrap();
         assert_eq!(server.group, NamedGroup::X25519MLKEM768);
-        assert_eq!(server.pub_key.len(), 1088 + 32);
+        assert_eq!(server.pub_key.len(), CIPHERTEXT_LEN + X25519_LEN);
         let secret = client.complete(&server.pub_key).unwrap();
-        assert_eq!(secret.secret_bytes().len(), 32 + 32);
+        // ml-kem768's shared secret and the X25519 secret are both 32
+        // bytes; the hybrid concatenates them.
+        assert_eq!(secret.secret_bytes().len(), 2 * X25519_LEN);
         assert_eq!(secret.secret_bytes(), server.secret.secret_bytes());
     }
 
@@ -226,7 +228,7 @@ mod tests {
         server_share.extend_from_slice(&classical.pub_key);
         let secret = client.complete(&server_share).unwrap();
         assert_eq!(
-            &secret.secret_bytes()[32..],
+            &secret.secret_bytes()[X25519_LEN..],
             classical.secret.secret_bytes()
         );
 

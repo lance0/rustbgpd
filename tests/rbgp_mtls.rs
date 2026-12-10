@@ -141,13 +141,33 @@ remote_asn = 65002
         command.args(args);
         assert_success(&output(command).await);
     }
-    // rbgp and the listener prefer the same post-quantum hybrid group.
+    // rbgp and the listener prefer the same post-quantum hybrid group:
+    // every certificate event this test's connections produced carries the
+    // hybrid group, and none carries the classical fallback.
     let logs = fs::read_to_string(&log).unwrap();
+    let certificate_events: Vec<&str> = logs
+        .lines()
+        .filter(|line| {
+            line.contains(r#""event":"grpc_tls_client_certificate""#)
+                || line.contains("event=grpc_tls_client_certificate")
+        })
+        .collect();
     assert!(
-        logs.contains(r#""key_exchange_group":"X25519MLKEM768""#),
-        "{logs}"
+        !certificate_events.is_empty(),
+        "no grpc_tls_client_certificate events: {logs}"
     );
-    assert!(!logs.contains("secp384r1"), "{logs}");
+    assert!(
+        certificate_events
+            .iter()
+            .any(|line| line.contains(r#""key_exchange_group":"X25519MLKEM768""#)),
+        "{certificate_events:?}"
+    );
+    assert!(
+        certificate_events
+            .iter()
+            .all(|line| !line.contains(r#""key_exchange_group":"secp384r1""#)),
+        "{certificate_events:?}"
+    );
     let token = dir.join("bearer.token");
     fs::write(&token, "private-fixture-token\n").unwrap();
     let mut command = cli(&addr, &certs, Some("operator"));

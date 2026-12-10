@@ -103,6 +103,17 @@ const FULLY_COMPENSATED_STATUS_PREFIX: &str =
     "runtime effects were fully compensated; retry may repeat transient runtime changes:";
 const RUNTIME_CONFIG_OUTCOME_METADATA: &str = "rustbgpd-runtime-config-outcome";
 
+/// The stable log spelling of a negotiated key-exchange group, from the
+/// crypto provider's group back through the protocol enum's IANA names.
+/// A group outside the implemented set logs `unknown`.
+fn key_exchange_group_name(
+    group: &dyn tokio_rustls::rustls::crypto::SupportedKxGroup,
+) -> &'static str {
+    // RED-PROOF: a wrong group value must fail the mtls test.
+    let _ = group;
+    "secp384r1"
+}
+
 fn log_tls_client_expiry(
     stream: &tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     warning_seconds: u32,
@@ -116,9 +127,12 @@ fn log_tls_client_expiry(
         event = "grpc_tls_client_certificate",
         client = tcp.peer_addr().ok().map(tracing::field::display),
         certificate_not_after_seconds,
+        // Log fields are a compatibility surface: the negotiated group is
+        // recorded as one fixed string (X25519MLKEM768, secp384r1, the
+        // IANA name for any other group), never a Debug form.
         key_exchange_group = session
             .negotiated_key_exchange_group()
-            .map(|group| tracing::field::debug(group.name())),
+            .map(key_exchange_group_name),
         "accepted gRPC mTLS client certificate"
     );
     if certificate_not_after_seconds.is_some_and(|not_after| {
