@@ -3640,12 +3640,13 @@ running; `gr_awaiting_eor`: re-established, waiting for End-of-RIB before
 until the RIB's next deadline for that family (GR expiry sweeps the routes or
 promotes them to LLGR; LLGR expiry sweeps them), and the stale-route count.
 If BFD holds the neighbor down while BGP is Idle, Connect or Active — a BFD
-failure, an unacknowledged BFD reload, a link-local BFD scope move, or a peer
-newly made strict while BFD is not Up; every path that delivers a strict
-peer's BFD Down — rustbgpd withdraws the previous session's retained routes
-without waiting for either stale timer to expire. The withdrawal is
-owner-checked: if a newer session has taken over the retention by the time
-it is applied, the end is discarded and the newer session's rows stay.
+failure on any coupled peer, or the strict-only configuration paths: an
+unacknowledged BFD reload, a link-local BFD scope move, or a peer newly made
+strict while BFD is not Up — rustbgpd withdraws the previous session's
+retained routes without waiting for either stale timer to expire. The
+withdrawal is owner-checked: if a newer session has taken over the retention
+by the time it is applied, the end is discarded and the newer session's rows
+stay.
 The count comes from counters the RIB maintains per family, so the neighbor
 list (`rbgp neighbor`, `--json` included) and `rbgp doctor` report it too
 without scanning any peer's received routes during a mass restart event. The
