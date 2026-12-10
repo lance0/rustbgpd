@@ -390,7 +390,7 @@ pub fn compute_diff(
                 // the delete — the foreign row must survive our
                 // withdrawal / NotReady drain.
                 match snapshot.find_fdb_in_vlan(vni, mac, owned.vlan) {
-                    Some(kernel) if kernel.is_extern_learned() => {
+                    Some(kernel) if kernel.is_owned_remote() => {
                         deletes.push(DataplaneOp::RemoveRemoteFdb {
                             vni,
                             mac,
@@ -528,17 +528,13 @@ fn peer_sync_pass(
     }
     // Local dynamic learns take precedence over peer sync, but must stay out
     // of the ordinary remote index so remote MAC mobility can still converge.
-    let foreign = ForeignFdbEntries::new(
-        snapshot.iter_fdb().chain(
-            snapshot
-                .local_fdb
-                .iter()
-                .map(|(&(vni, _, mac), (_, row))| ((vni, mac), row)),
-        ),
-    );
+    let mut foreign = ForeignFdbEntries::new(snapshot.iter_fdb());
     let mut memberships = BTreeMap::new();
     let mut local_rows = BTreeMap::<_, Vec<_>>::new();
     for (&(vni, vlan, mac), (port, row)) in &snapshot.local_fdb {
+        if !row.is_extern_learned() {
+            foreign.insert(vni, vlan, mac);
+        }
         local_rows
             .entry((vni, mac))
             .or_default()
@@ -1137,7 +1133,7 @@ fn handle_existing_kernel_entry(
     conversions: &mut Vec<DataplaneOp>,
     foreign_blocked: &mut BTreeSet<(EvpnInstanceId, MacAddress)>,
 ) {
-    if kernel_entry.is_extern_learned() {
+    if kernel_entry.is_owned_remote() {
         // Case 4: nhid-shaped marker row, dst-shaped desire. The
         // owned-vs-crash-leftover distinction doesn't matter here —
         // an in-place REPLACE is rejected either way; the conversion
@@ -1578,9 +1574,8 @@ mod tests {
     // An owned row whose kernel destination drifted while the route did
     // not move is rewritten. On Linux this needs the dump to decode the
     // bridge-family `NDA_DST`; before that fix every real row arrived with
-    // `dst: None` and an owned-dst fallback hid the drift. A marked row
-    // with no `dst` (VXLAN self row deleted, bridge master row left) is
-    // repaired too.
+    // `dst: None` and an owned-dst fallback hid the drift. Without either a
+    // destination or a stamp, the surviving master is not ours to repair.
     #[test]
     fn update_when_owned_kernel_dst_drifted_from_unchanged_desire() {
         let desired = desired_one(vni(100), mac(1), entry("10.0.0.2", None));
@@ -1599,6 +1594,14 @@ mod tests {
                 &GroupOwnedMap::new(),
                 &EvpnInstanceTable::new(),
             );
+            if kernel_dst.is_none() {
+                assert!(
+                    plan.ops.is_empty(),
+                    "unstamped master-only row must survive"
+                );
+                assert!(plan.foreign_blocked_keys.contains(&(vni(100), mac(1))));
+                continue;
+            }
             assert_eq!(
                 plan.ops,
                 vec![DataplaneOp::UpdateRemoteFdb {
@@ -1634,12 +1637,13 @@ mod tests {
     }
 
     #[test]
-    fn update_when_owned_svd_echo_omits_dst_but_desired_dst_changes() {
+    fn update_when_stamped_master_leg_remains_and_desired_dst_changes() {
         let desired = desired_one(vni(100), mac(1), entry("10.0.0.3", None));
         let mut snapshot = KernelSnapshot::new();
         let mut e = ours("10.0.0.2");
         e.mac = mac(1);
         e.dst = None;
+        e.protocol = Some(186);
         e.vlan = Some(10);
         snapshot.insert_fdb(vni(100), e);
         let mut applied = OwnedSet::new();

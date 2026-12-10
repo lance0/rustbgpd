@@ -1117,7 +1117,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 if kernel_entry.vlan != instance_vlan {
                     continue;
                 }
-                if kernel_entry.is_extern_learned()
+                if kernel_entry.is_owned_remote()
                     && kernel_entry.nh_id.is_none()
                     && !self.state.owned.contains(vni, mac)
                 {
@@ -3812,7 +3812,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 let (&(vni, mac), owned) = *entry;
                 snapshot
                     .find_fdb_in_vlan(vni, mac, owned.vlan)
-                    .is_some_and(|k| !k.is_extern_learned())
+                    .is_some_and(|k| !k.is_owned_remote())
             })
             .map(|(&(vni, mac), owned)| (vni, mac, owned.vlan, owned.kind.clone()))
             .collect();
@@ -3898,7 +3898,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 continue;
             }
             match snapshot.find_fdb_in_vlan(vni, mac, vlan) {
-                Some(k) if k.is_extern_learned() && k.nh_id.is_none() => {}
+                Some(k) if k.is_owned_remote() && k.nh_id.is_none() => {}
                 _ => {
                     // Row vanished, was replaced by a foreign row, or
                     // became NHG-tagged since adoption — no longer
@@ -5073,7 +5073,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             for (vni, mac, vlan, kind) in owned_drain {
                 if drain_snapshot.as_ref().is_some_and(|snap| {
                     snap.find_fdb_in_vlan(vni, mac, vlan)
-                        .is_some_and(|k| !k.is_extern_learned())
+                        .is_some_and(|k| !k.is_owned_remote())
                 }) {
                     // A foreign writer replaced our row since the
                     // last pass — spare it and relinquish. For FdbNhg

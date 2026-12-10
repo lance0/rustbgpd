@@ -287,8 +287,20 @@ async fn svd_topology_is_ready_and_programs_vni_scoped_fdb_rows_inner() {
     prove_svd_startup_cleanup(dp, table, test_mac).await;
 }
 
-// Restart over a desired VNI 200 MAC, two marked VNI 100 leftovers, and
-// an unmarked master row. Check the kernel itself, not just the parsed dump.
+fn raw_fdb_rows() -> String {
+    let rows = run("bridge", &["-d", "fdb", "show", "dev", "vxlan0"]).stdout;
+    String::from_utf8(rows).unwrap()
+}
+
+fn rows_for<'a>(rows: &'a str, mac: &MacAddress) -> Vec<&'a str> {
+    let prefix = mac.to_string();
+    rows.lines()
+        .filter(|line| line.starts_with(&prefix))
+        .collect()
+}
+
+// Exercise startup cleanup on real bridge rows. AF_BRIDGE does not echo
+// the protocol stamp on mainline kernels; the stamped case is an actor test.
 async fn prove_svd_startup_cleanup(
     mut dp: LinuxDataplane,
     table: EvpnInstanceTable,
@@ -296,12 +308,14 @@ async fn prove_svd_startup_cleanup(
 ) {
     let master_only = mac(0x45);
     let foreign = mac(0x47);
+    let mixed = mac(0x46);
+
     for (addr, marked) in [(master_only, true), (foreign, false)] {
-        let mac = addr.to_string();
+        let key = addr.to_string();
         let mut args = vec![
             "fdb",
             "add",
-            &mac,
+            &key,
             "dev",
             "vxlan0",
             "master",
@@ -314,6 +328,40 @@ async fn prove_svd_startup_cleanup(
         }
         run("bridge", &args);
     }
+    // The dynamic master is created first and must exist on its own before
+    // our marked self leg joins it under the same MAC and VLAN.
+    let mixed_key = mixed.to_string();
+    run(
+        "bridge",
+        &[
+            "fdb", "replace", &mixed_key, "dev", "vxlan0", "master", "vlan", "10", "dynamic",
+        ],
+    );
+    let mixed_master_only = raw_fdb_rows();
+    assert!(
+        rows_for(&mixed_master_only, &mixed).iter().any(|line| {
+            line.contains("vlan 10") && line.contains("master") && !line.contains("extern_learn")
+        }),
+        "foreign dynamic master did not exist before our marked self leg:\n{mixed_master_only}"
+    );
+    run(
+        "bridge",
+        &[
+            "fdb",
+            "replace",
+            &mixed_key,
+            "dev",
+            "vxlan0",
+            "self",
+            "dst",
+            "127.0.0.99",
+            "src_vni",
+            "100",
+            "vlan",
+            "10",
+            "extern_learn",
+        ],
+    );
     dp.apply(&DataplaneOp::AddRemoteFdb {
         vni: vni(100),
         mac: wanted,
@@ -322,11 +370,31 @@ async fn prove_svd_startup_cleanup(
     })
     .await
     .unwrap();
+
+    let before = raw_fdb_rows();
+    assert!(
+        rows_for(&before, &master_only)
+            .iter()
+            .any(|line| line.contains("vlan 10") && line.contains("extern_learn")),
+        "fixture missing marked master-only row:\n{before}"
+    );
+    assert!(
+        rows_for(&before, &foreign)
+            .iter()
+            .any(|line| line.contains("vlan 10") && line.contains("master")),
+        "fixture missing foreign master row:\n{before}"
+    );
+    assert!(
+        rows_for(&before, &mixed)
+            .iter()
+            .any(|line| line.contains("src_vni 100") && line.contains("127.0.0.99")),
+        "fixture missing our marked self leg:\n{before}"
+    );
     let dump = dp.dump_snapshot().await.unwrap();
     let row = dump
         .find_fdb_in_vlan(vni(100), master_only, Some(10))
-        .expect("missing SVD master-only leftover");
-    assert!(row.flags.master && row.is_extern_learned() && row.dst.is_none());
+        .expect("master leg must still be attributed");
+    assert!(row.flags.master && row.dst.is_none());
     let mut macs = RemoteMacTable::builder();
     macs.insert(
         vni(200),
@@ -372,39 +440,40 @@ async fn prove_svd_startup_cleanup(
         if generation == 2 {
             assert!(
                 report.applied.is_empty(),
-                "steady SVD MAC was rewritten: {:?}",
+                "steady MAC rewritten: {:?}",
                 report.applied
             );
         }
     }
-    let rows = run("bridge", &["-d", "fdb", "show", "dev", "vxlan0"]).stdout;
-    let rows = String::from_utf8(rows).unwrap();
-    assert!(
-        !rows.contains(&master_only.to_string()),
-        "startup left a marked master-only row:\n{rows}"
-    );
-    assert!(
-        rows.contains(&foreign.to_string()),
-        "startup removed a foreign master row:\n{rows}"
-    );
-    let wanted = wanted.to_string();
-    let own: Vec<_> = rows
-        .lines()
-        .filter(|line| line.starts_with(&wanted))
-        .collect();
-    assert_eq!(
-        own.len(),
-        2,
-        "one master and one self leg should survive:\n{rows}"
-    );
-    assert!(
-        own.iter()
-            .any(|line| line.contains("vlan 20") && line.contains("master"))
-    );
-    assert!(
-        own.iter()
-            .any(|line| line.contains("src_vni 200") && line.contains("127.0.0.21"))
-    );
+    // Read the kernel before graceful shutdown, whose drain removes every
+    // row this process owns.
+    let rows = raw_fdb_rows();
     stop.cancel();
     actor.await.unwrap();
+
+    let via = |mac, fragments: &[&str]| {
+        rows_for(&rows, &mac)
+            .iter()
+            .any(|line| fragments.iter().all(|s| line.contains(s)))
+    };
+    let preserved = (
+        via(master_only, &["vlan 10", "master", "extern_learn"]),
+        rows_for(&rows, &mixed).iter().any(|line| {
+            line.contains("vlan 10") && line.contains("master") && !line.contains("extern_learn")
+        }),
+        via(mixed, &["src_vni 100", "127.0.0.99", "extern_learn"]),
+    );
+    assert_eq!(
+        preserved,
+        (true, true, true),
+        "unstamped master, foreign dynamic master, marked self:\n{rows}"
+    );
+    assert!(via(foreign, &["vlan 10", "master"]), "{rows}");
+    assert!(via(wanted, &["vlan 20", "master"]), "{rows}");
+    assert!(via(wanted, &["src_vni 200", "127.0.0.21"]), "{rows}");
+    assert_eq!(
+        rows_for(&rows, &wanted).len(),
+        2,
+        "VNI 100 two-leg leftover survived:\n{rows}"
+    );
 }

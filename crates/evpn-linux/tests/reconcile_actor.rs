@@ -2893,6 +2893,40 @@ fn extern_learn_row(m: MacAddress, dst: &str) -> KernelFdbEntry {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn master_only_remote_reap_requires_our_stamp_at_adoption_and_delete() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+    let row = |id, stamp| KernelFdbEntry {
+        dst: None,
+        protocol: stamp,
+        ..extern_learn_row(mac(id), "10.0.0.2")
+    };
+    for (id, stamp) in [(1, None), (2, Some(11)), (3, Some(186)), (4, Some(186))] {
+        h.handle.pre_load_fdb(vni(100), row(id, stamp));
+    }
+    h.intent_tx
+        .send(intent(1, instances.clone(), RemoteMacTable::new()))
+        .unwrap();
+    let adopted = wait_for_generation(&mut h, 1).await;
+    assert_eq!(adopted.fdb_nhg_drift_counters.single_dst_adopted, 2);
+    // The row under the fourth claim changed before the deferral expired.
+    h.handle.pre_load_fdb(vni(100), row(4, None));
+    tokio::time::advance(Duration::from_secs(501)).await;
+    h.intent_tx
+        .send(intent(2, instances, RemoteMacTable::new()))
+        .unwrap();
+    wait_for_generation(&mut h, 2).await;
+    for id in [1, 2, 3, 4] {
+        assert_eq!(
+            h.handle.kernel_has_fdb(vni(100), mac(id)),
+            id != 3,
+            "master-only row {id}"
+        );
+    }
+    h.shutdown().await;
+}
+
 // 1. A crash leftover whose MAC is still desired is re-claimed: the
 //    diff emits the claim REPLACE (even though the kernel dst already
 //    matches) and the row lands in the applied report + OwnedSet —

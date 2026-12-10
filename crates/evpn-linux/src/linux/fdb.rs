@@ -185,24 +185,19 @@ pub(crate) async fn guard_foreign_fdb(
 
 /// Fold `incoming` into `existing` for the same `(VNI, MAC)` key.
 ///
-/// `dst` is preserved if either row has one (the VXLAN-self row
-/// carries it, the bridge-master row doesn't); flag bools OR
-/// together so an entry that has both `extern_learn` (set by
-/// rustbgpd) and `master` (set by the bridge-FDB plumbing) reads
-/// owned normally. An unmarked static master or unmarked self+dst row
-/// overrides it to foreign.
+/// `dst`, `nh_id`, `protocol`, and the shape flags are unioned across
+/// the rows: the VXLAN-self row carries `dst`, the bridge-master row
+/// doesn't, and either may carry a stamp. Ownership evidence is not
+/// unioned but intersected per physical leg, because the kernel keeps
+/// the marker on the row, not the MAC: one unmarked leg (dynamic
+/// learn, operator static, or a marker cleared by
+/// `bridge fdb replace ... self dst R`) or one foreign
+/// `NDA_PROTOCOL` stamp keeps the combined row foreign.
 fn merge_fdb_rows(existing: &mut KernelFdbEntry, incoming: &KernelFdbEntry) {
-    // Either leg written without the marker is foreign. The kernel keeps
-    // the marker per row: `bridge fdb replace MAC dev vxlanX self dst R`
-    // clears it on the VXLAN self row while our bridge master row keeps
-    // it, so OR-ing the flags alone would hand the operator's row back
-    // to the repair path.
-    let foreign_leg = |row: &KernelFdbEntry| {
-        !row.flags.extern_learn
-            && ((row.flags.master && (row.flags.permanent || row.flags.noarp))
-                || (row.flags.self_flag && row.dst.is_some()))
-    };
-    let has_foreign_leg = foreign_leg(existing) || foreign_leg(incoming);
+    // Read both legs' evidence before merging either one's fields, then
+    // intersect it. Conjoining `existing` also means a leg that already
+    // lost the marker cannot regain it from a later row.
+    existing.flags.extern_learn = existing.is_extern_learned() && incoming.is_extern_learned();
     if existing.dst.is_none() && incoming.dst.is_some() {
         existing.dst = incoming.dst;
     }
@@ -219,14 +214,10 @@ fn merge_fdb_rows(existing: &mut KernelFdbEntry, incoming: &KernelFdbEntry) {
     if existing.protocol.is_none() && incoming.protocol.is_some() {
         existing.protocol = incoming.protocol;
     }
-    existing.flags.extern_learn |= incoming.flags.extern_learn;
     existing.flags.permanent |= incoming.flags.permanent;
     existing.flags.noarp |= incoming.flags.noarp;
     existing.flags.master |= incoming.flags.master;
     existing.flags.self_flag |= incoming.flags.self_flag;
-    if has_foreign_leg {
-        existing.flags.extern_learn = false;
-    }
 }
 
 type FdbSnapshotRow = ((EvpnInstanceId, Option<u16>, MacAddress), KernelFdbEntry);
@@ -314,7 +305,11 @@ fn parse_fdb_entry(msg: &NeighbourMessage, cache: &LinkCache) -> Option<FdbSnaps
             // Linux dumps the bridge-master leg of an SVD remote entry
             // without `NDA_SRC_VNI`: the shared ifindex names no VNI, and
             // only the bridge port's VLAN binding does. A VXLAN-self row
-            // still requires the explicit attribute.
+            // still requires the explicit attribute. The link and FDB
+            // dumps are separate snapshots, so a binding remap in between
+            // can label this leg with the old VNI; apply rechecks the live
+            // binding and rejects a remap it observes, and one after that
+            // check can still race the write.
             None if flags.master && !flags.self_flag => svd_master_vni(cache, port_ifindex, vlan?)?,
             None => return None,
         }
@@ -1168,6 +1163,71 @@ mod tests {
     }
 
     #[test]
+    fn merge_intersects_per_leg_ownership_evidence() {
+        // Each physical leg carries only part of the entry: the self
+        // leg has dst, the master leg none; either may carry the
+        // NDA_PROTOCOL stamp. Shape is unioned, ownership evidence is
+        // intersected, so both arrival orders must agree.
+        fn row(
+            dst: Option<&str>,
+            master: bool,
+            self_flag: bool,
+            extern_learn: bool,
+            permanent: bool,
+            protocol: Option<u8>,
+        ) -> KernelFdbEntry {
+            let mut row = fdb_row(
+                dst,
+                flags(FlagSet {
+                    extern_learn,
+                    master,
+                    self_flag,
+                    permanent,
+                }),
+            );
+            row.protocol = protocol;
+            row
+        }
+
+        let marked_self = row(Some("10.0.0.2"), false, true, true, true, None);
+        let marked_master = row(None, true, false, true, true, None);
+        let bgp_self = row(Some("10.0.0.2"), false, true, true, true, Some(186));
+        let bgp_master = row(None, true, false, true, true, Some(186));
+        let foreign_self = row(Some("10.0.0.2"), false, true, true, true, Some(11));
+        let foreign_master = row(None, true, false, true, true, Some(11));
+        let dynamic_self = row(Some("10.0.0.2"), false, true, false, false, None);
+        let dynamic_master = row(None, true, false, false, false, None);
+
+        let cases = [
+            ("both unstamped", &marked_self, &marked_master, true),
+            ("BGP self", &bgp_self, &marked_master, true),
+            ("BGP master", &marked_self, &bgp_master, true),
+            ("dynamic self", &dynamic_self, &marked_master, false),
+            ("dynamic master", &marked_self, &dynamic_master, false),
+            ("foreign self", &foreign_self, &marked_master, false),
+            ("foreign master", &marked_self, &foreign_master, false),
+            ("BGP then foreign", &bgp_self, &foreign_master, false),
+            ("foreign then BGP", &foreign_self, &bgp_master, false),
+        ];
+        for (name, a, b, expected) in cases {
+            for (first, second) in [(a, b), (b, a)] {
+                let mut acc = first.clone();
+                merge_fdb_rows(&mut acc, second);
+                assert_eq!(acc.is_extern_learned(), expected, "{name}");
+                assert_eq!(acc.dst, Some(ipa("10.0.0.2")), "{name}");
+                // A later marked row cannot restore evidence an
+                // unmarked or foreign leg already cleared.
+                merge_fdb_rows(&mut acc, &marked_self);
+                assert_eq!(
+                    acc.is_extern_learned(),
+                    expected,
+                    "{name} after a later marked row"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn merge_preserves_nh_id_across_self_master_split() {
         // Kernel emits the FDB-NHG row only on the self leg with
         // NDA_NH_ID; the master leg has neither dst nor nh_id. The
@@ -1178,7 +1238,10 @@ mod tests {
             permanent: true,
             ..FlagSet::default()
         };
+        // Both physical legs of an owned entry carry the marker; only
+        // the self leg additionally carries NDA_NH_ID.
         let two = FlagSet {
+            extern_learn: true,
             master: true,
             ..FlagSet::default()
         };

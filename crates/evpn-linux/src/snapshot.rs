@@ -649,6 +649,14 @@ impl KernelFdbEntry {
         self.flags.extern_learn && self.protocol.is_none_or(|p| p == RTPROT_BGP)
     }
 
+    /// A remote FDB row with no VXLAN destination or nexthop ID may be
+    /// another controller's bridge-master leg. Its marker alone is not
+    /// evidence of ownership. Local peer-sync entries have a separate contract.
+    pub(crate) fn is_owned_remote(&self) -> bool {
+        self.is_extern_learned()
+            && (self.dst.is_some() || self.nh_id.is_some() || self.protocol == Some(RTPROT_BGP))
+    }
+
     /// `true` if this entry is dynamic (no static/permanent flags) and
     /// not externally-learned — i.e., the kernel learned it from
     /// data-plane traffic. Diff loop treats these as foreign and
@@ -673,12 +681,16 @@ impl ForeignFdbEntries {
     ) -> Self {
         let mut foreign = Self::default();
         for ((vni, mac), row) in rows {
-            if !row.is_extern_learned() {
-                foreign.exact.insert((vni, row.vlan, mac));
-                foreign.unscoped.insert((vni, mac));
+            if !row.is_owned_remote() {
+                foreign.insert(vni, row.vlan, mac);
             }
         }
         foreign
+    }
+
+    pub(crate) fn insert(&mut self, vni: EvpnInstanceId, vlan: Option<u16>, mac: MacAddress) {
+        self.exact.insert((vni, vlan, mac));
+        self.unscoped.insert((vni, mac));
     }
 
     pub(crate) fn contains(&self, vni: EvpnInstanceId, mac: MacAddress, vlan: Option<u16>) -> bool {
