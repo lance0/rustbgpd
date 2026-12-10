@@ -3236,10 +3236,10 @@ impl PeerSession {
             return Err(());
         }
         if subtype == RouteRefreshSubtype::Normal {
-            // A failback request now occupies a writer slot. Replay markers
-            // also use this sender but do not request inbound routes.
-            self.gr_retained_connection
-                .note_import_refresh_admitted(afi, safi);
+            // A failback request now occupies a writer slot. It settles no
+            // import-change debt: only the close of a window opened after the
+            // install resolves the replay. Replay markers also use this
+            // sender but do not request inbound routes.
             info!(peer = %self.peer_label, ?afi, ?safi, "sent ROUTE-REFRESH request (RIB-manager initiated)");
         }
         self.metrics

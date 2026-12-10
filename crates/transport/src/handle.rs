@@ -806,14 +806,17 @@ pub enum PeerCommand {
         reply: oneshot::Sender<Result<(), PeerCommandError>>,
     },
     /// End GR/LLGR retention an acknowledged forward import change owes: the
-    /// retention that predated the install, or the one the connection created
-    /// when it dropped before its Route Refresh was admitted. The peer
-    /// manager sends this only after the whole policy transaction committed,
-    /// through this session's ordered queue: the session's own earlier RIB
-    /// messages, including a `PeerGracefulRestart` still held in its backlog,
-    /// reach the RIB ahead of the end. Another connection's retention, a new
-    /// Established, a restore or a stop clears the claim and the command does
-    /// nothing.
+    /// retention that predated an install made while the session was not
+    /// Established, or the one an uncommitted Established install left when
+    /// its connection ended before the change committed. A committed
+    /// Established install instead withholds retention at the connection's
+    /// own end while its replay is owed, so it never needs this command.
+    /// The peer manager sends this only after the whole
+    /// policy transaction committed, through this session's ordered queue:
+    /// the session's own earlier RIB messages, including a
+    /// `PeerGracefulRestart` still held in its backlog, reach the RIB ahead
+    /// of the end. Another connection's retention, a new Established, a
+    /// restore or a stop clears the claim and the command does nothing.
     PurgeImportRetention {
         /// Reply channel for success/failure.
         reply: oneshot::Sender<Result<(), PeerCommandError>>,
@@ -1507,28 +1510,68 @@ pub struct WarmCheckpointSessionState {
 }
 
 /// Link provenance of routes retained under GR/LLGR after this actor's TCP
-/// loss, plus any acknowledged import change that still owes such a
-/// retention's end. Keep a clone through actor shutdown, then transfer its
+/// loss, plus any acknowledged import change that still owes a replay or such
+/// a retention's end. Keep a clone through actor shutdown, then transfer its
 /// final value before an untouched replacement progresses. Collision
 /// candidates keep independent state.
 #[doc(hidden)]
 #[derive(Clone, Debug, Default)]
 pub struct RetainedConnectionState(Arc<Mutex<RetainedConnectionValue>>);
 
-/// What an acknowledged forward import change may still owe this actor's
-/// retention. The cell belongs to one session actor, and every Established
+/// One family's progress through the replay a changed import chain owes on
+/// this connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FamilyReplay {
+    family: (Afi, Safi),
+    /// An RFC 7313 window opened for this family after its current chain was
+    /// installed. A window already open when the install lands replayed
+    /// under the previous chain and proves nothing.
+    window_open: bool,
+}
+
+/// What an acknowledged forward import change still owes a replay on this
+/// connection. The cell belongs to one session actor, and every Established
 /// transition and non-retaining end clears it, so a claim can only ever
-/// describe the connection this actor currently owns.
+/// describe the connection this actor currently owns. The manager and the
+/// session both read this one value; there is no second roster to sync.
+#[derive(Debug)]
+struct ReplayClaim {
+    /// Families the last committed install still owes. This obligation
+    /// survives provisional installs: their restore reinstates it and their
+    /// commit replaces it, so intermediate edits cannot lose it.
+    committed: Vec<FamilyReplay>,
+    /// The newest uncommitted install's families. An empty roster can
+    /// replace the committed one at commit, but cannot erase it on restore.
+    provisional: Option<Vec<FamilyReplay>>,
+}
+
+impl ReplayClaim {
+    /// The roster a window boundary applies to: the provisional install's
+    /// while one stands (the peer is replaying under that chain), otherwise
+    /// the committed one.
+    fn live_roster(&mut self) -> &mut Vec<FamilyReplay> {
+        match &mut self.provisional {
+            Some(roster) => roster,
+            None => &mut self.committed,
+        }
+    }
+}
+
+/// What an acknowledged forward import change may still owe this actor's
+/// retention.
 #[derive(Debug, Default)]
 enum ImportClaim {
     /// No acknowledged change still owes anything.
     #[default]
     None,
-    /// A changed install on the Established connection whose Route Refresh
-    /// has not been admitted for these families. Never empty: arms only for
-    /// families the peer can actually be asked to replay, and disarms when
-    /// the last one is admitted.
-    Awaiting(Vec<(Afi, Safi)>),
+    /// A changed install this Established connection acknowledged whose
+    /// replay has not provably completed. A retaining end with a committed
+    /// obligation still owed keeps nothing: the manager has moved on, so the
+    /// peer has not replayed the rows the chain selects. A provisional
+    /// install that has not committed instead keeps the retention and binds
+    /// it for the enclosing operation's commit. A peer without RFC 7313 has
+    /// no completion marker at all, so its debt lasts the connection.
+    Replay(ReplayClaim),
     /// The current retention must end when the enclosing operation commits.
     Bound,
 }
@@ -1554,8 +1597,8 @@ impl RetainedConnectionState {
     /// A retention-less write is always an actor transition (a new
     /// Established epoch, an administrative purge, this actor's own late
     /// end), so it invalidates any claim even when the cell was already
-    /// empty. A claim never becomes bound here; only
-    /// [`Self::finish_connection`] does that.
+    /// empty. Only a changed install while down or a retaining end can bind
+    /// a claim; this generic provenance write cannot.
     pub(crate) fn set(&self, retained: Option<crate::session::RetainedConnection>) {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if retained.is_none() {
@@ -1566,22 +1609,44 @@ impl RetainedConnectionState {
     }
 
     /// Publish what this connection's Established period left retained, as
-    /// the FSM ends it. This is the one write that turns an awaiting change
-    /// into a bound claim, and it can only ever describe this connection:
-    /// every Established transition and non-retaining end has already
-    /// cleared the cell's claim. A non-retaining end clears it instead.
-    pub(crate) fn finish_connection(&self, retained: Option<crate::session::RetainedConnection>) {
+    /// the FSM ends it, and decide atomically whether it may retain at all.
+    /// The decision and the write share one lock, so a commit racing this
+    /// end cannot change which of them owns the outcome.
+    ///
+    /// A still-uncommitted install keeps the retention and binds it: the
+    /// enclosing commit's ordered purge ends it, and a restore disarms it
+    /// instead, preserving the rows accepted under the restored policy.
+    ///
+    /// A committed chain that still owes its replay withholds GR/LLGR: the
+    /// manager has already moved on, so this end is the only purge point.
+    /// The caller sends an owner-checked end instead of retaining input.
+    /// Returns whether retention was kept.
+    pub(crate) fn finish_connection(
+        &self,
+        retained: Option<crate::session::RetainedConnection>,
+    ) -> bool {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        match retained {
-            Some(_) => {
-                if matches!(&current.claim, ImportClaim::Awaiting(_)) {
-                    current.claim = ImportClaim::Bound;
-                }
-            }
-            None => current.claim = ImportClaim::None,
-        }
-        current.retained = retained;
         current.session_written = true;
+        let Some(retained) = retained else {
+            current.retained = None;
+            current.claim = ImportClaim::None;
+            return false;
+        };
+        if matches!(
+            &current.claim,
+            ImportClaim::Replay(claim) if !claim.committed.is_empty()
+        ) {
+            current.retained = None;
+            current.claim = ImportClaim::None;
+            return false;
+        }
+        if matches!(&current.claim, ImportClaim::Replay(_)) {
+            // A provisional install that has not committed owes its end to
+            // the enclosing operation, not to this end.
+            current.claim = ImportClaim::Bound;
+        }
+        current.retained = Some(retained);
+        true
     }
 
     /// Take whatever retention this cell still names, if any. Only a caller
@@ -1599,7 +1664,7 @@ impl RetainedConnectionState {
 
     /// Bind the retention this cell holds as the one a forward import change
     /// must end. The install ran while the session was not Established, so no
-    /// awaiting change can survive it.
+    /// provisional replay can survive it.
     pub(crate) fn bind_import_purge(&self) {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         current.claim = if current.retained.is_some() {
@@ -1610,43 +1675,102 @@ impl RetainedConnectionState {
     }
 
     /// Record a changed install this Established connection acknowledged and
-    /// still owes a Route Refresh for `families`. The caller passes only
-    /// families the peer can actually be asked to replay, so an empty set
-    /// arms nothing. Replacing an earlier set is intentional: the newest
-    /// chain must re-evaluate every such family.
-    pub(crate) fn begin_import_refresh_debt(&self, families: Vec<(Afi, Safi)>) {
+    /// still owes a replay for `families`, the full refreshable set of this
+    /// connection. An empty set owes nothing and arms nothing. The arm is
+    /// provisional until the enclosing operation commits. It replaces an
+    /// earlier provisional roster but never the committed obligation, so
+    /// intermediate installs cannot discard what the last commit owes.
+    pub(crate) fn arm_import_replay_debt(&self, families: impl IntoIterator<Item = (Afi, Safi)>) {
+        let roster: Vec<_> = families
+            .into_iter()
+            .map(|family| FamilyReplay {
+                family,
+                window_open: false,
+            })
+            .collect();
+        if roster.is_empty() {
+            return;
+        }
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        current.claim = if families.is_empty() {
-            ImportClaim::None
-        } else {
-            ImportClaim::Awaiting(families)
+        let committed = match &mut current.claim {
+            ImportClaim::Replay(claim) => std::mem::take(&mut claim.committed),
+            ImportClaim::None | ImportClaim::Bound => Vec::new(),
         };
+        current.claim = ImportClaim::Replay(ReplayClaim {
+            committed,
+            provisional: Some(roster),
+        });
     }
 
-    /// One family's Route Refresh was actually admitted under the installed
-    /// chain, so the peer replays it and the change no longer owes it.
-    /// Admission happens here in the actor; a caller's timeout or lost reply
-    /// is not evidence either way, and a refused or failed enqueue never
-    /// reaches this call.
-    pub(crate) fn note_import_refresh_admitted(&self, afi: Afi, safi: Safi) {
+    /// A restore of the newest install drops its provisional roster and
+    /// reinstates the committed obligation the install could have replaced.
+    /// Windows opened while the provisional chain ran prove nothing about
+    /// the restored chain. A change that already committed is not rolled
+    /// back here, so its obligation stays.
+    pub(crate) fn restore_import_replay_debt(&self) {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let emptied = match &mut current.claim {
-            ImportClaim::Awaiting(owed) => {
-                owed.retain(|family| *family != (afi, safi));
-                owed.is_empty()
+        let clear = match &mut current.claim {
+            ImportClaim::Replay(claim) => {
+                if claim.provisional.take().is_some() {
+                    for replay in &mut claim.committed {
+                        replay.window_open = false;
+                    }
+                    claim.committed.is_empty()
+                } else {
+                    false
+                }
             }
-            ImportClaim::None | ImportClaim::Bound => return,
+            ImportClaim::None | ImportClaim::Bound => true,
         };
-        if emptied {
+        if clear {
             current.claim = ImportClaim::None;
         }
     }
 
-    /// Drop an unfired import claim: a restore reinstates the chain the
-    /// retained rows were accepted under, and an awaiting install it disarms
-    /// owes no end.
-    pub(crate) fn clear_import_purge(&self) {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).claim = ImportClaim::None;
+    /// An RFC 7313 `BoRR` opened a family's replay window. Only a window
+    /// opened after the family's current chain was installed can prove it;
+    /// one already open at the install replayed under the previous chain.
+    pub(crate) fn begin_import_replay_window(&self, afi: Afi, safi: Safi) {
+        let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let ImportClaim::Replay(claim) = &mut current.claim
+            && let Some(replay) = claim
+                .live_roster()
+                .iter_mut()
+                .find(|replay| replay.family == (afi, safi))
+        {
+            replay.window_open = true;
+        }
+    }
+
+    /// A family's replay window closed in RIB order: the peer's `EoRR`
+    /// arrived, or the window's timeout swept the snapshot the same way.
+    /// Either boundary sweeps every snapshot row the peer did not re-send,
+    /// so the rows that survive were replayed under the chain in force and
+    /// the family's debt is proved. A close with no window opened after the
+    /// install proves nothing. When no committed obligation remains and the
+    /// live roster is empty, the claim clears.
+    pub(crate) fn end_import_replay_window(&self, afi: Afi, safi: Safi) {
+        let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let settled = match &mut current.claim {
+            ImportClaim::Replay(claim) => {
+                let roster = claim.live_roster();
+                let Some(index) = roster
+                    .iter()
+                    .position(|replay| replay.family == (afi, safi))
+                else {
+                    return;
+                };
+                if !roster[index].window_open {
+                    return;
+                }
+                roster.remove(index);
+                claim.committed.is_empty() && claim.provisional.as_ref().is_none_or(Vec::is_empty)
+            }
+            ImportClaim::None | ImportClaim::Bound => false,
+        };
+        if settled {
+            current.claim = ImportClaim::None;
+        }
     }
 
     pub(crate) fn import_purge(&self) -> bool {
@@ -1655,37 +1779,65 @@ impl RetainedConnectionState {
     }
 
     /// Any live claim: a retention already bound to the change, or an
-    /// Established install still owing its Route Refresh.
+    /// Established install still owing its replay.
     pub(crate) fn import_retention_claim(&self) -> bool {
         let current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         !matches!(&current.claim, ImportClaim::None)
     }
 
-    /// The outer commit's decision for one peer: cancel a live awaiting claim
-    /// that never became a retention, and report whether a retention is
-    /// already bound and owes the ordered purge.
+    /// Test-support: whether the committed chain still owes a replay,
+    /// regardless of a provisional install on top of it.
+    #[cfg(test)]
+    pub(crate) fn import_retention_claim_committed(&self) -> bool {
+        let current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match &current.claim {
+            ImportClaim::Replay(claim) => !claim.committed.is_empty(),
+            ImportClaim::Bound => true,
+            ImportClaim::None => false,
+        }
+    }
+
+    /// The outer commit's decision for one peer: report whether a retention
+    /// is already bound and owes the ordered purge, and keep any live replay
+    /// claim. A provisional roster becomes the committed obligation; the
+    /// manager may have armed `pending_refresh` when it could not deliver
+    /// the refresh, so the peer can still owe the replay. Cancelling here
+    /// was the race that let a later drop retain rows the installed chain
+    /// denies.
     pub(crate) fn commit_import_claim(&self) -> bool {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if matches!(&current.claim, ImportClaim::Bound) {
-            return true;
+        let (purge, clear) = match &mut current.claim {
+            ImportClaim::Bound => (true, false),
+            ImportClaim::Replay(claim) => {
+                if let Some(provisional) = claim.provisional.take() {
+                    claim.committed = provisional;
+                }
+                (false, claim.committed.is_empty())
+            }
+            ImportClaim::None => (false, false),
+        };
+        if clear {
+            current.claim = ImportClaim::None;
         }
-        current.claim = ImportClaim::None;
-        false
+        purge
     }
 
     #[cfg(test)]
     pub(crate) fn import_refresh_owed(&self) -> Option<Vec<(Afi, Safi)>> {
         let current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         match &current.claim {
-            ImportClaim::Awaiting(owed) => Some(owed.clone()),
+            ImportClaim::Replay(claim) => {
+                let roster = claim.provisional.as_ref().unwrap_or(&claim.committed);
+                Some(roster.iter().map(|replay| replay.family).collect())
+            }
             ImportClaim::None | ImportClaim::Bound => None,
         }
     }
 
     /// Carry a stopped predecessor's retention into a replacement that has
     /// not written its own state. The same retained connection keeps a bound
-    /// claim; an awaiting one never transfers, because only the connection
-    /// that acknowledged the install can owe its refresh. A retention or an
+    /// claim; a replay claim never transfers, because only the connection
+    /// that acknowledged the install can owe its replay. A retention or an
     /// end this successor creates clears the inherited claim on its own.
     pub(crate) fn inherit(&self, previous: &Self) {
         let (retained, bound) = {
@@ -2717,8 +2869,8 @@ impl PeerHandle {
 
     /// Whether an import change still owes this session something: a
     /// retention already bound to it, or a changed install this Established
-    /// connection acknowledged whose Route Refresh has not been admitted.
-    /// The manager records outer-scope membership from this; only
+    /// connection acknowledged whose replay is still owed. The manager
+    /// records outer-scope membership from this; only
     /// [`Self::commit_import_retention_claim`] decides whether a purge is due.
     #[doc(hidden)]
     #[must_use]
@@ -2727,10 +2879,11 @@ impl PeerHandle {
     }
 
     /// The outer commit point's decision for one peer. A live awaiting claim
-    /// (an Established install the session never got to refresh) is cancelled
-    /// atomically, so a retention this connection creates later cannot be
-    /// ended by this older commit. The return value is true only when a
-    /// retention is already bound and the ordered purge is due.
+    /// is kept and marked committed, never cancelled: the manager may have
+    /// armed `pending_refresh` when it could not deliver the refresh, and
+    /// the connection can still drop with the replay owed. The return value
+    /// is true only when a retention is already bound and the ordered purge
+    /// is due.
     #[doc(hidden)]
     #[must_use]
     pub fn commit_import_retention_claim(&self) -> bool {

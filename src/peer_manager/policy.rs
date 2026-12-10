@@ -2105,10 +2105,9 @@ impl PeerManager {
     }
 
     /// Settle the import changes at this commit and retry earlier unconfirmed
-    /// purges. An actor may have retained the old routes either before the
-    /// install or after it, if its connection ended before refresh dispatch
-    /// completed. The actor rechecks the bound claim on its ordered queue;
-    /// its own earlier RIB messages stay ahead of the end.
+    /// purges. End a retention already bound to the change, or commit its
+    /// outstanding replay debt to the live connection. The session orders
+    /// the end after its earlier RIB messages in either case.
     ///
     /// Every claim is attempted. A session that cannot confirm its ordered
     /// end leaves runtime state unknown: the policy edit committed, but
@@ -2200,9 +2199,9 @@ impl PeerManager {
     /// failed transaction drops the claim with its scope instead of purging
     /// rows the restore put back.
     ///
-    /// Include an Established install that still awaits refresh. The cohort
-    /// can record it before classifying the peer, and the actor can bind it
-    /// to retention any time before the outer commit.
+    /// Include an Established install until replay settles. A disconnect
+    /// before the commit binds a retention; after commit the session owns
+    /// the decision at disconnect.
     pub(super) fn record_import_retention(&mut self, claimed: bool, peer_key: &PeerKey) {
         if !claimed {
             return;

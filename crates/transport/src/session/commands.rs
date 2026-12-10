@@ -220,19 +220,19 @@ impl PeerSession {
         }
     }
 
-    /// A changed install on an Established session owes a Route Refresh on
-    /// this connection for every family the peer can actually be asked to
-    /// replay. Each family's debt ends when a local or RIB-initiated
-    /// refresh request is admitted to the writer.
+    /// A changed install on an Established session owes a replay on this
+    /// connection for every family the peer can actually be asked about.
+    /// The claim cell retires a family only when an RFC 7313 window opened
+    /// after this install closes: being asked for the replay is not evidence
+    /// of it, and until the window resolves a drop must not retain rows the
+    /// installed chain may deny.
     fn record_import_refresh_debt(&self) {
-        let families = self
-            .negotiated_families()
-            .iter()
-            .copied()
-            .filter(|family| requests_route_refresh(*family))
-            .collect();
-        self.gr_retained_connection
-            .begin_import_refresh_debt(families);
+        self.gr_retained_connection.arm_import_replay_debt(
+            self.negotiated_families()
+                .iter()
+                .copied()
+                .filter(|family| requests_route_refresh(*family)),
+        );
     }
 
     /// Purge the routes an earlier close left retained, as an owner-checked
@@ -356,9 +356,9 @@ impl PeerSession {
     ///
     /// A family [`requests_route_refresh`] excludes is never requested: an
     /// inbound soft reset has nothing to replay and succeeds without a
-    /// message. Every successful path is one admission boundary: the peer
-    /// replays the family under the installed import chain, so an import
-    /// change stops owing that family here.
+    /// message. Admission alone retires no import-change debt: the request
+    /// reaching the writer says nothing about the replay, which only the
+    /// close of a window opened afterwards resolves.
     pub(super) fn send_route_refresh(&mut self, afi: Afi, safi: Safi) -> Result<(), String> {
         if requests_route_refresh((afi, safi)) {
             let family = (afi as u16, safi as u8);
@@ -386,10 +386,7 @@ impl PeerSession {
             }
         } else {
             debug!(peer = %self.peer_label, ?afi, ?safi, "ROUTE-REFRESH not sent: received VPN FlowSpec is discarded");
-            return Ok(());
         }
-        self.gr_retained_connection
-            .note_import_refresh_admitted(afi, safi);
         Ok(())
     }
 
@@ -2007,21 +2004,10 @@ impl PeerSession {
                     let _ = reply.send(Err(PeerCommandError::RouteRefreshUnsupported));
                     return ControlFlow::Continue(());
                 }
-                // Installing is not a commit: a cohort member can still fail
-                // after this member acknowledged, and the rollback reinstalls
-                // the prior chain. Bind the purge obligation to this exact
-                // retention, but end it only when the peer manager's whole
-                // transaction commits, through
-                // [`PeerCommand::PurgeImportRetention`]. A restore reinstates
-                // the chain those rows were accepted under and never owes it.
-                //
-                // An Established install owes a Route Refresh instead. Its
-                // claim is the refreshable families of this connection's
-                // epoch: if the session drops before they are admitted, the
-                // retention this same epoch creates becomes the purge
-                // target. Every Established transition and every
-                // non-retaining end clears the claim, so it cannot name
-                // another connection.
+                // Installation is provisional. A disconnect with only this
+                // change outstanding binds retention for commit or restore;
+                // if an earlier committed replay is still owed, the actor
+                // already owns the withdrawal at disconnect.
                 match install {
                     ImportPolicyInstall::Change
                         if changes_chain && self.fsm.state() != SessionState::Established =>
@@ -2032,7 +2018,7 @@ impl PeerSession {
                         self.record_import_refresh_debt();
                     }
                     ImportPolicyInstall::Restore => {
-                        self.gr_retained_connection.clear_import_purge();
+                        self.gr_retained_connection.restore_import_replay_debt();
                     }
                     ImportPolicyInstall::Change => {}
                 }

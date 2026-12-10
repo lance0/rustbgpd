@@ -333,12 +333,28 @@ that rebuild sessions still require fresh scope resolution during planning.
 | `discard_path_attributes` | live (purge session reset) | Effective-list changes purge-reset the primary and any inbound collision candidate before rebuilding the static peer. Ordinary GR retention is bypassed: Cease/4 is sent normally, or RFC 8538 Cease/9 wraps Administrative Reset when Notification GR is negotiated. Previously accepted routes disappear before the replacement session can relearn them. None and an explicit empty list are effective-equivalent. |
 | `add_path` | live (effective next session) | RFC 7911 Add-Path send/receive modes and experimental Paths-Limit `receive_max` are negotiated in OPEN. On SIGHUP the reconciler rebuilds the session immediately; a lowered receive cap starts with fresh path accounting on the replacement session. |
 | `log_level` | live | Per-peer tracing level, replaced on SIGHUP without a restart. Each event in a session's span is checked against the current levels, so an edit reaches sessions already running as well as new ones, and an unchanged reload keeps them. The global `RUST_LOG` filter, including any span directives written there, stays restart-required (read once at startup). |
-| `import_policy` | live | Inline import statements. An Established peer must have negotiated Route Refresh to accept a changed chain; otherwise disable the neighbor (withdrawing its routes), apply the edit, then enable it. If the connection drops before the change commits and not all required refresh requests have been dispatched, commit withdraws its GR/LLGR-retained routes. A rollback preserves them. When `[global] ebgp_requires_policy` is on, a transition between explicit policy and the ADR-0112 reserved deny requires Route Refresh qualification before any peer is modified. An Established peer without the capability, or a down peer with GR/LLGR-retained routes, rejects the whole transition. |
+| `import_policy` | live | Inline import statements. An Established peer must have negotiated Route Refresh to accept a changed chain; otherwise disable the neighbor (withdrawing its routes), apply the edit, then enable it. See [Import replay and graceful restart](#import-replay-and-graceful-restart) for disconnect behavior. When `[global] ebgp_requires_policy` is on, a transition between explicit policy and the ADR-0112 reserved deny requires Route Refresh qualification before any peer is modified. An Established peer without the capability, or a down peer with GR/LLGR-retained routes, rejects the whole transition. |
 | `export_policy` | live | Inline export statements; re-evaluated against the Adj-RIB-Out on next distribution. |
 | `import_policy_chain` | live | Named-chain reference; same re-evaluation behavior, including the Route Refresh and policy-presence qualifications above. |
 | `export_policy_chain` | live | Named-chain reference; same re-evaluation behavior. |
 | `conditional_advertisements` | live (generation route only) | Attached `[policy.conditional_advertisements]` names (ADR-0137). An attachment edit commits with the reload generation without a session reset; the neighbor's Adj-RIB-Out is re-evaluated through the gate and its update-group membership follows. The sequential route rejects a candidate that changes an attachment; reload it separately. |
 | `route_flap_dampening` | live (disabled-only schema) | Optional alpha override. Effective eligible enablement is refused until runtime integration exists. Accepted edits preserve the config snapshot without a session reset; no route behavior changes. |
+
+### Import replay and graceful restart
+
+After an import edit, the peer must replay its routes under the new chain.
+If the connection drops first, rustbgpd withdraws its GR/LLGR-retained input
+when the edit commits. If the edit already committed, rustbgpd withdraws on
+disconnect instead. This includes a committed edit whose refresh was deferred
+after a state query timed out. Rollback cancels the withdrawal for that edit,
+not a replay still due for an earlier committed edit.
+
+With Enhanced Route Refresh, each affected family needs a refresh window
+opened under the new chain. The window closes at End-of-RIB-Refresh or when
+the five-minute timeout sweeps routes the peer did not resend. Without a
+Beginning-of-RIB-Refresh there is no such sweep. Basic Route Refresh has no
+completion marker, so that connection cannot retain its input on its next
+drop. A new connection starts with no replay obligation from the old one.
 
 ### Interface-only neighbors
 
