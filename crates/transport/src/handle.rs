@@ -1,9 +1,12 @@
 //! Peer session handle and command types.
 
 use std::fmt;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -1592,7 +1595,66 @@ struct RetainedConnectionValue {
     claim: ImportClaim,
 }
 
+/// One basic ROUTE-REFRESH request's completion receipt.
+///
+/// The session creates it per changed install and attaches it to the queued
+/// request; the writer publishes its window start only in the poll that
+/// completes that exact request's write. That poll and the publication run
+/// under this cell's lock, which UPDATE observation also takes, so an UPDATE
+/// the peer sends after the request cannot fall into a gap between the write
+/// and its receipt. A pending poll holds the lock for the poll alone, never
+/// across an await, so activity while the write is blocked is not credited.
+#[derive(Clone)]
+pub(crate) struct RefreshReceipt {
+    state: RetainedConnectionState,
+    sent: Arc<OnceLock<Instant>>,
+}
+
+impl RefreshReceipt {
+    /// Poll the request's write. The poll that completes it stamps the
+    /// window start before it returns, still under the cell lock.
+    pub(crate) fn poll_write<W: Future<Output = std::io::Result<()>>>(
+        &self,
+        write: Pin<&mut W>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let _current = self.state.lock_ref();
+        let poll = write.poll(cx);
+        if let Poll::Ready(Ok(())) = &poll {
+            // The Arc names this install's slot: an install replaced between
+            // the lookup and this poll stamps an orphan, and observation only
+            // reads the live roster's own Arc.
+            let _ = self.sent.set(Instant::now());
+        }
+        poll
+    }
+
+    /// Whether this request's write has completed and published its window
+    /// start. False while it is queued, in flight, or if it never reached
+    /// the wire.
+    pub(crate) fn is_stamped(&self) -> bool {
+        self.sent.get().is_some()
+    }
+
+    /// Test support: whether both handles name the same request receipt.
+    #[cfg(test)]
+    pub(crate) fn same_request(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.sent, &other.sent)
+    }
+
+    /// Test support: publish as the completing poll would.
+    #[cfg(test)]
+    pub(crate) fn stamp_for_test(&self) {
+        let _current = self.state.lock_ref();
+        let _ = self.sent.set(Instant::now());
+    }
+}
+
 impl RetainedConnectionState {
+    fn lock_ref(&self) -> std::sync::MutexGuard<'_, RetainedConnectionValue> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub(crate) fn get(&self) -> Option<crate::session::RetainedConnection> {
         self.0
             .lock()
@@ -1732,11 +1794,7 @@ impl RetainedConnectionState {
 
     /// A queued refresh may still be blocked on the socket. Keep its
     /// write receipt on this install, not on the connection or peer.
-    pub(crate) fn basic_refresh_receipt(
-        &self,
-        afi: Afi,
-        safi: Safi,
-    ) -> Option<Arc<OnceLock<Instant>>> {
+    pub(crate) fn basic_refresh_receipt(&self, afi: Afi, safi: Safi) -> Option<RefreshReceipt> {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let ImportClaim::Replay(claim) = &mut current.claim else {
             return None;
@@ -1745,15 +1803,21 @@ impl RetainedConnectionState {
             .live_roster()
             .iter_mut()
             .find(|entry| entry.family == (afi, safi))?;
-        if let ReplayProgress::Basic { sent, .. } = &replay.progress {
-            return Some(Arc::clone(sent));
-        }
-        let sent = Arc::new(OnceLock::new());
-        replay.progress = ReplayProgress::Basic {
-            sent: Arc::clone(&sent),
-            saw_update: false,
+        let sent = match &replay.progress {
+            ReplayProgress::Basic { sent, .. } => Arc::clone(sent),
+            ReplayProgress::Awaiting | ReplayProgress::EnhancedWindow => {
+                let sent = Arc::new(OnceLock::new());
+                replay.progress = ReplayProgress::Basic {
+                    sent: Arc::clone(&sent),
+                    saw_update: false,
+                };
+                sent
+            }
         };
-        Some(sent)
+        Some(RefreshReceipt {
+            state: self.clone(),
+            sent,
+        })
     }
 
     /// Count only family activity *during* the window, under this install.

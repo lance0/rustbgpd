@@ -9,4 +9,7 @@
   routes during its window. This applies to catalog and named-set edits that
   change the peer's import policy. Basic refresh assumes replay finished;
   Enhanced Route Refresh sweeps routes the peer did not resend.
+  If a collision failback requests the same family while a basic import
+  refresh is already queued, the peer receives one request.
+  `bgp_messages_sent_total{type="route_refresh"}` counts it once at admission.
   See the [reload matrix](../docs/reference/reload-matrix.md#import-replay-and-graceful-restart).

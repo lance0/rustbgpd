@@ -99,6 +99,8 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{Instrument, debug, warn};
 
+pub(super) use crate::handle::RefreshReceipt;
+
 /// Why the writer task ended, beyond a clean both-senders-dropped exit.
 #[derive(Debug)]
 pub(super) enum WriterExit {
@@ -221,6 +223,44 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// Single-shot handshake for a receipt-bearing write on a test's runtime thread.
+#[cfg(test)]
+pub(super) mod refresh_write_gate {
+    use std::cell::RefCell;
+    use tokio::sync::oneshot;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(in crate::session) enum Point {
+        Before,
+        After,
+    }
+    struct Gate {
+        at: Point,
+        reached: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    }
+    thread_local! { static NEXT: RefCell<Option<Gate>> = const { RefCell::new(None) }; }
+
+    pub(in crate::session) fn arm(at: Point) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, paused) = oneshot::channel();
+        let (resume, release) = oneshot::channel();
+        let gate = Gate {
+            at,
+            reached,
+            release,
+        };
+        assert!(NEXT.with(|slot| slot.replace(Some(gate))).is_none());
+        (paused, resume)
+    }
+
+    pub(super) async fn wait(at: Point) {
+        if let Some(gate) = NEXT.with(|slot| slot.borrow_mut().take_if(|gate| gate.at == at)) {
+            let _ = gate.reached.send(());
+            let _ = gate.release.await;
+        }
+    }
+}
+
 /// A point inside a publication where a test can run one interleaved step.
 #[cfg(test)]
 type InterleavePoint = std::thread::LocalKey<std::cell::RefCell<Option<Box<dyn FnOnce()>>>>;
@@ -327,12 +367,11 @@ fn route_refresh_request_family(frame: &[u8]) -> Option<(u16, u8)> {
     }
 }
 
-/// The eventual send time of one basic ROUTE-REFRESH request. The session
-/// creates one per family per changed install and attaches it to the queued
-/// request; the writer stamps it only after that exact request's write and
-/// flush complete. An unstamped receipt means the request never reached the
-/// wire, so the install's replay debt is not proven by elapsed time.
-pub(super) type RefreshReceipt = Arc<std::sync::OnceLock<tokio::time::Instant>>;
+// The session creates one [`RefreshReceipt`] per family per changed install
+// and attaches it to the queued request; the writer publishes its window
+// start only in the poll that completes that exact request's write. An
+// unstamped receipt means the request never reached the wire, so the
+// install's replay debt is not proven by elapsed time.
 type QueuedRefreshes = std::collections::HashMap<(u16, u8), Option<RefreshReceipt>>;
 
 /// The writer removes a family on dequeue. Until then a new install can
@@ -713,12 +752,14 @@ impl WriterTask {
             } else {
                 bytes
             };
-            self.write_message(&bytes).await?;
-            if let Some(receipt) = refresh_receipt {
-                // The request's write and flush completed: its install's
-                // replay window starts now. Admission, dequeue, and a failed
-                // write reach no stamp.
-                let _ = receipt.set(tokio::time::Instant::now());
+            #[cfg(test)]
+            if refresh_receipt.is_some() {
+                refresh_write_gate::wait(refresh_write_gate::Point::Before).await;
+            }
+            self.write_message(&bytes, refresh_receipt.as_ref()).await?;
+            #[cfg(test)]
+            if refresh_receipt.is_some() {
+                refresh_write_gate::wait(refresh_write_gate::Point::After).await;
             }
             if from_bulk {
                 self.record_bulk_completed(bytes.len())?;
@@ -763,7 +804,7 @@ impl WriterTask {
             let Ok(frame) = self.bulk_rx.try_recv() else {
                 break;
             };
-            self.write_message(&frame).await?;
+            self.write_message(&frame, None).await?;
             self.record_bulk_completed(frame.len())?;
         }
         let mut discarded = 0usize;
@@ -777,7 +818,7 @@ impl WriterTask {
                 "writer: discarded queued bulk frames to send the closing NOTIFICATION"
             );
         }
-        self.write_message(&notification).await?;
+        self.write_message(&notification, None).await?;
         let (mut bulk_open, mut priority_open, mut teardown_open) = (true, true, true);
         while (bulk_open || priority_open) && !*self.teardown_rx.borrow() {
             tokio::select! {
@@ -801,7 +842,11 @@ impl WriterTask {
     /// when configured, and raced against the session's hard-teardown
     /// signal — a writer wedged mid-write on a saturated TCP window
     /// must not delay the teardown indefinitely.
-    async fn write_message(&mut self, bytes: &Bytes) -> Result<(), WriterExit> {
+    async fn write_message(
+        &mut self,
+        bytes: &Bytes,
+        receipt: Option<&RefreshReceipt>,
+    ) -> Result<(), WriterExit> {
         #[cfg(test)]
         LAST_WRITE_START.with(|start| start.set(Some(tokio::time::Instant::now())));
         let Self {
@@ -818,6 +863,20 @@ impl WriterTask {
             write_half.flush().await
         };
         tokio::pin!(write);
+        // An already-published receipt needs no second window start: the
+        // family's window began at the earlier write, so this request writes
+        // without taking the cell lock.
+        let receipt = receipt.filter(|pending| !pending.is_stamped());
+        // The completing poll and the receipt's publication are one critical
+        // section shared with UPDATE observation, so an UPDATE the peer sends
+        // after the request's write cannot land in a gap between them. A
+        // pending poll holds the lock for that poll alone, never across an
+        // await, so activity while the write is blocked is not credited.
+        let completed = std::future::poll_fn(|cx| match receipt {
+            Some(pending) => pending.poll_write(write.as_mut(), cx),
+            None => write.as_mut().poll(cx),
+        });
+        tokio::pin!(completed);
         #[cfg(all(target_os = "linux", feature = "bench-internals"))]
         let started = instrument.then(std::time::SystemTime::now);
         #[cfg(all(target_os = "linux", feature = "bench-internals"))]
@@ -825,7 +884,7 @@ impl WriterTask {
         let outcome = {
             #[cfg(all(target_os = "linux", feature = "bench-internals"))]
             let mut measured_write = std::future::poll_fn(|context| {
-                let result = write.as_mut().poll(context);
+                let result = completed.as_mut().poll(context);
                 if *instrument {
                     polls += 1;
                     pending_polls += u64::from(result.is_pending());
@@ -835,7 +894,7 @@ impl WriterTask {
             #[cfg(all(target_os = "linux", feature = "bench-internals"))]
             let bounded_write = with_send_hold(&mut measured_write, *send_hold_time);
             #[cfg(not(all(target_os = "linux", feature = "bench-internals")))]
-            let bounded_write = with_send_hold(write.as_mut(), *send_hold_time);
+            let bounded_write = with_send_hold(completed.as_mut(), *send_hold_time);
             tokio::select! {
                 biased;
                 result = bounded_write => Some(result),
@@ -871,7 +930,7 @@ impl WriterTask {
                 // Cease) may be written after an abandoned write. On
                 // completion the run loop's top-of-iteration check
                 // routes into `teardown_close`.
-                match tokio::time::timeout(TEARDOWN_LINGER, write.as_mut()).await {
+                match tokio::time::timeout(TEARDOWN_LINGER, completed.as_mut()).await {
                     Ok(result) => result,
                     Err(_elapsed) => {
                         debug!(
@@ -989,6 +1048,7 @@ fn verify_bench_unsent_readback(requested: Option<u32>, actual: u32) -> std::io:
 mod tests {
     use super::*;
 
+    use rustbgpd_wire::{Afi, Safi};
     use tokio::io::AsyncReadExt;
     use tokio::net::tcp::OwnedReadHalf;
     use tokio::net::{TcpListener, TcpStream};
@@ -1804,51 +1864,58 @@ mod tests {
         Bytes::from(frame)
     }
 
-    fn receipt() -> RefreshReceipt {
-        Arc::new(std::sync::OnceLock::new())
+    fn receipt_cell() -> crate::handle::RetainedConnectionState {
+        let cell = crate::handle::RetainedConnectionState::default();
+        cell.arm_import_replay_debt([(Afi::Ipv4, Safi::Unicast)]);
+        cell
     }
 
-    /// Admission and dequeue prove nothing: the receipt is stamped only after
-    /// the request's write and flush complete on the wire. Coalesced requests
-    /// keep the newest install's receipt, and a request already in flight
-    /// cannot stamp a newer install's receipt.
+    fn receipt(cell: &crate::handle::RetainedConnectionState) -> RefreshReceipt {
+        cell.basic_refresh_receipt(Afi::Ipv4, Safi::Unicast)
+            .expect("the armed claim owes the family")
+    }
+
+    /// Admission and dequeue prove nothing: the receipt is stamped only in
+    /// the poll that completes the request's write. Coalesced requests keep
+    /// the newest install's receipt, and a request already in flight cannot
+    /// stamp a newer install's receipt.
     #[tokio::test]
     async fn refresh_receipt_is_stamped_only_for_the_written_request_and_keeps_the_newest_install()
     {
         let pending = RefreshPending::default();
         let family = (1u16, 1u8);
-        let first = receipt();
-        let second = receipt();
-        assert!(pending.claim(family, Some(first.clone())));
+        let cell = receipt_cell();
+        let first = receipt(&cell);
         // A second install while the request is still queued coalesces onto
         // the same frame and must prove the newer chain.
+        cell.arm_import_replay_debt([(Afi::Ipv4, Safi::Unicast)]);
+        let second = receipt(&cell);
+        assert!(pending.claim(family, Some(first.clone())));
         assert!(!pending.claim(family, Some(second.clone())));
-        assert!(first.get().is_none(), "admission must not stamp a receipt");
-        assert!(
-            second.get().is_none(),
-            "coalescing must not stamp a receipt"
-        );
+        assert!(!first.is_stamped(), "admission must not stamp a receipt");
+        assert!(!second.is_stamped(), "coalescing must not stamp a receipt");
 
         let in_flight = pending
             .taken(&refresh_frame(1, 1))
             .expect("the taken request carries the newest install's receipt");
-        assert!(Arc::ptr_eq(&in_flight, &second));
-        assert!(second.get().is_none(), "dequeue must not stamp a receipt");
-        assert!(first.get().is_none());
+        assert!(in_flight.same_request(&second));
+        assert!(!second.is_stamped(), "dequeue must not stamp a receipt");
+        assert!(!first.is_stamped());
 
         // A third install lands while the older request is still writing: it
         // claims a fresh slot, so the older completion must not prove it.
-        let third = receipt();
+        cell.arm_import_replay_debt([(Afi::Ipv4, Safi::Unicast)]);
+        let third = receipt(&cell);
         assert!(pending.claim(family, Some(third.clone())));
-        assert!(in_flight.set(tokio::time::Instant::now()).is_ok());
+        in_flight.stamp_for_test();
         assert!(
-            third.get().is_none(),
+            !third.is_stamped(),
             "an in-flight request must not stamp a newer install's receipt"
         );
         let next = pending
             .taken(&refresh_frame(1, 1))
             .expect("the newer request carries the third install's receipt");
-        assert!(Arc::ptr_eq(&next, &third));
+        assert!(next.same_request(&third));
     }
 
     /// A queued request without a receipt releases its family slot when taken
@@ -1874,11 +1941,12 @@ mod tests {
         let (server, mut peer) = tcp_pair().await;
         let (_read, write) = server.into_split();
         let handle = spawn(write, 8, BgpMetrics::new(), "refresh-peer".into(), None);
-        let receipt = receipt();
+        let cell = receipt_cell();
+        let receipt = receipt(&cell);
         let family = (1u16, 1u8);
         assert!(handle.refresh_pending.claim(family, Some(receipt.clone())));
         assert!(
-            receipt.get().is_none(),
+            !receipt.is_stamped(),
             "claiming and enqueueing must not stamp a receipt"
         );
 
@@ -1889,7 +1957,7 @@ mod tests {
         let mut wire = [0u8; 23];
         peer.read_exact(&mut wire).await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), async {
-            while receipt.get().is_none() {
+            while !receipt.is_stamped() {
                 tokio::task::yield_now().await;
             }
         })

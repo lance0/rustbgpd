@@ -15,6 +15,7 @@ use rustbgpd_policy::{Policy, PolicyAction, PolicyChain};
 use rustbgpd_rib::ingest_budget::FleetIngest;
 
 mod basic_refresh;
+mod failback_refresh;
 
 fn deny_chain() -> PolicyChain {
     PolicyChain::new(vec![Policy {

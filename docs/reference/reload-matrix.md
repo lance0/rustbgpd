@@ -357,6 +357,8 @@ the five-minute timeout sweeps routes the peer did not resend.
 
 Basic Route Refresh has no end marker. For each affected family, rustbgpd
 waits five minutes from the time it writes the refresh request to the peer.
+If the policy refresh was deferred, a request written when the session
+regains its RIB registration also starts that family's window.
 A drop inside that window withdraws the peer's routes. Afterward, ordinary
 GR/LLGR retention resumes unless the peer sent **no UPDATE for a family**
 within its window and that family still has routes. In that case rustbgpd

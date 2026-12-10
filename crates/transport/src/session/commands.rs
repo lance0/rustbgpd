@@ -355,43 +355,70 @@ impl PeerSession {
     /// message. Admission alone settles no import replay obligation.
     pub(super) fn send_route_refresh(&mut self, afi: Afi, safi: Safi) -> Result<(), String> {
         if requests_route_refresh((afi, safi)) {
-            let family = (afi as u16, safi as u8);
             // The completed write starts the basic peer's observation window;
             // enhanced peers use their ordered refresh boundaries instead.
-            let receipt = self
-                .negotiated
-                .as_ref()
-                .filter(|negotiated| {
-                    negotiated.peer_route_refresh && !negotiated.peer_enhanced_route_refresh
-                })
-                .and_then(|_| self.gr_retained_connection.basic_refresh_receipt(afi, safi));
-            let observe_updates = receipt.is_some();
-            let writer_open = self
-                .writer_priority_tx
-                .as_ref()
-                .is_some_and(|tx| !tx.is_closed());
-            let pending = self.writer_refresh_pending.clone().filter(|_| writer_open);
-            if pending
-                .as_ref()
-                .is_some_and(|pending| !pending.claim(family, receipt))
-            {
-                debug!(peer = %self.peer_label, ?afi, ?safi, "ROUTE-REFRESH already queued");
-            } else {
-                let msg = Message::RouteRefresh(RouteRefreshMessage::new(afi, safi));
-                if let Err(error) = self.enqueue_priority(&msg) {
-                    if let Some(pending) = pending {
-                        pending.release(family);
-                    }
-                    return Err(error.to_string());
-                }
-                info!(peer = %self.peer_label, ?afi, ?safi, "sent ROUTE-REFRESH");
-                self.metrics
-                    .record_message_sent(&self.peer_label, "route_refresh");
-            }
-            self.observing_basic_refresh |= observe_updates;
+            let receipt = self.route_refresh_receipt(afi, safi);
+            self.enqueue_normal_refresh(afi, safi, receipt)?;
         } else {
             debug!(peer = %self.peer_label, ?afi, ?safi, "ROUTE-REFRESH not sent: received VPN FlowSpec is discarded");
         }
+        Ok(())
+    }
+
+    /// The write receipt this connection's Normal request must carry: only a
+    /// basic peer with a live replay claim for the family has a five-minute
+    /// window to start. Enhanced peers use ordered refresh boundaries instead,
+    /// and a family with no debt needs no proof.
+    pub(super) fn route_refresh_receipt(
+        &self,
+        afi: Afi,
+        safi: Safi,
+    ) -> Option<super::writer::RefreshReceipt> {
+        self.negotiated
+            .as_ref()
+            .filter(|negotiated| {
+                negotiated.peer_route_refresh && !negotiated.peer_enhanced_route_refresh
+            })
+            .and_then(|_| self.gr_retained_connection.basic_refresh_receipt(afi, safi))
+    }
+
+    /// Queue one plain ROUTE-REFRESH on the priority channel, adopting
+    /// `receipt` as the write proof its family waits for. A request already
+    /// queued for the family keeps its place and takes the newest receipt
+    /// instead of writing a second frame; the log and counter record only a
+    /// newly admitted physical request, while a coalesced one still settles
+    /// its caller's row.
+    pub(super) fn enqueue_normal_refresh(
+        &mut self,
+        afi: Afi,
+        safi: Safi,
+        receipt: Option<super::writer::RefreshReceipt>,
+    ) -> Result<(), String> {
+        let family = (afi as u16, safi as u8);
+        let observe_updates = receipt.is_some();
+        let writer_open = self
+            .writer_priority_tx
+            .as_ref()
+            .is_some_and(|tx| !tx.is_closed());
+        let pending = self.writer_refresh_pending.clone().filter(|_| writer_open);
+        if pending
+            .as_ref()
+            .is_some_and(|pending| !pending.claim(family, receipt))
+        {
+            debug!(peer = %self.peer_label, ?afi, ?safi, "ROUTE-REFRESH already queued");
+        } else {
+            let msg = Message::RouteRefresh(RouteRefreshMessage::new(afi, safi));
+            if let Err(error) = self.enqueue_priority(&msg) {
+                if let Some(pending) = pending {
+                    pending.release(family);
+                }
+                return Err(error.to_string());
+            }
+            info!(peer = %self.peer_label, ?afi, ?safi, "sent ROUTE-REFRESH");
+            self.metrics
+                .record_message_sent(&self.peer_label, "route_refresh");
+        }
+        self.observing_basic_refresh |= observe_updates;
         Ok(())
     }
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::session::writer::refresh_write_gate::{self, Point};
 
 async fn install_and_read_refresh(
     session: &mut PeerSession,
@@ -10,6 +11,11 @@ async fn install_and_read_refresh(
         .send_route_refresh(Afi::Ipv4, Safi::Unicast)
         .unwrap();
     session.gr_retained_connection.commit_import_claim();
+    read_refresh(peer).await;
+}
+
+/// Read until the peer sees the plain ROUTE-REFRESH the writer sends.
+async fn read_refresh(peer: &mut TcpStream) {
     loop {
         match read_single_bgp_message(peer).await {
             Message::RouteRefresh(_) => return,
@@ -19,6 +25,18 @@ async fn install_and_read_refresh(
     }
 }
 
+/// FIFO barrier: queue a KEEPALIVE behind the writer's in-flight work and
+/// read until it arrives, so the writer demonstrably advanced past the
+/// receipt-bearing request's write.
+async fn writer_caught_up(session: &mut PeerSession, peer: &mut TcpStream) {
+    session.enqueue_priority(&Message::Keepalive).unwrap();
+    read_refresh(peer).await; // Skip establishment traffic, not the barrier.
+    assert!(matches!(
+        read_single_bgp_message(peer).await,
+        Message::Keepalive
+    ));
+}
+
 async fn basic_session(rib: &mut GatedRib) -> (PeerSession, TcpStream) {
     let (mut session, mut peer) = session_with_one_retained_route(rib).await;
     Arc::make_mut(session.negotiated.as_mut().unwrap()).peer_enhanced_route_refresh = false;
@@ -26,14 +44,14 @@ async fn basic_session(rib: &mut GatedRib) -> (PeerSession, TcpStream) {
     (session, peer)
 }
 
-async fn resend(session: &mut PeerSession) {
+pub(super) async fn resend(session: &mut PeerSession) {
     receive(session, first());
     session.process_read_buffer().await;
 }
 
 /// Inspect the selected row and stale input after the session's ordered end,
 /// not just the claim's view of whether the family still owes a replay.
-async fn assert_drop(mut session: PeerSession, rib: &mut GatedRib, retains: bool) {
+pub(super) async fn assert_drop(mut session: PeerSession, rib: &mut GatedRib, retains: bool) {
     let peer = session.rib_peer();
     tcp_fails(&mut session).await;
     rib.release().await;
@@ -117,8 +135,7 @@ async fn activity_in_one_family_does_not_cover_rows_in_another() {
         for afi in [Afi::Ipv4, Afi::Ipv6] {
             cell.basic_refresh_receipt(afi, Safi::Unicast)
                 .unwrap()
-                .set(tokio::time::Instant::now())
-                .unwrap();
+                .stamp_for_test();
         }
         cell.commit_import_claim();
         cell.observe_basic_update(|afi, _| afi == Afi::Ipv4);
@@ -128,4 +145,90 @@ async fn activity_in_one_family_does_not_cover_rows_in_another() {
         });
         assert_eq!(may_retain, !silent_family_has_rows);
     }
+}
+
+/// The basic window starts when the request's write completes. An UPDATE the
+/// peer sends after the write, while the writer is still held before it
+/// advances, is inside the window: a drop past the window retains the rows.
+///
+/// Mutation-red: when the writer publishes its receipt only after the write
+/// call returns, the UPDATE is processed with no window open, the family
+/// reads silent at the drop, and the rows are withdrawn.
+#[tokio::test(start_paused = true)]
+async fn an_update_after_the_refresh_write_is_inside_the_basic_window() {
+    let mut rib = GatedRib::spawn();
+    let (mut session, mut peer) = session_with_one_retained_route(&mut rib).await;
+    Arc::make_mut(session.negotiated.as_mut().unwrap()).peer_enhanced_route_refresh = false;
+
+    install_change(&mut session, Some(accept_chain())).await;
+    let (paused, release) = refresh_write_gate::arm(Point::After);
+    session
+        .send_route_refresh(Afi::Ipv4, Safi::Unicast)
+        .unwrap();
+    session.gr_retained_connection.commit_import_claim();
+    // The writer took the request and completed its write; it is held there.
+    tokio::time::timeout(Duration::from_secs(1), paused)
+        .await
+        .expect("the writer completes the refresh write")
+        .expect("the writer holds after the write");
+    resend(&mut session).await;
+    release.send(()).unwrap();
+    // The window start is published at the current (paused) instant before
+    // the clock moves past it.
+    writer_caught_up(&mut session, &mut peer).await;
+
+    tokio::time::advance(Duration::from_secs(360)).await;
+    assert_drop(session, &mut rib, true).await;
+}
+
+/// An UPDATE that arrives after the request is admitted but before it is
+/// written is not evidence about the replay: the window has not opened, so
+/// the family still reads silent and the rows go.
+///
+/// Mutation-red: crediting admission or the start of the write counts this
+/// UPDATE even though it predates the request reaching the wire.
+#[tokio::test(start_paused = true)]
+async fn an_update_before_the_refresh_write_stays_outside_the_window() {
+    let mut rib = GatedRib::spawn();
+    let (mut session, mut peer) = session_with_one_retained_route(&mut rib).await;
+    Arc::make_mut(session.negotiated.as_mut().unwrap()).peer_enhanced_route_refresh = false;
+
+    install_change(&mut session, Some(accept_chain())).await;
+    let (admitted, release) = refresh_write_gate::arm(Point::Before);
+    session
+        .send_route_refresh(Afi::Ipv4, Safi::Unicast)
+        .unwrap();
+    session.gr_retained_connection.commit_import_claim();
+    tokio::time::timeout(Duration::from_secs(1), admitted)
+        .await
+        .expect("the writer takes the request")
+        .expect("the writer holds before the write");
+    // The request is admitted but not on the wire: no window is open yet.
+    resend(&mut session).await;
+    release.send(()).unwrap();
+    writer_caught_up(&mut session, &mut peer).await;
+
+    tokio::time::advance(Duration::from_secs(360)).await;
+    assert_drop(session, &mut rib, false).await;
+}
+
+/// An UPDATE that predates the request is not evidence about the replay it
+/// asks for: the family still reads silent at the drop and the rows go.
+#[tokio::test(start_paused = true)]
+async fn an_update_before_the_refresh_request_stays_outside_the_window() {
+    let mut rib = GatedRib::spawn();
+    let (mut session, mut peer) = session_with_one_retained_route(&mut rib).await;
+    Arc::make_mut(session.negotiated.as_mut().unwrap()).peer_enhanced_route_refresh = false;
+
+    // The install owes a replay; this UPDATE predates the request for it.
+    install_change(&mut session, Some(accept_chain())).await;
+    resend(&mut session).await;
+    session
+        .send_route_refresh(Afi::Ipv4, Safi::Unicast)
+        .unwrap();
+    session.gr_retained_connection.commit_import_claim();
+    read_refresh(&mut peer).await;
+
+    tokio::time::advance(Duration::from_secs(360)).await;
+    assert_drop(session, &mut rib, false).await;
 }
