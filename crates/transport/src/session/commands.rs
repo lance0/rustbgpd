@@ -4,7 +4,9 @@ use super::{
     SessionState, cease_subcode, debug, info, warn,
 };
 use crate::config::PrefixLimitFamily;
-use crate::handle::{MaxPrefixState, PeerCommandError, WarmCheckpointSessionState};
+use crate::handle::{
+    ImportPolicyInstall, MaxPrefixState, PeerCommandError, WarmCheckpointSessionState,
+};
 
 struct TcpAoSessionAddOnlyPlan {
     connected_peer: std::net::IpAddr,
@@ -216,6 +218,71 @@ impl PeerSession {
                 session_id: retained.session_id,
             });
         }
+    }
+
+    /// Purge the routes an earlier close left retained, as an owner-checked
+    /// late end. Unlike [`Self::purge_retained_routes`], this survives the
+    /// actor's later cancellation and is discarded by the RIB unless the
+    /// named session still owns retention, so it cannot end another session's
+    /// rows if a replacement has registered by the time it is handled.
+    fn purge_retained_routes_owner_checked(&mut self) -> Result<(), PeerCommandError> {
+        let Some(retained) = self.gr_retained_connection.get() else {
+            return Ok(());
+        };
+        self.send_to_rib(super::inbound::late_session_end(RibUpdate::PeerDown {
+            peer: self.rib_peer(),
+            session_id: retained.session_id,
+        }))
+        .map_err(|()| PeerCommandError::CommandFailed("RIB channel closed".to_owned()))?;
+        self.gr_retained_connection.set(None);
+        Ok(())
+    }
+
+    /// Final shutdown of this actor. A replacement that re-adds the peer
+    /// first ends GR/LLGR retention an earlier connection left behind,
+    /// before any FSM stop for this connection can replace the cell with
+    /// retention this stop itself creates, and reports that enqueue before
+    /// it starts the stop. The owner-checked end reaches the RIB in order
+    /// even when the stop is right behind it and the mailbox is full: it is
+    /// held in this session's hand-off and delivered late.
+    async fn shutdown_actor(
+        &mut self,
+        purge_earlier_retention: bool,
+        reason: Option<bytes::Bytes>,
+        hard_reset: bool,
+        purged: Option<tokio::sync::oneshot::Sender<()>>,
+    ) {
+        self.stop_requested = true;
+        self.reconnect_timer = None;
+        // Publish only after admission to the actor's ordered RIB queue, before the FSM stop.
+        if let Some(purged) = purged
+            && (!purge_earlier_retention || self.purge_retained_routes_owner_checked().is_ok())
+        {
+            let _ = purged.send(());
+        }
+        info!(
+            peer = %self.peer_label,
+            purge_earlier_retention,
+            hard_reset,
+            "shutdown requested"
+        );
+        self.hard_reset_teardown = hard_reset;
+        // A non-disabling replacement outside Established stops like
+        // `Shutdown`, without a NOTIFICATION, as before. A hard-reset
+        // replacement stops like `Stop` in every state: in OpenSent and
+        // OpenConfirm the FSM stop is what sends the Cease, wrapped in a Hard
+        // Reset under the N bit, before TCP closes. Skipping it closes
+        // silently and a Notification-GR helper may keep our routes.
+        if hard_reset || self.fsm.state() == SessionState::Established {
+            if self.drain_outbound_before_close().await {
+                self.finish_drain_teardown().await;
+            } else {
+                self.drive_fsm(Event::ManualStop { reason }).await;
+            }
+        }
+        self.hard_reset_teardown = false;
+        self.close_tcp();
+        self.timers.stop_all();
     }
 
     /// `ManualStop`. A final stop (`hard_reset`: a disable or a deletion)
@@ -1757,18 +1824,16 @@ impl PeerSession {
                 ControlFlow::Break(())
             }
             PeerCommand::Shutdown => {
-                self.stop_requested = true;
-                self.reconnect_timer = None;
-                info!(peer = %self.peer_label, "shutdown requested");
-                if self.fsm.state() == SessionState::Established {
-                    if self.drain_outbound_before_close().await {
-                        self.finish_drain_teardown().await;
-                    } else {
-                        self.drive_fsm(Event::ManualStop { reason: None }).await;
-                    }
-                }
-                self.close_tcp();
-                self.timers.stop_all();
+                self.shutdown_actor(false, None, false, None).await;
+                ControlFlow::Break(())
+            }
+            PeerCommand::ShutdownForReplacement {
+                reason,
+                hard_reset,
+                purged,
+            } => {
+                self.shutdown_actor(true, reason, hard_reset, Some(purged))
+                    .await;
                 ControlFlow::Break(())
             }
             PeerCommand::PurgeReset => {
@@ -1902,18 +1967,46 @@ impl PeerSession {
                 reply,
             } => {
                 let policy = policy.map(|policy| *policy);
+                let changes_chain = policy != self.import_policy;
                 if install.refused(
                     self.fsm.state() == SessionState::Established,
                     self.negotiated
                         .as_ref()
                         .is_some_and(|negotiated| negotiated.peer_route_refresh),
-                    policy != self.import_policy,
+                    changes_chain,
                 ) {
                     let _ = reply.send(Err(PeerCommandError::RouteRefreshUnsupported));
                     return ControlFlow::Continue(());
                 }
+                // Installing is not a commit: a cohort member can still fail
+                // after this member acknowledged, and the rollback reinstalls
+                // the prior chain. Bind the purge obligation to this exact
+                // retention, but end it only when the peer manager's whole
+                // transaction commits, through
+                // [`PeerCommand::PurgeImportRetention`]. A restore reinstates
+                // the chain those rows were accepted under and never owes it.
+                match install {
+                    ImportPolicyInstall::Change
+                        if changes_chain && self.fsm.state() != SessionState::Established =>
+                    {
+                        self.gr_retained_connection.bind_import_purge();
+                    }
+                    ImportPolicyInstall::Restore => {
+                        self.gr_retained_connection.clear_import_purge();
+                    }
+                    ImportPolicyInstall::Change => {}
+                }
                 self.install_import_policy(policy);
                 let _ = reply.send(Ok(()));
+                ControlFlow::Continue(())
+            }
+            PeerCommand::PurgeImportRetention { reply } => {
+                let result = if self.gr_retained_connection.import_purge() {
+                    self.purge_retained_routes_owner_checked()
+                } else {
+                    Ok(())
+                };
+                let _ = reply.send(result);
                 ControlFlow::Continue(())
             }
             PeerCommand::ExplainImportPolicy {

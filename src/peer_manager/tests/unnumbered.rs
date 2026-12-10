@@ -5310,7 +5310,7 @@ async fn a_committed_transaction_that_enables_interface_only_gtsm_raises_the_lis
             .dispatch_command(PeerManagerCommand::CommitConfigSnapshotStage { reply }),
     )
     .await;
-    committed.await.unwrap();
+    committed.await.unwrap().unwrap();
     h.reconcile().await;
     assert_eq!(raises.lock().unwrap().len(), 1, "raised at commit");
 }

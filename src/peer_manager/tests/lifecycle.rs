@@ -1367,6 +1367,7 @@ async fn a_session_shutdown_behind_a_deferred_deletion_gets_the_freed_slot() {
     let session_rib = rib_tx.clone();
     let task = tokio::spawn(async move {
         while let Some(command) = command_rx.recv().await {
+            let command = crate::peer_manager::test_support::acknowledge_test_shutdown(command);
             if matches!(command, PeerCommand::Shutdown | PeerCommand::Stop { .. }) {
                 let _ = session_rib
                     .send(RibUpdate::PeerDown {
@@ -1459,6 +1460,7 @@ async fn a_bounded_shutdown_keeps_the_deferred_updates_place() {
     let (command_tx, mut command_rx) = mpsc::channel(8);
     let task = tokio::spawn(async move {
         while let Some(command) = command_rx.recv().await {
+            let command = crate::peer_manager::test_support::acknowledge_test_shutdown(command);
             if matches!(command, PeerCommand::Shutdown | PeerCommand::Stop { .. }) {
                 break;
             }
@@ -1529,6 +1531,20 @@ fn teardown_logging_session(
                 }
                 PeerCommand::Shutdown => {
                     let _ = log.send((addr, "shutdown", None));
+                    break;
+                }
+                PeerCommand::ShutdownForReplacement {
+                    reason,
+                    hard_reset,
+                    purged,
+                } => {
+                    let command = if hard_reset {
+                        "replace-hard"
+                    } else {
+                        "replace-graceful"
+                    };
+                    let _ = log.send((addr, command, reason));
+                    let _ = purged.send(());
                     break;
                 }
                 _ => {}
@@ -1630,17 +1646,9 @@ fn graceful_session_with_one_route(peer: PeerId, addr: IpAddr) -> [RibUpdate; 4]
     ]
 }
 
-/// A SIGHUP reconcile sends a final `Stop` before the shutdown of a peer that
-/// leaves for good: one deleted from the config, and one whose replacement
-/// takes it down (`admin_down` with no message, so no shutdown
-/// communication). Under the RFC 8538 N bit that `Stop` goes out as a Hard
-/// Reset, so the remote speaker does not keep our routes as stale. A
-/// replacement that keeps the peer up gets only the shutdown, whose plain
-/// Cease lets both sides retain across the re-add. In a real RIB the deleted
-/// peer's routes, retained by a graceful end of its session, are gone once
-/// the delete settles: its `PeerDeleted` purges them.
-/// Mutation-red: without the final stop, the deleted and the downed peer get
-/// only the shutdown.
+/// A delete sends Stop then Shutdown and purges the deleted peer's retained
+/// routes. A replacement uses one terminal command: disabling the peer
+/// requests a hard reset; replacing a peer that stays up does not.
 #[tokio::test]
 async fn a_peer_leaving_for_good_is_stopped_before_its_shutdown() {
     let (rib_tx, rib_rx) = mpsc::channel(64);
@@ -1703,9 +1711,8 @@ async fn a_peer_leaving_for_good_is_stopped_before_its_shutdown() {
         vec![
             (deleted, "stop", None),
             (deleted, "shutdown", None),
-            (replaced, "shutdown", None),
-            (downed, "stop", None),
-            (downed, "shutdown", None),
+            (replaced, "replace-graceful", None),
+            (downed, "replace-hard", None),
         ],
         "(peer, command, shutdown communication) in order per peer"
     );

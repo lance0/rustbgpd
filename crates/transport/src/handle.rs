@@ -10,7 +10,7 @@ use bytes::Bytes;
 use rustbgpd_bmp::BmpEvent;
 use rustbgpd_fsm::SessionState;
 use rustbgpd_policy::PolicyChain;
-use rustbgpd_rib::RibUpdate;
+use rustbgpd_rib::{PeerId, RibUpdate};
 use rustbgpd_telemetry::BgpMetrics;
 use rustbgpd_wire::{Afi, BgpRole, Prefix, Safi};
 use tokio::net::TcpStream;
@@ -724,6 +724,24 @@ pub enum PeerCommand {
     CheckLinks,
     /// Shut down the task entirely.
     Shutdown,
+    /// Shut down the task for a replacement that re-adds the peer under the
+    /// same RIB slot. The actor first ends GR/LLGR retention an earlier
+    /// connection left behind, against that retention's own session id, and
+    /// then stops like [`Self::Stop`] when `hard_reset` is set (a
+    /// replacement that disables the peer) or [`Self::Shutdown`] otherwise.
+    /// Retention this stop itself creates — the session was Established and
+    /// not hard-reset when it arrived — is not earlier retention and
+    /// survives to the replacement. `purged` fires once that earlier
+    /// retention is queued for the RIB, before any stop action; a caller
+    /// whose receiver never fires knows the actor did not reach it.
+    ShutdownForReplacement {
+        /// Shutdown communication for a replacement that disables the peer.
+        reason: Option<Bytes>,
+        /// Whether the stop keeps neither side's routes (a disable).
+        hard_reset: bool,
+        /// Sent once earlier retention is enqueued.
+        purged: oneshot::Sender<()>,
+    },
     /// Tear down the task with an administrative reset that cannot retain
     /// stale routes under Graceful Restart.
     PurgeReset,
@@ -784,6 +802,17 @@ pub enum PeerCommand {
         policy: Option<Box<PolicyChain>>,
         /// Whether this is a change the session may refuse.
         install: ImportPolicyInstall,
+        /// Reply channel for success/failure.
+        reply: oneshot::Sender<Result<(), PeerCommandError>>,
+    },
+    /// End GR/LLGR retention an acknowledged forward import change owes, if
+    /// the claim still names the retention that predated it. The peer
+    /// manager sends this only after the whole policy transaction committed,
+    /// through this session's ordered queue: the session's own earlier RIB
+    /// messages, including a `PeerGracefulRestart` still held in its backlog,
+    /// reach the RIB ahead of the end. A later retention, a new Established,
+    /// a restore or a stop clears the claim and the command does nothing.
+    PurgeImportRetention {
         /// Reply channel for success/failure.
         reply: oneshot::Sender<Result<(), PeerCommandError>>,
     },
@@ -1005,6 +1034,7 @@ impl PeerCommand {
                 | Self::StopForReconnect { .. }
                 | Self::BfdDown
                 | Self::Shutdown
+                | Self::ShutdownForReplacement { .. }
                 | Self::PurgeReset
                 | Self::AdministrativeReset { .. }
                 | Self::CollisionDump
@@ -1486,6 +1516,11 @@ struct RetainedConnectionValue {
     retained: Option<crate::session::RetainedConnection>,
     /// Even clearing retention is actor progress that inheritance must preserve.
     session_written: bool,
+    /// An acknowledged forward import change that the manager has not yet
+    /// settled still owes this retention's end. The FSM clears the cell on
+    /// every Established transition, so a retention created after the change
+    /// starts without this flag; a restore and every end clear it too.
+    import_purge: bool,
 }
 
 impl RetainedConnectionState {
@@ -1498,15 +1533,65 @@ impl RetainedConnectionState {
 
     pub(crate) fn set(&self, retained: Option<crate::session::RetainedConnection>) {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // Retention starts only after an Established transition cleared the
+        // cell, so an obligation cannot survive into a later retention. A
+        // same-retention write (a carrier refresh) changes no presence and
+        // keeps an outstanding claim.
+        if current.retained.is_some() != retained.is_some() {
+            current.import_purge = false;
+        }
         current.retained = retained;
         current.session_written = true;
     }
 
+    /// Take whatever retention this cell still names, if any. Only a caller
+    /// whose actor has joined may use this: a live actor's transitions also
+    /// write the cell. A stopped actor's purge obligation does not outlive it.
+    #[doc(hidden)]
+    pub fn take(&self) -> Option<u64> {
+        let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let retained = current.retained.take()?;
+        current.session_written = true;
+        current.import_purge = false;
+        Some(retained.session_id)
+    }
+
+    /// Bind the retention this cell holds as the one a forward import change
+    /// must end. False when there is no retention to end.
+    pub(crate) fn bind_import_purge(&self) {
+        let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        current.import_purge = current.retained.is_some();
+    }
+
+    /// Drop an unfired import purge obligation: a restore reinstates the
+    /// chain the retained rows were accepted under.
+    pub(crate) fn clear_import_purge(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .import_purge = false;
+    }
+
+    pub(crate) fn import_purge(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .import_purge
+    }
+
+    /// Carry a stopped predecessor's retention into a replacement that has
+    /// not written its own state. The same retained connection keeps an
+    /// outstanding claim; a retention or an end this successor creates
+    /// clears it on its own.
     fn inherit(&self, previous: &Self) {
-        let retained = previous.get();
+        let (retained, import_purge) = {
+            let value = previous.0.lock().unwrap_or_else(PoisonError::into_inner);
+            (value.retained, value.import_purge)
+        };
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if !current.session_written {
             current.retained = retained;
+            current.import_purge = import_purge;
         }
     }
 }
@@ -1620,6 +1705,44 @@ impl RibRegistrationState {
         let behind = self.pending_tail();
         *self.tail() = Some(gate);
         crate::session::inbound::HeldTail { held, behind }
+    }
+
+    /// End retention a stopped actor left behind, ordered behind its own
+    /// pending hand-off and ahead of any successor's `PeerUp`.
+    ///
+    /// A mailbox with room takes the owner-checked late end immediately; the
+    /// successor does not exist yet. When the mailbox is full, or a predecessor
+    /// tail is still being delivered, this publishes a tail the successor
+    /// inherits, and an owning task waits for that predecessor before sending.
+    /// The end keeps its session id, so the RIB applies it only to that
+    /// retention owner.
+    pub fn enqueue_retained_purge(
+        &self,
+        rib_tx: mpsc::Sender<RibUpdate>,
+        peer: PeerId,
+        session_id: u64,
+    ) {
+        let update =
+            crate::session::inbound::late_session_end(RibUpdate::PeerDown { peer, session_id });
+        if self.pending_tail().is_none() {
+            match rib_tx.try_send(update) {
+                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => return,
+                Err(mpsc::error::TrySendError::Full(update)) => {
+                    self.spawn_retained_purge(rib_tx, update);
+                    return;
+                }
+            }
+        }
+        self.spawn_retained_purge(rib_tx, update);
+    }
+
+    fn spawn_retained_purge(&self, rib_tx: mpsc::Sender<RibUpdate>, update: RibUpdate) {
+        let tail = self.hold_tail();
+        tokio::spawn(async move {
+            tail.wait_prior().await;
+            let _ = rib_tx.send(update).await;
+            tail.release().await;
+        });
     }
 
     fn rollback(&self) -> std::sync::MutexGuard<'_, crate::import_rollback::RollbackEpoch> {
@@ -1807,6 +1930,17 @@ pub struct PeerHandle {
 
 /// Channel buffer size for peer commands.
 const COMMAND_BUFFER: usize = 8;
+
+/// Outcome of a bounded replacement shutdown: the task result and whether
+/// the actor enqueued earlier retention before it stopped.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ReplacementShutdown {
+    /// The task join result, as [`PeerHandle::shutdown_timeout`] reports it.
+    pub outcome: Result<Result<(), TransportError>, PeerShutdownError>,
+    /// The actor ended earlier retention before any stop action.
+    pub purged: bool,
+}
 
 impl PeerHandle {
     /// Arm a single read for this actor's currently registered connection.
@@ -2459,6 +2593,18 @@ impl PeerHandle {
         self.gr_retained_connection.inherit(previous);
     }
 
+    /// Whether an acknowledged forward import change still owes this
+    /// retention's end, read from the actor's published cell. False when no
+    /// purge is owed: no retention predated the change, or a later
+    /// retention, an Established transition, a restore or a stop superseded
+    /// it. The actor re-checks the flag when the ordered purge command
+    /// arrives, so this read only decides whether to send it.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn capture_import_retention_purge(&self) -> bool {
+        self.gr_retained_connection.import_purge()
+    }
+
     /// Keep the registration publication readable after joining this actor.
     #[doc(hidden)]
     #[must_use]
@@ -2637,32 +2783,84 @@ impl PeerHandle {
         self.shutdown_at(deadline_at, deadline).await
     }
 
+    /// Stop and join a session whose peer is being re-added under the same
+    /// RIB slot. The actor ends earlier retention under its own owner session
+    /// id and reports that before it starts any stop action; the caller then
+    /// knows whether the required purge was enqueued instead of inferring it
+    /// from a best-effort send. A replacement that disables the peer passes
+    /// `hard_reset` and its shutdown communication.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same outcomes as [`Self::shutdown_timeout`], in
+    /// [`ReplacementShutdown::outcome`].
+    #[doc(hidden)]
+    pub async fn shutdown_for_replacement_until(
+        self,
+        reason: Option<Bytes>,
+        hard_reset: bool,
+        deadline_at: tokio::time::Instant,
+    ) -> ReplacementShutdown {
+        let deadline = deadline_at.saturating_duration_since(tokio::time::Instant::now());
+        let (purged, ack) = oneshot::channel();
+        let (outcome, purged) = self
+            .shutdown_command_at(
+                deadline_at,
+                deadline,
+                PeerCommand::ShutdownForReplacement {
+                    reason,
+                    hard_reset,
+                    purged,
+                },
+                Some(ack),
+            )
+            .await;
+        ReplacementShutdown { outcome, purged }
+    }
+
     async fn shutdown_at(
-        mut self,
+        self,
         deadline_at: tokio::time::Instant,
         deadline: Duration,
     ) -> Result<Result<(), TransportError>, PeerShutdownError> {
+        self.shutdown_command_at(deadline_at, deadline, PeerCommand::Shutdown, None)
+            .await
+            .0
+    }
+
+    async fn shutdown_command_at(
+        mut self,
+        deadline_at: tokio::time::Instant,
+        deadline: Duration,
+        command: PeerCommand,
+        mut ack: Option<oneshot::Receiver<()>>,
+    ) -> (Result<Result<(), TransportError>, PeerShutdownError>, bool) {
         if deadline.is_zero() {
             self.task.abort();
             let _ = self.task.await;
-            return Err(PeerShutdownError::TimedOut {
-                operation: "shutdown",
-                deadline,
-            });
+            return (
+                Err(PeerShutdownError::TimedOut {
+                    operation: "shutdown",
+                    deadline,
+                }),
+                false,
+            );
         }
-        if tokio::time::timeout_at(deadline_at, self.commands.send(PeerCommand::Shutdown))
+        if tokio::time::timeout_at(deadline_at, self.commands.send(command))
             .await
             .is_err()
         {
             self.task.abort();
             let _ = self.task.await;
-            return Err(PeerShutdownError::TimedOut {
-                operation: "shutdown",
-                deadline,
-            });
+            return (
+                Err(PeerShutdownError::TimedOut {
+                    operation: "shutdown",
+                    deadline,
+                }),
+                false,
+            );
         }
-
-        match tokio::time::timeout_at(deadline_at, &mut self.task).await {
+        let outcome = match tokio::time::timeout_at(deadline_at, &mut self.task).await {
             Ok(result) => result.map_err(PeerShutdownError::Join),
             Err(_elapsed) => {
                 self.task.abort();
@@ -2672,7 +2870,14 @@ impl PeerHandle {
                     deadline,
                 })
             }
-        }
+        };
+        // The actor reports the purge before it can finish, so a joined task
+        // has already sent it when it did. A recipient that ignored the
+        // replacement command drops the report instead.
+        let purged = ack
+            .as_mut()
+            .is_none_or(|receiver| matches!(receiver.try_recv(), Ok(())));
+        (outcome, purged)
     }
 
     /// Request a purge reset with a bounded command-channel deadline.
@@ -4813,5 +5018,89 @@ mod tests {
             elapsed, deadline,
             "shutdown_timeout must return exactly at its deadline"
         );
+    }
+
+    fn assert_retained_purge(update: RibUpdate, session_id: u64) {
+        let RibUpdate::LateSessionEnd(inner) = update else {
+            panic!("expected a late session end");
+        };
+        assert!(
+            matches!(*inner, RibUpdate::PeerDown { session_id: id, .. } if id == session_id),
+            "the purge keeps its retention owner"
+        );
+    }
+
+    async fn wait_tail_open(registration: &RibRegistrationState) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while registration.pending_tail().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the successor tail opens after the end is admitted");
+    }
+
+    #[tokio::test]
+    async fn retained_purge_enqueues_immediately_without_a_predecessor() {
+        let registration = RibRegistrationState::default();
+        let (tx, mut rx) = mpsc::channel(2);
+
+        registration.enqueue_retained_purge(tx, PeerId::UNASSIGNED, 7);
+
+        assert!(
+            registration.pending_tail().is_none(),
+            "an immediate end must not publish a successor tail"
+        );
+        assert_retained_purge(rx.try_recv().expect("the end is already queued"), 7);
+    }
+
+    #[tokio::test]
+    async fn retained_purge_waits_for_the_predecessor_tail_before_sending() {
+        let registration = RibRegistrationState::default();
+        let prior = registration.hold_tail();
+        let (tx, mut rx) = mpsc::channel(2);
+
+        registration.enqueue_retained_purge(tx, PeerId::UNASSIGNED, 7);
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "the end must not be admitted ahead of the predecessor's delivery"
+        );
+        assert!(registration.pending_tail().is_some());
+
+        prior.release().await;
+        let update = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("the end sends after the predecessor")
+            .expect("the test channel stays open");
+        assert_retained_purge(update, 7);
+        wait_tail_open(&registration).await;
+    }
+
+    #[tokio::test]
+    async fn retained_purge_holds_the_successor_tail_until_a_full_mailbox_drains() {
+        let registration = RibRegistrationState::default();
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(RibUpdate::ReleasePeer {
+            peer: PeerId::UNASSIGNED,
+        })
+        .await
+        .expect("filler");
+
+        registration.enqueue_retained_purge(tx, PeerId::UNASSIGNED, 7);
+        assert!(
+            registration.pending_tail().is_some(),
+            "a full mailbox makes the successor wait behind the end"
+        );
+        assert!(matches!(rx.try_recv(), Ok(RibUpdate::ReleasePeer { .. })));
+
+        let update = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("the end is admitted once the mailbox drains")
+            .expect("the test channel stays open");
+        assert_retained_purge(update, 7);
+        wait_tail_open(&registration).await;
     }
 }

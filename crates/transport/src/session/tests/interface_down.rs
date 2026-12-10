@@ -478,6 +478,7 @@ async fn a_retained_connection_learns_its_carrier_from_a_later_valid_snapshot() 
             .get()
             .unwrap()
             .connection
+            .expect("the accepted connection kept its stamp")
             .carrier,
         None
     );
@@ -491,6 +492,27 @@ async fn a_retained_connection_learns_its_carrier_from_a_later_valid_snapshot() 
         matches!(rib_rx.try_recv(), Ok(RibUpdate::PeerDown { .. })),
         "the learned carrier ties the removed address to the lost connection"
     );
+}
+
+/// A socket whose connection stamp could not be captured still retains its
+/// rows in the RIB, so the owner session id must survive for the purge paths
+/// that do not need link identity.
+#[tokio::test]
+async fn retention_keeps_its_owner_without_a_connection_stamp() {
+    let (mut session, _server, mut rib_rx, _tx) = established_gr_session(healthy()).await;
+    session.connection = None;
+    session.handle_tcp_disconnect();
+    session.drive_fsm(Event::TcpConnectionFails).await;
+    assert!(matches!(
+        rib_rx.try_recv(),
+        Ok(RibUpdate::PeerGracefulRestart { .. })
+    ));
+    let retained = session
+        .gr_retained_connection
+        .get()
+        .expect("retention is published without a connection stamp");
+    assert_eq!(retained.session_id, session.session_identity.id);
+    assert!(retained.connection.is_none());
 }
 
 /// A link check dropped during owned work, because its interface is up,
@@ -709,6 +731,7 @@ async fn released_candidate_keeps_own_retention(previous_retains: bool) {
             .get()
             .unwrap()
             .connection
+            .expect("the inherited connection kept its stamp")
             .carrier,
         Some(7)
     );

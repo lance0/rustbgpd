@@ -283,8 +283,18 @@ impl RibManager {
             }
             SessionTeardownDisposition::NoRegistration
             | SessionTeardownDisposition::TeardownActive => {
-                let ordinary = !self.in_graceful_restart(peer);
-                self.peer_down_teardown_inner(peer, ordinary);
+                // A terminal purge of retained input has no writer to restore,
+                // so an unregistered peer's retention is over: it takes the
+                // same departure path as any other reset. Eligibility is
+                // decided inside `clear_peer_adj_rib_in_inner`, where a
+                // refusal or a fan-out that fits one turn is counted as the
+                // cause it actually is. Testing detachment eligibility here
+                // would misreport both as an ineligible shape and skip the
+                // paged fan-out. A still-registered session keeps its GR
+                // retention for the returning peer.
+                let pace = !self.in_graceful_restart(peer)
+                    || matches!(disposition, SessionTeardownDisposition::NoRegistration);
+                self.peer_down_teardown_inner(peer, pace);
             }
         }
         if !matches!(disposition, SessionTeardownDisposition::DiscardStale) {

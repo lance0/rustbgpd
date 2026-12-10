@@ -291,20 +291,43 @@ impl PeerManager {
         };
         // One roster publication for the whole generation (ADR-0136).
         let batch = self.peers.begin_batch();
+        self.begin_import_retention_scope();
         let outcome =
             Box::pin(self.apply_reload_generation_inner(candidate, actions, datasets)).await;
         self.peers.end_batch(batch);
-        if matches!(outcome, ReloadGenerationOutcome::Applied(_)) {
-            if let Err(error) = self.commit_bfd_reload(prepared).await {
-                self.fence_bfd_reload().await;
-                return ReloadGenerationOutcome::CompensationAmbiguous(error);
+        match outcome {
+            ReloadGenerationOutcome::Applied(receipt) => {
+                match self.commit_bfd_reload(prepared).await {
+                    Ok(()) => match self.end_import_retention_scope(true).await {
+                        Ok(()) => ReloadGenerationOutcome::Applied(receipt),
+                        // The generation committed; only the ordered retention
+                        // end is unconfirmed, so runtime state is unknown.
+                        Err(failure) => ReloadGenerationOutcome::CompensationAmbiguous(format!(
+                            "policy committed but retained-route purges were not admitted: {}",
+                            failure.message
+                        )),
+                    },
+                    Err(error) => {
+                        // BFD did not commit, so the generation is ambiguous.
+                        // Drop only the tentative claims it collected; earlier
+                        // committed unconfirmed claims stay owed.
+                        self.fence_bfd_reload().await;
+                        let _ = self.end_import_retention_scope(false).await;
+                        ReloadGenerationOutcome::CompensationAmbiguous(error)
+                    }
+                }
             }
-        } else if matches!(outcome, ReloadGenerationOutcome::CompensationAmbiguous(_)) {
-            self.fence_bfd_reload().await;
-        } else {
-            self.abort_bfd_reload();
+            ReloadGenerationOutcome::CompensationAmbiguous(error) => {
+                self.fence_bfd_reload().await;
+                let _ = self.end_import_retention_scope(false).await;
+                ReloadGenerationOutcome::CompensationAmbiguous(error)
+            }
+            outcome => {
+                self.abort_bfd_reload();
+                let _ = self.end_import_retention_scope(false).await;
+                outcome
+            }
         }
-        outcome
     }
 
     /// Apply `candidate` as one owned generation. `actions` is the session
@@ -400,7 +423,7 @@ impl PeerManager {
         //    identity is at stake yet, so a failure here costs nothing beyond
         //    restoring the conditional install above.
         match self
-            .apply_resolved_policy_snapshot_with_prestage_reads(
+            .apply_resolved_policy_snapshot_nested(
                 resolved.policy_targets,
                 true,
                 OperatorReadAdmission::Served,
@@ -500,7 +523,7 @@ impl PeerManager {
         for (next, prior) in resolved.hot {
             let peer = PeerKey::new(next.address, next.interface.clone());
             let latch = self.max_prefix_latches.get(&peer).cloned();
-            match self.hot_update_peer_in_place_owned(next).await {
+            match self.hot_update_peer_in_place_owned_inner(next).await {
                 OwnedHotUpdatePeerOutcome::Success => applied.hot_priors.push((prior, latch)),
                 OwnedHotUpdatePeerOutcome::RejectedNoEffect(error) => {
                     return self

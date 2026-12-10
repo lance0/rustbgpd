@@ -15,6 +15,7 @@ fn recording_admin_handle() -> (
     let task_starts = starts.clone();
     let task = tokio::spawn(async move {
         while let Some(command) = session_rx.recv().await {
+            let command = crate::peer_manager::test_support::acknowledge_test_shutdown(command);
             match command {
                 PeerCommand::Start => {
                     task_starts.fetch_add(1, Ordering::SeqCst);
@@ -328,6 +329,7 @@ async fn failed_admin_down_stop_enqueue_is_retried_by_the_next_reload() {
     let task = tokio::spawn(async move {
         let _ = gate_rx.await;
         while let Some(command) = session_rx.recv().await {
+            let command = crate::peer_manager::test_support::acknowledge_test_shutdown(command);
             match command {
                 PeerCommand::Stop { reason } => {
                     let _ = stop_tx.send(reason);

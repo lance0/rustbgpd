@@ -1110,6 +1110,21 @@ pub struct PeerManager {
     /// config transaction. Consumed only by commit; restore/replacement clear
     /// it without retiring series.
     staged_policy_routes_prior: Option<policy::InstalledPolicyRoutesReachability>,
+    /// Import changes a session acknowledged for a forward chain, waiting for
+    /// the outer operation's commit point to end the GR/LLGR retention they
+    /// predate. Inner applies only append; the explicit outer entry drains or
+    /// drops them. A config-staged transaction keeps them past its apply
+    /// commands for the persistence boundary's commit.
+    pending_import_retention: BTreeSet<PeerKey>,
+    /// Committed claims whose ordered purge was not confirmed. A retry that
+    /// changes nothing collects no new claim, so every later commit also
+    /// retries these; the actor drops an entry once its claim is gone or a
+    /// newer retention supersedes it.
+    outstanding_import_retention: BTreeSet<PeerKey>,
+    /// True inside an explicit outer import-retention scope. Inner applies
+    /// never open one; honor fan-outs consult it so they cannot drain a
+    /// transaction they run inside.
+    import_retention_scope_open: bool,
     /// Resolved dynamic neighbor ranges for prefix-based auto-accept.
     dynamic_ranges: Vec<DynamicRange>,
     /// Current number of active dynamic peers (for limit enforcement).
@@ -1124,14 +1139,16 @@ pub struct PeerManager {
     /// neighbor is deleted, so a reconfigure keeps the neighbor's `PeerId`;
     /// a deletion releases it, so a re-added neighbor gets a new one.
     rib_peers: BTreeMap<PeerKey, rustbgpd_transport::RibPeerSlot>,
-    /// The registration of the last primary session detached from a neighbor
-    /// that keeps its `rib_peers` slot (a reconfigure, reload or rollback
-    /// re-add), with that session's id. The re-added session inherits it, so
-    /// its `PeerUp` names the old session and waits for an aborted session's
-    /// late end. Removed once the re-added session is provisioned, or when
-    /// the slot is released; a failed add keeps it for the rollback restore.
-    detached_registrations:
-        BTreeMap<PeerKey, (rustbgpd_transport::handle::RibRegistrationState, u64)>,
+    /// What the last primary session detached from a neighbor that keeps its
+    /// `rib_peers` slot (a reconfigure, reload or rollback re-add) leaves for
+    /// the re-add: its RIB registration, its session id, and the shared
+    /// retained-route cell, final once the actor has joined. The re-added
+    /// session inherits them before starting, so its `PeerUp` names the old
+    /// session and waits for an aborted session's late end, and a second
+    /// rebuild or import change before it reconnects still ends the rows.
+    /// Removed once the re-added session is provisioned, or when the slot is
+    /// released; a failed add keeps it for the rollback restore.
+    detached_registrations: BTreeMap<PeerKey, lifecycle::DetachedRegistration>,
     /// Idle dynamic neighbors kept, with their `rib_peers` slot, while
     /// graceful restart may still hold routes on either side. Each still
     /// counts in `dynamic_peer_count`.
@@ -2324,6 +2341,9 @@ impl PeerManager {
             policy_event_history: VecDeque::new(),
             config_snapshot_staged: false,
             staged_policy_routes_prior: None,
+            pending_import_retention: BTreeSet::new(),
+            outstanding_import_retention: BTreeSet::new(),
+            import_retention_scope_open: false,
             dynamic_ranges: Self::parse_dynamic_ranges(&current_config),
             dynamic_peer_count: 0,
             neighbor_counters: BTreeMap::new(),
@@ -3137,7 +3157,8 @@ impl PeerManager {
                     self.reap_retired_policy_routes(&prior);
                 }
                 self.config_snapshot_staged = false;
-                let _ = reply.send(());
+                let result = boxed(|| self.commit_import_retention()).await;
+                let _ = reply.send(result.map_err(|failure| failure.code));
             }
             PeerManagerCommand::RuntimeConfigSnapshot { reply } => {
                 let result = raw_config_document_bounded(&mut self.current_config)
@@ -3748,6 +3769,9 @@ impl PeerManager {
                             self.local_forwarding_state.publish_fib(&self.current_config.fib_tables);
                             self.config_snapshot_staged = false;
                             self.staged_policy_routes_prior = None;
+                            // A staged transaction's claims belong to a
+                            // snapshot this replacement supersedes.
+                            self.discard_pending_import_retention();
                         // #338: rebuild the live dynamic-neighbor accept-matcher so
                         // [[dynamic_neighbors]] edits applied via SIGHUP take effect
                         // (previously only `current_config` was swapped). The shared
@@ -3844,6 +3868,9 @@ impl PeerManager {
                             reply,
                         }) => {
                             self.staged_policy_routes_prior = None;
+                            // A new stage supersedes any earlier staged
+                            // transaction that never reached a commit.
+                            self.discard_pending_import_retention();
                             let policy_routes_prior =
                                 self.installed_policy_routes_reachability();
                             let result = match scope {
@@ -3902,6 +3929,9 @@ impl PeerManager {
                             );
                             self.config_snapshot_staged = false;
                             self.staged_policy_routes_prior = None;
+                            // The transaction never reached its commit point;
+                            // its restore already cleared the actors' claims.
+                            self.discard_pending_import_retention();
                             self.metrics.record_policy_generation_loaded();
                             if rollback.scope == TransactionConfigScope::Full {
                                 self.reap_dynamic_peers_not_allowed_by_current_ranges()

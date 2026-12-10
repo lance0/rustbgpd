@@ -585,6 +585,7 @@ fn stalled_policy_query_handle() -> PeerHandle {
     let task = tokio::spawn(async move {
         let mut held_queries = Vec::new();
         while let Some(command) = command_rx.recv().await {
+            let command = super::test_support::acknowledge_test_shutdown(command);
             if matches!(command, rustbgpd_transport::PeerCommand::Shutdown) {
                 break;
             }
@@ -603,6 +604,7 @@ fn recording_runtime_config_handle() -> (PeerHandle, mpsc::UnboundedReceiver<u16
     let (seen_tx, seen_rx) = mpsc::unbounded_channel();
     let task = tokio::spawn(async move {
         while let Some(command) = command_rx.recv().await {
+            let command = super::test_support::acknowledge_test_shutdown(command);
             match command {
                 PeerCommand::UpdateRuntimeConfig { config, reply } => {
                     let _ = seen_tx.send(config.gr_peer_restart_time_max);
@@ -637,6 +639,7 @@ fn established_export_policy_test_session_with_queries(
     let task_queries = Arc::clone(&queries);
     let task = tokio::spawn(async move {
         while let Some(command) = session_rx.recv().await {
+            let command = super::test_support::acknowledge_test_shutdown(command);
             match command {
                 PeerCommand::UpdateExportPolicy { reply, .. } => {
                     let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
@@ -711,6 +714,7 @@ fn rollback_ordering_policy_session(
         let mut export_attempts = 0;
         let mut refresh_attempts = 0;
         while let Some(command) = session_rx.recv().await {
+            let command = super::test_support::acknowledge_test_shutdown(command);
             match command {
                 PeerCommand::UpdateImportPolicy { reply, .. } => {
                     let _ = reply.send(Ok(()));
@@ -809,6 +813,7 @@ fn stalled_export_policy_test_session(
     let task = tokio::spawn(async move {
         let mut entered_tx = Some(entered_tx);
         while let Some(command) = session_rx.recv().await {
+            let command = super::test_support::acknowledge_test_shutdown(command);
             match command {
                 PeerCommand::UpdateExportPolicy { reply, .. } => {
                     if let Some(entered) = entered_tx.take() {
@@ -982,6 +987,7 @@ fn max_prefix_on_command_peer_handle(
     let task = tokio::spawn(async move {
         let mut emitted = 0;
         while let Some(command) = session_rx.recv().await {
+            let command = super::test_support::acknowledge_test_shutdown(command);
             let command = unconditional_collision_dump(command);
             let terminal = matches!(&command, PeerCommand::CollisionDump | PeerCommand::Shutdown);
             let should_emit = match command {
@@ -1110,6 +1116,7 @@ fn fake_peer_handle_with_route_refresh_reply(
     let task = tokio::spawn(async move {
         let mut pending_route_refresh_replies = Vec::new();
         while let Some(cmd) = session_rx.recv().await {
+            let cmd = crate::peer_manager::test_support::acknowledge_test_shutdown(cmd);
             match cmd {
                 PeerCommand::Start => {
                     counters.start.fetch_add(1, Ordering::SeqCst);
@@ -1264,6 +1271,7 @@ fn purge_back_to_idle_peer_handle(
     let (commands, mut command_rx) = mpsc::channel(8);
     let task = tokio::spawn(async move {
         while let Some(command) = command_rx.recv().await {
+            let command = super::test_support::acknowledge_test_shutdown(command);
             match command {
                 PeerCommand::PurgeReset => {
                     notify_tx
@@ -1621,6 +1629,7 @@ fn import_recording_handle(
         let mut queries = 0usize;
         let mut current = prior;
         while let Some(cmd) = session_rx.recv().await {
+            let cmd = crate::peer_manager::test_support::acknowledge_test_shutdown(cmd);
             match cmd {
                 PeerCommand::QueryState { reply } => {
                     queries += 1;
@@ -1782,6 +1791,7 @@ fn acking_counted_policy_handle(peer_addr: IpAddr, counters: Arc<FakePeerCounter
     let (session_tx, mut session_rx) = mpsc::channel::<PeerCommand>(8);
     let task = tokio::spawn(async move {
         while let Some(cmd) = session_rx.recv().await {
+            let cmd = crate::peer_manager::test_support::acknowledge_test_shutdown(cmd);
             match cmd {
                 PeerCommand::QueryState { reply } => {
                     counters.query_state.fetch_add(1, Ordering::SeqCst);
@@ -1892,6 +1902,7 @@ fn acking_policy_handle(peer_addr: IpAddr, state: SessionState) -> PeerHandle {
     let (session_tx, mut session_rx) = mpsc::channel::<PeerCommand>(8);
     let task = tokio::spawn(async move {
         while let Some(cmd) = session_rx.recv().await {
+            let cmd = crate::peer_manager::test_support::acknowledge_test_shutdown(cmd);
             match cmd {
                 PeerCommand::QueryState { reply } => {
                     let _ = reply.send(PeerSessionState {
@@ -2094,6 +2105,7 @@ mod dynamic_retention;
 mod events;
 mod export_cohorts;
 mod forwarding_state;
+mod gr_static_reload;
 mod import_roster;
 mod inbound_admission;
 mod lifecycle;

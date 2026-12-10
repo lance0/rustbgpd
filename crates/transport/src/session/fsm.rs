@@ -462,10 +462,10 @@ impl PeerSession {
     /// so a later address or interface removal still maps to it.
     fn remember_link_carriers(&mut self, snapshot: &LinkSnapshot) {
         if let Some(mut retained) = self.gr_retained_connection.get().filter(|r| r.ebgp) {
-            if let Some(carrier) =
-                snapshot.carrier(retained.connection.local, retained.connection.remote)
+            if let Some(connection) = retained.connection.as_mut()
+                && let Some(carrier) = snapshot.carrier(connection.local, connection.remote)
             {
-                retained.connection.carrier = Some(carrier);
+                connection.carrier = Some(carrier);
             }
             self.gr_retained_connection.set(Some(retained));
         }
@@ -495,7 +495,7 @@ impl PeerSession {
         snapshot: &LinkSnapshot,
     ) -> Option<(super::RetainedConnection, LinkDown)> {
         let retained = self.gr_retained_connection.get().filter(|r| r.ebgp)?;
-        let connection = retained.connection;
+        let connection = retained.connection?;
         let down =
             snapshot.connection_down(connection.local, connection.remote, connection.carrier)?;
         Some((retained, down))
@@ -1746,16 +1746,18 @@ impl PeerSession {
                         });
                     // Remember which connection the retained routes came
                     // from, so a confirmed interface-down that arrives after
-                    // this transport loss can still purge them.
+                    // this transport loss can still purge them. The session
+                    // id is published even when no connection stamp could be
+                    // taken: the RIB retains the rows either way, and purge
+                    // ownership must not depend on link identity.
                     let ebgp = self.peer_is_ebgp();
-                    self.gr_retained_connection
-                        .set(gr_update.as_ref().and(self.connection).map(|connection| {
-                            super::RetainedConnection {
-                                connection,
-                                ebgp,
-                                session_id: self.session_identity.id,
-                            }
-                        }));
+                    self.gr_retained_connection.set(gr_update.as_ref().map(|_| {
+                        super::RetainedConnection {
+                            connection: self.connection,
+                            ebgp,
+                            session_id: self.session_identity.id,
+                        }
+                    }));
 
                     self.negotiated = None;
                     self.ipv6_unicast_withheld = false;

@@ -36,6 +36,20 @@ fn retain(session: &mut PeerSession, retention: Retention, notification_gr: bool
     session.negotiated = Some(Arc::new(negotiated));
 }
 
+/// A replacement stop command and the receipt its actor reports once earlier
+/// retention is enqueued, before any stop action.
+fn replacement_shutdown() -> (PeerCommand, oneshot::Receiver<()>) {
+    let (purged, receipt) = oneshot::channel();
+    (
+        PeerCommand::ShutdownForReplacement {
+            reason: None,
+            hard_reset: false,
+            purged,
+        },
+        receipt,
+    )
+}
+
 /// One Established session holding one received route in a real RIB.
 async fn session_with_one_route(
     retention: Retention,
@@ -340,6 +354,260 @@ async fn a_reset_or_stop_in_any_state_purges_routes_retained_by_an_earlier_close
         "(command, retention, state at the command, routes retained as stale, \
          Loc-RIB routes, state after, reconnect timer armed)"
     );
+}
+
+/// A replacement stop ends retention an earlier connection left behind,
+/// under that retention's owner session id, before the FSM stop runs. Plain
+/// shutdown keeps it; only the replacement command claims it.
+#[tokio::test(start_paused = true)]
+async fn a_replacement_shutdown_purges_retention_an_earlier_close_created() {
+    for retention in [Retention::Gr, Retention::Llgr] {
+        let (mut rib, mut session, _peer) = session_with_one_route(retention, false).await;
+        let rib_peer = session.rib_peer();
+        tcp_fails(&mut session).await;
+        rib.release().await;
+        assert_eq!(
+            rib.retained_stale(rib_peer).await,
+            1,
+            "{retention:?}: the earlier close retained its row"
+        );
+
+        let (command, mut purged) = replacement_shutdown();
+        let _ = session.handle_command(command).await;
+        assert!(
+            purged.try_recv().is_ok(),
+            "{retention:?}: the actor reports the purge before stopping"
+        );
+        rib.release().await;
+        assert_eq!(
+            rib.retained_stale(rib_peer).await,
+            0,
+            "{retention:?}: the replacement ends the earlier connection's retention"
+        );
+        assert_eq!(rib.loc_rib_count().await, 0);
+        assert_eq!(
+            rib.ends,
+            vec![("PeerGracefulRestart", 1), ("PeerDown", 1)],
+            "{retention:?}: the end names the retention owner"
+        );
+    }
+}
+
+/// A replacement's purge is closure, not best-effort input: when the RIB
+/// mailbox is full the actor exits with it held, and the hand-off delivers it
+/// in order after the session is gone.
+#[tokio::test(start_paused = true)]
+async fn a_replacement_shutdown_delivers_its_purge_after_exiting_with_a_full_mailbox() {
+    let (mut rib, mut session, _peer) = session_with_one_route(Retention::Gr, false).await;
+    let rib_peer = session.rib_peer();
+    tcp_fails(&mut session).await;
+    rib.release().await;
+    assert_eq!(rib.retained_stale(rib_peer).await, 1);
+
+    rib.hold_full();
+    let (command, mut purged) = replacement_shutdown();
+    let _ = session.handle_command(command).await;
+    assert!(
+        purged.try_recv().is_ok(),
+        "the actor reports the purge before stopping"
+    );
+    drop(session);
+    rib.release().await;
+    assert_eq!(
+        rib.retained_stale(rib_peer).await,
+        0,
+        "the hand-off delivers the held purge after the session exits"
+    );
+    assert_eq!(rib.loc_rib_count().await, 0);
+    assert_eq!(
+        rib.ends.last(),
+        Some(&("PeerDown", 1)),
+        "the purge keeps its retention owner"
+    );
+}
+
+/// The replacement's purge must not overtake a predecessor whose hand-off is
+/// still delivering: admitted first, the RIB would discard it for having no
+/// retention owner and the predecessor's restart end would then retain rows
+/// nobody can end. The wait survives the actor's exit.
+#[tokio::test(start_paused = true)]
+async fn a_replacement_purge_waits_for_the_predecessor_delivery() {
+    let (mut rib, mut session, _peer) = session_with_one_route(Retention::Gr, false).await;
+    let rib_peer = session.rib_peer();
+    tcp_fails(&mut session).await;
+    rib.release().await;
+    assert_eq!(rib.retained_stale(rib_peer).await, 1);
+
+    // A predecessor hand-off still open, as a replacement actor inherits it.
+    let prior = session.established.registration().hold_tail();
+    let (command, mut purged) = replacement_shutdown();
+    let _ = session.handle_command(command).await;
+    assert!(
+        purged.try_recv().is_ok(),
+        "the actor reports the purge before stopping"
+    );
+    drop(session);
+    rib.release().await;
+    assert!(
+        !rib.ends.contains(&("PeerDown", 1)),
+        "the purge waits for the predecessor's delivery"
+    );
+
+    prior.release().await;
+    rib.release().await;
+    assert_eq!(
+        rib.ends.last(),
+        Some(&("PeerDown", 1)),
+        "the purge is delivered after the predecessor"
+    );
+    assert_eq!(rib.retained_stale(rib_peer).await, 0);
+    assert_eq!(rib.loc_rib_count().await, 0);
+}
+
+/// The replacement begins detaching an actor that holds an earlier
+/// connection's retention, and the actor reaches Established before the
+/// replacement stop is handled. The stop's own teardown creates new
+/// retention; ending the earlier one must not touch it, and the replacement
+/// inherits the new state.
+#[tokio::test(start_paused = true)]
+async fn a_replacement_shutdown_keeps_retention_its_established_stop_creates() {
+    let (mut rib, mut session, _peer) = session_with_one_route(Retention::Gr, false).await;
+    let rib_peer = session.rib_peer();
+    tcp_fails(&mut session).await;
+    rib.release().await;
+    assert_eq!(
+        rib.retained_stale(rib_peer).await,
+        1,
+        "the earlier connection left a retained row"
+    );
+
+    // The actor establishes before the replacement stop is handled.
+    let (client, _peer) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    let _ = session.handle_command(PeerCommand::Start).await;
+    session
+        .drive_fsm(Event::OpenReceived(rustbgpd_wire::OpenMessage {
+            version: 4,
+            my_as: 65002,
+            hold_time: 90,
+            bgp_identifier: Ipv4Addr::new(10, 0, 0, 2),
+            capabilities: vec![
+                Capability::MultiProtocol {
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                },
+                Capability::FourOctetAs { asn: 65002 },
+            ],
+        }))
+        .await;
+    session.drive_fsm(Event::KeepaliveReceived).await;
+    assert_eq!(session.fsm.state(), SessionState::Established);
+    retain(&mut session, Retention::Gr, true);
+    receive(&mut session, first());
+    session.process_read_buffer().await;
+    rib.release().await;
+    assert_eq!(
+        rib.loc_rib_count().await,
+        1,
+        "the new connection installed its row"
+    );
+    let mark = rib.ends.len();
+
+    let (command, mut purged) = replacement_shutdown();
+    let _ = session.handle_command(command).await;
+    assert!(
+        purged.try_recv().is_ok(),
+        "the actor reports the purge before stopping"
+    );
+    rib.release().await;
+    assert_eq!(session.fsm.state(), SessionState::Idle);
+    assert_eq!(
+        &rib.ends[mark..],
+        &[("PeerGracefulRestart", 1)],
+        "only the stop's own Established teardown ends the session"
+    );
+    assert_eq!(
+        rib.retained_stale(rib_peer).await,
+        1,
+        "the retention this stop created survives the replacement purge"
+    );
+    assert_eq!(rib.loc_rib_count().await, 1);
+    assert_eq!(
+        session
+            .gr_retained_connection
+            .get()
+            .map(|retained| retained.session_id),
+        Some(1),
+        "the replacement inherits the retention owner"
+    );
+}
+
+/// Drive a fresh connection to `state` with Graceful Restart configured; the
+/// N bit is negotiated when the peer's OPEN arrives. Returns the peer end.
+async fn replacement_stop_peer(state: SessionState) -> (PeerSession, TcpStream) {
+    let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+    session.config.peer.graceful_restart = true;
+    session.fsm = rustbgpd_fsm::Session::new(session.config.peer.clone());
+    let (client, peer) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    session.drive_fsm(Event::ManualStart).await;
+    assert_eq!(session.fsm.state(), SessionState::OpenSent);
+    if state == SessionState::OpenConfirm {
+        session
+            .drive_fsm(Event::OpenReceived(notification_gr_open(false)))
+            .await;
+        assert_eq!(session.fsm.state(), SessionState::OpenConfirm);
+    }
+    (session, peer)
+}
+
+/// A replacement that disables the peer stops like a final `Stop` in every
+/// state, not only Established: in OpenSent/OpenConfirm the FSM stop is what
+/// sends the Cease before TCP closes, and under the N bit it is a Hard Reset
+/// (RFC 8538 §5.1) so a Notification-GR helper does not keep our routes.
+/// Mutation-red: dropping the `hard_reset` term from the guard closes TCP
+/// with no NOTIFICATION, and the peer read fails at EOF.
+#[tokio::test(start_paused = true)]
+async fn a_disabling_replacement_outside_established_sends_its_cease() {
+    let communication = rustbgpd_wire::notification::encode_shutdown_communication("disabled");
+    for state in [SessionState::OpenSent, SessionState::OpenConfirm] {
+        let (mut session, mut peer) = replacement_stop_peer(state).await;
+        let (purged, mut receipt) = oneshot::channel();
+        assert_eq!(
+            session
+                .handle_command(PeerCommand::ShutdownForReplacement {
+                    reason: Some(communication.clone()),
+                    hard_reset: true,
+                    purged,
+                })
+                .await,
+            ControlFlow::Break(()),
+            "{state:?}: the replacement command ends the actor"
+        );
+        assert!(
+            receipt.try_recv().is_ok(),
+            "{state:?}: the actor reports the replacement purge before stopping"
+        );
+
+        let wire = read_until_notification(&mut peer).await;
+        assert_eq!(wire.code, NotificationCode::Cease);
+        let (subcode, data) = if state == SessionState::OpenConfirm {
+            let mut data = vec![
+                NotificationCode::Cease.as_u8(),
+                cease_subcode::ADMINISTRATIVE_SHUTDOWN,
+            ];
+            data.extend_from_slice(&communication);
+            (cease_subcode::HARD_RESET, data)
+        } else {
+            (
+                cease_subcode::ADMINISTRATIVE_SHUTDOWN,
+                communication.to_vec(),
+            )
+        };
+        assert_eq!(wire.subcode, subcode, "{state:?}: wire subcode");
+        assert_eq!(wire.data.as_ref(), data.as_slice(), "{state:?}: wire data");
+        assert_eq!(session.fsm.state(), SessionState::Idle);
+    }
 }
 
 /// Guard: every teardown that is not an administrative reset or a final stop

@@ -1112,9 +1112,14 @@ impl ConnectionStamp {
 
 /// The connection whose routes the RIB is holding under GR/LLGR after an
 /// ordinary transport loss, and whether that session was eBGP.
+///
+/// The connection stamp is optional: a socket whose local/peer address cannot
+/// be read still retains its routes in the RIB and must retain its owner
+/// session id, so the session id is authoritative even when link failover has
+/// no connection identity to match.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RetainedConnection {
-    pub(super) connection: ConnectionStamp,
+    pub(super) connection: Option<ConnectionStamp>,
     pub(super) ebgp: bool,
     pub(super) session_id: u64,
 }

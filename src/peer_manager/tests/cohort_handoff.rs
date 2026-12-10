@@ -4151,7 +4151,9 @@ impl FailedCohortRestore {
 
     async fn finish(mut self) {
         for peer in self.peers {
-            self.manager.delete_peer(key(peer), false).await.unwrap();
+            Box::pin(self.manager.delete_peer(key(peer), false))
+                .await
+                .unwrap();
         }
     }
 }

@@ -1640,7 +1640,7 @@ async fn fake_peer_manager(
                 let _ = reply.send(());
             }
             PeerManagerCommand::CommitConfigSnapshotStage { reply } => {
-                let _ = reply.send(());
+                let _ = reply.send(Ok(()));
             }
             _ => panic!("unexpected peer-manager command in config transaction test"),
         }
@@ -2058,7 +2058,7 @@ async fn fake_snapshot_peer_manager_recording_bounces_and_purges(
                 )));
             }
             PeerManagerCommand::CommitConfigSnapshotStage { reply } => {
-                let _ = reply.send(());
+                let _ = reply.send(Ok(()));
             }
             PeerManagerCommand::RuntimeConfigSnapshot { reply } => {
                 let _ = reply.send(Ok(rustbgpd_api::peer_types::RuntimeConfigSnapshotReply {
@@ -2193,7 +2193,7 @@ async fn fake_snapshot_peer_manager_with_plans(
                 let _ = reply.send(Ok(attach_committed_candidate(plan, &candidate_toml)));
             }
             PeerManagerCommand::CommitConfigSnapshotStage { reply } => {
-                let _ = reply.send(());
+                let _ = reply.send(Ok(()));
             }
             PeerManagerCommand::RuntimeConfigSnapshot { reply } => {
                 let _ = reply.send(Ok(rustbgpd_api::peer_types::RuntimeConfigSnapshotReply {
@@ -2517,7 +2517,7 @@ async fn fake_live_policy_peer_manager(
                 }
             }
             PeerManagerCommand::CommitConfigSnapshotStage { reply } => {
-                let _ = reply.send(());
+                let _ = reply.send(Ok(()));
             }
             PeerManagerCommand::RuntimeConfigSnapshot { reply } => {
                 let _ = reply.send(Ok(rustbgpd_api::peer_types::RuntimeConfigSnapshotReply {
@@ -4312,7 +4312,7 @@ families = ["ipv4_unicast"]
                     let _ = reply.send(());
                 }
                 PeerManagerCommand::CommitConfigSnapshotStage { reply } => {
-                    let _ = reply.send(());
+                    let _ = reply.send(Ok(()));
                 }
                 _ => panic!("unexpected peer-manager command in v3 FIB harness"),
             }
@@ -5021,6 +5021,27 @@ async fn assert_ambiguous_apply_failure_wedges(
         "boot revert must consume authority"
     );
     err
+}
+
+#[tokio::test]
+async fn unconfirmed_retained_routes_after_persistence_fence_the_transaction() {
+    use rustbgpd_api::runtime_config_settlement::RuntimeConfigPolicyFailureCode;
+
+    let (tx, mut rx) = mpsc::channel(1);
+    let deny_finalization = async {
+        let Some(PeerManagerCommand::CommitConfigSnapshotStage { reply }) = rx.recv().await else {
+            panic!("expected durable snapshot finalization")
+        };
+        reply
+            .send(Err(RuntimeConfigPolicyFailureCode::SessionApplyRejected))
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(commit_config_snapshot_stage(&tx), deny_finalization);
+    let failure = result.expect_err("unconfirmed withdrawals cannot be a clean commit");
+    assert_eq!(
+        failure.fence_reason,
+        Some(RuntimeConfigFenceReason::KnownDivergence)
+    );
 }
 
 /// LAN-277 window (a): the candidate persisted, then finalization
@@ -12797,7 +12818,7 @@ async fn enumerated_live_policy_peer(
                 }
             }
             PeerManagerCommand::CommitConfigSnapshotStage { reply } => {
-                transaction_test_reply(reply, (), fault).await;
+                transaction_test_reply(reply, Ok(()), fault).await;
             }
             _ => unreachable!(),
         }
