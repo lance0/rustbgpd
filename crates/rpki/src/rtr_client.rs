@@ -574,11 +574,14 @@ impl RtrClient {
         // A configured per-cache cap above the default transaction cap
         // raises the transaction cap with it: the fixed 4M default would
         // refuse a config the operator raised on purpose. The wire-byte
-        // budget backstops the raise only once both caps exceed about
-        // 22M records: it allows 22M of the 12-byte ASPA withdrawal
-        // PDUs (the smallest), and staged records run about 2.7x wire
-        // size (32 B per 12 B withdrawal, 24 B per 20 B IPv4 PDU), which
-        // is about 716 MB, or up to about 1 GB with Vec growth.
+        // budget backstops the raise, and how early it binds depends on
+        // the PDU mix: 268435456 bytes allows at most 22M records (the
+        // 12-byte ASPA withdrawal PDU, the smallest) and larger PDUs hit
+        // it sooner (8.4M of the 32-byte IPv6 Prefix PDU), so a
+        // transaction between those points fails on bytes even with a
+        // 10M record cap. Staging adds allocation beyond the wire bytes
+        // (about 2.7x: 32 B per 12 B withdrawal, 24 B per 20 B IPv4
+        // PDU).
         self.max_transaction_records = MAX_TRANSACTION_RECORDS.max(max_records);
         self.record_budget = budget;
         self

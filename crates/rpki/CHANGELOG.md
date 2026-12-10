@@ -10,11 +10,12 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
   4,000,000-record default: a `max_records_per_cache` above the default
   could previously make a cache refuse a transaction of
   `MAX_TRANSACTION_RECORDS + 1` records, higher than the cap the
-  operator configured. The wire-byte budget (256 MiB) backstops the
-  raise only once both caps exceed about 22M records (its smallest
-  PDU is the 12-byte ASPA withdrawal; staging costs about 2.7x wire
-  size, so the bound is about 716 MB, up to about 1 GB with Vec
-  growth). No public API changes.
+  operator configured. The wire-byte budget (256 MiB) still backstops
+  the raise, and how early it binds depends on the PDU mix: at most
+  22M records fit in it (the 12-byte ASPA withdrawal PDU, the
+  smallest), and larger PDUs hit it sooner (8.4M of the 32-byte IPv6
+  Prefix PDU), so a 9M-record transaction can still fail on bytes
+  with a 10M cap. No public API changes.
 
 ## 0.10.1 - 2026-11-15
 
