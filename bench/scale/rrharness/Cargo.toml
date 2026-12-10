@@ -11,6 +11,6 @@ rustbgpd-transport = { workspace = true, features = ["bench-internals"] }
 rustbgpd-wire.workspace = true
 rustbgpd-telemetry.workspace = true
 tokio.workspace = true
-pprof = "0.15"
+pprof = { version = "0.15", features = ["frame-pointer"] }
 libc.workspace = true
 tikv-jemallocator.workspace = true

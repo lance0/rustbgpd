@@ -480,7 +480,18 @@ bench-rrharness mode *args:
     fi
     source tests/soak/host-lock.sh
     acquire_rustbgpd_host_lock || exit $?
-    env -u CARGO_TARGET_DIR cargo build --profile scale --locked -p rrharness
+    build_rustflags="${RUSTFLAGS:-}"
+    for arg in "$@"; do
+        if [[ $arg == --profile ]]; then
+            build_rustflags="${build_rustflags:+${build_rustflags} }-C force-frame-pointers=yes"
+            break
+        fi
+    done
+    if [[ -n $build_rustflags ]]; then
+        RUSTFLAGS="$build_rustflags" env -u CARGO_TARGET_DIR cargo build --profile scale --locked -p rrharness
+    else
+        env -u CARGO_TARGET_DIR cargo build --profile scale --locked -p rrharness
+    fi
     exec taskset -c "$core" target/scale/rrharness "$@"
 
 # A/B the fixed rrharness flood/churn matrix between two refs with compare-rrharness.sh, pinned to RUSTBGPD_BENCH_CORE when set. Timed runs are unprofiled by default; pass --profile after the refs for folded CPU profiles.

@@ -449,16 +449,26 @@ run_utc_start=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 build_variant() {
   local variant=$1 tree=$2 target=$3 profile=$4
   local log="$build_log_dir/${variant}.log"
+  local rustflags="${RUSTFLAGS:-}"
+  if [[ ${profiling:-off} == on ]]; then
+    rustflags="${rustflags:+${rustflags} }-C force-frame-pointers=yes"
+  fi
   {
     printf 'utc_start=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     printf 'variant=%s\n' "$variant"
     printf 'commit=%s\n' "$(git -C "$tree" rev-parse HEAD)"
+    [[ -z $rustflags ]] || printf 'rustflags=%s\n' "$rustflags"
     printf 'command=cargo build --profile %s --locked --jobs 1 --manifest-path bench/scale/rrharness/Cargo.toml\n' "$profile"
   } >"$log"
   (
     cd "$tree"
-    CARGO_TARGET_DIR="$target" cargo build --profile "$profile" --locked --jobs 1 \
-      --manifest-path bench/scale/rrharness/Cargo.toml
+    if [[ -n $rustflags ]]; then
+      RUSTFLAGS="$rustflags" CARGO_TARGET_DIR="$target" cargo build --profile "$profile" --locked --jobs 1 \
+        --manifest-path bench/scale/rrharness/Cargo.toml
+    else
+      CARGO_TARGET_DIR="$target" cargo build --profile "$profile" --locked --jobs 1 \
+        --manifest-path bench/scale/rrharness/Cargo.toml
+    fi
   ) >>"$log" 2>&1
   printf 'utc_finish=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >>"$log"
 }
