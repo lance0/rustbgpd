@@ -67,7 +67,27 @@ use rustbgpd_evpn::{
 };
 use rustbgpd_wire::EthernetSegmentIdentifier;
 
-use rustbgpd_evpn::runtime_plan_shape::validate_supported_plan_shape;
+use rustbgpd_evpn::runtime_plan_shape::{
+    validate_ip_vrf_redefine_identity, validate_supported_plan_shape,
+};
+
+#[cfg(test)]
+std::thread_local! {
+    static DECOMPOSE_ROW_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_row_clones(count: usize) {
+    DECOMPOSE_ROW_CLONES.with(|cell| cell.set(cell.get() + count));
+}
+
+#[cfg(not(test))]
+fn note_row_clones(_count: usize) {}
+
+#[cfg(test)]
+fn take_decompose_row_clones() -> usize {
+    DECOMPOSE_ROW_CLONES.with(|cell| cell.replace(0))
+}
 
 /// One primitive step of a decomposed mixed candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +97,303 @@ pub(crate) struct DecomposedStep {
     /// Full-model candidate for this step; applied through the
     /// existing converge path and committed as its own generation.
     pub(crate) candidate: EvpnRuntimeCandidate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkingModel {
+    instances: BTreeMap<EvpnInstanceId, EvpnInstance>,
+    vrfs: BTreeMap<String, IpVrf>,
+    links: BTreeMap<EvpnInstanceId, String>,
+    segments: BTreeMap<EthernetSegmentIdentifier, EthernetSegment>,
+}
+
+impl WorkingModel {
+    fn from_model(current: &EvpnRuntimeModel, cur_links: BTreeMap<EvpnInstanceId, String>) -> Self {
+        let instances: BTreeMap<EvpnInstanceId, EvpnInstance> = current
+            .instances()
+            .iter()
+            .map(|instance| (instance.id, instance.clone()))
+            .collect();
+        let vrfs: BTreeMap<String, IpVrf> = current
+            .ip_vrfs()
+            .iter()
+            .map(|vrf| (vrf.name.clone(), vrf.clone()))
+            .collect();
+        let segments: BTreeMap<EthernetSegmentIdentifier, EthernetSegment> = current
+            .ethernet_segments()
+            .iter()
+            .map(|segment| (segment.esi, segment.clone()))
+            .collect();
+        note_row_clones(instances.len() + vrfs.len() + segments.len());
+        Self {
+            instances,
+            vrfs,
+            links: cur_links,
+            segments,
+        }
+    }
+
+    fn row_count(&self) -> usize {
+        self.instances.len() + self.vrfs.len() + self.segments.len()
+    }
+
+    fn clone_counted(&self) -> Self {
+        note_row_clones(self.row_count());
+        self.clone()
+    }
+
+    fn build_candidate(&self) -> Result<EvpnRuntimeCandidate, EvpnDecomposeError> {
+        note_row_clones(self.row_count());
+        build_candidate(&self.instances, &self.vrfs, &self.links, &self.segments)
+    }
+
+    fn to_runtime_model(&self) -> Result<EvpnRuntimeModel, EvpnDecomposeError> {
+        let candidate = self.build_candidate()?;
+        Ok(EvpnRuntimeModel::startup(
+            candidate.instances().clone(),
+            candidate.ip_vrfs().clone(),
+            candidate.ethernet_segments().to_vec(),
+        ))
+    }
+
+    fn matches_candidate(
+        &self,
+        candidate: &EvpnRuntimeCandidate,
+        cand_links: &BTreeMap<EvpnInstanceId, String>,
+    ) -> bool {
+        self.instances.len() == candidate.instances().len()
+            && self
+                .instances
+                .iter()
+                .all(|(id, inst)| candidate.instances().get(*id) == Some(inst))
+            && self.vrfs.len() == candidate.ip_vrfs().len()
+            && self
+                .vrfs
+                .iter()
+                .all(|(name, vrf)| candidate.ip_vrfs().get(name) == Some(vrf))
+            && self.links == *cand_links
+            && self.segments.len() == candidate.ethernet_segments().len()
+            && candidate
+                .ethernet_segments()
+                .iter()
+                .all(|seg| self.segments.get(&seg.esi) == Some(seg))
+    }
+
+    fn apply_delta(&mut self, delta: &StepDelta) {
+        match delta {
+            StepDelta::Deletes {
+                deleted_vnis,
+                deleted_vrfs,
+                deleted_esis,
+                shrunk_segments,
+                ..
+            } => {
+                for vni in deleted_vnis {
+                    self.instances.remove(vni);
+                    self.links.remove(vni);
+                }
+                for name in deleted_vrfs {
+                    self.vrfs.remove(name);
+                }
+                for esi in deleted_esis {
+                    self.segments.remove(esi);
+                }
+                for (esi, shrunk) in shrunk_segments {
+                    if let Some(segment) = self.segments.get_mut(esi) {
+                        segment.member_vnis.clone_from(shrunk);
+                    }
+                }
+            }
+            StepDelta::RedefineL2Vnis { rows, .. } => {
+                note_row_clones(rows.len());
+                for (vni, row) in rows {
+                    self.instances.insert(*vni, row.clone());
+                }
+            }
+            StepDelta::RedefineIpVrf { name, row, .. } => {
+                note_row_clones(1);
+                self.vrfs.insert(name.clone(), row.clone());
+            }
+            StepDelta::RedefineEthernetSegment { esi, row, .. } => {
+                note_row_clones(1);
+                self.segments.insert(*esi, row.clone());
+            }
+            StepDelta::Relink { links, .. } => {
+                self.links = links.clone();
+            }
+            StepDelta::FinalAdds { .. } => {}
+            #[cfg(test)]
+            StepDelta::Materialized(_) => {}
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StepDelta {
+    Deletes {
+        description: String,
+        deleted_vnis: Vec<EvpnInstanceId>,
+        deleted_vrfs: Vec<String>,
+        deleted_esis: Vec<EthernetSegmentIdentifier>,
+        shrunk_segments: Vec<(EthernetSegmentIdentifier, BTreeSet<EvpnInstanceId>)>,
+    },
+    RedefineL2Vnis {
+        description: String,
+        rows: Vec<(EvpnInstanceId, EvpnInstance)>,
+    },
+    RedefineIpVrf {
+        description: String,
+        name: String,
+        row: IpVrf,
+    },
+    RedefineEthernetSegment {
+        description: String,
+        esi: EthernetSegmentIdentifier,
+        row: EthernetSegment,
+    },
+    Relink {
+        description: String,
+        links: BTreeMap<EvpnInstanceId, String>,
+    },
+    FinalAdds {
+        description: String,
+    },
+    #[cfg(test)]
+    Materialized(DecomposedStep),
+}
+
+impl StepDelta {
+    fn description(&self) -> &str {
+        match self {
+            Self::Deletes { description, .. }
+            | Self::RedefineL2Vnis { description, .. }
+            | Self::RedefineIpVrf { description, .. }
+            | Self::RedefineEthernetSegment { description, .. }
+            | Self::Relink { description, .. }
+            | Self::FinalAdds { description } => description,
+            #[cfg(test)]
+            Self::Materialized(step) => &step.description,
+        }
+    }
+}
+
+/// Validated phase-ordered EVPN decomposition plan whose steps materialize
+/// lazily one at a time, keeping memory and decomposition work O(M + R)
+/// instead of holding R full-model candidate clones simultaneously.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DecomposedPlan {
+    initial: WorkingModel,
+    final_candidate: EvpnRuntimeCandidate,
+    deltas: Vec<StepDelta>,
+}
+
+impl DecomposedPlan {
+    pub(crate) fn len(&self) -> usize {
+        self.deltas.len()
+    }
+
+    pub(crate) fn descriptions(&self) -> impl Iterator<Item = &str> {
+        self.deltas.iter().map(StepDelta::description)
+    }
+
+    pub(crate) fn iter_steps(&self) -> DecomposedStepIter<'_> {
+        DecomposedStepIter {
+            working: self.initial.clone(),
+            final_candidate: &self.final_candidate,
+            deltas: self.deltas.iter(),
+        }
+    }
+
+    pub(crate) fn into_steps(self) -> DecomposedStepIntoIter {
+        DecomposedStepIntoIter {
+            working: self.initial,
+            final_candidate: self.final_candidate,
+            deltas: self.deltas.into_iter(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_steps(steps: Vec<DecomposedStep>) -> Self {
+        Self {
+            initial: WorkingModel {
+                instances: BTreeMap::new(),
+                vrfs: BTreeMap::new(),
+                links: BTreeMap::new(),
+                segments: BTreeMap::new(),
+            },
+            final_candidate: EvpnRuntimeCandidate::new(
+                EvpnInstanceTable::new(),
+                IpVrfTable::new(),
+                Vec::new(),
+            ),
+            deltas: steps.into_iter().map(StepDelta::Materialized).collect(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn collect_steps(self) -> Vec<DecomposedStep> {
+        self.into_steps()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("validated decomposed plan must materialize cleanly")
+    }
+}
+
+pub(crate) struct DecomposedStepIter<'a> {
+    working: WorkingModel,
+    final_candidate: &'a EvpnRuntimeCandidate,
+    deltas: std::slice::Iter<'a, StepDelta>,
+}
+
+impl Iterator for DecomposedStepIter<'_> {
+    type Item = Result<DecomposedStep, EvpnDecomposeError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let delta = self.deltas.next()?;
+        Some(materialize_step(
+            &mut self.working,
+            self.final_candidate,
+            delta,
+        ))
+    }
+}
+
+pub(crate) struct DecomposedStepIntoIter {
+    working: WorkingModel,
+    final_candidate: EvpnRuntimeCandidate,
+    deltas: std::vec::IntoIter<StepDelta>,
+}
+
+impl Iterator for DecomposedStepIntoIter {
+    type Item = Result<DecomposedStep, EvpnDecomposeError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let delta = self.deltas.next()?;
+        Some(materialize_step(
+            &mut self.working,
+            &self.final_candidate,
+            &delta,
+        ))
+    }
+}
+
+fn materialize_step(
+    working: &mut WorkingModel,
+    final_candidate: &EvpnRuntimeCandidate,
+    delta: &StepDelta,
+) -> Result<DecomposedStep, EvpnDecomposeError> {
+    #[cfg(test)]
+    if let StepDelta::Materialized(step) = delta {
+        return Ok(step.clone());
+    }
+    working.apply_delta(delta);
+    let candidate = match delta {
+        StepDelta::FinalAdds { .. } => final_candidate.clone(),
+        _ => working.build_candidate()?,
+    };
+    Ok(DecomposedStep {
+        description: delta.description().to_string(),
+        candidate,
+    })
 }
 
 /// Why a candidate did not decompose.
@@ -154,7 +471,7 @@ pub(crate) fn decompose_evpn_runtime_candidate(
     current: &EvpnRuntimeModel,
     candidate: &EvpnRuntimeCandidate,
     plan: &EvpnRuntimePlan,
-) -> Result<Vec<DecomposedStep>, EvpnDecomposeError> {
+) -> Result<DecomposedPlan, EvpnDecomposeError> {
     if plan.is_noop() || validate_supported_plan_shape(current, candidate, plan).is_ok() {
         return Err(EvpnDecomposeError::AlreadyPrimitive);
     }
@@ -194,41 +511,20 @@ pub(crate) fn decompose_evpn_runtime_candidate(
     }
 
     // Working state, advanced phase by phase from the committed model.
-    let mut instances: BTreeMap<EvpnInstanceId, EvpnInstance> = current
-        .instances()
-        .iter()
-        .map(|instance| (instance.id, instance.clone()))
-        .collect();
-    let mut vrfs: BTreeMap<String, IpVrf> = current
-        .ip_vrfs()
-        .iter()
-        .map(|vrf| (vrf.name.clone(), vrf.clone()))
-        .collect();
-    let mut links = cur_links;
-    let mut segments: BTreeMap<EthernetSegmentIdentifier, EthernetSegment> = current
-        .ethernet_segments()
-        .iter()
-        .map(|segment| (segment.esi, segment.clone()))
-        .collect();
-
-    let mut steps: Vec<DecomposedStep> = Vec::new();
+    let initial = WorkingModel::from_model(current, cur_links);
+    let mut working = initial.clone_counted();
+    let mut deltas: Vec<StepDelta> = Vec::new();
 
     // Phase 1: deletes (one step; routes to single-delete or tenant teardown).
     if !deleted_vnis.is_empty()
         || !plan.ip_vrfs.deleted.is_empty()
         || !plan.ethernet_segments.deleted.is_empty()
     {
-        for vni in &deleted_vnis {
-            instances.remove(vni);
-            links.remove(vni);
-        }
-        for name in &plan.ip_vrfs.deleted {
-            vrfs.remove(name);
-        }
-        for esi in &plan.ethernet_segments.deleted {
-            segments.remove(esi);
-        }
-        for segment in segments.values_mut() {
+        let mut shrunk_segments = Vec::new();
+        for segment in working.segments.values() {
+            if plan.ethernet_segments.deleted.contains(&segment.esi) {
+                continue;
+            }
             let shrunk: BTreeSet<EvpnInstanceId> = segment
                 .member_vnis
                 .iter()
@@ -244,35 +540,44 @@ pub(crate) fn decompose_evpn_runtime_candidate(
                         segment.esi
                     )));
                 }
-                segment.member_vnis = shrunk;
+                shrunk_segments.push((segment.esi, shrunk));
             }
         }
-        steps.push(DecomposedStep {
+        let delta = StepDelta::Deletes {
             description: format!(
                 "deletes ({} L2VNI, {} IP-VRF, {} Ethernet Segment)",
                 deleted_vnis.len(),
                 plan.ip_vrfs.deleted.len(),
                 plan.ethernet_segments.deleted.len()
             ),
-            candidate: build_candidate(&instances, &vrfs, &links, &segments)?,
-        });
+            deleted_vnis: deleted_vnis.iter().copied().collect(),
+            deleted_vrfs: plan.ip_vrfs.deleted.clone(),
+            deleted_esis: plan.ethernet_segments.deleted.clone(),
+            shrunk_segments,
+        };
+        working.apply_delta(&delta);
+        deltas.push(delta);
     }
 
     // Phase 2a: L2VNI redefines (one batch step; single and batch are both
     // supported primitive shapes).
     if !redefined_vnis.is_empty() {
+        let mut rows = Vec::with_capacity(redefined_vnis.len());
         for vni in &redefined_vnis {
             let row = candidate.instances().get(*vni).ok_or_else(|| {
                 unsupported(format!(
                     "candidate is missing planned redefined L2VNI {vni}"
                 ))
             })?;
-            instances.insert(*vni, row.clone());
+            note_row_clones(1);
+            rows.push((*vni, row.clone()));
         }
-        steps.push(DecomposedStep {
+        let delta = StepDelta::RedefineL2Vnis {
             description: format!("L2VNI redefine ({} instance(s))", redefined_vnis.len()),
-            candidate: build_candidate(&instances, &vrfs, &links, &segments)?,
-        });
+            rows,
+        };
+        working.apply_delta(&delta);
+        deltas.push(delta);
     }
 
     // Phase 2b: IP-VRF redefines (one step per VRF; the primitive validator
@@ -285,11 +590,14 @@ pub(crate) fn decompose_evpn_runtime_candidate(
                 "candidate is missing planned redefined IP-VRF {name:?}"
             ))
         })?;
-        vrfs.insert(name.clone(), row.clone());
-        steps.push(DecomposedStep {
+        note_row_clones(1);
+        let delta = StepDelta::RedefineIpVrf {
             description: format!("IP-VRF {name:?} redefine"),
-            candidate: build_candidate(&instances, &vrfs, &links, &segments)?,
-        });
+            name: name.clone(),
+            row: row.clone(),
+        };
+        working.apply_delta(&delta);
+        deltas.push(delta);
     }
 
     // Phase 2c: Ethernet Segment redefines (one step per ES). Newly added
@@ -308,11 +616,12 @@ pub(crate) fn decompose_evpn_runtime_candidate(
                     "candidate is missing planned redefined Ethernet Segment {esi}"
                 ))
             })?;
-        let working = segments.get(esi).ok_or_else(|| {
+        let working_seg = working.segments.get(esi).ok_or_else(|| {
             unsupported(format!(
                 "planned redefined Ethernet Segment {esi} is not committed"
             ))
         })?;
+        note_row_clones(1);
         let mut target = cand_row.clone();
         target.member_vnis = cand_row
             .member_vnis
@@ -320,7 +629,7 @@ pub(crate) fn decompose_evpn_runtime_candidate(
             .filter(|vni| !added_vnis.contains(vni))
             .copied()
             .collect();
-        if target == *working {
+        if target == *working_seg {
             continue;
         }
         if target.member_vnis.is_empty() {
@@ -330,72 +639,148 @@ pub(crate) fn decompose_evpn_runtime_candidate(
                  segment with no members; add the member VNIs first, then redefine the segment"
             )));
         }
-        segments.insert(*esi, target);
-        steps.push(DecomposedStep {
+        let delta = StepDelta::RedefineEthernetSegment {
             description: format!("Ethernet Segment {esi} redefine"),
-            candidate: build_candidate(&instances, &vrfs, &links, &segments)?,
-        });
+            esi: *esi,
+            row: target,
+        };
+        working.apply_delta(&delta);
+        deltas.push(delta);
     }
 
     // Phase 3: pure ip_vrf relink for surviving L2VNIs.
     let desired_links: BTreeMap<EvpnInstanceId, String> = cand_links
         .iter()
-        .filter(|(vni, _)| instances.contains_key(vni))
+        .filter(|(vni, _)| working.instances.contains_key(vni))
         .map(|(vni, name)| (*vni, name.clone()))
         .collect();
-    if desired_links != links {
-        links = desired_links;
-        steps.push(DecomposedStep {
+    if desired_links != working.links {
+        let delta = StepDelta::Relink {
             description: "ip_vrf relink".to_string(),
-            candidate: build_candidate(&instances, &vrfs, &links, &segments)?,
-        });
+            links: desired_links,
+        };
+        working.apply_delta(&delta);
+        deltas.push(delta);
     }
 
     // Phase 4: adds — the final step is the operator's candidate verbatim.
-    let working = build_candidate(&instances, &vrfs, &links, &segments)?;
-    if working != *candidate {
-        steps.push(DecomposedStep {
+    if !working.matches_candidate(candidate, &cand_links) {
+        deltas.push(StepDelta::FinalAdds {
             description: format!(
                 "adds ({} L2VNI, {} IP-VRF, {} Ethernet Segment)",
                 added_vnis.len(),
                 plan.ip_vrfs.added.len(),
                 plan.ethernet_segments.added.len()
             ),
-            candidate: candidate.clone(),
         });
     }
 
-    if steps.len() < 2 {
+    if deltas.len() < 2 {
         // A single-step "decomposition" is the original plan; the caller's
         // original outcome (today's fail-closed error) stands.
         return Err(EvpnDecomposeError::AlreadyPrimitive);
     }
 
-    // Precondition: simulate the sequence and validate every step as a
-    // supported primitive shape BEFORE anything commits. A failure here
-    // fails the whole candidate closed, naming the offending step.
-    let total = steps.len();
-    let mut model = current.clone();
-    for (index, step) in steps.iter().enumerate() {
-        let step_plan = model.plan_candidate(&step.candidate);
-        validate_supported_plan_shape(&model, &step.candidate, &step_plan).map_err(|err| {
+    // Precondition: validate every step as a supported primitive shape BEFORE
+    // anything commits. Single-row IP-VRF and ES redefines validate in place
+    // against the single working state (O(1) / O(members) without cloning the
+    // whole model per redefine); structural steps validate against a lazily
+    // built EvpnRuntimeModel.
+    validate_decomposed_deltas(&initial, current, candidate, &deltas)?;
+
+    Ok(DecomposedPlan {
+        initial,
+        final_candidate: candidate.clone(),
+        deltas,
+    })
+}
+
+fn validate_decomposed_deltas(
+    initial: &WorkingModel,
+    current: &EvpnRuntimeModel,
+    candidate: &EvpnRuntimeCandidate,
+    deltas: &[StepDelta],
+) -> Result<(), EvpnDecomposeError> {
+    let total = deltas.len();
+    let mut sim = initial.clone_counted();
+    let mut sim_model: Option<EvpnRuntimeModel> = Some(current.clone());
+    for (index, delta) in deltas.iter().enumerate() {
+        let step_err = |msg: &str| {
             unsupported(format!(
                 "mixed EVPN runtime candidate does not decompose into supported primitive \
                  steps: step {}/{} ({}) fails validation: {}",
                 index + 1,
                 total,
-                step.description,
-                err.message()
+                delta.description(),
+                msg
             ))
-        })?;
-        model = EvpnRuntimeModel::startup(
-            step.candidate.instances().clone(),
-            step.candidate.ip_vrfs().clone(),
-            step.candidate.ethernet_segments().to_vec(),
-        );
+        };
+        match delta {
+            StepDelta::RedefineIpVrf { name, row, .. } => {
+                let old = sim.vrfs.get(name).ok_or_else(|| {
+                    step_err(&format!(
+                        "planned redefined IP-VRF {name:?} is not committed"
+                    ))
+                })?;
+                validate_ip_vrf_redefine_identity(name, old, row)
+                    .map_err(|err| step_err(err.message()))?;
+                sim.apply_delta(delta);
+                sim_model = None;
+            }
+            StepDelta::RedefineEthernetSegment { esi, row, .. } => {
+                if !sim.segments.contains_key(esi) {
+                    return Err(step_err(&format!(
+                        "planned Ethernet Segment {esi} is not committed"
+                    )));
+                }
+                if row.member_vnis.is_empty() {
+                    return Err(step_err(&format!(
+                        "Ethernet Segment {esi} has no member VNIs"
+                    )));
+                }
+                for vni in &row.member_vnis {
+                    if !sim.instances.contains_key(vni) {
+                        return Err(step_err(&format!(
+                            "Ethernet Segment {esi} references unknown member VNI {}",
+                            vni.as_u32()
+                        )));
+                    }
+                }
+                sim.apply_delta(delta);
+                sim_model = None;
+            }
+            StepDelta::Deletes { .. }
+            | StepDelta::RedefineL2Vnis { .. }
+            | StepDelta::Relink { .. }
+            | StepDelta::FinalAdds { .. } => {
+                let model = match sim_model.take() {
+                    Some(model) => model,
+                    None => sim.to_runtime_model()?,
+                };
+                sim.apply_delta(delta);
+                let step_candidate = match delta {
+                    StepDelta::FinalAdds { .. } => candidate.clone(),
+                    _ => sim.build_candidate()?,
+                };
+                let step_plan = model.plan_candidate(&step_candidate);
+                validate_supported_plan_shape(&model, &step_candidate, &step_plan)
+                    .map_err(|err| step_err(err.message()))?;
+                note_row_clones(
+                    step_candidate.instances().len()
+                        + step_candidate.ip_vrfs().len()
+                        + step_candidate.ethernet_segments().len(),
+                );
+                sim_model = Some(EvpnRuntimeModel::startup(
+                    step_candidate.instances().clone(),
+                    step_candidate.ip_vrfs().clone(),
+                    step_candidate.ethernet_segments().to_vec(),
+                ));
+            }
+            #[cfg(test)]
+            StepDelta::Materialized(_) => {}
+        }
     }
-
-    Ok(steps)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -433,6 +818,7 @@ mod tests {
         let candidate = candidate_from_toml(candidate_toml);
         let plan = current.plan_candidate(&candidate);
         decompose_evpn_runtime_candidate(&current, &candidate, &plan)
+            .map(DecomposedPlan::collect_steps)
     }
 
     const HEADER: &str = r#"
@@ -580,7 +966,8 @@ local_vtep_ip = "10.0.0.2"
         assert!(!plan.evpn_instances.added.contains(&100));
 
         let steps = decompose_evpn_runtime_candidate(&current_model, &candidate_model, &plan)
-            .expect("non-identity L2VNI redefine must decompose, not fail closed");
+            .expect("non-identity L2VNI redefine must decompose, not fail closed")
+            .collect_steps();
         let redefine = steps
             .iter()
             .find(|step| step.description.starts_with("L2VNI redefine"))
@@ -1243,6 +1630,70 @@ table_id = 100
         assert!(
             message.contains("step 1/2"),
             "must name the offending step: {message}"
+        );
+    }
+
+    #[test]
+    fn decompose_ip_vrf_redefines_row_clones_grow_linearly() {
+        use std::fmt::Write as _;
+
+        let build_toml = |count: usize, rt_suffix: u32| {
+            let mut body = String::new();
+            for i in 0..count {
+                let vni = 5000 + i;
+                let table = 100 + i;
+                let _ = writeln!(
+                    body,
+                    "\n[[evpn_ip_vrfs]]\n\
+                     name = \"tenant-{i:04}\"\n\
+                     vni = {vni}\n\
+                     rd = \"65000:{vni}\"\n\
+                     route_targets = [\"65000:{rt_suffix}\"]\n\
+                     local_vtep_ip = \"10.0.0.1\"\n\
+                     router_mac = \"02:00:00:00:{:02x}:{:02x}\"\n\
+                     vrf_device = \"vrf-{i:04}\"\n\
+                     l3vxlan_device = \"vxlan{vni}\"\n\
+                     table_id = {table}",
+                    (i >> 8) & 0xff,
+                    i & 0xff
+                );
+            }
+            with_header(&body)
+        };
+
+        let measure = |count: usize| {
+            let current = model_from_toml(&build_toml(count, 1));
+            let candidate = candidate_from_toml(&build_toml(count, 2));
+            let plan = current.plan_candidate(&candidate);
+            let _ = take_decompose_row_clones();
+            let decomposed = decompose_evpn_runtime_candidate(&current, &candidate, &plan)
+                .expect("N IP-VRF route-target redefines must decompose");
+            let clones = take_decompose_row_clones();
+            assert_eq!(decomposed.len(), count);
+            (decomposed, clones)
+        };
+
+        let (plan_16, clones_16) = measure(16);
+        let (_plan_64, clones_64) = measure(64);
+        assert!(
+            clones_64 <= 6 * clones_16,
+            "4x redefine scale-up cloned {clones_64} rows vs {clones_16} (quadratic would be ~16x)"
+        );
+        assert!(
+            clones_64 <= 8 * 64,
+            "64 IP-VRF redefines cloned {clones_64} rows (expected O(N) <= 512)"
+        );
+
+        // Spot-check that lazy step materialization reproduces every VRF redefine in sorted order.
+        let materialized = plan_16.collect_steps();
+        assert_eq!(materialized.len(), 16);
+        assert_eq!(
+            materialized[0].description,
+            "IP-VRF \"tenant-0000\" redefine"
+        );
+        assert_eq!(
+            materialized[15].description,
+            "IP-VRF \"tenant-0015\" redefine"
         );
     }
 }

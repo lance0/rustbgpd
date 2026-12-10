@@ -10116,7 +10116,7 @@ async fn forwarding_state_evpn_decomposed_commit_survives_later_failure() {
         let plan = coordinator.lock().unwrap().plan_candidate(&second);
         // Exercise two valid executor primitives directly: the first changes
         // the committed role; the second can have effects before failing.
-        let steps = vec![
+        let steps = crate::evpn_plan_decomposer::DecomposedPlan::from_steps(vec![
             crate::evpn_plan_decomposer::DecomposedStep {
                 description: "commit first role change".into(),
                 candidate: first,
@@ -10125,7 +10125,7 @@ async fn forwarding_state_evpn_decomposed_commit_survives_later_failure() {
                 description: "attempt second role change".into(),
                 candidate: second,
             },
-        ];
+        ]);
         let converger = ShapeCheckingConverger::failing_on(2);
         let error = apply_decomposed_evpn_runtime_steps(
             steps,
