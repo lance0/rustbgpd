@@ -36,6 +36,7 @@ pub mod health_probe;
 pub mod import_roster;
 mod injection_service;
 pub mod json_format;
+mod list_page;
 pub mod metrics_render;
 mod neighbor_service;
 pub mod owner_publication;

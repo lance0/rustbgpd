@@ -367,14 +367,28 @@ async fn run(connection: Connection, opts: &AdvertisedDiffOpts) -> Result<(Strin
     let deadline = live_query_deadline(opts.deadline_seconds)?;
     let mut neighbor_client =
         NeighborServiceClient::with_interceptor(connection.channel(), connection.interceptor());
-    let neighbors = with_remaining_budget(
-        deadline,
-        "listing daemon neighbors",
-        neighbor_client.list_neighbors(ListNeighborsRequest {}),
-    )
-    .await?
-    .into_inner();
-    let neighbor_map = live_neighbor_map(&neighbors.neighbors);
+    let mut neighbor_rows = Vec::new();
+    let mut seen_neighbor_tokens = HashSet::new();
+    let mut neighbor_page_token = String::new();
+    loop {
+        let page = with_remaining_budget(
+            deadline,
+            "listing daemon neighbors",
+            neighbor_client.list_neighbors(ListNeighborsRequest {
+                page_size: crate::commands::rib::ROUTE_PAGE_SIZE,
+                page_token: neighbor_page_token,
+            }),
+        )
+        .await?
+        .into_inner();
+        crate::commands::rib::check_page_token(&mut seen_neighbor_tokens, &page.next_page_token)?;
+        neighbor_rows.extend(page.neighbors);
+        if page.next_page_token.is_empty() {
+            break;
+        }
+        neighbor_page_token = page.next_page_token;
+    }
+    let neighbor_map = live_neighbor_map(&neighbor_rows);
 
     let mut rib_client =
         RibServiceClient::with_interceptor(connection.channel(), connection.interceptor());

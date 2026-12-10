@@ -1560,6 +1560,69 @@ fn peer_key(
     crate::peer_selector::require_neighbor("address", address, interface, roster)
 }
 
+fn encode_neighbor_page_key(key: &(u8, Option<IpAddr>, String)) -> String {
+    let addr = key.1.map_or_else(String::new, |ip| ip.to_string());
+    format!(
+        "{}~{addr}~{}",
+        key.0,
+        crate::list_page::hex_encode(key.2.as_bytes())
+    )
+}
+
+fn decode_neighbor_page_key(value: &str) -> Result<(u8, Option<IpAddr>, String), Status> {
+    let invalid = || Status::invalid_argument("invalid page_token");
+    let mut parts = value.split('~');
+    let (Some(kind), Some(addr), Some(iface_hex), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(invalid());
+    };
+    let kind: u8 = kind.parse().map_err(|_| invalid())?;
+    let addr = match kind {
+        0 => Some(addr.parse::<IpAddr>().map_err(|_| invalid())?),
+        1 if addr.is_empty() => None,
+        _ => return Err(invalid()),
+    };
+    let iface = crate::list_page::decode_string_key(iface_hex)?;
+    Ok((kind, addr, iface))
+}
+
+type NeighborPageKey = (u8, Option<IpAddr>, String);
+
+fn finalize_neighbor_list_page(
+    keyed: Vec<(NeighborPageKey, proto::NeighborState)>,
+    paging: Option<(usize, Option<NeighborPageKey>)>,
+) -> proto::ListNeighborsResponse {
+    let (neighbors, next_page_token, total_count) = match paging {
+        None => (
+            keyed.into_iter().map(|(_, state)| state).collect(),
+            String::new(),
+            0,
+        ),
+        Some((limit, after)) => {
+            let (page, next, total) = crate::list_page::paginate_sorted(
+                keyed,
+                limit,
+                after.as_ref(),
+                |(key, _)| key.clone(),
+                encode_neighbor_page_key,
+                "neighbors",
+                "",
+            );
+            (
+                page.into_iter().map(|(_, state)| state).collect(),
+                next,
+                total,
+            )
+        }
+    };
+    proto::ListNeighborsResponse {
+        neighbors,
+        next_page_token,
+        total_count,
+    }
+}
+
 #[tonic::async_trait]
 impl proto::neighbor_service_server::NeighborService for NeighborService {
     async fn add_neighbor(
@@ -1627,8 +1690,16 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
 
     async fn list_neighbors(
         &self,
-        _request: Request<proto::ListNeighborsRequest>,
+        request: Request<proto::ListNeighborsRequest>,
     ) -> Result<Response<proto::ListNeighborsResponse>, Status> {
+        let req = request.into_inner();
+        let paging = crate::list_page::parse_list_page_params(
+            req.page_size,
+            &req.page_token,
+            "neighbors",
+            "",
+            decode_neighbor_page_key,
+        )?;
         let infos =
             peer_manager_operator_read(&self.peer_mgr_tx, self.operator_tx.as_ref(), |reply| {
                 PeerManagerOperatorQuery::ListPeers { reply }
@@ -1667,7 +1738,8 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
             ));
         }
 
-        let mut neighbors = Vec::with_capacity(infos.len());
+        let mut keyed: Vec<(NeighborPageKey, proto::NeighborState)> =
+            Vec::with_capacity(infos.len() + snapshots.retained.len() + unbound.len());
         for ((info, peer), snapshot) in infos.iter().zip(peers).zip(snapshots.snapshots) {
             if snapshot.peer != peer {
                 return Err(Status::internal(
@@ -1676,28 +1748,34 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
             }
             let mut state = peer_info_to_proto(info);
             apply_rib_snapshot(&mut state, &snapshot);
-            neighbors.push(state);
+            keyed.push((
+                (
+                    0,
+                    Some(info.address),
+                    info.interface.clone().unwrap_or_default(),
+                ),
+                state,
+            ));
         }
         if !snapshots.retained.is_empty() {
             // Merge the retention-only rows into address order. The RIB
             // excluded every listed address, so no address appears twice.
-            let mut keyed: Vec<(IpAddr, proto::NeighborState)> = infos
-                .iter()
-                .map(|info| info.address)
-                .zip(neighbors)
-                .chain(
-                    snapshots
-                        .retained
-                        .iter()
-                        .map(|snapshot| (snapshot.peer.addr(), retention_only_neighbor(snapshot))),
-                )
-                .collect();
-            keyed.sort_by_key(|(address, _)| *address);
-            neighbors = keyed.into_iter().map(|(_, state)| state).collect();
+            for snapshot in &snapshots.retained {
+                keyed.push((
+                    (0, Some(snapshot.peer.addr()), String::new()),
+                    retention_only_neighbor(snapshot),
+                ));
+            }
+            keyed.sort_by(|(left, _), (right, _)| left.cmp(right));
         }
-        neighbors.extend(unbound.iter().map(peer_info_to_proto));
+        for info in &unbound {
+            keyed.push((
+                (1, None, info.interface.clone().unwrap_or_default()),
+                peer_info_to_proto(info),
+            ));
+        }
 
-        Ok(Response::new(proto::ListNeighborsResponse { neighbors }))
+        Ok(Response::new(finalize_neighbor_list_page(keyed, paging)))
     }
 
     #[expect(
@@ -1962,8 +2040,16 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
 
     async fn list_dynamic_neighbors(
         &self,
-        _request: Request<proto::ListDynamicNeighborsRequest>,
+        request: Request<proto::ListDynamicNeighborsRequest>,
     ) -> Result<Response<proto::ListDynamicNeighborsResponse>, Status> {
+        let req = request.into_inner();
+        let paging = crate::list_page::parse_list_page_params(
+            req.page_size,
+            &req.page_token,
+            "dynamic_neighbors",
+            "",
+            crate::list_page::decode_string_key,
+        )?;
         // Query the current dynamic neighbor ranges from PeerManager.
         // For now, return the ranges configured in the running config.
         let ranges = peer_manager_read(&self.peer_mgr_tx, |reply| {
@@ -1971,7 +2057,7 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
         })
         .await?;
 
-        let proto_ranges = ranges
+        let mut proto_ranges: Vec<proto::DynamicNeighborRange> = ranges
             .into_iter()
             .map(|r| proto::DynamicNeighborRange {
                 prefix: r.prefix,
@@ -1980,9 +2066,25 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
                 description: r.description,
             })
             .collect();
+        proto_ranges.sort_by(|left, right| left.prefix.cmp(&right.prefix));
+
+        let (ranges, next_page_token, total_count) = match paging {
+            None => (proto_ranges, String::new(), 0),
+            Some((limit, after)) => crate::list_page::paginate_sorted(
+                proto_ranges,
+                limit,
+                after.as_ref(),
+                |range| range.prefix.clone(),
+                |key| crate::list_page::encode_string_key(key),
+                "dynamic_neighbors",
+                "",
+            ),
+        };
 
         Ok(Response::new(proto::ListDynamicNeighborsResponse {
-            ranges: proto_ranges,
+            ranges,
+            next_page_token,
+            total_count,
         }))
     }
 
@@ -2132,7 +2234,7 @@ mod tests {
     async fn invoke_read(svc: &NeighborService, rpc: ReadRpc) -> Result<(), Status> {
         match rpc {
             ReadRpc::ListNeighbors => svc
-                .list_neighbors(Request::new(proto::ListNeighborsRequest {}))
+                .list_neighbors(Request::new(proto::ListNeighborsRequest::default()))
                 .await
                 .map(|_| ()),
             ReadRpc::GetNeighborState => svc
@@ -2143,7 +2245,7 @@ mod tests {
                 .await
                 .map(|_| ()),
             ReadRpc::ListDynamicNeighbors => svc
-                .list_dynamic_neighbors(Request::new(proto::ListDynamicNeighborsRequest {}))
+                .list_dynamic_neighbors(Request::new(proto::ListDynamicNeighborsRequest::default()))
                 .await
                 .map(|_| ()),
         }
@@ -2199,7 +2301,7 @@ mod tests {
                 .unwrap();
         });
         assert_eq!(
-            svc.list_neighbors(Request::new(proto::ListNeighborsRequest {}))
+            svc.list_neighbors(Request::new(proto::ListNeighborsRequest::default()))
                 .await
                 .unwrap()
                 .into_inner()
@@ -2393,7 +2495,7 @@ mod tests {
     ) -> Result<(), Status> {
         match rpc {
             NeighborRibReadRpc::ListNeighbors => svc
-                .list_neighbors(Request::new(proto::ListNeighborsRequest {}))
+                .list_neighbors(Request::new(proto::ListNeighborsRequest::default()))
                 .await
                 .map(|_| ()),
             NeighborRibReadRpc::GetNeighborState => svc
@@ -2477,7 +2579,7 @@ mod tests {
             });
             let state = match rpc {
                 NeighborRibReadRpc::ListNeighbors => svc
-                    .list_neighbors(Request::new(proto::ListNeighborsRequest {}))
+                    .list_neighbors(Request::new(proto::ListNeighborsRequest::default()))
                     .await
                     .unwrap()
                     .into_inner()
@@ -3141,7 +3243,7 @@ mod tests {
                 .unwrap();
         });
         let neighbors = svc
-            .list_neighbors(Request::new(proto::ListNeighborsRequest {}))
+            .list_neighbors(Request::new(proto::ListNeighborsRequest::default()))
             .await
             .unwrap()
             .into_inner()
@@ -5004,7 +5106,7 @@ mod tests {
         });
 
         let neighbors = svc
-            .list_neighbors(Request::new(proto::ListNeighborsRequest {}))
+            .list_neighbors(Request::new(proto::ListNeighborsRequest::default()))
             .await
             .unwrap()
             .into_inner()
@@ -5054,7 +5156,7 @@ mod tests {
         let second = PeerId::from_addr("10.0.0.2".parse().unwrap());
         let started = tokio::time::Instant::now();
         let read = tokio::spawn(async move {
-            svc.list_neighbors(Request::new(proto::ListNeighborsRequest {}))
+            svc.list_neighbors(Request::new(proto::ListNeighborsRequest::default()))
                 .await
         });
         let Some(PeerManagerOperatorQuery::ListPeers { reply }) =
@@ -5152,7 +5254,7 @@ mod tests {
         });
 
         let error = svc
-            .list_neighbors(Request::new(proto::ListNeighborsRequest {}))
+            .list_neighbors(Request::new(proto::ListNeighborsRequest::default()))
             .await
             .unwrap_err();
         peer.await.unwrap();
@@ -6666,7 +6768,7 @@ mod tests {
         });
 
         let listed = svc
-            .list_neighbors(Request::new(proto::ListNeighborsRequest {}))
+            .list_neighbors(Request::new(proto::ListNeighborsRequest::default()))
             .await
             .unwrap()
             .into_inner();
@@ -6678,5 +6780,165 @@ mod tests {
         .await
         .unwrap();
         drop(rib_task.await.unwrap());
+    }
+
+    fn spawn_paged_neighbor_service() -> NeighborService {
+        let (peer_tx, mut peer_rx) = mpsc::channel(32);
+        let (rib_tx, mut rib_rx) = mpsc::channel(32);
+        let peers_fixture = vec![
+            peer_info("198.51.100.3".parse().unwrap()),
+            peer_info("198.51.100.1".parse().unwrap()),
+            peer_info("2001:db8::1".parse().unwrap()),
+            peer_info("198.51.100.2".parse().unwrap()),
+            peer_info("2001:db8::2".parse().unwrap()),
+        ];
+        let ranges_fixture = vec![
+            crate::peer_types::DynamicNeighborInfo {
+                prefix: "10.3.0.0/16".to_string(),
+                peer_group: "g".to_string(),
+                remote_asn: 65003,
+                description: String::new(),
+            },
+            crate::peer_types::DynamicNeighborInfo {
+                prefix: "10.1.0.0/16".to_string(),
+                peer_group: "g".to_string(),
+                remote_asn: 65001,
+                description: String::new(),
+            },
+            crate::peer_types::DynamicNeighborInfo {
+                prefix: "10.2.0.0/16".to_string(),
+                peer_group: "g".to_string(),
+                remote_asn: 65002,
+                description: String::new(),
+            },
+        ];
+        tokio::spawn(async move {
+            while let Some(cmd) = peer_rx.recv().await {
+                match cmd {
+                    PeerManagerCommand::ListPeers { reply } => {
+                        let _ = reply.send(peers_fixture.clone());
+                    }
+                    PeerManagerCommand::ListDynamicRanges { reply } => {
+                        let _ = reply.send(ranges_fixture.clone());
+                    }
+                    _ => {}
+                }
+            }
+        });
+        tokio::spawn(async move {
+            while let Some(update) = rib_rx.recv().await {
+                if let RibUpdate::QueryNeighborRibSnapshots { peers, reply, .. } = update {
+                    let snapshots = peers
+                        .into_iter()
+                        .map(|peer| NeighborRibSnapshot {
+                            peer,
+                            advertised_count: 0,
+                            policy_stats: rustbgpd_rib::NeighborPolicyStats::default(),
+                            outbound: rustbgpd_rib::PeerOutboundState {
+                                update_group: String::new(),
+                                effective_distribution_mode: EffectiveDistributionMode::SingleBest,
+                                selection_deferral: vec![],
+                                outbound_prefix_limits: vec![],
+                            },
+                            remote_asn: None,
+                            gr_retention: Vec::new(),
+                            outbound_resync: rustbgpd_rib::OutboundResyncState::default(),
+                        })
+                        .collect();
+                    let _ = reply.send(NeighborRibSnapshotResponse {
+                        snapshots,
+                        retained: Vec::new(),
+                        comparison: None,
+                    });
+                }
+            }
+        });
+        NeighborService::new(65000, AuthTier::SensitiveRead, peer_tx, rib_tx, None)
+    }
+
+    #[tokio::test]
+    async fn list_neighbors_and_dynamic_neighbors_page_and_reject_bad_tokens() {
+        let svc = spawn_paged_neighbor_service();
+        let (mut addrs, mut token, mut neighbor_token, mut pages) =
+            (Vec::new(), String::new(), String::new(), 0);
+        loop {
+            let resp = svc
+                .list_neighbors(Request::new(proto::ListNeighborsRequest {
+                    page_size: 2,
+                    page_token: token,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(resp.total_count, 5);
+            addrs.extend(
+                resp.neighbors
+                    .into_iter()
+                    .map(|n| n.config.unwrap().address),
+            );
+            pages += 1;
+            if pages == 1 {
+                neighbor_token = resp.next_page_token.clone();
+            }
+            if resp.next_page_token.is_empty() {
+                break;
+            }
+            token = resp.next_page_token;
+        }
+        assert_eq!(pages, 3);
+        assert_eq!(
+            addrs,
+            [
+                "198.51.100.1",
+                "198.51.100.2",
+                "198.51.100.3",
+                "2001:db8::1",
+                "2001:db8::2",
+            ]
+        );
+
+        let (mut prefixes, mut token, mut dyn_pages) = (Vec::new(), String::new(), 0);
+        loop {
+            let resp = svc
+                .list_dynamic_neighbors(Request::new(proto::ListDynamicNeighborsRequest {
+                    page_size: 2,
+                    page_token: token,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(resp.total_count, 3);
+            prefixes.extend(resp.ranges.into_iter().map(|r| r.prefix));
+            dyn_pages += 1;
+            if resp.next_page_token.is_empty() {
+                break;
+            }
+            token = resp.next_page_token;
+        }
+        assert_eq!(dyn_pages, 2);
+        assert_eq!(prefixes, ["10.1.0.0/16", "10.2.0.0/16", "10.3.0.0/16"]);
+
+        for err in [
+            svc.list_neighbors(Request::new(proto::ListNeighborsRequest {
+                page_size: 2,
+                page_token: "bad-token".to_string(),
+            }))
+            .await
+            .unwrap_err(),
+            svc.list_neighbors(Request::new(proto::ListNeighborsRequest {
+                page_size: 0,
+                page_token: "anything".to_string(),
+            }))
+            .await
+            .unwrap_err(),
+            svc.list_dynamic_neighbors(Request::new(proto::ListDynamicNeighborsRequest {
+                page_size: 2,
+                page_token: neighbor_token,
+            }))
+            .await
+            .unwrap_err(),
+        ] {
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
     }
 }

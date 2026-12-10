@@ -19,6 +19,7 @@ use tokio::task::{JoinError, JoinHandle};
 
 use tracing::Instrument;
 
+use crate::ImportDecisionKey;
 use crate::config::TransportConfig;
 use crate::error::TransportError;
 use crate::session::PeerSession;
@@ -985,6 +986,12 @@ pub enum PeerCommand {
     /// reject reasons — the looking-glass filtered-route surface.
     /// Read-only — must not mutate session state or counters.
     ListRejectedRoutes {
+        /// Exclusive lower-bound key for paged reads (`None` starts at the
+        /// smallest key in canonical `(AFI, SAFI, prefix, path_id)` order).
+        after: Option<ImportDecisionKey>,
+        /// Maximum entries to clone and return (`None` returns the whole
+        /// retention store).
+        page_size: Option<usize>,
         /// Reply channel carrying the retention snapshot plus whether
         /// retention is enabled at all on this session.
         reply: oneshot::Sender<RejectedRoutesReply>,
@@ -1008,7 +1015,7 @@ impl PeerCommand {
             Self::QueryState { reply } => reply.is_closed(),
             Self::QueryWarmCheckpointState { reply } => reply.is_closed(),
             Self::ExplainImportPolicy { reply, .. } => reply.is_closed(),
-            Self::ListRejectedRoutes { reply } => reply.is_closed(),
+            Self::ListRejectedRoutes { reply, .. } => reply.is_closed(),
             Self::QueryImportPolicyTermHits { reply } => reply.is_closed(),
             _ => false,
         }
@@ -1021,7 +1028,7 @@ impl PeerCommand {
             Self::QueryState { reply } => reply.poll_closed(cx).is_ready(),
             Self::QueryWarmCheckpointState { reply } => reply.poll_closed(cx).is_ready(),
             Self::ExplainImportPolicy { reply, .. } => reply.poll_closed(cx).is_ready(),
-            Self::ListRejectedRoutes { reply } => reply.poll_closed(cx).is_ready(),
+            Self::ListRejectedRoutes { reply, .. } => reply.poll_closed(cx).is_ready(),
             Self::QueryImportPolicyTermHits { reply } => reply.poll_closed(cx).is_ready(),
             _ => false,
         }
@@ -3676,8 +3683,24 @@ impl PeerHandle {
         &self,
         deadline: Duration,
     ) -> SessionQueryOutcome<RejectedRoutesReply> {
+        self.list_rejected_routes_page_timeout(deadline, None, None)
+            .await
+    }
+
+    /// Bounded paged snapshot of this session's retained rejected routes.
+    /// Clones only the entries belonging to the requested page.
+    pub async fn list_rejected_routes_page_timeout(
+        &self,
+        deadline: Duration,
+        after: Option<ImportDecisionKey>,
+        page_size: Option<usize>,
+    ) -> SessionQueryOutcome<RejectedRoutesReply> {
         Self::query_outcome(self.commands.clone(), deadline, |reply| {
-            PeerCommand::ListRejectedRoutes { reply }
+            PeerCommand::ListRejectedRoutes {
+                after,
+                page_size,
+                reply,
+            }
         })
         .await
     }

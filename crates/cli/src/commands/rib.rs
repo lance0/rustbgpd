@@ -146,19 +146,45 @@ pub(crate) async fn fetch_tui_route_page(
 
 /// Fetch the selected peer's retained rejected routes for the TUI explorer.
 ///
-/// `ListRejectedRoutes` has no server-side paging or filters; the view
-/// applies family and prefix filters client-side. Scoped link-local peer
-/// rendering follows the CLI path exactly.
+/// Pages `ListRejectedRoutes` until complete; the view applies family and
+/// prefix filters client-side. Scoped link-local peer rendering follows the
+/// CLI path exactly.
 pub(crate) async fn fetch_tui_rejected_routes(
     client: &mut PolicyClient,
     peer_address: &str,
 ) -> Result<ListRejectedRoutesResponse, tonic::Status> {
-    let mut response = client
-        .list_rejected_routes(ListRejectedRoutesRequest {
-            peer_address: peer_address.to_string(),
-        })
-        .await?
-        .into_inner();
+    let mut combined: Option<ListRejectedRoutesResponse> = None;
+    let mut seen_tokens = HashSet::new();
+    let mut page_token = String::new();
+    loop {
+        let page = client
+            .list_rejected_routes(ListRejectedRoutesRequest {
+                peer_address: peer_address.to_string(),
+                page_size: ROUTE_PAGE_SIZE,
+                page_token,
+            })
+            .await?
+            .into_inner();
+        let next = page.next_page_token.clone();
+        if !next.is_empty() && !seen_tokens.insert(next.clone()) {
+            return Err(tonic::Status::internal(
+                "daemon repeated a ListRejectedRoutes page token",
+            ));
+        }
+        match &mut combined {
+            None => combined = Some(page),
+            Some(acc) => {
+                acc.routes.extend(page.routes);
+                acc.next_page_token.clear();
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        page_token = next;
+    }
+    let mut response = combined.unwrap_or_default();
+    response.next_page_token.clear();
     scope_address(&mut response.peer_address, &response.peer_interface);
     Ok(response)
 }
@@ -2633,16 +2659,37 @@ pub async fn count_received(
 /// `PolicyService.ListRejectedRoutes` (the retention store lives on the
 /// peer's session, not in the RIB).
 pub async fn rejected(connection: Connection, address: &str, json: bool) -> Result<(), CliError> {
-    let mut client =
-        PolicyServiceClient::with_interceptor(connection.channel(), connection.interceptor());
-    let mut resp = read_rpc(
-        "ListRejectedRoutes",
-        client.list_rejected_routes(ListRejectedRoutesRequest {
-            peer_address: address.to_string(),
-        }),
-    )
-    .await?
-    .into_inner();
+    let mut client = connection.policy_listing_client();
+    let mut combined: Option<ListRejectedRoutesResponse> = None;
+    let mut seen_tokens = HashSet::new();
+    let mut page_token = String::new();
+    loop {
+        let page = read_rpc(
+            "ListRejectedRoutes",
+            client.list_rejected_routes(ListRejectedRoutesRequest {
+                peer_address: address.to_string(),
+                page_size: ROUTE_PAGE_SIZE,
+                page_token,
+            }),
+        )
+        .await?
+        .into_inner();
+        check_page_token(&mut seen_tokens, &page.next_page_token)?;
+        let next = page.next_page_token.clone();
+        match &mut combined {
+            None => combined = Some(page),
+            Some(acc) => {
+                acc.routes.extend(page.routes);
+                acc.next_page_token.clear();
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        page_token = next;
+    }
+    let mut resp = combined.unwrap_or_default();
+    resp.next_page_token.clear();
     scope_address(&mut resp.peer_address, &resp.peer_interface);
     print_rejected_routes(&resp, json)
 }
@@ -4823,6 +4870,7 @@ mod tests {
             capacity: 24,
             routes: vec![route],
             evictions_since_reset: Some(u64::MAX),
+            ..Default::default()
         };
         assert_eq!(
             serde_json::to_value(rejected_routes_to_json(&response)).unwrap(),

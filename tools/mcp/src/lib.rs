@@ -1264,13 +1264,36 @@ impl RustbgpdMcp {
     ) -> Result<Json<ListRejectedResult>, ErrorData> {
         let mut client =
             proto::policy_service_client::PolicyServiceClient::new(self.upstream.clone());
-        let response = self
-            .read(
-                client.list_rejected_routes(proto::ListRejectedRoutesRequest {
-                    peer_address: params.peer_address,
-                }),
-            )
-            .await?;
+        let mut combined: Option<proto::ListRejectedRoutesResponse> = None;
+        let mut seen_tokens = std::collections::HashSet::new();
+        let mut page_token = String::new();
+        loop {
+            let page = self
+                .read(
+                    client.list_rejected_routes(proto::ListRejectedRoutesRequest {
+                        peer_address: params.peer_address.clone(),
+                        page_size: 1000,
+                        page_token,
+                    }),
+                )
+                .await?;
+            let next = page.next_page_token.clone();
+            if !next.is_empty() && !seen_tokens.insert(next.clone()) {
+                return Err(ErrorData::internal_error(
+                    "ListRejectedRoutes returned a repeated page token",
+                    None,
+                ));
+            }
+            match &mut combined {
+                None => combined = Some(page),
+                Some(acc) => acc.routes.extend(page.routes),
+            }
+            if next.is_empty() {
+                break;
+            }
+            page_token = next;
+        }
+        let response = combined.unwrap_or_default();
 
         Ok(Json(list_rejected_result(response, params.limit)))
     }
@@ -1287,13 +1310,32 @@ impl RustbgpdMcp {
     ) -> Result<Json<ListPeersResult>, ErrorData> {
         let mut client =
             proto::neighbor_service_client::NeighborServiceClient::new(self.upstream.clone());
-        let response = self
-            .read(client.list_neighbors(proto::ListNeighborsRequest {}))
-            .await?;
+        let mut neighbors = Vec::new();
+        let mut seen_tokens = std::collections::HashSet::new();
+        let mut page_token = String::new();
+        loop {
+            let page = self
+                .read(client.list_neighbors(proto::ListNeighborsRequest {
+                    page_size: 1000,
+                    page_token,
+                }))
+                .await?;
+            let next = page.next_page_token.clone();
+            if !next.is_empty() && !seen_tokens.insert(next.clone()) {
+                return Err(ErrorData::internal_error(
+                    "ListNeighbors returned a repeated page token",
+                    None,
+                ));
+            }
+            neighbors.extend(page.neighbors);
+            if next.is_empty() {
+                break;
+            }
+            page_token = next;
+        }
 
         Ok(Json(ListPeersResult {
-            peers: response
-                .neighbors
+            peers: neighbors
                 .into_iter()
                 .map(|neighbor| {
                     let address = neighbor_address(&neighbor);

@@ -17,7 +17,6 @@ use crate::proto::control_service_client::ControlServiceClient;
 use crate::proto::event_service_client::EventServiceClient;
 use crate::proto::global_service_client::GlobalServiceClient;
 use crate::proto::neighbor_service_client::NeighborServiceClient;
-use crate::proto::policy_service_client::PolicyServiceClient;
 use crate::proto::rib_service_client::RibServiceClient;
 use crate::proto::{
     AddressFamily, BgpEvent, BgpEventType, EventCategory, ExplainAdvertisedRouteResponse,
@@ -319,8 +318,7 @@ async fn rib_query_loop(
 ) {
     let mut client =
         RibServiceClient::with_interceptor(connection.channel(), connection.interceptor());
-    let mut policy =
-        PolicyServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut policy = connection.policy_listing_client();
     let mut pending = None;
     loop {
         let command = match pending.take() {
@@ -547,9 +545,37 @@ async fn poll_once(connection: &Connection, state: &mut FetcherState) -> DataSna
     let neighbors_freshness = {
         let mut client =
             NeighborServiceClient::with_interceptor(connection.channel(), connection.interceptor());
-        match client.list_neighbors(ListNeighborsRequest {}).await {
-            Ok(r) => {
-                state.neighbors = Some(r.into_inner().neighbors);
+        let fetched: Result<Vec<crate::proto::NeighborState>, tonic::Status> = async {
+            let mut rows = Vec::new();
+            let mut seen_tokens = std::collections::HashSet::new();
+            let mut page_token = String::new();
+            loop {
+                let page = client
+                    .list_neighbors(ListNeighborsRequest {
+                        page_size: crate::commands::rib::ROUTE_PAGE_SIZE,
+                        page_token,
+                    })
+                    .await?
+                    .into_inner();
+                if !page.next_page_token.is_empty()
+                    && !seen_tokens.insert(page.next_page_token.clone())
+                {
+                    return Err(tonic::Status::internal(
+                        "daemon repeated a ListNeighbors page token",
+                    ));
+                }
+                rows.extend(page.neighbors);
+                if page.next_page_token.is_empty() {
+                    break;
+                }
+                page_token = page.next_page_token;
+            }
+            Ok(rows)
+        }
+        .await;
+        match fetched {
+            Ok(rows) => {
+                state.neighbors = Some(rows);
                 Freshness::Fresh
             }
             Err(e) => {
@@ -575,12 +601,37 @@ async fn poll_once(connection: &Connection, state: &mut FetcherState) -> DataSna
                     connection.channel(),
                     connection.interceptor(),
                 );
-                match client
-                    .list_dynamic_neighbors(ListDynamicNeighborsRequest {})
-                    .await
-                {
-                    Ok(response) => {
-                        state.dynamic_range_count = Some(response.into_inner().ranges.len());
+                let fetched: Result<usize, tonic::Status> = async {
+                    let mut count = 0usize;
+                    let mut seen_tokens = std::collections::HashSet::new();
+                    let mut page_token = String::new();
+                    loop {
+                        let page = client
+                            .list_dynamic_neighbors(ListDynamicNeighborsRequest {
+                                page_size: crate::commands::rib::ROUTE_PAGE_SIZE,
+                                page_token,
+                            })
+                            .await?
+                            .into_inner();
+                        if !page.next_page_token.is_empty()
+                            && !seen_tokens.insert(page.next_page_token.clone())
+                        {
+                            return Err(tonic::Status::internal(
+                                "daemon repeated a ListDynamicNeighbors page token",
+                            ));
+                        }
+                        count += page.ranges.len();
+                        if page.next_page_token.is_empty() {
+                            break;
+                        }
+                        page_token = page.next_page_token;
+                    }
+                    Ok(count)
+                }
+                .await;
+                match fetched {
+                    Ok(count) => {
+                        state.dynamic_range_count = Some(count);
                         state.dynamic_ranges_freshness = Freshness::Fresh;
                     }
                     Err(_) => {

@@ -1549,6 +1549,10 @@ pub enum PeerManagerCommand {
         /// Neighbor whose retention store to consult, with the selector's
         /// interface scope.
         peer: PeerKey,
+        /// Optional exclusive lower-bound key for paged reads.
+        after: Option<rustbgpd_transport::ImportDecisionKey>,
+        /// Optional maximum entries to clone and return per page.
+        page_size: Option<usize>,
         /// Reply channel carrying the bounded session-query outcome, or
         /// `None` for a stale scope, as for `ExplainImportPolicy`.
         reply: oneshot::Sender<Option<SessionQueryOutcome<RejectedRoutesReply>>>,

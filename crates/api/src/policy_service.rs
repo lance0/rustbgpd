@@ -901,6 +901,98 @@ async fn owned_policy_mutation_body(
     }
 }
 
+fn encode_rejected_route_page_key(key: &rustbgpd_transport::ImportDecisionKey) -> String {
+    let prefix = match key.prefix {
+        Prefix::V4(p) => format!("4:{}/{}", p.addr, p.len),
+        Prefix::V6(p) => format!("6:{}/{}", p.addr, p.len),
+    };
+    format!(
+        "{}~{}~{prefix}~{}",
+        key.afi as u16, key.safi as u8, key.path_id
+    )
+}
+
+fn decode_rejected_route_page_key(
+    value: &str,
+) -> Result<rustbgpd_transport::ImportDecisionKey, Status> {
+    let invalid = || Status::invalid_argument("invalid page_token");
+    let mut parts = value.split('~');
+    let (Some(afi), Some(safi), Some(prefix), Some(path_id), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return Err(invalid());
+    };
+    let afi = match afi.parse::<u16>().map_err(|_| invalid())? {
+        1 => Afi::Ipv4,
+        2 => Afi::Ipv6,
+        _ => return Err(invalid()),
+    };
+    let safi = match safi.parse::<u8>().map_err(|_| invalid())? {
+        1 => Safi::Unicast,
+        _ => return Err(invalid()),
+    };
+    let path_id: u32 = path_id.parse().map_err(|_| invalid())?;
+    let (family, cidr) = prefix.split_once(':').ok_or_else(invalid)?;
+    let (addr, len) = cidr.split_once('/').ok_or_else(invalid)?;
+    let len: u8 = len.parse().map_err(|_| invalid())?;
+    let prefix = match family {
+        "4" if len <= 32 => Prefix::V4(Ipv4Prefix::new(addr.parse().map_err(|_| invalid())?, len)),
+        "6" if len <= 128 => Prefix::V6(Ipv6Prefix::new(addr.parse().map_err(|_| invalid())?, len)),
+        _ => return Err(invalid()),
+    };
+    Ok(rustbgpd_transport::ImportDecisionKey {
+        afi,
+        safi,
+        prefix,
+        path_id,
+    })
+}
+
+fn rejected_route_to_proto(
+    key: &rustbgpd_transport::ImportDecisionKey,
+    mut entry: rustbgpd_transport::RejectedRouteEntry,
+) -> proto::RejectedRoute {
+    let (prefix, prefix_length) = match key.prefix {
+        Prefix::V4(p) => (p.addr.to_string(), u32::from(p.len)),
+        Prefix::V6(p) => (p.addr.to_string(), u32::from(p.len)),
+    };
+    let afi_safi = match (key.afi, key.safi) {
+        (Afi::Ipv4, Safi::Unicast) => proto::AddressFamily::Ipv4Unicast,
+        (Afi::Ipv6, Safi::Unicast) => proto::AddressFamily::Ipv6Unicast,
+        _ => proto::AddressFamily::Unspecified,
+    } as i32;
+    proto::RejectedRoute {
+        prefix,
+        prefix_length,
+        path_id: key.path_id,
+        afi_safi,
+        reason: entry.reason.as_str().to_string(),
+        reason_detail: entry.take_rendered_reason_detail(),
+        next_hop: entry.next_hop.map(|nh| nh.to_string()).unwrap_or_default(),
+        as_path: entry.as_path,
+        communities: entry.communities,
+        communities_dropped: entry.communities_dropped,
+        large_communities: entry
+            .large_communities
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+        large_communities_dropped: entry.large_communities_dropped,
+        rpki_validation: entry.rpki.to_string(),
+        aspa_validation: entry.aspa.to_string(),
+        rejected_at_unix_ns: entry
+            .rejected_at
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|dur| i64::try_from(dur.as_nanos()).ok())
+            .unwrap_or(0),
+    }
+}
+
 #[tonic::async_trait]
 impl proto::policy_service_server::PolicyService for PolicyService {
     async fn get_validation_policy_posture(
@@ -1598,11 +1690,25 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             "",
             self.import_roster.as_ref(),
         )?;
+        let scope = peer.to_string();
+        let paging = crate::list_page::parse_list_page_params(
+            req.page_size,
+            &req.page_token,
+            "rejected_routes",
+            &scope,
+            decode_rejected_route_page_key,
+        )?;
+        let (page_size, after) = match paging {
+            None => (None, None),
+            Some((limit, after)) => (Some(limit), after),
+        };
         let address = peer.address;
 
         let reply = peer_manager_read(&self.peer_mgr_tx, |reply| {
             PeerManagerCommand::ListRejectedRoutes {
                 peer: peer.clone(),
+                after,
+                page_size,
                 reply,
             }
         })
@@ -1627,46 +1733,23 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             )));
         };
 
+        let (next_page_token, total_count) = if page_size.is_some() {
+            let next = match reply.entries.last() {
+                Some((last_key, _)) if reply.has_more => crate::list_page::encode_list_page_token(
+                    "rejected_routes",
+                    &scope,
+                    &encode_rejected_route_page_key(last_key),
+                ),
+                _ => String::new(),
+            };
+            (next, reply.total_count)
+        } else {
+            (String::new(), 0)
+        };
         let routes = reply
             .entries
             .into_iter()
-            .map(|(key, mut entry)| {
-                let (prefix, prefix_length) = match key.prefix {
-                    Prefix::V4(p) => (p.addr.to_string(), u32::from(p.len)),
-                    Prefix::V6(p) => (p.addr.to_string(), u32::from(p.len)),
-                };
-                let afi_safi = match (key.afi, key.safi) {
-                    (Afi::Ipv4, Safi::Unicast) => proto::AddressFamily::Ipv4Unicast,
-                    (Afi::Ipv6, Safi::Unicast) => proto::AddressFamily::Ipv6Unicast,
-                    _ => proto::AddressFamily::Unspecified,
-                } as i32;
-                proto::RejectedRoute {
-                    prefix,
-                    prefix_length,
-                    path_id: key.path_id,
-                    afi_safi,
-                    reason: entry.reason.as_str().to_string(),
-                    reason_detail: entry.take_rendered_reason_detail(),
-                    next_hop: entry.next_hop.map(|nh| nh.to_string()).unwrap_or_default(),
-                    as_path: entry.as_path,
-                    communities: entry.communities,
-                    communities_dropped: entry.communities_dropped,
-                    large_communities: entry
-                        .large_communities
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect(),
-                    large_communities_dropped: entry.large_communities_dropped,
-                    rpki_validation: entry.rpki.to_string(),
-                    aspa_validation: entry.aspa.to_string(),
-                    rejected_at_unix_ns: entry
-                        .rejected_at
-                        .duration_since(UNIX_EPOCH)
-                        .ok()
-                        .and_then(|dur| i64::try_from(dur.as_nanos()).ok())
-                        .unwrap_or(0),
-                }
-            })
+            .map(|(key, entry)| rejected_route_to_proto(&key, entry))
             .collect();
 
         Ok(Response::new(proto::ListRejectedRoutesResponse {
@@ -1676,6 +1759,8 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             capacity: u32::try_from(reply.capacity).unwrap_or(u32::MAX),
             routes,
             evictions_since_reset: Some(reply.evictions_since_reset),
+            next_page_token,
+            total_count,
         }))
     }
 
@@ -3163,6 +3248,7 @@ mod tests {
                 service,
                 Request::new(proto::ListRejectedRoutesRequest {
                     peer_address: "192.0.2.1".into(),
+                    ..Default::default()
                 }),
             )
             .await
@@ -3667,6 +3753,7 @@ mod tests {
         });
         let req = proto::ListRejectedRoutesRequest {
             peer_address: "10.0.0.2".to_string(),
+            ..Default::default()
         };
         PolicyServiceRpc::list_rejected_routes(&svc, Request::new(req))
             .await
@@ -3690,10 +3777,164 @@ mod tests {
             capacity: 2,
             evictions_since_reset: 0,
             entries: vec![],
+            has_more: false,
+            total_count: 0,
         }))
         .await
         .expect("listing succeeds");
         assert_eq!(response.evictions_since_reset, Some(0));
+    }
+
+    fn spawn_paged_rejected_routes_service() -> PolicyService {
+        use rustbgpd_telemetry::reason_labels::ImportRejectReason;
+        use rustbgpd_transport::{ImportDecisionKey, RejectedRouteEntry};
+
+        let make_entry = |octet: u8, path_id: u32| {
+            (
+                ImportDecisionKey {
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                    prefix: Prefix::V4(Ipv4Prefix::new(
+                        std::net::Ipv4Addr::new(198, 51, 100, octet),
+                        32,
+                    )),
+                    path_id,
+                },
+                RejectedRouteEntry {
+                    reason: ImportRejectReason::PolicyReject,
+                    detail: Some("deny-all".to_string()),
+                    next_hop: None,
+                    as_path: String::new(),
+                    communities: Vec::new(),
+                    communities_dropped: 0,
+                    large_communities: Vec::new(),
+                    large_communities_dropped: 0,
+                    rpki: rustbgpd_wire::RpkiValidation::NotFound,
+                    aspa: rustbgpd_wire::AspaValidation::Unknown,
+                    aspa_invalid_hop: None,
+                    rejected_at: std::time::SystemTime::UNIX_EPOCH,
+                },
+            )
+        };
+        let entries = vec![
+            make_entry(3, 0),
+            make_entry(1, 0),
+            make_entry(2, 1),
+            make_entry(2, 0),
+            make_entry(4, 0),
+        ];
+
+        let (peer_tx, mut peer_rx) = mpsc::channel(16);
+        let svc = PolicyService::new(AuthTier::SensitiveRead, peer_tx, None, None);
+        tokio::spawn(async move {
+            while let Some(cmd) = peer_rx.recv().await {
+                if let PeerManagerCommand::ListRejectedRoutes {
+                    after,
+                    page_size,
+                    reply,
+                    ..
+                } = cmd
+                {
+                    let sort_key =
+                        |k: &ImportDecisionKey| (k.afi as u16, k.safi as u8, k.prefix, k.path_id);
+                    let mut sorted = entries.clone();
+                    sorted.sort_by_key(|(k, _)| sort_key(k));
+                    let total_count = u64::try_from(sorted.len()).unwrap_or(u64::MAX);
+                    let bound = after.as_ref().map(sort_key);
+                    let mut iter = sorted
+                        .into_iter()
+                        .filter(|(k, _)| bound.is_none_or(|b| sort_key(k) > b));
+                    let (page_entries, has_more) = match page_size {
+                        Some(limit) => {
+                            let page: Vec<_> = iter.by_ref().take(limit).collect();
+                            (page, iter.next().is_some())
+                        }
+                        None => (iter.collect(), false),
+                    };
+                    let _ = reply.send(Some(SessionQueryOutcome::Reply(RejectedRoutesReply {
+                        enabled: true,
+                        capacity: 1024,
+                        evictions_since_reset: 0,
+                        entries: page_entries,
+                        has_more,
+                        total_count,
+                    })));
+                }
+            }
+        });
+        svc
+    }
+
+    #[tokio::test]
+    async fn list_rejected_routes_pages_deterministically_and_rejects_bad_tokens() {
+        let svc = spawn_paged_rejected_routes_service();
+
+        let mut seen = Vec::new();
+        let mut token = String::new();
+        let mut first_token = String::new();
+        let mut pages = 0;
+        loop {
+            let resp = PolicyServiceRpc::list_rejected_routes(
+                &svc,
+                Request::new(proto::ListRejectedRoutesRequest {
+                    peer_address: "10.0.0.2".to_string(),
+                    page_size: 2,
+                    page_token: token,
+                }),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            assert_eq!(resp.total_count, 5);
+            seen.extend(
+                resp.routes
+                    .into_iter()
+                    .map(|route| (route.prefix, route.path_id)),
+            );
+            pages += 1;
+            if pages == 1 {
+                first_token = resp.next_page_token.clone();
+            }
+            if resp.next_page_token.is_empty() {
+                break;
+            }
+            token = resp.next_page_token;
+        }
+        assert_eq!(pages, 3);
+        assert_eq!(
+            seen,
+            vec![
+                ("198.51.100.1".to_string(), 0),
+                ("198.51.100.2".to_string(), 0),
+                ("198.51.100.2".to_string(), 1),
+                ("198.51.100.3".to_string(), 0),
+                ("198.51.100.4".to_string(), 0),
+            ]
+        );
+
+        // Cross-peer token, malformed token, and page_size = 0 with token all fail.
+        for req in [
+            proto::ListRejectedRoutesRequest {
+                peer_address: "10.0.0.9".to_string(),
+                page_size: 2,
+                page_token: first_token,
+            },
+            proto::ListRejectedRoutesRequest {
+                peer_address: "10.0.0.2".to_string(),
+                page_size: 2,
+                page_token: "bad-token".to_string(),
+            },
+            proto::ListRejectedRoutesRequest {
+                peer_address: "10.0.0.2".to_string(),
+                page_size: 0,
+                page_token: "anything".to_string(),
+            },
+        ] {
+            let err = PolicyServiceRpc::list_rejected_routes(&svc, Request::new(req))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
     }
 
     /// LAN-661 red proof: mapping a stalled live session back onto either
@@ -3727,6 +3968,7 @@ mod tests {
             &svc,
             Request::new(proto::ListRejectedRoutesRequest {
                 peer_address: "10.0.0.2".to_string(),
+                ..Default::default()
             }),
         )
         .await
@@ -3770,6 +4012,8 @@ mod tests {
             capacity: 1024,
             evictions_since_reset: 3,
             entries: vec![(key, entry)],
+            has_more: false,
+            total_count: 1,
         }))
         .await
         .expect("listing succeeds");
@@ -8141,7 +8385,7 @@ policy client-x {
                         actor_seen.lock().unwrap().push(peer);
                         let _ = reply.send(None);
                     }
-                    PeerManagerCommand::ListRejectedRoutes { peer, reply } => {
+                    PeerManagerCommand::ListRejectedRoutes { peer, reply, .. } => {
                         actor_seen.lock().unwrap().push(peer);
                         let _ = reply.send(None);
                     }
@@ -8171,6 +8415,7 @@ policy client-x {
                 &svc,
                 Request::new(proto::ListRejectedRoutesRequest {
                     peer_address: selector.into(),
+                    ..Default::default()
                 }),
             )
             .await

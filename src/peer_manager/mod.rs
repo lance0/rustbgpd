@@ -3444,7 +3444,12 @@ impl PeerManager {
                 };
                 let _ = reply.send(result);
             }
-            PeerManagerCommand::ListRejectedRoutes { peer, reply } => {
+            PeerManagerCommand::ListRejectedRoutes {
+                peer,
+                after,
+                page_size,
+                reply,
+            } => {
                 // LAN-472: same resolution + bounded-forward
                 // shape as ExplainImportPolicy. A missing/exited
                 // session maps to NOT_FOUND, while a stalled live
@@ -3454,7 +3459,11 @@ impl PeerManager {
                     Some(managed) => Some(
                         managed
                             .handle()
-                            .list_rejected_routes_timeout(EXPLAIN_QUERY_TIMEOUT)
+                            .list_rejected_routes_page_timeout(
+                                EXPLAIN_QUERY_TIMEOUT,
+                                after,
+                                page_size,
+                            )
                             .await,
                     ),
                     None => Some(SessionQueryOutcome::SessionGone),

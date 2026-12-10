@@ -244,8 +244,14 @@ pub struct RejectedRoutesReply {
     /// since its last reset. Zero is authoritative, not inferred from
     /// the current store length.
     pub evictions_since_reset: u64,
-    /// Every retained rejection, sorted by key for stable output.
+    /// Every retained rejection on this page (or the whole store when unpaged),
+    /// sorted by key for stable output.
     pub entries: Vec<(ImportDecisionKey, RejectedRouteEntry)>,
+    /// True when at least one retained entry follows the last item in `entries`
+    /// (only set for paged queries).
+    pub has_more: bool,
+    /// Total retained entries in the store at snapshot time.
+    pub total_count: u64,
 }
 
 /// Bounded per-session LRU of rejected inbound routes.
@@ -435,26 +441,49 @@ impl RejectedRouteStore {
         }
     }
 
+    /// Clone out one canonically sorted page of retained rejections, ordered by
+    /// `(AFI, SAFI, prefix, path_id)`. Only the lightweight keys are sorted;
+    /// full [`RejectedRouteEntry`] values are cloned only for the returned
+    /// page. When `page_size` is `None`, returns the whole store.
+    #[must_use]
+    pub fn snapshot_page(
+        &self,
+        after: Option<&ImportDecisionKey>,
+        page_size: Option<usize>,
+    ) -> (Vec<(ImportDecisionKey, RejectedRouteEntry)>, bool, u64) {
+        let Some(entries) = self.entries.as_ref() else {
+            return (Vec::new(), false, 0);
+        };
+        let sort_key = |k: &ImportDecisionKey| (k.afi as u16, k.safi as u8, k.prefix, k.path_id);
+        let mut keys: Vec<&ImportDecisionKey> = entries.iter().map(|(k, _)| k).collect();
+        let total_count = u64::try_from(keys.len()).unwrap_or(u64::MAX);
+        keys.sort_unstable_by_key(|k| sort_key(k));
+        let bound = after.map(sort_key);
+        let mut filtered = keys
+            .into_iter()
+            .filter(|k| bound.is_none_or(|b| sort_key(k) > b));
+        let (selected, has_more) = match page_size {
+            Some(limit) => {
+                let page: Vec<&ImportDecisionKey> = filtered.by_ref().take(limit).collect();
+                let more = filtered.next().is_some();
+                (page, more)
+            }
+            None => (filtered.collect(), false),
+        };
+        let out = selected
+            .into_iter()
+            .filter_map(|k| entries.peek(k).map(|v| (k.clone(), v.clone())))
+            .collect();
+        (out, has_more, total_count)
+    }
+
     /// Clone out every retained rejection, sorted by
     /// `(AFI, SAFI, prefix, path_id)` for a stable listing. Bounded by
     /// the cap, so the clone is fine for a diagnostic query path.
+    #[cfg(test)]
     #[must_use]
     pub fn snapshot(&self) -> Vec<(ImportDecisionKey, RejectedRouteEntry)> {
-        let mut out: Vec<_> = self.entries.as_ref().map_or_else(Vec::new, |entries| {
-            entries
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect()
-        });
-        out.sort_by(|(a, _), (b, _)| {
-            (a.afi as u16, a.safi as u8, a.prefix, a.path_id).cmp(&(
-                b.afi as u16,
-                b.safi as u8,
-                b.prefix,
-                b.path_id,
-            ))
-        });
-        out
+        self.snapshot_page(None, None).0
     }
 
     /// Whether the store has no backing LRU allocation. An empty-store
@@ -896,5 +925,62 @@ mod tests {
             "worst-case entry {worst_heap} heap + {inline} inline bytes exceeds the \
              documented 512 B budget — retune the retention caps"
         );
+    }
+
+    #[test]
+    fn snapshot_page_walks_sorted_entries_without_gaps_or_duplicates() {
+        let mut store = RejectedRouteStore::with_capacity(16);
+        for octet in [4u8, 1, 3, 2, 5] {
+            let key = ImportDecisionKey {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+                prefix: Prefix::V4(Ipv4Prefix::new(
+                    std::net::Ipv4Addr::new(198, 51, 100, octet),
+                    32,
+                )),
+                path_id: 0,
+            };
+            store.insert(
+                key,
+                RejectedRouteEntry {
+                    reason: ImportRejectReason::PolicyReject,
+                    detail: None,
+                    next_hop: None,
+                    as_path: String::new(),
+                    communities: Vec::new(),
+                    communities_dropped: 0,
+                    large_communities: Vec::new(),
+                    large_communities_dropped: 0,
+                    rpki: RpkiValidation::NotFound,
+                    aspa: AspaValidation::Unknown,
+                    aspa_invalid_hop: None,
+                    rejected_at: SystemTime::UNIX_EPOCH,
+                },
+            );
+        }
+
+        let mut collected = Vec::new();
+        let mut after = None;
+        let mut pages = 0;
+        loop {
+            let (entries, has_more, total_count) = store.snapshot_page(after.as_ref(), Some(2));
+            assert_eq!(total_count, 5);
+            pages += 1;
+            after = entries.last().map(|(k, _)| k.clone());
+            collected.extend(entries.into_iter().map(|(k, _)| k.prefix));
+            if !has_more {
+                break;
+            }
+        }
+        assert_eq!(pages, 3);
+        let expected: Vec<Prefix> = (1u8..=5)
+            .map(|o| {
+                Prefix::V4(Ipv4Prefix::new(
+                    std::net::Ipv4Addr::new(198, 51, 100, o),
+                    32,
+                ))
+            })
+            .collect();
+        assert_eq!(collected, expected);
     }
 }
