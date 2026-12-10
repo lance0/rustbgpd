@@ -431,6 +431,10 @@ impl TcpAoAlgorithm {
             _ => None,
         }
     }
+
+    /// Every supported algorithm, so validation surfaces and their tests
+    /// enumerate exactly the set `from_linux_name` accepts.
+    pub const ALL: [Self; 3] = [Self::HmacSha1, Self::HmacSha256, Self::CmacAes128];
 }
 
 /// TCP-AO configuration for one MKT in a peer or listener-selector keyring.
