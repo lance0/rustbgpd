@@ -326,8 +326,11 @@ groups:
             or above 80% of its finite {{ $labels.family }} ({{ $labels.stage }})
             max-prefix limit for
             10 minutes. Continued accepted-route growth can exhaust
-            bgp_max_prefix_headroom and eventually trigger Cease / Maximum
-            Number of Prefixes Reached.
+            bgp_max_prefix_headroom. What happens at the limit follows the
+            peer's configured max-prefix action: only Shutdown tears the
+            session down with Cease / Maximum Number of Prefixes Reached;
+            Block stops accepting and Warning only logs, so with those
+            actions the session stays up.
 
       - alert: BgpDynamicNeighborSlotsNearLimit
         # Both gauges are process-global and label-free before scrape labels.

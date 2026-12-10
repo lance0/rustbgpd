@@ -1461,11 +1461,12 @@ pub struct EvpnRibRoute {
     pub route: EvpnRoute,
     /// The VTEP loopback IP (next-hop), carried separately for policy / display.
     pub next_hop: IpAddr,
-    /// IPv6 link-local next-hop carried alongside the global next-hop
-    /// per RFC 4760 §3 / RFC 2545 §3. Set when the received
-    /// `MP_REACH_NLRI` had a 32-byte next-hop; preserved through the
-    /// RR forwarding path so re-advertisement and MRT export can
-    /// emit the same wire form.
+    /// IPv6 link-local next-hop, a unicast-IPv6 construct (RFC 4760 §3 /
+    /// RFC 2545 §3): EVPN `MP_REACH_NLRI` next hops decode as 4 or 16
+    /// bytes only, so no wire form sets this for an EVPN route — the
+    /// field rides the shared route shape and stays `None`. Kept for
+    /// re-advertisement and MRT export of the unicast families that do
+    /// carry one.
     pub link_local_next_hop: Option<Ipv6Addr>,
     /// The peer that advertised this route.
     pub peer: PeerId,

@@ -2,6 +2,8 @@
 //! physical slot pages. The actor distributes changes over key/member pages. A shared stage
 //! owns the actor until its last member has consumed the previous group state.
 
+use rustbgpd_telemetry::metrics::RibActorWorkUnit;
+
 use super::distribution::ReleaseDistribution;
 use super::helpers::{LOCAL_PEER, prefix_family, unicast_deferral_exempt};
 use super::initial_member_replay::PacedFallbackCause;
@@ -645,7 +647,7 @@ impl RibManager {
             let started = std::time::Instant::now();
             self.with_peer_teardown_readiness(Self::select_departure_input_page);
             self.metrics
-                .observe_rib_actor_work("source_departure_input", started.elapsed());
+                .observe_rib_actor_work(RibActorWorkUnit::SourceDepartureInput, started.elapsed());
             return;
         }
         // Check again at every unit, including inside a pinned page.
@@ -671,8 +673,10 @@ impl RibManager {
                 let started = std::time::Instant::now();
                 let mut tables = std::mem::take(&mut work.private);
                 let retired = tables.retire_page(self);
-                self.metrics
-                    .observe_rib_actor_work("source_departure_private", started.elapsed());
+                self.metrics.observe_rib_actor_work(
+                    RibActorWorkUnit::SourceDeparturePrivate,
+                    started.elapsed(),
+                );
                 let work = self.source_departure.as_mut().expect("active departure");
                 work.private = tables;
                 work.progress += retired;

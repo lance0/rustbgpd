@@ -1854,8 +1854,9 @@ pub async fn list(connection: Connection, json: bool) -> Result<(), CliError> {
     if json {
         output::print_json_pretty(&policies_to_json(&resp))?;
     } else if resp.policies.is_empty() {
-        outln!("No policies configured")?;
+        outln!("No named TOML policies configured; .rpol policies are not listed.")?;
     } else {
+        outln!("Named TOML policies (.rpol policies are not listed):")?;
         outln!("{:<32} {:<10} STATEMENTS", "NAME", "DEFAULT")?;
         for p in &resp.policies {
             let def = p.definition.as_ref();
@@ -1885,7 +1886,17 @@ pub async fn get(connection: Connection, name: &str, json: bool) -> Result<(), C
             name: name.to_string(),
         }),
     )
-    .await?
+    .await
+    .map_err(|status| {
+        if !json && status.code() == tonic::Code::NotFound {
+            CliError::Rpc(format!(
+                "{}; policy get looks up named TOML definitions, not .rpol policies",
+                CliError::from(status)
+            ))
+        } else {
+            status.into()
+        }
+    })?
     .into_inner();
 
     if json {
@@ -2458,22 +2469,21 @@ pub async fn chain_show(
     } else {
         let scope = neighbor.unwrap_or("global");
         outln!("Scope:        {scope}")?;
-        outln!(
-            "Import Chain: {}",
-            if out.import_policy_names.is_empty() {
-                "(none)".to_string()
+        let empty = if neighbor.is_some() {
+            "(none assigned; inherited policy may apply)"
+        } else {
+            "(none)"
+        };
+        for (label, names) in [
+            ("Import Chain", &out.import_policy_names),
+            ("Export Chain", &out.export_policy_names),
+        ] {
+            if names.is_empty() {
+                outln!("{label}: {empty}")?;
             } else {
-                out.import_policy_names.join(" -> ")
+                outln!("{label}: {}", names.join(" -> "))?;
             }
-        )?;
-        outln!(
-            "Export Chain: {}",
-            if out.export_policy_names.is_empty() {
-                "(none)".to_string()
-            } else {
-                out.export_policy_names.join(" -> ")
-            }
-        )?;
+        }
     }
     Ok(())
 }

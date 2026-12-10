@@ -1,6 +1,7 @@
 //! Actor-owned retained feasibility and resumable received-candidate walks.
 
 use crate::PeerId;
+use rustbgpd_telemetry::metrics::RibActorWorkUnit;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::ops::ControlFlow;
@@ -789,7 +790,7 @@ impl RibManager {
         });
         if processed {
             self.metrics
-                .observe_rib_actor_work("flowspec_validation", started.elapsed());
+                .observe_rib_actor_work(RibActorWorkUnit::FlowspecValidation, started.elapsed());
         }
         processed
     }

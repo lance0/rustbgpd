@@ -489,7 +489,7 @@ jobs:
   core_tests:
     name: core tests / rustdoc (shard ${{ matrix.shard }})
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.shard == 1 && 45 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -571,6 +571,9 @@ jobs:
           timeout 90s target/debug/rrharness source-departure gr-expiry 8 2048
           # The manual memory receipt builds this harness against fixed controls.
           bash bench/scale/compare-recovery-memory.sh --check-controls
+          # The same controls the receipt script patches: anchors drift the
+          # day a refactor lands, not at the next opted-in memory receipt.
+          python3 -m unittest discover -s bench/scale -p test_recovery_memory.py
           cargo clippy --locked -p rrtransport --all-targets -- -D warnings
           cargo run --locked -p rrtransport -- smoke
           credit_smoke=$(mktemp -d)
