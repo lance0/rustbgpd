@@ -9,6 +9,6 @@
   budget. Reads are still served between units, and the bound on primary
   work between staging and retirement pages is unchanged. In a 700-member
   route-server reload benchmark, the worst wait for an unrelated update
-  during a policy reload dropped by about a third (reload windows of
-  216–254 ms against 298–371 ms on the parent), with no change in reload
-  completion or peak memory.
+  during a policy reload fell from 298–371 ms to 216–234 ms in the first
+  reload (ratio about 0.65) and varied more in the second, with no change
+  in reload completion or peak memory.
