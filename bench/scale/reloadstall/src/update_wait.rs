@@ -29,6 +29,12 @@
 //! newest pending path. A receipt of sequence `s` completes every earlier
 //! sample still waiting, at that receipt time; those count as `coalesced`.
 //! Samples are charged to the phase in which they were sent.
+//!
+//! The opt-in quiet probe (`RELOADSTALL_QUIET_PROBE=1`) keeps one UPDATE in
+//! flight from its own source (`n_peers + 2`) to the same witness. Each next
+//! send waits the configured 50–100 ms from the previous receipt, so the probe
+//! never accumulates fleet-credit debt and a receipt completes exactly its own
+//! sample. Its session is established but silent when the train is off.
 
 use std::sync::Mutex;
 
@@ -42,6 +48,12 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) fn prefix() -> Ipv4Prefix {
     Ipv4Prefix::new(Ipv4Addr::new(198, 18, 0, 0), 24)
+}
+
+/// The quiet probe's prefix, separate from the train's so the witness can
+/// tell the streams apart and charge each receipt to its own sample.
+pub(crate) fn quiet_prefix() -> Ipv4Prefix {
+    Ipv4Prefix::new(Ipv4Addr::new(198, 18, 1, 0), 24)
 }
 
 struct Sample {
@@ -87,13 +99,32 @@ struct State {
     session_error: Option<String>,
 }
 
+/// The quiet probe's samples. One UPDATE is in flight, so a receipt completes
+/// exactly the next sample; nothing here coalesces.
+#[derive(Default)]
+struct Quiet {
+    samples: Vec<Sample>,
+    /// Number of samples the witness has completed.
+    pending: usize,
+    /// Receipts that skipped, repeated or omitted a sequence.
+    invalid: u64,
+    /// Fleet UPDATEs carrying the quiet prefix (report-only).
+    member_receipts: u64,
+}
+
 pub(crate) struct WaitProbe {
     pub(crate) source: u32,
     pub(crate) witness: u32,
+    /// The quiet source's stub index (`n_peers + 2`); opens only when a gap is set.
+    pub(crate) quiet_source: u32,
     train_enabled: bool,
+    quiet_gap: Option<Duration>,
     state: Mutex<State>,
-    /// Set by [`finish`]: the train stops between samples.
+    quiet: Mutex<Quiet>,
+    /// Set by [`finish`]: both probes stop between samples.
     stop: watch::Sender<bool>,
+    /// Witness receipt `(sequence, arrived_us)` for the quiet writer.
+    quiet_receipts: watch::Sender<(u32, u64)>,
 }
 
 /// The probe prefix in one daemon UPDATE.
@@ -109,9 +140,13 @@ impl WaitProbe {
         let probe = Self {
             source: n_peers,
             witness: n_peers + 1,
+            quiet_source: n_peers + 2,
             train_enabled: true,
+            quiet_gap: None,
             state: Mutex::default(),
+            quiet: Mutex::default(),
             stop: watch::channel(false).0,
+            quiet_receipts: watch::channel((0u32, 0u64)).0,
         };
         probe.set_phase("warmup".to_owned());
         probe
@@ -124,15 +159,41 @@ impl WaitProbe {
         }
     }
 
+    /// Enable the quiet probe with this inter-send gap; `None` leaves it off.
+    pub(crate) fn with_quiet_gap(mut self, gap: Option<Duration>) -> Self {
+        self.quiet_gap = gap;
+        self
+    }
+
+    pub(crate) fn quiet_gap(&self) -> Option<Duration> {
+        self.quiet_gap
+    }
+
+    /// The quiet source sends only beside a running train, so a probe-off leg
+    /// establishes its third session and stays silent.
+    fn sends_quiet(&self) -> bool {
+        self.train_enabled && self.quiet_gap.is_some()
+    }
+
     pub(crate) fn set_phase(&self, label: String) {
         self.state.lock().unwrap().phases.push(label);
     }
 
     fn pair_line(&self, label: &str) -> String {
-        format!(
-            "{label}_pair {{\"source\":{},\"witness\":{},\"established\":2,\"eor\":2,\"train_enabled\":{}}}",
+        let sessions = if self.quiet_gap.is_some() { 3 } else { 2 };
+        let mut line = format!(
+            "{label}_pair {{\"source\":{},\"witness\":{},\"established\":{sessions},\"eor\":{sessions},\"train_enabled\":{}",
             self.source, self.witness, self.train_enabled
-        )
+        );
+        if let Some(gap) = self.quiet_gap {
+            line.push_str(&format!(
+                ",\"quiet_source\":{},\"quiet_gap_ms\":{}",
+                self.quiet_source,
+                gap.as_millis()
+            ));
+        }
+        line.push('}');
+        line
     }
 
     /// The first `count` samples sent at or after `start`, once they all exist:
@@ -177,13 +238,49 @@ impl WaitProbe {
         state.pending = state.pending.max(seq);
     }
 
-    fn witness_other(&self) {
-        self.state.lock().unwrap().witness_other += 1;
+    /// Record a quiet sample before its UPDATE is written; returns its
+    /// sequence (from 1). The writer sends the next only after this one's
+    /// receipt, so at most one is outstanding.
+    fn quiet_sent(&self, at_us: u64) -> u32 {
+        let phase = {
+            let state = self.state.lock().unwrap();
+            state.phases.len() - 1
+        };
+        let mut quiet = self.quiet.lock().unwrap();
+        quiet.samples.push(Sample {
+            sent_us: at_us,
+            phase,
+            arrived_us: None,
+            direct: false,
+        });
+        u32::try_from(quiet.samples.len()).unwrap()
     }
 
-    /// A fleet member received the probe prefix.
-    pub(crate) fn member_receipt(&self) {
-        self.state.lock().unwrap().member_receipts += 1;
+    /// Witness side for the quiet probe. One UPDATE is in flight, so a receipt
+    /// must complete exactly the next sample; a skipped or repeated sequence
+    /// is invalid and is never charged to another sample.
+    fn quiet_arrived(&self, med: Option<u32>, at_us: u64) {
+        let mut quiet = self.quiet.lock().unwrap();
+        let Some(seq) = med.map(|seq| seq as usize) else {
+            quiet.invalid += 1;
+            return;
+        };
+        if seq == 0 || seq > quiet.samples.len() || seq != quiet.pending + 1 {
+            quiet.invalid += 1;
+            return;
+        }
+        let sample = &mut quiet.samples[seq - 1];
+        sample.arrived_us = Some(at_us);
+        sample.direct = true;
+        quiet.pending = seq;
+        self.quiet_receipts.send_replace((
+            u32::try_from(seq).expect("a sample count fits a MED"),
+            at_us,
+        ));
+    }
+
+    fn witness_other(&self) {
+        self.state.lock().unwrap().witness_other += 1;
     }
 
     fn session_error(&self, error: String) {
@@ -199,9 +296,26 @@ impl WaitProbe {
         state.samples.len() - state.pending
     }
 
+    fn quiet_outstanding(&self) -> usize {
+        let quiet = self.quiet.lock().unwrap();
+        quiet.samples.len() - quiet.pending
+    }
+
     /// Remove the probe prefix from a decoded UPDATE so no other accounting sees it.
     pub(crate) fn take(nlri: &mut UnicastNlri, attributes: &[PathAttribute]) -> Option<Seen> {
-        let probe = prefix();
+        Self::take_prefix(nlri, attributes, prefix())
+    }
+
+    /// Remove the quiet prefix from a witness UPDATE and read its sequence.
+    fn take_quiet(nlri: &mut UnicastNlri, attributes: &[PathAttribute]) -> Option<Seen> {
+        Self::take_prefix(nlri, attributes, quiet_prefix())
+    }
+
+    fn take_prefix(
+        nlri: &mut UnicastNlri,
+        attributes: &[PathAttribute],
+        probe: Ipv4Prefix,
+    ) -> Option<Seen> {
         let (announced, withdrawn) = (nlri.v4_ann.len(), nlri.v4_wd.len());
         nlri.v4_ann.retain(|p| *p != probe);
         nlri.v4_wd.retain(|p| *p != probe);
@@ -216,24 +330,209 @@ impl WaitProbe {
         }
     }
 
+    /// Strip both probe prefixes from a fleet member's UPDATE, retaining its
+    /// real NLRI, and count each stream's marker receipt (report-only). One
+    /// pass per NLRI vector, even with the quiet probe on: the observer sees
+    /// every fleet report, so a second scan would be real cost.
+    pub(crate) fn strip_member_markers(&self, nlri: &mut UnicastNlri) -> bool {
+        let train = prefix();
+        let quiet = self.quiet_gap.is_some().then(quiet_prefix);
+        let (mut train_seen, mut quiet_seen) = (false, false);
+        nlri.v4_ann.retain(|p| {
+            if *p == train {
+                train_seen = true;
+            } else if quiet == Some(*p) {
+                quiet_seen = true;
+            } else {
+                return true;
+            }
+            false
+        });
+        nlri.v4_wd.retain(|p| {
+            if *p == train {
+                train_seen = true;
+            } else if quiet == Some(*p) {
+                quiet_seen = true;
+            } else {
+                return true;
+            }
+            false
+        });
+        if train_seen {
+            self.state.lock().unwrap().member_receipts += 1;
+        }
+        if quiet_seen {
+            self.quiet.lock().unwrap().member_receipts += 1;
+        }
+        train_seen || quiet_seen
+    }
+
     /// One JSON object, and the reason the run fails, if any.
     fn summary(&self) -> (String, Option<String>) {
         let state = self.state.lock().unwrap();
-        let waits: Vec<(u64, usize, usize)> = state
-            .samples
-            .iter()
-            .enumerate()
-            .filter_map(|(index, s)| s.arrived_us.map(|at| (at - s.sent_us, index + 1, s.phase)))
-            .collect();
+        let waits = waits(&state.samples);
         let coalesced = state
             .samples
             .iter()
             .filter(|s| s.arrived_us.is_some() && !s.direct)
             .count();
         let unarrived = state.samples.len() - waits.len();
+        let error = if let Some(error) = &state.session_error {
+            Some(format!("probe session failed: {error}"))
+        } else if self.train_enabled && waits.is_empty() {
+            Some("no sample reached the witness".to_owned())
+        } else if unarrived > 0 {
+            Some(format!("{unarrived} sample(s) never reached the witness"))
+        } else if state.invalid > 0 {
+            Some(format!("{} invalid probe receipt(s)", state.invalid))
+        } else if !self.train_enabled && state.member_receipts != 0 {
+            Some("probe prefix reached member on silent arm".into())
+        } else if !self.train_enabled
+            && self.quiet_gap.is_some()
+            && self.quiet.lock().unwrap().member_receipts != 0
+        {
+            Some("quiet prefix reached member on silent arm".into())
+        } else if state.witness_other > 0 {
+            Some(format!(
+                "pair not isolated: witness received {} other UPDATE(s)",
+                state.witness_other
+            ))
+        } else {
+            None
+        };
+        let report = Report {
+            source: self.source,
+            witness: self.witness,
+            interval_ms: INTERVAL.as_millis(),
+            sent: state.samples.len(),
+            unarrived,
+            coalesced,
+            invalid: state.invalid,
+            witness_other: state.witness_other,
+            member_probe_updates: state.member_receipts,
+            phases: &state.phases,
+            waits,
+        };
+        (report.json(), error)
+    }
+
+    /// The quiet probe's summary, or `None` when it is off or silent.
+    fn quiet_summary(&self) -> Option<(String, Option<String>)> {
+        if !self.sends_quiet() {
+            return None;
+        }
+        let gap = self.quiet_gap?;
+        let (phases, witness_other, session_error) = {
+            let state = self.state.lock().unwrap();
+            (
+                state.phases.clone(),
+                state.witness_other,
+                state.session_error.clone(),
+            )
+        };
+        let quiet = self.quiet.lock().unwrap();
+        let waits = waits(&quiet.samples);
+        let unarrived = quiet.samples.len() - waits.len();
+        let error = if let Some(error) = &session_error {
+            Some(format!("probe session failed: {error}"))
+        } else if waits.is_empty() {
+            Some("no quiet sample reached the witness".to_owned())
+        } else if unarrived > 0 {
+            Some(format!(
+                "{unarrived} quiet sample(s) never reached the witness"
+            ))
+        } else if quiet.invalid > 0 {
+            Some(format!("{} invalid quiet receipt(s)", quiet.invalid))
+        } else if witness_other > 0 {
+            Some(format!(
+                "pair not isolated: witness received {witness_other} other UPDATE(s)"
+            ))
+        } else {
+            None
+        };
+        let report = Report {
+            source: self.quiet_source,
+            witness: self.witness,
+            interval_ms: gap.as_millis(),
+            sent: quiet.samples.len(),
+            unarrived,
+            coalesced: 0,
+            invalid: quiet.invalid,
+            witness_other,
+            member_probe_updates: quiet.member_receipts,
+            phases: &phases,
+            waits,
+        };
+        Some((report.json(), error))
+    }
+}
+
+/// Classify and validate one pacing witness UPDATE. The witness must see
+/// exactly one probe prefix, announced, with its source's expected attributes;
+/// a withdrawal, duplicate NLRI or mixed message is an error.
+fn pacing_witness(
+    probe: &WaitProbe,
+    nlri: &UnicastNlri,
+    attributes: &[PathAttribute],
+) -> Result<(bool, u32), String> {
+    let train_present = nlri.v4_ann.contains(&prefix()) || nlri.v4_wd.contains(&prefix());
+    let quiet_present = probe.quiet_gap.is_some()
+        && (nlri.v4_ann.contains(&quiet_prefix()) || nlri.v4_wd.contains(&quiet_prefix()));
+    let (expected, source, label, is_quiet) = match (train_present, quiet_present) {
+        (true, false) => (prefix(), probe.source, "probe", false),
+        (false, true) => (quiet_prefix(), probe.quiet_source, "quiet probe", true),
+        (true, true) => return Err("mixed probe witness inventory".into()),
+        (false, false) => return Err("unexpected witness inventory".into()),
+    };
+    if !nlri.v4_wd.is_empty() || nlri.v4_ann != [expected] {
+        return Err(format!("unexpected {label} witness inventory"));
+    }
+    let med = attributes.iter().find_map(|attribute| match attribute {
+        PathAttribute::Med(med) => Some(*med),
+        _ => None,
+    });
+    let seq = med.ok_or_else(|| format!("missing {label} witness MED"))?;
+    let wanted = pacing_windows::rs_fixture_attrs(source, PathAttribute::Med(seq));
+    if attributes.len() != wanted.len() || !wanted.iter().all(|a| attributes.contains(a)) {
+        return Err(format!("wrong {label} witness attributes"));
+    }
+    Ok((is_quiet, seq))
+}
+
+/// Wait of every received sample: `(wait_us, sequence, phase)`.
+fn waits(samples: &[Sample]) -> Vec<(u64, usize, usize)> {
+    samples
+        .iter()
+        .enumerate()
+        .filter_map(|(index, sample)| {
+            sample
+                .arrived_us
+                .map(|at| (at - sample.sent_us, index + 1, sample.phase))
+        })
+        .collect()
+}
+
+/// The stats object both probes share.
+struct Report<'a> {
+    source: u32,
+    witness: u32,
+    interval_ms: u128,
+    sent: usize,
+    unarrived: usize,
+    coalesced: usize,
+    invalid: u64,
+    witness_other: u64,
+    member_probe_updates: u64,
+    phases: &'a [String],
+    waits: Vec<(u64, usize, usize)>,
+}
+
+impl Report<'_> {
+    fn json(&self) -> String {
         let mut phases = Vec::new();
-        for (index, label) in state.phases.iter().enumerate() {
-            let mut sorted: Vec<u64> = waits
+        for (index, label) in self.phases.iter().enumerate() {
+            let mut sorted: Vec<u64> = self
+                .waits
                 .iter()
                 .filter(|(_, _, phase)| *phase == index)
                 .map(|(wait, _, _)| *wait)
@@ -249,51 +548,35 @@ impl WaitProbe {
                 percentile(&sorted, 0.99)
             ));
         }
-        let worst = waits
+        let worst = self
+            .waits
             .iter()
             .max_by_key(|(wait, seq, _)| (*wait, std::cmp::Reverse(*seq)));
-        let mut sorted: Vec<u64> = waits.iter().map(|(wait, _, _)| *wait).collect();
+        let mut sorted: Vec<u64> = self.waits.iter().map(|(wait, _, _)| *wait).collect();
         sorted.sort_unstable();
-        let json = format!(
+        format!(
             "{{\"source\":{},\"witness\":{},\"interval_ms\":{},\"sent\":{},\"arrived\":{},\
-             \"unarrived\":{unarrived},\"coalesced\":{coalesced},\"invalid\":{},\
+             \"unarrived\":{},\"coalesced\":{},\"invalid\":{},\
              \"witness_other_updates\":{},\"member_probe_updates\":{},\
              \"max_us\":{},\"max_seq\":{},\"max_phase\":\"{}\",\"p99_us\":{},\"p50_us\":{},\
              \"phases\":[{}]}}",
             self.source,
             self.witness,
-            INTERVAL.as_millis(),
-            state.samples.len(),
-            waits.len(),
-            state.invalid,
-            state.witness_other,
-            state.member_receipts,
+            self.interval_ms,
+            self.sent,
+            self.waits.len(),
+            self.unarrived,
+            self.coalesced,
+            self.invalid,
+            self.witness_other,
+            self.member_probe_updates,
             worst.map_or(0, |w| w.0),
             worst.map_or(0, |w| w.1),
-            worst.map_or("none", |w| state.phases[w.2].as_str()),
+            worst.map_or("none", |w| self.phases[w.2].as_str()),
             percentile(&sorted, 0.99),
             percentile(&sorted, 0.50),
             phases.join(",")
-        );
-        let error = if let Some(error) = &state.session_error {
-            Some(format!("probe session failed: {error}"))
-        } else if self.train_enabled && waits.is_empty() {
-            Some("no sample reached the witness".to_owned())
-        } else if unarrived > 0 {
-            Some(format!("{unarrived} sample(s) never reached the witness"))
-        } else if state.invalid > 0 {
-            Some(format!("{} invalid probe receipt(s)", state.invalid))
-        } else if !self.train_enabled && state.member_receipts != 0 {
-            Some("probe prefix reached member on silent arm".into())
-        } else if state.witness_other > 0 {
-            Some(format!(
-                "pair not isolated: witness received {} other UPDATE(s)",
-                state.witness_other
-            ))
-        } else {
-            None
-        };
-        (json, error)
+        )
     }
 }
 
@@ -311,9 +594,16 @@ pub(crate) fn set_phase(ctx: &Ctx, label: impl Into<String>) {
     }
 }
 
-/// The pair's own OS thread, which returns the summary once both sessions
+/// Both probes' end-of-run reports, taken before the sessions close so a
+/// clean self-close cannot look like a probe session failure.
+pub(crate) struct Reports {
+    train: (String, Option<String>),
+    quiet: Option<(String, Option<String>)>,
+}
+
+/// The pair's own OS thread, which returns the reports once both sessions
 /// have drained.
-pub(crate) struct Sessions(std::thread::JoinHandle<(String, Option<String>)>);
+pub(crate) struct Sessions(std::thread::JoinHandle<Reports>);
 
 struct Tasks {
     writers: Vec<tokio::task::JoinHandle<Result<OwnedWriteHalf, String>>>,
@@ -404,6 +694,75 @@ async fn write_loop(
     }
 }
 
+/// Copy the timestamp before returning so a waiter never holds the watch
+/// read guard while writing to a socket.
+async fn quiet_receipt_after(
+    rx: &mut watch::Receiver<(u32, u64)>,
+    previous: u32,
+) -> Result<u64, watch::error::RecvError> {
+    rx.wait_for(|(seq, _)| *seq > previous).await.map(|r| r.1)
+}
+
+/// The quiet source: send one UPDATE, wait for its witness receipt, then wait
+/// the configured gap from that receipt before the next. Keepalives continue
+/// while a sample is in flight; no ticker paces the sends.
+async fn quiet_loop(
+    ctx: Arc<Ctx>,
+    mut writer: OwnedWriteHalf,
+    train: Vec<PathAttribute>,
+) -> Result<OwnedWriteHalf, String> {
+    let probe = ctx.wait_probe.as_ref().unwrap();
+    let gap = probe.quiet_gap().expect("quiet writer needs a gap");
+    let mut stop = probe.stop.subscribe();
+    let mut receipts = probe.quiet_receipts.subscribe();
+    let keepalive = encode_message(&Message::Keepalive).unwrap();
+    let mut ka = tokio::time::interval(Duration::from_secs(u64::from(HOLD_TIME) / 3));
+    loop {
+        if *stop.borrow_and_update() {
+            return Ok(writer);
+        }
+        let seq = probe.quiet_sent(now_us(&ctx));
+        let mut attrs = train.clone();
+        attrs.push(PathAttribute::Med(seq));
+        let message = announce_msgs_packed(&attrs, &[quiet_prefix()], 1, false)
+            .pop()
+            .unwrap();
+        let bytes = encode_message(&message).map_err(|e| format!("encode: {e}"))?;
+        writer
+            .write_all(&bytes)
+            .await
+            .map_err(|e| format!("write: {e}"))?;
+        // One in flight: the next send follows this receipt, never a tick.
+        let arrived_us = loop {
+            tokio::select! {
+                biased;
+                _ = stop.changed() => return Ok(writer),
+                _ = ka.tick() => writer.write_all(&keepalive).await.map_err(|e| format!("keepalive: {e}"))?,
+                receipt = quiet_receipt_after(&mut receipts, seq - 1) => match receipt {
+                    Ok(at) => break at,
+                    Err(_) => return Ok(writer),
+                },
+            }
+        };
+        // The timer wheel may fire a little early; the checker and the probe's
+        // own contract read the stamped send, so wait out any remainder.
+        let target_us =
+            arrived_us + u64::try_from(gap.as_micros()).expect("a 50–100 ms gap fits microseconds");
+        loop {
+            let remaining = target_us.saturating_sub(now_us(&ctx));
+            if remaining == 0 {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = stop.changed() => return Ok(writer),
+                _ = ka.tick() => writer.write_all(&keepalive).await.map_err(|e| format!("keepalive: {e}"))?,
+                _ = tokio::time::sleep(Duration::from_micros(remaining)) => {}
+            }
+        }
+    }
+}
+
 /// Establish the source and witness sessions and start the train.
 ///
 /// The pair runs on its own OS thread with a current-thread runtime, so the
@@ -433,20 +792,28 @@ pub(crate) async fn start(ctx: &Arc<Ctx>) -> Option<Sessions> {
     Some(Sessions(thread))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Lane {
+    Witness,
+    Train,
+    Quiet,
+}
+
 /// The pair's whole life on its own thread: open both sessions, signal
 /// `ready`, run until [`finish`] sets the stop flag, then drain and close.
-async fn run_pair(
-    ctx: &Arc<Ctx>,
-    ready: tokio::sync::oneshot::Sender<()>,
-) -> (String, Option<String>) {
+async fn run_pair(ctx: &Arc<Ctx>, ready: tokio::sync::oneshot::Sender<()>) -> Reports {
     let probe = ctx.wait_probe.as_ref().unwrap();
     let mut stop = probe.stop.subscribe();
     let mut tasks = Tasks {
         writers: Vec::new(),
         readers: Vec::new(),
     };
-    for (index, witness) in [(probe.witness, true), (probe.source, false)] {
-        let train = (!witness && probe.train_enabled).then(|| base_attrs(index));
+    let mut lanes = vec![(probe.witness, Lane::Witness), (probe.source, Lane::Train)];
+    if probe.quiet_gap.is_some() {
+        lanes.push((probe.quiet_source, Lane::Quiet));
+    }
+    for (index, lane) in lanes {
+        let train = (lane == Lane::Train && probe.train_enabled).then(|| base_attrs(index));
         let stream = open_session(ctx, index).await.unwrap_or_else(|error| {
             eprintln!("FAIL: update-wait probe session: {error}");
             std::process::exit(1);
@@ -456,6 +823,7 @@ async fn run_pair(
         let (eor_tx, eor_rx) = tokio::sync::oneshot::channel();
         let mut eor_tx = Some(eor_tx);
         let mut last_seq = 0;
+        let mut quiet_last = 0;
         tasks.readers.push(tokio::spawn(async move {
             let probe = rctx.wait_probe.as_ref().unwrap();
             let result = read_updates(reader, |update| {
@@ -470,7 +838,7 @@ async fn run_pair(
                     }
                     return Ok(());
                 }
-                if !witness {
+                if lane != Lane::Witness {
                     if rctx.pacing.is_some() {
                         return Err("UPDATE reached probe source".into());
                     }
@@ -481,27 +849,47 @@ async fn run_pair(
                 }
                 let parsed = update.parse(true, false, &[]).map_err(|e| e.to_string())?;
                 let mut nlri = split_unicast_families(&parsed);
-                if rctx.pacing.is_some() && (!nlri.v4_wd.is_empty() || nlri.v4_ann != [prefix()]) {
-                    return Err("unexpected witness inventory".into());
-                }
-                if let Some(Seen::Announced(med)) = WaitProbe::take(&mut nlri, &parsed.attributes) {
-                    if rctx.pacing.is_some() {
-                        let seq = med.ok_or("missing witness MED")?;
-                        let wanted =
-                            pacing_windows::rs_fixture_attrs(probe.source, PathAttribute::Med(seq));
-                        if parsed.attributes.len() != wanted.len()
-                            || !wanted.iter().all(|a| parsed.attributes.contains(a))
-                        {
-                            return Err("wrong probe witness attributes".into());
-                        }
-                        if seq <= last_seq {
-                            return Err(format!(
-                                "non-monotonic witness MED {seq} after {last_seq}"
-                            ));
-                        }
-                        last_seq = seq;
+                if rctx.pacing.is_some() {
+                    let (is_quiet, seq) = pacing_witness(probe, &nlri, &parsed.attributes)?;
+                    let label = if is_quiet { "quiet probe" } else { "probe" };
+                    let last = if is_quiet { quiet_last } else { last_seq };
+                    if seq <= last {
+                        return Err(format!(
+                            "non-monotonic {label} witness MED {seq} after {last}"
+                        ));
                     }
-                    probe.arrived(med, now_us(&rctx));
+                    if is_quiet {
+                        quiet_last = seq;
+                        probe.quiet_arrived(Some(seq), now_us(&rctx));
+                    } else {
+                        last_seq = seq;
+                        probe.arrived(Some(seq), now_us(&rctx));
+                    }
+                    return Ok(());
+                }
+                let train_present =
+                    nlri.v4_ann.contains(&prefix()) || nlri.v4_wd.contains(&prefix());
+                let quiet_present = probe.quiet_gap.is_some()
+                    && (nlri.v4_ann.contains(&quiet_prefix())
+                        || nlri.v4_wd.contains(&quiet_prefix()));
+                if quiet_present {
+                    match WaitProbe::take_quiet(&mut nlri, &parsed.attributes) {
+                        Some(Seen::Announced(med)) => probe.quiet_arrived(med, now_us(&rctx)),
+                        Some(Seen::Withdrawn) => {
+                            return Err("quiet probe withdrawal reached witness".into())
+                        }
+                        None => {}
+                    }
+                    if nlri.families() == 0 {
+                        return Ok(());
+                    }
+                }
+                if train_present {
+                    if let Some(Seen::Announced(med)) =
+                        WaitProbe::take(&mut nlri, &parsed.attributes)
+                    {
+                        probe.arrived(med, now_us(&rctx));
+                    }
                 }
                 if nlri.families() != 0 {
                     probe.witness_other();
@@ -522,9 +910,13 @@ async fn run_pair(
             eprintln!("FAIL: update-wait probe session: stub {index} sent no End-of-RIB");
             std::process::exit(1);
         }
-        tasks
-            .writers
-            .push(tokio::spawn(write_loop(Arc::clone(ctx), writer, train)));
+        let writer = match lane {
+            Lane::Quiet if probe.sends_quiet() => {
+                tokio::spawn(quiet_loop(Arc::clone(ctx), writer, base_attrs(index)))
+            }
+            _ => tokio::spawn(write_loop(Arc::clone(ctx), writer, train)),
+        };
+        tasks.writers.push(writer);
     }
     if let Some(fleet) = &ctx.pacing {
         println!("{}", probe.pair_line(fleet.label()));
@@ -544,10 +936,15 @@ async fn run_pair(
             }
         }
     }
-    while probe.outstanding() > 0 && Instant::now() < deadline {
+    while (probe.outstanding() > 0 || probe.quiet_outstanding() > 0) && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let summary = probe.summary();
+    // Snapshot both reports before any socket closes: a clean self-close would
+    // otherwise race the readers and be recorded as a probe session failure.
+    let reports = Reports {
+        train: probe.summary(),
+        quiet: probe.quiet_summary(),
+    };
     let cease = encode_message(&Message::Notification(NotificationMessage::new(
         NotificationCode::Cease,
         cease_subcode::ADMINISTRATIVE_SHUTDOWN,
@@ -561,7 +958,7 @@ async fn run_pair(
     for reader in tasks.readers {
         reader.abort();
     }
-    summary
+    reports
 }
 
 /// Wait for the next decoded marker so the measured events have live brackets.
@@ -569,17 +966,31 @@ pub(super) async fn bracket(ctx: &Ctx) -> Result<(), String> {
     let Some(probe) = &ctx.wait_probe else {
         return Ok(());
     };
-    if !probe.train_enabled {
-        return Ok(());
+    if probe.train_enabled {
+        let before = probe.state.lock().unwrap().samples.len();
+        tokio::time::timeout(DRAIN_TIMEOUT, async {
+            while probe.state.lock().unwrap().pending <= before {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .map_err(|_| "no decoded bracket marker".to_owned())?;
     }
-    let before = probe.state.lock().unwrap().samples.len();
-    tokio::time::timeout(DRAIN_TIMEOUT, async {
-        while probe.state.lock().unwrap().pending <= before {
-            tokio::time::sleep(Duration::from_millis(1)).await;
+    if probe.sends_quiet() {
+        // A sample's sequence is its send order, so requiring a receipt past
+        // the samples already sent proves a quiet send and receipt after this
+        // call: windows open and close with a live quiet sample on both sides.
+        let before =
+            u32::try_from(probe.quiet.lock().unwrap().samples.len()).expect("sample count fits");
+        let mut receipts = probe.quiet_receipts.subscribe();
+        match tokio::time::timeout(DRAIN_TIMEOUT, quiet_receipt_after(&mut receipts, before)).await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => return Err("quiet receipt channel closed".into()),
+            Err(_) => return Err("no quiet bracket receipt".into()),
         }
-    })
-    .await
-    .map_err(|_| "no decoded bracket marker".to_owned())
+    }
+    Ok(())
 }
 
 /// Wait for [`WaitProbe::window`], whether or not its samples have arrived.
@@ -602,14 +1013,17 @@ pub(super) async fn window(
     .map_err(|_| format!("fewer than {count} probes sent in time"))
 }
 
-/// Stop the train, let recorded samples land, print the summary line, then
-/// close both sessions.
+/// Stop both probes, let recorded samples land, print the raw samples and
+/// summaries, then close the sessions.
 pub(crate) async fn finish(ctx: &Ctx, sessions: Option<Sessions>) {
     let (Some(probe), Some(Sessions(thread))) = (ctx.wait_probe.as_ref(), sessions) else {
         return;
     };
     probe.stop.send_replace(true);
-    let (json, error) = tokio::task::spawn_blocking(move || thread.join())
+    let Reports {
+        train: (json, error),
+        quiet,
+    } = tokio::task::spawn_blocking(move || thread.join())
         .await
         .unwrap()
         .expect("update-wait thread panicked");
@@ -619,10 +1033,20 @@ pub(crate) async fn finish(ctx: &Ctx, sessions: Option<Sessions>) {
             println!("{}", s.line(label, i + 1));
         }
     }
+    if probe.sends_quiet() {
+        for (i, sample) in probe.quiet.lock().unwrap().samples.iter().enumerate() {
+            println!("{}", sample.line("pacing_quiet", i + 1));
+        }
+    }
     if probe.train_enabled {
         println!("{} {json}", summary_label(label));
     }
-    if let Some(error) = error {
+    let mut failure = error;
+    if let Some((json, error)) = quiet {
+        println!("quiet_wait_summary {json}");
+        failure = failure.or(error);
+    }
+    if let Some(error) = failure {
         eprintln!("FAIL: update-wait probe: {error}");
         std::process::exit(1);
     }
@@ -770,7 +1194,11 @@ mod tests {
         assert_eq!(summary_field(&json, "witness_other_updates"), "1");
         assert!(error.unwrap().starts_with("pair not isolated"));
         let probe = clean();
-        probe.member_receipt();
+        let mut nlri = UnicastNlri {
+            v4_ann: vec![prefix()],
+            ..UnicastNlri::default()
+        };
+        assert!(probe.strip_member_markers(&mut nlri));
         assert_eq!(
             summary_field(&probe.summary().0, "member_probe_updates"),
             "1"
@@ -807,5 +1235,235 @@ mod tests {
         };
         assert_eq!(WaitProbe::take(&mut probe_only, &[]), Some(Seen::Withdrawn));
         assert_eq!(probe_only.families(), 0);
+    }
+
+    fn quiet_probe() -> WaitProbe {
+        WaitProbe::new(12).with_quiet_gap(Some(Duration::from_millis(75)))
+    }
+
+    #[test]
+    fn a_quiet_gap_adds_the_third_session_to_the_pair_receipt() {
+        let probe = quiet_probe();
+        assert_eq!(probe.quiet_gap(), Some(Duration::from_millis(75)));
+        assert_eq!(probe.quiet_source, 14);
+        assert_eq!(
+            probe.pair_line("pacing"),
+            r#"pacing_pair {"source":12,"witness":13,"established":3,"eor":3,"train_enabled":true,"quiet_source":14,"quiet_gap_ms":75}"#
+        );
+        // A probe-off leg still establishes the third session, silently.
+        let silent = WaitProbe::silent(12).with_quiet_gap(Some(Duration::from_millis(50)));
+        assert_eq!(
+            silent.pair_line("pacing"),
+            r#"pacing_pair {"source":12,"witness":13,"established":3,"eor":3,"train_enabled":false,"quiet_source":14,"quiet_gap_ms":50}"#
+        );
+        assert!(!silent.sends_quiet());
+        assert!(silent.quiet_summary().is_none());
+        assert_eq!(
+            WaitProbe::new(12).with_quiet_gap(None).pair_line("pacing"),
+            r#"pacing_pair {"source":12,"witness":13,"established":2,"eor":2,"train_enabled":true}"#
+        );
+    }
+
+    #[test]
+    fn a_quiet_receipt_completes_exactly_its_own_sample() {
+        let probe = quiet_probe();
+        assert_eq!(probe.quiet_sent(1_000), 1);
+        assert_eq!(probe.quiet_outstanding(), 1);
+        // A receipt that skips the one in flight is not charged to it.
+        probe.quiet_arrived(Some(2), 2_000);
+        assert_eq!(probe.quiet_outstanding(), 1);
+        assert_eq!(probe.quiet.lock().unwrap().invalid, 1);
+        probe.quiet_arrived(Some(1), 5_000);
+        assert_eq!(probe.quiet_outstanding(), 0);
+        let (json, error) = probe.quiet_summary().unwrap();
+        // Skipping the in-flight sample is never a pass, even after it lands.
+        assert_eq!(
+            error.as_deref(),
+            Some("1 invalid quiet receipt(s)"),
+            "{json}"
+        );
+        assert_eq!(summary_field(&json, "source"), "14");
+        assert_eq!(summary_field(&json, "witness"), "13");
+        assert_eq!(summary_field(&json, "interval_ms"), "75");
+        assert_eq!(summary_field(&json, "sent"), "1");
+        assert_eq!(summary_field(&json, "max_us"), "4000");
+        assert_eq!(summary_field(&json, "coalesced"), "0");
+        let quiet = probe.quiet.lock().unwrap();
+        let sample = &quiet.samples[0];
+        assert_eq!(
+            sample.line("pacing_quiet", 1),
+            r#"pacing_quiet_sample {"seq":1,"sent_us":1000,"arrived_us":5000,"direct":true}"#
+        );
+    }
+
+    #[test]
+    fn a_repeated_or_missing_quiet_receipt_fails_the_summary() {
+        let probe = quiet_probe();
+        assert_eq!(
+            probe.quiet_summary().unwrap().1.as_deref(),
+            Some("no quiet sample reached the witness")
+        );
+        probe.quiet_sent(0);
+        assert_eq!(
+            probe.quiet_summary().unwrap().1.as_deref(),
+            Some("no quiet sample reached the witness")
+        );
+        probe.quiet_arrived(Some(1), 2_000);
+        probe.quiet_sent(20_000);
+        assert_eq!(
+            probe.quiet_summary().unwrap().1.as_deref(),
+            Some("1 quiet sample(s) never reached the witness")
+        );
+        probe.quiet_arrived(Some(2), 25_000);
+        // A repeated receipt is not a second completion.
+        probe.quiet_arrived(Some(2), 26_000);
+        let (json, error) = probe.quiet_summary().unwrap();
+        assert_eq!(summary_field(&json, "invalid"), "1");
+        assert_eq!(error.as_deref(), Some("1 invalid quiet receipt(s)"));
+    }
+
+    #[test]
+    fn quiet_take_reads_only_the_quiet_prefix() {
+        let attrs = [PathAttribute::Med(9)];
+        let mut nlri = UnicastNlri {
+            v4_ann: vec![quiet_prefix()],
+            ..UnicastNlri::default()
+        };
+        assert_eq!(
+            WaitProbe::take_quiet(&mut nlri, &attrs),
+            Some(Seen::Announced(Some(9)))
+        );
+        assert_eq!(nlri.families(), 0);
+        assert_eq!(WaitProbe::take(&mut nlri, &attrs), None);
+        let mut train = UnicastNlri {
+            v4_ann: vec![prefix()],
+            ..UnicastNlri::default()
+        };
+        assert_eq!(WaitProbe::take_quiet(&mut train, &attrs), None);
+        assert_eq!(train.v4_ann, vec![prefix()]);
+    }
+
+    #[test]
+    fn pacing_witness_accepts_only_one_announced_probe_marker() {
+        let probe = quiet_probe();
+        let row = |ann: &[Ipv4Prefix], wd: &[Ipv4Prefix]| UnicastNlri {
+            v4_ann: ann.to_vec(),
+            v4_wd: wd.to_vec(),
+            ..UnicastNlri::default()
+        };
+        let attrs = |source, seq| {
+            pacing_windows::rs_fixture_attrs(source, PathAttribute::Med(seq)).to_vec()
+        };
+        assert_eq!(
+            pacing_witness(&probe, &row(&[prefix()], &[]), &attrs(probe.source, 1)),
+            Ok((false, 1))
+        );
+        assert_eq!(
+            pacing_witness(
+                &probe,
+                &row(&[quiet_prefix()], &[]),
+                &attrs(probe.quiet_source, 2)
+            ),
+            Ok((true, 2))
+        );
+        for (nlri, attributes) in [
+            // Duplicate NLRI, withdrawal, mixed streams, empty, wrong source.
+            (
+                row(&[quiet_prefix(), quiet_prefix()], &[]),
+                attrs(probe.quiet_source, 2),
+            ),
+            (row(&[], &[quiet_prefix()]), Vec::new()),
+            (
+                row(&[prefix(), quiet_prefix()], &[]),
+                attrs(probe.source, 2),
+            ),
+            (row(&[], &[]), Vec::new()),
+            (row(&[quiet_prefix()], &[]), attrs(probe.source, 2)),
+        ] {
+            assert!(
+                pacing_witness(&probe, &nlri, &attributes).is_err(),
+                "an invalid pacing witness message passed"
+            );
+        }
+        // Without the quiet probe, that prefix is an ordinary unexpected route.
+        assert!(pacing_witness(&WaitProbe::new(12), &row(&[quiet_prefix()], &[]), &[]).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_bracket_requires_a_quiet_send_after_it_begins() {
+        let mut ctx = crate::tests::finish_test_ctx();
+        Arc::get_mut(&mut ctx).unwrap().wait_probe =
+            Some(WaitProbe::new(12).with_quiet_gap(Some(Duration::from_millis(75))));
+        let probe = ctx.wait_probe.as_ref().unwrap();
+        // This sample was already in flight when the bracket began.
+        probe.quiet_sent(0);
+        let mut task = std::pin::pin!(bracket(&ctx));
+        // Poll to Pending: the train watermark is now fixed at zero samples.
+        assert!(tokio::time::timeout(Duration::ZERO, task.as_mut())
+            .await
+            .is_err());
+        probe.sent(0);
+        probe.arrived(Some(1), 1);
+        // Poll until the quiet half has subscribed; it captures its watermark
+        // first, so an already-recorded sample is not a bracket sample.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while probe.quiet_receipts.receiver_count() == 0 {
+            let _ = tokio::time::timeout(Duration::ZERO, task.as_mut()).await;
+            if probe.quiet_receipts.receiver_count() > 0 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "bracket never reached the quiet wait"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // The in-flight sample's receipt does not close the bracket.
+        probe.quiet_arrived(Some(1), 5);
+        assert!(tokio::time::timeout(Duration::ZERO, task.as_mut())
+            .await
+            .is_err());
+        probe.quiet_sent(20_000);
+        probe.quiet_arrived(Some(2), 25_000);
+        assert!(matches!(
+            tokio::time::timeout(Duration::ZERO, task.as_mut()).await,
+            Ok(Ok(()))
+        ));
+
+        // A silent third session needs no quiet bracket at all.
+        let mut ctx = crate::tests::finish_test_ctx();
+        Arc::get_mut(&mut ctx).unwrap().wait_probe =
+            Some(WaitProbe::silent(12).with_quiet_gap(Some(Duration::from_millis(75))));
+        assert_eq!(bracket(&ctx).await, Ok(()));
+    }
+
+    #[test]
+    fn member_markers_are_stripped_and_counted_per_stream() {
+        let probe = WaitProbe::new(12);
+        let mut nlri = UnicastNlri {
+            v4_ann: vec![prefix(), base_prefix(7)],
+            ..UnicastNlri::default()
+        };
+        assert!(probe.strip_member_markers(&mut nlri));
+        assert_eq!(nlri.v4_ann, vec![base_prefix(7)]);
+        assert_eq!(probe.state.lock().unwrap().member_receipts, 1);
+        // The quiet prefix is an ordinary route while the quiet probe is off.
+        let mut quiet_only = UnicastNlri {
+            v4_ann: vec![quiet_prefix()],
+            ..UnicastNlri::default()
+        };
+        assert!(!probe.strip_member_markers(&mut quiet_only));
+        assert_eq!(quiet_only.v4_ann, vec![quiet_prefix()]);
+        let probe = probe.with_quiet_gap(Some(Duration::from_millis(75)));
+        let mut mixed = UnicastNlri {
+            v4_ann: vec![quiet_prefix(), base_prefix(7)],
+            v4_wd: vec![prefix()],
+            ..UnicastNlri::default()
+        };
+        assert!(probe.strip_member_markers(&mut mixed));
+        assert_eq!(mixed.v4_ann, vec![base_prefix(7)]);
+        assert!(mixed.v4_wd.is_empty());
+        assert_eq!(probe.state.lock().unwrap().member_receipts, 2);
+        assert_eq!(probe.quiet.lock().unwrap().member_receipts, 1);
     }
 }
