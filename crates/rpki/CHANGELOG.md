@@ -3,6 +3,16 @@
 This changelog covers the independently versioned `rustbgpd-rpki` crate.
 Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 
+**[Unreleased]**
+
+- `RtrClient::with_record_limits` raises the per-transaction record cap
+  with the configured per-cache cap when that cap exceeds the
+  4,000,000-record default: a `max_records_per_cache` above the default
+  could previously make a cache refuse a transaction of
+  `MAX_TRANSACTION_RECORDS + 1` records, higher than the cap the
+  operator configured. The wire-byte budget (256 MiB) still bounds
+  worst-case collection memory. No public API changes.
+
 ## 0.10.1 - 2026-11-15
 
 - Add the hidden `VrpManager::with_test_precommit_panic_on` fault hook for
