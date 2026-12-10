@@ -1673,7 +1673,7 @@ async fn a_hold_taken_in_a_generation_meets_its_commit() {
                     .map(|params| {
                         let mut ack = down(params.peer);
                         ack.revision = params.revision;
-                        ack.resync = true;
+                        ack.previous = None;
                         ack
                     })
                     .collect();
@@ -2366,7 +2366,7 @@ async fn bfd_up_handled_before_a_held_peers_task_exit_starts_the_replacement() {
         // each session's level.
         if desired_rx.has_changed().unwrap() {
             let mut ack = up(peer);
-            ack.resync = true;
+            ack.previous = None;
             states.send(ack);
         }
         mgr.serve_bfd_events(OWNED_WALK_EVENT_BUDGET).await;
@@ -2411,7 +2411,7 @@ async fn bfd_down_after_a_candidate_hold_outlives_the_generation() {
                     .map(|params| {
                         let mut ack = down(params.peer);
                         ack.revision = params.revision;
-                        ack.resync = true;
+                        ack.previous = None;
                         ack
                     })
                     .collect();

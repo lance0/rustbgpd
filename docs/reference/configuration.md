@@ -1953,10 +1953,11 @@ use while the peer has it administratively down. Our local BFD session state
 stays `Down` in this case — the remote-AdminDown cause is tracked separately — so
 `GetBfdSessions` still shows `Down` and reports
 `remote_administrative_down = true`; the BGP coupling uses that cause to permit
-BGP.) Genuine failures — a detection timeout or a remote-signaled
-`Down` — still tear BGP down (non-strict) or keep it withheld (strict). A *local*
-operator disable/delete of the neighbor stops BGP through the normal lifecycle,
-not this path.
+BGP.) In non-strict mode, a detection timeout or remote-signaled `Down` tears
+BGP down only after BFD reached `Up`; a handshake timeout does not. Strict
+mode keeps BGP withheld. If the remote clears `AdminDown` while BFD remains
+`Down`, its administrative permit ends in both modes. A local operator disable
+or delete stops BGP through the normal neighbor lifecycle.
 
 A control packet selects its session by Your Discriminator (RFC 5880 §6.8.6),
 whatever its source address. Local discriminators are random, unique and

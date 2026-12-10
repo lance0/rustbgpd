@@ -116,22 +116,100 @@ pub struct BfdStateChange {
     /// withheld strict session) when the peer merely disabled BFD
     /// administratively, rather than tearing BGP down.
     pub remote_admin_down: bool,
-    /// `true` for a **level re-report** (an "ack") emitted on reconcile rather
-    /// than a real state *transition*. The coupling treats an ack as
-    /// release-only — it may release a withheld session when BFD now permits BGP
-    /// but never tears BGP down. This re-confirms a session's current state to
-    /// `PeerManager` across a coalesced disable→re-enable (where the session may
-    /// stay Up with no new transition), so the strict withhold can be released
-    /// without ever trusting a possibly-stale cached state — and without a
-    /// deadlock when no fresh edge is coming.
-    pub resync: bool,
+    /// The local state this change moved from, or `None` for a **level
+    /// re-report** (an "ack") emitted on reconcile rather than a real state
+    /// *transition*. The coupling treats an ack as release-only — it may
+    /// release a withheld session when BFD now permits BGP but never tears BGP
+    /// down. This re-confirms a session's current state to `PeerManager` across
+    /// a coalesced disable→re-enable (where the session may stay Up with no new
+    /// transition), so the strict withhold can be released without ever
+    /// trusting a possibly-stale cached state — and without a deadlock when no
+    /// fresh edge is coming.
+    ///
+    /// `Some(old)` is carried even when `old == state`: the remote flipping
+    /// into or out of `AdminDown` is a coupling-relevant transition without a
+    /// local state change (RFC 5882 §4.1/§4.2).
+    pub previous: Option<rustbgpd_bfd::SessionState>,
+}
+
+impl BfdStateChange {
+    /// BFD permits BGP: the session is `Up`, or the remote signaled
+    /// `AdminDown` (RFC 5882 §4.1 — administratively disabled, not failing, so
+    /// the adjacency MUST be allowed in both strict and non-strict mode).
+    #[must_use]
+    pub fn permits_bgp(&self) -> bool {
+        self.state == rustbgpd_bfd::SessionState::Up || self.remote_admin_down
+    }
+
+    /// Whether this change is a genuine **down** that must tear BGP down.
+    ///
+    /// A remote `AdminDown` is a disable, not a failure. Strict mode acts on
+    /// any real transition into `Down`/`AdminDown`, including a session that
+    /// never reached `Up` (e.g. an `Init` handshake timeout). Non-strict mode
+    /// follows RFC 5882 §4.2's "transitions from Up to Down": an `Init`→`Down`
+    /// handshake timeout is not a teardown. A real `Down`→`Down` ending the
+    /// remote administrative permit also restores coupling (§4.1). A level
+    /// ack (`previous == None`) never tears BGP down.
+    #[must_use]
+    pub fn is_genuine_down(&self, strict: bool) -> bool {
+        matches!(
+            self.state,
+            rustbgpd_bfd::SessionState::Down | rustbgpd_bfd::SessionState::AdminDown
+        ) && !self.remote_admin_down
+            && self.previous.is_some_and(|previous| {
+                strict
+                    || previous == rustbgpd_bfd::SessionState::Up
+                    || (previous == self.state && previous == rustbgpd_bfd::SessionState::Down)
+            })
+    }
+}
+
+/// A retry may pass through Init without restoring BGP's permit. Keep the
+/// origin of an undelivered loss until `Up`, remote `AdminDown` or a new
+/// revision resolves it, and deliver it as the pending change's edge.
+/// Composing arbitrary edges instead would turn Down→Init→Down into a
+/// spurious Down→Down administrative-cause change.
+struct PendingBfdChange {
+    latest: BfdStateChange,
+    loss_from: Option<rustbgpd_bfd::SessionState>,
+}
+
+impl PendingBfdChange {
+    fn merge(mut latest: BfdStateChange, previous: Option<Self>) -> Self {
+        let old = previous.filter(|old| old.latest.revision == latest.revision);
+        if latest.previous.is_none() {
+            return old
+                .filter(|old| old.latest.previous.is_some())
+                .unwrap_or(Self {
+                    latest,
+                    loss_from: None,
+                });
+        }
+        let loss_from = if latest.permits_bgp() {
+            None
+        } else if latest.is_genuine_down(false) {
+            latest.previous
+        } else {
+            old.and_then(|old| old.loss_from)
+        };
+        if loss_from.is_some() {
+            // Deliver the unresolved loss even when the retry has reached
+            // Init: like Down, Init does not permit BGP, and the consumer reads
+            // the level only through `permits_bgp`/`is_genuine_down`.
+            if latest.state == rustbgpd_bfd::SessionState::Init {
+                latest.state = rustbgpd_bfd::SessionState::Down;
+            }
+            latest.previous = loss_from;
+        }
+        Self { latest, loss_from }
+    }
 }
 
 /// Each peer's pending change; every key has exactly one wake token queued.
 /// `None` marks a token whose change [`BfdStateChangeReceiver::try_take_if`]
 /// took: the slot is kept so the peer's next change reuses that token.
 type PendingChanges =
-    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<IpAddr, Option<BfdStateChange>>>>;
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<IpAddr, Option<PendingBfdChange>>>>;
 
 /// Create the BFD → `PeerManager` state-change channel.
 ///
@@ -142,8 +220,10 @@ type PendingChanges =
 /// *current* per-peer level, not the intermediate flaps (a flap that resolved
 /// before the consumer looked is one BGP flap avoided). One rule keeps the
 /// merge lossless where it matters: a pending real transition
-/// (`resync = false`) is never masked by a later reconcile ack — the merged
-/// change keeps `resync = false`, so a genuine Down still tears BGP down.
+/// (`previous = Some`) is never masked by a later reconcile ack for the same
+/// revision — the merged change keeps the edge and the previous state it
+/// carries, so a genuine Down still tears BGP down. An ack for a fresh revision
+/// replaces the retired session's edge instead of inheriting it.
 #[must_use]
 pub fn state_change_channel() -> (BfdStateChangeSender, BfdStateChangeReceiver) {
     let pending = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -182,13 +262,11 @@ impl BfdStateChangeSender {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&peer)
-            .cloned()
-            .flatten()
+            .and_then(Option::as_ref)
+            .map(|pending| pending.latest.clone())
     }
 
-    /// Enqueue a state change, coalescing with any pending change for the same
-    /// peer (latest state/diagnostic/`remote_admin_down`; `resync` stays
-    /// `false` if either side was a real transition).
+    /// Keep the latest level and any unresolved failure from the same revision.
     pub fn send(&self, change: BfdStateChange) {
         let mut pending = self
             .pending
@@ -196,21 +274,13 @@ impl BfdStateChangeSender {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match pending.entry(change.peer) {
             std::collections::hash_map::Entry::Occupied(mut slot) => {
-                // A taken change was handled: the new one is not merged into it.
-                let merged = match slot.get() {
-                    Some(old) => {
-                        let resync =
-                            change.resync && (old.revision != change.revision || old.resync);
-                        BfdStateChange { resync, ..change }
-                    }
-                    None => change,
-                };
-                slot.insert(Some(merged));
+                let previous = slot.get_mut().take();
+                slot.insert(Some(PendingBfdChange::merge(change, previous)));
                 // No new wake token: one is already queued for this peer.
             }
             std::collections::hash_map::Entry::Vacant(slot) => {
                 let peer = change.peer;
-                slot.insert(Some(change));
+                slot.insert(Some(PendingBfdChange::merge(change, None)));
                 // Receiver gone (daemon shutting down): drop silently, like the
                 // old mpsc send.
                 let _ = self.wake.send(peer);
@@ -238,7 +308,7 @@ impl BfdStateChangeReceiver {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&peer)
             .and_then(Option::as_ref)
-            .is_some_and(defers)
+            .is_some_and(|pending| defers(&pending.latest))
     }
 
     /// Receive the next (coalesced) state change, or `None` once every sender
@@ -256,8 +326,8 @@ impl BfdStateChangeReceiver {
             // Skip the token of a taken change. Its key always exists (one
             // wake token per key), but loop rather than unwrap so an
             // imbalance degrades to a skipped token instead of a panic.
-            if change.is_some() {
-                return change;
+            if let Some(pending) = change {
+                return Some(pending.latest);
             }
         }
     }
@@ -273,8 +343,8 @@ impl BfdStateChangeReceiver {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&peer)
                 .flatten();
-            if change.is_some() {
-                return change;
+            if let Some(pending) = change {
+                return Some(pending.latest);
             }
         }
     }
@@ -293,8 +363,13 @@ impl BfdStateChangeReceiver {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         pending
             .values_mut()
-            .find(|change| change.as_ref().is_some_and(&wanted))?
+            .find(|change| {
+                change
+                    .as_ref()
+                    .is_some_and(|pending| wanted(&pending.latest))
+            })?
             .take()
+            .map(|pending| pending.latest)
     }
 }
 
@@ -1199,7 +1274,7 @@ mod linux {
                         state_change_tx.pending_state(entry.peer).unwrap_or(BfdStateChange {
                             revision: entry.revision, peer: entry.peer,
                             state: entry.session.state(), diagnostic: entry.last_diagnostic,
-                            remote_admin_down: entry.session.remote_admin_down(), resync: true,
+                            remote_admin_down: entry.session.remote_admin_down(), previous: None,
                         })
                     }).collect();
                     let _ = command.reply.send(states);
@@ -1404,7 +1479,7 @@ mod linux {
             self.publish_status(status_tx);
 
             // Re-confirm each running session's current state to PeerManager as
-            // an "ack" (resync=true), on the coupling channel only (not
+            // an "ack" (previous=None), on the coupling channel only (not
             // the operator broadcast). This is what lets the strict BGP coupling
             // release a withhold across a coalesced disable→re-enable — where the
             // session may stay Up with no fresh transition — without ever
@@ -1420,7 +1495,7 @@ mod linux {
                     state: e.session.state(),
                     diagnostic: e.last_diagnostic,
                     remote_admin_down: e.session.remote_admin_down(),
-                    resync: true,
+                    previous: None,
                 })
                 .collect();
             for ack in acks {
@@ -1638,16 +1713,16 @@ mod linux {
                             });
                         }
                         // Notify PeerManager for BGP coupling (step 4), on the
-                        // per-peer coalescing channel. A real change
-                        // (resync=false): the consumer may tear BGP down on a
-                        // genuine Down, not just release.
+                        // per-peer coalescing channel. A real transition
+                        // (previous=Some(old)): the consumer may tear BGP down
+                        // on a genuine Down, not just release.
                         self.state_change_tx.send(BfdStateChange {
                             revision: self.sessions[&peer].revision,
                             peer,
                             state: new,
                             diagnostic,
                             remote_admin_down,
-                            resync: false,
+                            previous: Some(old),
                         });
                     }
                 }
@@ -2165,6 +2240,16 @@ mod linux {
                     &status_tx,
                 )
                 .await;
+            // Both running sessions' reconcile acks are level reports: they
+            // carry no previous state (release-only) even though they name a
+            // current Down/Up level.
+            let first_ack = state_rx.recv().await.expect("first session ack");
+            assert_eq!((first_ack.peer, first_ack.revision), (first.peer, 1));
+            assert_eq!(first_ack.previous, None, "reconcile ack is a level report");
+            let unaffected_ack = state_rx.recv().await.expect("unaffected session ack");
+            assert_eq!(unaffected_ack.peer, unaffected.peer);
+            assert_eq!(unaffected_ack.previous, None);
+
             let discriminator = actor.sessions[&unaffected.peer].local_discriminator;
             let stale_at = Instant::now();
             actor.timers.push(Reverse(Deadline {
@@ -2199,7 +2284,7 @@ mod linux {
             assert_eq!(change.peer, replacement.peer);
             assert_eq!(change.revision, 2);
             assert!(
-                change.resync,
+                change.previous.is_none(),
                 "retired AdminDown must not taint replacement bootstrap"
             );
             let has_series = || {
@@ -2425,7 +2510,7 @@ mod linux {
             let metrics = BgpMetrics::new();
             let (status_tx, status_rx) = watch::channel(Vec::new());
             let (event_tx, mut event_rx) = broadcast::channel(8);
-            let (state_change_tx, _state_rx) = super::super::state_change_channel();
+            let (state_change_tx, mut state_rx) = super::super::state_change_channel();
             let mut actor = Actor {
                 configured_peers: HashSet::new(),
                 sessions: BTreeMap::new(),
@@ -2461,6 +2546,12 @@ mod linux {
                 .map(|status| status.peer_interface.clone())
                 .collect();
             assert_eq!(interfaces, ["eth1"]);
+            let ack = state_rx.try_recv().expect("reconcile ack");
+            assert_eq!(
+                (ack.state, ack.previous),
+                (SessionState::Down, None),
+                "the reconcile ack is a level report"
+            );
             let local = actor.sessions[&peer].local_discriminator;
             let actions =
                 actor
@@ -2485,7 +2576,16 @@ mod linux {
                         required_min_echo_rx_interval: 0,
                     }));
             actor.apply(peer, actions, &metrics).await;
-            let up = event_rx.try_recv().expect("the Up transition is broadcast");
+            let change = state_rx
+                .try_recv()
+                .expect("the Down→Up transition reaches the coupling channel");
+            assert_eq!(change.state, SessionState::Up);
+            assert_eq!(
+                change.previous,
+                Some(SessionState::Down),
+                "the edge carries its actual previous state, not an unconditional marker"
+            );
+            let up = event_rx.try_recv().expect("the transition is broadcast");
             assert_eq!(up.peer_interface, "eth1");
         }
 
@@ -2714,6 +2814,10 @@ mod linux {
                 .unwrap();
             let states = applied.await.unwrap();
             assert_eq!(states.len(), 1);
+            assert_eq!(
+                states[0].previous, None,
+                "reload acknowledgement is a level report, never a transition"
+            );
             assert_eq!(status_rx.borrow().len(), 1);
             desired_tx.send_replace(desired);
             let (reply, applied) = oneshot::channel();
@@ -3998,29 +4102,40 @@ bfd = {{ profile = "p" }}
         use crate::test_support::ip;
         use rustbgpd_bfd::{Diagnostic, SessionState};
 
-        fn change(state: SessionState, resync: bool) -> BfdStateChange {
+        fn change(previous: Option<SessionState>, state: SessionState) -> BfdStateChange {
             BfdStateChange {
                 revision: 0,
                 peer: ip("10.0.0.2"),
                 state,
                 diagnostic: Diagnostic::None,
                 remote_admin_down: false,
-                resync,
+                previous,
             }
+        }
+
+        /// A reconcile level re-report carries no previous state.
+        fn ack(state: SessionState) -> BfdStateChange {
+            change(None, state)
         }
 
         #[tokio::test]
         async fn burst_for_one_peer_coalesces_to_latest() {
             let (tx, mut rx) = state_change_channel();
             // A large burst for one peer must not grow the channel: it
-            // coalesces to a single pending change carrying the latest state.
+            // coalesces to a single pending change carrying the latest edge,
+            // including that edge's own previous state.
             for _ in 0..1000 {
-                tx.send(change(SessionState::Down, false));
-                tx.send(change(SessionState::Up, false));
+                tx.send(change(Some(SessionState::Up), SessionState::Down));
+                tx.send(change(Some(SessionState::Init), SessionState::Up));
             }
             let got = rx.recv().await.expect("one coalesced change");
             assert_eq!(got.state, SessionState::Up, "latest state wins");
-            assert!(!got.resync);
+            assert_eq!(
+                got.previous,
+                Some(SessionState::Init),
+                "the surviving edge keeps its own previous state"
+            );
+            assert!(got.permits_bgp());
             // Exactly one delivery: with the senders dropped, the channel
             // closes rather than yielding queued leftovers.
             drop(tx);
@@ -4033,18 +4148,21 @@ bfd = {{ profile = "p" }}
         fn a_selectively_taken_change_reuses_its_wake_token() {
             let (tx, mut rx) = state_change_channel();
             let a = ip("10.0.0.2");
-            let mut b_down = change(SessionState::Down, false);
+            let mut b_down = change(Some(SessionState::Up), SessionState::Down);
             b_down.peer = ip("10.0.0.3");
             // Repeated takes, as a flapping peer would see across seams.
             for _ in 0..100 {
-                tx.send(change(SessionState::Down, false));
+                tx.send(change(Some(SessionState::Up), SessionState::Down));
                 let taken = rx.try_take_if(|_| true).expect("A's Down");
-                assert_eq!((taken.peer, taken.state), (a, SessionState::Down));
+                assert_eq!(
+                    (taken.peer, taken.state, taken.previous),
+                    (a, SessionState::Down, Some(SessionState::Up))
+                );
                 assert!(!rx.has_pending_where(a, |_| true), "a taken change is gone");
                 assert!(rx.try_take_if(|_| true).is_none());
             }
             assert_eq!(rx.wake.len(), 1, "takes do not accumulate tokens");
-            tx.send(change(SessionState::Up, false));
+            tx.send(change(Some(SessionState::Init), SessionState::Up));
             tx.send(b_down);
             assert_eq!(rx.wake.len(), 2, "one wake token per peer");
             let first = rx.try_recv().expect("A's Up");
@@ -4054,24 +4172,128 @@ bfd = {{ profile = "p" }}
             assert!(rx.try_recv().is_none());
         }
 
-        #[tokio::test]
-        async fn ack_does_not_mask_pending_real_transition() {
+        #[test]
+        fn a_bfd_handshake_retry_does_not_erase_an_undelivered_failure() {
+            use SessionState::{Down, Init, Up};
+            for (states, should_stop) in [
+                (&[Up, Down, Init, Down][..], true),
+                (&[Down, Init, Down][..], false),
+                (&[Init, Up, Down][..], true),
+            ] {
+                let (tx, mut rx) = state_change_channel();
+                for edge in states.windows(2) {
+                    tx.send(change(Some(edge[0]), edge[1]));
+                }
+                let last = rx.try_recv().unwrap();
+                assert_eq!(last.state, Down);
+                assert_eq!(last.is_genuine_down(false), should_stop, "{states:?}");
+                assert!(last.is_genuine_down(true));
+            }
+        }
+
+        #[test]
+        fn a_coalesced_bfd_retry_still_delivers_the_established_failure() {
+            use SessionState::{Down, Init, Up};
+            // Up→Down then Down→Init before the consumer drains: the retry has
+            // not restored BGP's permit, so the drained change must still be
+            // the established session's genuine loss, not a handshake edge.
             let (tx, mut rx) = state_change_channel();
-            // A real Down transition, then a reconcile ack for the same peer
-            // before the consumer drains: the merge must keep resync=false so
-            // the consumer still tears BGP down (an ack is release-only).
-            tx.send(change(SessionState::Down, false));
-            tx.send(change(SessionState::Down, true));
+            tx.send(change(Some(Up), Down));
+            tx.send(change(Some(Down), Init));
+            let got = rx.try_recv().unwrap();
+            assert!(!got.permits_bgp());
+            assert!(got.is_genuine_down(false), "{got:?}");
+            assert!(got.is_genuine_down(true), "{got:?}");
+            // Once the loss is delivered, a further handshake timeout is not a
+            // second failure for a non-strict peer.
+            tx.send(change(Some(Init), Down));
+            assert!(!rx.try_recv().unwrap().is_genuine_down(false));
+        }
+
+        #[test]
+        fn a_bfd_remote_administrative_permit_ending_while_down_tears_down_bgp() {
+            let (tx, mut rx) = state_change_channel();
+            let mut administrative = change(Some(SessionState::Down), SessionState::Down);
+            administrative.remote_admin_down = true;
+            tx.send(administrative);
+            assert!(rx.try_recv().unwrap().permits_bgp());
+            tx.send(change(Some(SessionState::Down), SessionState::Down));
+            assert!(rx.try_recv().unwrap().is_genuine_down(false));
+        }
+
+        #[tokio::test]
+        async fn ack_does_not_mask_pending_genuine_down() {
+            let (tx, mut rx) = state_change_channel();
+            // A real Up→Down transition, then a reconcile ack for the same
+            // session before the consumer drains: the merge must keep the edge
+            // and its previous Up, so the consumer still tears BGP down.
+            tx.send(change(Some(SessionState::Up), SessionState::Down));
+            tx.send(ack(SessionState::Down));
             let got = rx.recv().await.expect("merged change");
             assert_eq!(got.state, SessionState::Down);
-            assert!(!got.resync, "ack must not mask a pending real transition");
+            assert_eq!(got.previous, Some(SessionState::Up));
+            assert!(got.is_genuine_down(true));
+            assert!(got.is_genuine_down(false));
+        }
+
+        #[tokio::test]
+        async fn ack_does_not_mask_pending_handshake_timeout() {
+            let (tx, mut rx) = state_change_channel();
+            // An Init→Down timeout that never reached Up is a real edge but not
+            // a genuine Down for a non-strict peer. The ack must not erase the
+            // edge: its previous state is what decides.
+            tx.send(change(Some(SessionState::Init), SessionState::Down));
+            tx.send(ack(SessionState::Down));
+            let got = rx.recv().await.expect("merged change");
+            assert_eq!(got.previous, Some(SessionState::Init));
+            assert!(
+                got.is_genuine_down(true),
+                "strict peers act on a handshake timeout"
+            );
+            assert!(
+                !got.is_genuine_down(false),
+                "non-strict teardown requires a previous Up"
+            );
+        }
+
+        #[tokio::test]
+        async fn level_ack_is_never_a_genuine_down() {
+            let (tx, mut rx) = state_change_channel();
+            tx.send(ack(SessionState::Down));
+            let got = rx.recv().await.expect("ack");
+            assert_eq!(got.previous, None);
+            assert!(!got.permits_bgp());
+            assert!(!got.is_genuine_down(true));
+            assert!(!got.is_genuine_down(false));
+        }
+
+        #[tokio::test]
+        async fn remote_admin_down_permits_bgp_without_teardown() {
+            let (tx, mut rx) = state_change_channel();
+            let mut admin_down = change(Some(SessionState::Up), SessionState::Down);
+            admin_down.remote_admin_down = true;
+            tx.send(admin_down);
+            let got = rx.recv().await.expect("remote AdminDown");
+            assert!(got.permits_bgp());
+            assert!(!got.is_genuine_down(true));
+            assert!(!got.is_genuine_down(false));
         }
 
         #[tokio::test]
         async fn replacement_ack_does_not_inherit_retired_transition() {
             let (tx, mut rx) = state_change_channel();
-            tx.send(change(SessionState::AdminDown, false));
-            let mut replacement = change(SessionState::Down, true);
+            tx.send(change(Some(SessionState::Up), SessionState::AdminDown));
+            let mut replacement = ack(SessionState::Down);
+            replacement.revision = 1;
+            tx.send(replacement.clone());
+            assert_eq!(rx.recv().await, Some(replacement));
+        }
+
+        #[tokio::test]
+        async fn replacement_edge_carries_its_own_previous() {
+            let (tx, mut rx) = state_change_channel();
+            tx.send(change(Some(SessionState::Up), SessionState::AdminDown));
+            let mut replacement = change(Some(SessionState::Init), SessionState::Up);
             replacement.revision = 1;
             tx.send(replacement.clone());
             assert_eq!(rx.recv().await, Some(replacement));
@@ -4080,8 +4302,8 @@ bfd = {{ profile = "p" }}
         #[tokio::test]
         async fn distinct_peers_are_not_coalesced_together() {
             let (tx, mut rx) = state_change_channel();
-            let mut a = change(SessionState::Down, false);
-            let mut b = change(SessionState::Up, false);
+            let mut a = change(Some(SessionState::Up), SessionState::Down);
+            let mut b = change(Some(SessionState::Init), SessionState::Up);
             a.peer = ip("10.0.0.2");
             b.peer = ip("10.0.0.3");
             tx.send(a);
@@ -4772,6 +4994,13 @@ bfd = {{ profile = "p" }}
             .await
             .expect("actor should deliver a BFD Up state change");
             assert_eq!(up_change.peer, peer_ip);
+            // peer_responder sends Init: the local session goes straight from Down to Up.
+            assert_eq!(
+                up_change.previous,
+                Some(SessionState::Down),
+                "the Up edge must carry its actual previous state"
+            );
+            assert!(up_change.permits_bgp());
 
             // RFC 5881 §4: the actor's transmit source port must be in
             // 49152..=65535. By now the peer has observed several packets.
@@ -4792,6 +5021,22 @@ bfd = {{ profile = "p" }}
                 )
                 .await,
                 "session did not detect Down after the peer went silent"
+            );
+            let down_change = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    match state_change_rx.recv().await {
+                        Some(change) if change.state == SessionState::Down => return change,
+                        Some(_) => {}
+                        None => panic!("BFD state-change channel closed before Down"),
+                    }
+                }
+            })
+            .await
+            .expect("actor should deliver a BFD Down state change");
+            assert_eq!(down_change.previous, Some(SessionState::Up));
+            assert!(
+                down_change.is_genuine_down(false),
+                "detection-timeout Up→Down is a genuine non-strict teardown"
             );
 
             peer_stop.cancel();

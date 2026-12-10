@@ -98,7 +98,7 @@ pub(super) fn lab(config: Config) -> Lab {
                     state: rustbgpd_bfd::SessionState::Down,
                     diagnostic: rustbgpd_bfd::Diagnostic::None,
                     remote_admin_down: false,
-                    resync: true,
+                    previous: None,
                 })
                 .collect();
             let _ = command.reply.send(acks);
@@ -287,7 +287,7 @@ async fn bfd_down_tears_down_a_dynamic_session_and_its_end_releases_the_hold() {
             state: rustbgpd_bfd::SessionState::Down,
             diagnostic: rustbgpd_bfd::Diagnostic::ControlDetectionTimeExpired,
             remote_admin_down: false,
-            resync: false,
+            previous: Some(rustbgpd_bfd::SessionState::Up),
         })
         .await;
     assert!(matches!(commands.try_recv(), Ok(PeerCommand::BfdDown)));
@@ -694,7 +694,7 @@ async fn a_session_ending_mid_generation_leaves_no_hold_after_an_abort() {
             state: rustbgpd_bfd::SessionState::Down,
             diagnostic: rustbgpd_bfd::Diagnostic::ControlDetectionTimeExpired,
             remote_admin_down: false,
-            resync: false,
+            previous: Some(rustbgpd_bfd::SessionState::Up),
         })
         .await;
     assert!(lab.mgr.bfd_withholding(&MEMBER));
