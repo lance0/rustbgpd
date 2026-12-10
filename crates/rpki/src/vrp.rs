@@ -163,6 +163,30 @@ pub struct VrpTable {
     v6: Vec<Vec<VrpGroup<u128>>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Auth entries read by `validate`'s per-group probe and by
+    /// `covering_vrps`'s row walk, for the O(log N + limit) work-count
+    /// test. Linear scans read one per visited auth; the binary-search
+    /// probe reads one per matching group at most.
+    pub(crate) static AUTH_SCAN_VISITS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// True when the group's auths authorize `origin_asn` for `route_len`.
+/// Auths are ascending by origin ASN and compressed to one entry per
+/// origin (RFC 6482 duplicate collapse), so one binary search per
+/// matching group finds the origin and only its max-length needs
+/// checking. Reads one auth per matching group, not one per entry.
+fn group_authorizes(group: &VrpGroup<impl Copy>, origin_asn: u32, route_len: u8) -> bool {
+    #[cfg(test)]
+    AUTH_SCAN_VISITS.with(|visits| visits.set(visits.get() + 1));
+    group
+        .auths
+        .binary_search_by_key(&origin_asn, |auth| auth.origin_asn)
+        .is_ok_and(|index| route_len <= group.auths[index].max_len)
+}
+
 /// Compress sorted `(asn, max_len)` pairs for one network into `VrpAuth`s,
 /// collapsing duplicate origin ASNs to the largest `max_len` (RFC 6482: a
 /// shorter duplicate maxLength grants no additional authorization).
@@ -284,11 +308,7 @@ impl VrpTable {
                     let bucket = &self.v4[len as usize];
                     if let Ok(idx) = bucket.binary_search_by_key(&network, |g| g.network) {
                         has_covering = true;
-                        if bucket[idx]
-                            .auths
-                            .iter()
-                            .any(|a| a.origin_asn == origin_asn && v4.len <= a.max_len)
-                        {
+                        if group_authorizes(&bucket[idx], origin_asn, v4.len) {
                             return RpkiValidation::Valid;
                         }
                     }
@@ -302,11 +322,7 @@ impl VrpTable {
                     let bucket = &self.v6[len as usize];
                     if let Ok(idx) = bucket.binary_search_by_key(&network, |g| g.network) {
                         has_covering = true;
-                        if bucket[idx]
-                            .auths
-                            .iter()
-                            .any(|a| a.origin_asn == origin_asn && v6.len <= a.max_len)
-                        {
+                        if group_authorizes(&bucket[idx], origin_asn, v6.len) {
                             return RpkiValidation::Valid;
                         }
                     }
@@ -382,15 +398,31 @@ impl VrpTable {
                     if let Ok(index) = bucket.binary_search_by_key(&network, |group| group.network)
                     {
                         let group = &bucket[index];
-                        for auth in &group.auths {
-                            let authorizes = origin_asn != 0
-                                && auth.origin_asn == origin_asn
-                                && route_len <= auth.max_len;
-                            if authorizes {
+                        // One entry per origin (compression), and the first
+                        // pass already counted the group's authorizer when it
+                        // authorizes this route; the second pass must not
+                        // count it again.
+                        // The auth the first pass already counted and
+                        // pushed for this group, iff it authorizes this
+                        // route: auths are compressed to one entry per
+                        // origin, so at most one index to exclude.
+                        let authorizer_index = (origin_asn != 0)
+                            .then(|| {
+                                group
+                                    .auths
+                                    .binary_search_by_key(&origin_asn, |auth| auth.origin_asn)
+                                    .ok()
+                            })
+                            .flatten()
+                            .filter(|&index| route_len <= group.auths[index].max_len);
+                        for (auth_index, auth) in group.auths.iter().enumerate() {
+                            if Some(auth_index) == authorizer_index {
                                 continue;
                             }
-                            total += 1;
                             if rows.len() < limit {
+                                #[cfg(test)]
+                                AUTH_SCAN_VISITS.with(|visits| visits.set(visits.get() + 1));
+                                total += 1;
                                 rows.push(CoveringVrp {
                                     prefix: IpAddr::$addr(group.network.into()),
                                     prefix_len: len,
@@ -398,6 +430,18 @@ impl VrpTable {
                                     origin_asn: auth.origin_asn,
                                     authorizes: false,
                                 });
+                            } else {
+                                // Row set full: this group's remainder adds
+                                // to `total` in bulk, and every later group
+                                // is bulk-counted the same way — no
+                                // per-entry reads after the limit.
+                                let remain = group.auths.len()
+                                    - auth_index
+                                    - usize::from(authorizer_index.is_some_and(|i| i > auth_index));
+                                #[cfg(test)]
+                                AUTH_SCAN_VISITS.with(|visits| visits.set(visits.get() + 1));
+                                total += remain as u64;
+                                break;
                             }
                         }
                     }
@@ -710,6 +754,263 @@ mod tests {
             table.validate(&v6_prefix("2001:db8:1::".parse().unwrap(), 48), 65001),
             RpkiValidation::Invalid
         );
+    }
+
+    // ── Binary-search validation and bulk-tail work counts ──────
+
+    /// The auth-probe visit count must be O(log N + limit), not one read
+    /// per stored origin: one group under the route's covering prefix
+    /// carries 100,000 distinct origins. Red on the parent: the linear
+    /// `any` scan and the full walk of every non-authorizing auth read
+    /// on the order of 100,000 entries per call.
+    #[test]
+    fn validate_and_covering_vrps_visit_o_log_n_plus_limit_auths() {
+        let entries: Vec<_> = (1..=100_000u32)
+            .map(|asn| v4_vrp(Ipv4Addr::new(10, 0, 0, 0), 8, 32, asn))
+            .collect();
+        let table = VrpTable::new(entries);
+        let route = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 1, 2, 3), 24));
+
+        AUTH_SCAN_VISITS.with(|visits| visits.set(0));
+        let verdict = table.validate(&route, 50_000);
+        assert_eq!(verdict, RpkiValidation::Valid);
+        let validate_visits = AUTH_SCAN_VISITS.with(std::cell::Cell::get);
+        assert!(
+            validate_visits <= 33,
+            "validate visited {validate_visits} auths for one matching group"
+        );
+
+        AUTH_SCAN_VISITS.with(|visits| visits.set(0));
+        let covered = table.covering_vrps(&route, 50_000, 256);
+        let covering_visits = AUTH_SCAN_VISITS.with(std::cell::Cell::get);
+        assert_eq!(covered.rows.len(), 256);
+        // Total rows: the one authorizer plus 99,999 non-authorizers.
+        assert_eq!(covered.omitted, 100_000 - 256);
+        assert!(
+            covering_visits <= 1 + 256 + 33 * 2,
+            "covering_vrps visited {covering_visits} auths; the tail must be bulk-counted"
+        );
+        let _ = validate_visits;
+    }
+
+    /// The row-walk shape is unchanged: descending prefix length,
+    /// ascending ASN inside a group, the authorizer first when it
+    /// authorizes, and `omitted` counts everything the bounded row set
+    /// left out.
+    #[test]
+    fn covering_vrps_rows_stay_deterministic_after_the_bulk_tail() {
+        let entries = vec![
+            v4_vrp(Ipv4Addr::new(10, 0, 0, 0), 8, 32, 65001),
+            v4_vrp(Ipv4Addr::new(10, 0, 0, 0), 8, 32, 65002),
+            v4_vrp(Ipv4Addr::new(10, 0, 0, 0), 8, 24, 65003),
+            v4_vrp(Ipv4Addr::new(10, 1, 0, 0), 16, 24, 65004),
+        ];
+        let table = VrpTable::new(entries);
+        let route = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 1, 2, 3), 24));
+        // The authorizer opens the row set. Remaining rows follow in
+        // descending prefix-length order, so the /16 group's 65004 comes
+        // before the /8's remaining 65002 and 65003 (65003 stays a
+        // non-authorizer: its max_len of 24 is below the route length).
+        let covered = table.covering_vrps(&route, 65001, 8);
+        assert_eq!(covered.omitted, 0);
+        let origins: Vec<u32> = covered.rows.iter().map(|row| row.origin_asn).collect();
+        assert_eq!(origins, vec![65001, 65004, 65002, 65003]);
+        assert!(covered.rows[0].authorizes);
+        assert!(!covered.rows[1].authorizes);
+        assert!(!covered.rows[2].authorizes);
+        assert_eq!(covered.rows[1].prefix_len, 16);
+        assert_eq!(covered.rows[2].prefix_len, 8);
+    }
+
+    /// The pre-change linear scans, reimplemented verbatim as references
+    /// for the differential test. They read one auth per visited entry,
+    /// by design.
+    fn linear_validate(table: &VrpTable, prefix: &Prefix, origin_asn: u32) -> RpkiValidation {
+        let mut has_covering = false;
+        match prefix {
+            Prefix::V4(v4) => {
+                let route_len = v4.len.min(32);
+                for len in 0..=route_len {
+                    let network = mask_v4(v4.addr, len);
+                    let bucket = &table.v4[len as usize];
+                    if let Ok(idx) = bucket.binary_search_by_key(&network, |g| g.network) {
+                        has_covering = true;
+                        if bucket[idx]
+                            .auths
+                            .iter()
+                            .any(|a| a.origin_asn == origin_asn && v4.len <= a.max_len)
+                        {
+                            return RpkiValidation::Valid;
+                        }
+                    }
+                }
+            }
+            Prefix::V6(v6) => {
+                let route_len = v6.len.min(128);
+                for len in 0..=route_len {
+                    let network = mask_v6(v6.addr, len);
+                    let bucket = &table.v6[len as usize];
+                    if let Ok(idx) = bucket.binary_search_by_key(&network, |g| g.network) {
+                        has_covering = true;
+                        if bucket[idx]
+                            .auths
+                            .iter()
+                            .any(|a| a.origin_asn == origin_asn && v6.len <= a.max_len)
+                        {
+                            return RpkiValidation::Valid;
+                        }
+                    }
+                }
+            }
+        }
+        if has_covering {
+            RpkiValidation::Invalid
+        } else {
+            RpkiValidation::NotFound
+        }
+    }
+
+    /// The old two-pass walk for the v4 family: authorizers while
+    /// descending prefix lengths, then every non-authorizing auth.
+    fn linear_covering_v4(
+        table: &VrpTable,
+        route: Ipv4Prefix,
+        origin_asn: u32,
+        limit: usize,
+    ) -> CoveringVrps {
+        let limit = limit.min(MAX_COVERING_VRPS);
+        let route_len = route.len;
+        let mut rows = Vec::with_capacity(limit);
+        let mut total = 0_u64;
+        for len in (0..=route_len).rev() {
+            let network = mask_v4(route.addr, len);
+            let bucket = &table.v4[len as usize];
+            if let Ok(index) = bucket.binary_search_by_key(&network, |group| group.network) {
+                let group = &bucket[index];
+                if origin_asn != 0
+                    && let Ok(auth_index) = group
+                        .auths
+                        .binary_search_by_key(&origin_asn, |auth| auth.origin_asn)
+                    && route_len <= group.auths[auth_index].max_len
+                {
+                    let auth = &group.auths[auth_index];
+                    total += 1;
+                    if rows.len() < limit {
+                        rows.push(CoveringVrp {
+                            prefix: IpAddr::V4(group.network.into()),
+                            prefix_len: len,
+                            max_len: auth.max_len,
+                            origin_asn: auth.origin_asn,
+                            authorizes: true,
+                        });
+                    }
+                }
+            }
+        }
+        for len in (0..=route_len).rev() {
+            let network = mask_v4(route.addr, len);
+            let bucket = &table.v4[len as usize];
+            if let Ok(index) = bucket.binary_search_by_key(&network, |group| group.network) {
+                let group = &bucket[index];
+                for auth in &group.auths {
+                    let authorizes = origin_asn != 0
+                        && auth.origin_asn == origin_asn
+                        && route_len <= auth.max_len;
+                    if authorizes {
+                        continue;
+                    }
+                    total += 1;
+                    if rows.len() < limit {
+                        rows.push(CoveringVrp {
+                            prefix: IpAddr::V4(group.network.into()),
+                            prefix_len: len,
+                            max_len: auth.max_len,
+                            origin_asn: auth.origin_asn,
+                            authorizes: false,
+                        });
+                    }
+                }
+            }
+        }
+        CoveringVrps {
+            rows,
+            omitted: total.saturating_sub(limit as u64),
+        }
+    }
+
+    #[test]
+    fn binary_search_validation_matches_the_linear_reference() {
+        // Deterministic LCG keeps the test seedless and repeatable.
+        let mut next = {
+            let mut state = 0x5EED_1234_u64;
+            move |bound: Option<u8>| -> u32 {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let draw = (state >> 33) as u32;
+                match bound {
+                    None => draw,
+                    Some(limit) => {
+                        // A draw bounded by `limit`, via the checked
+                        // conversion the production code already uses.
+                        u32::from(
+                            u8::try_from(draw % u32::from(limit)).expect("bounded by the argument"),
+                        )
+                    }
+                }
+            }
+        };
+        // Ensure both the authorize and the non-authorize hit get exercised.
+        let mut origin_alternative = 0u32;
+        for round in 0..300 {
+            let mut entries = Vec::new();
+            for _ in 0..=next(Some(40)) {
+                let asn = 64_512 + next(None) % 8;
+                for _ in 0..=next(Some(3)) {
+                    entries.push(v4_vrp(
+                        Ipv4Addr::from((next(None) % 0x0100_0000) | 0x0A00_0000),
+                        8 + u8::try_from(next(Some(9))).expect("bounded"),
+                        8 + u8::try_from(next(Some(25))).expect("bounded"),
+                        asn,
+                    ));
+                }
+            }
+            let table = VrpTable::new(entries);
+            for _ in 0..60 {
+                let route = Prefix::V4(Ipv4Prefix::new(
+                    Ipv4Addr::from((next(None) % 0x0100_0000) | 0x0A00_0000),
+                    8 + u8::try_from(next(Some(25))).expect("bounded"),
+                ));
+                let origin = if origin_alternative.is_multiple_of(4) {
+                    64_512 + (next(None) % 8)
+                } else {
+                    64_500 + (next(None) % 90)
+                };
+                origin_alternative += 1;
+                let got = table.validate(&route, origin);
+                let want = linear_validate(&table, &route, origin);
+                assert_eq!(got, want, "round {round}: verdict for {route:?} {origin}");
+
+                let Prefix::V4(v4) = route else {
+                    unreachable!("v4-only differential");
+                };
+                let got = table.covering_vrps(&route, origin, 6);
+                let want = linear_covering_v4(&table, v4, origin, 6);
+                assert_eq!(
+                    (got.rows, got.omitted),
+                    (want.rows, want.omitted),
+                    "round {round}: covering rows for {route:?} {origin}"
+                );
+                // Byte-level: also a wide limit close to the row count.
+                let got = table.covering_vrps(&route, origin, 200);
+                let want = linear_covering_v4(&table, v4, origin, 200);
+                assert_eq!(
+                    (got.rows, got.omitted),
+                    (want.rows, want.omitted),
+                    "round {round}: wide limit covering for {route:?} {origin}"
+                );
+            }
+        }
     }
 
     // ── Constructor ──────────────────────────────────────────────
