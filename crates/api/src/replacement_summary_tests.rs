@@ -158,10 +158,13 @@ async fn stats(service: &PolicyService, peer: IpAddr) -> proto::GetPolicyStatsRe
 }
 
 async fn neighbors(service: &NeighborService) -> proto::ListNeighborsResponse {
-    NeighborRpc::list_neighbors(service, Request::new(proto::ListNeighborsRequest {}))
-        .await
-        .unwrap()
-        .into_inner()
+    NeighborRpc::list_neighbors(
+        service,
+        Request::new(proto::ListNeighborsRequest::default()),
+    )
+    .await
+    .unwrap()
+    .into_inner()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -17,7 +17,6 @@ use crate::proto::control_service_client::ControlServiceClient;
 use crate::proto::event_service_client::EventServiceClient;
 use crate::proto::global_service_client::GlobalServiceClient;
 use crate::proto::neighbor_service_client::NeighborServiceClient;
-use crate::proto::policy_service_client::PolicyServiceClient;
 use crate::proto::rib_service_client::RibServiceClient;
 use crate::proto::{
     AddressFamily, BgpEvent, BgpEventType, EventCategory, ExplainAdvertisedRouteResponse,
@@ -319,8 +318,7 @@ async fn rib_query_loop(
 ) {
     let mut client =
         RibServiceClient::with_interceptor(connection.channel(), connection.interceptor());
-    let mut policy =
-        PolicyServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut policy = connection.policy_listing_client();
     let mut pending = None;
     loop {
         let command = match pending.take() {
@@ -547,9 +545,37 @@ async fn poll_once(connection: &Connection, state: &mut FetcherState) -> DataSna
     let neighbors_freshness = {
         let mut client =
             NeighborServiceClient::with_interceptor(connection.channel(), connection.interceptor());
-        match client.list_neighbors(ListNeighborsRequest {}).await {
-            Ok(r) => {
-                state.neighbors = Some(r.into_inner().neighbors);
+        let fetched: Result<Vec<crate::proto::NeighborState>, tonic::Status> = async {
+            let mut rows = Vec::new();
+            let mut seen_tokens = std::collections::HashSet::new();
+            let mut page_token = String::new();
+            loop {
+                let page = client
+                    .list_neighbors(ListNeighborsRequest {
+                        page_size: crate::commands::rib::ROUTE_PAGE_SIZE,
+                        page_token,
+                    })
+                    .await?
+                    .into_inner();
+                if !page.next_page_token.is_empty()
+                    && !seen_tokens.insert(page.next_page_token.clone())
+                {
+                    return Err(tonic::Status::internal(
+                        "daemon repeated a ListNeighbors page token",
+                    ));
+                }
+                rows.extend(page.neighbors);
+                if page.next_page_token.is_empty() {
+                    break;
+                }
+                page_token = page.next_page_token;
+            }
+            Ok(rows)
+        }
+        .await;
+        match fetched {
+            Ok(rows) => {
+                state.neighbors = Some(rows);
                 Freshness::Fresh
             }
             Err(e) => {
@@ -575,12 +601,37 @@ async fn poll_once(connection: &Connection, state: &mut FetcherState) -> DataSna
                     connection.channel(),
                     connection.interceptor(),
                 );
-                match client
-                    .list_dynamic_neighbors(ListDynamicNeighborsRequest {})
-                    .await
-                {
-                    Ok(response) => {
-                        state.dynamic_range_count = Some(response.into_inner().ranges.len());
+                let fetched: Result<usize, tonic::Status> = async {
+                    let mut count = 0usize;
+                    let mut seen_tokens = std::collections::HashSet::new();
+                    let mut page_token = String::new();
+                    loop {
+                        let page = client
+                            .list_dynamic_neighbors(ListDynamicNeighborsRequest {
+                                page_size: crate::commands::rib::ROUTE_PAGE_SIZE,
+                                page_token,
+                            })
+                            .await?
+                            .into_inner();
+                        if !page.next_page_token.is_empty()
+                            && !seen_tokens.insert(page.next_page_token.clone())
+                        {
+                            return Err(tonic::Status::internal(
+                                "daemon repeated a ListDynamicNeighbors page token",
+                            ));
+                        }
+                        count += page.ranges.len();
+                        if page.next_page_token.is_empty() {
+                            break;
+                        }
+                        page_token = page.next_page_token;
+                    }
+                    Ok(count)
+                }
+                .await;
+                match fetched {
+                    Ok(count) => {
+                        state.dynamic_range_count = Some(count);
                         state.dynamic_ranges_freshness = Freshness::Fresh;
                     }
                     Err(_) => {
@@ -995,6 +1046,44 @@ mod tests {
             1
         );
         assert!(server.state.list_route_requests.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rib_query_lane_rejected_refreshes_eviction_count_across_pages() {
+        let server = spawn_mock_server(None).await;
+        *server.state.list_rejected_routes_page_size.lock().await = Some(2);
+        *server.state.list_rejected_routes_response.lock().await = (1..=4_u8)
+            .map(|i| rustbgpd_api::proto::RejectedRoute {
+                prefix: format!("203.0.113.{i}"),
+                prefix_length: 32,
+                path_id: 0,
+                afi_safi: rustbgpd_api::proto::AddressFamily::Ipv4Unicast as i32,
+                reason: "policy_reject".into(),
+                ..Default::default()
+            })
+            .collect();
+        *server.state.list_rejected_routes_evictions.lock().await =
+            std::collections::VecDeque::from([Some(0), Some(1)]);
+
+        let connection = connect(&server.addr, None).await.unwrap();
+        let (lane, mut results) = spawn_rib_query_lane(connection);
+        let query = list_query(RibView::Rejected, RibFamily::Ipv4Unicast, None, "");
+
+        lane.query(4, "198.51.100.1".into(), query).unwrap();
+        let result = receive_result(&mut results).await;
+
+        let RibQueryResponse::Rejected(page) = result.result.unwrap() else {
+            panic!("expected rejected listing");
+        };
+        assert_eq!(page.routes.len(), 4);
+        assert_eq!(page.evictions_since_reset, Some(1));
+        assert_eq!(
+            server
+                .state
+                .list_rejected_route_calls
+                .load(Ordering::SeqCst),
+            2
+        );
     }
 
     #[test]

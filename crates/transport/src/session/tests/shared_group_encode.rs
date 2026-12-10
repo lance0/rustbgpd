@@ -600,7 +600,11 @@ async fn shared_group_canceled_rejected_routes_releases_snapshots() {
     for cancel_after_dispatch in [false, true] {
         let (reply, response) = oneshot::channel();
         assert_shared_group_canceled_read_releases_snapshots(
-            PeerCommand::ListRejectedRoutes { reply },
+            PeerCommand::ListRejectedRoutes {
+                after: None,
+                page_size: None,
+                reply,
+            },
             response,
             cancel_after_dispatch,
         )

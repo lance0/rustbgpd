@@ -2258,6 +2258,7 @@ mod tests {
                     rejected("not-an-address", 24, 1),
                 ],
                 evictions_since_reset: Some(0),
+                ..Default::default()
             })),
         });
         let Some(RibPageState::Rejected { page, retained }) = &app.rib_page else {
@@ -2298,6 +2299,7 @@ mod tests {
                     rejected("2001:db8::", 32, 2),
                 ],
                 evictions_since_reset: None,
+                ..Default::default()
             })),
         });
         let Some(RibPageState::Rejected { page, retained }) = &app.rib_page else {
