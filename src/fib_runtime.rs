@@ -1631,9 +1631,8 @@ where
     match tokio::time::timeout(FIB_REQUEST_TIMEOUT, fib.apply(op)).await {
         Ok(result) => result,
         Err(_) => Err(FibApplyError::Unknown(format!(
-            "kernel route {} timeout: reply did not arrive within {}s",
-            op_action(op),
-            FIB_REQUEST_TIMEOUT.as_secs()
+            "kernel route {} timeout: reply did not arrive within {FIB_REQUEST_TIMEOUT:?}",
+            op_action(op)
         ))),
     }
 }
@@ -4040,14 +4039,12 @@ mod tests {
             if let Some(hook) = &mut self.on_apply {
                 hook(op);
             }
-            if std::mem::take(&mut self.hang_next_apply) {
+            if self.hang_next_apply {
                 // The request takes effect in the kernel; its reply never
                 // arrives. Add and Replace install the target, Remove deletes
                 // the row, so a timeout really leaves the kernel unconfirmed.
                 match op {
-                    FibOp::Add(route)
-                    | FibOp::Adopt(route)
-                    | FibOp::Replace { desired: route, .. } => {
+                    FibOp::Add(route) | FibOp::Replace { desired: route, .. } => {
                         self.kernel.routes.insert(
                             route.key,
                             FibKernelRoute {
@@ -4059,8 +4056,9 @@ mod tests {
                     FibOp::Remove(route) => {
                         self.kernel.routes.remove(&route.key);
                     }
-                    FibOp::Forget(_) => {}
+                    FibOp::Adopt(_) | FibOp::Forget(_) => return Box::pin(async { Ok(()) }),
                 }
+                self.hang_next_apply = false;
                 return Box::pin(std::future::pending());
             }
             Box::pin(async move {
@@ -7498,6 +7496,11 @@ metric = 200
         let rib_tx = rib_with_routes(vec![route(v4(24), ip("192.0.2.1"))]);
         let installed = fib_route(v4(24), ip("192.0.2.1"));
 
+        // An adoption has no kernel request to lose. The missing reply must
+        // still affect the next real write, exercised by the pass below.
+        apply_with_deadline(&mut fib, &FibOp::Adopt(installed.clone()))
+            .await
+            .unwrap();
         let pass = tokio::time::timeout(
             Duration::from_secs(10),
             reconcile_once(
