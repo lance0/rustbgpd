@@ -934,6 +934,7 @@ struct BgpMetricsInner {
     fib_routes_unresolved: IntGauge,
     fib_kernel_failures: IntCounterVec,
     fib_owned_state_persist_failures: IntCounter,
+    fib_consecutive_planning_failures: IntGauge,
     dataplane_reconcile_planning_failures: IntCounterVec,
     kernel_route_notify_dropped: IntCounterVec,
     kernel_route_notify_subscription_failures: IntCounterVec,
@@ -2542,6 +2543,12 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
+        let fib_consecutive_planning_failures = IntGauge::new(
+            "bgp_fib_consecutive_planning_failures",
+            "Consecutive general FIB planning failures, capped at three; a complete active plan or idle worker clears the gauge.",
+        )
+        .expect("valid metric definition");
+
         let dataplane_reconcile_planning_failures = IntCounterVec::new(
             Opts::new(
                 "bgp_dataplane_reconcile_planning_failures_total",
@@ -3966,6 +3973,9 @@ impl BgpMetrics {
             .register(Box::new(fib_owned_state_persist_failures.clone()))
             .expect("metric not already registered");
         registry
+            .register(Box::new(fib_consecutive_planning_failures.clone()))
+            .expect("metric not already registered");
+        registry
             .register(Box::new(dataplane_reconcile_planning_failures.clone()))
             .expect("metric not already registered");
         registry
@@ -4442,6 +4452,7 @@ impl BgpMetrics {
             fib_routes_unresolved,
             fib_kernel_failures,
             fib_owned_state_persist_failures,
+            fib_consecutive_planning_failures,
             dataplane_reconcile_planning_failures,
             kernel_route_notify_dropped,
             kernel_route_notify_subscription_failures,
@@ -6749,6 +6760,19 @@ impl BgpMetrics {
     /// Record a failed write of the general unicast FIB owned-state file.
     pub fn record_fib_owned_state_persist_failure(&self) {
         self.0.fib_owned_state_persist_failures.inc();
+    }
+
+    /// Record a failed planning attempt. Only the general FIB worker writes this gauge.
+    pub fn record_fib_planning_failure(&self) {
+        let streak = &self.0.fib_consecutive_planning_failures;
+        if streak.get() < 3 {
+            streak.inc();
+        }
+    }
+
+    /// Clear the streak after a complete active plan or when no work remains.
+    pub fn reset_fib_planning_failures(&self) {
+        self.0.fib_consecutive_planning_failures.set(0);
     }
 
     /// Record one pre-kernel dataplane reconcile planning failure.
