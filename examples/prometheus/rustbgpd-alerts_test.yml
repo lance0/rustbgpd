@@ -1005,6 +1005,51 @@ tests:
                 last 10 minutes. Inspect the active population, configured
                 cap, and install token-bucket settings.
 
+  # ── BgpFibPlanningStalled ─────────────────────────────────────
+  # One deterministic streak: 0, 1, 2 stay quiet, 3 fires with no `for`
+  # hold, a second 3 stays firing, and 0 resolves the alert.
+  - interval: 1m
+    input_series:
+      - series: 'bgp_fib_consecutive_planning_failures{instance="edge1:9179"}'
+        values: "0 1 2 3 3 0"
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: BgpFibPlanningStalled
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: BgpFibPlanningStalled
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: BgpFibPlanningStalled
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: BgpFibPlanningStalled
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: edge1:9179
+            exp_annotations:
+              summary: "General FIB planning failed three consecutive times on edge1:9179"
+              description: >-
+                Withdrawn prefixes may still be installed. Check the general_fib
+                planning warning for the failing stage and compare rbgp rib fib
+                with the configured kernel tables.
+      - eval_time: 4m
+        alertname: BgpFibPlanningStalled
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: edge1:9179
+            exp_annotations:
+              summary: "General FIB planning failed three consecutive times on edge1:9179"
+              description: >-
+                Withdrawn prefixes may still be installed. Check the general_fib
+                planning warning for the failing stage and compare rbgp rib fib
+                with the configured kernel tables.
+      - eval_time: 5m
+        alertname: BgpFibPlanningStalled
+        exp_alerts: []
+
   # ── RpkiVrpTableEmpty ─────────────────────────────────────────
   - interval: 1m
     input_series:

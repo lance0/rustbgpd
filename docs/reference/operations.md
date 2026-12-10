@@ -3503,6 +3503,7 @@ FIB runtime. The actor is still default-off; configure at least one
 | `bgp_fib_kernel_failures_total{action="remove"}` | Kernel rejected a remove operation |
 | `bgp_fib_owned_state_persist_failures_total` | A write of `<runtime_state_dir>/fib-owned.json` failed (for example a full or read-only filesystem). While the write fails, route installs and replacements are held with status `failed` / `owned_state_persist_failed:*`; removals continue, and the next reconcile retries the write |
 | `bgp_dataplane_reconcile_planning_failures_total{actor="general_fib",reason}` | Pre-kernel planning aborts; the last successful status snapshot and all kernel/ownership state remain unchanged |
+| `bgp_fib_consecutive_planning_failures` | Consecutive pre-kernel planning failures, capped at 3. A complete plan for the active tables clears the gauge, even if a later kernel operation fails. No configured tables and no owned routes also clears it. Cancellation, a failed receipt write or a rejected table edit cannot clear the streak |
 | `bgp_kernel_route_notify_dropped_total{actor,reason="channel_full"}` | Kernel route-event wake feed dropped an event before the FIB or BLACKHOLE reconciler could consume it; periodic reconcile remains the repair backstop |
 | `bgp_kernel_route_notify_subscription_failures_total{actor,group}` | The FIB or BLACKHOLE reconciler failed to subscribe to an IPv4/IPv6 route multicast group and is running with periodic-only kernel-drift repair |
 | `bgp_netlink_subscription_overruns_total{actor}` | The kernel reported a receive-buffer overrun to the `link_carrier`, `general_fib`, `blackhole_discard`, or `fast_external_failover` NETLINK_ROUTE actor. Each increment is one overrun notification—not a count of lost events—and proves only that one or more multicast events may have been lost |
@@ -3514,6 +3515,12 @@ Alert on recent planning aborts without assuming the status RPC was refreshed:
 ```promql
 increase(bgp_dataplane_reconcile_planning_failures_total[10m]) > 0
 ```
+
+The example `BgpFibPlanningStalled` alert fires when Prometheus observes three
+consecutive planning failures. A prefix withdrawn from the RIB may still be in
+the kernel. Compare `rbgp rib fib --json` with `ip route show table TABLE`;
+clearing the alert does not prove that a particular route was removed.
+`/dp-readyz` can stay ready because the worker is still making attempts.
 
 Correlate `actor` and bounded `reason` with the structured warning; its `stage`
 field is diagnostic context, not a metric label. General-FIB shutdown

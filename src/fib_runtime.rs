@@ -412,20 +412,26 @@ async fn run_loop<F>(
                         let prior_transition =
                             std::mem::replace(&mut owned.transition_tables, previous.clone());
                         let signature_write = persist_owned_state(&config, &owned, &metrics);
-                        let reached_apply = signature_write.is_ok()
-                            && reconcile_once_with_events(
-                                &config,
-                                &rib_query_tx,
-                                &mut fib,
-                                &metrics,
-                                &status_tx,
-                                &event_tx,
-                                &mut owned,
-                                &mut unresolved,
-                                HeldRetry::None,
-                                &shutdown,
+                        let pass = if signature_write.is_ok() {
+                            Some(
+                                reconcile_once_inner(
+                                    &config,
+                                    &rib_query_tx,
+                                    &mut fib,
+                                    &metrics,
+                                    &status_tx,
+                                    &event_tx,
+                                    &mut owned,
+                                    &mut unresolved,
+                                    HeldRetry::None,
+                                    &shutdown,
+                                )
+                                .await,
                             )
-                            .await;
+                        } else {
+                            None
+                        };
+                        let reached_apply = pass == Some(ReconcilePassOutcome::ReachedApply);
                         if signature_write.is_ok() {
                             fib.worker_progress().complete_pass();
                         }
@@ -449,7 +455,11 @@ async fn run_loop<F>(
                             .routes
                             .keys()
                             .any(|key| !allowed.contains(&key.table_key()));
-                        if reached_apply && !orphaned {
+                        let accepted = reached_apply && !orphaned;
+                        if let Some(outcome) = pass {
+                            record_planning_outcome(&metrics, outcome, accepted, &shutdown);
+                        }
+                        if accepted {
                             let _ = reply.send(OwnedFibReplaceOutcome::Applied);
                         } else {
                             // Revert, and restore the previous signatures on disk
@@ -999,20 +1009,28 @@ async fn query_versions(
         .map_err(|_| "timeout")?
 }
 
+/// Distinguishes a complete planning phase from a pre-kernel planning failure
+/// so the outcome boundary can account for the consecutive-planning-failure
+/// alarm. A kernel dump or apply failure after a complete plan is a separate
+/// failure and cannot sustain that alarm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconcilePassOutcome {
+    /// Reached apply, or had no tables and no owned routes to reconcile.
+    ReachedApply,
+    /// Planning completed, but the kernel snapshot was unavailable.
+    DumpFailed,
+    /// Planning failed before a plan existed.
+    PlanningFailed,
+    /// Cancelled before planning completed.
+    Cancelled,
+}
+
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "single reconcile pass needs snapshots, metrics, status, events, and cancellation"
 )]
-/// Returns `true` when the reconcile reached the apply phase (a plan was
-/// computed against a successful RIB query + kernel dump), `false` when it
-/// bailed before that — shutdown, RIB-candidate query failure, peer-group
-/// query failure, or kernel dump failure. The `OwnedReplaceTables` command path
-/// uses this to decide whether the new desired table set was actually
-/// applied: per-route apply failures inside the plan are best-effort and do
-/// NOT flip this to `false` (they stay observable via statuses/metrics), but a
-/// pre-plan bail means the actor could not act on the new set.
-async fn reconcile_once_with_events<F>(
+async fn reconcile_once_inner<F>(
     config: &FibRuntimeConfig,
     rib_query_tx: &mpsc::Sender<RibUpdate>,
     fib: &mut F,
@@ -1023,7 +1041,7 @@ async fn reconcile_once_with_events<F>(
     unresolved: &mut UnresolvedHolds,
     retry_held: HeldRetry,
     shutdown: &CancellationToken,
-) -> bool
+) -> ReconcilePassOutcome
 where
     F: UnicastFib,
 {
@@ -1037,7 +1055,7 @@ where
         unresolved.routes.clear();
         metrics.set_fib_routes_unresolved(0);
         status_tx.send_replace(Arc::default());
-        return true;
+        return ReconcilePassOutcome::ReachedApply;
     }
 
     let planning_deadline = tokio::time::Instant::now() + PLANNING_TIMEOUT;
@@ -1048,7 +1066,7 @@ where
     {
         match tokio::select! {
             biased;
-            () = shutdown.cancelled() => return false,
+            () = shutdown.cancelled() => return ReconcilePassOutcome::Cancelled,
             result = query_peer_groups_versioned(rib_query_tx, planning_deadline) => result,
         } {
             Ok(groups) => groups,
@@ -1060,7 +1078,7 @@ where
                     stage = "peer_groups",
                     "dataplane reconcile planning failed"
                 );
-                return false;
+                return ReconcilePassOutcome::PlanningFailed;
             }
         }
     } else {
@@ -1069,7 +1087,7 @@ where
     let mut builder = FibIntentBuilder::new(&config.tables, &peer_groups);
     let (first_route_version, mut route_churn) = tokio::select! {
         biased;
-        () = shutdown.cancelled() => return false,
+        () = shutdown.cancelled() => return ReconcilePassOutcome::Cancelled,
         result = query_fib_install_candidate_pages(
             rib_query_tx, max_install_paths(config), config.multipath_relax,
             config.link_bandwidth_weighted, planning_deadline, &mut builder,
@@ -1078,7 +1096,7 @@ where
             Err(reason) => {
                 metrics.record_dataplane_reconcile_planning_failure("general_fib", reason);
                 warn!(actor = "general_fib", reason, stage = "route_pages", "dataplane reconcile planning failed");
-                return false;
+                return ReconcilePassOutcome::PlanningFailed;
             }
         },
     };
@@ -1099,7 +1117,7 @@ where
         let mut exact_builder = FibIntentBuilder::new(&config.tables, &peer_groups);
         let result = tokio::select! {
             biased;
-            () = shutdown.cancelled() => return false,
+            () = shutdown.cancelled() => return ReconcilePassOutcome::Cancelled,
             result = query_fib_exact(
                 rib_query_tx,
                 absent_prefixes,
@@ -1121,7 +1139,7 @@ where
                     stage = "exact_routes",
                     "dataplane reconcile planning failed"
                 );
-                return false;
+                return ReconcilePassOutcome::PlanningFailed;
             }
         };
         route_churn |= exact_churn || exact_version != first_route_version;
@@ -1139,7 +1157,7 @@ where
     }
     let seal = match tokio::select! {
         biased;
-        () = shutdown.cancelled() => return false,
+        () = shutdown.cancelled() => return ReconcilePassOutcome::Cancelled,
         result = query_versions(rib_query_tx, planning_deadline) => result,
     } {
         Ok(seal) => seal,
@@ -1151,7 +1169,7 @@ where
                 stage = "version_seal",
                 "dataplane reconcile planning failed"
             );
-            return false;
+            return ReconcilePassOutcome::PlanningFailed;
         }
     };
     route_churn |= seal.routes != first_route_version;
@@ -1187,20 +1205,20 @@ where
             stage = "post_seal",
             "dataplane reconcile planning failed"
         );
-        return false;
+        return ReconcilePassOutcome::PlanningFailed;
     }
     let dump_tables = tables_to_dump(config, owned);
     fib.worker_progress().checkpoint();
     let kernel = tokio::select! {
         biased;
-        () = shutdown.cancelled() => return false,
+        () = shutdown.cancelled() => return ReconcilePassOutcome::Cancelled,
         result = fib.dump(&dump_tables) => match result {
             Ok(snapshot) => snapshot,
             Err(e) => {
                 metrics.record_fib_kernel_failure("dump");
                 warn!(error = %e, "failed to dump configured FIB tables");
                 status_tx.send_replace(Arc::new(failed_dump_statuses(&intent, owned, &e)));
-                return false;
+                return ReconcilePassOutcome::DumpFailed;
             }
         }
     };
@@ -1276,7 +1294,48 @@ where
     );
     statuses.extend(outcome.failures);
     status_tx.send_replace(Arc::new(statuses));
-    true
+    ReconcilePassOutcome::ReachedApply
+}
+
+/// Runs one active reconcile pass, accounts for its planning outcome, and
+/// reports whether it reached the apply phase (a plan computed against a
+/// successful RIB query and kernel dump, or a genuinely idle empty
+/// configuration). A tentative `OwnedReplaceTables` candidate calls
+/// `reconcile_once_inner` directly so a rejected edit cannot clear the alarm.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single reconcile pass needs snapshots, metrics, status, events, and cancellation"
+)]
+async fn reconcile_once_with_events<F>(
+    config: &FibRuntimeConfig,
+    rib_query_tx: &mpsc::Sender<RibUpdate>,
+    fib: &mut F,
+    metrics: &BgpMetrics,
+    status_tx: &watch::Sender<Arc<Vec<FibRuntimeStatus>>>,
+    event_tx: &broadcast::Sender<FibRuntimeEvent>,
+    owned: &mut FibOwnedState,
+    unresolved: &mut UnresolvedHolds,
+    retry_held: HeldRetry,
+    shutdown: &CancellationToken,
+) -> bool
+where
+    F: UnicastFib,
+{
+    let outcome = reconcile_once_inner(
+        config,
+        rib_query_tx,
+        fib,
+        metrics,
+        status_tx,
+        event_tx,
+        owned,
+        unresolved,
+        retry_held,
+        shutdown,
+    )
+    .await;
+    record_planning_outcome(metrics, outcome, true, shutdown);
+    outcome == ReconcilePassOutcome::ReachedApply
 }
 
 fn keep_churn_op(
@@ -1299,6 +1358,27 @@ fn keep_churn_op(
     let group_frozen = peer_group_churn && group_tables.contains(&key.table_key());
     let route_frozen = route_churn && capped_tables.contains(&key.table_key());
     !group_frozen && (!route_frozen || exact_repair)
+}
+
+/// Applies one pass outcome to the consecutive-planning-failure alarm.
+/// Pre-kernel planning failures always count. A completed pass clears the
+/// streak only when it was active — an ordinary pass or an accepted table
+/// edit; a rejected tentative edit and a cancelled pass are neutral.
+fn record_planning_outcome(
+    metrics: &BgpMetrics,
+    outcome: ReconcilePassOutcome,
+    active: bool,
+    shutdown: &CancellationToken,
+) {
+    match outcome {
+        ReconcilePassOutcome::PlanningFailed => metrics.record_fib_planning_failure(),
+        ReconcilePassOutcome::ReachedApply | ReconcilePassOutcome::DumpFailed => {
+            if active && !shutdown.is_cancelled() {
+                metrics.reset_fib_planning_failures();
+            }
+        }
+        ReconcilePassOutcome::Cancelled => {}
+    }
 }
 
 #[cfg(test)]
@@ -6855,12 +6935,13 @@ metric = 200
         let (status_tx, mut status_rx) = watch::channel(Arc::new(Vec::new()));
         let (event_tx, _) = broadcast::channel(16);
         let shutdown = CancellationToken::new();
+        let test_metrics = metrics();
         let handle = spawn_with_fib(
             config_with(tables.clone()),
             rib_tx.clone(),
             rib_tx,
             fib,
-            metrics(),
+            test_metrics.clone(),
             status_tx,
             event_tx,
             shutdown,
@@ -6873,7 +6954,19 @@ metric = 200
         })
         .await
         .unwrap();
+        // Reaching the command arm proves the initial pass finished its
+        // outcome accounting, so the seeded streak is not overwritten.
+        let (reply, initialized) = oneshot::channel();
+        handle
+            .command_sender()
+            .send(FibRuntimeCommand::GetTables { reply })
+            .await
+            .unwrap();
+        let _ = initialized.await.unwrap();
         fail_apply.store(true, Ordering::SeqCst);
+        for _ in 0..3 {
+            test_metrics.record_fib_planning_failure();
+        }
 
         let (reply, outcome) = oneshot::channel();
         handle
@@ -6888,6 +6981,35 @@ metric = 200
             outcome.await.unwrap(),
             OwnedFibReplaceOutcome::CompensationAmbiguous(_)
         ));
+        assert_eq!(
+            metric_value_bits(
+                test_metrics.registry(),
+                "bgp_fib_consecutive_planning_failures"
+            ),
+            3.0f64.to_bits(),
+            "a rejected complete candidate must not reset the streak"
+        );
+
+        // The same candidate set accepted as a completed plan clears it.
+        let (reply, outcome) = oneshot::channel();
+        handle
+            .command_sender()
+            .send(FibRuntimeCommand::OwnedReplaceTables {
+                tables: tables.clone(),
+                reply,
+            })
+            .await
+            .unwrap();
+        assert_eq!(outcome.await.unwrap(), OwnedFibReplaceOutcome::Applied);
+        assert_eq!(
+            metric_value_bits(
+                test_metrics.registry(),
+                "bgp_fib_consecutive_planning_failures"
+            ),
+            0.0f64.to_bits(),
+            "an accepted completed plan clears the streak"
+        );
+
         let (reply, current) = oneshot::channel();
         handle
             .command_sender()
@@ -7541,6 +7663,145 @@ metric = 200
             };
             assert_planning_failure_value(&test_metrics, "general_fib", reason, 1.0);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one stateful fixture walks install, saturation, cancellation, dump failure, and recovery"
+    )]
+    async fn consecutive_planning_failures_track_planning_outcome() {
+        let prefix = v4(24);
+        let desired = route(prefix, ip("192.0.2.2"));
+        let installed = fib_route(prefix, ip("192.0.2.2"));
+        let test_metrics = metrics();
+        let (status_tx, _status_rx) = watch::channel(Arc::new(Vec::new()));
+        let mut fib = FakeFib::default();
+        let mut owned = FibOwnedState::default();
+        let alarm = || {
+            metric_value_bits(
+                test_metrics.registry(),
+                "bgp_fib_consecutive_planning_failures",
+            )
+        };
+
+        // A real RIB reply installs the route and leaves no alarm.
+        let install_tx = rib_with_routes(vec![desired]);
+        reconcile_once(
+            &config(),
+            &install_tx,
+            &mut fib,
+            &test_metrics,
+            &status_tx,
+            &mut owned,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(alarm(), 0.0f64.to_bits());
+        assert!(owned.routes.contains_key(&installed.key));
+        assert!(fib.kernel.routes.contains_key(&installed.key));
+
+        // A live but undrained request channel never answers, so each paused
+        // planning walk times out. Withdrawal stays skipped while planning
+        // fails, and the alarm saturates at three.
+        let (stalled_tx, _stalled_rx) = mpsc::channel(8);
+        for expected in [1.0f64, 2.0, 3.0, 3.0] {
+            reconcile_once(
+                &config(),
+                &stalled_tx,
+                &mut fib,
+                &test_metrics,
+                &status_tx,
+                &mut owned,
+                &CancellationToken::new(),
+            )
+            .await;
+            assert_eq!(alarm(), expected.to_bits());
+            assert!(owned.routes.contains_key(&installed.key));
+            assert!(fib.kernel.routes.contains_key(&installed.key));
+            assert!(
+                fib.applied.iter().all(|op| !matches!(op, FibOp::Remove(_))),
+                "a planning timeout skips the withdrawal"
+            );
+        }
+
+        // Cancellation is neutral while the alarm is nonzero.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        reconcile_once(
+            &config(),
+            &stalled_tx,
+            &mut fib,
+            &test_metrics,
+            &status_tx,
+            &mut owned,
+            &cancelled,
+        )
+        .await;
+        assert_eq!(alarm(), 3.0f64.to_bits());
+
+        // A kernel dump failure after a complete active RIB plan is a kernel
+        // failure, not a planning failure: the complete plan clears the alarm.
+        let empty_tx = rib_with_routes(Vec::new());
+        fib.fail_dump = Some("simulated dump failure".to_string());
+        reconcile_once(
+            &config(),
+            &empty_tx,
+            &mut fib,
+            &test_metrics,
+            &status_tx,
+            &mut owned,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(alarm(), 0.0f64.to_bits());
+        assert!(owned.routes.contains_key(&installed.key));
+        assert!(fib.applied.iter().all(|op| !matches!(op, FibOp::Remove(_))));
+
+        // The next complete pass removes the withdrawn route and stays clear.
+        fib.fail_dump = None;
+        reconcile_once(
+            &config(),
+            &empty_tx,
+            &mut fib,
+            &test_metrics,
+            &status_tx,
+            &mut owned,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(alarm(), 0.0f64.to_bits());
+        assert!(owned.routes.is_empty());
+        assert!(!fib.kernel.routes.contains_key(&installed.key));
+        assert!(fib.applied.iter().any(|op| matches!(op, FibOp::Remove(_))));
+
+        // A genuinely idle empty worker also clears the streak.
+        reconcile_once(
+            &config(),
+            &stalled_tx,
+            &mut fib,
+            &test_metrics,
+            &status_tx,
+            &mut owned,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(alarm(), 1.0f64.to_bits());
+        reconcile_once(
+            &config_with(Vec::new()),
+            &empty_tx,
+            &mut fib,
+            &test_metrics,
+            &status_tx,
+            &mut owned,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(
+            alarm(),
+            0.0f64.to_bits(),
+            "a genuinely idle empty pass clears the streak"
+        );
     }
 
     #[tokio::test]
