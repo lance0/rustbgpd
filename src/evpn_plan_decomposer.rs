@@ -830,11 +830,6 @@ fn validate_decomposed_deltas(
                         "planned redefined IP-VRF {name:?} is not committed"
                     ))
                 })?;
-                if old == row {
-                    return Err(step_err(&format!(
-                        "planned IP-VRF {name:?} redefine is a no-op"
-                    )));
-                }
                 if let Err(err) = validate_ip_vrf_redefine_identity(name, old, row) {
                     let detail = match describe_ip_vrf_identity_conflicts(&sim.vrfs, name, row) {
                         Some(conflict) => format!("{}; {conflict}", err.message()),
@@ -846,12 +841,9 @@ fn validate_decomposed_deltas(
                 sim_model = None;
             }
             StepDelta::RedefineEthernetSegment { esi, row, .. } => {
-                let old = sim.segments.get(esi).ok_or_else(|| {
-                    step_err(&format!("planned Ethernet Segment {esi} is not committed"))
-                })?;
-                if old == row {
+                if !sim.segments.contains_key(esi) {
                     return Err(step_err(&format!(
-                        "planned Ethernet Segment {esi} redefine is a no-op"
+                        "planned Ethernet Segment {esi} is not committed"
                     )));
                 }
                 if row.member_vnis.is_empty() {
