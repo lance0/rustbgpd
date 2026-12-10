@@ -1368,7 +1368,11 @@ struct FibRoutePageParams {
 /// `family_query_identity`. Two requests agree only when every field
 /// agrees; the peer scope binds like every other field.
 fn fib_filter_binding(filters: &FibRouteFilters) -> String {
-    let mut serialized = String::new();
+    // Length-prefixed because proto strings may contain NUL and any
+    // separator bytes could appear inside a value: each value
+    // contributes its u32 big-endian byte length then its bytes, so no
+    // two distinct filter sets share a serialization.
+    let mut serialized = Vec::new();
     for value in [
         filters.table_name.as_deref().unwrap_or_default(),
         &filters
@@ -1385,10 +1389,21 @@ fn fib_filter_binding(filters: &FibRouteFilters) -> String {
         filters.peer_interface.as_deref().unwrap_or_default(),
         filters.peer_scope.as_deref().unwrap_or_default(),
     ] {
-        serialized.push_str(value);
-        serialized.push('\0');
+        serialized.extend_from_slice(
+            &u32::try_from(value.len())
+                .expect("filter value fits u32")
+                .to_be_bytes(),
+        );
+        serialized.extend_from_slice(value.as_bytes());
     }
-    family_query_identity("fib", &serialized)
+    // Hex keeps the binary serialization valid UTF-8 for the digest
+    // helper without changing its structure.
+    let mut serialized_hex = String::with_capacity(serialized.len() * 2);
+    for byte in serialized {
+        serialized_hex.push(char::from_digit(u32::from(byte >> 4), 16).expect("hex digit"));
+        serialized_hex.push(char::from_digit(u32::from(byte & 0x0f), 16).expect("hex digit"));
+    }
+    family_query_identity("fib", &serialized_hex)
 }
 
 /// Encode the continuation at `end` for `filters`, bound to exactly those
@@ -1420,7 +1435,7 @@ fn parse_fib_page_params(
         let verified = verified_page_token_payload(&req.page_token).ok_or("invalid page_token")?;
         let (offset, binding) = verified.split_once(':').ok_or("invalid page_token")?;
         if binding != fib_filter_binding(filters) {
-            return Err("page_token belongs to different filters");
+            return Err("page_token belongs to a different filter set");
         }
         offset.parse().map_err(|_| "invalid page_token")?
     };
@@ -10089,6 +10104,36 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    }
+
+    /// The token binding length-prefixes every filter value: a value may
+    /// contain NUL (proto strings allow it), so a separator-only scheme
+    /// would collide filter sets that merely split the same bytes
+    /// differently. Red on a NUL-separator scheme with these pairs.
+    #[test]
+    fn fib_filter_binding_distinguishes_nul_containing_values() {
+        let empty_filters = || FibRouteFilters {
+            table_name: None,
+            state: None,
+            reason: None,
+            prefix: None,
+            peer_address: None,
+            peer_interface: None,
+            peer_scope: None,
+        };
+        let mut shifted = empty_filters();
+        shifted.table_name = Some("a\0".to_string());
+        let mut other = empty_filters();
+        other.table_name = Some("a".to_string());
+        other.reason = Some("\0".to_string());
+        assert_eq!(fib_filter_binding(&shifted), fib_filter_binding(&shifted));
+        assert_ne!(
+            fib_filter_binding(&shifted),
+            fib_filter_binding(&other),
+            "a\\0 in one field must not bind like a plus \\0 in the next"
+        );
+        std::mem::swap(&mut shifted.table_name, &mut other.reason);
+        assert_ne!(fib_filter_binding(&shifted), fib_filter_binding(&other));
     }
 
     /// A FIB page token binds every request filter, not just the peer
