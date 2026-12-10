@@ -142,7 +142,7 @@ pub(crate) fn connect_with_route_notifications(
     subscriber: NetlinkSubscriber,
     metrics: BgpMetrics,
 ) -> Result<(rtnetlink::Handle, mpsc::Receiver<KernelRouteEvent>), String> {
-    let (handle, events, _) = connect_route_notifications(subscriber, metrics, false)?;
+    let (handle, events, _) = connect_route_notifications(subscriber, metrics, false, true)?;
     Ok((handle, events))
 }
 
@@ -166,7 +166,7 @@ pub(crate) fn connect_with_filtered_route_notifications(
     ),
     String,
 > {
-    connect_route_notifications(subscriber, metrics, true)
+    connect_route_notifications(subscriber, metrics, true, false)
 }
 
 #[cfg(target_os = "linux")]
@@ -174,6 +174,7 @@ fn connect_route_notifications(
     subscriber: NetlinkSubscriber,
     metrics: BgpMetrics,
     enable_kernel_table_filter: bool,
+    bind_socket: bool,
 ) -> Result<
     (
         rtnetlink::Handle,
@@ -187,6 +188,16 @@ fn connect_route_notifications(
     let actor = subscriber.as_str();
     let (mut connection, handle, messages) =
         rtnetlink::new_connection().map_err(|e| format!("open NETLINK_ROUTE: {e}"))?;
+    if bind_socket {
+        // A listener-only socket never sends, so nothing would autobind it.
+        // Bind before adding memberships; the kernel assigns the port once
+        // here and it stays stable for the connection's lifetime.
+        connection
+            .socket_mut()
+            .socket_mut()
+            .bind(&rtnetlink::sys::SocketAddr::new(0, 0))
+            .map_err(|e| format!("bind NETLINK_ROUTE: {e}"))?;
+    }
     let route_dump_capability = if enable_kernel_table_filter {
         match connection
             .socket_mut()

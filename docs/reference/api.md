@@ -3199,7 +3199,8 @@ Returns one row per currently observed best route carrying the RFC 7999
 `adopted_pending_reap`, `broad_prefix`, `not_ebgp`, `active_limit_exceeded`,
 `install_rate_limited`, `route_churn_deferred`, `foreign_route_exists`,
 `ownership_state_unavailable`, `receipt_write_failed`, `dump_failed`,
-`remove_failed`, `reap_failed`, or the kernel install error string.
+`install_unknown`, `remove_unknown`, `kernel_unresponsive`, `remove_failed`,
+`reap_failed`, or the kernel install error string.
 `receipt_write_failed` marks an install refused because the ownership receipt
 could not be written ahead of it; the next pass retries. Both limit reasons are retryable and may
 transition to installed when active capacity or a token becomes available.
