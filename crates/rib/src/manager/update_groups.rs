@@ -2642,17 +2642,6 @@ fn assert_scoped_visit_bound(visits: usize, scope: usize, residue: usize) {
 
 pub(in crate::manager) use rustbgpd_telemetry::reason_labels::UpdateGroupRecoveryFallbackCause as RecoveryFallbackCause;
 
-impl From<admitted_recovery::FailureCause> for RecoveryFallbackCause {
-    fn from(cause: admitted_recovery::FailureCause) -> Self {
-        match cause {
-            admitted_recovery::FailureCause::PeerLimit => Self::PeerLimit,
-            admitted_recovery::FailureCause::DaemonLimit => Self::DaemonLimit,
-            admitted_recovery::FailureCause::AllocationFailure => Self::AllocationFailure,
-            admitted_recovery::FailureCause::MissingProof => Self::MissingProof,
-        }
-    }
-}
-
 impl RibManager {
     /// Expand named peers through their entry source and destination groups.
     /// Several movers in the same group must enumerate its members only once.
@@ -2778,7 +2767,7 @@ impl RibManager {
     ) {
         #[cfg(feature = "bench-internals")]
         super::bench_support::record_group_capture_refusal(error);
-        self.set_group_recovery_fallback(peer, RecoveryFallbackCause::from(error.cause));
+        self.set_group_recovery_fallback(peer, error.cause);
         warn!(%peer, limiting_peer = ?error.limiting_peer,
             cause = error.cause.as_str(), attempted_peer_bytes = error.attempted_peer_bytes,
             attempted_daemon_bytes = error.attempted_daemon_bytes,

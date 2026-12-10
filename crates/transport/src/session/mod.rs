@@ -411,6 +411,13 @@ pub(crate) struct PeerSession {
     /// Reset per session epoch so a request left from a torn-down session
     /// cannot suppress the next session's first refresh.
     route_refresh_queued: HashMap<(Afi, Safi), Arc<std::sync::atomic::AtomicBool>>,
+    /// A basic (RFC 2918) ROUTE-REFRESH carrying a changed install's replay
+    /// debt was queued, so inbound UPDATEs may attest that replay. This is
+    /// the O(1) hot-path gate: an idle claim costs one bool read per UPDATE
+    /// and never takes the retained-connection cell's lock. Set when the
+    /// request is queued, kept while the claim's roster is live, cleared by
+    /// the claim's own end paths.
+    observing_basic_refresh: bool,
     /// A previous connection supplied retained routes, or this speaker
     /// reconnected during its local restart. Captured at Established before
     /// the link-retention handoff is cleared; not a prefix inventory.
@@ -1357,6 +1364,40 @@ impl PeerSession {
                 _ => {}
             }
         }
+    }
+
+    /// Whether dropping this connection could retain routes in one family:
+    /// accepted rows this connection holds, or rows the RIB may still hold
+    /// from the previous connection for a GR/LLGR family without an
+    /// End-of-RIB. A silent peer whose current epoch accepted nothing must
+    /// still fail closed when the RIB kept the earlier rows.
+    ///
+    /// Read at the disconnect decision only, from accounting that already
+    /// exists: the unicast unique-prefix counters, the per-family accepted
+    /// sets, their Add-Path-collapsed counts, and [`Self::rib_may_retain`].
+    /// It adds no mirrored count and never runs on the UPDATE path; the one
+    /// scan is BGP-LS, whose keys carry their family and have no separate
+    /// counter. A family neither side stores reports false; rejected-only
+    /// identities are not accepted rows, so they do not count here.
+    pub(super) fn has_routes_in_family(&self, afi: Afi, safi: Safi) -> bool {
+        let accepted = match (afi, safi) {
+            (Afi::Ipv4, Safi::Unicast) => self.known_unicast_v4 != 0,
+            (Afi::Ipv6, Safi::Unicast) => self.known_unicast_v6 != 0,
+            (Afi::BgpLs, Safi::BgpLs) => self
+                .known_bgpls
+                .iter()
+                .any(|key| key.family == BgpLsFamily::LinkState),
+            (Afi::BgpLs, Safi::BgpLsVpn) => self
+                .known_bgpls
+                .iter()
+                .any(|key| key.family == BgpLsFamily::LinkStateVpn),
+            _ => PrefixLimitFamily::ALL
+                .iter()
+                .copied()
+                .find(|family| family.afi_safi() == (afi, safi))
+                .is_some_and(|family| self.family_prefix_usage(family) != 0),
+        };
+        accepted || self.rib_may_retain((afi, safi))
     }
 
     /// Total accepted route count across all negotiated families: unicast
@@ -2610,6 +2651,7 @@ impl PeerSession {
             aspa_context_id,
             add_path_receive_families: Vec::new(),
             ipv6_unicast_withheld: false,
+            observing_basic_refresh: false,
             inherited_stale_replay: false,
             received_eor_families: HashSet::new(),
             route_refresh_queued: HashMap::new(),

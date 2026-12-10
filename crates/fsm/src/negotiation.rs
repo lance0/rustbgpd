@@ -498,12 +498,16 @@ fn role_mismatch_notification() -> NotificationMessage {
 }
 
 /// Whether a recognized capability carries a value of the wrong size: not a
-/// whole number of its per-family tuples, or for Four-Octet AS not exactly
-/// four octets. The wire decoder keeps such a value as `Capability::Unknown`
-/// under its own code, so the capability is silently lost while the peer
-/// believes it was sent: for Add-Path, the peer would then send path IDs that
-/// we read as prefixes, and for Four-Octet AS it would encode four-octet
-/// `AS_PATH` segments we parse as two-octet. A well-sized value naming only
+/// whole number of its per-family tuples, a structurally malformed ORF value
+/// (RFC 5291 §5), a non-zero value where the capability defines a zero-length
+/// one (Route Refresh, Enhanced Route Refresh, Extended Messages,
+/// Link-Local Next Hop), or for Four-Octet AS not exactly four octets. The
+/// wire decoder keeps such a value as `Capability::Unknown` under its own
+/// code, so the capability is silently lost while the peer believes it was
+/// sent: for Add-Path, the peer would then send path IDs that we read as
+/// prefixes; for Four-Octet AS it would encode four-octet `AS_PATH` segments
+/// we parse as two-octet; a malformed ORF would make an ORF ROUTE-REFRESH
+/// fall back to an unfiltered table. A well-sized value naming only
 /// unmodeled families is not malformed.
 fn malformed_per_family_capability(open: &OpenMessage) -> bool {
     open.capabilities.iter().any(|capability| {
@@ -518,6 +522,24 @@ fn malformed_per_family_capability(open: &OpenMessage) -> bool {
             capability_code::LONG_LIVED_GRACEFUL_RESTART => !len.is_multiple_of(7),
             capability_code::EXTENDED_NEXT_HOP => !len.is_multiple_of(6),
             capability_code::PATHS_LIMIT => !len.is_multiple_of(5),
+            // RFC 5291 §5: the value is per-family ORF-Type/role blocks;
+            // only a structural error (empty, short block header, or a
+            // count overrunning the value) leaves it undecoded. A
+            // well-formed value naming no modeled family re-encodes as
+            // Unknown too (RFC 5492 §4) and stays accepted.
+            capability_code::OUTBOUND_ROUTE_FILTERING => {
+                rustbgpd_wire::orf::decode_capability_value(data).is_none()
+            }
+            // RFC 2918 §2 (Route Refresh), RFC 7313 §2 (Enhanced Route
+            // Refresh), RFC 8654 §3 (Extended Messages) and
+            // draft-ietf-idr-linklocal-capability-06 §2 (Link-Local Next
+            // Hop, IANA capability code 77) all define a zero-length
+            // value: a non-zero one is silently not negotiated otherwise,
+            // which inverts the peer's belief about what it sent.
+            capability_code::ROUTE_REFRESH
+            | capability_code::ENHANCED_ROUTE_REFRESH
+            | capability_code::EXTENDED_MESSAGE
+            | capability_code::LINK_LOCAL_NEXT_HOP => len != 0,
             _ => false,
         }
     })
@@ -1887,7 +1909,7 @@ mod tests {
             OpenMessage::decode(&mut body, body_len).unwrap()
         };
         let cfg = test_config();
-        let cases: [(u8, &'static [u8]); 11] = [
+        let cases: [(u8, &'static [u8]); 16] = [
             (capability_code::ADD_PATH, &[]),
             (capability_code::ADD_PATH, &[0, 1, 1]),
             (capability_code::ADD_PATH, &[0, 1, 1, 3, 0, 2, 1]),
@@ -1902,6 +1924,20 @@ mod tests {
             ),
             (capability_code::EXTENDED_NEXT_HOP, &[0, 1, 0, 1, 0]),
             (capability_code::PATHS_LIMIT, &[0, 1, 1, 0]),
+            // RFC 5291 §5: an ORF value that ends inside one block's
+            // five-byte header (here a family with a count that needs
+            // more ORF-Type/role pairs than the value carries).
+            (
+                capability_code::OUTBOUND_ROUTE_FILTERING,
+                &[0, 1, 0, 1, 2, 64],
+            ),
+            // RFC 2918 §2 / RFC 7313 §2 / RFC 8654 §3 /
+            // draft-ietf-idr-linklocal-capability-06 §2: these carry a
+            // zero-length value; any bytes are malformed.
+            (capability_code::ROUTE_REFRESH, &[1]),
+            (capability_code::ENHANCED_ROUTE_REFRESH, &[0, 1]),
+            (capability_code::EXTENDED_MESSAGE, &[0]),
+            (capability_code::LINK_LOCAL_NEXT_HOP, &[77, 1, 2]),
         ];
         for (code, value) in cases {
             let err = validate_open(&decoded(code, value), &cfg).unwrap_err();
@@ -1913,7 +1949,10 @@ mod tests {
             );
         }
         // Well sized, but naming AFI 99 only: ignored, not malformed.
-        let ignored: [(u8, &'static [u8]); 5] = [
+        // The ORF control is RFC 5291-well-formed with an unmodeled
+        // family: its block decodes structurally, so the OPEN stays
+        // accepted even though no ORF family negotiates.
+        let ignored: [(u8, &'static [u8]); 6] = [
             (capability_code::ADD_PATH, &[0, 99, 1, 3]),
             (capability_code::MULTI_PROTOCOL, &[0, 99, 0, 1]),
             (
@@ -1922,6 +1961,10 @@ mod tests {
             ),
             (capability_code::EXTENDED_NEXT_HOP, &[0, 99, 0, 1, 0, 2]),
             (capability_code::PATHS_LIMIT, &[0, 99, 1, 0, 5]),
+            (
+                capability_code::OUTBOUND_ROUTE_FILTERING,
+                &[0, 0x99, 0, 1, 0],
+            ),
         ];
         for (code, value) in ignored {
             assert!(

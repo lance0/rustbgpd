@@ -3234,6 +3234,21 @@ impl PeerSession {
         if !self.writer_frame_room(max_len)? {
             return Ok(0);
         }
+        // A request whose basic receipt is still awaiting its write takes
+        // the receipt-bearing priority path the command request uses, so the
+        // completed write starts the observation window. An already-stamped
+        // family needs no new proof, and debt-free or enhanced requests and
+        // every marker stay bulk.
+        if subtype == RouteRefreshSubtype::Normal
+            && let Some(receipt) = self.route_refresh_receipt(afi, safi)
+            && !receipt.is_stamped()
+        {
+            if let Err(error) = self.enqueue_normal_refresh(afi, safi, Some(receipt)) {
+                warn!(peer = %self.peer_label, %error, "failed to send ROUTE-REFRESH request");
+                return Err(());
+            }
+            return Ok(1);
+        }
         let message =
             Message::RouteRefresh(RouteRefreshMessage::new_with_subtype(afi, safi, subtype));
         if let Err(error) = self.enqueue_bulk(&message) {
@@ -3241,10 +3256,6 @@ impl PeerSession {
             return Err(());
         }
         if subtype == RouteRefreshSubtype::Normal {
-            // A failback request now occupies a writer slot. Replay markers
-            // also use this sender but do not request inbound routes.
-            self.gr_retained_connection
-                .note_import_refresh_admitted(afi, safi);
             info!(peer = %self.peer_label, ?afi, ?safi, "sent ROUTE-REFRESH request (RIB-manager initiated)");
         }
         self.metrics

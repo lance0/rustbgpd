@@ -2876,7 +2876,7 @@ pub(crate) fn preflight_tcp_ao_rnext<T>(
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn apply_tcp_ao_rnext<T>(
     _socket: &T,
-    _preflight: TcpAoRnextPreflight,
+    _preflight: &TcpAoRnextPreflight,
     _selected_owner: crate::listener::TcpAoSelectedOwner,
     _connected_peer: std::net::IpAddr,
 ) -> Result<TcpAoRnextApplied, TcpAoAddOnlyApplyError> {

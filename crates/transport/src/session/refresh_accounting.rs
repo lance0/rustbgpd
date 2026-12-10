@@ -167,6 +167,10 @@ impl PeerSession {
                 timeout_held: false,
             },
         );
+        // A held boundary stops UPDATE decoding. Even when an install
+        // overtakes a queued BoRR, no replay row used the earlier policy.
+        self.gr_retained_connection
+            .begin_import_replay_window(afi, safi);
         self.arm_refresh_accounting_timer();
     }
 
@@ -176,6 +180,10 @@ impl PeerSession {
         let Some(window) = self.refresh_accounting.windows.remove(&(afi, safi)) else {
             return;
         };
+        // EoRR and the timeout both order the RIB's sweep before a later
+        // disconnect. Only a window opened under the changed chain counts.
+        self.gr_retained_connection
+            .end_import_replay_window(afi, safi);
         if safi == Safi::Unicast && self.validation_retention.is_some() {
             let unicast: Vec<Afi> = self
                 .negotiated_families()
