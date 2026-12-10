@@ -2008,8 +2008,18 @@ impl RetainedConnectionState {
         )
     }
 
-    /// Any live claim: a retention already bound to the change for commit, or
-    /// an Established install still owing its replay.
+    /// Any claim that still needs the enclosing operation's commit to settle
+    /// it — including a completed provisional roster (`provisional: Some([])`)
+    /// or a restore-only bound claim (`Bound { on_commit: false, on_restore: true }`)
+    /// so commit clears them and a later unrelated down-state rollback cannot
+    /// misread them as live provisional retention.
+    pub(crate) fn needs_import_claim_settlement(&self) -> bool {
+        let current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        !matches!(&current.claim, ImportClaim::None)
+    }
+
+    /// Test-support: any live claim that still owes a replay or commit purge.
+    #[cfg(test)]
     pub(crate) fn import_retention_claim(&self) -> bool {
         let current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         match &current.claim {
@@ -3125,7 +3135,7 @@ impl PeerHandle {
     #[doc(hidden)]
     #[must_use]
     pub fn capture_import_retention_claim(&self) -> bool {
-        self.gr_retained_connection.import_retention_claim()
+        self.gr_retained_connection.needs_import_claim_settlement()
     }
 
     /// The outer commit point's decision for one peer. A live awaiting claim

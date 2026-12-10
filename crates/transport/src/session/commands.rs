@@ -2066,13 +2066,14 @@ impl PeerSession {
                     // A restore that moves this connection's chain leaves
                     // the rows the provisional chain accepted in the RIB
                     // until the restoring refresh replays them, so it owes
-                    // that replay itself. An equal reinstall changes nothing
-                    // the connection runs: its live claim already describes
-                    // the obligation, and a newer committed one must not be
-                    // replaced or discarded by a no-effect restore.
+                    // that replay itself. An equal reinstall drops any
+                    // provisional roster (matching the parent) while leaving
+                    // an already-committed obligation untouched.
                     ImportPolicyInstall::Restore if established => {
                         if changes_chain {
                             self.record_import_restore_debt();
+                        } else {
+                            self.gr_retained_connection.restore_import_replay_debt();
                         }
                     }
                     ImportPolicyInstall::Restore => {

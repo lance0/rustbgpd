@@ -67,12 +67,11 @@ async fn a_restore_reuses_the_basic_refresh_bound() {
         let (mut session, _peer) = provisional_row_session(&mut rib).await;
         restore_policy(&mut session, Some(deny_chain())).await;
 
-        if let Some(receipt) = session
+        let receipt = session
             .gr_retained_connection
             .basic_refresh_receipt(Afi::Ipv4, Safi::Unicast)
-        {
-            receipt.stamp_for_test();
-        }
+            .expect("restored chain must yield a basic refresh receipt");
+        receipt.stamp_for_test();
         if activity {
             session
                 .gr_retained_connection
@@ -203,4 +202,83 @@ async fn a_down_change_rolled_back_still_preserves_prior_retention() {
     assert!(!session.gr_retained_connection.import_retention_claim());
     assert_eq!(rib.retained_stale(peer).await, 1);
     assert_eq!(rib.loc_rib_count().await, 1);
+}
+
+/// If Enhanced Route Refresh completes before the manager captures the peer's
+/// claim, `needs_import_claim_settlement` (read via
+/// `PeerHandle::capture_import_retention_claim`) must still report the pending
+/// provisional claim so commit clears it; otherwise a later disconnect leaves
+/// `Bound { on_commit: false, on_restore: true }` and an unrelated down-state
+/// edit + rollback purges valid retained rows.
+#[tokio::test(start_paused = true)]
+async fn err_completion_before_capture_settles_at_commit_and_survives_later_down_rollback() {
+    let mut rib = GatedRib::spawn();
+    let (mut session, _peer) = provisional_row_session(&mut rib).await;
+    let peer = session.rib_peer();
+
+    // Enhanced Route Refresh finishes before the manager captures the claim.
+    session
+        .gr_retained_connection
+        .begin_import_replay_window(Afi::Ipv4, Safi::Unicast);
+    session
+        .gr_retained_connection
+        .end_import_replay_window(Afi::Ipv4, Safi::Unicast);
+
+    // Simulate `record_import_retention` -> `commit_import_claim`: the
+    // capture predicate (`needs_import_claim_settlement`) must include a
+    // completed provisional roster so commit clears it before the next drop.
+    if session
+        .gr_retained_connection
+        .needs_import_claim_settlement()
+    {
+        let _ = session.gr_retained_connection.commit_import_claim();
+    }
+
+    // Later disconnect into ordinary GR retention, followed by an unrelated
+    // edit and rollback entirely while disconnected.
+    tcp_fails(&mut session).await;
+    rib.release().await;
+    assert_eq!(rib.retained_stale(peer).await, 1);
+
+    install_change(&mut session, Some(deny_chain())).await;
+    restore_policy(&mut session, Some(accept_chain())).await;
+    rib.release().await;
+
+    assert_eq!(
+        rib.ends,
+        vec![("PeerGracefulRestart", 1)],
+        "an unrelated down-state rollback after a committed ERR must preserve valid retention"
+    );
+    assert_eq!(rib.retained_stale(peer).await, 1);
+    assert_eq!(rib.loc_rib_count().await, 1);
+}
+
+/// An equal Restore on an Established session drops any provisional roster
+/// while preserving an already-committed obligation.
+#[tokio::test]
+async fn an_equal_restore_while_established_drops_provisional_and_keeps_committed() {
+    let (mut session, _server) = established_with_refresh().await;
+    install_change(&mut session, Some(deny_chain())).await;
+    assert!(owed_unicast(
+        session.gr_retained_connection.import_refresh_owed()
+    ));
+
+    // Equal Restore over a provisional roster drops it, matching parent behavior.
+    restore_policy(&mut session, Some(deny_chain())).await;
+    assert!(
+        !session.gr_retained_connection.import_retention_claim(),
+        "an equal Restore on an Established session drops its provisional roster"
+    );
+
+    // Equal Restore over a committed obligation (no provisional roster) leaves it intact.
+    install_change(&mut session, Some(accept_chain())).await;
+    let _ = session.gr_retained_connection.commit_import_claim();
+    assert!(owed_unicast(
+        session.gr_retained_connection.import_refresh_owed()
+    ));
+    restore_policy(&mut session, Some(accept_chain())).await;
+    assert!(
+        owed_unicast(session.gr_retained_connection.import_refresh_owed()),
+        "an equal Restore never discards an already-committed replay obligation"
+    );
 }

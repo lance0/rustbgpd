@@ -392,6 +392,140 @@ async fn a_drop_after_provisional_install_is_purged_on_rollback() {
     fixture.rib_task.abort();
 }
 
+async fn complete_ipv4_err_window(source: &mut TcpStream, rib_tx: &mpsc::Sender<RibUpdate>) {
+    use rustbgpd_wire::{Afi, RouteRefreshMessage, RouteRefreshSubtype, Safi};
+
+    send_bgp_message(
+        source,
+        &Message::RouteRefresh(RouteRefreshMessage::new_with_subtype(
+            Afi::Ipv4,
+            Safi::Unicast,
+            RouteRefreshSubtype::BoRR,
+        )),
+    )
+    .await;
+    send_bgp_message(source, &peer_update([198, 51, 100, 0], None)).await;
+    send_bgp_message(
+        source,
+        &Message::RouteRefresh(RouteRefreshMessage::new_with_subtype(
+            Afi::Ipv4,
+            Safi::Unicast,
+            RouteRefreshSubtype::EoRR,
+        )),
+    )
+    .await;
+    // Send a second prefix strictly after EoRR on the same FIFO TCP stream so
+    // `loc_rib_count == 2` proves the RIB already processed EoRR and closed
+    // the enhanced replay window before `record_import_retention` runs.
+    send_bgp_message(source, &peer_update([198, 51, 101, 0], None)).await;
+    await_loc_rib_count(rib_tx, 2).await;
+}
+
+/// Enhanced Route Refresh finishes before `record_import_retention` captures
+/// the peer. The manager must still capture and settle the completed
+/// provisional claim at commit; otherwise a later disconnect leaves
+/// `on_restore: true`, and an unrelated down-state edit + rollback purges
+/// valid retained routes.
+#[tokio::test]
+async fn err_completing_before_capture_does_not_purge_on_later_down_rollback() {
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+    let mut open = graceful_open(SOURCE_ASN);
+    open.capabilities.push(Capability::RouteRefresh);
+    open.capabilities.push(Capability::EnhancedRouteRefresh);
+    mgr.add_peer(make_config(SOURCE, SOURCE_ASN), false)
+        .await
+        .unwrap();
+    let (mut source, _session_id) = establish_source_with(&mut mgr, open).await;
+    let source_peer = mgr.rib_peer_of(&key(SOURCE));
+    let mut fixture = RetainedRows {
+        mgr,
+        rib_tx,
+        rib_task,
+        source_peer,
+    };
+
+    // Announce one row and send initial IPv4 End-of-RIB so RFC 7313 admits BoRR.
+    send_bgp_message(&mut source, &peer_update([198, 51, 100, 0], None)).await;
+    send_bgp_message(
+        &mut source,
+        &Message::Update(UpdateMessage {
+            withdrawn_routes: bytes::Bytes::new(),
+            path_attributes: bytes::Bytes::new(),
+            nlri: bytes::Bytes::new(),
+        }),
+    )
+    .await;
+    await_loc_rib_count(&fixture.rib_tx, 1).await;
+
+    fixture.mgr.begin_import_retention_scope();
+    install_permit_while_established(&fixture).await;
+    fixture
+        .mgr
+        .peers
+        .get_mut(&key(SOURCE))
+        .unwrap()
+        .import_policy = Some(permit_chain());
+    complete_ipv4_err_window(&mut source, &fixture.rib_tx).await;
+
+    fixture.mgr.record_import_retention(true, &key(SOURCE));
+    commit_scope(&mut fixture.mgr).await;
+
+    // Later disconnect into GR retention, then an unrelated edit and rollback
+    // while disconnected. Both retained routes were proved under the committed
+    // chain and must survive.
+    let id = fixture.mgr.peers[&key(SOURCE)].session_id();
+    drop(source);
+    await_back_to_idle(&mut fixture.mgr, id).await;
+    assert!(
+        fixture.mgr.peers[&key(SOURCE)]
+            .handle()
+            .session_end_retention()
+            .theirs,
+        "the source reports the retention its disconnect created"
+    );
+    await_retention(&fixture.rib_tx, fixture.source_peer, 2).await;
+    await_loc_rib_count(&fixture.rib_tx, 2).await;
+
+    let _ = install_import_recording_peer_at(&mut fixture.mgr, &key(REFUSING), false, 1, None);
+    let failure = fixture
+        .mgr
+        .apply_resolved_policy_snapshot_classified(
+            vec![
+                ResolvedPeerPolicy {
+                    address: SOURCE,
+                    interface: None,
+                    import_policy: Some(deny_policy_chain()),
+                    export_policy: None,
+                },
+                ResolvedPeerPolicy {
+                    address: REFUSING,
+                    interface: None,
+                    import_policy: Some(deny_policy_chain()),
+                    export_policy: None,
+                },
+            ],
+            false,
+        )
+        .await
+        .expect_err("the second member refuses the unrelated edit");
+    assert_eq!(
+        failure.kind,
+        PolicySnapshotFailureKind::FullyCompensated,
+        "unrelated edit rolled back: {}",
+        failure.message
+    );
+
+    assert_eq!(
+        peer_retention(&fixture.rib_tx, fixture.source_peer)
+            .await
+            .stale_routes,
+        2,
+        "unrelated down-state rollback must preserve routes proved by the earlier committed ERR"
+    );
+    assert_eq!(loc_rib_count(&fixture.rib_tx).await, 2);
+    fixture.rib_task.abort();
+}
+
 /// A second cohort member, driven by the recording session stub, so the
 /// cohort partitions on two agreeing export-policy moves without a second
 /// real TCP fixture.
