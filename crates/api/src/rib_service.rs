@@ -252,10 +252,10 @@ impl FibRouteSnapshot {
             .offset
             .saturating_add(page.page_size)
             .min(matching.len());
-        let next_page_token = match (end < matching.len(), filters.peer_scope.as_deref()) {
-            (false, _) => String::new(),
-            (true, None) => end.to_string(),
-            (true, Some(scope)) => format!("{end}:{scope}"),
+        let next_page_token = if end < matching.len() {
+            encode_fib_page_token(end, filters)
+        } else {
+            String::new()
         };
         Ok(proto::ListFibRoutesResponse {
             routes: matching[page.offset..end]
@@ -1361,12 +1361,66 @@ struct FibRoutePageParams {
     page_size: usize,
 }
 
-/// A FIB page token is the decimal offset, followed by `:` and the scope
-/// binding when the request selects a scoped peer; a token is refused for a
-/// request with a different scope.
+/// The fixed-size token binding of the whole filter set, via the same
+/// digest identity the family pages use: the seven filter values
+/// serialized NUL-separated (values cannot contain NUL, so
+/// `("a", "")` never collides with `("", "a")`), hashed by
+/// `family_query_identity`. Two requests agree only when every field
+/// agrees; the peer scope binds like every other field.
+fn fib_filter_binding(filters: &FibRouteFilters) -> String {
+    // Length-prefixed because proto strings may contain NUL and any
+    // separator bytes could appear inside a value: each value
+    // contributes its u32 big-endian byte length then its bytes, so no
+    // two distinct filter sets share a serialization.
+    let mut serialized = Vec::new();
+    for value in [
+        filters.table_name.as_deref().unwrap_or_default(),
+        &filters
+            .state
+            .map(|state| (state as i32).to_string())
+            .unwrap_or_default(),
+        filters.reason.as_deref().unwrap_or_default(),
+        &filters
+            .prefix
+            .as_ref()
+            .map(|(addr, len)| format!("{addr}/{len}"))
+            .unwrap_or_default(),
+        filters.peer_address.as_deref().unwrap_or_default(),
+        filters.peer_interface.as_deref().unwrap_or_default(),
+        filters.peer_scope.as_deref().unwrap_or_default(),
+    ] {
+        serialized.extend_from_slice(
+            &u32::try_from(value.len())
+                .expect("filter value fits u32")
+                .to_be_bytes(),
+        );
+        serialized.extend_from_slice(value.as_bytes());
+    }
+    // Hex keeps the binary serialization valid UTF-8 for the digest
+    // helper without changing its structure.
+    let mut serialized_hex = String::with_capacity(serialized.len() * 2);
+    for byte in serialized {
+        serialized_hex.push(char::from_digit(u32::from(byte >> 4), 16).expect("hex digit"));
+        serialized_hex.push(char::from_digit(u32::from(byte & 0x0f), 16).expect("hex digit"));
+    }
+    family_query_identity("fib", &serialized_hex)
+}
+
+/// Encode the continuation at `end` for `filters`, bound to exactly those
+/// filters and carrying the process-local integrity tag the other paged
+/// RPCs use.
+fn encode_fib_page_token(end: usize, filters: &FibRouteFilters) -> String {
+    sign_page_token(&format!("{end}:{}", fib_filter_binding(filters)))
+}
+
+/// A FIB page token is the signed `offset:binding` pair; the binding hexes
+/// every request filter, and a token is refused for a request whose
+/// filters differ in any field, so paging never resumes a different query
+/// at a stale offset. The FIB snapshot has no generation to fence, so a
+/// snapshot change between pages is not detected here.
 fn parse_fib_page_params(
     req: &proto::ListFibRoutesRequest,
-    peer_scope: Option<&str>,
+    filters: &FibRouteFilters,
 ) -> Result<Option<FibRoutePageParams>, &'static str> {
     if req.page_size == 0 {
         if req.page_token.is_empty() {
@@ -1378,12 +1432,10 @@ fn parse_fib_page_params(
     let offset: usize = if req.page_token.is_empty() {
         0
     } else {
-        let (offset, scope) = match req.page_token.split_once(':') {
-            Some((offset, scope)) => (offset, Some(scope)),
-            None => (req.page_token.as_str(), None),
-        };
-        if scope != peer_scope {
-            return Err("page_token belongs to a different peer scope");
+        let verified = verified_page_token_payload(&req.page_token).ok_or("invalid page_token")?;
+        let (offset, binding) = verified.split_once(':').ok_or("invalid page_token")?;
+        if binding != fib_filter_binding(filters) {
+            return Err("page_token belongs to a different filter set");
         }
         offset.parse().map_err(|_| "invalid page_token")?
     };
@@ -3445,8 +3497,7 @@ impl proto::rib_service_server::RibService for RibService {
     ) -> Result<Response<proto::ListFibRoutesResponse>, Status> {
         let req = request.into_inner();
         let filters = FibRouteFilters::from_request(&req, self.roster())?;
-        let page = parse_fib_page_params(&req, filters.peer_scope.as_deref())
-            .map_err(Status::invalid_argument)?;
+        let page = parse_fib_page_params(&req, &filters).map_err(Status::invalid_argument)?;
         Ok(Response::new(
             self.fib_route_snapshot.list(filters, page).await?,
         ))
@@ -8876,6 +8927,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one walk over every filter mask covers index shape, original-order rows and the signed page tokens"
+    )]
     fn fib_indexes_preserve_all_filter_combinations_and_original_order() {
         let rows: Vec<_> = (0..96)
             .rev()
@@ -8967,12 +9022,13 @@ mod tests {
                             "paged mask={mask} offset={offset}"
                         );
                         assert_eq!(result.total_count, expected.len() as u64);
-                        let token = if end < expected.len() {
-                            end.to_string()
+                        let token = result.next_page_token;
+                        if end < expected.len() {
+                            let (offset, _) = token.split_once(':').expect("signed token");
+                            assert_eq!(offset, end.to_string());
                         } else {
-                            String::new()
-                        };
-                        assert_eq!(result.next_page_token, token);
+                            assert_eq!(token, "");
+                        }
                     }
                 }
             }
@@ -10030,6 +10086,7 @@ mod tests {
             .into_inner();
         assert_eq!(first.total_count, 2);
         let token = first.next_page_token;
+        // The offset leads the signed filter binding.
         assert!(token.starts_with("1:"), "{token}");
         let second = list("fe80::1%eth0", token.clone())
             .await
@@ -10046,11 +10103,133 @@ mod tests {
         }
 
         let numbered = list("", String::new()).await.unwrap().into_inner();
-        assert_eq!(numbered.next_page_token, "1");
+        // The unscoped token is offset plus the empty-filter binding;
+        // the scope mismatch is caught by the field binding either way.
         let error = list("fe80::1%eth0", numbered.next_page_token)
             .await
             .unwrap_err();
         assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    }
+
+    /// The token binding length-prefixes every filter value: a value may
+    /// contain NUL (proto strings allow it), so a separator-only scheme
+    /// would collide filter sets that merely split the same bytes
+    /// differently. Red on a NUL-separator scheme with these pairs.
+    #[test]
+    fn fib_filter_binding_distinguishes_nul_containing_values() {
+        let empty_filters = || FibRouteFilters {
+            table_name: None,
+            state: None,
+            reason: None,
+            prefix: None,
+            peer_address: None,
+            peer_interface: None,
+            peer_scope: None,
+        };
+        let mut shifted = empty_filters();
+        shifted.table_name = Some("a\0".to_string());
+        let mut other = empty_filters();
+        other.table_name = Some("a".to_string());
+        other.reason = Some("\0".to_string());
+        assert_eq!(fib_filter_binding(&shifted), fib_filter_binding(&shifted));
+        assert_ne!(
+            fib_filter_binding(&shifted),
+            fib_filter_binding(&other),
+            "a\\0 in one field must not bind like a plus \\0 in the next"
+        );
+        std::mem::swap(&mut shifted.table_name, &mut other.reason);
+        assert_ne!(fib_filter_binding(&shifted), fib_filter_binding(&other));
+    }
+
+    /// A FIB page token binds every request filter, not just the peer
+    /// scope: resuming with a changed `state` or `table` filter is
+    /// `INVALID_ARGUMENT` instead of returning rows at the first query's
+    /// offset. Red on main: only the scope was bound, so both resumes
+    /// returned Ok with wrong-offset rows.
+    #[tokio::test]
+    async fn fib_page_tokens_bind_every_filter() {
+        let (tx, _rx) = mpsc::channel(16);
+        // Both changed-filter queries match enough rows that a stale
+        // offset is in range: with the old scope-only binding they
+        // would return rows at the wrong offset instead of failing.
+        let installed = |table_name: &str, prefix: &str, state: i32| proto::FibRouteStatus {
+            table_name: table_name.to_string(),
+            prefix: prefix.to_string(),
+            prefix_length: 26,
+            state,
+            ..Default::default()
+        };
+        let edge_installed = ["203.0.113.0", "203.0.113.64", "198.51.100.0"]
+            .into_iter()
+            .map(|prefix| installed("edge", prefix, proto::FibRouteState::Installed as i32))
+            .collect::<Vec<_>>();
+        let mut rows = edge_installed;
+        for _ in 0..3 {
+            rows.push(installed(
+                "core",
+                "192.0.2.0",
+                proto::FibRouteState::Installed as i32,
+            ));
+            rows.push(installed(
+                "edge",
+                "198.18.0.0",
+                proto::FibRouteState::Rejected as i32,
+            ));
+        }
+        let svc =
+            RibService::with_status_snapshots(tx, Arc::new(Vec::new), fib_snapshot_provider(rows));
+        let first = svc
+            .list_fib_routes(Request::new(proto::ListFibRoutesRequest {
+                table_name: "edge".to_string(),
+                state: proto::FibRouteState::Installed as i32,
+                page_size: 2,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(first.routes.len(), 2);
+        let token = first.next_page_token;
+        // A continuation exists while matching rows remain past the page.
+        assert_eq!(first.routes.len(), 2, "{token}");
+        assert!(token.split_once(':').is_some(), "{token}");
+
+        for changed in [
+            proto::ListFibRoutesRequest {
+                table_name: "core".to_string(),
+                state: proto::FibRouteState::Installed as i32,
+                page_size: 2,
+                page_token: token.clone(),
+                ..Default::default()
+            },
+            proto::ListFibRoutesRequest {
+                table_name: "edge".to_string(),
+                state: proto::FibRouteState::Rejected as i32,
+                page_size: 2,
+                page_token: token.clone(),
+                ..Default::default()
+            },
+        ] {
+            let error = svc
+                .list_fib_routes(Request::new(changed))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+        }
+
+        // The original query still resumes cleanly.
+        let resumed = svc
+            .list_fib_routes(Request::new(proto::ListFibRoutesRequest {
+                table_name: "edge".to_string(),
+                state: proto::FibRouteState::Installed as i32,
+                page_size: 2,
+                page_token: token,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resumed.routes.len(), 1);
     }
 
     #[tokio::test]
@@ -10303,7 +10482,12 @@ mod tests {
             .into_inner();
 
         assert_eq!(first.total_count, 2);
-        assert_eq!(first.next_page_token, "1");
+        // The token is the offset plus its signed filter binding.
+        assert!(
+            first.next_page_token.starts_with("1:"),
+            "{}",
+            first.next_page_token
+        );
         assert_eq!(first.routes.len(), 1);
         assert_eq!(first.routes[0].peer_address, "198.51.100.1");
 
@@ -10434,7 +10618,8 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
-        assert!(err.message().contains("out of range"));
+        // A bare offset is not a signed token anymore.
+        assert!(err.message().contains("invalid page_token"));
     }
 
     #[tokio::test]
