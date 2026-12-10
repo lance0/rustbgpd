@@ -342,19 +342,28 @@ that rebuild sessions still require fresh scope resolution during planning.
 
 ### Import replay and graceful restart
 
-After an import edit, the peer must replay its routes under the new chain.
-If the connection drops first, rustbgpd withdraws its GR/LLGR-retained input
-when the edit commits. If the edit already committed, rustbgpd withdraws on
-disconnect instead. This includes a committed edit whose refresh was deferred
-after a state query timed out. Rollback cancels the withdrawal for that edit,
-not a replay still due for an earlier committed edit.
+After an import policy change, the peer must replay its routes under the new
+chain. This includes catalog and named-set edits that change the peer's
+effective import policy. If the connection drops before replay finishes,
+rustbgpd withdraws routes from **every family on that peer**, even if only one
+family still owes a replay. It withdraws on disconnect if the change already
+committed, or at commit if the connection dropped first. The same rule applies
+when a state query timed out and the refresh was deferred. Rollback cancels
+the withdrawal for that edit, not a replay still due for an earlier commit.
 
 With Enhanced Route Refresh, each affected family needs a refresh window
 opened under the new chain. The window closes at End-of-RIB-Refresh or when
-the five-minute timeout sweeps routes the peer did not resend. Without a
-Beginning-of-RIB-Refresh there is no such sweep. Basic Route Refresh has no
-completion marker, so that connection cannot retain its input on its next
-drop. A new connection starts with no replay obligation from the old one.
+the five-minute timeout sweeps routes the peer did not resend.
+
+Basic Route Refresh has no end marker. For each affected family, rustbgpd
+waits five minutes from the time it writes the refresh request to the peer.
+A drop inside that window withdraws the peer's routes. Afterward, ordinary
+GR/LLGR retention resumes unless the peer sent **no UPDATE for a family**
+within its window and that family still has routes. In that case rustbgpd
+logs the silent family and withdraws on disconnect. A later change to the
+import policy needs a new refresh and starts a new window. The basic window
+assumes replay finished; an Enhanced Route Refresh timeout instead removes
+routes the peer did not resend. Neither obligation carries to a new connection.
 
 ### Interface-only neighbors
 

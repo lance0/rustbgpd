@@ -90,6 +90,10 @@ impl tracing::Subscriber for SessionLogCapture {
 
 fn session_log_metadata(metadata: &tracing::Metadata<'_>) -> bool {
     metadata.target() == "authoritative_batch_phase"
+        || (*metadata.level() == tracing::Level::INFO
+            && ["peer", "afi", "safi", "reason"]
+                .iter()
+                .all(|field| metadata.fields().field(field).is_some()))
         || notification_log_metadata(metadata)
         || connect_failure_log_metadata(metadata)
         || writer_failure_log_metadata(metadata)

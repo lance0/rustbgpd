@@ -222,10 +222,6 @@ impl PeerSession {
 
     /// A changed install on an Established session owes a replay on this
     /// connection for every family the peer can actually be asked about.
-    /// The claim cell retires a family only when an RFC 7313 window opened
-    /// after this install closes: being asked for the replay is not evidence
-    /// of it, and until the window resolves a drop must not retain rows the
-    /// installed chain may deny.
     fn record_import_refresh_debt(&self) {
         self.gr_retained_connection.arm_import_replay_debt(
             self.negotiated_families()
@@ -356,12 +352,20 @@ impl PeerSession {
     ///
     /// A family [`requests_route_refresh`] excludes is never requested: an
     /// inbound soft reset has nothing to replay and succeeds without a
-    /// message. Admission alone retires no import-change debt: the request
-    /// reaching the writer says nothing about the replay, which only the
-    /// close of a window opened afterwards resolves.
+    /// message. Admission alone settles no import replay obligation.
     pub(super) fn send_route_refresh(&mut self, afi: Afi, safi: Safi) -> Result<(), String> {
         if requests_route_refresh((afi, safi)) {
             let family = (afi as u16, safi as u8);
+            // The completed write starts the basic peer's observation window;
+            // enhanced peers use their ordered refresh boundaries instead.
+            let receipt = self
+                .negotiated
+                .as_ref()
+                .filter(|negotiated| {
+                    negotiated.peer_route_refresh && !negotiated.peer_enhanced_route_refresh
+                })
+                .and_then(|_| self.gr_retained_connection.basic_refresh_receipt(afi, safi));
+            let observe_updates = receipt.is_some();
             let writer_open = self
                 .writer_priority_tx
                 .as_ref()
@@ -369,7 +373,7 @@ impl PeerSession {
             let pending = self.writer_refresh_pending.clone().filter(|_| writer_open);
             if pending
                 .as_ref()
-                .is_some_and(|pending| !pending.claim(family))
+                .is_some_and(|pending| !pending.claim(family, receipt))
             {
                 debug!(peer = %self.peer_label, ?afi, ?safi, "ROUTE-REFRESH already queued");
             } else {
@@ -384,6 +388,7 @@ impl PeerSession {
                 self.metrics
                     .record_message_sent(&self.peer_label, "route_refresh");
             }
+            self.observing_basic_refresh |= observe_updates;
         } else {
             debug!(peer = %self.peer_label, ?afi, ?safi, "ROUTE-REFRESH not sent: received VPN FlowSpec is discarded");
         }

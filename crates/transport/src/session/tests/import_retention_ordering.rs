@@ -14,6 +14,8 @@ use super::*;
 use rustbgpd_policy::{Policy, PolicyAction, PolicyChain};
 use rustbgpd_rib::ingest_budget::FleetIngest;
 
+mod basic_refresh;
+
 fn deny_chain() -> PolicyChain {
     PolicyChain::new(vec![Policy {
         entries: Vec::new(),
@@ -333,7 +335,7 @@ fn replay_completion_and_commit_order_control_retention() {
     // disarms the claim instead.
     cell.arm_import_replay_debt(vec![unicast]);
     assert!(
-        cell.finish_connection(Some(retained())),
+        cell.finish_connection(Some(retained()), "test", |_, _| true),
         "an uncommitted install keeps its retention"
     );
     assert!(cell.get().is_some());
@@ -360,7 +362,7 @@ fn replay_completion_and_commit_order_control_retention() {
     cell.arm_import_replay_debt(vec![unicast]);
     let _ = cell.commit_import_claim();
     assert!(
-        !cell.finish_connection(Some(retained())),
+        !cell.finish_connection(Some(retained()), "test", |_, _| true),
         "committed unfinished debt withholds retention"
     );
     assert!(
@@ -394,17 +396,17 @@ fn restore_and_handoff_preserve_only_the_obligation_they_own() {
         "the provisional proof does not settle the committed debt"
     );
     assert!(
-        !cell.finish_connection(Some(retained())),
+        !cell.finish_connection(Some(retained()), "test", |_, _| true),
         "a provisional edit over committed unfinished debt withdraws at a drop"
     );
     assert!(cell.get().is_none());
 
     // With no claim the end keeps its retention; a non-retaining end keeps
     // nothing.
-    assert!(cell.finish_connection(Some(retained())));
+    assert!(cell.finish_connection(Some(retained()), "test", |_, _| true));
     assert!(cell.get().is_some());
     assert!(
-        !cell.finish_connection(None),
+        !cell.finish_connection(None, "test", |_, _| true),
         "a non-retaining end keeps nothing"
     );
 
@@ -824,11 +826,9 @@ async fn the_existing_refresh_timeout_resolves_a_post_install_window() {
     );
 }
 
-/// RFC 2918 has no completion marker. Without Enhanced Route Refresh no
-/// window can open, so the debt lasts for the connection instead of being
-/// silently forgiven.
+/// An unsolicited `EoRR` is not completion evidence for basic Route Refresh.
 #[tokio::test]
-async fn a_basic_refresh_peer_owes_the_debt_for_the_connection() {
+async fn a_basic_refresh_peer_cannot_resolve_debt_with_a_stray_eorr() {
     let (mut session, _server, _rib_rx) = established_for_replay_debt(false).await;
     install_change(&mut session, Some(deny_chain())).await;
     session
@@ -840,7 +840,7 @@ async fn a_basic_refresh_peer_owes_the_debt_for_the_connection() {
     assert_eq!(session.refresh_accounting_window_count(), 0);
     assert!(
         replay_owed(&session),
-        "basic Route Refresh cannot prove the replay it asks for"
+        "a stray EoRR does not complete a basic replay"
     );
 }
 
@@ -924,8 +924,8 @@ async fn a_committed_edit_with_an_admitted_refresh_withdraws_on_a_drop() {
     assert_eq!(rib.loc_rib_count().await, 0);
 }
 
-/// Control: the replay completes under the installed chain, so the drop
-/// retains what the peer re-sent.
+/// Once replay under the committed policy completes, a drop can retain the
+/// row the peer re-sent.
 #[tokio::test(start_paused = true)]
 async fn a_completed_post_install_window_still_retains_on_a_drop() {
     let mut rib = GatedRib::spawn();
@@ -935,11 +935,11 @@ async fn a_completed_post_install_window_still_retains_on_a_drop() {
     session
         .send_route_refresh(Afi::Ipv4, Safi::Unicast)
         .unwrap();
+    session.gr_retained_connection.commit_import_claim();
     receive_marker(&mut session, RouteRefreshSubtype::BoRR).await;
     receive(&mut session, first());
     session.process_read_buffer().await;
     receive_marker(&mut session, RouteRefreshSubtype::EoRR).await;
-    assert!(!replay_owed(&session));
 
     let peer = session.rib_peer();
     tcp_fails(&mut session).await;
@@ -1025,4 +1025,78 @@ async fn a_restore_keeps_an_older_committed_installs_debt() {
     assert!(owed_unicast(
         session.gr_retained_connection.import_refresh_owed()
     ));
+}
+
+/// A provisional rollback over an earlier committed edit's unfinished replay
+/// must confirm through the same FIFO end that withdraws the connection. The
+/// debt withholds GR, so the drop's end is delivered owner-checked as a
+/// `LateSessionEnd`; the epoch bookkeeping must release the captured read
+/// behind it, or the manager reports failed compensation for a teardown that
+/// already happened.
+#[tokio::test(start_paused = true)]
+async fn a_withheld_replay_drop_releases_the_captured_rollback_read() {
+    let mut rib = GatedRib::spawn();
+    let (mut session, _server) = session_with_one_retained_route(&mut rib).await;
+    let peer = session.rib_peer();
+    let id = session.session_identity.id;
+
+    // The provisional transaction observes this registered connection.
+    let proof = session
+        .established
+        .rollback()
+        .capture(peer, id)
+        .expect("the connection is registered");
+
+    // Edit 1 is acknowledged and committed; its replay is still owed.
+    install_change(&mut session, Some(deny_chain())).await;
+    assert!(
+        !session.gr_retained_connection.commit_import_claim(),
+        "no retention exists yet to end"
+    );
+    assert!(
+        session
+            .gr_retained_connection
+            .import_retention_claim_committed(),
+        "the commit point keeps the owed replay"
+    );
+
+    // Edit 2 is provisional when the connection drops.
+    install_change(&mut session, Some(accept_chain())).await;
+    tcp_fails(&mut session).await;
+    assert_eq!(session.fsm.state(), SessionState::Idle);
+
+    // The rollback reinstates the committed chain, then asks its capture to
+    // prove the connection ended.
+    let (reply, reply_rx) = oneshot::channel();
+    let flow = session
+        .handle_command(PeerCommand::UpdateImportPolicy {
+            policy: Some(Box::new(deny_chain())),
+            install: crate::ImportPolicyInstall::Restore,
+            reply,
+        })
+        .await;
+    assert!(flow.is_continue());
+    assert!(matches!(reply_rx.await, Ok(Ok(()))));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let deliver = async {
+        let read = crate::import_rollback::OrderedRead::requested(&mut session.rollback_read).await;
+        session.enqueue_rollback_read(read);
+        rib.release().await;
+    };
+    let (confirmed, ()) = tokio::join!(proof.confirm(deadline), deliver);
+    assert!(
+        confirmed,
+        "the rollback's teardown must confirm once its ordered end is admitted"
+    );
+    assert_eq!(
+        rib.ends,
+        vec![("PeerDown", 1)],
+        "the committed debt withheld GR and withdrew the connection"
+    );
+    assert_eq!(
+        rib.late_ends, 1,
+        "the withheld end keeps its ownership check"
+    );
+    assert_eq!(rib.loc_rib_count().await, 0, "the withdrawn row is gone");
 }

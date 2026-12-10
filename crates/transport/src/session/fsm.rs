@@ -1755,7 +1755,12 @@ impl PeerSession {
                     // install that has not committed keeps the retention and
                     // binds it for the enclosing commit. Deciding and writing
                     // together keeps a racing commit from claiming this end.
-                    let retain = self.gr_retained_connection.finish_connection(retained);
+                    let retain = self.gr_retained_connection.finish_connection(
+                        retained,
+                        &self.peer_label,
+                        |afi, safi| self.has_routes_in_family(afi, safi),
+                    );
+                    self.observing_basic_refresh = false;
                     let gr_update = gr_update.filter(|_| retain);
                     self.established
                         .publish_end_retention(crate::handle::SessionEndRetention {

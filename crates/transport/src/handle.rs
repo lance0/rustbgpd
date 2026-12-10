@@ -3,7 +3,7 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -16,6 +16,7 @@ use rustbgpd_wire::{Afi, BgpRole, Prefix, Safi};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinHandle};
+use tokio::time::Instant;
 
 use tracing::Instrument;
 
@@ -1520,13 +1521,21 @@ pub struct RetainedConnectionState(Arc<Mutex<RetainedConnectionValue>>);
 
 /// One family's progress through the replay a changed import chain owes on
 /// this connection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 struct FamilyReplay {
     family: (Afi, Safi),
-    /// An RFC 7313 window opened for this family after its current chain was
-    /// installed. A window already open when the install lands replayed
-    /// under the previous chain and proves nothing.
-    window_open: bool,
+    progress: ReplayProgress,
+}
+
+#[derive(Debug)]
+enum ReplayProgress {
+    Awaiting,
+    EnhancedWindow,
+    Basic {
+        // The writer stamps only this install's request after a successful write.
+        sent: Arc<OnceLock<Instant>>,
+        saw_update: bool,
+    },
 }
 
 /// What an acknowledged forward import change still owes a replay on this
@@ -1569,8 +1578,7 @@ enum ImportClaim {
     /// obligation still owed keeps nothing: the manager has moved on, so the
     /// peer has not replayed the rows the chain selects. A provisional
     /// install that has not committed instead keeps the retention and binds
-    /// it for the enclosing operation's commit. A peer without RFC 7313 has
-    /// no completion marker at all, so its debt lasts the connection.
+    /// it for the enclosing operation's commit.
     Replay(ReplayClaim),
     /// The current retention must end when the enclosing operation commits.
     Bound,
@@ -1624,6 +1632,8 @@ impl RetainedConnectionState {
     pub(crate) fn finish_connection(
         &self,
         retained: Option<crate::session::RetainedConnection>,
+        peer_label: &str,
+        mut has_routes: impl FnMut(Afi, Safi) -> bool,
     ) -> bool {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         current.session_written = true;
@@ -1632,18 +1642,36 @@ impl RetainedConnectionState {
             current.claim = ImportClaim::None;
             return false;
         };
-        if matches!(
-            &current.claim,
-            ImportClaim::Replay(claim) if !claim.committed.is_empty()
-        ) {
-            current.retained = None;
-            current.claim = ImportClaim::None;
-            return false;
-        }
-        if matches!(&current.claim, ImportClaim::Replay(_)) {
-            // A provisional install that has not committed owes its end to
-            // the enclosing operation, not to this end.
-            current.claim = ImportClaim::Bound;
+        if let ImportClaim::Replay(claim) = &mut current.claim {
+            let now = Instant::now();
+            let mut outstanding = |roster: &mut Vec<FamilyReplay>| {
+                roster.retain(|replay| {
+                    let ReplayProgress::Basic { sent, saw_update } = &replay.progress else {
+                        return true;
+                    };
+                    if sent.get().is_none_or(|sent| now < *sent + rustbgpd_rib::ERR_REFRESH_TIMEOUT) {
+                        return true;
+                    }
+                    let (afi, safi) = replay.family;
+                    if !saw_update && has_routes(afi, safi) {
+                        tracing::info!(peer = %peer_label, ?afi, ?safi, reason = "basic_refresh_silent",
+                            "no UPDATE for routes held during the basic refresh window; retaining replay debt");
+                        return true;
+                    }
+                    false
+                });
+                !roster.is_empty()
+            };
+            if outstanding(&mut claim.committed) {
+                current.retained = None;
+                current.claim = ImportClaim::None;
+                return false;
+            }
+            current.claim = if claim.provisional.as_mut().is_some_and(outstanding) {
+                ImportClaim::Bound
+            } else {
+                ImportClaim::None
+            };
         }
         current.retained = Some(retained);
         true
@@ -1685,7 +1713,7 @@ impl RetainedConnectionState {
             .into_iter()
             .map(|family| FamilyReplay {
                 family,
-                window_open: false,
+                progress: ReplayProgress::Awaiting,
             })
             .collect();
         if roster.is_empty() {
@@ -1702,6 +1730,60 @@ impl RetainedConnectionState {
         });
     }
 
+    /// A queued refresh may still be blocked on the socket. Keep its
+    /// write receipt on this install, not on the connection or peer.
+    pub(crate) fn basic_refresh_receipt(
+        &self,
+        afi: Afi,
+        safi: Safi,
+    ) -> Option<Arc<OnceLock<Instant>>> {
+        let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let ImportClaim::Replay(claim) = &mut current.claim else {
+            return None;
+        };
+        let replay = claim
+            .live_roster()
+            .iter_mut()
+            .find(|entry| entry.family == (afi, safi))?;
+        if let ReplayProgress::Basic { sent, .. } = &replay.progress {
+            return Some(Arc::clone(sent));
+        }
+        let sent = Arc::new(OnceLock::new());
+        replay.progress = ReplayProgress::Basic {
+            sent: Arc::clone(&sent),
+            saw_update: false,
+        };
+        Some(sent)
+    }
+
+    /// Count only family activity *during* the window, under this install.
+    /// Return whether a later UPDATE could still supply missing evidence.
+    pub(crate) fn observe_basic_update(&self, mut contains: impl FnMut(Afi, Safi) -> bool) -> bool {
+        let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let ImportClaim::Replay(claim) = &mut current.claim else {
+            return false;
+        };
+        let now = Instant::now();
+        let mut watching = false;
+        for replay in claim.live_roster() {
+            let ReplayProgress::Basic { sent, saw_update } = &mut replay.progress else {
+                continue;
+            };
+            if *saw_update {
+                continue;
+            }
+            match sent.get() {
+                Some(start) if now < *start + rustbgpd_rib::ERR_REFRESH_TIMEOUT => {
+                    *saw_update = contains(replay.family.0, replay.family.1);
+                    watching |= !*saw_update;
+                }
+                Some(_) => {} // Too late for a first UPDATE to count.
+                None => watching = true,
+            }
+        }
+        watching
+    }
+
     /// A restore of the newest install drops its provisional roster and
     /// reinstates the committed obligation the install could have replaced.
     /// Windows opened while the provisional chain ran prove nothing about
@@ -1713,7 +1795,7 @@ impl RetainedConnectionState {
             ImportClaim::Replay(claim) => {
                 if claim.provisional.take().is_some() {
                     for replay in &mut claim.committed {
-                        replay.window_open = false;
+                        replay.progress = ReplayProgress::Awaiting;
                     }
                     claim.committed.is_empty()
                 } else {
@@ -1738,7 +1820,7 @@ impl RetainedConnectionState {
                 .iter_mut()
                 .find(|replay| replay.family == (afi, safi))
         {
-            replay.window_open = true;
+            replay.progress = ReplayProgress::EnhancedWindow;
         }
     }
 
@@ -1760,7 +1842,7 @@ impl RetainedConnectionState {
                 else {
                     return;
                 };
-                if !roster[index].window_open {
+                if !matches!(roster[index].progress, ReplayProgress::EnhancedWindow) {
                     return;
                 }
                 roster.remove(index);
