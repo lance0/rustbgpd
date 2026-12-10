@@ -246,8 +246,8 @@ pub(crate) fn dump_terminal(
             "kernel {label} route dump ended with status {}",
             done.code
         )))),
-        NetlinkPayload::Error(error) if error.code.is_none() => Some(Err(DumpError::Kernel(
-            format!("kernel {label} route dump: acknowledged without a dump"),
+        NetlinkPayload::Error(error) if error.code.is_none() => Some(Err(DumpError::Incomplete(
+            format!("kernel {label} route dump: acknowledged without NLMSG_DONE"),
         ))),
         NetlinkPayload::Error(error) => Some(Err(DumpError::Kernel(format!(
             "kernel {label} route dump: {error}"
@@ -340,6 +340,18 @@ mod tests {
             confirm_ack(denied.as_mut(), "del", true).await,
             RequestOutcome::Rejected(_)
         ));
+    }
+
+    #[test]
+    fn dump_ack_without_done_retires_socket_but_nack_does_not() {
+        let ack = NetlinkMessage::new(
+            NetlinkHeader::default(),
+            NetlinkPayload::Error(ErrorMessage::default()),
+        );
+        for (reply, retire) in [(ack, true), (nack(-libc::EPERM), false)] {
+            let error = dump_terminal(&reply, "IPv4").unwrap().unwrap_err();
+            assert_eq!(error.retires_socket(), retire, "{error}");
+        }
     }
 
     #[test]
