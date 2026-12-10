@@ -1653,6 +1653,42 @@ async fn a_closed_drain_keeps_counting_a_window_not_yet_due() {
     assert_eq!(session_end(session, &mut metered.rib_rx), "PeerDown");
 }
 
+/// The timeout variant of the closed-drain cases (LAN-3888 round 1): a
+/// window that comes due during the hold is first expired inside the
+/// drain. The expiry only queues its end marker behind the held burst, so
+/// the drain walk must apply that end — sweeping the stale identity —
+/// before the drained UPDATE counts. On the head before the round-1 fix
+/// the marker sat unapplied, the UPDATE counted the stale identity too,
+/// and the session ended as a max-prefix teardown where in stream order
+/// the sweep runs first and the UPDATE fits at the limit.
+#[tokio::test(start_paused = true)]
+async fn a_closed_drain_applies_a_timeout_queued_in_the_drain_before_counting() {
+    let limit = u32::try_from(BLOCK).unwrap() + 2;
+    let (mut metered, _fleet, _others, _stale) =
+        fleet_hold_with_a_refresh_window(Some(limit)).await;
+    super::run_loop::negotiate_graceful_restart(&mut metered.session, false);
+    let session = &mut metered.session;
+    fill_rib_channel(session);
+    assert!(!session.held_for_fleet_only(), "held for a full channel");
+    peer_sends(&mut metered.server, session, &block_pdu(30, 2, 24)).await;
+    assert!(hold_expiry(session).await, "the wait earns a deferral");
+    assert!(hold_expiry(session).await, "new bytes earn a second");
+    assert!(session.read_buf.has_complete_frame(), "the UPDATE is read");
+    session.elapse_refresh_windows_for_test();
+    peer_closes(&mut metered.server, session).await;
+    assert!(!hold_expiry(session).await);
+    assert_eq!(
+        max_prefix_trips(session),
+        0.0,
+        "the timeout's sweep applies before the drained UPDATE counts"
+    );
+    assert_eq!(
+        session_end(session, &mut metered.rib_rx),
+        "PeerGracefulRestart",
+        "the close stays a TCP failure, retaining the peer's routes"
+    );
+}
+
 /// The session negotiates Enhanced Route Refresh for IPv4 and IPv6 unicast
 /// and has the peer's End-of-RIB for both, so a `BoRR` from it is accepted.
 fn accept_enhanced_refresh(session: &mut PeerSession) {
@@ -1748,9 +1784,10 @@ async fn held_borr_is_not_timed_out_by_a_closed_drain() {
     );
 }
 
-/// A closed drain of a session without an open refresh window never walks
-/// the held messages: under RIB overload that walk would run once per
-/// drained frame.
+/// A closed drain of a session with no open refresh window and no
+/// negotiated enhanced refresh pays neither the held-message walk nor the
+/// backlog scan that precedes it: under RIB overload either would run
+/// once per drained frame.
 /// Red proof: without the early return each drained frame walks them.
 #[tokio::test]
 async fn a_closed_drain_without_a_refresh_window_does_not_walk_held_messages() {
@@ -1771,10 +1808,15 @@ async fn a_closed_drain_without_a_refresh_window_does_not_walk_held_messages() {
     peer_sends(&mut server, &mut session, &frames).await;
     assert!(hold_expiry(&mut session).await, "the wait earns a deferral");
     peer_closes(&mut server, &mut session).await;
-    let walks = &super::super::refresh_accounting::HELD_REFRESH_END_WALKS;
-    walks.with(|walks| walks.set(0));
+    let scans = &super::super::refresh_accounting::HELD_REFRESH_END_SCANS;
+    scans.with(|scans| scans.set(0));
     assert!(!hold_expiry(&mut session).await);
-    assert_eq!(walks.with(std::cell::Cell::get), 0);
+    assert_eq!(
+        scans.with(std::cell::Cell::get),
+        0,
+        "a session with no window and no negotiated enhanced refresh pays \
+         neither walk nor backlog scan in its drain"
+    );
 }
 
 /// A peer `EoRR` held for the RIB ends its window before a closed drain

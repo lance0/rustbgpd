@@ -9,9 +9,10 @@
   max-prefix teardown. The end could also land on the old window instead
   of the one the held `BoRR` opened. The drain now applies held
   boundaries' local effects in stream order — a `BoRR` before the `EoRR`
-  that ends the window it opened — before counting anything decoded
-  behind them; the RIB still receives every boundary message unchanged,
-  in stream order. This closes the drain-side gap the live-path fix
+  that ends the window it opened — and applies a refresh timeout that
+  comes due inside the drain the same way, before counting anything
+  decoded behind it; the RIB still receives every boundary message
+  unchanged, in stream order. This closes the drain-side gap the live-path fix
   left (only `Admit::All` bypasses the past-hold guard).
   **Operator-visible:** a peer near its limit under a held RIB channel or
   fleet hold, with an enhanced refresh in flight, no longer risks a

@@ -16,9 +16,10 @@ type Family = (Afi, Safi);
 
 #[cfg(test)]
 thread_local! {
-    /// Walks of the held messages by a closed drain, so a test can pin that
-    /// a session without an open window never walks them.
-    pub(super) static HELD_REFRESH_END_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Scans of the held-message backlog by a closed drain, so a test can
+    /// pin that a session with no open window and no negotiated enhanced
+    /// refresh — which can never hold a boundary — pays no scan at all.
+    pub(super) static HELD_REFRESH_END_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Transport-owned RFC 7313 windows. These exist only while an inbound
@@ -321,24 +322,34 @@ impl PeerSession {
     /// forget what the RIB keeps). The RIB still gets each boundary message
     /// in stream order; only the local admission hook is applied early.
     ///
-    /// The walk happens per drained frame while any boundary is held, plus
-    /// once per boundary applied: a drain is one read buffer, once per
-    /// connection. A timeout is reconciled after the applies, as before.
+    /// A window that comes due is expired at the top of every pass, before
+    /// the boundary check: its end marker is what a pass then applies, so a
+    /// timeout that first comes due inside the drain (the refresh timer
+    /// stays gated off behind a held backlog) is still applied before the
+    /// next drained frame counts. The walk happens per drained frame while
+    /// any boundary is held, plus once per boundary applied: a drain is one
+    /// read buffer, once per connection.
     pub(super) fn settle_refresh_windows_for_closed_drain(&mut self) -> Result<(), ()> {
+        // O(1) precheck before the backlog scan: without enhanced route
+        // refresh no `BoRR`/`EoRR` can ever enqueue a boundary (their
+        // decode paths are behind the negotiated capability), and with no
+        // open window no timeout can be queued either — so a non-refresh
+        // session pays no scan per drained frame.
+        if self
+            .negotiated
+            .as_ref()
+            .is_none_or(|n| !n.peer_enhanced_route_refresh)
+            && self.refresh_accounting.windows.is_empty()
+        {
+            return Ok(());
+        }
         loop {
-            let boundary_held = |then: &super::inbound::OnRibAdmission| {
-                matches!(
-                    then,
-                    super::inbound::OnRibAdmission::BeginRefreshAccounting(..)
-                        | super::inbound::OnRibAdmission::EndRefreshAccounting(..)
-                )
-            };
-            if !self.rib_backlog.iter().any(|(_, then)| boundary_held(then)) {
-                self.expire_refresh_accounting_windows()?;
+            self.expire_refresh_accounting_windows()?;
+            if !self.refresh_boundary_held() {
                 return Ok(());
             }
             #[cfg(test)]
-            HELD_REFRESH_END_WALKS.with(|walks| walks.set(walks.get() + 1));
+            HELD_REFRESH_END_SCANS.with(|scans| scans.set(scans.get() + 1));
             let mut applied = false;
             for index in 0..self.rib_backlog.len() {
                 let then = &mut self.rib_backlog[index].1;
@@ -356,7 +367,6 @@ impl PeerSession {
                     _ => {}
                 }
             }
-            self.expire_refresh_accounting_windows()?;
             if !applied {
                 return Ok(());
             }
