@@ -7444,6 +7444,87 @@ async fn peer_sync_local_takeover_survives_withdrawal_and_shutdown() {
     );
 }
 
+// ─── Drift cycle defers to an unsettled FDB write ───
+//
+// `reconcile_once` dumps, applies, then runs a due drift sweep, so the
+// sweep judges a snapshot taken before an FDB write whose reply was
+// lost in this pass. The cycle defers without latching off, and the
+// next pass (which settles the attempt) still sweeps.
+mod drift_stale_row_defers_to_unsettled_write {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn held_scalar_write_defers_stale_row_removal() {
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+        h.intent_tx
+            .send(intent(1, inst.clone(), RemoteMacTable::new()))
+            .unwrap();
+        wait_for_generation(&mut h, 1).await;
+
+        // Prior-daemon leftover: an FDB row on an untracked tagged
+        // NHID with no tracked/owned/desired claim — stale-row
+        // eligible for the drift sweep.
+        let stale_id: u32 = 0x4000_0BAD;
+        h.handle.pre_load_fdb(
+            vni(100),
+            KernelFdbEntry {
+                mac: mac(9),
+                vlan: None,
+                dst: None,
+                nh_id: Some(stale_id),
+                protocol: None,
+                flags: KernelFdbFlags {
+                    extern_learn: true,
+                    master: true,
+                    ..Default::default()
+                },
+            },
+        );
+
+        // A scalar add loses its reply (applied) as drift comes due.
+        h.handle.inject_lost_reply(
+            DataplaneOp::AddRemoteFdb {
+                vni: vni(100),
+                mac: mac(2),
+                vlan: None,
+                dst: ipa("10.0.0.2"),
+            },
+            true,
+        );
+        let mut macs = RemoteMacTable::builder();
+        macs.insert(vni(100), mac(2), entry("10.0.0.2", None))
+            .unwrap();
+        let macs = macs.build();
+        h.intent_tx
+            .send(intent(2, inst.clone(), macs.clone()))
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(61)).await;
+
+        let holding = wait_for_generation(&mut h, 2).await;
+        assert_eq!(holding.failed.len(), 1, "expected a held FDB write");
+        assert!(
+            h.handle.kernel_has_fdb(vni(100), mac(9)),
+            "drift removed a stale-classified row from the pre-write snapshot while \
+             the FDB write was unconfirmed; kernel={:?}",
+            h.handle.kernel_snapshot(),
+        );
+
+        // The next pass settles the attempt; the deferred, still-due
+        // sweep then removes the row.
+        h.intent_tx.send(intent(3, inst, macs)).unwrap();
+        wait_for_generation(&mut h, 3).await;
+        assert!(
+            !h.handle.kernel_has_fdb(vni(100), mac(9)),
+            "deferred stale-row removal must run once the attempt settles; \
+             kernel={:?}",
+            h.handle.kernel_snapshot(),
+        );
+        h.shutdown().await;
+    }
+}
+
 mod fdb_request_recovery {
     use super::*;
 
@@ -7510,6 +7591,10 @@ mod fdb_request_recovery {
     #[tokio::test(start_paused = true)]
     async fn unapplied_write_converges_to_replacement_intent() {
         let (mut h, instances) = lost_add(false).await;
+        assert!(
+            !h.handle.kernel_has_fdb(vni(100), mac(2)),
+            "later MAC installed before the unapplied write was settled"
+        );
         h.intent_tx
             .send(intent(2, instances, desired(&[(1, "10.0.0.9")])))
             .unwrap();
@@ -7521,6 +7606,24 @@ mod fdb_request_recovery {
                 .and_then(|row| row.dst),
             Some(ipa("10.0.0.9"))
         );
+        h.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn withdrawn_generation_cannot_write_after_settle_dump() {
+        let (mut h, instances) = lost_add(false).await;
+        let before = h.handle.apply_count();
+        let (started, release) = h.handle.gate_next_snapshot();
+        h.intent_tx
+            .send(intent(2, instances.clone(), desired(&[(3, "10.0.0.3")])))
+            .unwrap();
+        started.await.unwrap();
+        h.intent_tx
+            .send(intent(3, instances, desired(&[])))
+            .unwrap();
+        release.send(()).unwrap();
+        wait_for_generation(&mut h, 3).await;
+        assert_eq!(h.handle.apply_count(), before, "superseded FDB write ran");
         h.shutdown().await;
     }
 
@@ -7591,6 +7694,69 @@ mod fdb_request_recovery {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn adopted_unicast_reap_keeps_prior_vtep_and_spares_other_vtep() {
+        for replacement in [None, Some("10.0.0.9")] {
+            let mut h = Harness::spawn(ReconcileActorConfig {
+                fdb_adoption_reap_deferral: Duration::ZERO,
+                ..ReconcileActorConfig::for_tests()
+            });
+            h.handle.set_probe(vni(100), InstanceProbe::Ready);
+            let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+            h.handle
+                .pre_load_fdb(vni(100), extern_learn_row(mac(1), "10.0.0.2"));
+            h.handle.inject_lost_reply(
+                DataplaneOp::RemoveRemoteFdb {
+                    vni: vni(100),
+                    mac: mac(1),
+                    vlan: None,
+                },
+                false,
+            );
+            h.intent_tx
+                .send(intent(1, instances.clone(), RemoteMacTable::new()))
+                .unwrap();
+            wait_for_generation(&mut h, 1).await;
+            assert_eq!(
+                h.handle
+                    .kernel_snapshot()
+                    .find_fdb(vni(100), mac(1))
+                    .and_then(|row| row.dst),
+                Some(ipa("10.0.0.2")),
+                "an unapplied lost reap reply leaves the adopted prior"
+            );
+            if let Some(dst) = replacement {
+                h.handle
+                    .pre_load_fdb(vni(100), extern_learn_row(mac(1), dst));
+            }
+            let expected = replacement.map(ipa);
+            for generation in [2, 3] {
+                h.intent_tx
+                    .send(intent(generation, instances.clone(), RemoteMacTable::new()))
+                    .unwrap();
+                wait_for_generation(&mut h, generation).await;
+                assert_eq!(
+                    h.handle
+                        .kernel_snapshot()
+                        .find_fdb(vni(100), mac(1))
+                        .and_then(|row| row.dst),
+                    expected,
+                    "reap must follow the retained prior VTEP, never a replacement's"
+                );
+            }
+            let handle = h.handle.clone();
+            h.shutdown().await;
+            assert_eq!(
+                handle
+                    .kernel_snapshot()
+                    .find_fdb(vni(100), mac(1))
+                    .and_then(|row| row.dst),
+                expected,
+                "drain must follow the retained prior VTEP, never a replacement's"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn unknown_flood_reap_defers_unicast_reap_until_next_dump() {
         let mut h = Harness::spawn(ReconcileActorConfig {
             fdb_adoption_reap_deferral: Duration::ZERO,
@@ -7612,6 +7778,69 @@ mod fdb_request_recovery {
             assert!(h.handle.kernel_flood_dsts(vni(100)).is_empty());
             assert_eq!(h.handle.kernel_has_fdb(vni(100), mac(1)), generation == 1);
         }
+        h.shutdown().await;
+    }
+
+    // A lost add reply whose VXLAN self leg landed but whose
+    // bridge-master leg did not must not settle as applied: the marked
+    // row alone cannot forward, so the next pass must re-program both
+    // legs and leave a foreign sibling row untouched.
+    #[tokio::test(start_paused = true)]
+    async fn lost_add_self_only_row_is_repaired_not_credited() {
+        use rustbgpd_evpn::DataplaneOpKind;
+
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+        let foreign = foreign_fdb_entry(mac(2), "10.0.0.9");
+        h.handle.pre_load_fdb(vni(100), foreign.clone());
+        h.handle.inject_lost_reply(
+            DataplaneOp::AddRemoteFdb {
+                vni: vni(100),
+                mac: mac(1),
+                vlan: None,
+                dst: ipa("10.0.0.2"),
+            },
+            false,
+        );
+        h.intent_tx
+            .send(intent(1, instances.clone(), desired(&[(1, "10.0.0.2")])))
+            .unwrap();
+        let first = wait_for_generation(&mut h, 1).await;
+        assert_eq!(first.failed.len(), 1);
+        assert!(!h.handle.kernel_has_fdb(vni(100), mac(1)));
+
+        // The write left our marker and the right VTEP on the VXLAN
+        // self row, but the bridge-master leg the same write programs
+        // is absent.
+        let mut self_only = extern_learn_row(mac(1), "10.0.0.2");
+        self_only.flags.master = false;
+        self_only.flags.self_flag = true;
+        h.handle.pre_load_fdb(vni(100), self_only);
+
+        h.intent_tx
+            .send(intent(2, instances, desired(&[(1, "10.0.0.2")])))
+            .unwrap();
+        let second = wait_for_generation(&mut h, 2).await;
+        let snap = h.handle.kernel_snapshot();
+        let repaired = snap
+            .find_fdb(vni(100), mac(1))
+            .expect("desired row must stay programmed");
+        assert!(
+            repaired.flags.master,
+            "self-only row was credited instead of repaired: {repaired:?}"
+        );
+        assert_eq!(second.applied.len(), 1, "applied: {:?}", second.applied);
+        assert!(
+            matches!(
+                second.applied[0].kind,
+                DataplaneOpKind::UpdateRemoteFdb { mac: m, dst }
+                    if m == mac(1) && dst == ipa("10.0.0.2")
+            ),
+            "repair must re-program both legs, got {:?}",
+            second.applied[0].kind,
+        );
+        assert_eq!(snap.find_fdb(vni(100), mac(2)), Some(&foreign));
         h.shutdown().await;
     }
 

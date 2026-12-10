@@ -23,7 +23,7 @@ use rustbgpd_evpn::{
     EvpnInstanceId, EvpnInstanceTable, EvpnIpPrefixValue, LocalMacObservation, MacAddress,
     parse_ownership_stamp,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::dataplane::{
     Dataplane, DataplaneOp, KernelEvent, KernelNexthop, KernelNexthopKind, NexthopOps,
@@ -67,6 +67,7 @@ pub struct InMemoryDataplane {
 struct State {
     kernel: KernelSnapshot,
     snapshot_dump_failures: u32,
+    snapshot_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     probes: InstanceProbes,
     /// Failure injection — popped FIFO. Each entry is consumed once
     /// per matching `apply` call; once the queue empties, applies
@@ -240,6 +241,7 @@ impl InMemoryDataplane {
                 nexthop_ops: BTreeMap::new(),
                 kernel: KernelSnapshot::new(),
                 snapshot_dump_failures: 0,
+                snapshot_gate: None,
                 probes: InstanceProbes::new(),
                 failures: VecDeque::new(),
                 apply_count: 0,
@@ -318,7 +320,12 @@ impl Dataplane for InMemoryDataplane {
         let failed = state.snapshot_dump_failures > 0;
         state.snapshot_dump_failures = state.snapshot_dump_failures.saturating_sub(1);
         let snap = state.kernel.clone();
+        let gate = state.snapshot_gate.take();
         async move {
+            if let Some((started, resume)) = gate {
+                let _ = started.send(());
+                let _ = resume.await;
+            }
             if failed {
                 Err(DataplaneError::Io(std::io::Error::other(
                     "injected snapshot dump failure",
@@ -1517,6 +1524,16 @@ impl InMemoryHandle {
             .expect("poisoned")
             .probes
             .insert(vni, probe);
+    }
+
+    /// Pause one snapshot after it captures the kernel view. The caller waits
+    /// for entry, then releases it after publishing the concurrent change.
+    #[must_use]
+    pub fn gate_next_snapshot(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, started) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        self.state.lock().expect("poisoned").snapshot_gate = Some((entered, resume));
+        (started, release)
     }
 
     /// Fail the next complete snapshot dump, before a plan is available.

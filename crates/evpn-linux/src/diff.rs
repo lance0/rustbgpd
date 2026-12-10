@@ -1160,10 +1160,10 @@ fn handle_existing_kernel_entry(
         if let Some(owned) = last_applied.get(vni, mac)
             && owned.vlan == desired_vlan
         {
-            // A marked row without `dst` is not a match: on a real kernel
-            // it means the VXLAN self row is gone while our bridge master
-            // row survives, so the replace below restores the encap row.
-            if kernel_entry.dst != Some(desired_dst) {
+            // A marked row without `dst` or without the bridge-master leg
+            // is incomplete — only one of the two rows the write programs
+            // survives — so the replace below restores the missing leg.
+            if kernel_entry.dst != Some(desired_dst) || !kernel_entry.flags.master {
                 updates.push(DataplaneOp::UpdateRemoteFdb {
                     vni,
                     mac,
