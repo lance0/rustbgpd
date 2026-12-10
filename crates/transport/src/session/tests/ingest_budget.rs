@@ -1842,3 +1842,79 @@ async fn a_held_borr_of_another_family_does_not_hold_back_a_due_timeout() {
     assert!(hold_expiry(session).await);
     assert_eq!(held_refresh_timeouts(session), 1, "IPv4 still times out");
 }
+
+/// An UPDATE past a fleet-only hold must not be admitted while a same-family
+/// `BoRR` is held for the RIB. The held `BoRR` has not opened its window
+/// yet, so the UPDATE's identities would be counted into the OLD window's
+/// stale-set bookkeeping and land in the RIB's `End-of-RIB` order behind
+/// the `BoRR`'s snapshot — the snapshot then includes them, its local sweep
+/// forgets them while the RIB keeps them, and max-prefix undercounts by
+/// every affected identity (LAN-3880's undercount).
+/// Red on main: the past-hold guard checks only timed-out windows, so the
+/// UPDATE is admitted.
+#[tokio::test]
+async fn an_update_behind_a_held_borr_waits_instead_of_being_admitted() {
+    let (mut metered, _fleet, _others) = Box::pin(fleet_hold_with_a_held_replacement_borr()).await;
+    let session = &mut metered.session;
+    let known_before = session.known_prefix_count();
+    assert!(
+        session
+            .rib_backlog
+            .iter()
+            .any(|(update, _)| matches!(update, RibUpdate::BeginRouteRefresh { .. })),
+        "the BoRR is held"
+    );
+    peer_sends(&mut metered.server, session, &block_pdu(30, 2, 24)).await;
+    assert!(hold_expiry(session).await, "a pending frame is not silence");
+    assert_eq!(
+        session.known_prefix_count(),
+        known_before,
+        "the UPDATE must stay unread while the BoRR is held: admitting it \
+         lands its identities behind the BoRR's RIB snapshot and the local \
+         sweep would forget what the RIB keeps"
+    );
+    assert!(
+        !session.read_buf.buf.is_empty(),
+        "the UPDATE is still in the read buffer"
+    );
+}
+
+/// The same invariant for a held `EoRR`: an UPDATE past a fleet-only hold
+/// must wait while the sweep is queued, or it is counted against identities
+/// the `EoRR` is about to sweep and can trip max-prefix that in stream
+/// order would not trip (LAN-3880's false trip). With the limit one above
+/// the swept count the UPDATE fits after the sweep; on main it is admitted
+/// first and trips.
+#[tokio::test]
+async fn an_update_behind_a_held_eorr_waits_instead_of_counting_before_the_sweep() {
+    let limit = u32::try_from(BLOCK).unwrap() + 2;
+    let (mut metered, _fleet, _others, stale) = fleet_hold_with_a_refresh_window(Some(limit)).await;
+    super::run_loop::negotiate_graceful_restart(&mut metered.session, false);
+    accept_enhanced_refresh(&mut metered.session);
+    let session = &mut metered.session;
+    let eorr = refresh_pdu(Afi::Ipv4, RouteRefreshSubtype::EoRR);
+    peer_sends(&mut metered.server, session, &eorr).await;
+    assert!(hold_expiry(session).await);
+    assert!(
+        session
+            .rib_backlog
+            .iter()
+            .any(|(update, _)| matches!(update, RibUpdate::EndRouteRefresh { .. })),
+        "the EoRR is held"
+    );
+    peer_sends(&mut metered.server, session, &block_pdu(30, 2, 24)).await;
+    assert!(hold_expiry(session).await, "a pending frame is not silence");
+    assert_eq!(
+        session.known_prefix_count(),
+        BLOCK + 1,
+        "the UPDATE must stay unread while the EoRR sweep is held: admitting \
+         it counts two identities against a count the sweep is about to lower, \
+         tripping max-prefix that in stream order would not trip"
+    );
+    assert_eq!(
+        max_prefix_trips(session),
+        0.0,
+        "in stream order the UPDATE fits after the sweep"
+    );
+    let _ = stale;
+}
