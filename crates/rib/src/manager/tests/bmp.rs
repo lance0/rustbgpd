@@ -1111,10 +1111,11 @@ fn bmp_loc_rib_stats_read_counters_not_a_table_walk() {
     );
 }
 
-/// A mutation probe for the counter swap: two family slots crossed must
-/// change the reply. Red proof kept in the work notes: swapping
-/// `lens.unicast[0]` and `lens.unicast[1]` in the query turns this red
-/// (IPv4 reads 1 and IPv6 reads 1 the other way round).
+/// A mutation probe for the counter swap: with asymmetric per-family
+/// counts (2/1 unicast, 1/2 VPN), crossing two family slots in the
+/// query changes the reply. Red proof kept in the work notes: swapping
+/// `lens.unicast[0]` and `lens.unicast[1]` turns this red (IPv4 and
+/// IPv6 read each other's counts).
 #[test]
 fn bmp_loc_rib_stats_reply_depends_on_the_family_slots() {
     let (_tx, rx) = mpsc::channel(64);
@@ -1123,8 +1124,13 @@ fn bmp_loc_rib_stats_reply_depends_on_the_family_slots() {
     let peer_id = peer_v4(peer_addr);
     manager.handle_update(registering_peer_up(peer_id, 0));
     manager.ribs.insert(peer_id, AdjRibIn::new(peer_id));
-    let v4 = make_route_with_lp(
+    let v4a = make_route_with_lp(
         Ipv4Prefix::new(Ipv4Addr::new(10, 1, 0, 0), 16),
+        peer_addr,
+        100,
+    );
+    let v4b = make_route_with_lp(
+        Ipv4Prefix::new(Ipv4Addr::new(10, 3, 0, 0), 16),
         peer_addr,
         100,
     );
@@ -1134,16 +1140,27 @@ fn bmp_loc_rib_stats_reply_depends_on_the_family_slots() {
         100,
     );
     v6.prefix = Prefix::V6(Ipv6Prefix::new(Ipv6Addr::LOCALHOST, 128));
-    manager.process_announce_chunk(peer_id, vec![v4, v6], None);
+    let vpn_v4 = make_vpn_rib_route(peer_addr, 41, 1041, 100);
+    let mut vpn_second = make_vpn_rib_route(peer_addr, 42, 1042, 100);
+    vpn_second.nlri.prefix = rustbgpd_wire::VpnPrefix::v6(Ipv6Addr::LOCALHOST, 128).unwrap();
+    let mut vpn_third = make_vpn_rib_route(peer_addr, 43, 1043, 100);
+    vpn_third.nlri.prefix =
+        rustbgpd_wire::VpnPrefix::v6(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 1), 128).unwrap();
+    manager.process_announce_chunk(peer_id, vec![v4a, v4b, v6], None);
+    manager.loc_rib.insert_vpn(vpn_v4);
+    manager.loc_rib.insert_vpn(vpn_second);
+    manager.loc_rib.insert_vpn(vpn_third);
     let (reply, mut rx_stats) = oneshot::channel();
     manager.handle_update(RibUpdate::QueryBmpLocRibStats { reply });
+    // Asymmetric per-family counts: 2 IPv4 / 1 IPv6 unicast and
+    // 1 VPNv4 / 2 VPNv6, so crossing any two slots changes the reply.
     assert_eq!(
         rx_stats.try_recv().unwrap(),
         vec![
-            (Afi::Ipv4 as u16, Safi::Unicast as u8, 1),
+            (Afi::Ipv4 as u16, Safi::Unicast as u8, 2),
             (Afi::Ipv6 as u16, Safi::Unicast as u8, 1),
-            (Afi::Ipv4 as u16, Safi::MplsVpn as u8, 0),
-            (Afi::Ipv6 as u16, Safi::MplsVpn as u8, 0),
+            (Afi::Ipv4 as u16, Safi::MplsVpn as u8, 1),
+            (Afi::Ipv6 as u16, Safi::MplsVpn as u8, 2),
         ]
     );
 }
