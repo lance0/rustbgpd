@@ -1085,7 +1085,7 @@ _arguments "${_arguments_options[@]}" : \
 '-p+[Prefix filter (e.g., 10.0.0.0/24)]:PREFIX:_default' \
 '--prefix=[Prefix filter (e.g., 10.0.0.0/24)]:PREFIX:_default' \
 '--explain-peer=[Scope --explain to a specific peer'\''s Add-Path send view. When set, candidates are filtered by the peer'\''s export gates and policy, and the paths within the peer'\''s Add-Path send limit are tagged with their outbound path ID. Omit for the global Loc-RIB view]:EXPLAIN_PEER:_default' \
-'--origin-asn=[Filter by origin ASN (last ASN in AS_PATH)]:ORIGIN_ASN:_default' \
+'--origin-asn=[Filter by origin ASN (last ASN in AS_PATH; 0 is rejected)]:ORIGIN_ASN:_default' \
 '*-c+[Filter by community (e.g., 65001\:100 or BLACKHOLE); may be repeated]:COMMUNITY:_default' \
 '*--community=[Filter by community (e.g., 65001\:100 or BLACKHOLE); may be repeated]:COMMUNITY:_default' \
 '*--large-community=[Filter by large community (e.g., 65001\:100\:200); may be repeated]:LARGE_COMMUNITY:_default' \
@@ -1149,7 +1149,7 @@ _arguments "${_arguments_options[@]}" : \
 '(--count)--limit=[Return at most this many routes without walking the full table (1-1000)]:LIMIT:_default' \
 '-p+[Prefix filter (e.g., 10.0.0.0/24)]:PREFIX:_default' \
 '--prefix=[Prefix filter (e.g., 10.0.0.0/24)]:PREFIX:_default' \
-'--origin-asn=[Filter by origin ASN (last ASN in AS_PATH)]:ORIGIN_ASN:_default' \
+'--origin-asn=[Filter by origin ASN (last ASN in AS_PATH; 0 is rejected)]:ORIGIN_ASN:_default' \
 '*-c+[Filter by community (e.g., 65001\:100 or BLACKHOLE); may be repeated]:COMMUNITY:_default' \
 '*--community=[Filter by community (e.g., 65001\:100 or BLACKHOLE); may be repeated]:COMMUNITY:_default' \
 '*--large-community=[Filter by large community (e.g., 65001\:100\:200); may be repeated]:LARGE_COMMUNITY:_default' \
@@ -1187,7 +1187,7 @@ _arguments "${_arguments_options[@]}" : \
 '(--count)--limit=[Return at most this many routes without walking the full table (1-1000)]:LIMIT:_default' \
 '-p+[Prefix filter (e.g., 10.0.0.0/24)]:PREFIX:_default' \
 '--prefix=[Prefix filter (e.g., 10.0.0.0/24)]:PREFIX:_default' \
-'--origin-asn=[Filter by origin ASN (last ASN in AS_PATH)]:ORIGIN_ASN:_default' \
+'--origin-asn=[Filter by origin ASN (last ASN in AS_PATH; 0 is rejected)]:ORIGIN_ASN:_default' \
 '*-c+[Filter by community (e.g., 65001\:100 or BLACKHOLE); may be repeated]:COMMUNITY:_default' \
 '*--community=[Filter by community (e.g., 65001\:100 or BLACKHOLE); may be repeated]:COMMUNITY:_default' \
 '*--large-community=[Filter by large community (e.g., 65001\:100\:200); may be repeated]:LARGE_COMMUNITY:_default' \
@@ -1228,7 +1228,7 @@ _arguments "${_arguments_options[@]}" : \
 '(--count --explain)--limit=[Return at most this many routes without walking the full table (1-1000)]:LIMIT:_default' \
 '-p+[Prefix filter (e.g., 10.0.0.0/24)]:PREFIX:_default' \
 '--prefix=[Prefix filter (e.g., 10.0.0.0/24)]:PREFIX:_default' \
-'--origin-asn=[Filter by origin ASN (last ASN in AS_PATH)]:ORIGIN_ASN:_default' \
+'--origin-asn=[Filter by origin ASN (last ASN in AS_PATH; 0 is rejected)]:ORIGIN_ASN:_default' \
 '*-c+[Filter by community (e.g., 65001\:100 or BLACKHOLE); may be repeated]:COMMUNITY:_default' \
 '*--community=[Filter by community (e.g., 65001\:100 or BLACKHOLE); may be repeated]:COMMUNITY:_default' \
 '*--large-community=[Filter by large community (e.g., 65001\:100\:200); may be repeated]:LARGE_COMMUNITY:_default' \
@@ -1270,7 +1270,7 @@ _arguments "${_arguments_options[@]}" : \
 '(--count --explain)--limit=[Return at most this many routes without walking the full table (1-1000)]:LIMIT:_default' \
 '-p+[Prefix filter (e.g., 10.0.0.0/24)]:PREFIX:_default' \
 '--prefix=[Prefix filter (e.g., 10.0.0.0/24)]:PREFIX:_default' \
-'--origin-asn=[Filter by origin ASN (last ASN in AS_PATH)]:ORIGIN_ASN:_default' \
+'--origin-asn=[Filter by origin ASN (last ASN in AS_PATH; 0 is rejected)]:ORIGIN_ASN:_default' \
 '*-c+[Filter by community (e.g., 65001\:100 or BLACKHOLE); may be repeated]:COMMUNITY:_default' \
 '*--community=[Filter by community (e.g., 65001\:100 or BLACKHOLE); may be repeated]:COMMUNITY:_default' \
 '*--large-community=[Filter by large community (e.g., 65001\:100\:200); may be repeated]:LARGE_COMMUNITY:_default' \
@@ -7290,12 +7290,12 @@ _rbgp__subcmd__help__subcmd__peer-group__subcmd__set_commands() {
 (( $+functions[_rbgp__subcmd__help__subcmd__policy_commands] )) ||
 _rbgp__subcmd__help__subcmd__policy_commands() {
     local commands; commands=(
-'list:List configured policies (names + statement counts)' \
+'list:List configured TOML policy definitions (names + statement counts)' \
 'check:Check an \`.rpol\` policy file locally (parse, typecheck, tests)' \
 'fmt:Format \`.rpol\` files in the one canonical style' \
 'test:Dry-run a candidate \`.rpol\` policy against the live RIB' \
 'compare:Compare a candidate export chain with the one installed for a peer' \
-'get:Show one policy by name' \
+'get:Show one TOML policy definition by name' \
 'set:Set (create or replace) a policy from a JSON file' \
 'delete:Delete a policy by name' \
 'chain:Manage global / per-neighbor import/export chains' \
@@ -7308,7 +7308,7 @@ _rbgp__subcmd__help__subcmd__policy_commands() {
 (( $+functions[_rbgp__subcmd__help__subcmd__policy__subcmd__chain_commands] )) ||
 _rbgp__subcmd__help__subcmd__policy__subcmd__chain_commands() {
     local commands; commands=(
-'show:Show the global or per-neighbor chains' \
+'show:Show the global or per-neighbor chain assignments' \
 'set-import:Replace the import chain' \
 'set-export:Replace the export chain' \
 'clear-import:Clear the import chain entirely' \
@@ -7871,12 +7871,12 @@ _rbgp__subcmd__peer-group__subcmd__set_commands() {
 (( $+functions[_rbgp__subcmd__policy_commands] )) ||
 _rbgp__subcmd__policy_commands() {
     local commands; commands=(
-'list:List configured policies (names + statement counts)' \
+'list:List configured TOML policy definitions (names + statement counts)' \
 'check:Check an \`.rpol\` policy file locally (parse, typecheck, tests)' \
 'fmt:Format \`.rpol\` files in the one canonical style' \
 'test:Dry-run a candidate \`.rpol\` policy against the live RIB' \
 'compare:Compare a candidate export chain with the one installed for a peer' \
-'get:Show one policy by name' \
+'get:Show one TOML policy definition by name' \
 'set:Set (create or replace) a policy from a JSON file' \
 'delete:Delete a policy by name' \
 'chain:Manage global / per-neighbor import/export chains' \
@@ -7892,7 +7892,7 @@ _rbgp__subcmd__policy_commands() {
 (( $+functions[_rbgp__subcmd__policy__subcmd__chain_commands] )) ||
 _rbgp__subcmd__policy__subcmd__chain_commands() {
     local commands; commands=(
-'show:Show the global or per-neighbor chains' \
+'show:Show the global or per-neighbor chain assignments' \
 'set-import:Replace the import chain' \
 'set-export:Replace the export chain' \
 'clear-import:Clear the import chain entirely' \
@@ -7914,7 +7914,7 @@ _rbgp__subcmd__policy__subcmd__chain__subcmd__clear-import_commands() {
 (( $+functions[_rbgp__subcmd__policy__subcmd__chain__subcmd__help_commands] )) ||
 _rbgp__subcmd__policy__subcmd__chain__subcmd__help_commands() {
     local commands; commands=(
-'show:Show the global or per-neighbor chains' \
+'show:Show the global or per-neighbor chain assignments' \
 'set-import:Replace the import chain' \
 'set-export:Replace the export chain' \
 'clear-import:Clear the import chain entirely' \
@@ -8006,12 +8006,12 @@ _rbgp__subcmd__policy__subcmd__get_commands() {
 (( $+functions[_rbgp__subcmd__policy__subcmd__help_commands] )) ||
 _rbgp__subcmd__policy__subcmd__help_commands() {
     local commands; commands=(
-'list:List configured policies (names + statement counts)' \
+'list:List configured TOML policy definitions (names + statement counts)' \
 'check:Check an \`.rpol\` policy file locally (parse, typecheck, tests)' \
 'fmt:Format \`.rpol\` files in the one canonical style' \
 'test:Dry-run a candidate \`.rpol\` policy against the live RIB' \
 'compare:Compare a candidate export chain with the one installed for a peer' \
-'get:Show one policy by name' \
+'get:Show one TOML policy definition by name' \
 'set:Set (create or replace) a policy from a JSON file' \
 'delete:Delete a policy by name' \
 'chain:Manage global / per-neighbor import/export chains' \
@@ -8025,7 +8025,7 @@ _rbgp__subcmd__policy__subcmd__help_commands() {
 (( $+functions[_rbgp__subcmd__policy__subcmd__help__subcmd__chain_commands] )) ||
 _rbgp__subcmd__policy__subcmd__help__subcmd__chain_commands() {
     local commands; commands=(
-'show:Show the global or per-neighbor chains' \
+'show:Show the global or per-neighbor chain assignments' \
 'set-import:Replace the import chain' \
 'set-export:Replace the export chain' \
 'clear-import:Clear the import chain entirely' \
