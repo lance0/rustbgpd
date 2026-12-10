@@ -449,8 +449,8 @@ MUTATIONS = (
     ),
     (
         contract.SYSTEMD_CONTAINER_UNIT,
+        "ExecStartPre=-/usr/bin/timeout 60 /usr/bin/docker pull",
         "ExecStartPre=-/usr/bin/docker pull",
-        "ExecStartPre=/usr/bin/docker pull",
         "systemd container unit",
     ),
     (
@@ -469,6 +469,12 @@ MUTATIONS = (
         contract.SYSTEMD_CONTAINER_UNIT,
         "TimeoutStopSec=33min",
         "TimeoutStopSec=32min",
+        "systemd container unit",
+    ),
+    (
+        contract.SYSTEMD_CONTAINER_UNIT,
+        "TimeoutStartSec=2min",
+        "TimeoutStartSec=90s",
         "systemd container unit",
     ),
     (
