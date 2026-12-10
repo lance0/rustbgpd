@@ -17,7 +17,11 @@ use rustbgpd_wire::BgpRole;
 pub(super) const DEFAULT_HOLD_TIME: u16 = rustbgpd_fsm::DEFAULT_HOLD_TIME;
 /// Runtime cap used when `global.dynamic_neighbor_limit` is omitted.
 pub(super) const DEFAULT_DYNAMIC_NEIGHBOR_LIMIT: u32 = 100;
-pub(super) const DEFAULT_CONNECT_RETRY_SECS: u32 = 5;
+/// Runtime default for `connect_retry_secs` when a neighbor stanza omits
+/// it. `pub(crate)`: config resolution and the peer manager's
+/// non-config peer construction both apply the same default, so peers
+/// built outside config resolution can never sit on a stale value.
+pub(crate) const DEFAULT_CONNECT_RETRY_SECS: u32 = 5;
 pub(super) const BGP_PORT: u16 = 179;
 
 #[cfg(test)]

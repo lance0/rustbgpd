@@ -3566,17 +3566,25 @@ fn validate_tcp_ao_key(address: &str, tcp_ao: &TcpAoConfig) -> Result<(), Config
         });
     }
 
-    match tcp_ao.algorithm.as_str() {
-        "hmac(sha1)" | "hmac(sha256)" | "cmac(aes128)" => {}
-        other => {
-            return Err(ConfigError::InvalidNeighborConfig {
-                address: address.to_string(),
-                field: "tcp_ao.algorithm".to_string(),
-                reason: format!(
-                    "unknown algorithm {other:?}, expected \"hmac(sha1)\", \"hmac(sha256)\", or \"cmac(aes128)\""
-                ),
-            });
-        }
+    // Delegate to the transport layer's parser so the accepted set is
+    // exactly `TcpAoAlgorithm::from_linux_name`'s: nothing else ever
+    // converts the configured name, so the `.expect("validated…")`
+    // parses at resolution, main wiring and dynamic acceptance hold by
+    // construction.
+    if rustbgpd_transport::config::TcpAoAlgorithm::from_linux_name(&tcp_ao.algorithm).is_none() {
+        let expected = rustbgpd_transport::config::TcpAoAlgorithm::ALL
+            .iter()
+            .map(|algorithm| algorithm.linux_name())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(ConfigError::InvalidNeighborConfig {
+            address: address.to_string(),
+            field: "tcp_ao.algorithm".to_string(),
+            reason: format!(
+                "unknown algorithm {:?}, expected one of: {}",
+                tcp_ao.algorithm, expected
+            ),
+        });
     }
 
     if tcp_ao.preferred && tcp_ao.deprecated {

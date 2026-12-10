@@ -217,7 +217,7 @@ pub(super) fn boxed<F: Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>
 }
 
 const DEFAULT_HOLD_TIME: u16 = rustbgpd_fsm::DEFAULT_HOLD_TIME;
-const DEFAULT_CONNECT_RETRY_SECS: u32 = 5;
+const DEFAULT_CONNECT_RETRY_SECS: u32 = crate::config::DEFAULT_CONNECT_RETRY_SECS;
 const BGP_PORT: u16 = 179;
 const BMP_STATS_INTERVAL_SECS: u64 = 60;
 

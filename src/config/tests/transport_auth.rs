@@ -675,6 +675,69 @@ remote_asn = 65002
 }
 
 #[test]
+fn tcp_ao_algorithm_validation_accepts_exactly_from_linux_name() {
+    // The config validator delegates to the transport parser, so the
+    // `.expect("validated…")` parses at resolution, main wiring and
+    // dynamic acceptance hold by construction. Pin it: every name the
+    // parser accepts must validate, and an unknown name must not.
+    let base = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+prometheus_addr = "0.0.0.0:9179"
+log_format = "json"
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+"#;
+    for algorithm in rustbgpd_transport::config::TcpAoAlgorithm::ALL {
+        let name = algorithm.linux_name();
+        let toml = format!(
+            "{base}tcp_ao = {{ key = \"secret\", send_id = 1, recv_id = 1, \
+             algorithm = \"{name}\" }}\n"
+        );
+        let parsed = parse(&toml)
+            .unwrap_or_else(|error| panic!("algorithm {name:?} must validate: {error:?}"));
+        assert_eq!(
+            parsed.neighbors[0]
+                .tcp_ao
+                .as_ref()
+                .and_then(|ring| ring.iter().next().map(|key| key.algorithm.as_str())),
+            Some(name),
+            "the accepted name must round-trip unchanged"
+        );
+    }
+
+    for unknown in ["md5", "sha1", "hmac(sha512)"] {
+        let toml = format!(
+            "{base}tcp_ao = {{ key = \"secret\", send_id = 1, recv_id = 1, \
+             algorithm = \"{unknown}\" }}\n"
+        );
+        let err = parse(&toml)
+            .err()
+            .unwrap_or_else(|| panic!("algorithm {unknown:?} must be rejected"));
+        let message = err.to_string();
+        assert!(
+            message.contains("tcp_ao.algorithm"),
+            "error must name the field: {message}"
+        );
+        let expected_names = rustbgpd_transport::config::TcpAoAlgorithm::ALL
+            .iter()
+            .map(|algorithm| algorithm.linux_name())
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(
+            message.contains(&expected_names),
+            "error must list the accepted names: {message}"
+        );
+    }
+}
+
+#[test]
 fn neighbor_tcp_ao_rejects_conflicting_rollover_flags() {
     let toml_str = r#"
 [global]
