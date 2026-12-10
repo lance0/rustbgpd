@@ -15,6 +15,8 @@ use std::net::SocketAddr;
 use std::num::NonZeroU8;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 
 use crate::config::{TCP_AO_MAX_INSPECT_KEYS, TcpAoAlgorithm};
 #[cfg(target_os = "linux")]
@@ -32,6 +34,19 @@ pub(crate) fn interface_index(name: &str) -> Option<u32> {
     // call; `if_nametoindex` only reads it and returns 0 on failure.
     let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
     (index != 0).then_some(index)
+}
+
+/// Check an idle path without periodic BGP messages: six missed probes at a
+/// ten-second interval expire a blackholed idle path after about two minutes.
+/// Send-hold, not this option, bounds stalled writes.
+#[cfg(target_os = "linux")]
+pub(crate) fn arm_zero_hold_liveness(socket: &tokio::net::TcpStream) -> io::Result<()> {
+    let socket = socket2::SockRef::from(socket);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(10))
+        .with_retries(6);
+    socket.set_tcp_keepalive(&keepalive)
 }
 
 #[cfg(target_os = "linux")]

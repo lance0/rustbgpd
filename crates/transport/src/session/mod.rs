@@ -3217,6 +3217,7 @@ impl PeerSession {
                 debug!(peer = %self.peer_label, "writer task exited cleanly");
                 return;
             }
+            Ok(Err(writer::WriterExit::CloseWriteExpired)) => return,
             Ok(Err(writer::WriterExit::SendHoldExpired { limit })) => {
                 // The writer already logged the expiry at `warn`.
                 self.metrics.record_send_hold_expiration(&self.peer_label);

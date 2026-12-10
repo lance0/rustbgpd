@@ -1142,6 +1142,41 @@ impl PeerSession {
                         new != SessionState::Idle || self.known_prefix_count() == 0,
                         "session reached Idle holding imported routes without SessionDown"
                     );
+                    // Negotiation stops the initial Hold timer here. Do not
+                    // wait for Established: the remote KEEPALIVE may never arrive.
+                    // A refused socket option fails closed after this
+                    // transition's observers below, so OpenConfirm is still
+                    // published; the connection is abandoned afterwards.
+                    #[cfg(target_os = "linux")]
+                    let mut tcp_liveness_failed = false;
+                    #[cfg(target_os = "linux")]
+                    if new == SessionState::OpenConfirm
+                        && self
+                            .fsm
+                            .negotiated()
+                            .is_some_and(|negotiated| negotiated.hold_time == 0)
+                    {
+                        let armed = self
+                            .read_half
+                            .as_ref()
+                            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotConnected))
+                            .and_then(|half| {
+                                crate::socket_opts::arm_zero_hold_liveness(half.as_ref())
+                            });
+                        if let Err(error) = armed {
+                            warn!(
+                                peer = %self.peer_label,
+                                error = %error,
+                                "failed to configure TCP liveness for negotiated hold time zero"
+                            );
+                            self.record_transport_cause(format!(
+                                "TCP liveness socket options failed with negotiated hold time 0: \
+                                 {error}"
+                            ));
+                            tcp_liveness_failed = true;
+                        }
+                    }
+
                     if matches!(new, SessionState::Idle | SessionState::Active) {
                         // Facts about how this connection ended. SessionDown
                         // consumes them before an Established exit reaches
@@ -1246,6 +1281,17 @@ impl PeerSession {
                                 "failed to send BackToIdle notification"
                             );
                         }
+                    }
+
+                    // The socket liveness options were refused. Fail the
+                    // connection only now that OpenConfirm's observers have
+                    // run, and emit no further state from this turn.
+                    #[cfg(target_os = "linux")]
+                    if tcp_liveness_failed {
+                        self.abort_connection().await;
+                        self.handle_tcp_disconnect();
+                        follow_up.push(Event::TcpConnectionFails);
+                        return follow_up;
                     }
 
                     // Auto-restart: when the FSM falls back to Idle after
