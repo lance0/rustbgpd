@@ -3499,22 +3499,34 @@ FIB runtime. The actor is still default-off; configure at least one
 | `bgp_fib_routes_rejected_total{reason="route_limit_exceeded"}` | Desired route suppressed because the table exceeded its `max_routes` hard cap; existing owned rows are frozen in place |
 | `bgp_fib_kernel_failures_total{action="setup"}` | Runtime could not open the Linux FIB programming surface at startup |
 | `bgp_fib_kernel_failures_total{action="dump"}` | Runtime could not dump configured route tables during a reconcile pass |
-| `bgp_fib_kernel_failures_total{action="install"}` | Kernel rejected an add operation for a reason other than a classified unresolved next hop |
-| `bgp_fib_kernel_failures_total{action="replace"}` | Kernel rejected a replace operation for a reason other than a classified unresolved next hop |
-| `bgp_fib_kernel_failures_total{action="remove"}` | Kernel rejected a remove operation |
+| `bgp_fib_kernel_failures_total{action="install"}` | An add failed or its outcome is unknown; classified unresolved next hops are counted separately |
+| `bgp_fib_kernel_failures_total{action="replace"}` | A replacement failed or its outcome is unknown; classified unresolved next hops are counted separately |
+| `bgp_fib_kernel_failures_total{action="remove"}` | A removal failed or its outcome is unknown |
 | `bgp_fib_owned_state_persist_failures_total` | A write of `<runtime_state_dir>/fib-owned.json` failed (for example a full or read-only filesystem). While the write fails, route installs and replacements are held with status `failed` / `owned_state_persist_failed:*`; removals continue, and the next reconcile retries the write |
 | `bgp_dataplane_reconcile_planning_failures_total{actor="general_fib",reason}` | Pre-kernel planning aborts; the last successful status snapshot and all kernel/ownership state remain unchanged |
+| `bgp_fib_consecutive_planning_failures` | Consecutive pre-kernel planning failures, capped at 3. A complete plan for the active tables clears the gauge, even if a later kernel operation fails. No configured tables and no owned routes also clears it. Cancellation, a failed receipt write or a rejected table edit cannot clear the streak |
 | `bgp_kernel_route_notify_dropped_total{actor,reason="channel_full"}` | Kernel route-event wake feed dropped an event before the FIB or BLACKHOLE reconciler could consume it; periodic reconcile remains the repair backstop |
 | `bgp_kernel_route_notify_subscription_failures_total{actor,group}` | The FIB or BLACKHOLE reconciler failed to subscribe to an IPv4/IPv6 route multicast group and is running with periodic-only kernel-drift repair |
 | `bgp_netlink_subscription_overruns_total{actor}` | The kernel reported a receive-buffer overrun to the `link_carrier`, `general_fib`, `blackhole_discard`, or `fast_external_failover` NETLINK_ROUTE actor. Each increment is one overrun notification—not a count of lost events—and proves only that one or more multicast events may have been lost |
 | `bgp_session_notification_outstanding` | Current lossless session notifications from sender entry through successful PeerManager dequeue. This includes synchronous in-flight reservations plus queued notifications; handling occurs after the value is decremented. |
 | `bgp_session_notification_outstanding_high_watermark` | Monotonic daemon-lifetime high-water mark of that outstanding population. It resets only when the daemon restarts and is not an exact per-flap or per-round peak. |
 
+If the general FIB worker loses the kernel's reply to a route change, it
+reports the operation as failed. The route may still have changed. The worker
+uses a fresh socket to check the kernel table before deciding whether to retry.
+`/dp-readyz` reports worker progress, not whether a particular route was installed.
+
 Alert on recent planning aborts without assuming the status RPC was refreshed:
 
 ```promql
 increase(bgp_dataplane_reconcile_planning_failures_total[10m]) > 0
 ```
+
+The example `BgpFibPlanningStalled` alert fires when Prometheus observes three
+consecutive planning failures. A prefix withdrawn from the RIB may still be in
+the kernel. Compare `rbgp rib fib --json` with `ip route show table TABLE`;
+clearing the alert does not prove that a particular route was removed.
+`/dp-readyz` can stay ready because the worker is still making attempts.
 
 Correlate `actor` and bounded `reason` with the structured warning; its `stage`
 field is diagnostic context, not a metric label. General-FIB shutdown
@@ -3774,7 +3786,7 @@ per-cache readiness metrics and RTR logs for those questions.
 | `evpn_duplicate_mac_quarantine_active{vni,mac}` | `1` while `action = "suppress_local"` is actively suppressing local Type 2 originations for that key; returns to `0` after timed recovery |
 | `evpn_ip_vrf_observed_routes{vrf}` | Kernel routes currently eligible for Type 5 origination from each configured IP-VRF |
 | `evpn_ip_vrf_observed_routes_filtered_total{vrf,reason}` | Kernel routes rejected by the bounded IP-VRF observation classifier |
-| `evpn_ip_vrf_origination_suppressed_total{vrf,reason}` | Type 5 candidates withheld because the IP-VRF is not ready or the address family does not match |
+| `evpn_ip_vrf_origination_suppressed_total{vrf,reason}` | Type 5 candidates withheld because the IP-VRF is not ready, the address family does not match, or the overlay index (interface-less, GW-IP or ESI form) is invalid |
 | `evpn_ip_vrf_originated_routes{vrf}` | Locally originated Type 5 routes currently advertised from each IP-VRF |
 | `evpn_ip_vrf_installed_routes{vrf}` | Remote Type 5 routes currently owned in each IP-VRF kernel table |
 | `evpn_ip_vrf_remote_prefix_drops{vrf,reason}` | Current remote Type 5 projection drops by bounded IP-VRF/reason labels. Overlay-index reasons include `overlay_index_no_linked_l2vni`, `unresolved_overlay_index_gateway`, and `ambiguous_overlay_index_gateway`; `vrf="_unscoped"` means the drop happened before a configured IP-VRF could be selected. `non_zero_ethernet_tag` counts routes for a configured IP-VRF that carry a non-zero Ethernet Tag; Type 5 VLAN-aware bundle routes are not imported. |

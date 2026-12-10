@@ -3,6 +3,28 @@
 This changelog covers the independently versioned `rustbgpd-rpki` crate.
 Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 
+**[Unreleased]**
+
+- `VrpTable::validate` binary-searches each covering group's auth vector
+  for the origin instead of scanning every entry, and
+  `VrpTable::covering_vrps` bulk-counts the non-authorizing tail once its
+  bounded row set is full. Results are unchanged, including for
+  duplicate origins with different max-lengths (one differential test
+  pins exact row and omitted equality against the previous scan on
+  randomized tables). No public API changes.
+
+- `RtrClient::with_record_limits` raises the per-transaction record cap
+  with the configured per-cache cap when that cap exceeds the
+  4,000,000-record default: a `max_records_per_cache` above the default
+  could previously make a cache refuse a transaction of
+  `MAX_TRANSACTION_RECORDS + 1` records, higher than the cap the
+  operator configured. The wire-byte budget (256 MiB) still backstops
+  the raise, and how early it binds depends on the PDU mix: at most
+  22M records fit in it (the 12-byte ASPA withdrawal PDU, the
+  smallest), and larger PDUs hit it sooner (8.4M of the 32-byte IPv6
+  Prefix PDU), so a 9M-record transaction can still fail on bytes
+  with a 10M cap. No public API changes.
+
 ## 0.10.1 - 2026-11-15
 
 - Add the hidden `VrpManager::with_test_precommit_panic_on` fault hook for

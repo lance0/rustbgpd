@@ -1142,6 +1142,41 @@ impl PeerSession {
                         new != SessionState::Idle || self.known_prefix_count() == 0,
                         "session reached Idle holding imported routes without SessionDown"
                     );
+                    // Negotiation stops the initial Hold timer here. Do not
+                    // wait for Established: the remote KEEPALIVE may never arrive.
+                    // A refused socket option fails closed after this
+                    // transition's observers below, so OpenConfirm is still
+                    // published; the connection is abandoned afterwards.
+                    #[cfg(target_os = "linux")]
+                    let mut tcp_liveness_failed = false;
+                    #[cfg(target_os = "linux")]
+                    if new == SessionState::OpenConfirm
+                        && self
+                            .fsm
+                            .negotiated()
+                            .is_some_and(|negotiated| negotiated.hold_time == 0)
+                    {
+                        let armed = self
+                            .read_half
+                            .as_ref()
+                            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotConnected))
+                            .and_then(|half| {
+                                crate::socket_opts::arm_zero_hold_liveness(half.as_ref())
+                            });
+                        if let Err(error) = armed {
+                            warn!(
+                                peer = %self.peer_label,
+                                error = %error,
+                                "failed to configure TCP liveness for negotiated hold time zero"
+                            );
+                            self.record_transport_cause(format!(
+                                "TCP liveness socket options failed with negotiated hold time 0: \
+                                 {error}"
+                            ));
+                            tcp_liveness_failed = true;
+                        }
+                    }
+
                     if matches!(new, SessionState::Idle | SessionState::Active) {
                         // Facts about how this connection ended. SessionDown
                         // consumes them before an Established exit reaches
@@ -1246,6 +1281,17 @@ impl PeerSession {
                                 "failed to send BackToIdle notification"
                             );
                         }
+                    }
+
+                    // The socket liveness options were refused. Fail the
+                    // connection only now that OpenConfirm's observers have
+                    // run, and emit no further state from this turn.
+                    #[cfg(target_os = "linux")]
+                    if tcp_liveness_failed {
+                        self.abort_connection().await;
+                        self.handle_tcp_disconnect();
+                        follow_up.push(Event::TcpConnectionFails);
+                        return follow_up;
                     }
 
                     // Auto-restart: when the FSM falls back to Idle after
@@ -1735,6 +1781,33 @@ impl PeerSession {
                                 )
                             })
                     });
+                    // Remember which connection the retained routes came
+                    // from, so a confirmed interface-down that arrives after
+                    // this transport loss can still purge them. The session
+                    // id is published even when no connection stamp could be
+                    // taken: the RIB retains the rows either way, and purge
+                    // ownership must not depend on link identity.
+                    let ebgp = self.peer_is_ebgp();
+                    let would_retain = gr_update.is_some();
+                    let retained = gr_update.as_ref().map(|_| super::RetainedConnection {
+                        connection: self.connection,
+                        ebgp,
+                        session_id: self.session_identity.id,
+                    });
+                    // One locked decision. A committed chain that still owes
+                    // its replay withholds GR/LLGR, and the `PeerDown` below
+                    // withdraws the rows it may deny plus any retention an
+                    // earlier connection left for the peer. A provisional
+                    // install that has not committed keeps the retention and
+                    // binds it for the enclosing commit. Deciding and writing
+                    // together keeps a racing commit from claiming this end.
+                    let retain = self.gr_retained_connection.finish_connection(
+                        retained,
+                        &self.peer_label,
+                        |afi, safi| self.has_routes_in_family(afi, safi),
+                    );
+                    self.observing_basic_refresh = false;
+                    let gr_update = gr_update.filter(|_| retain);
                     self.established
                         .publish_end_retention(crate::handle::SessionEndRetention {
                             // A session goes down before Established too, by a
@@ -1744,23 +1817,6 @@ impl PeerSession {
                             theirs: gr_update.is_some(),
                             ours_for,
                         });
-                    // Remember which connection the retained routes came
-                    // from, so a confirmed interface-down that arrives after
-                    // this transport loss can still purge them. The session
-                    // id is published even when no connection stamp could be
-                    // taken: the RIB retains the rows either way, and purge
-                    // ownership must not depend on link identity. Publishing
-                    // this connection's retention is also the only point
-                    // that binds a changed install's still-unrefreshed claim
-                    // to it; a non-retaining end and the next Established
-                    // epoch both clear that claim instead.
-                    let ebgp = self.peer_is_ebgp();
-                    self.gr_retained_connection
-                        .finish_connection(gr_update.as_ref().map(|_| super::RetainedConnection {
-                            connection: self.connection,
-                            ebgp,
-                            session_id: self.session_identity.id,
-                        }));
 
                     self.negotiated = None;
                     self.ipv6_unicast_withheld = false;
@@ -1822,9 +1878,23 @@ impl PeerSession {
                     // unsent, and their inventory is released off this turn.
                     self.retire_off_turn(None);
 
-                    let rib_msg = gr_update.unwrap_or(RibUpdate::PeerDown {
-                        peer: self.rib_peer(),
-                        session_id: self.session_identity.id,
+                    let rib_msg = gr_update.unwrap_or_else(|| {
+                        let peer_down = RibUpdate::PeerDown {
+                            peer: self.rib_peer(),
+                            session_id: self.session_identity.id,
+                        };
+                        if would_retain {
+                            // The replay debt converted a would-be-retaining
+                            // end into a purge. Keep the late-end ownership
+                            // check: once this actor is gone, the RIB must
+                            // not withdraw another session's retention or a
+                            // deleted neighbor's rows on this end's word.
+                            super::inbound::late_session_end(peer_down)
+                        } else {
+                            // An ordinary non-retaining end is authoritative
+                            // for this registration, as before.
+                            peer_down
+                        }
                     });
                     let _ = self.send_to_rib(rib_msg);
                 }

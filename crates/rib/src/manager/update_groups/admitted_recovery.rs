@@ -121,24 +121,9 @@ pub(in crate::manager) enum ReplayRoom {
     Never,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::manager) enum FailureCause {
-    PeerLimit,
-    DaemonLimit,
-    AllocationFailure,
-    MissingProof,
-}
-
-impl FailureCause {
-    pub(in crate::manager) const fn as_str(self) -> &'static str {
-        match self {
-            Self::PeerLimit => "peer_limit",
-            Self::DaemonLimit => "daemon_limit",
-            Self::AllocationFailure => "allocation_failure",
-            Self::MissingProof => "missing_proof",
-        }
-    }
-}
+/// The one fallback-cause vocabulary: the shared telemetry enum, aliased to
+/// the name the module's users were written against. Labels unchanged.
+pub(in crate::manager) use rustbgpd_telemetry::reason_labels::UpdateGroupRecoveryFallbackCause as FailureCause;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::manager) struct Failure {

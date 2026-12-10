@@ -5,7 +5,9 @@ use std::sync::Arc;
 use prometheus::Encoder;
 use rustbgpd_fsm::SessionState;
 use rustbgpd_rib::AttrSet;
-use rustbgpd_rib::{EvpnRouteEvent, RibUpdate, RouteEvent, RouteEventType};
+use rustbgpd_rib::{
+    EvpnRouteEvent, EvpnRouteEventHistoryPage, RibUpdate, RouteEvent, RouteEventType,
+};
 use rustbgpd_telemetry::BgpMetrics;
 use rustbgpd_transport::RemovePrivateAs;
 use rustbgpd_wire::{
@@ -188,7 +190,10 @@ pub(crate) fn spawn_fake_rib() -> (mpsc::Sender<RibUpdate>, broadcast::Sender<Ar
                     let _ = reply.send(evpn_events_tx_for_task.subscribe());
                 }
                 RibUpdate::QueryEvpnRouteEventHistory { reply, .. } => {
-                    let _ = reply.send(Vec::new());
+                    let _ = reply.send(EvpnRouteEventHistoryPage {
+                        events: Vec::new(),
+                        has_more: false,
+                    });
                 }
                 _ => {}
             }
@@ -216,32 +221,52 @@ pub(crate) fn spawn_fake_rib_with_evpn_history(
                     rd,
                     event_types,
                     limit,
+                    before_seq,
                     reply,
                 } => {
-                    let limit = if limit == 0 { 4096 } else { limit.min(4096) };
-                    let mut events: Vec<_> = history
+                    let max_page = rustbgpd_rib::manager::EVPN_ROUTE_EVENT_HISTORY_MAX_PAGE_SIZE;
+                    let limit = if limit == 0 {
+                        max_page
+                    } else {
+                        limit.min(max_page)
+                    };
+                    let newest_seq = u64::try_from(history.len()).unwrap_or(0);
+                    let skip = match before_seq {
+                        None => 0,
+                        Some(bound) if bound <= 1 => history.len(),
+                        Some(bound) => {
+                            usize::try_from(newest_seq.saturating_add(1).saturating_sub(bound))
+                                .unwrap_or(usize::MAX)
+                        }
+                    };
+                    let mut matched = history
                         .iter()
                         .rev()
-                        .filter(|event| {
+                        .enumerate()
+                        .skip(skip)
+                        .filter(|(_, event)| {
                             route_type.is_none_or(|route_type| event.key.route_type() == route_type)
                         })
-                        .filter(|event| {
+                        .filter(|(_, event)| {
                             rd.is_none_or(|rd| {
                                 rustbgpd_rib::event::evpn_key_rd(&event.key) == Some(rd)
                             })
                         })
-                        .filter(|event| {
+                        .filter(|(_, event)| {
                             event_types.is_empty() || event_types.contains(&event.event_type)
                         })
-                        .filter(|event| match peer {
+                        .filter(|(_, event)| match peer {
                             Some(peer) => event.involves(peer, peer_interface.as_deref()),
                             None => true,
-                        })
-                        .take(limit)
-                        .cloned()
-                        .collect();
+                        });
+                    let mut events = Vec::new();
+                    for (rev_idx, event) in matched.by_ref().take(limit) {
+                        let seq = newest_seq.saturating_sub(u64::try_from(rev_idx).unwrap_or(0));
+                        events.push((seq, event.clone()));
+                    }
+                    let has_more = matched.next().is_some();
                     events.reverse();
-                    let _ = reply.send(events);
+                    let _ = reply.send(EvpnRouteEventHistoryPage { events, has_more });
                 }
                 _ => {}
             }
@@ -268,7 +293,10 @@ pub(crate) fn spawn_fake_evpn_rib() -> (
                     let _ = reply.send(evpn_events_tx_for_task.subscribe());
                 }
                 RibUpdate::QueryEvpnRouteEventHistory { reply, .. } => {
-                    let _ = reply.send(Vec::new());
+                    let _ = reply.send(EvpnRouteEventHistoryPage {
+                        events: Vec::new(),
+                        has_more: false,
+                    });
                 }
                 _ => {}
             }

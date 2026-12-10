@@ -1,8 +1,14 @@
+# Explicit epoch-1 posture: all peers here share the lab ASN, so no
+# eBGP session exists for RFC 8212 policy chains to guard.
+config_epoch = 1
+
 [global]
 asn = 65001
 router_id = "10.97.0.1"
 cluster_id = "10.97.0.1"
 listen_port = 179
+
+ebgp_requires_policy = false
 
 [global.telemetry]
 prometheus_addr = "127.0.0.1:9179"

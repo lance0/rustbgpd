@@ -326,8 +326,11 @@ groups:
             or above 80% of its finite {{ $labels.family }} ({{ $labels.stage }})
             max-prefix limit for
             10 minutes. Continued accepted-route growth can exhaust
-            bgp_max_prefix_headroom and eventually trigger Cease / Maximum
-            Number of Prefixes Reached.
+            bgp_max_prefix_headroom. What happens at the limit follows the
+            peer's configured max-prefix action: only Shutdown tears the
+            session down with Cease / Maximum Number of Prefixes Reached;
+            Block stops accepting and Warning only logs, so with those
+            actions the session stays up.
 
       - alert: BgpDynamicNeighborSlotsNearLimit
         # Both gauges are process-global and label-free before scrape labels.
@@ -449,6 +452,18 @@ groups:
             discard admission transition(s) for {{ $labels.reason }} on
             {{ $labels.instance }} in the last 10 minutes. Inspect the active
             population, configured cap, and install token-bucket settings.
+
+      - alert: BgpFibPlanningStalled
+        expr: bgp_fib_consecutive_planning_failures >= 3
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "General FIB planning failed three consecutive times on {{ $labels.instance }}"
+          description: >-
+            Withdrawn prefixes may still be installed. Check the general_fib
+            planning warning for the failing stage and compare rbgp rib fib
+            with the configured kernel tables.
 
       - alert: RpkiVrpTableEmpty
         # Series only exist once an RTR cache has delivered data, so

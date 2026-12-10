@@ -2294,8 +2294,12 @@ class RetirementReceiptTests(unittest.TestCase):
         original = source.read_text()
         changed = receipt.retirement_control(original)
         self.assertIn("        drop(vpn_group_stage);\n", changed)
+        # The control's end anchor, spelled the same way the receipt does.
+        anchor = ("        crate::adj_rib_out::release_hash_map(&mut vpn_group_stage, &mut || {\n"
+                  "            self.replacement_checkpoint_at(\"selection_vpn\", false);\n"
+                  "        });\n")
         self.assertEqual(changed.split("        drop(vpn_group_stage);\n", 1)[1],
-                         original.split("        crate::adj_rib_out::release_hash_map(&mut vpn_group_stage, &mut checkpoint);\n", 1)[1])
+                         original.split(anchor, 1)[1])
         with self.assertRaises(receipt.InvalidReceipt):
             receipt.retirement_control(changed)
 

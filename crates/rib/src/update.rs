@@ -595,7 +595,7 @@ mod update_group_classifier_tests {
 }
 
 use crate::best_path::BestPathReason;
-use crate::event::{EvpnRouteEvent, RouteEvent};
+use crate::event::{EvpnRouteEvent, EvpnRouteEventHistoryPage, RouteEvent};
 use crate::route::{
     BgpLsRibRoute, BgpLsRouteKey, EvpnRibRoute, FibInstallCandidate, FlowSpecRoute,
     LabeledRibRoute, LabeledRibRouteKey, Route, RtcRibRoute, RtcRibRouteKey, VpnRibRoute,
@@ -3859,11 +3859,15 @@ pub enum RibUpdate {
         rd: Option<rustbgpd_wire::RouteDistinguisher>,
         /// Optional event type filter. Empty = all EVPN event types.
         event_types: std::collections::BTreeSet<crate::event::RouteEventType>,
-        /// Maximum events to return from the recent window. 0 = manager default.
+        /// Maximum events to return in one page. 0 uses the server page cap,
+        /// and larger values clamp to the same cap.
         limit: usize,
-        /// Response channel carrying events ordered oldest-to-newest within
-        /// the selected recent window.
-        reply: oneshot::Sender<Vec<EvpnRouteEvent>>,
+        /// Optional exclusive upper sequence bound for paging older retained
+        /// events; `None` starts from the newest retained event.
+        before_seq: Option<u64>,
+        /// Response channel carrying one page of events ordered oldest-to-newest
+        /// plus the cursor for older matching events.
+        reply: oneshot::Sender<EvpnRouteEventHistoryPage>,
     },
     /// End-of-RIB marker received from a peer for a given address family.
     EndOfRib {

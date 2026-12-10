@@ -991,10 +991,19 @@ without touching the running container:
 docker run --rm \
   --user=root \
   --cap-drop=ALL \
+  --cap-add=NET_RAW \
   --mount=type=bind,source=/etc/rustbgpd,target=/etc/rustbgpd,readonly \
   ghcr.io/lance0/rustbgpd:0.86.0 \
   rustbgpd --check --strict /etc/rustbgpd/config.toml
 ```
+
+`--cap-add=NET_RAW` matters when the config uses interface-only neighbor
+discovery: the preflight's `--check` probes a raw socket, and
+`--cap-drop=ALL` alone makes it exit 1 there — the same requirement the
+daemon's own container run carries for those neighbors (see
+[kernel dataplane privileges](#kernel-dataplane-opt-in-privilege-drop-in)).
+Configs with only statically addressed neighbors can drop the flag from
+this preflight command.
 
 Only enable the service after that check succeeds:
 
@@ -1913,7 +1922,7 @@ short version for first deployment:
 | Session won't establish | `rbgp neighbor <addr>` + `journalctl -u rustbgpd -p warning` (or, from JSON logs, `journalctl -u rustbgpd -o cat \| jq -c 'select(.level=="WARN" or .level=="ERROR")'`) |
 | Routes received but not installed | `rbgp rib`, then `rbgp rib received <peer> --rejected`; for the statement-level trace, `rbgp policy explain --neighbor <peer> --prefix <CIDR> --direction import` (opt-in: needs `[policy.explain] enabled = true`) |
 | Reload didn't change behavior | `rbgp config last-reload` for pending restart-required fields and the outcome (`known_partial` lists unapplied identities), then `rbgp config diff /etc/rustbgpd/config.toml` for edits the running config does not hold, such as restart-required fields; cross-reference the [reload matrix](../reference/reload-matrix.md). `rustbgpd --diff` compares two files, so it reports no changes once the new file is installed |
-| FIB programming failures | `bgp_fib_kernel_failures_total` Prometheus counter + `journalctl -u rustbgpd -g 'failed to apply general FIB route op'` |
+| FIB programming failures | `bgp_fib_kernel_failures_total` + `journalctl -u rustbgpd -g 'failed to apply general FIB route op\|general FIB route outcome is unknown'`; an unknown outcome means the kernel may have applied the change |
 | FIB or BLACKHOLE planning stops before kernel access | `increase(bgp_dataplane_reconcile_planning_failures_total[10m]) > 0` + matching structured warning; status remains the last successful snapshot |
 | EVPN-specific issues | [`evpn-vtep-troubleshooting.md`](evpn-vtep-troubleshooting.md) |
 | Anything not above | [`OPERATIONS.md`](../reference/operations.md) "Debugging" section |

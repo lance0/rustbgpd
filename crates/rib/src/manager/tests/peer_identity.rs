@@ -273,11 +273,18 @@ async fn route_event_history_keeps_the_endpoint_each_event_recorded() {
                 rd: None,
                 event_types: std::collections::BTreeSet::new(),
                 limit: 0,
+                before_seq: None,
                 reply,
             })
             .await
             .unwrap();
-            response.await.unwrap()
+            response
+                .await
+                .unwrap()
+                .events
+                .into_iter()
+                .map(|(_, event)| event)
+                .collect::<Vec<_>>()
         }
     };
     let old = IpAddr::V4(old);
@@ -367,11 +374,18 @@ async fn evpn_event_history_keeps_current_and_previous_scopes_after_release() {
             rd: None,
             event_types: BTreeSet::new(),
             limit: 0,
+            before_seq: None,
             reply,
         })
         .await
         .unwrap();
-        let events = response.await.unwrap();
+        let events: Vec<_> = response
+            .await
+            .unwrap()
+            .events
+            .into_iter()
+            .map(|(_, event)| event)
+            .collect();
         assert_eq!(
             events
                 .iter()
