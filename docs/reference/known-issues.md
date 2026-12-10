@@ -201,8 +201,10 @@ resolved.
   candidate `0413cfd82` (v0.85.0) and 115–123 ms over five runs on main
   `7d24a5ac3` (untagged, after v0.84.0). The rise in v0.86.0 comes from
   bounding small UPDATE envelopes in the shared ingest queue, described in
-  the reload entry below. The project's target is under 50 ms, so this is
-  a miss, not a pass. Each figure is a run's worst wait, not a typical one.
+  the reload entry below. In untimed runs on later main, a quieter sender
+  (one UPDATE in flight, one every 250 ms) waited at most 111–130 ms in
+  this window. The project's target is under 50 ms, so this is a miss, not
+  a pass. Each figure is a run's worst wait, not a typical one.
   All runs used one lab host and the skewed pacing-window workload in
   the [reload-stall harness](../../bench/scale/reloadstall/README.md): 700
   route-server clients and a base table of 400,400 IPv4 prefixes in total
@@ -236,11 +238,16 @@ resolved.
   export encode runs, so the refresh answers overlap the encode and the
   RIB works through queued UPDATEs more slowly during a reload. Small
   UPDATE envelopes in the shared ingest queue are now bounded: a source
-  with more than two unacknowledged UPDATEs waits for ingest credit behind
-  bulk and refresh envelopes. The harness's unrelated sender, one UPDATE
-  every 20 ms, is such a source; a sender with at most two unacknowledged
-  UPDATEs is not metered, and has not been measured separately. Work
-  continues on the reload-window waits; there is no known workaround.
+  with more than two small envelopes still queued toward the RIB waits for
+  ingest credit behind bulk and refresh envelopes. The harness's unrelated
+  sender, one UPDATE every 20 ms, is such a source; about three quarters
+  of its reload-window wait was this ingest-credit metering. A sender with
+  no more than two small UPDATE envelopes queued is not metered. In four
+  untimed runs on later main, after the pre-staging change, such a sender
+  (one UPDATE in flight, one every 250 ms) never waited for ingest credit
+  and waited at most 25–55 ms per reload window, behind queued
+  route-refresh answers in the RIB, and 111–130 ms in the bulk window.
+  Work continues on the reload-window waits; there is no known workaround.
   The earlier measurement, on release candidate `0413cfd82` (v0.85.0), was
   45 and 60 ms in one run, and the `7d24a5ac3` runs measured 49.9–64.0 ms.
   When every client's export policy changed at each reload, the
