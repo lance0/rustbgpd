@@ -80,6 +80,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use rustbgpd_policy::PolicyChain;
 use rustbgpd_rpki::VrpTable;
 use rustbgpd_telemetry::BgpMetrics;
+use rustbgpd_telemetry::metrics::RibActorWorkUnit;
 use rustbgpd_telemetry::metrics::RibInboundOvertakeSeam;
 use rustbgpd_telemetry::metrics::RibPeerSeries;
 use rustbgpd_telemetry::metrics::RibPolicyTransitionOutcome;
@@ -3177,7 +3178,7 @@ impl RibManager {
         let started = std::time::Instant::now();
         self.gc_attr_intern();
         self.metrics
-            .observe_rib_actor_work("attribute_gc", started.elapsed());
+            .observe_rib_actor_work(RibActorWorkUnit::AttributeGc, started.elapsed());
     }
 
     /// Amortize the whole-table sweep across received batches of every family

@@ -401,9 +401,51 @@ pub const RPKI_TASKS: [&str; 3] = [
     RPKI_TASK_ASPA_FORWARDER,
 ];
 
-/// Closed labels for RIB ingest components. Distribution can serve readiness
-/// internally; these component durations do not bound readiness latency.
-const RIB_ACTOR_WORK_UNITS: [&str; 7] = [
+/// Closed `work_unit` vocabulary of
+/// `bgp_rib_actor_work_duration_seconds`. The RIB passes the enum, never a
+/// string literal, so a typo cannot create an unseeded series.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RibActorWorkUnit {
+    RouteChunk,
+    DistributeFlush,
+    ExactExportRetire,
+    AttributeGc,
+    FlowspecValidation,
+    SourceDepartureInput,
+    SourceDeparturePrivate,
+}
+
+impl RibActorWorkUnit {
+    pub const ALL: [Self; 7] = [
+        Self::RouteChunk,
+        Self::DistributeFlush,
+        Self::ExactExportRetire,
+        Self::AttributeGc,
+        Self::FlowspecValidation,
+        Self::SourceDepartureInput,
+        Self::SourceDeparturePrivate,
+    ];
+
+    /// The `work_unit` label value. Byte-stable: the label values are a
+    /// compatibility surface, pinned by test.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RouteChunk => "route_chunk",
+            Self::DistributeFlush => "distribute_flush",
+            Self::ExactExportRetire => "exact_export_retire",
+            Self::AttributeGc => "attribute_gc",
+            Self::FlowspecValidation => "flowspec_validation",
+            Self::SourceDepartureInput => "source_departure_input",
+            Self::SourceDeparturePrivate => "source_departure_private",
+        }
+    }
+}
+
+/// The `RIB_ACTOR_WORK_UNITS` label strings, in
+/// [`RibActorWorkUnit::ALL`] order; the pinning test asserts they equal
+/// `as_str` of every variant.
+const RIB_ACTOR_WORK_UNITS: [&str; RibActorWorkUnit::ALL.len()] = [
     "route_chunk",
     "distribute_flush",
     "exact_export_retire",
@@ -3170,10 +3212,10 @@ impl BgpMetrics {
             Opts::new(
                 "evpn_ip_vrf_origination_suppressed_total",
                 "EVPN Type 5 origination candidates suppressed (Gate 9 slice 6b), \
-                 per VRF and reason. `reason` ∈ {not_ready, family_mismatch}. The \
-                 `not_ready` arm bumps once per pending observation each reconcile \
-                 pass while the VRF is NotReady so the operator can see why a route \
-                 is not on the wire.",
+                 per VRF and reason. `reason` ∈ {not_ready, family_mismatch, \
+                 invalid_overlay_index}. The `not_ready` arm bumps once per pending \
+                 observation each reconcile pass while the VRF is NotReady so the \
+                 operator can see why a route is not on the wire.",
             ),
             &["vrf", "reason"],
         )
@@ -6916,9 +6958,10 @@ impl BgpMetrics {
     /// Record RFC 9234 OPEN-time Role-Mismatch rejection.
     ///
     /// `local_role` and `remote_role` are bounded strings — one of
-    /// `{provider, route_server, route_server_client, customer, peer, none}`.
-    /// The label cardinality is fixed at 6×6 = 36 per peer; absent roles
-    /// (peer didn't advertise, or we didn't configure) become `"none"`.
+    /// `{provider, route_server, route_server_client, customer, peer,
+    /// unrecognized, none}`, the seven values the operator docs list;
+    /// absent roles (peer didn't advertise, or we didn't configure)
+    /// become `"none"`.
     pub fn record_role_mismatch(&self, peer: &str, local_role: &str, remote_role: &str) {
         self.0
             .role_mismatch
@@ -7398,29 +7441,32 @@ impl BgpMetrics {
 
     /// Observe one RIB actor work component.
     ///
-    /// `work_unit` is one of the bounded `route_chunk`, `distribute_flush`,
-    /// `exact_export_retire`, `attribute_gc`, `flowspec_validation`,
-    /// `source_departure_input`, or `source_departure_private` labels.
-    /// Components may service readiness internally or run consecutively; their
+    /// `work_unit` is a [`RibActorWorkUnit`], the closed vocabulary of the
+    /// `bgp_rib_actor_work_duration_seconds` `work_unit` label. Components
+    /// may service readiness internally or run consecutively; their
     /// durations do not bound readiness latency.
-    pub fn observe_rib_actor_work(&self, work_unit: &str, duration: std::time::Duration) {
+    ///
+    /// # Panics
+    ///
+    /// Panics if `work_unit` is not in [`RibActorWorkUnit::ALL`]; the enum
+    /// is closed, so every variant is.
+    pub fn observe_rib_actor_work(
+        &self,
+        work_unit: RibActorWorkUnit,
+        duration: std::time::Duration,
+    ) {
         let inner = &self.0;
-        let Some(slot) = RIB_ACTOR_WORK_UNITS
+        let label = work_unit.as_str();
+        let slot = RibActorWorkUnit::ALL
             .iter()
-            .position(|unit| *unit == work_unit)
-        else {
-            inner
-                .rib_actor_work_duration_seconds
-                .with_label_values(&[work_unit])
-                .observe(duration.as_secs_f64());
-            return;
-        };
+            .position(|candidate| *candidate == work_unit)
+            .expect("every RibActorWorkUnit is in ALL");
         inner.rib_actor_work_children[slot]
             .get_or_init(|| {
                 inner.series_resolves.fetch_add(1, Ordering::Relaxed);
                 inner
                     .rib_actor_work_duration_seconds
-                    .with_label_values(&[work_unit])
+                    .with_label_values(&[label])
             })
             .observe(duration.as_secs_f64());
     }
@@ -7767,7 +7813,7 @@ impl BgpMetrics {
 
     /// Increment the EVPN Type 5 origination-suppressed counter for
     /// one `(vrf, reason)` by the given delta (Gate 9 slice 6b).
-    /// `reason ∈ {not_ready, family_mismatch}`.
+    /// `reason ∈ {not_ready, family_mismatch, invalid_overlay_index}`.
     pub fn add_evpn_ip_vrf_origination_suppressed(&self, vrf: &str, reason: &str, delta: u64) {
         if delta == 0 {
             return;
@@ -10421,7 +10467,10 @@ mod tests {
         // over-deadline share can only be interpolated.
         assert!(expected_buckets.contains(&0.200_f64.to_bits()));
 
-        m.observe_rib_actor_work("distribute_flush", std::time::Duration::from_millis(12));
+        m.observe_rib_actor_work(
+            RibActorWorkUnit::DistributeFlush,
+            std::time::Duration::from_millis(12),
+        );
         let observed =
             gathered_histogram_series(&m, "bgp_rib_actor_work_duration_seconds", "work_unit");
         assert_eq!(observed["distribute_flush"].0, 1);
@@ -12000,7 +12049,7 @@ mod tests {
             m.set_loc_rib_prefixes("ipv4_unicast", count);
             m.set_loc_rib_prefixes("ipv6_unicast", count + 1);
             m.observe_rib_actor_work(
-                "route_chunk",
+                RibActorWorkUnit::RouteChunk,
                 std::time::Duration::from_millis(u64::from(round)),
             );
             m.observe_rib_actor_turn(
@@ -12043,11 +12092,37 @@ mod tests {
         assert_eq!(families(&m), families(&reference));
     }
 
-    /// One call carrying an unknown usage between two known ones for the
-    /// same family scrapes the last value, as the unbound writer would.
-    /// Red proof: keeping the cached usage child across the removal in the
-    /// same call writes the last value to the removed child, and the series
-    /// is absent.
+    /// The `work_unit` label values are a compatibility surface: the enum
+    /// exists so a typo cannot create an unseeded series, and this pins the
+    /// emitted labels byte-for-byte and their coverage of every variant.
+    #[test]
+    fn rib_actor_work_unit_labels_are_the_pinned_strings() {
+        const PINNED: [(&str, &str); 7] = [
+            ("route_chunk", "RouteChunk"),
+            ("distribute_flush", "DistributeFlush"),
+            ("exact_export_retire", "ExactExportRetire"),
+            ("attribute_gc", "AttributeGc"),
+            ("flowspec_validation", "FlowspecValidation"),
+            ("source_departure_input", "SourceDepartureInput"),
+            ("source_departure_private", "SourceDeparturePrivate"),
+        ];
+        for (label, _) in PINNED {
+            assert!(
+                RIB_ACTOR_WORK_UNITS.contains(&label),
+                "work-unit label {label} fell out of the seeded set"
+            );
+        }
+        let all: Vec<&str> = RibActorWorkUnit::ALL
+            .iter()
+            .map(|unit| unit.as_str())
+            .collect();
+        assert_eq!(
+            all,
+            PINNED.map(|(label, _)| label),
+            "every variant's as_str must be byte-identical to the pinned labels"
+        );
+    }
+
     #[test]
     fn rib_peer_series_usage_after_an_unknown_usage_in_one_call() {
         let m = BgpMetrics::new();
