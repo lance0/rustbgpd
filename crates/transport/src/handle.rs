@@ -41,7 +41,10 @@ pub enum ImportPolicyInstall {
     /// command can slip past it.
     Change,
     /// Reinstating the chain the manager already records as running
-    /// (rollback, compensation, adoption). Never refused.
+    /// (rollback, compensation, adoption). Never refused. An Established
+    /// session whose chain the restore actually moves owes the replay its
+    /// restoring refresh will deliver; the restore commits that obligation
+    /// itself, since no later commit runs for it.
     Restore,
 }
 
@@ -820,7 +823,10 @@ pub enum PeerCommand {
     /// the session's own earlier RIB messages, including a
     /// `PeerGracefulRestart` still held in its backlog, reach the RIB ahead
     /// of the end. Another connection's retention, a new Established, a
-    /// restore or a stop clears the claim and the command does nothing.
+    /// restore that cannot replay, or a stop clears the claim and the
+    /// command does nothing; a restore that moved an Established chain
+    /// replaces it with the replay that restore owes, which also needs no
+    /// purge.
     PurgeImportRetention {
         /// Reply channel for success/failure.
         reply: oneshot::Sender<Result<(), PeerCommandError>>,
@@ -1530,6 +1536,15 @@ struct FamilyReplay {
     progress: ReplayProgress,
 }
 
+impl FamilyReplay {
+    fn awaiting(family: (Afi, Safi)) -> Self {
+        Self {
+            family,
+            progress: ReplayProgress::Awaiting,
+        }
+    }
+}
+
 #[derive(Debug)]
 enum ReplayProgress {
     Awaiting,
@@ -1550,7 +1565,9 @@ enum ReplayProgress {
 struct ReplayClaim {
     /// Families the last committed install still owes. This obligation
     /// survives provisional installs: their restore reinstates it and their
-    /// commit replaces it, so intermediate edits cannot lose it.
+    /// commit replaces it, so intermediate edits cannot lose it. A restore
+    /// that moved an Established connection's chain also installs its own
+    /// roster here, committed at once.
     committed: Vec<FamilyReplay>,
     /// The newest uncommitted install's families. An empty roster can
     /// replace the committed one at commit, but cannot erase it on restore.
@@ -1771,13 +1788,7 @@ impl RetainedConnectionState {
     /// earlier provisional roster but never the committed obligation, so
     /// intermediate installs cannot discard what the last commit owes.
     pub(crate) fn arm_import_replay_debt(&self, families: impl IntoIterator<Item = (Afi, Safi)>) {
-        let roster: Vec<_> = families
-            .into_iter()
-            .map(|family| FamilyReplay {
-                family,
-                progress: ReplayProgress::Awaiting,
-            })
-            .collect();
+        let roster: Vec<_> = families.into_iter().map(FamilyReplay::awaiting).collect();
         if roster.is_empty() {
             return;
         }
@@ -1848,20 +1859,55 @@ impl RetainedConnectionState {
         watching
     }
 
-    /// A restore of the newest install drops its provisional roster and
-    /// reinstates the committed obligation the install could have replaced.
-    /// Windows opened while the provisional chain ran prove nothing about
-    /// the restored chain. A change that already committed is not rolled
-    /// back here, so its obligation stays.
+    /// A restore that cannot ask the peer to re-evaluate anything drops the
+    /// newest install's provisional roster and reinstates the committed
+    /// obligation it could have replaced. Windows opened while the
+    /// provisional chain ran prove nothing about the restored chain. A
+    /// change that already committed is not rolled back here, so its
+    /// obligation stays.
     pub(crate) fn restore_import_replay_debt(&self) {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let clear = match &mut current.claim {
-            ImportClaim::Replay(claim) => {
-                if claim.provisional.take().is_some() {
-                    for replay in &mut claim.committed {
-                        replay.progress = ReplayProgress::Awaiting;
+        Self::roll_back_import_replay(&mut current.claim);
+    }
+
+    /// A restore that moved this Established connection's chain owes the
+    /// replay its restoring refresh will deliver. Rows the provisional chain
+    /// accepted stay in the RIB until that refresh re-evaluates them, so
+    /// `replayed`, the restored chain's full refreshable set, becomes a
+    /// committed obligation at once: a restore ends its transaction, and no
+    /// later commit runs to promote a provisional roster. Every earlier
+    /// roster and the windows or basic receipts it collected are replaced,
+    /// because they describe chains that no longer run. An empty set cannot
+    /// be replayed, so the rollback stands instead.
+    pub(crate) fn restore_import_replay_debt_for(
+        &self,
+        replayed: impl IntoIterator<Item = (Afi, Safi)>,
+    ) {
+        let roster: Vec<_> = replayed.into_iter().map(FamilyReplay::awaiting).collect();
+        let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if roster.is_empty() {
+            Self::roll_back_import_replay(&mut current.claim);
+            return;
+        }
+        current.claim = ImportClaim::Replay(ReplayClaim {
+            committed: roster,
+            provisional: None,
+        });
+    }
+
+    /// Roll back an uncommitted install: drop its provisional roster, reset
+    /// the reinstated committed roster's progress because every window under
+    /// the provisional chain proves nothing, and disarm a purge bound for a
+    /// commit that will not happen. A committed obligation is not rolled
+    /// back, so it stays.
+    fn roll_back_import_replay(claim: &mut ImportClaim) {
+        let clear = match claim {
+            ImportClaim::Replay(replay) => {
+                if replay.provisional.take().is_some() {
+                    for entry in &mut replay.committed {
+                        entry.progress = ReplayProgress::Awaiting;
                     }
-                    claim.committed.is_empty()
+                    replay.committed.is_empty()
                 } else {
                     false
                 }
@@ -1869,7 +1915,7 @@ impl RetainedConnectionState {
             ImportClaim::None | ImportClaim::Bound => true,
         };
         if clear {
-            current.claim = ImportClaim::None;
+            *claim = ImportClaim::None;
         }
     }
 
@@ -3004,9 +3050,10 @@ impl PeerHandle {
     /// exists and is already bound to the change. False when no purge is owed:
     /// no retention predated the change, the Established install still owes
     /// its Route Refresh, or a later retention, an Established transition, a
-    /// restore or a stop superseded it. The actor re-checks the flag when the
-    /// ordered purge command arrives, so this read only decides whether to
-    /// send it.
+    /// restore that could not replay, or a stop superseded it. A restore
+    /// that moved an Established chain owes a replay instead, never a purge.
+    /// The actor re-checks the flag when the ordered purge command arrives,
+    /// so this read only decides whether to send it.
     #[doc(hidden)]
     #[must_use]
     pub fn capture_import_retention_purge(&self) -> bool {

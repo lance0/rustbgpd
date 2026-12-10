@@ -2073,7 +2073,7 @@ impl PeerManager {
     }
 
     /// End the outer import-retention scope. A failed operation drops the
-    /// tentative claims it collected, since its restores cleared the actors'.
+    /// tentative claims it collected. A live actor owns any replay its restore requires.
     /// A committed one drains unless a config transaction's persistence
     /// boundary is still ahead.
     pub(super) async fn end_import_retention_scope(

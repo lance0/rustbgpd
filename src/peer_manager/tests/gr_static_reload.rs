@@ -1002,7 +1002,7 @@ async fn changed_import_install_through_actor_keeps_retention_until_commit() {
 }
 
 #[tokio::test]
-async fn restore_import_install_through_actor_never_ends_retention() {
+async fn restore_while_disconnected_preserves_existing_retention() {
     let mut fixture = retained_source().await;
 
     // A restore installs a chain that differs from the session's, so the

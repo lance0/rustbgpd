@@ -16,6 +16,7 @@ use rustbgpd_rib::ingest_budget::FleetIngest;
 
 mod basic_refresh;
 mod failback_refresh;
+mod restore;
 
 fn deny_chain() -> PolicyChain {
     PolicyChain::new(vec![Policy {
@@ -507,6 +508,19 @@ async fn install_change(session: &mut PeerSession, policy: Option<PolicyChain>) 
     assert!(matches!(reply_rx.await, Ok(Ok(()))));
 }
 
+async fn restore_policy(session: &mut PeerSession, policy: Option<PolicyChain>) {
+    let (reply, reply_rx) = oneshot::channel();
+    let flow = session
+        .handle_command(PeerCommand::UpdateImportPolicy {
+            policy: policy.map(Box::new),
+            install: crate::ImportPolicyInstall::Restore,
+            reply,
+        })
+        .await;
+    assert!(flow.is_continue());
+    assert!(matches!(reply_rx.await, Ok(Ok(()))));
+}
+
 fn refresh_all(session: &PeerSession) -> OutboundRouteUpdate {
     OutboundRouteUpdate {
         exact_export_snapshot: Some(session.publish_export_profile()),
@@ -544,11 +558,12 @@ async fn an_equal_install_while_established_arms_no_claim() {
     );
 }
 
-/// A Restore reinstates the chain the retained rows were accepted under. It
-/// must drop the still-unrefreshed claim from the forward install it undoes,
-/// so a later commit cannot purge rows that chain accepts.
+/// A Restore on an Established session runs the restored chain from the
+/// request until the restoring refresh proves it. Rows accepted under the
+/// provisional chain are still in the RIB, so dropping the provisional roster
+/// must leave the restored chain's replay owed.
 #[tokio::test]
-async fn a_restore_while_established_clears_an_unbound_claim() {
+async fn a_restore_while_established_owes_the_restored_chains_replay() {
     let (mut session, _server) = established_with_refresh().await;
     let prior = session.import_policy.clone();
     install_change(&mut session, Some(deny_chain())).await;
@@ -557,19 +572,10 @@ async fn a_restore_while_established_clears_an_unbound_claim() {
         "the changed install owes its refresh"
     );
 
-    let (reply, reply_rx) = oneshot::channel();
-    let flow = session
-        .handle_command(PeerCommand::UpdateImportPolicy {
-            policy: prior.map(Box::new),
-            install: crate::ImportPolicyInstall::Restore,
-            reply,
-        })
-        .await;
-    assert!(flow.is_continue());
-    assert!(matches!(reply_rx.await, Ok(Ok(()))));
+    restore_policy(&mut session, prior).await;
     assert!(
-        !session.gr_retained_connection.import_retention_claim(),
-        "a restore disarms the claim it undoes"
+        owed_unicast(session.gr_retained_connection.import_refresh_owed()),
+        "the restored chain owes the replay the provisional one did"
     );
 }
 
@@ -966,34 +972,40 @@ async fn a_flap_without_an_import_change_still_retains() {
     assert_eq!(rib.retained_stale(peer).await, 1);
 }
 
-/// Control: a restore reinstates the chain the rows were accepted under, so
-/// the connection keeps its retention.
+/// Control: once the restoring replay completes under the restored chain, a
+/// drop takes ordinary Graceful Restart retention again. The completed
+/// enhanced window is driven on the session's own retention cell, so the
+/// control reads only local state and the drop's RIB outcome.
 #[tokio::test(start_paused = true)]
-async fn a_restore_before_a_drop_still_retains() {
+async fn a_restore_after_the_restoring_replay_completes_still_retains() {
     let mut rib = GatedRib::spawn();
     let (mut session, _peer) = session_with_one_retained_route(&mut rib).await;
     let prior = session.import_policy.clone();
 
     install_change(&mut session, Some(deny_chain())).await;
     assert!(replay_owed(&session));
-    let (reply, reply_rx) = oneshot::channel();
-    let flow = session
-        .handle_command(PeerCommand::UpdateImportPolicy {
-            policy: prior.map(Box::new),
-            install: crate::ImportPolicyInstall::Restore,
-            reply,
-        })
-        .await;
-    assert!(flow.is_continue());
-    assert!(matches!(reply_rx.await, Ok(Ok(()))));
-    assert!(
-        !replay_owed(&session),
-        "a restore puts back the debt its own change replaced"
-    );
+    restore_policy(&mut session, prior).await;
 
+    session
+        .gr_retained_connection
+        .begin_import_replay_window(Afi::Ipv4, Safi::Unicast);
+    session
+        .gr_retained_connection
+        .end_import_replay_window(Afi::Ipv4, Safi::Unicast);
+
+    let peer = session.rib_peer();
     tcp_fails(&mut session).await;
     rib.release().await;
-    assert_eq!(rib.ends, vec![("PeerGracefulRestart", 1)]);
+    assert_eq!(
+        rib.ends,
+        vec![("PeerGracefulRestart", 1)],
+        "a proved restoring replay no longer withholds retention"
+    );
+    assert_eq!(
+        rib.retained_stale(peer).await,
+        1,
+        "the row accepted under the restored chain is retained"
+    );
 }
 
 /// A restore rolls back one edit, not the replay an earlier committed edit

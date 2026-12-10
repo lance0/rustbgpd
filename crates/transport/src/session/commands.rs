@@ -220,15 +220,30 @@ impl PeerSession {
         }
     }
 
+    /// Families this connection can ask the peer to replay: negotiated and
+    /// not excluded by [`requests_route_refresh`].
+    fn refreshable_families(&self) -> impl Iterator<Item = (Afi, Safi)> + '_ {
+        self.negotiated_families()
+            .iter()
+            .copied()
+            .filter(|family| requests_route_refresh(*family))
+    }
+
     /// A changed install on an Established session owes a replay on this
     /// connection for every family the peer can actually be asked about.
     fn record_import_refresh_debt(&self) {
-        self.gr_retained_connection.arm_import_replay_debt(
-            self.negotiated_families()
-                .iter()
-                .copied()
-                .filter(|family| requests_route_refresh(*family)),
-        );
+        self.gr_retained_connection
+            .arm_import_replay_debt(self.refreshable_families());
+    }
+
+    /// A restore that moves an Established connection's chain owes the same
+    /// replay its restoring refresh will deliver: rows the provisional chain
+    /// accepted stay in the RIB until then. The restore is the commit of its
+    /// rollback, so the obligation is committed here, never left for a later
+    /// manager commit that will not run.
+    fn record_import_restore_debt(&self) {
+        self.gr_retained_connection
+            .restore_import_replay_debt_for(self.refreshable_families());
     }
 
     /// Purge the routes an earlier close left retained, as an owner-checked
@@ -2026,8 +2041,9 @@ impl PeerSession {
             } => {
                 let policy = policy.map(|policy| *policy);
                 let changes_chain = policy != self.import_policy;
+                let established = self.fsm.state() == SessionState::Established;
                 if install.refused(
-                    self.fsm.state() == SessionState::Established,
+                    established,
                     self.negotiated
                         .as_ref()
                         .is_some_and(|negotiated| negotiated.peer_route_refresh),
@@ -2041,13 +2057,23 @@ impl PeerSession {
                 // if an earlier committed replay is still owed, the actor
                 // already owns the withdrawal at disconnect.
                 match install {
-                    ImportPolicyInstall::Change
-                        if changes_chain && self.fsm.state() != SessionState::Established =>
-                    {
+                    ImportPolicyInstall::Change if changes_chain && !established => {
                         self.gr_retained_connection.bind_import_purge();
                     }
                     ImportPolicyInstall::Change if changes_chain => {
                         self.record_import_refresh_debt();
+                    }
+                    // A restore that moves this connection's chain leaves
+                    // the rows the provisional chain accepted in the RIB
+                    // until the restoring refresh replays them, so it owes
+                    // that replay itself. An equal reinstall changes nothing
+                    // the connection runs: its live claim already describes
+                    // the obligation, and a newer committed one must not be
+                    // replaced or discarded by a no-effect restore.
+                    ImportPolicyInstall::Restore if established => {
+                        if changes_chain {
+                            self.record_import_restore_debt();
+                        }
                     }
                     ImportPolicyInstall::Restore => {
                         self.gr_retained_connection.restore_import_replay_debt();
