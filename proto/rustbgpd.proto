@@ -2737,7 +2737,8 @@ service EventService {
 }
 
 message ListRoutesRequest {
-  // Optional for received routes, required for advertised routes. A
+  // Optional for received routes, required for advertised routes, and must be
+  // empty for ListBestRoutes (non-empty returns INVALID_ARGUMENT). A
   // link-local neighbor needs its scope (see "Neighbor selectors").
   string neighbor_address = 1;
   AddressFamily afi_safi = 2;
@@ -3579,21 +3580,24 @@ message ListEvpnEventsRequest {
   // BGP_EVENT_TYPE_EVPN_ROUTE_ADDED / WITHDRAWN / BEST_CHANGED.
   repeated BgpEventType event_types = 2;
   // Maximum events to return in one page from the bounded 4096-event
-  // in-memory EVPN history. 0 uses the server page cap (256), and larger
-  // values clamp to the same 256-event per-page ceiling so wide route-target
-  // lists stay within gRPC message limits. Responses contain the most recent
-  // matching events before page_token, ordered oldest-to-newest within the
-  // page; follow next_page_token to walk older retained events.
+  // in-memory EVPN history. 0 uses the server count cap (256), and larger
+  // values clamp to 256; in addition, the server trims each page to an
+  // encoded byte budget of 3 MiB (always returning at least one event) so
+  // wide extended-community / route-target lists stay below default 4 MiB
+  // gRPC message limits. Responses contain the most recent matching events
+  // before page_token, ordered oldest-to-newest within the page; follow
+  // next_page_token to walk older retained events.
   uint32 limit = 3;
   // Supported EVPN route type filter (1..=6). 0 = no filter.
   uint32 route_type_filter = 4;
   // Exact Route Distinguisher: structured text or 0x/0X plus 16 hex digits.
   // Empty = no filter.
   string rd_filter = 5;
-  // Opaque continuation token from the previous response's next_page_token
-  // to walk older retained events; empty for the first (most recent) page.
-  // Process-local and bound to the request's filter fields: changing a filter
-  // or passing a malformed token returns INVALID_ARGUMENT.
+  // Opaque, signed continuation token from the previous response's
+  // next_page_token to walk older retained events; empty for the first
+  // (most recent) page. Process-local (tokens from a previous daemon start
+  // are rejected) and bound to the request's filter fields: changing a
+  // filter or passing a malformed or foreign token returns INVALID_ARGUMENT.
   string page_token = 6;
 }
 

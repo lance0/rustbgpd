@@ -2281,8 +2281,8 @@ the bounded `ListBgpLsRibRoutes` with `ADDRESS_FAMILY_BGP_LS` (6),
 The unicast route-listing RPCs `ListReceivedRoutes`, `ListBestRoutes`, and
 `ListAdvertisedRoutes` support pagination via `page_size` and `page_token`.
 `ListBestRoutes` is the global Loc-RIB view and rejects a non-empty
-`neighbor_address` with `INVALID_ARGUMENT` (use `source_peer_filter` to filter
-best routes by source peer).
+`neighbor_address` with `INVALID_ARGUMENT` (use `ListReceivedRoutes` for a
+neighbor's received view).
 `ListFibRoutes` also supports optional pagination; unlike the route-listing
 RPCs, `page_size = 0` preserves the legacy behavior and returns the full
 filtered FIB status snapshot. The bounded family reads are described in
@@ -3448,13 +3448,13 @@ families — including EVPN (`ADDRESS_FAMILY_L2VPN_EVPN`), BGP-LS
 `ADDRESS_FAMILY_IPV6_FLOWSPEC`) — are rejected with `INVALID_ARGUMENT`.
 When a valid unicast `afi_safi` or `prefix` filter is set, it matches unicast
 route events and per-route FIB dataplane events; session, policy, EVPN, BFD,
-and peerless dataplane summary events do not match those requests. Peer filters match route, session, EVPN, BFD,
-and per-route FIB dataplane events; route events also match
-`target_peer_address` for `route_policy_filtered`. Peer filters do not match
-peerless dataplane summary events. `BgpEvent` repeats common fields such as peer, target peer,
-prefix, type, and severity at the top level even when the payload also carries
-them so category-agnostic clients can render or filter events without unpacking
-the `oneof`.
+and peerless dataplane summary events do not match those requests. Peer filters
+match route, session, EVPN, BFD, and per-route FIB dataplane events; route
+events also match `target_peer_address` for `route_policy_filtered`. Peer
+filters do not match peerless dataplane summary events. `BgpEvent` repeats
+common fields such as peer, target peer, prefix, type, and severity at the top
+level even when the payload also carries them so category-agnostic clients can
+render or filter events without unpacking the `oneof`.
 
 `ListSessionEvents` accepts `neighbor_address`, lifecycle-only `event_types`,
 and `limit` filters. Valid `event_types` are the eight session lifecycle types:
@@ -3524,13 +3524,16 @@ withdrawals and best-path moves away from a peer remain visible to
 peer-scoped dashboards. `route_type_filter` accepts EVPN route types 1 through 6
 (RFC 7432 / RFC 9136 / RFC 9251), and `rd_filter` uses the same display format as
 `ListBestEvpnRoutes`. The history ring holds at most 4096 events, is process-local,
-and resets on daemon restart. Each response returns at most 256 events (`limit = 0`
-uses the 256-event page cap, and larger values clamp to 256) ordered oldest-to-newest
-within the page, together with an opaque `next_page_token` when older matching
-retained events remain. Pass `next_page_token` verbatim with the same filters to
-walk older pages; malformed or filter-mismatched tokens return `INVALID_ARGUMENT`.
-`rbgp events evpn --all` pages until `next_page_token` is empty and prints all
-retained events in chronological order.
+and resets on daemon restart. Each response returns at most 256 events (`limit = 0` uses the 256-event count
+cap, and larger values clamp to 256) and trims pages by encoded protobuf size to
+a 3 MiB byte budget (always keeping at least one event) so wide
+extended-community / route-target lists stay below default 4 MiB gRPC decode
+limits. Events within a page are ordered oldest-to-newest, together with a
+signed, process-local `next_page_token` when older matching retained events
+remain. Pass `next_page_token` verbatim with the same filters to walk older
+pages; malformed, pre-restart, or filter-mismatched tokens return
+`INVALID_ARGUMENT`. `rbgp events evpn --all` pages until `next_page_token` is
+empty and prints all retained events in chronological order.
 
 Slow live-stream consumers do not block the daemon. If a `WatchEvents`
 subscriber falls behind the bounded broadcast channel, missed events are

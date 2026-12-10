@@ -192,7 +192,7 @@ pub(crate) fn spawn_fake_rib() -> (mpsc::Sender<RibUpdate>, broadcast::Sender<Ar
                 RibUpdate::QueryEvpnRouteEventHistory { reply, .. } => {
                     let _ = reply.send(EvpnRouteEventHistoryPage {
                         events: Vec::new(),
-                        next_before_seq: None,
+                        has_more: false,
                     });
                 }
                 _ => {}
@@ -260,18 +260,13 @@ pub(crate) fn spawn_fake_rib_with_evpn_history(
                             None => true,
                         });
                     let mut events = Vec::new();
-                    let mut oldest_seq = None;
                     for (rev_idx, event) in matched.by_ref().take(limit) {
-                        oldest_seq =
-                            Some(newest_seq.saturating_sub(u64::try_from(rev_idx).unwrap_or(0)));
-                        events.push(event.clone());
+                        let seq = newest_seq.saturating_sub(u64::try_from(rev_idx).unwrap_or(0));
+                        events.push((seq, event.clone()));
                     }
                     let has_more = matched.next().is_some();
                     events.reverse();
-                    let _ = reply.send(EvpnRouteEventHistoryPage {
-                        events,
-                        next_before_seq: if has_more { oldest_seq } else { None },
-                    });
+                    let _ = reply.send(EvpnRouteEventHistoryPage { events, has_more });
                 }
                 _ => {}
             }
@@ -300,7 +295,7 @@ pub(crate) fn spawn_fake_evpn_rib() -> (
                 RibUpdate::QueryEvpnRouteEventHistory { reply, .. } => {
                     let _ = reply.send(EvpnRouteEventHistoryPage {
                         events: Vec::new(),
-                        next_before_seq: None,
+                        has_more: false,
                     });
                 }
                 _ => {}

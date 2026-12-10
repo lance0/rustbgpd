@@ -278,7 +278,13 @@ async fn route_event_history_keeps_the_endpoint_each_event_recorded() {
             })
             .await
             .unwrap();
-            response.await.unwrap().events
+            response
+                .await
+                .unwrap()
+                .events
+                .into_iter()
+                .map(|(_, event)| event)
+                .collect::<Vec<_>>()
         }
     };
     let old = IpAddr::V4(old);
@@ -373,7 +379,13 @@ async fn evpn_event_history_keeps_current_and_previous_scopes_after_release() {
         })
         .await
         .unwrap();
-        let events = response.await.unwrap().events;
+        let events: Vec<_> = response
+            .await
+            .unwrap()
+            .events
+            .into_iter()
+            .map(|(_, event)| event)
+            .collect();
         assert_eq!(
             events
                 .iter()

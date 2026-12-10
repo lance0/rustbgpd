@@ -167,11 +167,13 @@ impl EvpnRouteEvent {
 /// One bounded page of retained EVPN best-path history events.
 #[derive(Debug, Clone)]
 pub struct EvpnRouteEventHistoryPage {
-    /// Matching events ordered oldest-to-newest within this page.
-    pub events: Vec<EvpnRouteEvent>,
-    /// Exclusive upper-bound sequence cursor for the next older page, if any
-    /// older matching event remains in the ring.
-    pub next_before_seq: Option<u64>,
+    /// Matching `(sequence, event)` pairs ordered oldest-to-newest within this
+    /// page. Carrying the sequence per event lets the API layer trim a page to
+    /// an encoded byte budget and issue the cursor at the oldest returned event.
+    pub events: Vec<(u64, EvpnRouteEvent)>,
+    /// True when at least one older matching event remains in the ring beyond
+    /// the oldest event in `events`.
+    pub has_more: bool,
 }
 
 /// Return the RD embedded in an EVPN route key.

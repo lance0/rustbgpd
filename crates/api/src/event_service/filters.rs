@@ -801,7 +801,7 @@ pub(super) fn parse_list_policy_events_filter(
 }
 
 pub(super) fn encode_evpn_events_page_token(before_seq: u64, query_identity: &str) -> String {
-    format!("evpn-events:v1:{before_seq:x}:{query_identity}")
+    crate::rib_service::sign_page_token(&format!("evpn-events:v1:{before_seq:x}:{query_identity}"))
 }
 
 fn evpn_events_query_identity(
@@ -880,7 +880,9 @@ fn evpn_events_query_identity(
 }
 
 fn decode_evpn_events_page_token(token: &str, expected_identity: &str) -> Result<u64, Status> {
-    let mut parts = token.split(':');
+    let payload = crate::rib_service::verified_page_token_payload(token)
+        .ok_or_else(|| Status::invalid_argument("invalid page_token"))?;
+    let mut parts = payload.split(':');
     let (Some("evpn-events"), Some("v1"), Some(seq_hex), Some(identity), None) = (
         parts.next(),
         parts.next(),

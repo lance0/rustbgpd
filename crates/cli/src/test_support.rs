@@ -2238,15 +2238,28 @@ impl rustbgpd_api::proto::event_service_server::EventService for MockEventServic
                 .ok_or_else(|| Status::invalid_argument("invalid page_token"))?
                 .min(all.len())
         };
-        let start = end.saturating_sub(page_size);
-        let events = all[start..end].to_vec();
+        const MAX_BYTES: usize = 3 * 1024 * 1024;
+        let mut kept = Vec::new();
+        let mut bytes = 0usize;
+        let mut start = end;
+        while start > 0 && kept.len() < page_size {
+            let candidate = &all[start - 1];
+            let sz = prost::Message::encoded_len(candidate) + 8;
+            if !kept.is_empty() && bytes.saturating_add(sz) > MAX_BYTES {
+                break;
+            }
+            bytes = bytes.saturating_add(sz);
+            start -= 1;
+            kept.push(candidate.clone());
+        }
+        kept.reverse();
         let next_page_token = if start > 0 {
             format!("before:{start}")
         } else {
             String::new()
         };
         Ok(Response::new(server_proto::ListEvpnEventsResponse {
-            events,
+            events: kept,
             next_page_token,
         }))
     }

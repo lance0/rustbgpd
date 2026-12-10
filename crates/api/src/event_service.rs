@@ -501,6 +501,14 @@ impl proto::event_service_server::EventService for EventService {
         &self,
         request: Request<proto::ListEvpnEventsRequest>,
     ) -> Result<Response<proto::ListEvpnEventsResponse>, Status> {
+        use prost::Message as _;
+
+        // Keep each page comfortably under tonic's 4 MiB default decode limit
+        // even when routes carry thousands of extended communities / RTs.
+        const EVPN_EVENT_PAGE_MAX_BYTES: usize = 3 * 1024 * 1024;
+        // Reserve tag + varint length framing per repeated BgpEvent field.
+        const REPEATED_FIELD_FRAMING_BYTES: usize = 8;
+
         let filter = parse_list_evpn_events_filter(&request.into_inner())?;
         let query_identity = filter.query_identity;
         let page = rib_manager_read(&self.rib_tx, |reply| {
@@ -516,11 +524,35 @@ impl proto::event_service_server::EventService for EventService {
             }
         })
         .await?;
-        let next_page_token = page.next_before_seq.map_or_else(String::new, |seq| {
-            filters::encode_evpn_events_page_token(seq, &query_identity)
-        });
+
+        let mut kept = Vec::with_capacity(page.events.len());
+        let mut encoded_bytes = 0usize;
+        let mut oldest_included_seq = None;
+        let mut trimmed = false;
+        // Walk newest-to-oldest so trimming preserves the most recent window
+        // and continues seamlessly at the oldest returned event.
+        for (seq, event) in page.events.iter().rev() {
+            let proto_event = evpn_event_to_bgp_event(event);
+            let event_bytes = proto_event.encoded_len() + REPEATED_FIELD_FRAMING_BYTES;
+            if !kept.is_empty()
+                && encoded_bytes.saturating_add(event_bytes) > EVPN_EVENT_PAGE_MAX_BYTES
+            {
+                trimmed = true;
+                break;
+            }
+            encoded_bytes = encoded_bytes.saturating_add(event_bytes);
+            oldest_included_seq = Some(*seq);
+            kept.push(proto_event);
+        }
+        kept.reverse();
+        let next_page_token = match oldest_included_seq {
+            Some(seq) if page.has_more || trimmed => {
+                filters::encode_evpn_events_page_token(seq, &query_identity)
+            }
+            _ => String::new(),
+        };
         Ok(Response::new(proto::ListEvpnEventsResponse {
-            events: page.events.iter().map(evpn_event_to_bgp_event).collect(),
+            events: kept,
             next_page_token,
         }))
     }
@@ -2077,15 +2109,25 @@ mod tests {
         );
         assert_ne!(first.next_page_token, "");
 
-        // Malformed or filter-mismatched page_token is rejected.
-        let bad = service
-            .list_evpn_events(Request::new(proto::ListEvpnEventsRequest {
-                page_token: "bad-token".to_string(),
-                ..Default::default()
-            }))
-            .await
-            .unwrap_err();
-        assert_eq!(bad.code(), tonic::Code::InvalidArgument);
+        // Malformed, forged/foreign-signed, or filter-mismatched page_token is rejected.
+        let (payload, _sig) = first
+            .next_page_token
+            .rsplit_once('|')
+            .expect("signed token carries a signature separator");
+        for bad_token in [
+            "bad-token".to_string(),
+            payload.to_string(),
+            format!("{payload}|0000000000000000"),
+        ] {
+            let bad = service
+                .list_evpn_events(Request::new(proto::ListEvpnEventsRequest {
+                    page_token: bad_token,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(bad.code(), tonic::Code::InvalidArgument);
+        }
         let mismatch = service
             .list_evpn_events(Request::new(proto::ListEvpnEventsRequest {
                 route_type_filter: 2,
@@ -2113,6 +2155,83 @@ mod tests {
             .iter()
             .chain(first.events.iter())
             .map(|event| event.timestamp_unix_ms)
+            .collect();
+        let expected: Vec<i64> = (1..=i64::try_from(total).unwrap()).collect();
+        assert_eq!(timestamps, expected);
+    }
+
+    #[tokio::test]
+    async fn list_evpn_events_splits_wide_rt_pages_by_encoded_byte_budget() {
+        use prost::Message as _;
+
+        let peer1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let peer2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        // 4,096 extended communities on both route and previous_route (~75-85 KB
+        // per event): 50 events stay well below the 256-event count cap while
+        // exceeding 4 MiB unpaged, forcing a byte-budget split.
+        let wide_ext: Vec<rustbgpd_wire::ExtendedCommunity> = (0..4096_u64)
+            .map(|i| {
+                rustbgpd_wire::ExtendedCommunity::new(
+                    0x0002_0000_0000_0000_u64 | (65_000_u64 << 32) | i,
+                )
+            })
+            .collect();
+        let wide_attrs = rustbgpd_rib::AttrSet::new(vec![
+            rustbgpd_wire::PathAttribute::Origin(rustbgpd_wire::Origin::Igp),
+            rustbgpd_wire::PathAttribute::ExtendedCommunities(wide_ext),
+        ]);
+        let total = 90usize;
+        let history: Vec<_> = (0..total)
+            .map(|idx| {
+                let mut event = evpn_event(RouteEventType::BestChanged, Some(peer2), Some(peer1));
+                event.timestamp_unix_ms = i64::try_from(idx + 1).unwrap();
+                if let Some(best) = event.best.as_mut() {
+                    best.attributes = Arc::clone(&wide_attrs);
+                }
+                if let Some(prev) = event.previous_best.as_mut() {
+                    prev.attributes = Arc::clone(&wide_attrs);
+                }
+                event
+            })
+            .collect();
+
+        let rib_tx = spawn_fake_rib_with_evpn_history(history);
+        let (peer_tx, _, _) = spawn_fake_peer_manager();
+        let service = EventService::new(rib_tx, peer_tx);
+
+        let mut pages = Vec::new();
+        let mut token = String::new();
+        loop {
+            let resp = service
+                .list_evpn_events(Request::new(proto::ListEvpnEventsRequest {
+                    limit: 0,
+                    page_token: token,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(
+                resp.encoded_len() <= 3 * 1024 * 1024 + 4096,
+                "page must stay within the ~3 MiB byte budget (got {} bytes)",
+                resp.encoded_len()
+            );
+            assert_ne!(resp.events.len(), 0);
+            pages.push(resp.events);
+            if resp.next_page_token.is_empty() {
+                break;
+            }
+            token = resp.next_page_token;
+        }
+        assert!(
+            pages.len() >= 2,
+            "50 wide-RT BestChanged events must split across multiple byte-bounded pages"
+        );
+        let timestamps: Vec<i64> = pages
+            .into_iter()
+            .rev()
+            .flatten()
+            .map(|e| e.timestamp_unix_ms)
             .collect();
         let expected: Vec<i64> = (1..=i64::try_from(total).unwrap()).collect();
         assert_eq!(timestamps, expected);

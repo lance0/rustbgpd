@@ -4539,7 +4539,7 @@ impl RibManager {
         if len == 0 {
             return crate::event::EvpnRouteEventHistoryPage {
                 events: Vec::new(),
-                next_before_seq: None,
+                has_more: false,
             };
         }
         let newest_seq = self.next_evpn_route_event_seq.saturating_sub(1);
@@ -4551,7 +4551,7 @@ impl RibManager {
             Some(bound) if bound <= oldest_seq => {
                 return crate::event::EvpnRouteEventHistoryPage {
                     events: Vec::new(),
-                    next_before_seq: None,
+                    has_more: false,
                 };
             }
             Some(bound) => usize::try_from(newest_seq.saturating_add(1).saturating_sub(bound))
@@ -4577,18 +4577,13 @@ impl RibManager {
             });
 
         let mut events = Vec::with_capacity(limit.min(len.saturating_sub(skip)));
-        let mut page_oldest_seq = None;
         for (rev_idx, event) in matched.by_ref().take(limit) {
-            page_oldest_seq = Some(newest_seq.saturating_sub(u64::try_from(rev_idx).unwrap_or(0)));
-            events.push(event.as_ref().clone());
+            let seq = newest_seq.saturating_sub(u64::try_from(rev_idx).unwrap_or(0));
+            events.push((seq, event.as_ref().clone()));
         }
         let has_more = matched.next().is_some();
         events.reverse();
-        let next_before_seq = if has_more { page_oldest_seq } else { None };
-        crate::event::EvpnRouteEventHistoryPage {
-            events,
-            next_before_seq,
-        }
+        crate::event::EvpnRouteEventHistoryPage { events, has_more }
     }
     pub(super) fn handle_query_loc_rib_count(
         &mut self,
