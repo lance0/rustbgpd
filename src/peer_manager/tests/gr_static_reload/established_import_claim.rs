@@ -526,6 +526,82 @@ async fn err_completing_before_capture_does_not_purge_on_later_down_rollback() {
     fixture.rib_task.abort();
 }
 
+/// Reconnect and second disconnect under an uncommitted provisional chain
+/// before rollback: the manager's rollback path restores the prior denying
+/// chain while the peer is down, and the session must purge the route accepted
+/// during the reconnected epoch.
+#[tokio::test]
+async fn reconnect_and_second_disconnect_before_rollback_purges_provisional_routes() {
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+    let mut open = graceful_open(SOURCE_ASN);
+    open.capabilities.push(Capability::RouteRefresh);
+    let mut config = make_config(SOURCE, SOURCE_ASN);
+    config.import_policy = Some(deny_policy_chain());
+    mgr.add_peer(config, false).await.unwrap();
+    let (source1, _session_id1) = establish_source_with(&mut mgr, open.clone()).await;
+    let source_peer = mgr.rib_peer_of(&key(SOURCE));
+    let mut fixture = RetainedRows {
+        mgr,
+        rib_tx,
+        rib_task,
+        source_peer,
+    };
+
+    // 1. Provisional permissive chain installed over committed denying chain.
+    install_permit_while_established(&fixture).await;
+    fixture
+        .mgr
+        .peers
+        .get_mut(&key(SOURCE))
+        .unwrap()
+        .import_policy = Some(permit_chain());
+
+    // 2. First disconnect into GR retention.
+    let id1 = fixture.mgr.peers[&key(SOURCE)].session_id();
+    drop(source1);
+    await_back_to_idle(&mut fixture.mgr, id1).await;
+
+    // 3. Reconnect under provisional permissive chain and accept a fresh route
+    //    that the committed denying chain would reject.
+    let (mut source2, _session_id2) = establish_source_with(&mut fixture.mgr, open).await;
+    send_bgp_message(&mut source2, &peer_update([198, 51, 100, 0], None)).await;
+    await_loc_rib_count(&fixture.rib_tx, 1).await;
+
+    // 4. Second disconnect into GR retention before rollback.
+    let id2 = fixture.mgr.peers[&key(SOURCE)].session_id();
+    drop(source2);
+    await_back_to_idle(&mut fixture.mgr, id2).await;
+    await_retention(&fixture.rib_tx, fixture.source_peer, 1).await;
+
+    // 5. Roll back to the prior denying chain via the real manager rollback
+    //    path (`restore_resolved_policy_snapshot` -> `policy.rs:~4535`).
+    let restored = fixture
+        .mgr
+        .restore_resolved_policy_snapshot(
+            vec![ResolvedPeerPolicy {
+                address: SOURCE,
+                interface: None,
+                import_policy: Some(deny_policy_chain()),
+                export_policy: None,
+            }],
+            false,
+            OperatorReadAdmission::Served,
+        )
+        .await
+        .expect("down-state rollback restores prior denying chain");
+    assert_eq!(restored.priors.len(), 1);
+
+    await_loc_rib_count(&fixture.rib_tx, 0).await;
+    assert_eq!(
+        peer_retention(&fixture.rib_tx, fixture.source_peer)
+            .await
+            .stale_routes,
+        0,
+        "down-state rollback must purge routes accepted during a reconnect under provisional policy"
+    );
+    fixture.rib_task.abort();
+}
+
 /// A second cohort member, driven by the recording session stub, so the
 /// cohort partitions on two agreeing export-policy moves without a second
 /// real TCP fixture.

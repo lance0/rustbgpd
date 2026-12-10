@@ -2077,14 +2077,14 @@ impl PeerSession {
                         }
                     }
                     ImportPolicyInstall::Restore => {
-                        if changes_chain && self.gr_retained_connection.import_restore_purge() {
-                            if let Err(error) = self.purge_retained_routes_owner_checked() {
-                                let _ = reply.send(Err(error));
-                                return ControlFlow::Continue(());
-                            }
-                        } else {
-                            self.gr_retained_connection.restore_import_replay_debt();
+                        if changes_chain
+                            && self.gr_retained_connection.import_restore_purge()
+                            && let Err(error) = self.purge_retained_routes_owner_checked()
+                        {
+                            let _ = reply.send(Err(error));
+                            return ControlFlow::Continue(());
                         }
+                        self.gr_retained_connection.restore_import_replay_debt();
                     }
                     ImportPolicyInstall::Change => {}
                 }

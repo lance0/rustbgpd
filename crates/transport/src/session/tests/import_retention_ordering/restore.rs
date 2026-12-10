@@ -282,3 +282,264 @@ async fn an_equal_restore_while_established_drops_provisional_and_keeps_committe
         "an equal Restore never discards an already-committed replay obligation"
     );
 }
+
+/// Reconnect helper: re-establishes an idle session over a fresh TCP pair with
+/// GR retention enabled, going through the real FSM `SessionEstablished` path.
+async fn reconnect_with_retention(session: &mut PeerSession) -> tokio::net::TcpStream {
+    let (client, peer) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(session, 65002).await;
+    negotiate_retention(session);
+    peer
+}
+
+/// Reconnect then second disconnect under a still-uncommitted provisional
+/// chain: `SessionEstablished` must preserve the uncommitted provisional
+/// lifetime so the second GR disconnect binds `on_restore` and a down-state
+/// Restore purges routes accepted under the provisional chain.
+#[tokio::test(start_paused = true)]
+async fn reconnect_and_second_disconnect_under_provisional_chain_purges_on_down_restore() {
+    let mut rib = GatedRib::spawn();
+    let (mut session, _commands, _peer1) = established(&rib, 1).await;
+    negotiate_import_refresh(&mut session);
+    session.install_import_policy(Some(deny_chain()));
+
+    // 1. Provisional chain B (accept) installed over committed A (deny).
+    install_change(&mut session, Some(accept_chain())).await;
+    // 2. First disconnect into GR retention.
+    tcp_fails(&mut session).await;
+    rib.release().await;
+
+    // 3. Reconnect under provisional B and accept a fresh route A would deny.
+    let _peer2 = reconnect_with_retention(&mut session).await;
+    rib.release().await;
+    receive(&mut session, first());
+    session.process_read_buffer().await;
+    rib.release().await;
+    assert_eq!(rib.loc_rib_count().await, 1);
+
+    // 4. Second disconnect into GR before rollback.
+    tcp_fails(&mut session).await;
+    rib.release().await;
+    let peer = session.rib_peer();
+    assert_eq!(rib.retained_stale(peer).await, 1);
+
+    // 5. Down-state Restore to A must purge the route accepted under B.
+    restore_policy(&mut session, Some(deny_chain())).await;
+    rib.release().await;
+    assert_eq!(
+        rib.retained_stale(peer).await,
+        0,
+        "down-state Restore after reconnect + second disconnect must purge provisional routes"
+    );
+    assert_eq!(rib.loc_rib_count().await, 0);
+}
+
+/// A provisional change applied while down (with no retention), followed by
+/// connect under the provisional chain, accepting a route, disconnecting into
+/// GR, and down-state Restore must purge the provisional route.
+#[tokio::test(start_paused = true)]
+async fn down_change_then_connect_and_disconnect_purges_on_down_restore() {
+    let mut rib = GatedRib::spawn();
+    let (mut session, _commands, _peer1) = established(&rib, 1).await;
+    session.install_import_policy(Some(deny_chain()));
+
+    // Drop without GR retention so the session is down with `retained == None`.
+    tcp_fails(&mut session).await;
+    rib.release().await;
+    assert!(session.gr_retained_connection.get().is_none());
+
+    // Provisional change to accepting B while down with no retention.
+    install_change(&mut session, Some(accept_chain())).await;
+
+    // Connect under B, accept a route A would deny, then disconnect into GR.
+    let _peer2 = reconnect_with_retention(&mut session).await;
+    rib.release().await;
+    receive(&mut session, first());
+    session.process_read_buffer().await;
+    rib.release().await;
+    assert_eq!(rib.loc_rib_count().await, 1);
+
+    tcp_fails(&mut session).await;
+    rib.release().await;
+    let peer = session.rib_peer();
+    assert_eq!(rib.retained_stale(peer).await, 1);
+
+    restore_policy(&mut session, Some(deny_chain())).await;
+    rib.release().await;
+    assert_eq!(
+        rib.retained_stale(peer).await,
+        0,
+        "down-state Restore must purge routes from a session that connected under a down-state provisional change"
+    );
+    assert_eq!(rib.loc_rib_count().await, 0);
+}
+
+/// A non-retaining disconnect while a provisional change is uncommitted must
+/// not erase the provisional lifetime: reconnecting under the provisional
+/// chain and later disconnecting into GR must still purge on down-state Restore.
+#[tokio::test(start_paused = true)]
+async fn non_retaining_drop_then_reconnect_and_gr_drop_purges_on_down_restore() {
+    let mut rib = GatedRib::spawn();
+    let (mut session, _commands, _peer1) = established(&rib, 1).await;
+    negotiate_import_refresh(&mut session);
+    session.install_import_policy(Some(deny_chain()));
+
+    install_change(&mut session, Some(accept_chain())).await;
+
+    // Non-retaining disconnect (e.g. Hard Reset / GR suppressed on first connection).
+    session.suppress_gr_retention = true;
+    tcp_fails(&mut session).await;
+    rib.release().await;
+    assert!(session.gr_retained_connection.get().is_none());
+
+    let _peer2 = reconnect_with_retention(&mut session).await;
+    rib.release().await;
+    receive(&mut session, first());
+    session.process_read_buffer().await;
+    rib.release().await;
+    assert_eq!(rib.loc_rib_count().await, 1);
+
+    tcp_fails(&mut session).await;
+    rib.release().await;
+    let peer = session.rib_peer();
+    assert_eq!(rib.retained_stale(peer).await, 1);
+
+    restore_policy(&mut session, Some(deny_chain())).await;
+    rib.release().await;
+    assert_eq!(
+        rib.retained_stale(peer).await,
+        0,
+        "down-state Restore must purge after a non-retaining drop + reconnect + GR drop"
+    );
+    assert_eq!(rib.loc_rib_count().await, 0);
+}
+
+/// A retention-only purge while down (e.g. link-down or idle admin reset)
+/// clears the old retention without ending the uncommitted provisional change:
+/// reconnecting under it and disconnecting into GR must still purge on Restore.
+#[tokio::test(start_paused = true)]
+async fn retention_only_purge_then_reconnect_and_gr_drop_purges_on_down_restore() {
+    let mut rib = GatedRib::spawn();
+    let (mut session, _commands, _peer1) = established(&rib, 1).await;
+    negotiate_import_refresh(&mut session);
+    session.install_import_policy(Some(deny_chain()));
+
+    install_change(&mut session, Some(accept_chain())).await;
+    tcp_fails(&mut session).await;
+    rib.release().await;
+
+    // Retention-only purge while down (same call as link-down / idle admin reset).
+    session.gr_retained_connection.set(None);
+
+    let _peer2 = reconnect_with_retention(&mut session).await;
+    rib.release().await;
+    receive(&mut session, first());
+    session.process_read_buffer().await;
+    rib.release().await;
+    assert_eq!(rib.loc_rib_count().await, 1);
+
+    tcp_fails(&mut session).await;
+    rib.release().await;
+    let peer = session.rib_peer();
+    assert_eq!(rib.retained_stale(peer).await, 1);
+
+    restore_policy(&mut session, Some(deny_chain())).await;
+    rib.release().await;
+    assert_eq!(
+        rib.retained_stale(peer).await,
+        0,
+        "down-state Restore must purge after retention-only purge + reconnect + GR drop"
+    );
+    assert_eq!(rib.loc_rib_count().await, 0);
+}
+
+/// Control: when a down-state change connects and commits, commit clears the
+/// provisional lifetime so a later GR disconnect and unrelated down-state
+/// edit + rollback preserve the valid retained route.
+#[tokio::test(start_paused = true)]
+async fn down_change_committed_after_connect_survives_later_down_rollback() {
+    let mut rib = GatedRib::spawn();
+    let (mut session, _commands, _peer1) = established(&rib, 1).await;
+    session.install_import_policy(Some(deny_chain()));
+
+    tcp_fails(&mut session).await;
+    rib.release().await;
+
+    install_change(&mut session, Some(accept_chain())).await;
+    assert!(
+        session
+            .gr_retained_connection
+            .needs_import_claim_settlement(),
+        "a down-state provisional change must be captured so commit clears it"
+    );
+
+    let _peer2 = reconnect_with_retention(&mut session).await;
+    rib.release().await;
+    receive(&mut session, first());
+    session.process_read_buffer().await;
+    rib.release().await;
+    assert_eq!(rib.loc_rib_count().await, 1);
+
+    // Commit the provisional change while Established.
+    assert!(!session.gr_retained_connection.commit_import_claim());
+
+    // Later GR disconnect + unrelated down-state edit & rollback must preserve.
+    tcp_fails(&mut session).await;
+    rib.release().await;
+    let peer = session.rib_peer();
+    assert_eq!(rib.retained_stale(peer).await, 1);
+
+    install_change(&mut session, Some(deny_chain())).await;
+    restore_policy(&mut session, Some(accept_chain())).await;
+    rib.release().await;
+    assert_eq!(
+        rib.retained_stale(peer).await,
+        1,
+        "valid routes accepted after commit must survive a later unrelated down-state rollback"
+    );
+    assert_eq!(rib.loc_rib_count().await, 1);
+}
+
+/// Inbound replacement and collision promotion hand off `provisional_change`
+/// to the successor without flipping a prior-chain retention's `on_restore` bit,
+/// while upgrading an already-written successor's own retention.
+#[test]
+fn inherit_transfers_provisional_lifetime_across_actor_replacement() {
+    let sample = || crate::session::RetainedConnection {
+        connection: None,
+        ebgp: true,
+        session_id: 42,
+    };
+
+    // 1. Predecessor was down under A (`on_restore: false`), changed to B.
+    //    Unwritten successor preserves `on_restore: false` for A's retention,
+    //    and binds `on_restore: true` if it later establishes under B and drops.
+    let pred_down = crate::handle::RetainedConnectionState::default();
+    pred_down.set(Some(sample()));
+    pred_down.bind_import_purge();
+    let succ_unwritten = crate::handle::RetainedConnectionState::default();
+    succ_unwritten.inherit(&pred_down);
+    assert!(succ_unwritten.import_purge());
+    assert!(!succ_unwritten.import_restore_purge());
+    succ_unwritten.begin_established();
+    assert!(succ_unwritten.finish_connection(Some(sample()), "test", |_, _| true));
+    assert!(succ_unwritten.import_restore_purge());
+
+    // 2. Collision promotion: successor already established (`session_written: true`).
+    let pred_live = crate::handle::RetainedConnectionState::default();
+    pred_live.arm_import_replay_debt(vec![(Afi::Ipv4, Safi::Unicast)]);
+    let succ_est = crate::handle::RetainedConnectionState::default();
+    succ_est.begin_established();
+    succ_est.inherit(&pred_live);
+    assert!(succ_est.finish_connection(Some(sample()), "test", |_, _| true));
+    assert!(succ_est.import_restore_purge());
+
+    // 3. Collision promotion where successor already disconnected into GR
+    //    before `inherit` ran: upgrades its retention to `on_restore: true`.
+    let succ_dropped = crate::handle::RetainedConnectionState::default();
+    assert!(succ_dropped.finish_connection(Some(sample()), "test", |_, _| true));
+    assert!(!succ_dropped.import_restore_purge());
+    succ_dropped.inherit(&pred_live);
+    assert!(succ_dropped.import_restore_purge());
+}
