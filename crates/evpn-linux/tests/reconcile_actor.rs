@@ -7693,17 +7693,72 @@ mod fdb_request_recovery {
         h.shutdown().await;
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn adopted_unicast_reap_keeps_prior_vtep_and_spares_other_vtep() {
-        for replacement in [None, Some("10.0.0.9")] {
-            let mut h = Harness::spawn(ReconcileActorConfig {
-                fdb_adoption_reap_deferral: Duration::ZERO,
-                ..ReconcileActorConfig::for_tests()
-            });
-            h.handle.set_probe(vni(100), InstanceProbe::Ready);
-            let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
-            h.handle
-                .pre_load_fdb(vni(100), extern_learn_row(mac(1), "10.0.0.2"));
+    fn adopted_row_dst(handle: &InMemoryHandle) -> Option<IpAddr> {
+        handle
+            .kernel_snapshot()
+            .find_fdb(vni(100), mac(1))
+            .and_then(|row| row.dst)
+    }
+
+    async fn adopted_harness(
+        deferral: Duration,
+        row: KernelFdbEntry,
+    ) -> (Harness, EvpnInstanceTable) {
+        let h = Harness::spawn(ReconcileActorConfig {
+            fdb_adoption_reap_deferral: deferral,
+            ..ReconcileActorConfig::for_tests()
+        });
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        h.handle.pre_load_fdb(vni(100), row);
+        let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+        (h, instances)
+    }
+
+    // Adoption with a lost reap reply: settlement must keep the row
+    // tracked and the next pass must reap it. `master_only` is the
+    // crash leftover that landed only the bridge-master leg.
+    async fn adopted_reap_retry(master_only: bool) {
+        let mut row = extern_learn_row(mac(1), "10.0.0.2");
+        row.dst = row.dst.filter(|_| !master_only);
+        let (mut h, instances) = adopted_harness(Duration::ZERO, row).await;
+        h.handle.inject_lost_reply(
+            DataplaneOp::RemoveRemoteFdb {
+                vni: vni(100),
+                mac: mac(1),
+                vlan: None,
+            },
+            false,
+        );
+        h.intent_tx
+            .send(intent(1, instances.clone(), RemoteMacTable::new()))
+            .unwrap();
+        wait_for_generation(&mut h, 1).await;
+        assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+        h.intent_tx
+            .send(intent(2, instances, RemoteMacTable::new()))
+            .unwrap();
+        wait_for_generation(&mut h, 2).await;
+        assert!(
+            !h.handle.kernel_has_fdb(vni(100), mac(1)),
+            "settled reap must land"
+        );
+        h.shutdown().await;
+    }
+
+    // Replacement in the pass-entry snapshot, with the original restored
+    // before the pass judges it: a removed guard (or its release) leaves
+    // the managed follow-up pass to reap the restored row. `settle_out`
+    // instead puts the replacement in a settling pass whose out-of-intent
+    // instance leaves only settlement able to release the key.
+    async fn adopted_reap_replacement(settle_out: bool) {
+        let deferral = if settle_out {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(1)
+        };
+        let (mut h, instances) =
+            adopted_harness(deferral, extern_learn_row(mac(1), "10.0.0.2")).await;
+        if settle_out {
             h.handle.inject_lost_reply(
                 DataplaneOp::RemoveRemoteFdb {
                     vni: vni(100),
@@ -7712,48 +7767,56 @@ mod fdb_request_recovery {
                 },
                 false,
             );
-            h.intent_tx
-                .send(intent(1, instances.clone(), RemoteMacTable::new()))
-                .unwrap();
-            wait_for_generation(&mut h, 1).await;
-            assert_eq!(
-                h.handle
-                    .kernel_snapshot()
-                    .find_fdb(vni(100), mac(1))
-                    .and_then(|row| row.dst),
-                Some(ipa("10.0.0.2")),
-                "an unapplied lost reap reply leaves the adopted prior"
-            );
-            if let Some(dst) = replacement {
-                h.handle
-                    .pre_load_fdb(vni(100), extern_learn_row(mac(1), dst));
-            }
-            let expected = replacement.map(ipa);
-            for generation in [2, 3] {
-                h.intent_tx
-                    .send(intent(generation, instances.clone(), RemoteMacTable::new()))
-                    .unwrap();
-                wait_for_generation(&mut h, generation).await;
-                assert_eq!(
-                    h.handle
-                        .kernel_snapshot()
-                        .find_fdb(vni(100), mac(1))
-                        .and_then(|row| row.dst),
-                    expected,
-                    "reap must follow the retained prior VTEP, never a replacement's"
-                );
-            }
-            let handle = h.handle.clone();
-            h.shutdown().await;
-            assert_eq!(
-                handle
-                    .kernel_snapshot()
-                    .find_fdb(vni(100), mac(1))
-                    .and_then(|row| row.dst),
-                expected,
-                "drain must follow the retained prior VTEP, never a replacement's"
-            );
         }
+        h.intent_tx
+            .send(intent(1, instances.clone(), RemoteMacTable::new()))
+            .unwrap();
+        wait_for_generation(&mut h, 1).await;
+        assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+
+        let (started, release) = h.handle.gate_next_snapshot();
+        h.handle
+            .pre_load_fdb(vni(100), extern_learn_row(mac(1), "10.0.0.9"));
+        let table = if settle_out {
+            EvpnInstanceTable::new()
+        } else {
+            instances.clone()
+        };
+        tokio::time::advance(deferral + Duration::from_millis(1)).await;
+        h.intent_tx
+            .send(intent(2, table, RemoteMacTable::new()))
+            .unwrap();
+        started.await.unwrap();
+        h.handle
+            .pre_load_fdb(vni(100), extern_learn_row(mac(1), "10.0.0.2"));
+        release.send(()).unwrap();
+        wait_for_generation(&mut h, 2).await;
+        h.intent_tx
+            .send(intent(3, instances, RemoteMacTable::new()))
+            .unwrap();
+        wait_for_generation(&mut h, 3).await;
+        assert_eq!(
+            adopted_row_dst(&h.handle),
+            Some(ipa("10.0.0.2")),
+            "a released adopted key must spare the restored original"
+        );
+        let handle = h.handle.clone();
+        h.shutdown().await;
+        assert_eq!(adopted_row_dst(&handle), Some(ipa("10.0.0.2")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adopted_unicast_reap_keeps_prior_vtep_and_spares_other_vtep() {
+        // Unchanged target: the lost reply settles Retry, then the reap lands.
+        adopted_reap_retry(false).await;
+        // A master-only leftover has no VTEP and reaps the same way.
+        adopted_reap_retry(true).await;
+        // The actor guard sees the replacement; the backend would see the
+        // restored original, so removing either the guard or its release
+        // leaves the row to the managed follow-up pass.
+        adopted_reap_replacement(false).await;
+        // Only settlement can release the key on the removed-instance pass.
+        adopted_reap_replacement(true).await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -7781,6 +7844,51 @@ mod fdb_request_recovery {
         h.shutdown().await;
     }
 
+    async fn change_during_reap(reclaim: bool) {
+        let (mut h, instances) = lost_add(false).await;
+        let mut partial = extern_learn_row(mac(1), "10.0.0.2");
+        partial.flags.master = false;
+        partial.flags.self_flag = true;
+        h.handle.pre_load_fdb(vni(100), partial);
+        h.intent_tx
+            .send(intent(2, instances.clone(), desired(&[])))
+            .unwrap();
+        wait_for_generation(&mut h, 2).await;
+        let (started, resume) = h.handle.gate_next_snapshot();
+        tokio::time::advance(Duration::from_secs(501)).await;
+        started.await.unwrap();
+        if reclaim {
+            h.intent_tx
+                .send(intent(3, instances, desired(&[(1, "10.0.0.2")])))
+                .unwrap();
+        } else {
+            h.handle
+                .pre_load_fdb(vni(100), extern_learn_row(mac(1), "10.0.0.9"));
+        }
+        resume.send(()).unwrap();
+        let report = h.next_report().await;
+        assert_eq!(
+            report.fdb_nhg_drift_counters.single_dst_reaped, 0,
+            "stale reap deleted a live row"
+        );
+        let snapshot = h.handle.kernel_snapshot();
+        assert_eq!(
+            snapshot.find_fdb(vni(100), mac(1)).and_then(|row| row.dst),
+            Some(ipa(if reclaim { "10.0.0.2" } else { "10.0.0.9" }))
+        );
+        h.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reap_spares_mac_reclaimed_by_newer_intent() {
+        change_during_reap(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reap_spares_marked_vtep_replaced_after_snapshot() {
+        change_during_reap(false).await;
+    }
+
     // A lost add reply whose VXLAN self leg landed but whose
     // bridge-master leg did not must not settle as applied: the marked
     // row alone cannot forward, so the next pass must re-program both
@@ -7789,39 +7897,26 @@ mod fdb_request_recovery {
     async fn lost_add_self_only_row_is_repaired_not_credited() {
         use rustbgpd_evpn::DataplaneOpKind;
 
-        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
-        h.handle.set_probe(vni(100), InstanceProbe::Ready);
-        let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+        let (mut h, instances) = lost_add(false).await;
         let foreign = foreign_fdb_entry(mac(2), "10.0.0.9");
         h.handle.pre_load_fdb(vni(100), foreign.clone());
-        h.handle.inject_lost_reply(
-            DataplaneOp::AddRemoteFdb {
-                vni: vni(100),
-                mac: mac(1),
-                vlan: None,
-                dst: ipa("10.0.0.2"),
-            },
-            false,
-        );
-        h.intent_tx
-            .send(intent(1, instances.clone(), desired(&[(1, "10.0.0.2")])))
-            .unwrap();
-        let first = wait_for_generation(&mut h, 1).await;
-        assert_eq!(first.failed.len(), 1);
-        assert!(!h.handle.kernel_has_fdb(vni(100), mac(1)));
-
-        // The write left our marker and the right VTEP on the VXLAN
-        // self row, but the bridge-master leg the same write programs
-        // is absent.
         let mut self_only = extern_learn_row(mac(1), "10.0.0.2");
         self_only.flags.master = false;
         self_only.flags.self_flag = true;
         h.handle.pre_load_fdb(vni(100), self_only);
+        h.intent_tx
+            .send(intent(2, instances.clone(), desired(&[])))
+            .unwrap();
+        wait_for_generation(&mut h, 2).await;
+        assert!(
+            h.handle.kernel_has_fdb(vni(100), mac(1)),
+            "premature ownership credit caused immediate withdrawal instead of deferred reap"
+        );
 
         h.intent_tx
-            .send(intent(2, instances, desired(&[(1, "10.0.0.2")])))
+            .send(intent(3, instances, desired(&[(1, "10.0.0.2")])))
             .unwrap();
-        let second = wait_for_generation(&mut h, 2).await;
+        let second = wait_for_generation(&mut h, 3).await;
         let snap = h.handle.kernel_snapshot();
         let repaired = snap
             .find_fdb(vni(100), mac(1))

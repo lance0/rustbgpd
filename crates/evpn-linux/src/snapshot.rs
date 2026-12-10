@@ -649,6 +649,13 @@ impl KernelFdbEntry {
         self.flags.extern_learn && self.protocol.is_none_or(|p| p == RTPROT_BGP)
     }
 
+    pub(crate) fn matches_adopted(&self, dst: Option<IpAddr>) -> bool {
+        self.is_extern_learned()
+            && self.nh_id.is_none()
+            && self.dst == dst
+            && (dst.is_some() || (self.flags.master && !self.flags.self_flag))
+    }
+
     /// `true` if this entry is dynamic (no static/permanent flags) and
     /// not externally-learned — i.e., the kernel learned it from
     /// data-plane traffic. Diff loop treats these as foreign and

@@ -117,7 +117,7 @@ pub use linux::nexthop_raw::{
 pub use ac_gate::{AcGateManagedPort, AcGatePortPlan, AcGateResolution, resolve_ac_gate_plan};
 pub use backoff::{BACKOFF_CAP, BACKOFF_FACTOR, BACKOFF_INITIAL, FdbRetrySchedule, RetrySchedule};
 pub use bum_filter::{BumPortFlagPlan, BumPortFlags, compute_flag_plan, diff_flag_plans};
-pub use dataplane::{Dataplane, DataplaneOp, KernelEvent};
+pub use dataplane::{Dataplane, DataplaneOp, KernelEvent, ReapOutcome};
 pub use diff::{Plan, compute_diff};
 pub use enforcement::build_bum_enforcement_status;
 pub use error::{DataplaneError, FailureClass};

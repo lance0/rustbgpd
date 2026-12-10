@@ -774,6 +774,49 @@ fn build_remove_fdb_message(
     msg
 }
 
+/// Reap one adopted row only when a fresh dump still shows its adopted shape.
+/// Not atomic: a concurrent writer can still win between dump and delete.
+pub(crate) async fn reap_remote_fdb(
+    fdb_request: &mut FdbRequest,
+    cache: &LinkCache,
+    vni: EvpnInstanceId,
+    vlan: Option<u16>,
+    mac: MacAddress,
+    dst: Option<IpAddr>,
+    current: impl FnOnce() -> bool + Send,
+) -> Result<crate::dataplane::ReapOutcome, DataplaneError> {
+    use crate::dataplane::ReapOutcome;
+    let target = unique_fdb_vxlan_target_for_vni(cache, vni)?;
+    fdb_request.confirm_target(target, vni).await?;
+    let dump = dump_fdb(fdb_request, cache).await?;
+    let Some(row) = dump
+        .unicast
+        .get(&(vni, vlan, mac))
+        .filter(|row| row.matches_adopted(dst) && dst.is_none_or(|_| row.flags.self_flag))
+    else {
+        return Ok(ReapOutcome::Replaced);
+    };
+    check_foreign(&dump, vni, mac, vlan)?;
+    let mut msg = build_remove_fdb_message(target.ifindex, mac, vlan, target.source_vni);
+    msg.header.flags = match (dst.is_some(), row.flags.master) {
+        (true, true) => NeighbourFlags::Own | NeighbourFlags::Controller,
+        (true, false) => NeighbourFlags::Own,
+        (false, _) => NeighbourFlags::Controller,
+    };
+    if let Some(dst) = dst {
+        msg.attributes
+            .push(NeighbourAttribute::Destination(match dst {
+                IpAddr::V4(v4) => NeighbourAddress::Inet(v4),
+                IpAddr::V6(v6) => NeighbourAddress::Inet6(v6),
+            }));
+    }
+    if !current() {
+        return Ok(ReapOutcome::Deferred);
+    }
+    fdb_request.write_neighbour(FdbWrite::Delete, msg).await?;
+    Ok(ReapOutcome::Removed)
+}
+
 /// Build the `RTM_NEWNEIGH` / `RTM_DELNEIGH` message for one zero-MAC
 /// ingress-replication row: `bridge fdb append 00:00:00:00:00:00 dev
 /// vxlanX dst REMOTE self extern_learn permanent`, plus `src_vni` on an

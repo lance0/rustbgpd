@@ -280,17 +280,16 @@ fn row_is_self_only(row: &KernelFdbEntry) -> bool {
     row.is_extern_learned() && row.nh_id.is_none() && !row.flags.master
 }
 
-/// Judge the attempt by its own key/value (`prior`: value owned before;
-/// `adopted_prior`: the VTEP an adopted-row reap observed).
+/// Compare this attempt with the fresh row and the value owned before the write.
 fn fdb_attempt_outcome(
     op: &DataplaneOp,
     snapshot: &KernelSnapshot,
-    owned: &OwnedSet,
-    adopted_prior: Option<IpAddr>,
+    state: &ActorState,
 ) -> FdbSettlement {
     use FdbSettlement::{Applied, Replaced, Retry};
     let prior = |vni: EvpnInstanceId, mac: MacAddress, vlan: Option<u16>| {
-        owned
+        state
+            .owned
             .get(vni, mac)
             .filter(|entry| entry.vlan == vlan)
             .and_then(OwnedEntry::last_applied_dst)
@@ -325,10 +324,12 @@ fn fdb_attempt_outcome(
             Some(_) => Replaced,
         },
         DataplaneOp::RemoveRemoteFdb { vni, mac, vlan } => {
-            let prior = prior(*vni, *mac, *vlan).or(adopted_prior);
+            let prior = prior(*vni, *mac, *vlan)
+                .map(Some)
+                .or_else(|| state.adopted_fdb.get(&(*vni, *vlan, *mac)).copied());
             match snapshot.find_fdb_in_vlan(*vni, *mac, *vlan) {
                 None => Applied,
-                Some(row) if prior.is_some_and(|dst| row_is_ours(row, None, Some(dst))) => Retry,
+                Some(row) if prior.is_some_and(|dst| row.matches_adopted(dst)) => Retry,
                 Some(_) => Replaced,
             }
         }
@@ -805,17 +806,18 @@ struct ActorState {
     /// stale cleanup. Gates the one-shot adoption/cleanup phase so
     /// subsequent passes skip the dump + sweep.
     adoption_done: bool,
-    /// ADR-0079 slice 2: single-dst `extern_learn` FDB rows adopted
-    /// from the first kernel snapshot of this process lifetime —
-    /// crash leftovers whose ownership record (the in-memory
-    /// [`OwnedSet`]) died with the previous process. Scoped to VNIs
-    /// in the intent's instance table — marker rows on unmanaged
-    /// VNIs (a co-resident EVPN controller's) are never adopted. They keep
-    /// forwarding until either a desired MAC re-claims them through
-    /// the diff (claim lands in `owned`) or the reap deadline passes.
-    /// Keep the observed VTEP: a marked replacement at a different
-    /// destination is not the row we adopted.
-    adopted_fdb: BTreeMap<(EvpnInstanceId, Option<u16>, MacAddress), IpAddr>,
+    /// ADR-0079 slice 2: `extern_learn` FDB rows adopted from the first
+    /// kernel snapshot of this process lifetime — crash leftovers
+    /// whose ownership record (the in-memory [`OwnedSet`]) died with
+    /// the previous process. Scoped to VNIs in the intent's instance
+    /// table — marker rows on unmanaged VNIs (a co-resident EVPN
+    /// controller's) are never adopted. They keep forwarding until
+    /// either a desired MAC re-claims them through the diff (claim
+    /// lands in `owned`) or the reap deadline passes. Keep the
+    /// observed VTEP: a marked replacement at a different destination
+    /// is not the row we adopted; `None` is a bridge-master-only
+    /// leftover (the VXLAN self leg never landed).
+    adopted_fdb: BTreeMap<(EvpnInstanceId, Option<u16>, MacAddress), Option<IpAddr>>,
     /// When adopted-but-unclaimed single-dst rows become reapable.
     /// `None` until the one-shot sweep runs; `Some` doubles as the
     /// "swept" latch and is never reset within a process lifetime —
@@ -1266,19 +1268,17 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 if kernel_entry.vlan != instance_vlan {
                     continue;
                 }
-                if kernel_entry.is_extern_learned()
-                    && kernel_entry.nh_id.is_none()
+                if kernel_entry.matches_adopted(kernel_entry.dst)
                     && !self.state.owned.contains(vni, mac)
-                    && let Some(dst) = kernel_entry.dst
                 {
                     self.state
                         .adopted_fdb
-                        .insert((vni, kernel_entry.vlan, mac), dst);
+                        .insert((vni, kernel_entry.vlan, mac), kernel_entry.dst);
                     self.state.fdb_nhg_drift_since_report.single_dst_adopted += 1;
                     tracing::info!(
                         ?vni,
                         %mac,
-                        "adopted extern_learn single-dst FDB row from a previous daemon lifetime"
+                        "adopted extern_learn FDB row from a previous daemon lifetime"
                     );
                 }
             }
@@ -4097,14 +4097,22 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
             if !snapshot
                 .find_fdb_in_vlan(vni, mac, vlan)
-                .is_some_and(|row| row_is_ours(row, None, Some(dst)))
+                .is_some_and(|row| row.matches_adopted(dst))
             {
                 self.state.adopted_fdb.remove(&key);
                 continue;
             }
-            let op = DataplaneOp::RemoveRemoteFdb { vni, mac, vlan };
-            match self.dataplane.apply(&op).await {
-                Ok(()) => {
+            let current = || matches!(self.intent_rx.has_changed(), Ok(false));
+            match self
+                .dataplane
+                .reap_remote_fdb(vni, vlan, mac, dst, current)
+                .await
+            {
+                Ok(crate::ReapOutcome::Deferred) => break,
+                Ok(crate::ReapOutcome::Replaced) => {
+                    self.state.adopted_fdb.remove(&key);
+                }
+                Ok(crate::ReapOutcome::Removed) => {
                     self.state.adopted_fdb.remove(&key);
                     self.state.fdb_nhg_drift_since_report.single_dst_reaped += 1;
                     tracing::info!(
@@ -4115,7 +4123,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
                 Err(e @ DataplaneError::Unconfirmed(_)) => {
                     tracing::warn!(error = %e, ?vni, %mac, "reap reply lost; retaining it");
-                    self.state.pending_fdb_attempt = Some(op);
+                    self.state.pending_fdb_attempt =
+                        Some(DataplaneOp::RemoveRemoteFdb { vni, mac, vlan });
                     break;
                 }
                 Err(e) => {
@@ -4479,12 +4488,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         let Some(op) = self.state.pending_fdb_attempt.take() else {
             return;
         };
-        let adopted_prior = match &op {
-            DataplaneOp::RemoveRemoteFdb { vni, mac, vlan } => {
-                self.state.adopted_fdb.get(&(*vni, *vlan, *mac)).copied()
-            }
-            _ => None,
-        };
         // The snapshot, not the failure backoff, decides this pass.
         match &op {
             DataplaneOp::AddFloodFdb { vni, dst } | DataplaneOp::RemoveFloodFdb { vni, dst } => {
@@ -4495,7 +4498,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 .retry
                 .record_success((fdb_op_vni(&op), fdb_op_mac(&op))),
         }
-        match fdb_attempt_outcome(&op, snapshot, &self.state.owned, adopted_prior) {
+        match fdb_attempt_outcome(&op, snapshot, &self.state) {
             FdbSettlement::Applied => self.record_success(&op, desired),
             FdbSettlement::Retry => {
                 // A partially installed scalar row still needs a reap on withdrawal.
@@ -4506,7 +4509,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         .filter(|row| row_is_self_only(row))
                         .and_then(|row| row.dst)
                 {
-                    self.state.adopted_fdb.insert((*vni, *vlan, *mac), dst);
+                    self.state
+                        .adopted_fdb
+                        .insert((*vni, *vlan, *mac), Some(dst));
                 }
                 tracing::debug!(
                     ?op,

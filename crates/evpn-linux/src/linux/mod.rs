@@ -784,6 +784,18 @@ impl Dataplane for LinuxDataplane {
         }
     }
 
+    async fn reap_remote_fdb(
+        &mut self,
+        vni: rustbgpd_evpn::EvpnInstanceId,
+        vlan: Option<u16>,
+        mac: MacAddress,
+        dst: Option<IpAddr>,
+        current: impl FnOnce() -> bool + Send,
+    ) -> Result<crate::dataplane::ReapOutcome, DataplaneError> {
+        let cache = link_cache_snapshot(&self.link_cache).await;
+        fdb::reap_remote_fdb(&mut self.fdb_request, &cache, vni, vlan, mac, dst, current).await
+    }
+
     fn next_event(&mut self) -> impl Future<Output = Option<KernelEvent>> + Send {
         // Drain the kernel-event channel populated by the notify
         // task: route changes (`RTNLGRP_IPV4_ROUTE` /

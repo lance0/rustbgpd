@@ -344,6 +344,28 @@ impl Dataplane for InMemoryDataplane {
         async move { result }
     }
 
+    async fn reap_remote_fdb(
+        &mut self,
+        vni: EvpnInstanceId,
+        vlan: Option<u16>,
+        mac: MacAddress,
+        dst: Option<IpAddr>,
+        current: impl FnOnce() -> bool + Send,
+    ) -> Result<crate::ReapOutcome, DataplaneError> {
+        let snapshot = self.dump_snapshot().await?;
+        if !snapshot
+            .find_fdb_in_vlan(vni, mac, vlan)
+            .is_some_and(|row| row.matches_adopted(dst))
+        {
+            return Ok(crate::ReapOutcome::Replaced);
+        }
+        if !current() {
+            return Ok(crate::ReapOutcome::Deferred);
+        }
+        self.apply_inner(&DataplaneOp::RemoveRemoteFdb { vni, mac, vlan })?;
+        Ok(crate::ReapOutcome::Removed)
+    }
+
     fn probe_ip_vrfs(
         &mut self,
         ip_vrfs: &IpVrfTable,

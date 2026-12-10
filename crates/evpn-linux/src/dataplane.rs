@@ -574,6 +574,17 @@ pub enum KernelEvent {
     LocalMacObservation(rustbgpd_evpn::LocalMacObservation),
 }
 
+/// Outcome of checking an adopted FDB row immediately before deletion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReapOutcome {
+    /// The matching row was removed.
+    Removed,
+    /// The adopted row no longer exists at that key.
+    Replaced,
+    /// Intent changed during revalidation; leave ownership for the next pass.
+    Deferred,
+}
+
 /// Trait the reconcile actor drives.
 ///
 /// Implementations own the kernel-state side of the boundary —
@@ -675,6 +686,17 @@ pub trait Dataplane: Send {
         &mut self,
         op: &DataplaneOp,
     ) -> impl Future<Output = Result<(), DataplaneError>> + Send;
+
+    /// After the final read, check the adopted destination and `current` before
+    /// submitting the delete. `None` denotes a bridge-master-only leftover.
+    fn reap_remote_fdb(
+        &mut self,
+        vni: EvpnInstanceId,
+        vlan: Option<u16>,
+        mac: MacAddress,
+        dst: Option<IpAddr>,
+        current: impl FnOnce() -> bool + Send,
+    ) -> impl Future<Output = Result<ReapOutcome, DataplaneError>> + Send;
 
     /// Wait for the next kernel event, or shutdown signal. Returning
     /// `None` is the implementation's request that the actor should
