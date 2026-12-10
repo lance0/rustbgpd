@@ -6367,7 +6367,12 @@ impl BgpMetrics {
             .inc_by(0);
     }
 
-    fn exact_export_family_label(family: &str) -> &str {
+    /// The canonical exact-export family label for `family`, or
+    /// `"unknown"` for a family outside the configured vocabulary. Public
+    /// so a cross-crate test can pin the label set against the wire
+    /// crate's one family list.
+    #[must_use]
+    pub fn exact_export_family_label(family: &str) -> &str {
         match family {
             "ipv4_unicast"
             | "ipv6_unicast"
