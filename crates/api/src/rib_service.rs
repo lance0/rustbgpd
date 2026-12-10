@@ -1361,44 +1361,34 @@ struct FibRoutePageParams {
     page_size: usize,
 }
 
-/// Lowercase hex of `value`, so filter bindings never contain the `:` or
-/// `|` the token itself is split on.
-fn fib_token_hex(value: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut encoded = String::with_capacity(value.len() * 2);
-    for byte in value.as_bytes() {
-        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
-        encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    encoded
-}
-
-/// The token binding of the whole filter set: a `~`-joined run of
-/// hex-encoded filter values (missing filters bind empty), so two
-/// requests agree only when every field agrees. The peer scope binds
-/// like every other field.
+/// The fixed-size token binding of the whole filter set, via the same
+/// digest identity the family pages use: the seven filter values
+/// serialized NUL-separated (values cannot contain NUL, so
+/// `("a", "")` never collides with `("", "a")`), hashed by
+/// `family_query_identity`. Two requests agree only when every field
+/// agrees; the peer scope binds like every other field.
 fn fib_filter_binding(filters: &FibRouteFilters) -> String {
-    let values: [String; 7] = [
-        filters.table_name.clone().unwrap_or_default(),
-        filters
+    let mut serialized = String::new();
+    for value in [
+        filters.table_name.as_deref().unwrap_or_default(),
+        &filters
             .state
             .map(|state| (state as i32).to_string())
             .unwrap_or_default(),
-        filters.reason.clone().unwrap_or_default(),
-        filters
+        filters.reason.as_deref().unwrap_or_default(),
+        &filters
             .prefix
             .as_ref()
             .map(|(addr, len)| format!("{addr}/{len}"))
             .unwrap_or_default(),
-        filters.peer_address.clone().unwrap_or_default(),
-        filters.peer_interface.clone().unwrap_or_default(),
-        filters.peer_scope.clone().unwrap_or_default(),
-    ];
-    values
-        .into_iter()
-        .map(|value| fib_token_hex(&value))
-        .collect::<Vec<_>>()
-        .join("~")
+        filters.peer_address.as_deref().unwrap_or_default(),
+        filters.peer_interface.as_deref().unwrap_or_default(),
+        filters.peer_scope.as_deref().unwrap_or_default(),
+    ] {
+        serialized.push_str(value);
+        serialized.push('\0');
+    }
+    family_query_identity("fib", &serialized)
 }
 
 /// Encode the continuation at `end` for `filters`, bound to exactly those
@@ -10112,34 +10102,29 @@ mod tests {
         // Both changed-filter queries match enough rows that a stale
         // offset is in range: with the old scope-only binding they
         // would return rows at the wrong offset instead of failing.
-        let mut rows: Vec<proto::FibRouteStatus> = ["203.0.113.0", "203.0.113.64", "198.51.100.0"]
+        let installed = |table_name: &str, prefix: &str, state: i32| proto::FibRouteStatus {
+            table_name: table_name.to_string(),
+            prefix: prefix.to_string(),
+            prefix_length: 26,
+            state,
+            ..Default::default()
+        };
+        let edge_installed = ["203.0.113.0", "203.0.113.64", "198.51.100.0"]
             .into_iter()
-            .map(|prefix| proto::FibRouteStatus {
-                table_name: "edge".to_string(),
-                prefix: prefix.to_string(),
-                prefix_length: 26,
-                state: proto::FibRouteState::Installed as i32,
-                ..Default::default()
-            })
-            .collect();
-        for (table, state) in [("core", 0), ("core", 0), ("core", 0)] {
-            let _ = state;
-            rows.push(proto::FibRouteStatus {
-                table_name: table.to_string(),
-                prefix: "192.0.2.0".to_string(),
-                prefix_length: 26,
-                state: proto::FibRouteState::Installed as i32,
-                ..Default::default()
-            });
-        }
+            .map(|prefix| installed("edge", prefix, proto::FibRouteState::Installed as i32))
+            .collect::<Vec<_>>();
+        let mut rows = edge_installed;
         for _ in 0..3 {
-            rows.push(proto::FibRouteStatus {
-                table_name: "edge".to_string(),
-                prefix: "198.18.0.0".to_string(),
-                prefix_length: 26,
-                state: proto::FibRouteState::Rejected as i32,
-                ..Default::default()
-            });
+            rows.push(installed(
+                "core",
+                "192.0.2.0",
+                proto::FibRouteState::Installed as i32,
+            ));
+            rows.push(installed(
+                "edge",
+                "198.18.0.0",
+                proto::FibRouteState::Rejected as i32,
+            ));
         }
         let svc =
             RibService::with_status_snapshots(tx, Arc::new(Vec::new), fib_snapshot_provider(rows));
