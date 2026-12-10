@@ -1,10 +1,6 @@
-//! An import chain change accepted on a live Established connection, then the
-//! connection ends before the manager can classify it and issue its Route
-//! Refresh. The retention that follows belongs to that change's transaction:
-//! the scope commit must end it. A refresh that was delivered, or a rollback
-//! that restored the prior chain, disarms the claim instead, so the retained
-//! row survives. Assertions read the RIB's retained and selected rows; no
-//! outbound encoder or wire withdrawal is consulted.
+//! An import change may outlive either its state query or refresh admission.
+//! The outer commit and the end of the connection must agree which one
+//! withdraws the old rows. Assertions read the real RIB, not wire output.
 
 use super::*;
 
@@ -255,10 +251,10 @@ async fn a_change_racing_the_disconnect_is_ended_at_scope_commit() {
     fixture.rib_task.abort();
 }
 
-/// A delivered Route Refresh discharges the install. The later disconnect
-/// creates retention the old scope must not end, so the row stays selected.
+/// Basic Route Refresh has no completion marker. Admission alone cannot
+/// qualify an old row for retention on this connection.
 #[tokio::test]
-async fn a_delivered_refresh_disarms_the_change_before_the_later_retention() {
+async fn committed_admitted_refresh_without_replay_completion_withdraws_on_drop() {
     let (mut fixture, source) = established_rows().await;
 
     fixture.mgr.begin_import_retention_scope();
@@ -271,12 +267,31 @@ async fn a_delivered_refresh_disarms_the_change_before_the_later_retention() {
             .is_ok(),
         "the Established source admits the Route Refresh"
     );
+    assert!(
+        fixture.mgr.peers[&key(SOURCE)]
+            .handle()
+            .capture_import_retention_claim(),
+        "writer admission is not proof of a replay under the installed policy"
+    );
     fixture.mgr.record_import_retention(true, &key(SOURCE));
 
-    disconnect_into_retention(&mut fixture, source).await;
     commit_scope(&mut fixture.mgr).await;
-    assert_rows_retained(&fixture).await;
+    assert_eq!(loc_rib_count(&fixture.rib_tx).await, 1);
+    assert_drop_withdraws(&mut fixture, source).await;
     fixture.rib_task.abort();
+}
+
+async fn assert_drop_withdraws(fixture: &mut RetainedRows, source: TcpStream) {
+    let id = fixture.mgr.peers[&key(SOURCE)].session_id();
+    drop(source);
+    await_back_to_idle(&mut fixture.mgr, id).await;
+    await_loc_rib_count(&fixture.rib_tx, 0).await;
+    assert_eq!(
+        peer_retention(&fixture.rib_tx, fixture.source_peer)
+            .await
+            .stale_routes,
+        0
+    );
 }
 
 /// A later member's refusal restores the source's prior chain. That restore
@@ -330,30 +345,25 @@ async fn a_restore_disarms_the_change_before_a_later_commit() {
 /// real TCP fixture.
 const MEMBER: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 10));
 
-/// The same change and disconnect, but through the real cohort apply instead
-/// of a hand-recorded claim. The source's transport ends while the walk is
-/// held at its cohort RIB transition: every member's import install has been
-/// acknowledged and recorded by the walk itself, and the deferred Route
-/// Refreshes are still ahead. The real staging/commit boundary the caller
-/// owns (`apply_resolved_policy_snapshot_classified`) must then end the
-/// retention the install's own connection created.
-///
-/// Pre-fix the Established install binds no claim, the walk records nothing,
-/// and the commit has nothing to purge, so the retained row stays stale.
-#[tokio::test]
-async fn a_cohort_change_racing_the_disconnect_is_ended_at_the_real_commit() {
+/// Both cohort orderings use the same real import owner and RIB. The RIB
+/// reply is the barrier after installation but before the manager probes the
+/// source to dispatch its deferred refresh.
+async fn cohort_rows() -> (
+    RetainedRows,
+    TcpStream,
+    mpsc::UnboundedReceiver<HeldTransition>,
+    tokio::task::JoinHandle<()>,
+) {
     let (mut mgr, real_tx, rib_task) = manager_with_rib();
-    let (manager_tx, mut held_transition, forward_task) = gated_rib(real_tx);
-    // The fixture seeds and queries through the same gated channel the
-    // manager and its sessions use, so every command keeps its send order.
+    let (manager_tx, held, forward) = gated_rib(real_tx);
     mgr.rib_tx = manager_tx.clone();
-    let rib_tx = manager_tx;
-    let (mut fixture, source) = Box::pin(established_rows_on(mgr, rib_tx.clone(), rib_task)).await;
+    let (mut fixture, source) = Box::pin(established_rows_on(mgr, manager_tx, rib_task)).await;
     let _ = install_import_recording_peer_at(&mut fixture.mgr, &key(MEMBER), true, 0, None);
-    let source_peer = fixture.source_peer;
-    let source_commands = fixture.mgr.peers[&key(SOURCE)].handle().commands_sender();
+    (fixture, source, held, forward)
+}
 
-    let targets = vec![
+fn cohort_targets() -> Vec<ResolvedPeerPolicy> {
+    vec![
         ResolvedPeerPolicy {
             address: SOURCE,
             interface: None,
@@ -366,12 +376,67 @@ async fn a_cohort_change_racing_the_disconnect_is_ended_at_the_real_commit() {
             import_policy: None,
             export_policy: Some(permit_chain()),
         },
-    ];
+    ]
+}
+
+#[tokio::test]
+async fn committed_timed_out_state_probe_withdraws_on_drop() {
+    let (mut fixture, source, mut held, forward) = cohort_rows().await;
+    let commands = fixture.mgr.peers[&key(SOURCE)].handle().commands_sender();
+    let mut walk = Box::pin(
+        fixture
+            .mgr
+            .apply_resolved_policy_snapshot_classified(cohort_targets(), false),
+    );
+    let transition = tokio::select! {
+        r = &mut walk => panic!("walk finished before the deferred refresh: {r:?}"),
+        t = held.recv() => t.expect("cohort reaches its RIB barrier"),
+    };
+    // Reserve every command slot *after* the actor acknowledged installation.
+    // The deferred query reaches its admission deadline, not SessionGone;
+    // the Established actor stays live and the non-clean walk may commit.
+    let permits = commands
+        .reserve_many(commands.max_capacity())
+        .await
+        .unwrap();
+    transition.reply.send(transition.outcome).unwrap();
+    walk.await
+        .expect("non-clean walk commits with refresh pending");
+    drop(permits);
+    assert!(fixture.mgr.peers[&key(SOURCE)].pending_refresh);
+    assert!(
+        fixture.mgr.peers[&key(SOURCE)]
+            .handle()
+            .capture_import_retention_claim(),
+        "a non-clean commit must preserve the deferred import replay obligation"
+    );
+    assert_eq!(loc_rib_count(&fixture.rib_tx).await, 1);
+    assert_drop_withdraws(&mut fixture, source).await;
+    forward.abort();
+    fixture.rib_task.abort();
+}
+
+/// The same change and disconnect, but through the real cohort apply instead
+/// of a hand-recorded claim. The source's transport ends while the walk is
+/// held at its cohort RIB transition: every member's import install has been
+/// acknowledged and recorded by the walk itself, and the deferred Route
+/// Refreshes are still ahead. The real staging/commit boundary the caller
+/// owns (`apply_resolved_policy_snapshot_classified`) must then end the
+/// retention the install's own connection created.
+///
+/// Pre-fix the Established install binds no claim, the walk records nothing,
+/// and the commit has nothing to purge, so the retained row stays stale.
+#[tokio::test]
+async fn a_cohort_change_racing_the_disconnect_is_ended_at_the_real_commit() {
+    let (mut fixture, source, mut held_transition, forward_task) = cohort_rows().await;
+    let rib_tx = fixture.rib_tx.clone();
+    let source_peer = fixture.source_peer;
+    let source_commands = fixture.mgr.peers[&key(SOURCE)].handle().commands_sender();
 
     let walk = Box::pin(
         fixture
             .mgr
-            .apply_resolved_policy_snapshot_classified(targets, false),
+            .apply_resolved_policy_snapshot_classified(cohort_targets(), false),
     );
     let release_after_positive_down = async {
         let HeldTransition { reply, outcome } =
