@@ -8,6 +8,7 @@
 //! are about what the RIB advertised and withdrew, not about a test channel
 //! that merely stayed empty.
 
+mod established_import_claim;
 mod staged_commit;
 
 use super::collision::{peer_update, read_bgp_message, send_bgp_message};
@@ -492,18 +493,34 @@ async fn retained_source_in_group(manager_config: Config) -> Retained {
 
 /// Drop the source's transport and wait for the RIB to hold its row as
 /// graceful-restart retention.
-async fn retained_after_established(mut fixture: Retained, source: TcpStream) -> Retained {
-    let id = fixture.mgr.peers[&key(SOURCE)].session_id();
+async fn drop_source_into_retention(
+    mgr: &mut PeerManager,
+    rib_tx: &mpsc::Sender<RibUpdate>,
+    source_peer: PeerId,
+    source: TcpStream,
+) {
+    let id = mgr.peers[&key(SOURCE)].session_id();
     drop(source);
-    await_back_to_idle(&mut fixture.mgr, id).await;
+    await_back_to_idle(mgr, id).await;
     assert!(
-        fixture.mgr.peers[&key(SOURCE)]
+        mgr.peers[&key(SOURCE)]
             .handle()
             .session_end_retention()
-            .theirs
+            .theirs,
+        "the source reports the retention its disconnect created"
     );
-    await_retention(&fixture.rib_tx, fixture.source_peer, 1).await;
-    await_loc_rib_count(&fixture.rib_tx, 1).await;
+    await_retention(rib_tx, source_peer, 1).await;
+    await_loc_rib_count(rib_tx, 1).await;
+}
+
+async fn retained_after_established(mut fixture: Retained, source: TcpStream) -> Retained {
+    drop_source_into_retention(
+        &mut fixture.mgr,
+        &fixture.rib_tx,
+        fixture.source_peer,
+        source,
+    )
+    .await;
     fixture
 }
 

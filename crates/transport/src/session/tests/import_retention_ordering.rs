@@ -207,3 +207,345 @@ async fn an_equal_import_install_binds_no_purge_claim() {
         "nothing ends the retained rows"
     );
 }
+
+/// A changed install on an Established connection owes a Route Refresh only
+/// for families the peer can actually be asked to replay. Received VPN
+/// `FlowSpec` is discarded on arrival, so it never arms the claim, and a
+/// negotiated set with nothing requestable arms nothing at all.
+#[tokio::test]
+async fn an_established_install_owes_only_refreshable_families() {
+    for (negotiated_families, expected) in [
+        (
+            vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv4, Safi::FlowSpecVpn)],
+            Some(vec![(Afi::Ipv4, Safi::Unicast)]),
+        ),
+        (vec![(Afi::Ipv4, Safi::FlowSpecVpn)], None),
+    ] {
+        let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+        let mut negotiated = negotiated_session(65002, false);
+        negotiated.peer_route_refresh = true;
+        negotiated.negotiated_families = negotiated_families;
+        install_test_negotiated_session(&mut session, negotiated);
+        enter_test_fsm_established(&mut session);
+
+        let (reply, reply_rx) = oneshot::channel();
+        let flow = session
+            .handle_command(PeerCommand::UpdateImportPolicy {
+                policy: Some(Box::new(deny_chain())),
+                install: crate::ImportPolicyInstall::Change,
+                reply,
+            })
+            .await;
+        assert!(flow.is_continue());
+        assert!(matches!(reply_rx.await, Ok(Ok(()))));
+        assert_eq!(
+            session.gr_retained_connection.import_refresh_owed(),
+            expected,
+            "only refreshable negotiated families can be owed"
+        );
+        assert_eq!(
+            session.gr_retained_connection.import_retention_claim(),
+            expected.is_some()
+        );
+    }
+}
+
+/// The claim cell's own lifecycle: partial and full admission, the retaining
+/// end of the connection that armed it, the epoch and non-retaining ends that
+/// clear it, the commit that closes a live awaiting claim, a restore, a
+/// carrier write, and inheritance.
+#[test]
+fn import_claim_controls() {
+    let retained = || crate::session::RetainedConnection {
+        connection: None,
+        ebgp: true,
+        session_id: 7,
+    };
+    let cell = crate::handle::RetainedConnectionState::default();
+
+    assert!(!cell.import_retention_claim());
+    cell.begin_import_refresh_debt(Vec::new());
+    assert!(
+        !cell.import_retention_claim(),
+        "an empty debt is never armed"
+    );
+
+    cell.begin_import_refresh_debt(vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)]);
+    assert_eq!(
+        cell.import_refresh_owed(),
+        Some(vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)])
+    );
+    cell.note_import_refresh_admitted(Afi::Ipv4, Safi::Unicast);
+    assert_eq!(
+        cell.import_refresh_owed(),
+        Some(vec![(Afi::Ipv6, Safi::Unicast)]),
+        "one admission leaves the rest owed"
+    );
+    cell.note_import_refresh_admitted(Afi::Ipv6, Safi::Unicast);
+    assert!(
+        !cell.import_retention_claim(),
+        "a full dispatch disarms the claim"
+    );
+    assert!(!cell.import_purge());
+
+    cell.begin_import_refresh_debt(vec![(Afi::Ipv4, Safi::Unicast)]);
+    cell.finish_connection(None);
+    assert!(
+        !cell.import_retention_claim(),
+        "a non-retaining end owes no end"
+    );
+
+    cell.begin_import_refresh_debt(vec![(Afi::Ipv4, Safi::Unicast)]);
+    cell.finish_connection(Some(retained()));
+    assert!(
+        cell.import_purge(),
+        "the retaining end binds the awaiting claim"
+    );
+    assert!(
+        cell.commit_import_claim(),
+        "the commit purges a bound retention"
+    );
+
+    cell.set(Some(retained()));
+    assert!(cell.import_purge(), "a carrier write keeps the bound claim");
+    cell.set(None);
+    assert!(
+        !cell.import_retention_claim(),
+        "a new Established epoch clears the bound claim"
+    );
+
+    cell.begin_import_refresh_debt(vec![(Afi::Ipv4, Safi::Unicast)]);
+    assert!(
+        !cell.commit_import_claim(),
+        "an awaiting claim has no retention to purge"
+    );
+    assert!(
+        !cell.import_retention_claim(),
+        "the commit closed the awaiting claim"
+    );
+    cell.finish_connection(Some(retained()));
+    assert!(
+        !cell.import_purge(),
+        "a later retention is not the old commit's"
+    );
+
+    cell.bind_import_purge();
+    assert!(cell.import_purge());
+    cell.clear_import_purge();
+    assert!(
+        !cell.import_retention_claim(),
+        "a restore disarms the claim"
+    );
+
+    let predecessor = crate::handle::RetainedConnectionState::default();
+    let successor = crate::handle::RetainedConnectionState::default();
+    predecessor.begin_import_refresh_debt(vec![(Afi::Ipv4, Safi::Unicast)]);
+    successor.inherit(&predecessor);
+    assert!(
+        !successor.import_retention_claim(),
+        "an awaiting claim never transfers"
+    );
+    predecessor.finish_connection(Some(retained()));
+    successor.inherit(&predecessor);
+    assert!(
+        successor.import_purge(),
+        "a bound claim survives a legitimate handoff"
+    );
+}
+
+/// An Established session that negotiated Route Refresh, so a changed import
+/// chain is admitted (not refused) and arms the claim.
+async fn established_with_refresh() -> (PeerSession, TcpStream) {
+    let (mut session, _commands, _rib_rx) = make_test_session_with_channels(65001, 65002, 64);
+    let (client, server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    let mut negotiated = (*session.negotiated.clone().expect("negotiated")).clone();
+    negotiated.peer_route_refresh = true;
+    negotiated.peer_enhanced_route_refresh = true;
+    session.negotiated = Some(Arc::new(negotiated));
+    (session, server)
+}
+
+async fn install_change(session: &mut PeerSession, policy: Option<PolicyChain>) {
+    let (reply, reply_rx) = oneshot::channel();
+    let flow = session
+        .handle_command(PeerCommand::UpdateImportPolicy {
+            policy: policy.map(Box::new),
+            install: crate::ImportPolicyInstall::Change,
+            reply,
+        })
+        .await;
+    assert!(flow.is_continue());
+    assert!(matches!(reply_rx.await, Ok(Ok(()))));
+}
+
+fn refresh_all(session: &PeerSession) -> OutboundRouteUpdate {
+    OutboundRouteUpdate {
+        exact_export_snapshot: Some(session.publish_export_profile()),
+        request_refresh_all_negotiated: true,
+        ..OutboundRouteUpdate::default()
+    }
+}
+
+fn marker_only_update(session: &PeerSession) -> OutboundRouteUpdate {
+    OutboundRouteUpdate {
+        exact_export_snapshot: Some(session.publish_export_profile()),
+        refresh_markers: vec![
+            (Afi::Ipv4, Safi::Unicast, RouteRefreshSubtype::BoRR),
+            (Afi::Ipv4, Safi::Unicast, RouteRefreshSubtype::EoRR),
+        ],
+        ..OutboundRouteUpdate::default()
+    }
+}
+
+fn owed_unicast(owed: Option<Vec<(Afi, Safi)>>) -> bool {
+    owed.is_some_and(|families| families == [(Afi::Ipv4, Safi::Unicast)])
+}
+
+/// Reinstalling exactly the chain the Established session runs changes
+/// nothing, so it must arm nothing: the claim only ever describes a forward
+/// import change that moved the chain.
+#[tokio::test]
+async fn an_equal_install_while_established_arms_no_claim() {
+    let (mut session, _server) = established_with_refresh().await;
+    let current = session.import_policy.clone();
+    install_change(&mut session, current).await;
+    assert!(
+        !session.gr_retained_connection.import_retention_claim(),
+        "an equal install owes no Route Refresh"
+    );
+}
+
+/// A Restore reinstates the chain the retained rows were accepted under. It
+/// must drop the still-unrefreshed claim from the forward install it undoes,
+/// so a later commit cannot purge rows that chain accepts.
+#[tokio::test]
+async fn a_restore_while_established_clears_an_unbound_claim() {
+    let (mut session, _server) = established_with_refresh().await;
+    let prior = session.import_policy.clone();
+    install_change(&mut session, Some(deny_chain())).await;
+    assert!(
+        owed_unicast(session.gr_retained_connection.import_refresh_owed()),
+        "the changed install owes its refresh"
+    );
+
+    let (reply, reply_rx) = oneshot::channel();
+    let flow = session
+        .handle_command(PeerCommand::UpdateImportPolicy {
+            policy: prior.map(Box::new),
+            install: crate::ImportPolicyInstall::Restore,
+            reply,
+        })
+        .await;
+    assert!(flow.is_continue());
+    assert!(matches!(reply_rx.await, Ok(Ok(()))));
+    assert!(
+        !session.gr_retained_connection.import_retention_claim(),
+        "a restore disarms the claim it undoes"
+    );
+}
+
+/// Isolate the new epoch's invalidation from the preceding connection-end
+/// action, which would otherwise bind or clear the provisional claim first.
+#[tokio::test]
+async fn a_new_established_epoch_clears_an_unbound_claim() {
+    let (mut session, _commands, _rib) = make_test_session_with_channels(65001, 65002, 8);
+    session
+        .gr_retained_connection
+        .begin_import_refresh_debt(vec![(Afi::Ipv4, Safi::Unicast)]);
+    assert!(owed_unicast(
+        session.gr_retained_connection.import_refresh_owed()
+    ));
+
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    assert!(
+        !session.gr_retained_connection.import_retention_claim(),
+        "a new Established epoch clears the claim of the connection it replaced"
+    );
+}
+
+/// The RIB manager's outbound-registration failback asks the session to
+/// replay its negotiated families. That Normal request is an admission
+/// boundary for a changed install: only a frame that actually reaches the
+/// writer settles the family.
+#[tokio::test]
+async fn a_rib_initiated_normal_refresh_settles_only_on_actual_admission() {
+    let (mut session, _server) = established_with_refresh().await;
+    install_change(&mut session, Some(deny_chain())).await;
+    assert!(owed_unicast(
+        session.gr_retained_connection.import_refresh_owed()
+    ));
+
+    // No writer at all: the envelope retires without admitting a frame.
+    session.writer_bulk_tx = None;
+    let update = refresh_all(&session);
+    session.handle_outbound_route_update(update).await;
+    assert!(
+        owed_unicast(session.gr_retained_connection.import_refresh_owed()),
+        "a writer that is gone settles nothing"
+    );
+    let mut steps = 0;
+    while session.pending_outbound.is_some() {
+        session.advance_pending_outbound();
+        steps += 1;
+        assert!(steps < 8, "the retired envelope drains");
+    }
+
+    // A full one-slot writer has no room yet: the request stays queued.
+    let (bulk, mut held) = mpsc::channel(1);
+    bulk.try_send(Bytes::from_static(b"held")).unwrap();
+    session.writer_bulk_tx = Some(bulk);
+    let update = refresh_all(&session);
+    session.handle_outbound_route_update(update).await;
+    assert!(
+        owed_unicast(session.gr_retained_connection.import_refresh_owed()),
+        "a request still queued for the writer settles nothing"
+    );
+
+    // Free one slot: the queued Normal request is admitted now.
+    assert!(held.try_recv().is_ok());
+    session.advance_pending_outbound();
+    assert_eq!(
+        session.gr_retained_connection.import_refresh_owed(),
+        None,
+        "actual admission settles the family"
+    );
+}
+
+/// `BoRR`/`EoRR` are markers for the peer's own replay, not requests to replay:
+/// they travel through the same frame sender but must never settle an armed
+/// import change.
+#[tokio::test]
+async fn refresh_markers_never_settle_an_armed_claim() {
+    let (mut session, _server) = established_with_refresh().await;
+    install_change(&mut session, Some(deny_chain())).await;
+    assert!(owed_unicast(
+        session.gr_retained_connection.import_refresh_owed()
+    ));
+
+    let (writer, mut frames) = mpsc::channel(4);
+    session.writer_bulk_tx = Some(writer);
+    let update = marker_only_update(&session);
+    session.handle_outbound_route_update(update).await;
+    // Drive the remaining outbound phases as the session loop would.
+    for _ in 0..16 {
+        if session.pending_outbound.is_none() {
+            break;
+        }
+        session.advance_pending_outbound();
+    }
+    for expected in [RouteRefreshSubtype::BoRR, RouteRefreshSubtype::EoRR] {
+        let mut frame = frames.try_recv().expect("marker admitted");
+        assert!(matches!(
+            rustbgpd_wire::decode_message(&mut frame, rustbgpd_wire::MAX_MESSAGE_LEN).unwrap(),
+            Message::RouteRefresh(marker) if marker.subtype() == expected
+        ));
+    }
+    assert!(
+        owed_unicast(session.gr_retained_connection.import_refresh_owed()),
+        "a BoRR/EoRR marker is not an admission"
+    );
+}
