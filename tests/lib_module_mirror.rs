@@ -47,6 +47,7 @@ const NOT_MIRRORED: &[&str] = &[
     "kernel_route_notify",
     "link_failover",
     "metrics_server",
+    "netlink_request",
     "peer_manager",
     "policy_admin",
     "ra_discovery",
