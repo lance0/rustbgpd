@@ -243,6 +243,11 @@ impl PeerTable {
         Some(previous)
     }
 
+    #[cfg(test)]
+    pub(super) fn handle_mut(&mut self, key: &PeerKey) -> Option<&mut PeerHandle> {
+        self.peers.get_mut(key).map(|peer| &mut peer.handle)
+    }
+
     /// Adopt `config`'s dataset bindings. Every change of the live config's
     /// bindings, including wholesale replacement, goes through here.
     pub(super) fn set_datasets(&mut self, config: &Config) {

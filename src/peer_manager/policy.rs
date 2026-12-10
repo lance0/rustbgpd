@@ -3028,6 +3028,47 @@ impl PeerManager {
         }
     }
 
+    /// Bounded import-policy install under the cohort attention budget.
+    /// Keeps the oneshot receiver outside the budgeted wait so expiry closes
+    /// the receiver before calling `try_recv`, honoring any reply that beat
+    /// `close` and guaranteeing a later `send` fails into the session's
+    /// lost-acknowledgement path.
+    pub(super) async fn hot_apply_import_policy(
+        &mut self,
+        commands: tokio::sync::mpsc::Sender<rustbgpd_transport::PeerCommand>,
+        policy: Option<PolicyChain>,
+        install: rustbgpd_transport::ImportPolicyInstall,
+    ) -> Result<(), rustbgpd_transport::PeerCommandError> {
+        let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
+        let outcome = {
+            let round_trip = async {
+                commands
+                    .send(rustbgpd_transport::PeerCommand::UpdateImportPolicy {
+                        policy: policy.map(Box::new),
+                        install,
+                        reply: reply_tx,
+                    })
+                    .await
+                    .map_err(|_| rustbgpd_transport::PeerCommandError::SessionExited)?;
+                (&mut reply_rx)
+                    .await
+                    .map_err(|_| rustbgpd_transport::PeerCommandError::ReplyDropped)?
+            };
+            self.hot_apply_session_policy(round_trip, "update_import_policy")
+                .await
+        };
+        match outcome {
+            Err(rustbgpd_transport::PeerCommandError::TimedOut { .. }) => {
+                rustbgpd_transport::PeerHandle::settle_timed_out_reply(
+                    &mut reply_rx,
+                    "update_import_policy",
+                    PEER_POLICY_UPDATE_TIMEOUT,
+                )
+            }
+            other => other,
+        }
+    }
+
     /// Query a post-delivery session state without treating one short actor
     /// miss as session loss. Every peer gets the ordinary 100 ms probe; only a
     /// typed timeout retries, at most once, and every retry shares one
@@ -3240,13 +3281,10 @@ impl PeerManager {
                     .handle()
                     .commands_sender();
                 let import_result = self
-                    .hot_apply_session_policy(
-                        rustbgpd_transport::PeerHandle::update_import_policy_via(
-                            import_commands,
-                            target.import_policy.clone(),
-                            context.install,
-                        ),
-                        "update_import_policy",
+                    .hot_apply_import_policy(
+                        import_commands,
+                        target.import_policy.clone(),
+                        context.install,
                     )
                     .await;
                 if let Err(error) = import_result {
@@ -3407,13 +3445,10 @@ impl PeerManager {
                         .handle()
                         .commands_sender();
                     match self
-                        .hot_apply_session_policy(
-                            rustbgpd_transport::PeerHandle::update_import_policy_via(
-                                import_restore_commands,
-                                prior.policy.import_policy.clone(),
-                                rustbgpd_transport::ImportPolicyInstall::Restore,
-                            ),
-                            "update_import_policy",
+                        .hot_apply_import_policy(
+                            import_restore_commands,
+                            prior.policy.import_policy.clone(),
+                            rustbgpd_transport::ImportPolicyInstall::Restore,
                         )
                         .await
                     {

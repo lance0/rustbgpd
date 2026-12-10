@@ -2026,8 +2026,9 @@ impl PeerSession {
             } => {
                 let policy = policy.map(|policy| *policy);
                 let changes_chain = policy != self.import_policy;
+                let established = self.fsm.state() == SessionState::Established;
                 if install.refused(
-                    self.fsm.state() == SessionState::Established,
+                    established,
                     self.negotiated
                         .as_ref()
                         .is_some_and(|negotiated| negotiated.peer_route_refresh),
@@ -2041,9 +2042,7 @@ impl PeerSession {
                 // if an earlier committed replay is still owed, the actor
                 // already owns the withdrawal at disconnect.
                 match install {
-                    ImportPolicyInstall::Change
-                        if changes_chain && self.fsm.state() != SessionState::Established =>
-                    {
+                    ImportPolicyInstall::Change if changes_chain && !established => {
                         self.gr_retained_connection.bind_import_purge();
                     }
                     ImportPolicyInstall::Change if changes_chain => {
@@ -2058,16 +2057,20 @@ impl PeerSession {
                 // A requester that stopped waiting records this install as
                 // unknown and leaves the peer out of its commit, so neither
                 // a commit nor, for a standalone edit, a restore will settle
-                // the provisional replay armed above. The connection runs
-                // the chain regardless: commit the replay here, so a drop
-                // before it completes withdraws. A retention bound while the
-                // connection was down stays bound; its rows were accepted
-                // under the chain the requester still records.
-                if reply.send(Ok(())).is_err()
-                    && install == ImportPolicyInstall::Change
-                    && changes_chain
-                {
-                    self.gr_retained_connection.commit_import_claim();
+                // the claim armed above. The install still applies in queue
+                // order: commit the replay (or record `UnackedDown` while
+                // down so a reconnect arms committed debt on Established)
+                // when the acknowledgement cannot be delivered. An equal
+                // retry while down that delivers its acknowledgement clears
+                // `UnackedDown` back to ordinary manager ownership.
+                let delivered = reply.send(Ok(())).is_ok();
+                if install == ImportPolicyInstall::Change {
+                    if !delivered && changes_chain {
+                        self.gr_retained_connection
+                            .commit_unacknowledged_import_claim();
+                    } else if delivered && !established && !changes_chain {
+                        self.gr_retained_connection.acknowledge_unacked_down();
+                    }
                 }
                 ControlFlow::Continue(())
             }

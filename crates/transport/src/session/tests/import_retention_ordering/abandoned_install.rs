@@ -115,3 +115,45 @@ async fn an_unacknowledged_install_while_down_keeps_the_bound_retention() {
     assert_eq!(rib.loc_rib_count().await, 1);
     assert_eq!(rib.retained_stale(session.rib_peer()).await, 1);
 }
+
+/// Finding 2: a timed-out import install applied while the session is down
+/// must not leak across reconnect. Re-establishing clears connection-local
+/// claims; if the session kept the unacknowledged permissive chain installed,
+/// the new connection would accept a row the manager's recorded chain denies
+/// and retain it on the next drop.
+#[tokio::test(start_paused = true)]
+async fn an_unacknowledged_install_while_down_does_not_leak_across_reconnect() {
+    let mut rib = GatedRib::spawn();
+    let (mut session, _commands, _peer1) = established(&rib, 1).await;
+    negotiate_retention(&mut session);
+    session.install_import_policy(Some(deny_chain()));
+
+    tcp_fails(&mut session).await;
+    rib.release().await;
+    assert_ne!(session.fsm.state(), SessionState::Established);
+
+    install_abandoned(&mut session, Some(accept_chain())).await;
+
+    // Reconnect through the real FSM Established transition (`fsm.rs:1269`),
+    // accept/evaluate a route from the peer, and disconnect into GR.
+    let (client, _peer2) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    negotiate_retention(&mut session);
+    rib.release().await;
+
+    receive(&mut session, first());
+    session.process_read_buffer().await;
+    rib.release().await;
+
+    let peer = session.rib_peer();
+    tcp_fails(&mut session).await;
+    rib.release().await;
+
+    assert_eq!(
+        rib.loc_rib_count().await,
+        0,
+        "a row accepted only under an unacknowledged down-state install must not survive reconnect and drop"
+    );
+    assert_eq!(rib.retained_stale(peer).await, 0);
+}

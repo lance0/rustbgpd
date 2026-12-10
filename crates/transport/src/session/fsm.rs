@@ -1270,7 +1270,6 @@ impl PeerSession {
                     // The new session takes over from any GR-retained one.
                     self.inherited_stale_replay = self.gr_retained_connection.get().is_some()
                         || self.local_gr_restart_active();
-                    self.gr_retained_connection.set(None);
                     let negotiated = if let Some(shared) = self.fsm.negotiated_shared() {
                         debug_assert_eq!(shared.as_ref(), legacy_negotiated.as_ref());
                         drop(legacy_negotiated);
@@ -1279,6 +1278,12 @@ impl PeerSession {
                         Arc::from(legacy_negotiated)
                     };
                     let neg = negotiated.as_ref();
+                    self.gr_retained_connection.begin_established(
+                        neg.negotiated_families
+                            .iter()
+                            .copied()
+                            .filter(|family| super::commands::requests_route_refresh(*family)),
+                    );
                     let peer_asn = neg.peer_asn;
                     info!(
                         peer = %self.peer_label,

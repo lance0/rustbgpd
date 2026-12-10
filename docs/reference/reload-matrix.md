@@ -357,9 +357,12 @@ the five-minute timeout sweeps routes the peer did not resend.
 
 A session can apply a changed chain after rustbgpd has stopped waiting for
 its acknowledgement, for example while it was blocked writing to a slow peer.
-rustbgpd reports that peer's change as failed and retries it later, but the
-session already runs the new chain. Until a retry's replay completes, a
-disconnect withdraws that peer's routes as well.
+At expiry rustbgpd closes the reply channel and drains any reply that arrived
+before close; if none arrived, it reports that peer's change as failed and
+retries it later, while the session still applies the queued chain. Until a
+retry's replay completes, a disconnect withdraws that peer's routes as well —
+including across a reconnect if the timed-out change applied while the session
+was down.
 
 Basic Route Refresh has no end marker. For each affected family, rustbgpd
 waits five minutes from the time it writes the refresh request to the peer.

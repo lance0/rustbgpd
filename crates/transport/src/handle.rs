@@ -1555,6 +1555,11 @@ struct ReplayClaim {
     /// The newest uncommitted install's families. An empty roster can
     /// replace the committed one at commit, but cannot erase it on restore.
     provisional: Option<Vec<FamilyReplay>>,
+    /// Whether `committed` came from an unacknowledged forward install: if
+    /// this connection ends before a retry or restore settles it, the actor
+    /// carries `UnackedDown` across reconnect so later connections withdraw
+    /// on drop too.
+    unacked: bool,
 }
 
 impl ReplayClaim {
@@ -1585,6 +1590,13 @@ enum ImportClaim {
     Replay(ReplayClaim),
     /// The current retention must end when the enclosing operation commits.
     Bound,
+    /// A changed forward install applied while the session was down whose
+    /// acknowledgement could not be delivered. `bound` preserves any prior
+    /// retention's purge claim while down; when this actor next enters
+    /// Established, the new connection arms committed replay debt so rows
+    /// accepted under the unacknowledged chain are withdrawn on drop until a
+    /// retry or restore settles it.
+    UnackedDown { bound: bool },
 }
 
 #[derive(Debug, Default)]
@@ -1662,6 +1674,38 @@ impl RetainedConnectionState {
             .retained
     }
 
+    /// Clear prior connection retention as a new Established connection starts.
+    /// If an unacknowledged forward import change was applied while down, arm
+    /// committed replay debt for `families` under the same lock so rows
+    /// accepted under that unacknowledged chain are withdrawn on drop until a
+    /// retry or restore settles it.
+    pub(crate) fn begin_established(&self, families: impl IntoIterator<Item = (Afi, Safi)>) {
+        let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let unacked_down = matches!(&current.claim, ImportClaim::UnackedDown { .. });
+        current.retained = None;
+        current.session_written = true;
+        current.claim = if unacked_down {
+            let roster: Vec<_> = families
+                .into_iter()
+                .map(|family| FamilyReplay {
+                    family,
+                    progress: ReplayProgress::Awaiting,
+                })
+                .collect();
+            if roster.is_empty() {
+                ImportClaim::UnackedDown { bound: false }
+            } else {
+                ImportClaim::Replay(ReplayClaim {
+                    committed: roster,
+                    provisional: None,
+                    unacked: true,
+                })
+            }
+        } else {
+            ImportClaim::None
+        };
+    }
+
     /// Write the retention value generically: a carrier refresh updates the
     /// stamp of the retention already named, and existing callers seed one.
     /// A retention-less write is always an actor transition (a new
@@ -1700,8 +1744,17 @@ impl RetainedConnectionState {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         current.session_written = true;
         let Some(retained) = retained else {
+            let keep_unacked = matches!(
+                &current.claim,
+                ImportClaim::UnackedDown { .. }
+                    | ImportClaim::Replay(ReplayClaim { unacked: true, .. })
+            );
             current.retained = None;
-            current.claim = ImportClaim::None;
+            current.claim = if keep_unacked {
+                ImportClaim::UnackedDown { bound: false }
+            } else {
+                ImportClaim::None
+            };
             return false;
         };
         if let ImportClaim::Replay(claim) = &mut current.claim {
@@ -1725,8 +1778,13 @@ impl RetainedConnectionState {
                 !roster.is_empty()
             };
             if outstanding(&mut claim.committed) {
+                let keep_unacked = claim.unacked;
                 current.retained = None;
-                current.claim = ImportClaim::None;
+                current.claim = if keep_unacked {
+                    ImportClaim::UnackedDown { bound: false }
+                } else {
+                    ImportClaim::None
+                };
                 return false;
             }
             current.claim = if claim.provisional.as_mut().is_some_and(outstanding) {
@@ -1764,6 +1822,49 @@ impl RetainedConnectionState {
         };
     }
 
+    /// A retry of a down-state forward install whose chain already matched
+    /// succeeded and delivered its acknowledgement: hand ownership back to
+    /// the manager's commit (keeping any bound retention purge).
+    pub(crate) fn acknowledge_unacked_down(&self) {
+        let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let ImportClaim::UnackedDown { bound } = current.claim {
+            current.claim = if bound && current.retained.is_some() {
+                ImportClaim::Bound
+            } else {
+                ImportClaim::None
+            };
+        }
+    }
+
+    /// Record that a changed forward install could not deliver its
+    /// acknowledgement to the requester: an Established session commits its
+    /// provisional replay debt itself (and retains `UnackedDown` if it ends
+    /// before a retry settles it); a down session records `UnackedDown` while
+    /// preserving any bound retention so the next Established connection
+    /// withdraws on drop instead of retaining rows accepted under the
+    /// unacknowledged chain.
+    pub(crate) fn commit_unacknowledged_import_claim(&self) {
+        let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match &mut current.claim {
+            ImportClaim::Replay(claim) => {
+                if let Some(provisional) = claim.provisional.take() {
+                    claim.committed = provisional;
+                }
+                claim.unacked = true;
+                if claim.committed.is_empty() {
+                    current.claim = ImportClaim::UnackedDown { bound: false };
+                }
+            }
+            ImportClaim::Bound => {
+                current.claim = ImportClaim::UnackedDown { bound: true };
+            }
+            ImportClaim::None => {
+                current.claim = ImportClaim::UnackedDown { bound: false };
+            }
+            ImportClaim::UnackedDown { .. } => {}
+        }
+    }
+
     /// Record a changed install this Established connection acknowledged and
     /// still owes a replay for `families`, the full refreshable set of this
     /// connection. An empty set owes nothing and arms nothing. The arm is
@@ -1782,13 +1883,16 @@ impl RetainedConnectionState {
             return;
         }
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let committed = match &mut current.claim {
-            ImportClaim::Replay(claim) => std::mem::take(&mut claim.committed),
-            ImportClaim::None | ImportClaim::Bound => Vec::new(),
+        let (committed, unacked) = match &mut current.claim {
+            ImportClaim::Replay(claim) => (std::mem::take(&mut claim.committed), claim.unacked),
+            ImportClaim::None | ImportClaim::Bound | ImportClaim::UnackedDown { .. } => {
+                (Vec::new(), false)
+            }
         };
         current.claim = ImportClaim::Replay(ReplayClaim {
             committed,
             provisional: Some(roster),
+            unacked,
         });
     }
 
@@ -1866,7 +1970,7 @@ impl RetainedConnectionState {
                     false
                 }
             }
-            ImportClaim::None | ImportClaim::Bound => true,
+            ImportClaim::None | ImportClaim::Bound | ImportClaim::UnackedDown { .. } => true,
         };
         if clear {
             current.claim = ImportClaim::None;
@@ -1912,7 +2016,7 @@ impl RetainedConnectionState {
                 roster.remove(index);
                 claim.committed.is_empty() && claim.provisional.as_ref().is_none_or(Vec::is_empty)
             }
-            ImportClaim::None | ImportClaim::Bound => false,
+            ImportClaim::None | ImportClaim::Bound | ImportClaim::UnackedDown { .. } => false,
         };
         if settled {
             current.claim = ImportClaim::None;
@@ -1921,14 +2025,20 @@ impl RetainedConnectionState {
 
     pub(crate) fn import_purge(&self) -> bool {
         let current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        matches!(&current.claim, ImportClaim::Bound)
+        matches!(
+            &current.claim,
+            ImportClaim::Bound | ImportClaim::UnackedDown { bound: true }
+        )
     }
 
     /// Any live claim: a retention already bound to the change, or an
     /// Established install still owing its replay.
     pub(crate) fn import_retention_claim(&self) -> bool {
         let current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        !matches!(&current.claim, ImportClaim::None)
+        !matches!(
+            &current.claim,
+            ImportClaim::None | ImportClaim::UnackedDown { bound: false }
+        )
     }
 
     /// Test-support: whether the committed chain still owes a replay,
@@ -1938,8 +2048,8 @@ impl RetainedConnectionState {
         let current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         match &current.claim {
             ImportClaim::Replay(claim) => !claim.committed.is_empty(),
-            ImportClaim::Bound => true,
-            ImportClaim::None => false,
+            ImportClaim::Bound | ImportClaim::UnackedDown { bound: true } => true,
+            ImportClaim::None | ImportClaim::UnackedDown { bound: false } => false,
         }
     }
 
@@ -1954,9 +2064,15 @@ impl RetainedConnectionState {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let (purge, clear) = match &mut current.claim {
             ImportClaim::Bound => (true, false),
+            ImportClaim::UnackedDown { bound: true } => {
+                current.claim = ImportClaim::Bound;
+                (true, false)
+            }
+            ImportClaim::UnackedDown { bound: false } => (false, true),
             ImportClaim::Replay(claim) => {
                 if let Some(provisional) = claim.provisional.take() {
                     claim.committed = provisional;
+                    claim.unacked = false;
                 }
                 (false, claim.committed.is_empty())
             }
@@ -1976,7 +2092,7 @@ impl RetainedConnectionState {
                 let roster = claim.provisional.as_ref().unwrap_or(&claim.committed);
                 Some(roster.iter().map(|replay| replay.family).collect())
             }
-            ImportClaim::None | ImportClaim::Bound => None,
+            ImportClaim::None | ImportClaim::Bound | ImportClaim::UnackedDown { .. } => None,
         }
     }
 
@@ -1988,7 +2104,13 @@ impl RetainedConnectionState {
     pub(crate) fn inherit(&self, previous: &Self) {
         let (retained, bound) = {
             let value = previous.0.lock().unwrap_or_else(PoisonError::into_inner);
-            (value.retained, matches!(&value.claim, ImportClaim::Bound))
+            (
+                value.retained,
+                matches!(
+                    &value.claim,
+                    ImportClaim::Bound | ImportClaim::UnackedDown { bound: true }
+                ),
+            )
         };
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if !current.session_written {
@@ -3893,6 +4015,11 @@ impl PeerHandle {
     /// Owned-sender variant of [`Self::update_import_policy_timeout`]. See
     /// [`Self::update_export_policy_with`] for rationale.
     ///
+    /// Keeps the reply receiver outside the timed wait: on expiry it closes
+    /// the receiver before calling `try_recv`, so a reply written after the
+    /// last pending poll is still honored and any later `send` fails cleanly
+    /// into the session's lost-acknowledgement path.
+    ///
     /// # Errors
     ///
     /// Returns an error if the session is unreachable, replies with one, or
@@ -3903,17 +4030,80 @@ impl PeerHandle {
         install: ImportPolicyInstall,
         deadline: Duration,
     ) -> Result<(), PeerCommandError> {
-        match tokio::time::timeout(
+        Self::update_import_policy_with_deadline(
+            commands,
+            policy,
+            install,
             deadline,
-            Self::update_import_policy_via(commands, policy, install),
+            tokio::time::sleep(deadline),
         )
         .await
-        {
+    }
+
+    /// Settle a timed-out `UpdateImportPolicy` reply without losing an
+    /// acknowledgement written between the final pending poll and receiver
+    /// drop: close the receiver first so no later `send` can succeed, then
+    /// honor any reply that beat `close`.
+    #[doc(hidden)]
+    pub fn settle_timed_out_reply(
+        reply_rx: &mut oneshot::Receiver<Result<(), PeerCommandError>>,
+        operation: &'static str,
+        deadline: Duration,
+    ) -> Result<(), PeerCommandError> {
+        reply_rx.close();
+        match reply_rx.try_recv() {
             Ok(result) => result,
-            Err(_elapsed) => Err(PeerCommandError::TimedOut {
-                operation: "update_import_policy",
+            Err(_) => Err(PeerCommandError::TimedOut {
+                operation,
                 deadline,
             }),
+        }
+    }
+
+    /// Replace this handle's command sender in tests, keeping the real
+    /// session's retention cell and task intact so a forwarding proxy can
+    /// gate an admitted command without substituting a synthetic one.
+    #[doc(hidden)]
+    pub fn replace_commands_for_test(
+        &mut self,
+        commands: mpsc::Sender<PeerCommand>,
+    ) -> mpsc::Sender<PeerCommand> {
+        std::mem::replace(&mut self.commands, commands)
+    }
+
+    async fn update_import_policy_with_deadline(
+        commands: mpsc::Sender<PeerCommand>,
+        policy: Option<PolicyChain>,
+        install: ImportPolicyInstall,
+        deadline: Duration,
+        timer: impl Future<Output = ()>,
+    ) -> Result<(), PeerCommandError> {
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        let outcome = {
+            let round_trip = async {
+                commands
+                    .send(PeerCommand::UpdateImportPolicy {
+                        policy: policy.map(Box::new),
+                        install,
+                        reply: reply_tx,
+                    })
+                    .await
+                    .map_err(|_| PeerCommandError::SessionExited)?;
+                (&mut reply_rx)
+                    .await
+                    .map_err(|_| PeerCommandError::ReplyDropped)?
+            };
+            tokio::pin!(round_trip);
+            tokio::pin!(timer);
+            tokio::select! {
+                biased;
+                result = &mut round_trip => Some(result),
+                () = &mut timer => None,
+            }
+        };
+        match outcome {
+            Some(result) => result,
+            None => Self::settle_timed_out_reply(&mut reply_rx, "update_import_policy", deadline),
         }
     }
 
@@ -5533,5 +5723,92 @@ mod tests {
             .expect("the test channel stays open");
         assert_retained_purge(update, 7);
         wait_tail_open(&registration).await;
+    }
+
+    /// Deterministic deadline-edge test: `round_trip` polls `reply_rx` as
+    /// `Pending`, then the session calls `reply.send(Ok(()))` in the exact
+    /// gap before expiry closes the receiver. `settle_timed_out_reply` must
+    /// honor the buffered `Ok(())` rather than dropping it unread and
+    /// reporting `TimedOut`.
+    #[tokio::test]
+    async fn update_import_policy_honors_reply_sent_after_final_pending_poll() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let reply_holder = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let holder_for_timer = std::sync::Arc::clone(&reply_holder);
+
+        let timer = std::future::poll_fn(move |_cx| {
+            // Runs immediately after `round_trip` returns `Pending` on the
+            // same poll: pull the admitted command and send `Ok(())` before
+            // returning `Ready(())` to simulate the session racing the expiry.
+            if let Ok(PeerCommand::UpdateImportPolicy { reply, .. }) = rx.try_recv() {
+                assert!(
+                    reply.send(Ok(())).is_ok(),
+                    "receiver is still open when the session writes its reply"
+                );
+                *holder_for_timer.lock().unwrap() = Some(true);
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        });
+
+        let result = PeerHandle::update_import_policy_with_deadline(
+            tx,
+            None,
+            ImportPolicyInstall::Change,
+            Duration::from_millis(500),
+            timer,
+        )
+        .await;
+        assert_eq!(*reply_holder.lock().unwrap(), Some(true));
+        assert!(
+            result.is_ok(),
+            "reply written before receiver close must be honored, got {result:?}"
+        );
+    }
+
+    /// Complement of the deadline-edge test: when the deadline wins before the
+    /// session replies, `close()` runs before returning `TimedOut`, so a
+    /// subsequent `reply.send(Ok(()))` fails cleanly and triggers the
+    /// session's lost-acknowledgement path.
+    #[tokio::test]
+    async fn update_import_policy_closes_reply_before_returning_timeout() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let captured_for_timer = std::sync::Arc::clone(&captured);
+
+        let timer = std::future::poll_fn(move |_cx| {
+            if let Ok(PeerCommand::UpdateImportPolicy { reply, .. }) = rx.try_recv() {
+                *captured_for_timer.lock().unwrap() = Some(reply);
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        });
+
+        let result = PeerHandle::update_import_policy_with_deadline(
+            tx,
+            None,
+            ImportPolicyInstall::Change,
+            Duration::from_millis(500),
+            timer,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(PeerCommandError::TimedOut {
+                operation: "update_import_policy",
+                ..
+            })
+        ));
+        let reply = captured
+            .lock()
+            .unwrap()
+            .take()
+            .expect("command was admitted before timeout");
+        assert!(
+            reply.send(Ok(())).is_err(),
+            "receiver must be closed before TimedOut returns so a late send takes the lost-ack path"
+        );
     }
 }

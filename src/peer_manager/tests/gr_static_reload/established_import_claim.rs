@@ -500,33 +500,56 @@ async fn a_cohort_change_racing_the_disconnect_is_ended_at_the_real_commit() {
 
 /// An honor-knob fan-out installs each peer's recomputed import chain as its
 /// own commit and advances the knob whatever each peer answered. Here the
-/// source session is stalled past the install deadline, so the manager
-/// records its install as unknown and leaves it out of the commit. The
-/// session then reaches the install it was sent, with nobody waiting for the
-/// reply, and runs the new chain with no replay requested.
-///
-/// A drop in that state must withdraw the source's rows: no commit and no
-/// restore will ever settle that install's provisional claim, so ordinary
-/// retention would keep rows that were never evaluated under the chain the
-/// session runs.
+/// real `UpdateImportPolicy` command sent by `set_honor_blackhole` is admitted
+/// and held past the manager's deadline, so the manager closes its reply
+/// receiver, records the install as unknown, and leaves the peer out of its
+/// commit. When the gate releases that exact command to the real session, the
+/// session sees the closed reply channel and commits its own replay claim, so
+/// a subsequent drop withdraws the peer's rows.
 #[tokio::test]
 async fn an_honor_install_whose_reply_timed_out_withdraws_on_drop() {
     let (mut fixture, source) = established_rows().await;
-    let commands = fixture.mgr.peers[&key(SOURCE)].handle().commands_sender();
     let prior = fixture.mgr.peers[&key(SOURCE)].import_policy.clone();
 
-    // Hold every command slot: the session cannot be handed the install
-    // inside the manager's deadline, as when it is parked on a blocked write.
-    let stalled = commands
-        .reserve_many(commands.max_capacity())
-        .await
-        .unwrap();
+    // Intercept the real `UpdateImportPolicy` command after admission and hold
+    // it until the manager's deadline has expired, then forward that exact
+    // command (with the manager's original reply sender) to the real session.
+    let (proxy_tx, mut proxy_rx) = mpsc::channel(16);
+    let real_commands = fixture
+        .mgr
+        .peers
+        .handle_mut(&key(SOURCE))
+        .expect("source peer exists")
+        .replace_commands_for_test(proxy_tx);
+    let (admitted_tx, mut admitted_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let forward_commands = real_commands.clone();
+    let proxy_task = tokio::spawn(async move {
+        let mut admitted_tx = Some(admitted_tx);
+        let mut release_rx = Some(release_rx);
+        while let Some(cmd) = proxy_rx.recv().await {
+            if matches!(cmd, PeerCommand::UpdateImportPolicy { .. })
+                && let (Some(admitted), Some(release)) = (admitted_tx.take(), release_rx.take())
+            {
+                let _ = admitted.send(());
+                let _ = release.await;
+            }
+            if forward_commands.send(cmd).await.is_err() {
+                break;
+            }
+        }
+    });
+
     let partial = fixture
         .mgr
         .set_honor_blackhole(true, None)
         .await
-        .expect_err("the stalled source does not acknowledge its install");
+        .expect_err("the gated source does not acknowledge its install inside the deadline");
     assert_eq!(partial.failed.len(), 1, "{partial}");
+    assert!(
+        admitted_rx.try_recv().is_ok(),
+        "the fan-out's real UpdateImportPolicy command was admitted before timing out"
+    );
     assert!(
         fixture.mgr.current_config.global.honor_blackhole,
         "the knob commits whatever the source answered"
@@ -535,40 +558,58 @@ async fn an_honor_install_whose_reply_timed_out_withdraws_on_drop() {
     assert!(managed.import_install_unknown, "{partial}");
     assert_eq!(managed.import_policy, prior, "bookkeeping keeps the prior");
 
-    // The stall ends and the session reaches the install the fan-out sent.
-    // Its requester is gone, so the acknowledgement has nowhere to go.
-    let neighbor = fixture
-        .mgr
-        .honor_neighbor(&fixture.mgr.current_config, &key(SOURCE), managed, None)
-        .expect("the source resolves under the committed knob");
-    let installed = fixture
-        .mgr
-        .current_config
-        .effective_policy_for_neighbor(&neighbor, managed.rfc8212_external)
-        .expect("the committed knob resolves the source's chains")
-        .import;
-    assert_ne!(
-        installed, prior,
-        "the knob changes the source's import chain"
-    );
-    drop(stalled);
-    let (reply, requester) = oneshot::channel();
-    drop(requester);
-    commands
-        .send(PeerCommand::UpdateImportPolicy {
-            policy: installed.map(Box::new),
-            install: ImportPolicyInstall::Change,
-            reply,
-        })
+    // Release the exact admitted command to the real session; its reply
+    // channel was closed by the manager on timeout.
+    release_tx.send(()).expect("proxy still holds the command");
+    // The command queue is FIFO: this answer follows the released install.
+    let state = PeerHandle::query_state_with(real_commands, Duration::from_secs(1))
         .await
-        .unwrap();
-    // The command queue is FIFO: this answer follows the install.
-    let state = PeerHandle::query_state_with(commands, Duration::from_secs(1))
-        .await
-        .expect("the source answers after its stall");
+        .expect("the source answers after the gated install drains");
     assert_eq!(state.fsm_state, SessionState::Established);
     assert_eq!(loc_rib_count(&fixture.rib_tx).await, 1);
 
     assert_drop_withdraws(&mut fixture, source).await;
+    proxy_task.abort();
     fixture.rib_task.abort();
+}
+
+/// Cohort attention-budget path: when `hot_apply_import_policy` expires on an
+/// admitted command, `settle_timed_out_reply` closes the oneshot receiver
+/// before returning `TimedOut`, so a late `reply.send(Ok(()))` fails cleanly
+/// into the session's lost-acknowledgement path.
+#[tokio::test(start_paused = true)]
+async fn a_cohort_import_timeout_closes_reply_before_returning() {
+    let (mut mgr, _rib_tx, rib_task) = manager_with_rib();
+    let (tx, mut rx) = mpsc::channel(4);
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let captured_task = std::sync::Arc::clone(&captured);
+    let responder = tokio::spawn(async move {
+        if let Some(PeerCommand::UpdateImportPolicy { reply, .. }) = rx.recv().await {
+            *captured_task.lock().unwrap() = Some(reply);
+            tokio::time::advance(PEER_POLICY_UPDATE_TIMEOUT + Duration::from_millis(10)).await;
+        }
+    });
+
+    let err = mgr
+        .hot_apply_import_policy(tx, Some(permit_chain()), ImportPolicyInstall::Change)
+        .await
+        .expect_err("held admitted command must time out");
+    assert!(matches!(
+        err,
+        rustbgpd_transport::PeerCommandError::TimedOut {
+            operation: "update_import_policy",
+            ..
+        }
+    ));
+    responder.await.unwrap();
+    let reply = captured
+        .lock()
+        .unwrap()
+        .take()
+        .expect("cohort command was admitted");
+    assert!(
+        reply.send(Ok(())).is_err(),
+        "cohort timeout must close the reply receiver before returning"
+    );
+    rib_task.abort();
 }

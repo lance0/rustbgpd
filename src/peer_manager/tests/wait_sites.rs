@@ -2867,8 +2867,15 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
          operator reads stay fenced during the session step",
     ),
     (
+        "policy.rs::hot_apply_import_policy",
+        1,
+        "hot_apply_session_policy polls queue admission and reply together under \
+         await_with_readiness_budget (500 ms); readiness is served, ordinary \
+         operator reads stay fenced during the session step",
+    ),
+    (
         "policy.rs::try_apply_export_only_policy_cohort",
-        3,
+        1,
         PREDATES_SESSION_INVENTORY,
     ),
     (
