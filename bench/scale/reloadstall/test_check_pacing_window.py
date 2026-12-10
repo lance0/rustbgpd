@@ -34,7 +34,9 @@ class PairedCells(unittest.TestCase):
         self.write(self.on, True)
         self.write(self.off, False)
 
-    def write(self, cell, probe, windows=None, *, departures=True, retirements=True, tail=False, group_views=None):
+    def write(self, cell, probe, windows=None, *, departures=True, retirements=True, tail=False,
+              group_views=None, quiet=False, gap_ms=50, quiet_samples=None, quiet_summary=None,
+              lifetime=None, quiet_gap_input=True):
         windows = self.windows if windows is None else windows
         sha = "a"*64
         cell.mkdir(parents=True, exist_ok=True)
@@ -42,20 +44,32 @@ class PairedCells(unittest.TestCase):
         (cell / "quiet.tsv").write_text("quiet\ntrue\ntrue\n")
         (cell / "vmhwm").write_text("VmHWM:\t101 kB\nVmRSS:\t100 kB\n")
         (cell / "cgroup-memory").write_text("cg_peak: 110 kB\ncg_current: 100 kB\ncg_swap_max: 0\n")
+        quiet_samples = self.quiet_samples(gap_ms=gap_ms) if quiet_samples is None else quiet_samples
         with (cell / "reloadstall.log").open("w") as log:
             print("pacing_shape", json.dumps(dict(self.shape, first_source_rows=11)), file=log)
-            print("pacing_pair", json.dumps(dict(train_enabled=probe, established=2, eor=2,
-                                                 source=10, witness=11)), file=log)
+            pair = dict(train_enabled=probe, established=3 if quiet else 2, eor=3 if quiet else 2,
+                        source=10, witness=11)
+            if quiet:
+                pair.update(quiet_source=12, quiet_gap_ms=gap_ms)
+            print("pacing_pair", json.dumps(pair), file=log)
             for w in windows:
                 print("pacing_window", json.dumps(w), file=log)
                 if w["phase"] in ("reload_b", "reload_a"):
                     print("pacing_reload", json.dumps(dict(phase=w["phase"], completed=1, refresh_replies=10, rib_eor_turns=10,
                                                           refresh_nlri=99, wire_end_us=w["end_us"]-1, refresh_settled_us=w["end_us"],
                                                           settled_us=w["end_us"])), file=log)
+            if lifetime is not None:
+                for row in lifetime:
+                    print("pacing_lifetime", json.dumps(row), file=log)
             if probe:
                 for s in self.samples:
                     print("pacing_sample", json.dumps(s), file=log)
                 print("update_wait_summary", json.dumps(self.summary), file=log)
+            if quiet and probe:
+                for s in quiet_samples:
+                    print("pacing_quiet_sample", json.dumps(s), file=log)
+                print("quiet_wait_summary", json.dumps(self.quiet_summary(quiet_samples, gap_ms)
+                                                       if quiet_summary is None else quiet_summary), file=log)
         # This fixture is verified by the matrix's ordinary offline provenance checker.
         common = ("bench/scale/provenance.sh", "bench/scale/matrix/run-matrix.sh",
                   "bench/scale/matrix/verify-provenance.py", "bench/scale/matrix/rss-sampler.sh",
@@ -63,6 +77,10 @@ class PairedCells(unittest.TestCase):
         inputs = dict(N_PEERS="10", TOTAL_PREFIXES="99", PORT="1790", RELOADS="2", CONTROL_SECS="30",
                       CHANGED_PEERS="", FLAPSTORM="", BIRD_THREADS="", PROBE_PREFIXES="",
                       RELOADSTALL_PACING_WINDOWS="1", GEN_UPDATE_WAIT="1", RELOADSTALL_UPDATE_WAIT=str(int(probe)))
+        if quiet:
+            inputs.update(RELOADSTALL_QUIET_PROBE="1", GEN_QUIET_PROBE="1")
+            if quiet_gap_input:
+                inputs["RELOADSTALL_QUIET_GAP_MS"] = str(gap_ms)
         provenance = dict(schema=1, cell="rustbgpd", git=dict(commit="a"*40, tree="b"*40, dirty=False),
                           sources=dict(common=dict.fromkeys(common, sha),
                                        generator={"bench/scale/reloadstall/gen-scenario.py": sha},
@@ -73,10 +91,27 @@ class PairedCells(unittest.TestCase):
 
         (cell / "daemon.log").write_text("")
         if retirements:
-            self.add_retirements(cell, windows, tail, group_views)
+            self.add_retirements(cell, windows, tail, group_views, quiet)
         if departures:
             receipts, lines = self.departure_records(windows)
             self.add_departures(cell, receipts, lines)
+
+    @staticmethod
+    def quiet_samples(gap_ms=50, wait_us=500, count=17):
+        samples, sent = [], 0
+        for index in range(count):
+            arrived = sent + wait_us
+            samples.append(dict(seq=index + 1, sent_us=sent, arrived_us=arrived, direct=True))
+            sent = arrived + gap_ms * 1000
+        return samples
+
+    def quiet_summary(self, samples, gap_ms):
+        waits = [s["arrived_us"] - s["sent_us"] for s in samples]
+        return dict(source=self.shape["peers"] + 2, witness=self.shape["peers"] + 1, interval_ms=gap_ms,
+                    sent=len(samples), arrived=len(samples), unarrived=0, coalesced=0, invalid=0,
+                    witness_other_updates=0, member_probe_updates=0,
+                    max_us=max(waits, default=0), max_seq=len(samples), max_phase="reload_b",
+                    p99_us=max(waits, default=0), p50_us=min(waits, default=0), phases=[])
 
     def result(self):
         return checker.grade(self.on, self.off, **self.shape)
@@ -748,7 +783,7 @@ class PairedCells(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unbracketed source event"):
             checker.reload_retirement(phase, receipt, groups, rows + [event(checker.RELEASE, 1650, batch_id=7, source_group=7)])
 
-    def add_retirements(self, cell, windows, tail, group_views):
+    def add_retirements(self, cell, windows, tail, group_views, quiet=False):
         log = cell / "reloadstall.log"
         if tail:
             lines = log.read_text().splitlines()
@@ -764,7 +799,8 @@ class PairedCells(unittest.TestCase):
                 start, end = w["start_us"], w["end_us"]
                 old, dest, op, batch = i+1, i+2, i+11, i+21
                 if group_views is None:
-                    before, after = [old]*10+[8,-1], [dest]*10+[8,-1]
+                    spectators = [8, -1, 7] if quiet else [8, -1]
+                    before, after = [old]*10+spectators, [dest]*10+spectators
                 elif i < len(group_views):
                     before, after = group_views[i]
                     old, dest = before[0], after[0]
@@ -897,6 +933,303 @@ class PairedCells(unittest.TestCase):
         (self.off / "cgroup-memory").write_text("cg_scope: unavailable\n")
         with self.assertRaisesRegex(ValueError, "cg_peak"):
             self.result()
+
+
+    def quiet_cells(self, **kwargs):
+        self.write(self.on, True, quiet=True, **kwargs)
+        self.write(self.off, False, quiet=True, **kwargs)
+
+    def test_quiet_probe_grades_only_reload_latency(self):
+        self.quiet_cells()
+        result = self.result()
+        self.assertEqual(result["verdict"], "PASS", result)
+        self.assertEqual(result["quiet"], dict(source=12, gap_ms=50, send_guard_ms=100, reload_ms=75))
+        row = result["windows"]["reload_b"]
+        self.assertEqual((row["quiet"]["samples"], row["quiet"]["sent_during"], row["quiet"]["max_us"],
+                          row["quiet"]["available"]), (1, 1, 500, True))
+
+        # A slow 20 ms train is report-only in quiet mode.
+        for index, sample in enumerate(self.samples):
+            if index >= 7:
+                sample["arrived_us"] = max(sample["sent_us"] + 500, 250_000)
+        self.quiet_cells()
+        result = self.result()
+        row = result["windows"]["reload_b"]
+        self.assertEqual((result["verdict"], row["timing_verdict"]), ("PASS", "PASS"))
+        self.assertGreaterEqual(row["max_us"], 100_000)
+        self.assertEqual(result["lifetime"]["verdict"], "PASS")
+
+        # The quiet bar is an inclusive ceiling: 75,000 us passes, one more fails.
+        for wait_us, verdict in ((75_000, "PASS"), (75_001, "FAIL")):
+            slow = self.quiet_samples()
+            slow[5]["arrived_us"] = slow[5]["sent_us"] + wait_us
+            sent = slow[5]["arrived_us"]
+            for index in range(6, len(slow)):
+                sent += 50_000
+                slow[index].update(sent_us=sent, arrived_us=sent + 500)
+                sent = slow[index]["arrived_us"]
+            self.quiet_cells(quiet_samples=slow)
+            result = self.result()
+            row = result["windows"]["reload_a"]
+            self.assertEqual((result["verdict"], row["timing_verdict"], row["quiet"]["max_us"]),
+                             (verdict, verdict, wait_us))
+            if verdict == "FAIL":
+                self.assertIn("quiet wait reached 75 ms", row["reason"])
+        self.assertEqual(checker.grade(self.on, self.off, quiet_reload_ms=100, **self.shape)["verdict"], "PASS")
+        with self.assertRaisesRegex(ValueError, "invalid quiet reload bar"):
+            checker.grade(self.on, self.off, quiet_reload_ms=0, **self.shape)
+
+    def test_quiet_gap_defaults_and_mismatches(self):
+        samples = [dict(seq=i + 1, sent_us=sent, arrived_us=sent + 500, direct=True)
+                   for i, sent in enumerate([0, 75_500, 151_000, 252_500, 353_500, 454_500, 555_500,
+                                             660_500, 769_600])]
+        summary = self.quiet_summary(samples, 75)
+        self.quiet_cells(gap_ms=75, quiet_samples=samples, quiet_summary=summary, quiet_gap_input=False)
+        result = self.result()
+        self.assertEqual((result["verdict"], result["quiet"]["gap_ms"]), ("PASS", 75))
+
+        # A configured gap without the option, or a pair gap the option contradicts.
+        self.quiet_cells(gap_ms=50, quiet_gap_input=False)
+        with self.assertRaisesRegex(ValueError, "quiet gap differs from provenance"):
+            self.result()
+        self.quiet_cells(gap_ms=50)
+        for cell in (self.on, self.off):
+            path = cell / "provenance.json"
+            data = json.loads(path.read_text())
+            data["workload"]["inputs"]["RELOADSTALL_QUIET_GAP_MS"] = "75"
+            path.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "quiet gap differs from provenance"):
+            self.result()
+
+    def test_quiet_mode_and_generator_must_match_provenance(self):
+        self.quiet_cells()
+        self.assertEqual(self.result()["verdict"], "PASS")
+        for key, value, reason in (("RELOADSTALL_QUIET_PROBE", "", "wrong RELOADSTALL_QUIET_PROBE"),
+                                   ("RELOADSTALL_QUIET_PROBE", "0", "quiet pair without"),
+                                   ("GEN_QUIET_PROBE", "0", "GEN_QUIET_PROBE disagrees"),
+                                   ("GEN_QUIET_PROBE", "yes", "wrong GEN_QUIET_PROBE")):
+            for cell in (self.on, self.off):
+                path = cell / "provenance.json"
+                data = json.loads(path.read_text())
+                data["workload"]["inputs"][key] = value
+                path.write_text(json.dumps(data))
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, reason):
+                self.result()
+            self.quiet_cells()
+
+        # Absence means legacy, so a quiet pair without the option is a mismatch.
+        self.quiet_cells()
+        for cell in (self.on, self.off):
+            path = cell / "provenance.json"
+            data = json.loads(path.read_text())
+            del data["workload"]["inputs"]["RELOADSTALL_QUIET_PROBE"]
+            del data["workload"]["inputs"]["GEN_QUIET_PROBE"]
+            path.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "quiet pair without RELOADSTALL_QUIET_PROBE"):
+            self.result()
+
+        # A quiet run whose pair silently stays legacy is rejected.
+        self.write(self.on, True)
+        self.write(self.off, False)
+        for cell in (self.on, self.off):
+            path = cell / "provenance.json"
+            data = json.loads(path.read_text())
+            data["workload"]["inputs"]["RELOADSTALL_QUIET_PROBE"] = "1"
+            data["workload"]["inputs"]["GEN_QUIET_PROBE"] = "1"
+            data["workload"]["inputs"].pop("RELOADSTALL_QUIET_GAP_MS", None)
+            path.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "configured but absent from the pair"):
+            self.result()
+
+        # An enabled run must also keep its raw stream and summary.
+        self.quiet_cells()
+        path = self.on / "reloadstall.log"
+        path.write_text("".join(line for line in path.read_text().splitlines(keepends=True)
+                                if not line.startswith("quiet_wait_summary ")))
+        with self.assertRaisesRegex(ValueError, "unexpected quiet summary count"):
+            self.result()
+        self.quiet_cells()
+        with (self.off / "reloadstall.log").open("a") as log:
+            print("pacing_quiet_sample " + json.dumps(self.quiet_samples()[0]), file=log)
+        with self.assertRaisesRegex(ValueError, "unexpected raw quiet probe"):
+            self.result()
+
+    def test_quiet_gap_option_without_probe_is_rejected(self):
+        self.write(self.on, True)
+        self.write(self.off, False)
+        for cell in (self.on, self.off):
+            path = cell / "provenance.json"
+            data = json.loads(path.read_text())
+            data["workload"]["inputs"]["RELOADSTALL_QUIET_GAP_MS"] = "75"
+            path.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "quiet gap configured without a quiet probe"):
+            self.result()
+
+    def test_quiet_pair_receipt_shape(self):
+        self.quiet_cells()
+        path = self.on / "reloadstall.log"
+        original = path.read_text()
+
+        def rewrite(change):
+            lines = []
+            for line in original.splitlines():
+                if line.startswith("pacing_pair "):
+                    record = json.loads(line.partition(" ")[2])
+                    record = change(record)
+                    line = "pacing_pair " + json.dumps(record)
+                lines.append(line)
+            path.write_text("\n".join(lines) + "\n")
+
+        for change, reason in ((lambda r: r | {"established": 2}, "source/witness"),
+                               (lambda r: r | {"quiet_source": 11}, "source/witness"),
+                               (lambda r: r | {"quiet_gap_ms": 49}, "quiet gap out of range"),
+                               (lambda r: r | {"quiet_gap_ms": 101}, "quiet gap out of range"),
+                               (lambda r: {k: v for k, v in r.items() if k != "quiet_source"},
+                                "incomplete quiet pair"),
+                               (lambda r: {k: v for k, v in r.items() if k != "quiet_gap_ms"},
+                                "incomplete quiet pair")):
+            with self.subTest(reason=reason):
+                rewrite(change)
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.result()
+        path.write_text(original)
+
+    def test_quiet_stream_integrity(self):
+        samples = self.quiet_samples()
+        summary = self.quiet_summary(samples, 50)
+        self.assertEqual(checker.check_quiet(samples, summary, 10, 50), None)
+
+        def check(broken, broken_summary=None):
+            checker.check_quiet(broken, summary if broken_summary is None else broken_summary, 10, 50)
+
+        overlap = copy.deepcopy(samples)
+        overlap[2]["sent_us"] = overlap[1]["arrived_us"] - 1
+        with self.assertRaisesRegex(ValueError, "overlapped"):
+            check(overlap)
+        short = copy.deepcopy(samples)
+        short[2]["sent_us"] = short[1]["arrived_us"] + 49_999
+        with self.assertRaisesRegex(ValueError, "gap too short"):
+            check(short)
+        overdue = copy.deepcopy(samples)
+        overdue[-1]["sent_us"] = overdue[-2]["arrived_us"] + 100_001
+        overdue[-1]["arrived_us"] = overdue[-1]["sent_us"] + 500
+        with self.assertRaisesRegex(ValueError, "next send overdue"):
+            check(overdue)
+        boundary = copy.deepcopy(samples)
+        boundary[-1]["sent_us"] = boundary[-2]["arrived_us"] + 100_000
+        boundary[-1]["arrived_us"] = boundary[-1]["sent_us"] + 500
+        check(boundary)
+        bad_seq = copy.deepcopy(samples)
+        bad_seq[1]["seq"] = 3
+        with self.assertRaisesRegex(ValueError, "invalid quiet sequence"):
+            check(bad_seq)
+        indirect = copy.deepcopy(samples)
+        indirect[1]["direct"] = False
+        with self.assertRaisesRegex(ValueError, "not a direct receipt"):
+            check(indirect)
+        for key, value, reason in (("unarrived", 1, "missing, invalid or unisolated"),
+                                   ("invalid", 1, "missing, invalid or unisolated"),
+                                   ("witness_other_updates", 1, "missing, invalid or unisolated"),
+                                   ("coalesced", 1, "coalesced markers"),
+                                   ("source", 11, "wrong quiet marker train"),
+                                   ("interval_ms", 75, "wrong quiet marker train")):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, reason):
+                check(samples, summary | {key: value})
+        with self.assertRaisesRegex(ValueError, "incomplete quiet raw train"):
+            check(samples, summary | {"sent": len(samples) + 1})
+        # A 50 ms gap is the accepted lower boundary.
+        check(samples)
+
+    def test_quiet_gate_windows_need_samples_but_small_windows_do_not(self):
+        samples = self.quiet_samples()
+        del samples[5]  # the only send inside reload_a
+        samples[5].update(sent_us=302_000, arrived_us=302_500)
+        for index, sample in enumerate(samples, 1):
+            sample["seq"] = index
+        summary = self.quiet_summary(samples, 50)
+        self.quiet_cells(quiet_samples=samples, quiet_summary=summary)
+        result = self.result()
+        row = result["windows"]["reload_a"]
+        self.assertEqual((result["verdict"], row["timing_verdict"], row["verdict"]), ("INVALID", "INVALID", "INVALID"))
+        self.assertIn("no quiet sample sent during event", row["reason"])
+        self.assertEqual(row["quiet"]["sent_during"], 0)
+
+        samples = self.quiet_samples()
+        del samples[1]  # no send inside the short join window
+        samples[1].update(sent_us=100_000, arrived_us=100_500)
+        for index, sample in enumerate(samples, 1):
+            sample["seq"] = index
+        summary = self.quiet_summary(samples, 50)
+        self.quiet_cells(quiet_samples=samples, quiet_summary=summary)
+        result = self.result()
+        row = result["windows"]["join"]
+        self.assertEqual(row["quiet"], dict(samples=0, sent_during=0, pending_at_start=0,
+                                            max_us=None, available=False))
+        self.assertEqual((row["timing_verdict"], row["verdict"], result["verdict"]), ("PASS", "PASS", "PASS"))
+
+    def test_quiet_stream_must_bracket_the_pacing_lifetime(self):
+        samples = self.quiet_samples()
+        truncated = [dict(sample) for sample in samples if sample["sent_us"] <= 280_000]
+        for index, sample in enumerate(truncated, 1):
+            sample["seq"] = index
+        self.quiet_cells(quiet_samples=truncated, quiet_summary=self.quiet_summary(truncated, 50))
+        with self.assertRaisesRegex(ValueError, "bracket the last window"):
+            self.result()
+
+        late = [dict(sample) for sample in samples[1:]]
+        for index, sample in enumerate(late, 1):
+            sample["seq"] = index
+        self.quiet_cells(quiet_samples=late, quiet_summary=self.quiet_summary(late, 50))
+        with self.assertRaisesRegex(ValueError, "bracket the first window"):
+            self.result()
+
+    def test_quiet_retirement_needs_third_stationary_session(self):
+        self.quiet_cells()
+        self.assertEqual(self.result()["verdict"], "PASS")
+        path = self.on / "reloadstall.log"
+        lines = []
+        for line in path.read_text().splitlines():
+            if line.startswith("pacing_groups "):
+                record = json.loads(line.partition(" ")[2])
+                record["before"] = record["before"][:-1]
+                record["after"] = record["after"][:-1]
+                line = "pacing_groups " + json.dumps(record)
+            lines.append(line)
+        path.write_text("\n".join(lines) + "\n")
+        row = self.result()["windows"]["reload_b"]
+        self.assertEqual(row["path_verdict"], "INVALID")
+        self.assertIn("group roster", row["reason"])
+
+        a = [2] * 10 + [9, -1, 7]
+        b = [3] * 10 + [9, -1, 7]
+        moved = [4] * 10 + [9, -1, 8]
+        self.quiet_cells(group_views=[(a, b), (b, moved)])
+        row = self.result()["windows"]["reload_a"]
+        self.assertEqual(row["path_verdict"], "INVALID")
+        self.assertIn("spectator", row["reason"])
+
+    def test_quiet_timestamps_must_fit_the_pacing_lifetime(self):
+        watch = dict(samples_unix_us=[500_000, 1_500_000, 2_100_000, 2_600_000, 3_500_000],
+                     first_compiler=None, observed=0)
+        samples = self.quiet_samples(count=32)
+        for cell in (self.on, self.off):
+            self.write(cell, cell == self.on, quiet=True, quiet_samples=samples,
+                       lifetime=[dict(start_unix_us=2_000_000, end_unix_us=2_500_000)])
+            (cell / "compiler-watch.json").write_text(json.dumps(watch))
+        with self.assertRaisesRegex(ValueError, "too short"):
+            self.result()
+        for cell in (self.on, self.off):
+            self.write(cell, cell == self.on, quiet=True, quiet_samples=samples,
+                       lifetime=[dict(start_unix_us=1_000_000, end_unix_us=3_000_000)])
+            (cell / "compiler-watch.json").write_text(json.dumps(watch))
+        self.assertEqual(self.result()["verdict"], "PASS")
+
+    def test_quiet_disabled_keeps_legacy_receipt(self):
+        result = self.result()
+        self.assertEqual(result["verdict"], "PASS")
+        self.assertNotIn("quiet", result)
+        self.assertTrue(all("quiet" not in row for row in result["windows"].values()))
+        self.assertNotIn("quiet_source", (self.on / "reloadstall.log").read_text())
 
 
 if __name__ == "__main__":

@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Exercise SIGHUP settlement with tiny real daemon/reloadstall sessions.
 
-The update-wait cases run the unrelated-UPDATE wait probe in a reload that
-changes every member and in flapstorm mode, and check its summary line. Their
-probe-off twins (native-success, flap) use the same table, large enough for the
-daemon's paced jobs, and every pair must record the same paced-fallback counts
-by job and cause and the same export-policy transition outcomes: the probe must
-never change an eligibility decision.
+The update-wait cases run the unrelated-UPDATE wait probe (with its 20 ms
+train) in a reload that changes every member and in flapstorm mode, and check
+its summary line. The reload case also runs the opt-in quiet probe and checks
+its summary separately. Probe-off twins (native-success, flap) use the same
+table, large enough for the daemon's paced jobs. Every pair must record the
+same complete paced-fallback and policy-transition counter set, including
+zero series, and each standard reload pair must record the same export-policy
+path: the positive daemon batch acknowledgement kinds for each reload, with
+process-local IDs excluded. The probe must never change an eligibility
+decision. `--only-quiet-pair` runs just the probe-off and quiet reload pair.
 The last case injects metrics:
 pending until the engine observes receiver barriers, then rejected_no_effect.
 It tests harness sequencing, NOT a real runtime rollback. Logs and generated
@@ -35,8 +39,11 @@ BARRIER = "reload 1 receiver_barriers_complete awaiting_daemon_settlement"
 ATTEMPTS = 3
 # Above the daemon's 10,000-route threshold for paced reload and join builds.
 PACED_PREFIXES = "12000"
+PEERS = 12
+QUIET_GAP_MS = 75
 DECISIONS = ("bgp_rib_paced_fallback_total{", "bgp_rib_policy_transition_total{")
 DECISION = re.compile(r'^(bgp_rib_\w+_total)\{([^}]*)\} (\d+)$')
+BATCH_ACK = "reload policy batch acknowledged"
 
 
 class PortCollision(Exception):
@@ -69,10 +76,24 @@ def run_case(args, name, **kind):
     raise AssertionError(f"{name}: probed ports were taken on all {ATTEMPTS} attempts")
 
 
-def check_update_wait(text, phase):
-    lines = [line for line in text.splitlines() if line.startswith("update_wait_summary ")]
+def check_update_wait(text, phase, *, quiet=False):
+    label = "quiet_wait_summary " if quiet else "update_wait_summary "
+    lines = [line for line in text.splitlines() if line.startswith(label)]
     assert len(lines) == 1, text
-    summary = json.loads(lines[0].removeprefix("update_wait_summary "))
+    summary = json.loads(lines[0].removeprefix(label))
+    assert summary["source"] == PEERS + (2 if quiet else 0), summary
+    assert summary["witness"] == PEERS + 1, summary
+    assert summary["interval_ms"] == (QUIET_GAP_MS if quiet else 20), summary
+    if quiet:
+        assert summary["coalesced"] == 0, summary
+        # Check the real writer, not just the configured gap in its summary.
+        # This functional leg does not grade scheduling delays on a CI runner.
+        samples = [json.loads(line.split(" ", 1)[1]) for line in text.splitlines()
+                   if line.startswith("pacing_quiet_sample ")]
+        assert len(samples) == summary["sent"], summary
+        for previous, current in zip(samples, samples[1:]):
+            assert current["sent_us"] - previous["arrived_us"] >= QUIET_GAP_MS * 1000, (
+                previous, current)
     assert summary["sent"] > 0 and summary["arrived"] == summary["sent"], summary
     assert summary["unarrived"] == 0 and summary["invalid"] == 0, summary
     assert summary["witness_other_updates"] == 0, summary
@@ -81,7 +102,7 @@ def check_update_wait(text, phase):
     phases = {row["phase"]: row for row in summary["phases"]}
     assert {"control", phase} <= phases.keys(), summary
     assert sum(row["n"] for row in summary["phases"]) == summary["arrived"], summary
-    return summary
+    return {key: summary[key] for key in ("sent", "max_us", "p99_us", "phases")}
 
 
 def capture_terminal_metrics(address, dest):
@@ -93,7 +114,7 @@ def capture_terminal_metrics(address, dest):
 
 
 def pacing_decisions(text):
-    """Nonzero paced-fallback (job, cause) and policy-transition outcome counts."""
+    """Every paced-fallback (job, cause) and policy-transition outcome counter."""
     counts = {}
     seen = set()
     for line in text.splitlines():
@@ -101,23 +122,68 @@ def pacing_decisions(text):
             match = DECISION.match(line)
             assert match, line
             seen.add(match[1] + "{")
-            if int(match[3]):
-                counts[f"{match[1]}{{{match[2]}}}"] = int(match[3])
+            counts[f"{match[1]}{{{match[2]}}}"] = int(match[3])
     assert seen == set(DECISIONS), f"incomplete terminal metrics: {seen}"
     return counts
 
 
+def policy_paths(dest):
+    """Per-reload policy batch kinds from the daemon log, process IDs excluded."""
+    groups = []
+    operation = None
+    path = dest / "daemon.log"
+    for line in path.read_text().splitlines():
+        if BATCH_ACK not in line:
+            continue
+        fields = json.loads(line)["fields"]
+        if fields.get("message") != BATCH_ACK:
+            continue
+        kind = fields.get("kind")
+        ordinal = fields.get("ordinal")
+        assert kind in ("clean", "authoritative", "restore"), line
+        assert isinstance(ordinal, int) and ordinal >= 1, line
+        op = fields["operation_id"]
+        assert type(op) is int and op > 0, line
+        if op != operation:
+            operation = op
+            groups.append([])
+        groups[-1].append((ordinal, kind))
+    paths = []
+    for group in groups:
+        group.sort()
+        assert [ordinal for ordinal, _ in group] == list(range(1, len(group) + 1)), group
+        paths.append([kind for _, kind in group])
+    return paths
+
+
+def assert_decision_parity(off, on):
+    assert off["pacing_decisions"] == on["pacing_decisions"], (
+        f"the probe changed an eligibility decision: {off['case']} "
+        f"{off['pacing_decisions']} != {on['case']} {on['pacing_decisions']}")
+
+
+def assert_reload_policy_parity(off, on):
+    for summary in (off, on):
+        paths = summary["reload_policy"]
+        assert len(paths) == 2 and all(paths), paths
+    assert off["reload_policy"] == on["reload_policy"], (
+        f"the quiet probe changed the export-policy path: {off['case']} "
+        f"{off['reload_policy']} != {on['case']} {on['reload_policy']}")
+
+
 def run_attempt(args, name, attempt, *, dualstack=False, rejected=False, injected=False,
-                mode="reload", wait=False):
+                mode="reload", wait=False, quiet=False):
     flap = mode == "flap"
     probe = mode if wait else None
+    assert not quiet or probe, "the quiet probe case needs the wait-probe mode"
     prefixes = "600" if dualstack or rejected or injected else PACED_PREFIXES
     dest = args.artifact_dir / name / f"attempt-{attempt}"
     dest.mkdir(parents=True)
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("GEN_", "RELOADSTALL_"))}
     env.update(GEN_DUALSTACK=str(int(dualstack)), GEN_FILTER_COUNT="4" if dualstack else "0",
-               GEN_UPDATE_WAIT="1" if probe else "0")
+               GEN_UPDATE_WAIT="1" if probe else "0",
+               GEN_QUIET_PROBE="1" if quiet else "0")
     # Keep the generated UDS path below sun_path's limit, even in deep CI checkouts.
     with tempfile.TemporaryDirectory(prefix="rls-", dir="/tmp") as temporary:
         scenario = Path(temporary)
@@ -128,7 +194,7 @@ def run_attempt(args, name, attempt, *, dualstack=False, rejected=False, injecte
             metrics_address = f"127.0.0.1:{metrics.getsockname()[1]}"
         with (dest / "generator.log").open("w") as log:
             subprocess.run([sys.executable, str(REPO / "bench/scale/reloadstall/gen-scenario.py"),
-                            "12", str(scenario), bgp_port, "12"], env=env, check=True,
+                            str(PEERS), str(scenario), bgp_port, str(PEERS)], env=env, check=True,
                            stdout=log, stderr=subprocess.STDOUT)
         config = scenario / "config.toml"
         rendered = config.read_text().replace("127.0.0.1:9179", metrics_address)
@@ -151,6 +217,9 @@ def run_attempt(args, name, attempt, *, dualstack=False, rejected=False, injecte
                            RELOADSTALL_FILTER_COUNT="4" if dualstack else "0",
                            RELOADSTALL_CYCLE_QUIESCE_SECS="1",
                            RELOADSTALL_UPDATE_WAIT="1" if probe else "0")
+                if quiet:
+                    env.update(RELOADSTALL_QUIET_PROBE="1",
+                               RELOADSTALL_QUIET_GAP_MS=str(QUIET_GAP_MS))
                 if not flap:
                     env["RELOADSTALL_RELOAD_METRICS_ADDR"] = metrics_address
                 if rejected:
@@ -193,17 +262,19 @@ def run_attempt(args, name, attempt, *, dualstack=False, rejected=False, injecte
                     thread.start()
                     endpoint = "RELOADSTALL_HEAP_METRICS_ADDR" if flap else "RELOADSTALL_RELOAD_METRICS_ADDR"
                     env[endpoint] = f"127.0.0.1:{fixture.server_port}"
-                engine_mode = ["0", "1", "12", "--flapstorm", "1", "--flap-rounds", "1"] if flap \
-                    else ["2", "1", "12"]
+                engine_mode = ["0", "1", str(PEERS), "--flapstorm", "1", "--flap-rounds", "1"] if flap \
+                    else ["2", "1", str(PEERS)]
                 with engine_log.open("w") as log:
                     result = subprocess.run([
-                        str(args.harness), "12", prefixes, bgp_port, str(daemon.pid),
+                        str(args.harness), str(PEERS), prefixes, bgp_port, str(daemon.pid),
                         str(scenario / "member.rpol"), str(scenario / "gen-a.rpol"),
                         str(scenario / "gen-b.rpol"), *engine_mode], env=env,
                         # Above the engine's 120 s connect window, so its own error surfaces.
                         stdout=log, stderr=subprocess.STDOUT, timeout=180)
                 (dest / "engine.exit").write_text(f"{result.returncode}\n")
                 text = engine_log.read_text()
+                if not quiet:
+                    assert "quiet_wait_summary " not in text, text
                 if rejected or injected:
                     assert result.returncode == 1, text
                     assert "reload 1 daemon SIGHUP outcome rejected_no_effect" in text, text
@@ -230,14 +301,19 @@ def run_attempt(args, name, attempt, *, dualstack=False, rejected=False, injecte
                     for reload in (1, 2):
                         assert text.index(f"reload {reload} daemon_applied") < text.index(
                             f"reloadstall_csv,{reload},"), text
+                phase = "flap1_rejoin" if flap else "reload1"
                 summary = {"case": name, "attempts": attempt,
                            "engine_exit": result.returncode, "assertions": "pass",
                            "metrics_injected_not_runtime_rollback": injected}
                 if not (rejected or injected):
-                    summary["pacing_decisions"] = pacing_decisions((dest / "terminal-metrics.prom").read_text(encoding="utf-8"))
+                    summary["pacing_decisions"] = pacing_decisions(
+                        (dest / "terminal-metrics.prom").read_text(encoding="utf-8"))
+                    if not flap:
+                        summary["reload_policy"] = policy_paths(dest)
                 if probe:
-                    waits = check_update_wait(text, "flap1_rejoin" if flap else "reload1")
-                    summary["update_wait"] = {key: waits[key] for key in ("sent", "max_us", "p99_us")}
+                    summary["update_wait"] = check_update_wait(text, phase)
+                if quiet:
+                    summary["quiet_wait"] = check_update_wait(text, phase, quiet=True)
                 if flap:
                     (dest / "result.json").write_text(json.dumps(summary, indent=2) + "\n")
                     print(json.dumps(summary), flush=True)
@@ -281,6 +357,8 @@ def main():
     parser.add_argument("--harness", type=Path, required=True)
     parser.add_argument("--artifact-dir", type=Path, required=True,
                         help="new directory; retained on success and failure")
+    parser.add_argument("--only-quiet-pair", action="store_true",
+                        help="run only the probe-off and quiet-probe standard reload pair")
     args = parser.parse_args()
     args.daemon = args.daemon.resolve(strict=True)
     args.harness = args.harness.resolve(strict=True)
@@ -292,13 +370,23 @@ def main():
         for binary in (args.daemon, args.harness):
             with binary.open("rb") as source:
                 log.write(f"{hashlib.file_digest(source, 'sha256').hexdigest()}  {binary}\n")
-    pairs = [(run_case(args, "native-success"), run_case(args, "update-wait-reload", wait=True)),
-             (run_case(args, "flap", mode="flap"),
-              run_case(args, "update-wait-flap", mode="flap", wait=True))]
+    if args.only_quiet_pair:
+        off = run_case(args, "native-success")
+        on = run_case(args, "update-wait-quiet-reload", wait=True, quiet=True)
+        assert_decision_parity(off, on)
+        assert_reload_policy_parity(off, on)
+        return
+    native = run_case(args, "native-success")
+    pairs = [
+        (native, run_case(args, "update-wait-reload", wait=True)),
+        (run_case(args, "flap", mode="flap"),
+         run_case(args, "update-wait-flap", mode="flap", wait=True)),
+        (native, run_case(args, "update-wait-quiet-reload", wait=True, quiet=True)),
+    ]
     for off, on in pairs:
-        assert off["pacing_decisions"] == on["pacing_decisions"], (
-            f"the wait probe changed an eligibility decision: {off['case']} "
-            f"{off['pacing_decisions']} != {on['case']} {on['pacing_decisions']}")
+        assert_decision_parity(off, on)
+        if "reload_policy" in off:
+            assert_reload_policy_parity(off, on)
     run_case(args, "dualstack-filter-success", dualstack=True)
     run_case(args, "native-rejection", rejected=True)
     run_case(args, "receiver-complete-then-rejected", injected=True)

@@ -12,6 +12,12 @@ import subprocess
 import sys
 
 PHASES = ("join", "reload_b", "reload_a", "flap", "bulk_announce", "bulk_withdraw", "bulk", "departure")
+# The quiet probe sends its next UPDATE this long after the previous receipt.
+QUIET_GAP_MS = range(50, 101)
+# Reload latency is graded on the quiet probe; other windows report only.
+QUIET_GATE_PHASES = ("reload_b", "reload_a")
+QUIET_DEFAULT_GAP_MS = 75
+QUIET_RELOAD_MS = 75
 # Telemetry initializes every PacedJob × PacedFallbackCause, including zero series.
 LEGACY_JOBS = ("first_group_build", "per_client_best_build", "reload_build", "initial_replay",
         "source_departure", "release_fanout", "grouped_resync", "source_retirement")
@@ -115,10 +121,36 @@ def load_leg(cell, probe, peers, prefixes, stable_denial, first_source_rows):
     require(mem["VmHWM"] >= mem["VmRSS"] > 0 and mem["cg_peak"] >= mem["cg_current"] > 0
             and mem["cg_swap_max"] == 0, "missing memory peak or settled reading, or swap enabled")
 
-    phases, samples, summaries, lifetimes = read_log(cell / "reloadstall.log", probe, peers, prefixes, first_source_rows)
+    phases, samples, summaries, lifetimes, quiet = read_log(
+        cell / "reloadstall.log", probe, peers, prefixes, first_source_rows)
+    # The quiet stream may outlast the train; its last receipt still has to fall
+    # inside the recorded pacing lifetime for the run to be qualified.
+    last_arrival = integer(samples[-1], "arrived_us") if samples else 0
+    if quiet and quiet["samples"]:
+        last_arrival = max(last_arrival, integer(quiet["samples"][-1], "arrived_us"))
     compiler = compiler_coverage(cell / "compiler-watch.json", lifetimes, phases, (peers, prefixes) == (700, 400400),
-                                 integer(samples[-1], "arrived_us") if samples else 0)
-    return provenance, phases, samples, summaries, mem, compiler
+                                 last_arrival)
+    quiet_probe = quiet is not None
+    enabled = inputs.get("RELOADSTALL_QUIET_PROBE")
+    if enabled is not None:
+        require(enabled in ("0", "1"), "wrong RELOADSTALL_QUIET_PROBE setting")
+    expected_quiet = enabled == "1"
+    require(quiet_probe == expected_quiet,
+            "quiet probe configured but absent from the pair" if expected_quiet
+            else "quiet pair without RELOADSTALL_QUIET_PROBE")
+    generator = inputs.get("GEN_QUIET_PROBE")
+    if generator is not None:
+        require(generator in ("0", "1"), "wrong GEN_QUIET_PROBE setting")
+        require(generator == str(int(expected_quiet)),
+                "GEN_QUIET_PROBE disagrees with the quiet runtime mode")
+    gap = inputs.get("RELOADSTALL_QUIET_GAP_MS")
+    if gap is not None:
+        require(expected_quiet, "quiet gap configured without a quiet probe")
+        require(gap.isdigit() and int(gap) in QUIET_GAP_MS, f"wrong quiet gap setting: {gap}")
+    expected_gap = int(gap) if gap is not None else QUIET_DEFAULT_GAP_MS
+    if expected_quiet:
+        require(quiet["gap_ms"] == expected_gap, "quiet gap differs from provenance")
+    return provenance, phases, samples, summaries, mem, compiler, quiet
 
 
 def clock_offsets(receipt):
@@ -178,13 +210,15 @@ def departure_terminal(phase, receipts, daemon_log, source_count):
     return receipt
 
 
-def reload_groups(records, peers):
+def reload_groups(records, peers, quiet=False):
     require([r["phase"] for r in records] == ["reload_b", "reload_a"], "missing, duplicate or unordered pacing_groups")
+    spectators = 3 if quiet else 2
     for r in records:
         for key in ("before", "after"):
             roster = r[key]
-            require(isinstance(roster, list) and len(roster) == peers + 2
+            require(isinstance(roster, list) and len(roster) == peers + spectators
                     and all(type(gid) is int and -1 <= gid < 2**63 for gid in roster), "invalid reload group roster")
+        # Both probe sessions, including the quiet source, stay put on reload.
         require(r["before"][peers:] == r["after"][peers:], "spectator group changed on reload")
     require(records[0]["after"] == records[1]["before"], "group roster changed between reloads")
 
@@ -225,7 +259,7 @@ def retirement_events(path):
     return events
 
 
-def reload_retirement(phase, receipt, groups, events):
+def reload_retirement(phase, receipt, groups, events, spectators=2):
     op = integer(receipt, "operation_id", 1)
     require(receipt["phase"] == phase["phase"], "wrong retirement phase")
     anchors, lo, hi = clock_offsets(receipt)
@@ -255,7 +289,7 @@ def reload_retirement(phase, receipt, groups, events):
     acks = sorted(pm.get(ACK, []), key=lambda item: integer(item[1], "ordinal", 1))
     require(len(acks) == count, "wrong reload acknowledgement count")
     before, after = groups["before"], groups["after"]
-    moves = Counter(zip(before[:-2], after[:-2]))
+    moves = Counter(zip(before[:-spectators], after[:-spectators]))
     require(all(old >= 0 and dest >= 0 and old != dest for old, dest in moves), "unsupported fleet group movement")
     remaining = Counter(before)
     batch_ids, paths = [], []
@@ -300,15 +334,15 @@ def reload_retirement(phase, receipt, groups, events):
         require(not releases, "unexpected physical source release")
         paths.append(dict(kind=ack["kind"], outcome=batch["outcome"], sources=sorted(dispositions)))
     require(not actor and not any(moves.values()) and remaining == Counter(after)
-            and all(remaining[gid] == 0 for gid in before[:-2]), "incomplete OLD source retirement")
+            and all(remaining[gid] == 0 for gid in before[:-spectators]), "incomplete OLD source retirement")
     # A late duplicate carrying a known batch ID cannot disappear behind the time filter.
     require(not any(k in (BATCH, DISPOSITION, RELEASE) and f.get("batch_id") in batch_ids
                     and not start_epoch <= ts <= end_epoch for k, ts, f in events), "unbracketed source event")
-    return dict(operation_id=op, batches=batch_ids, moved_members=len(before)-2, observed_us=observed, path=paths)
+    return dict(operation_id=op, batches=batch_ids, moved_members=len(before)-spectators, observed_us=observed, path=paths)
 
 
 def read_log(path, probe, peers, prefixes, first_source_rows=0):
-    rows = {label: [] for label in ("pacing_shape", "pacing_pair", "pacing_reload", "pacing_groups", "pacing_retirement", "pacing_flap", "pacing_departure", "pacing_window", "pacing_sample", "update_wait_summary", "pacing_lifetime")}
+    rows = {label: [] for label in ("pacing_shape", "pacing_pair", "pacing_reload", "pacing_groups", "pacing_retirement", "pacing_flap", "pacing_departure", "pacing_window", "pacing_sample", "update_wait_summary", "pacing_quiet_sample", "quiet_wait_summary", "pacing_lifetime")}
     with path.open() as handle:
         for line in handle:
             name, _, raw = line.partition(" ")
@@ -320,9 +354,25 @@ def read_log(path, probe, peers, prefixes, first_source_rows=0):
             "wrong observed source-zero assignment")
     require(len(rows["pacing_pair"]) == 1, "missing or duplicate source/witness establishment receipt")
     pair = rows["pacing_pair"][0]
-    require(pair["train_enabled"] is probe and integer(pair, "established") == integer(pair, "eor") == 2
-            and integer(pair, "source") == peers and integer(pair, "witness") == peers + 1,
-            "wrong source/witness pair, establishment, or EoR")
+    quiet = None
+    if "quiet_source" in pair or "quiet_gap_ms" in pair:
+        require("quiet_source" in pair and "quiet_gap_ms" in pair, "incomplete quiet pair receipt")
+        require(pair["train_enabled"] is probe and integer(pair, "established") == integer(pair, "eor") == 3
+                and integer(pair, "source") == peers and integer(pair, "witness") == peers + 1
+                and integer(pair, "quiet_source") == peers + 2,
+                "wrong source/witness pair, establishment, or EoR")
+        gap_ms = integer(pair, "quiet_gap_ms", 1)
+        require(gap_ms in QUIET_GAP_MS, f"quiet gap out of range: {gap_ms} ms")
+        quiet = dict(source=peers + 2, gap_ms=gap_ms, samples=rows["pacing_quiet_sample"],
+                     summary=rows["quiet_wait_summary"][0] if rows["quiet_wait_summary"] else None)
+        require(len(rows["quiet_wait_summary"]) == int(probe), "unexpected quiet summary count")
+        require(bool(rows["pacing_quiet_sample"]) == probe, "unexpected raw quiet probe")
+    else:
+        require(pair["train_enabled"] is probe and integer(pair, "established") == integer(pair, "eor") == 2
+                and integer(pair, "source") == peers and integer(pair, "witness") == peers + 1,
+                "wrong source/witness pair, establishment, or EoR")
+        require(not rows["pacing_quiet_sample"] and not rows["quiet_wait_summary"],
+                "quiet probe receipts without a quiet pair")
     phases = rows["pacing_window"]
     require(tuple(r["phase"] for r in phases) == PHASES, "missing, duplicated or out-of-order event")
     terminal_rows = rows["pacing_departure"]
@@ -352,7 +402,7 @@ def read_log(path, probe, peers, prefixes, first_source_rows=0):
     groups = rows["pacing_groups"]
     group_error = None
     try:
-        reload_groups(groups, peers)
+        reload_groups(groups, peers, quiet is not None)
     except (ValueError, KeyError, TypeError) as error:
         group_error = str(error)
     for i, phase in enumerate(r for r in phases if r["phase"].startswith("reload_")):
@@ -370,14 +420,15 @@ def read_log(path, probe, peers, prefixes, first_source_rows=0):
         require(groups and not group_error, group_error or "missing reload group gauges")
         events = retirement_events(path.with_name("daemon.log"))
         for phase, receipt in zip(reload_phases, retirements, strict=True):
-            phase["retirement"] = reload_retirement(phase, receipt, phase["groups"], events)
+            phase["retirement"] = reload_retirement(phase, receipt, phase["groups"], events,
+                                                    2 + (quiet is not None))
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         for phase in reload_phases:
             if phase["retirement"] is None:
                 phase["retirement_error"] = str(error)
     require(len(rows["update_wait_summary"]) == int(probe), "unexpected probe summary count")
     require(bool(rows["pacing_sample"]) == probe, "unexpected raw probe train")
-    return phases, rows["pacing_sample"], rows["update_wait_summary"], rows["pacing_lifetime"]
+    return phases, rows["pacing_sample"], rows["update_wait_summary"], rows["pacing_lifetime"], quiet
 
 
 
@@ -426,6 +477,53 @@ def wait_result(samples, stamps, start, end):
                  direct=sum(s["direct"] for s in exposed), coalesced=sum(not s["direct"] for s in exposed),
                  worst=ordered[-1] if ordered else None, missing=0, max_send_gap_us=max_gap, max_us=waits[-1] if waits else None,
                  p99_us=waits[p99_index] if waits else None)
+
+
+def check_quiet(samples, summary, peers, gap_ms):
+    """The quiet stream holds at most one UPDATE in flight and respects its gap."""
+    require(integer(summary, "source") == peers + 2 and integer(summary, "witness") == peers + 1
+            and integer(summary, "interval_ms") == gap_ms, "wrong quiet marker train")
+    require(integer(summary, "unarrived") == integer(summary, "invalid")
+            == integer(summary, "witness_other_updates") == 0, "missing, invalid or unisolated quiet witness receipt")
+    require(integer(summary, "sent", 1) == integer(summary, "arrived", 1) == len(samples),
+            "incomplete quiet raw train")
+    require(integer(summary, "coalesced") == 0, "quiet witness coalesced markers")
+    last_sent = last_arrival = -1
+    for seq, s in enumerate(samples, 1):
+        sent, arrived = integer(s, "sent_us"), integer(s, "arrived_us")
+        require(integer(s, "seq") == seq and last_sent < sent <= arrived,
+                f"invalid quiet sequence or timestamp at sample {seq}")
+        require(s["direct"] is True, f"quiet sample {seq} was not a direct receipt")
+        if seq > 1:
+            require(sent >= last_arrival, f"quiet sample {seq} overlapped the previous receipt")
+            wait = sent - last_arrival
+            require(wait >= gap_ms * 1000, f"quiet sample {seq} gap too short")
+            # The same 2x scheduling allowance as the train's 20 ms -> 40 ms
+            # cadence guard, so a sparse or stalled writer cannot pass silently.
+            require(wait <= 2 * gap_ms * 1000, f"quiet sample {seq} next send overdue")
+        last_sent, last_arrival = sent, arrived
+
+
+def check_quiet_coverage(samples, windows):
+    """The quiet stream must bracket every measured window, not stop after a reload."""
+    require(samples[0]["sent_us"] <= integer(windows[0], "start_us"),
+            "quiet probe does not bracket the first window")
+    require(integer(samples[-1], "arrived_us") >= integer(windows[-1], "end_us"),
+            "quiet probe does not bracket the last window")
+
+
+def quiet_result(samples, stamps, start, end):
+    """Samples whose wait is exposed to a window, mirroring the train's accounting."""
+    left = bisect_left(stamps, start)
+    right = bisect_right(stamps, end)
+    first_exposed = left
+    while first_exposed > 0 and samples[first_exposed - 1]["arrived_us"] >= start:
+        first_exposed -= 1
+    max_us = max((samples[index]["arrived_us"] - samples[index]["sent_us"]
+                  for index in range(first_exposed, right)), default=None)
+    return dict(samples=right - first_exposed, sent_during=right - left,
+                pending_at_start=left - first_exposed, max_us=max_us,
+                available=right > first_exposed)
 
 
 def counter_delta(row, key):
@@ -477,23 +575,40 @@ def workload(peers, prefixes, stable_denial, first_source_rows=0):
     }
 
 
-def grade(on, off, peers, prefixes, stable_denial=False, first_source_rows=0):
-    on_id, on_windows, samples, summaries, on_mem, on_watch = load_leg(on, True, peers, prefixes, stable_denial, first_source_rows)
-    off_id, off_windows, _, _, off_mem, off_watch = load_leg(off, False, peers, prefixes, stable_denial, first_source_rows)
+def grade(on, off, peers, prefixes, stable_denial=False, first_source_rows=0, quiet_reload_ms=QUIET_RELOAD_MS):
+    require(type(quiet_reload_ms) is int and quiet_reload_ms > 0, "invalid quiet reload bar")
+    (on_id, on_windows, samples, summaries, on_mem, on_watch,
+     quiet) = load_leg(on, True, peers, prefixes, stable_denial, first_source_rows)
+    (off_id, off_windows, _, _, off_mem, off_watch,
+     off_quiet) = load_leg(off, False, peers, prefixes, stable_denial, first_source_rows)
     require(on_id == off_id, "probe-on/off daemon, observer, source, host or workload differs")
-    verdict, results = grade_windows(on_windows, off_windows, samples, summaries[0], peers, prefixes, stable_denial, first_source_rows)
-    return dict(verdict=verdict, peers=peers, prefixes=prefixes, stable_denial=stable_denial,
-                first_source_rows=source_zero(peers, prefixes, first_source_rows),
-                scope="full_shape" if (peers, prefixes) == (700, 400400) else "smoke",
-                quiet_tsv_scope="pre_cell_only", compiler_watch={"on": on_watch, "off": off_watch},
-                daemon_sha256=on_id["workload"]["sha256"], observer_sha256=on_id["sources"]["reloadstall"]["sha256"],
-                memory={"on": on_mem, "off": off_mem}, lifetime=results.pop("lifetime"), windows=results)
+    require((quiet is None) == (off_quiet is None), "quiet probe configured on only one leg")
+    if quiet is not None:
+        require(quiet["source"] == off_quiet["source"] and quiet["gap_ms"] == off_quiet["gap_ms"],
+                "quiet probe shape or gap differs between legs")
+    verdict, results = grade_windows(on_windows, off_windows, samples, summaries[0], peers, prefixes,
+                                     stable_denial, first_source_rows, quiet, quiet_reload_ms)
+    receipt = dict(verdict=verdict, peers=peers, prefixes=prefixes, stable_denial=stable_denial,
+                   first_source_rows=source_zero(peers, prefixes, first_source_rows),
+                   scope="full_shape" if (peers, prefixes) == (700, 400400) else "smoke",
+                   quiet_tsv_scope="pre_cell_only", compiler_watch={"on": on_watch, "off": off_watch},
+                   daemon_sha256=on_id["workload"]["sha256"], observer_sha256=on_id["sources"]["reloadstall"]["sha256"],
+                   memory={"on": on_mem, "off": off_mem}, lifetime=results.pop("lifetime"), windows=results)
+    if quiet is not None:
+        receipt["quiet"] = dict(source=quiet["source"], gap_ms=quiet["gap_ms"],
+                                send_guard_ms=2 * quiet["gap_ms"], reload_ms=quiet_reload_ms)
+    return receipt
 
 
-def grade_windows(on_windows, off_windows, samples, summary, peers, prefixes, stable_denial, first_source_rows=0):
+def grade_windows(on_windows, off_windows, samples, summary, peers, prefixes, stable_denial,
+                  first_source_rows=0, quiet=None, quiet_reload_ms=QUIET_RELOAD_MS):
     expected = workload(peers, prefixes, stable_denial, first_source_rows)
     check_train(samples, summary, peers)
+    if quiet is not None:
+        check_quiet(quiet["samples"], quiet["summary"], peers, quiet["gap_ms"])
+        check_quiet_coverage(quiet["samples"], on_windows)
     stamps = [s["sent_us"] for s in samples]
+    quiet_stamps = [s["sent_us"] for s in quiet["samples"]] if quiet is not None else None
     results = {}
     observed_bounds = [{}, {}]
     fallback_roster = None
@@ -535,6 +650,8 @@ def grade_windows(on_windows, off_windows, samples, summary, peers, prefixes, st
             for key, target in zip(fields, expected[phase], strict=True):
                 require(integer(a, key) == integer(b, key) == target, f"wrong {key}, expected {target}")
                 row[key] = a[key]
+            if quiet is not None:
+                row["quiet"] = quiet_result(quiet["samples"], quiet_stamps, a["start_us"], a["end_us"])
         except (ValueError, KeyError, TypeError) as error:
             row.update(verdict="INVALID", reason=str(error))
             continue
@@ -559,9 +676,19 @@ def grade_windows(on_windows, off_windows, samples, summary, peers, prefixes, st
             if phase == "bulk":
                 require(all(results[name]["timing_verdict"] != "INVALID" for name in ("bulk_announce", "bulk_withdraw")),
                         "bulk subwindow has invalid timing evidence")
-            row["timing_verdict"] = "FAIL" if row["max_us"] >= 50_000 else "PASS"
-            if row["timing_verdict"] == "FAIL":
-                reasons.append("maximum reached 50 ms")
+            if quiet is None:
+                row["timing_verdict"] = "FAIL" if row["max_us"] >= 50_000 else "PASS"
+                if row["timing_verdict"] == "FAIL":
+                    reasons.append("maximum reached 50 ms")
+            elif phase in QUIET_GATE_PHASES:
+                require(row["quiet"]["sent_during"] > 0, "no quiet sample sent during event")
+                # Inclusive ceiling: a wait exactly at the bar passes.
+                row["timing_verdict"] = "FAIL" if row["quiet"]["max_us"] > quiet_reload_ms * 1000 else "PASS"
+                if row["timing_verdict"] == "FAIL":
+                    reasons.append(f"quiet wait reached {quiet_reload_ms} ms")
+            else:
+                # The train stays report-only; only correctness and coverage gate here.
+                row["timing_verdict"] = "PASS"
         except (ValueError, KeyError, TypeError) as error:
             reasons.append(str(error))
 
@@ -622,7 +749,8 @@ def grade_windows(on_windows, off_windows, samples, summary, peers, prefixes, st
                 phases = ["between_events"]
         lifetime["worst_send_phases"] = phases
         require(lifetime["max_send_gap_us"] <= 40_000, "lifetime source missed the 40 ms cadence guard")
-        lifetime["verdict"] = "FAIL" if lifetime["max_us"] >= 50_000 else "PASS"
+        # In quiet mode the train is report-only; its cadence still has to hold.
+        lifetime["verdict"] = "PASS" if quiet is not None else ("FAIL" if lifetime["max_us"] >= 50_000 else "PASS")
     except (ValueError, KeyError, TypeError) as error:
         lifetime["reason"] = str(error)
     verdict = next((v for v in ("INVALID", "FAIL") if any(r["verdict"] == v for r in results.values())), "PASS")
@@ -638,9 +766,12 @@ def main():
     parser.add_argument("--first-source-rows", type=int, default=0,
                         help="base rows from the first contributor (0 for uniform allocation)")
     parser.add_argument("--stable-denial", action="store_true", help="the same export denial in both generations")
+    parser.add_argument("--quiet-reload-ms", type=int, default=QUIET_RELOAD_MS,
+                        help="quiet-probe reload wait bar in ms (default: %(default)s)")
     args = parser.parse_args()
     try:
-        receipt = grade(args.on, args.off, args.peers, args.prefixes, args.stable_denial, args.first_source_rows)
+        receipt = grade(args.on, args.off, args.peers, args.prefixes, args.stable_denial,
+                        args.first_source_rows, args.quiet_reload_ms)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         receipt = dict(verdict="INVALID", reason=str(error))
     print(json.dumps(receipt, indent=2))
