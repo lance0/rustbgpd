@@ -153,16 +153,19 @@ resolved.
     a receiver that is also a member of an update group, the resync tick
     first walks that group's table twice to record what the member was
     sent, for one such receiver per tick and never in the update pass.
-    A receiver that fell behind is not rebuilt inside an EVPN selection
-    hold; its resync follows the release. A receiver resynced inside the
-    hold for another reason while it holds EVPN rows gets its EVPN table
-    from one such resync after the release, not from the list. Still on
-    main: until that release, a later resync, an operator soft refresh or
-    a peer route refresh for that receiver is not served for any family;
-    each waits for the rebuild. The wait ends with the selection-deferral
-    timeout at the latest: the largest `gr_restart_time` among
-    planned-restart neighbors (default 120 s), measured from process
-    start.
+    A receiver that fell behind and was evicted by the owed-row cap or
+    cursor overflow is not rebuilt inside an EVPN selection hold; its
+    resync follows the release, and until that release a later resync, an
+    operator soft refresh or a peer route refresh for that receiver stays
+    unserved for every family (bounded by the selection-deferral timeout:
+    the largest `gr_restart_time` among planned-restart neighbors, default
+    120 s, measured from process start). A receiver resynced inside the
+    hold for another reason while it holds EVPN rows (or a private EVPN
+    recovery proof) still gets its EVPN rebuild after the release, with
+    zero held EVPN key visits during the hold and any missed pre-hold EVPN
+    withdrawal delivered before EVPN End-of-RIB, while later resyncs,
+    operator soft refreshes and peer route refreshes for its other
+    families continue to be served inside the hold.
     An EVPN family owned by an update group, and a receiver in a private
     handoff, keep the recovery path and its complete feed.
   - Labeled-unicast whole-family sends, fixed in v0.84.0:
