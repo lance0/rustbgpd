@@ -500,7 +500,8 @@ replacement by an identical marker remains the value-identity limit.
 BLACKHOLE-marked best route the daemon has observed: `installed`
 (`installed` / `owned` / `adopted` / `adopted_pending_reap`), `rejected`
 (`broad_prefix` / `not_ebgp` / `active_limit_exceeded` / `install_rate_limited`), or `failed` (`foreign_route_exists`,
-`dump_failed`, `remove_failed`, `reap_failed`, `ownership_state_unavailable`,
+`dump_failed`, `install_unknown`, `remove_unknown`, `kernel_unresponsive`,
+`remove_failed`, `reap_failed`, `ownership_state_unavailable`,
 `receipt_write_failed`, or the kernel install error). The same surface is available as JSON with
 `rbgp -j rib blackholes`. Adoption and reaping are counted by
 `bgp_blackhole_discard_adopted_total` and

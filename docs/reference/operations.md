@@ -3478,6 +3478,12 @@ state remain unchanged. Under configured install guardrails, observed route
 churn may surface `route_churn_deferred`; it consumes no install token and a
 later event or periodic pass retries it.
 
+A missing kernel reply does not prove that a discard route was rejected.
+The worker keeps the receipt for an unconfirmed install, and ownership for an
+unconfirmed delete, until a fresh main-table route dump establishes the row's
+presence. Neither a failed dump nor shutdown is evidence that the route is
+absent.
+
 ### General Unicast FIB
 
 These metrics are present when the daemon is built with the ADR-0061 general

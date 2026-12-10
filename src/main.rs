@@ -51,6 +51,8 @@ mod kernel_route_notify;
 #[cfg(target_os = "linux")]
 mod link_failover;
 mod metrics_server;
+#[cfg(target_os = "linux")]
+mod netlink_request;
 mod peer_manager;
 mod policy_admin;
 mod ra_discovery;
