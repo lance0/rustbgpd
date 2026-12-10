@@ -14545,3 +14545,35 @@ test miss {
         );
     }
 }
+
+// ─── one family list: the enum, the language members, the wire ────
+
+/// The language's family members, the `RouteFamily` enum and the wire
+/// crate's one configured-family list must stay in step. `family_value`
+/// ends in a catch-all that turns any unknown member into BGP-LS VPN, so
+/// a member whose branch goes missing lowers to the wrong family instead
+/// of failing; this pins every member to itself.
+#[test]
+fn family_value_round_trips_every_language_member() {
+    use crate::rpol::typeck::FAMILY_MEMBERS;
+    for member in FAMILY_MEMBERS {
+        assert_eq!(
+            crate::rpol::lower::family_value(member).as_str(),
+            *member,
+            "family member {member} must lower to itself"
+        );
+    }
+}
+
+/// Every pair the wire crate configures must resolve to a policy family:
+/// a pair added to `CONFIGURED_FAMILIES` without a `RouteFamily` variant
+/// would silently evaluate no policy for its routes.
+#[test]
+fn route_family_covers_every_configured_wire_family() {
+    for &(_, afi, safi) in rustbgpd_wire::CONFIGURED_FAMILIES {
+        assert!(
+            crate::engine::RouteFamily::from_afi_safi(afi, safi).is_some(),
+            "CONFIGURED_FAMILIES pair ({afi:?}, {safi:?}) has no RouteFamily"
+        );
+    }
+}
