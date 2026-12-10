@@ -3556,9 +3556,12 @@ message WatchEventsRequest {
   // events. Per-route FIB dataplane events match their source peer.
   // Dataplane summary events are peerless and do not match this filter.
   string neighbor_address = 3;
-  // Optional family filter. Applies to route events and per-route FIB
-  // dataplane events; session, policy, EVPN, and peerless dataplane summary
-  // events do not match a family-filtered request.
+  // Optional family filter. Accepts ADDRESS_FAMILY_UNSPECIFIED (no filter),
+  // ADDRESS_FAMILY_IPV4_UNICAST, or ADDRESS_FAMILY_IPV6_UNICAST; non-unicast
+  // families (such as EVPN, BGP-LS, and FlowSpec) return INVALID_ARGUMENT.
+  // Applies to route events and per-route FIB dataplane events; session,
+  // policy, EVPN, BFD, and peerless dataplane summary events do not match a
+  // family-filtered request.
   AddressFamily afi_safi = 4;
   // Optional exact prefix filter. Applies to route events and per-route
   // FIB dataplane events; session, policy, EVPN, and peerless dataplane
@@ -3575,20 +3578,30 @@ message ListEvpnEventsRequest {
   // Empty = all EVPN event types. Current valid values:
   // BGP_EVENT_TYPE_EVPN_ROUTE_ADDED / WITHDRAWN / BEST_CHANGED.
   repeated BgpEventType event_types = 2;
-  // Maximum events to return from the bounded 4096-event in-memory EVPN
-  // history. 0 uses the daemon default/full bounded window. Larger values
-  // are clamped to the same 4096-event ceiling. Responses contain the most
-  // recent matching events, ordered oldest-to-newest within that window.
+  // Maximum events to return in one page from the bounded 4096-event
+  // in-memory EVPN history. 0 uses the server page cap (256), and larger
+  // values clamp to the same 256-event per-page ceiling so wide route-target
+  // lists stay within gRPC message limits. Responses contain the most recent
+  // matching events before page_token, ordered oldest-to-newest within the
+  // page; follow next_page_token to walk older retained events.
   uint32 limit = 3;
   // Supported EVPN route type filter (1..=6). 0 = no filter.
   uint32 route_type_filter = 4;
   // Exact Route Distinguisher: structured text or 0x/0X plus 16 hex digits.
   // Empty = no filter.
   string rd_filter = 5;
+  // Opaque continuation token from the previous response's next_page_token
+  // to walk older retained events; empty for the first (most recent) page.
+  // Process-local and bound to the request's filter fields: changing a filter
+  // or passing a malformed token returns INVALID_ARGUMENT.
+  string page_token = 6;
 }
 
 message ListEvpnEventsResponse {
   repeated BgpEvent events = 1;
+  // Opaque cursor for the next older page of matching retained events; empty
+  // when no older matching events remain in the ring.
+  string next_page_token = 2;
 }
 
 message ListSessionEventsRequest {
@@ -5646,6 +5659,10 @@ service ControlService {
   // the process exits, so do not retry it.
   rpc GetHealth(HealthRequest) returns (HealthResponse);
   rpc GetMetrics(MetricsRequest) returns (MetricsResponse);
+  // Trigger an on-demand MRT TABLE_DUMP_V2 dump. Bounded server-side to 30
+  // minutes across queueing and completion; expiry returns DEADLINE_EXCEEDED
+  // and drops the reply channel so the MRT manager cancels an unfinished
+  // queued or in-flight dump (an already-published file stays committed).
   rpc TriggerMrtDump(TriggerMrtDumpRequest) returns (TriggerMrtDumpResponse);
 }
 

@@ -2280,6 +2280,9 @@ the bounded `ListBgpLsRibRoutes` with `ADDRESS_FAMILY_BGP_LS` (6),
 
 The unicast route-listing RPCs `ListReceivedRoutes`, `ListBestRoutes`, and
 `ListAdvertisedRoutes` support pagination via `page_size` and `page_token`.
+`ListBestRoutes` is the global Loc-RIB view and rejects a non-empty
+`neighbor_address` with `INVALID_ARGUMENT` (use `source_peer_filter` to filter
+best routes by source peer).
 `ListFibRoutes` also supports optional pagination; unlike the route-listing
 RPCs, `page_size = 0` preserves the legacy behavior and returns the full
 filtered FIB status snapshot. The bounded family reads are described in
@@ -3438,10 +3441,14 @@ a bounded channel that is separate from the lossless TCP collision-coordination
 path, so high churn can drop observability events without risking collision
 handling. Live lag warnings emit for route, session, per-route dataplane, EVPN,
 and BFD sources, but not policy or peerless dataplane.
-Prefix and family
-filters match unicast route events and per-route FIB dataplane events; session,
-policy, EVPN, BFD, and peerless dataplane summary events do not match requests
-that set `prefix` or `afi_safi`. Peer filters match route, session, EVPN, BFD,
+`afi_safi` accepts only `ADDRESS_FAMILY_UNSPECIFIED` (no family filter),
+`ADDRESS_FAMILY_IPV4_UNICAST`, and `ADDRESS_FAMILY_IPV6_UNICAST`; non-unicast
+families — including EVPN (`ADDRESS_FAMILY_L2VPN_EVPN`), BGP-LS
+(`ADDRESS_FAMILY_BGP_LS`), and FlowSpec (`ADDRESS_FAMILY_IPV4_FLOWSPEC`,
+`ADDRESS_FAMILY_IPV6_FLOWSPEC`) — are rejected with `INVALID_ARGUMENT`.
+When a valid unicast `afi_safi` or `prefix` filter is set, it matches unicast
+route events and per-route FIB dataplane events; session, policy, EVPN, BFD,
+and peerless dataplane summary events do not match those requests. Peer filters match route, session, EVPN, BFD,
 and per-route FIB dataplane events; route events also match
 `target_peer_address` for `route_policy_filtered`. Peer filters do not match
 peerless dataplane summary events. `BgpEvent` repeats common fields such as peer, target peer,
@@ -3508,7 +3515,7 @@ history ring holds at most 4096 events, is process-local, and resets on daemon
 restart.
 
 `ListEvpnEvents` accepts `neighbor_address`, EVPN route-event `event_types`,
-`route_type_filter`, `rd_filter`, and `limit`. Valid event types are
+`route_type_filter`, `rd_filter`, `limit`, and `page_token`. Valid event types are
 `BGP_EVENT_TYPE_EVPN_ROUTE_ADDED`,
 `BGP_EVENT_TYPE_EVPN_ROUTE_WITHDRAWN`, and
 `BGP_EVENT_TYPE_EVPN_ROUTE_BEST_CHANGED`; empty `event_types` means all three.
@@ -3517,7 +3524,13 @@ withdrawals and best-path moves away from a peer remain visible to
 peer-scoped dashboards. `route_type_filter` accepts EVPN route types 1 through 6
 (RFC 7432 / RFC 9136 / RFC 9251), and `rd_filter` uses the same display format as
 `ListBestEvpnRoutes`. The history ring holds at most 4096 events, is process-local,
-and resets on daemon restart.
+and resets on daemon restart. Each response returns at most 256 events (`limit = 0`
+uses the 256-event page cap, and larger values clamp to 256) ordered oldest-to-newest
+within the page, together with an opaque `next_page_token` when older matching
+retained events remain. Pass `next_page_token` verbatim with the same filters to
+walk older pages; malformed or filter-mismatched tokens return `INVALID_ARGUMENT`.
+`rbgp events evpn --all` pages until `next_page_token` is empty and prints all
+retained events in chronological order.
 
 Slow live-stream consumers do not block the daemon. If a `WatchEvents`
 subscriber falls behind the bounded broadcast channel, missed events are
@@ -4942,7 +4955,7 @@ Daemon lifecycle, health checks, and metrics.
 | `GetHealth` | Returns health status, uptime, active peers, total routes; core actor probes are bounded by the same 200 ms deadline as HTTP `/readyz` |
 | `GetMetrics` | Returns Prometheus metrics as text; returns `DEADLINE_EXCEEDED` when the wait for the shared one-at-a-time render exceeds 5 s; the render itself is not cancelled |
 | `Shutdown` | Initiates graceful shutdown |
-| `TriggerMrtDump` | Triggers an on-demand MRT TABLE_DUMP_V2 dump |
+| `TriggerMrtDump` | Triggers an on-demand MRT TABLE_DUMP_V2 dump; bounded server-side to 30 minutes (`DEADLINE_EXCEEDED`), cancelling an unfinished queued or in-flight dump while leaving an already-published file committed |
 
 ### Health check
 
@@ -5038,6 +5051,13 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
 ```
 
 ### Trigger MRT dump
+
+`TriggerMrtDump` applies a 30-minute server-side timeout (`MRT_DUMP_TIMEOUT`)
+across both queueing into the MRT manager and awaiting dump completion. On
+expiry it returns `DEADLINE_EXCEEDED` and drops the reply channel, which
+cancels an unfinished queued or in-flight dump (snapshot queueing, RIB chunk
+wait, and encoding/writing); a file that has already finished publishing
+remains committed.
 
 ```bash
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \

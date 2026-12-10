@@ -43,6 +43,51 @@ async fn evpn_history_command_preserves_current_and_previous_interfaces() {
     assert_eq!(event["previous_route"]["peer_address"], "fe80::1%eth0");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evpn_history_all_pages_to_completion_in_chronological_order() {
+    use std::sync::atomic::Ordering;
+
+    let server = test_support::spawn_mock_server(None).await;
+    *server.state.evpn_event_page_size.lock().await = Some(2);
+    {
+        let mut events = server.state.evpn_events.lock().await;
+        for seq in 1..=5_i64 {
+            events.push(proto::BgpEvent {
+                category: proto::EventCategory::Evpn as i32,
+                event_type: proto::BgpEventType::EvpnRouteAdded as i32,
+                timestamp_unix_ms: seq * 1_000,
+                peer_address: "198.51.100.1".into(),
+                payload: Some(proto::bgp_event::Payload::Evpn(proto::EvpnRouteEvent {
+                    peer_address: "198.51.100.1".into(),
+                    route_type: 2,
+                    rd: format!("65000:{seq}"),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+        }
+    }
+
+    let output = run(&server.addr, &["--json", "events", "evpn", "--all"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        server.state.list_evpn_events_calls.load(Ordering::SeqCst),
+        3
+    );
+    let rds: Vec<String> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+            value["rd"].as_str().unwrap().to_string()
+        })
+        .collect();
+    assert_eq!(
+        rds,
+        vec!["65000:1", "65000:2", "65000:3", "65000:4", "65000:5"]
+    );
+}
+
 fn run(addr: &str, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_rbgp"))
         .args(["--addr", addr])

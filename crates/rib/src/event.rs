@@ -164,6 +164,16 @@ impl EvpnRouteEvent {
     }
 }
 
+/// One bounded page of retained EVPN best-path history events.
+#[derive(Debug, Clone)]
+pub struct EvpnRouteEventHistoryPage {
+    /// Matching events ordered oldest-to-newest within this page.
+    pub events: Vec<EvpnRouteEvent>,
+    /// Exclusive upper-bound sequence cursor for the next older page, if any
+    /// older matching event remains in the ring.
+    pub next_before_seq: Option<u64>,
+}
+
 /// Return the RD embedded in an EVPN route key.
 ///
 /// `None` for a route type this build does not model (`EvpnRouteKey` is

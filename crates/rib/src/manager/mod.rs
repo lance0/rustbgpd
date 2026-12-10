@@ -1244,6 +1244,9 @@ pub struct RibManager {
     /// operator timeline queries. Live streaming still uses
     /// `evpn_events_tx`.
     evpn_route_event_history: VecDeque<Arc<crate::event::EvpnRouteEvent>>,
+    /// Next monotonic sequence number assigned to an entry pushed into
+    /// `evpn_route_event_history` (starts at 1; `back()` has `next - 1`).
+    next_evpn_route_event_seq: u64,
     /// RFC 9069 Loc-RIB BMP tap. When set, every Loc-RIB best-path
     /// change on a streamed family (unicast + VPN) is synthesized into
     /// an UPDATE PDU and sent as a `LocRibRouteMonitoring` event; `None`
@@ -2558,7 +2561,11 @@ const DIRTY_RESYNC_BACKLOG_INTERVAL: std::time::Duration = std::time::Duration::
 const ATTR_INTERN_GC_DISPLACED_LIMIT: usize = 4096;
 const ATTR_INTERN_GC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 const ROUTE_EVENT_HISTORY_CAPACITY: usize = 4096;
+/// Maximum number of EVPN best-path events retained in the process-local ring.
 const EVPN_ROUTE_EVENT_HISTORY_CAPACITY: usize = 4096;
+/// Maximum number of EVPN best-path events returned in a single history page so
+/// wide route-target lists stay safely below default gRPC message limits.
+pub const EVPN_ROUTE_EVENT_HISTORY_MAX_PAGE_SIZE: usize = 256;
 /// Loc-RIB size at which a `PeerUp` initial dump is expensive enough to
 /// defer behind queued actor work (LAN-475). Below this an inline dump is
 /// sub-10-ms-class (measured ~2M NLRI/s staged-dump throughput at the IXP
@@ -3531,6 +3538,7 @@ impl RibManager {
             route_event_id_exhausted: false,
             evpn_events_tx,
             evpn_route_event_history: VecDeque::new(),
+            next_evpn_route_event_seq: 1,
             bmp_tx: None,
             metrics,
             rx,
@@ -6602,16 +6610,18 @@ impl RibManager {
                 rd,
                 event_types,
                 limit,
+                before_seq,
                 reply,
             } => {
-                self.handle_query_evpn_route_event_history(
+                let page = self.handle_query_evpn_route_event_history(
                     peer.map(|peer| (peer, peer_interface.as_deref())),
                     route_type,
                     rd,
                     &event_types,
                     limit,
-                    reply,
+                    before_seq,
                 );
+                let _ = reply.send(page);
             }
             RibUpdate::QueryLocRibCount { reply } => self.handle_query_loc_rib_count(reply),
             RibUpdate::QueryBmpPeerStats { reply } => {
@@ -7894,6 +7904,7 @@ impl RibManager {
         }
         let event = Arc::new(event);
         self.evpn_route_event_history.push_back(Arc::clone(&event));
+        self.next_evpn_route_event_seq = self.next_evpn_route_event_seq.saturating_add(1);
         let _ = self.evpn_events_tx.send(event);
     }
 

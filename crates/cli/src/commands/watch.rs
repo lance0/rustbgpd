@@ -1334,26 +1334,49 @@ pub async fn evpn_history(
         .collect::<Result<Vec<_>, _>>()?;
     let mut client =
         EventServiceClient::with_interceptor(connection.channel(), connection.interceptor());
-    let response = read_rpc(
-        "ListEvpnEvents",
-        client.list_evpn_events(ListEvpnEventsRequest {
-            neighbor_address: neighbor.unwrap_or_default(),
-            event_types,
-            limit,
-            route_type_filter: route_type.unwrap_or(0),
-            rd_filter: rd.unwrap_or_default(),
-        }),
-    )
-    .await?
-    .into_inner();
+    let mut request = ListEvpnEventsRequest {
+        neighbor_address: neighbor.unwrap_or_default(),
+        event_types,
+        limit,
+        route_type_filter: route_type.unwrap_or(0),
+        rd_filter: rd.unwrap_or_default(),
+        page_token: String::new(),
+    };
+    let mut remaining = (limit > 0).then_some(limit);
+    let mut seen_tokens = std::collections::HashSet::new();
+    let mut pages = Vec::new();
+    loop {
+        request.limit = remaining.unwrap_or(0);
+        let response = read_rpc("ListEvpnEvents", client.list_evpn_events(request.clone()))
+            .await?
+            .into_inner();
+        crate::commands::rib::check_page_token(&mut seen_tokens, &response.next_page_token)?;
+        let count = u32::try_from(response.events.len()).unwrap_or(u32::MAX);
+        let events = response.events;
+        if !events.is_empty() {
+            pages.push(events);
+        }
+        if let Some(rem) = remaining.as_mut() {
+            *rem = rem.saturating_sub(count);
+            if *rem == 0 {
+                break;
+            }
+        }
+        if response.next_page_token.is_empty() {
+            break;
+        }
+        request.page_token = response.next_page_token;
+    }
 
-    if response.events.is_empty() {
+    if pages.is_empty() {
         print_empty_history(json, "EVPN")?;
         return Ok(());
     }
-    for mut event in response.events {
-        scope_bgp_event(&mut event);
-        print_bgp_event(&event, json)?;
+    for page in pages.into_iter().rev() {
+        for mut event in page {
+            scope_bgp_event(&mut event);
+            print_bgp_event(&event, json)?;
+        }
     }
     Ok(())
 }

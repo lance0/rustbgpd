@@ -12,8 +12,8 @@ use tracing::{debug, warn};
 
 use super::helpers::{LOCAL_PEER, prefix_family, unicast_deferral_exempt, unicast_route_family};
 use super::{
-    EVPN_ROUTE_EVENT_HISTORY_CAPACITY, ROUTE_EVENT_HISTORY_CAPACITY, ROUTE_QUERY_MAX_PAGE_SIZE,
-    RibManager, distribution, update_groups,
+    EVPN_ROUTE_EVENT_HISTORY_MAX_PAGE_SIZE, ROUTE_EVENT_HISTORY_CAPACITY,
+    ROUTE_QUERY_MAX_PAGE_SIZE, RibManager, distribution, update_groups,
 };
 use crate::adj_rib_in::AdjRibIn;
 use crate::adj_rib_out::AdjRibOut;
@@ -4522,38 +4522,73 @@ impl RibManager {
         let _ = reply.send(rx);
     }
     pub(super) fn handle_query_evpn_route_event_history(
-        &mut self,
+        &self,
         peer: Option<(IpAddr, Option<&str>)>,
         route_type: Option<u8>,
         rd: Option<rustbgpd_wire::RouteDistinguisher>,
         event_types: &std::collections::BTreeSet<RouteEventType>,
         limit: usize,
-        reply: tokio::sync::oneshot::Sender<Vec<crate::event::EvpnRouteEvent>>,
-    ) {
+        before_seq: Option<u64>,
+    ) -> crate::event::EvpnRouteEventHistoryPage {
         let limit = if limit == 0 {
-            EVPN_ROUTE_EVENT_HISTORY_CAPACITY
+            EVPN_ROUTE_EVENT_HISTORY_MAX_PAGE_SIZE
         } else {
-            limit.min(EVPN_ROUTE_EVENT_HISTORY_CAPACITY)
+            limit.min(EVPN_ROUTE_EVENT_HISTORY_MAX_PAGE_SIZE)
+        };
+        let len = self.evpn_route_event_history.len();
+        if len == 0 {
+            return crate::event::EvpnRouteEventHistoryPage {
+                events: Vec::new(),
+                next_before_seq: None,
+            };
+        }
+        let newest_seq = self.next_evpn_route_event_seq.saturating_sub(1);
+        let oldest_seq = self
+            .next_evpn_route_event_seq
+            .saturating_sub(u64::try_from(len).unwrap_or(u64::MAX));
+        let skip = match before_seq {
+            None => 0,
+            Some(bound) if bound <= oldest_seq => {
+                return crate::event::EvpnRouteEventHistoryPage {
+                    events: Vec::new(),
+                    next_before_seq: None,
+                };
+            }
+            Some(bound) => usize::try_from(newest_seq.saturating_add(1).saturating_sub(bound))
+                .unwrap_or(usize::MAX),
         };
 
-        let mut events: Vec<crate::event::EvpnRouteEvent> = self
+        let mut matched = self
             .evpn_route_event_history
             .iter()
             .rev()
-            .filter(|event| {
+            .enumerate()
+            .skip(skip)
+            .filter(|(_, event)| {
                 route_type.is_none_or(|route_type| event.key.route_type() == route_type)
             })
-            .filter(|event| rd.is_none_or(|rd| crate::event::evpn_key_rd(&event.key) == Some(rd)))
-            .filter(|event| event_types.is_empty() || event_types.contains(&event.event_type))
-            .filter(|event| match peer {
+            .filter(|(_, event)| {
+                rd.is_none_or(|rd| crate::event::evpn_key_rd(&event.key) == Some(rd))
+            })
+            .filter(|(_, event)| event_types.is_empty() || event_types.contains(&event.event_type))
+            .filter(|(_, event)| match peer {
                 Some((peer, interface)) => event.involves(peer, interface),
                 None => true,
-            })
-            .take(limit)
-            .map(|event| event.as_ref().clone())
-            .collect();
+            });
+
+        let mut events = Vec::with_capacity(limit.min(len.saturating_sub(skip)));
+        let mut page_oldest_seq = None;
+        for (rev_idx, event) in matched.by_ref().take(limit) {
+            page_oldest_seq = Some(newest_seq.saturating_sub(u64::try_from(rev_idx).unwrap_or(0)));
+            events.push(event.as_ref().clone());
+        }
+        let has_more = matched.next().is_some();
         events.reverse();
-        let _ = reply.send(events);
+        let next_before_seq = if has_more { page_oldest_seq } else { None };
+        crate::event::EvpnRouteEventHistoryPage {
+            events,
+            next_before_seq,
+        }
     }
     pub(super) fn handle_query_loc_rib_count(
         &mut self,

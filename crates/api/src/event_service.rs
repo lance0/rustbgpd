@@ -502,7 +502,8 @@ impl proto::event_service_server::EventService for EventService {
         request: Request<proto::ListEvpnEventsRequest>,
     ) -> Result<Response<proto::ListEvpnEventsResponse>, Status> {
         let filter = parse_list_evpn_events_filter(&request.into_inner())?;
-        let events = rib_manager_read(&self.rib_tx, |reply| {
+        let query_identity = filter.query_identity;
+        let page = rib_manager_read(&self.rib_tx, |reply| {
             RibUpdate::QueryEvpnRouteEventHistory {
                 peer: filter.peer.as_ref().map(|peer| peer.address),
                 peer_interface: filter.peer.and_then(|peer| peer.interface).map(Arc::from),
@@ -510,12 +511,17 @@ impl proto::event_service_server::EventService for EventService {
                 rd: filter.rd,
                 event_types: filter.event_types,
                 limit: filter.limit,
+                before_seq: filter.before_seq,
                 reply,
             }
         })
         .await?;
+        let next_page_token = page.next_before_seq.map_or_else(String::new, |seq| {
+            filters::encode_evpn_events_page_token(seq, &query_identity)
+        });
         Ok(Response::new(proto::ListEvpnEventsResponse {
-            events: events.iter().map(evpn_event_to_bgp_event).collect(),
+            events: page.events.iter().map(evpn_event_to_bgp_event).collect(),
+            next_page_token,
         }))
     }
 
@@ -2025,12 +2031,14 @@ mod tests {
                 route_type_filter: 2,
                 rd_filter: "65000:100".to_string(),
                 limit: 10,
+                page_token: String::new(),
             }))
             .await
             .unwrap()
             .into_inner();
 
         assert_eq!(response.events.len(), 1);
+        assert_eq!(response.next_page_token, "");
         let event = &response.events[0];
         assert_eq!(event.category, proto::EventCategory::Evpn as i32);
         assert_eq!(
@@ -2038,6 +2046,101 @@ mod tests {
             proto::BgpEventType::EvpnRouteBestChanged as i32
         );
         assert_eq!(event.previous_peer_address, peer1.to_string());
+    }
+
+    #[tokio::test]
+    async fn list_evpn_events_bounds_limit_zero_and_pages_to_completion() {
+        let peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let total = rustbgpd_rib::manager::EVPN_ROUTE_EVENT_HISTORY_MAX_PAGE_SIZE + 45;
+        let history: Vec<_> = (0..total)
+            .map(|idx| {
+                let mut event = evpn_event(RouteEventType::Added, Some(peer), None);
+                event.timestamp_unix_ms = i64::try_from(idx + 1).unwrap();
+                event
+            })
+            .collect();
+        let rib_tx = spawn_fake_rib_with_evpn_history(history);
+        let (peer_tx, _, _) = spawn_fake_peer_manager();
+        let service = EventService::new(rib_tx, peer_tx);
+
+        let first = service
+            .list_evpn_events(Request::new(proto::ListEvpnEventsRequest {
+                limit: 0,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            first.events.len(),
+            rustbgpd_rib::manager::EVPN_ROUTE_EVENT_HISTORY_MAX_PAGE_SIZE
+        );
+        assert_ne!(first.next_page_token, "");
+
+        // Malformed or filter-mismatched page_token is rejected.
+        let bad = service
+            .list_evpn_events(Request::new(proto::ListEvpnEventsRequest {
+                page_token: "bad-token".to_string(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(bad.code(), tonic::Code::InvalidArgument);
+        let mismatch = service
+            .list_evpn_events(Request::new(proto::ListEvpnEventsRequest {
+                route_type_filter: 2,
+                page_token: first.next_page_token.clone(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(mismatch.code(), tonic::Code::InvalidArgument);
+
+        let second = service
+            .list_evpn_events(Request::new(proto::ListEvpnEventsRequest {
+                limit: 0,
+                page_token: first.next_page_token,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(second.events.len(), 45);
+        assert_eq!(second.next_page_token, "");
+
+        let timestamps: Vec<i64> = second
+            .events
+            .iter()
+            .chain(first.events.iter())
+            .map(|event| event.timestamp_unix_ms)
+            .collect();
+        let expected: Vec<i64> = (1..=i64::try_from(total).unwrap()).collect();
+        assert_eq!(timestamps, expected);
+    }
+
+    #[tokio::test]
+    async fn watch_events_rejects_non_unicast_afi_safi() {
+        let (rib_tx, _) = spawn_fake_rib();
+        let (peer_tx, _, _) = spawn_fake_peer_manager();
+        let service = EventService::new(rib_tx, peer_tx);
+
+        for family in [
+            proto::AddressFamily::L2vpnEvpn,
+            proto::AddressFamily::BgpLs,
+            proto::AddressFamily::Ipv4Flowspec,
+            proto::AddressFamily::Ipv6Flowspec,
+        ] {
+            let Err(err) = service
+                .watch_events(Request::new(proto::WatchEventsRequest {
+                    afi_safi: family as i32,
+                    ..Default::default()
+                }))
+                .await
+            else {
+                panic!("expected WatchEvents to reject non-unicast family {family:?}");
+            };
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
     }
 
     #[tokio::test]

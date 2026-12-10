@@ -3347,9 +3347,9 @@ fn evpn_history_and_live_broadcast_share_arc() {
         &broadcast
     ));
 
-    let (reply, result) = oneshot::channel();
-    manager.handle_query_evpn_route_event_history(None, None, None, &BTreeSet::new(), 0, reply);
-    let mut owned = result.blocking_recv().unwrap();
+    let mut owned = manager
+        .handle_query_evpn_route_event_history(None, None, None, &BTreeSet::new(), 0, None)
+        .events;
     owned[0].timestamp_unix_ms = 42;
     assert_eq!(
         manager
@@ -3361,14 +3361,15 @@ fn evpn_history_and_live_broadcast_share_arc() {
     );
 }
 
-async fn query_evpn_event_history(
+async fn query_evpn_event_history_page(
     tx: &mpsc::Sender<RibUpdate>,
     peer: Option<PeerId>,
     route_type: Option<u8>,
     rd: Option<RouteDistinguisher>,
     event_types: BTreeSet<RouteEventType>,
     limit: usize,
-) -> Vec<crate::event::EvpnRouteEvent> {
+    before_seq: Option<u64>,
+) -> crate::event::EvpnRouteEventHistoryPage {
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(RibUpdate::QueryEvpnRouteEventHistory {
         peer: peer.map(PeerId::addr),
@@ -3379,11 +3380,25 @@ async fn query_evpn_event_history(
         rd,
         event_types,
         limit,
+        before_seq,
         reply: reply_tx,
     })
     .await
     .unwrap();
     reply_rx.await.unwrap()
+}
+
+async fn query_evpn_event_history(
+    tx: &mpsc::Sender<RibUpdate>,
+    peer: Option<PeerId>,
+    route_type: Option<u8>,
+    rd: Option<RouteDistinguisher>,
+    event_types: BTreeSet<RouteEventType>,
+    limit: usize,
+) -> Vec<crate::event::EvpnRouteEvent> {
+    query_evpn_event_history_page(tx, peer, route_type, rd, event_types, limit, None)
+        .await
+        .events
 }
 
 #[tokio::test]
@@ -3564,7 +3579,24 @@ async fn evpn_event_history_capacity_evicts_oldest_event() {
         .unwrap();
     }
 
-    let history = query_evpn_event_history(&tx, None, Some(2), None, BTreeSet::new(), 0).await;
+    let mut pages = Vec::new();
+    let mut before_seq = None;
+    loop {
+        let page =
+            query_evpn_event_history_page(&tx, None, Some(2), None, BTreeSet::new(), 0, before_seq)
+                .await;
+        assert!(page.events.len() <= EVPN_ROUTE_EVENT_HISTORY_MAX_PAGE_SIZE);
+        pages.push(page.events);
+        let Some(next) = page.next_before_seq else {
+            break;
+        };
+        before_seq = Some(next);
+    }
+    assert_eq!(
+        pages.len(),
+        EVPN_ROUTE_EVENT_HISTORY_CAPACITY / EVPN_ROUTE_EVENT_HISTORY_MAX_PAGE_SIZE
+    );
+    let history: Vec<_> = pages.into_iter().rev().flatten().collect();
     assert_eq!(history.len(), EVPN_ROUTE_EVENT_HISTORY_CAPACITY);
     assert_eq!(history[0].key.route_type(), 2);
     let rustbgpd_wire::EvpnRouteKey::MacIp { mac: first_mac, .. } = history[0].key else {
