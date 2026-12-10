@@ -1854,7 +1854,7 @@ async fn a_held_borr_of_another_family_does_not_hold_back_a_due_timeout() {
 /// UPDATE is admitted.
 #[tokio::test]
 async fn an_update_behind_a_held_borr_waits_instead_of_being_admitted() {
-    let (mut metered, _fleet, _others) = Box::pin(fleet_hold_with_a_held_replacement_borr()).await;
+    let (mut metered, _fleet, others) = Box::pin(fleet_hold_with_a_held_replacement_borr()).await;
     let session = &mut metered.session;
     let known_before = session.known_prefix_count();
     assert!(
@@ -1877,6 +1877,49 @@ async fn an_update_behind_a_held_borr_waits_instead_of_being_admitted() {
         !session.read_buf.buf.is_empty(),
         "the UPDATE is still in the read buffer"
     );
+
+    // Follow the drain through: the fleet returns rows, the held burst and
+    // the BoRR are admitted in RIB order — W2 opens with a snapshot taken
+    // before the UPDATE's identities were known — and only then the
+    // UPDATE is read and counted, so they are OUTSIDE W2's stale set.
+    drop(others);
+    let acquired = super::inbound::poll_fleet_acquire(&mut metered.session.fleet_acquire).await;
+    metered.session.admit_fleet_head(acquired);
+    metered.session.advance_rib_backlog(Err(())).await;
+    assert_eq!(
+        metered.session.known_prefix_count(),
+        known_before + 2,
+        "the UPDATE's two identities are counted after the BoRR opens W2"
+    );
+
+    // EoRR ends W2. Everything the peer did not re-announce inside W2 is
+    // swept — the burst's identities, which its snapshot includes — but the
+    // UPDATE's identities are outside W2's stale set (they were counted only
+    // after W2 opened), so the sweep must keep exactly them.
+    peer_sends(
+        &mut metered.server,
+        &mut metered.session,
+        &refresh_pdu(Afi::Ipv4, RouteRefreshSubtype::EoRR),
+    )
+    .await;
+    assert!(hold_expiry(&mut metered.session).await, "the EoRR is read");
+    metered.session.advance_rib_backlog(Err(())).await;
+    for index in 0..2 {
+        let update_prefix = Prefix::V4(block_prefix(30, index, 24));
+        assert!(
+            metered
+                .session
+                .known_plain_prefixes
+                .contains(&update_prefix),
+            "EoRR2's sweep must not remove the UPDATE's identity {update_prefix:?}"
+        );
+    }
+    assert_eq!(
+        metered.session.known_prefix_count(),
+        2,
+        "only the UPDATE's identities survive W2's sweep"
+    );
+    assert_eq!(max_prefix_trips(&metered.session), 0.0);
 }
 
 /// The same invariant for a held `EoRR`: an UPDATE past a fleet-only hold
@@ -1888,7 +1931,7 @@ async fn an_update_behind_a_held_borr_waits_instead_of_being_admitted() {
 #[tokio::test]
 async fn an_update_behind_a_held_eorr_waits_instead_of_counting_before_the_sweep() {
     let limit = u32::try_from(BLOCK).unwrap() + 2;
-    let (mut metered, _fleet, _others, stale) = fleet_hold_with_a_refresh_window(Some(limit)).await;
+    let (mut metered, _fleet, others, stale) = fleet_hold_with_a_refresh_window(Some(limit)).await;
     super::run_loop::negotiate_graceful_restart(&mut metered.session, false);
     accept_enhanced_refresh(&mut metered.session);
     let session = &mut metered.session;
@@ -1911,10 +1954,27 @@ async fn an_update_behind_a_held_eorr_waits_instead_of_counting_before_the_sweep
          it counts two identities against a count the sweep is about to lower, \
          tripping max-prefix that in stream order would not trip"
     );
+    // Follow the drain through: the fleet returns rows, the held burst and
+    // the EoRR are admitted in RIB order, the sweep removes the stale
+    // identity from the local count, and only then the UPDATE is read and
+    // counted — it fits at the limit, whereas counting it before the sweep
+    // is the false trip.
+    drop(others);
+    let acquired = super::inbound::poll_fleet_acquire(&mut metered.session.fleet_acquire).await;
+    metered.session.admit_fleet_head(acquired);
+    metered.session.advance_rib_backlog(Err(())).await;
+    assert!(
+        !metered.session.known_plain_prefixes.contains(&stale),
+        "the stale identity is swept"
+    );
     assert_eq!(
-        max_prefix_trips(session),
+        metered.session.known_prefix_count(),
+        BLOCK + 2,
+        "the UPDATE's two identities fit at the limit after the sweep"
+    );
+    assert_eq!(
+        max_prefix_trips(&metered.session),
         0.0,
         "in stream order the UPDATE fits after the sweep"
     );
-    let _ = stale;
 }
