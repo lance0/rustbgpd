@@ -330,6 +330,25 @@ async fn failed_start_exact_reaps_provisional_truth_and_preserves_scoped_sibling
         );
     }
 
+    // The provisionally seeded event counters go with the failed peer's
+    // identity: a failed add must not leave zero series behind for a peer
+    // that was never installed, while the scoped sibling keeps its own.
+    for family in [
+        "bgp_send_hold_expirations_total",
+        "bgp_max_prefix_exceeded_total",
+    ] {
+        assert_eq!(
+            peer_counter_value(&metrics, family, "fe80::1%eth0"),
+            None,
+            "{family} must be reaped with the failed start"
+        );
+        assert_eq!(
+            peer_counter_value(&metrics, family, "fe80::1%eth1"),
+            Some(0.0),
+            "{family} must survive for the scoped sibling"
+        );
+    }
+
     let source = include_str!("../lifecycle.rs");
     let body = source
         .split_once("pub(super) async fn provision_new_peer_session")

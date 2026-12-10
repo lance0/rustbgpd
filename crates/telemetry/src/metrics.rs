@@ -4935,7 +4935,8 @@ impl BgpMetrics {
         removed
     }
 
-    /// Remove the exact configured-peer gauge identity.
+    /// Remove the exact configured-peer gauge identity, together with the
+    /// per-peer event counters provisioning seeds at zero.
     ///
     /// Unlike [`Self::reap_peer_series`], this preserves a scoped sibling
     /// with the same link-local address on another interface.
@@ -4945,6 +4946,11 @@ impl BgpMetrics {
         let _ = self.0.max_prefix_latched.remove_label_values(labels);
         let _ = self.0.session_task_crashes.remove_label_values(labels);
         let _ = self.0.peer_session_established.remove_label_values(labels);
+        // The provisionally seeded event counters belong to the same
+        // identity: a failed start must not leave zero series behind for
+        // a peer that was never installed.
+        let _ = self.0.send_hold_expirations.remove_label_values(&[peer]);
+        let _ = self.0.max_prefix_exceeded.remove_label_values(&[peer]);
         {
             let mut identities = self
                 .0
