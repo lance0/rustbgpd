@@ -238,7 +238,9 @@ def write_json(path: Path, value: object) -> None:
 
 def retirement_control(source: str) -> str:
     begin = "        for (_, mut stage) in vpn_group_stage.drain() {\n"
-    end = "        crate::adj_rib_out::release_hash_map(&mut vpn_group_stage, &mut checkpoint);\n"
+    end = ("        crate::adj_rib_out::release_hash_map(&mut vpn_group_stage, &mut || {\n"
+           "            self.replacement_checkpoint_at(\"selection_vpn\", false);\n"
+           "        });\n")
     require(source.count(begin) == source.count(end) == 1, "VPN retirement control anchor drift")
     start, stop = source.index(begin), source.index(end) + len(end)
     require(start < stop and source[start:stop].count("stage.retire_with(") == 1,
