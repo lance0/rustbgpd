@@ -659,7 +659,7 @@ pub(crate) fn classify_link_event(msg: &LinkMessage, cache: &LinkCache) -> bool 
     controller.is_some_and(is_managed_bridge)
 }
 
-fn extract_mac(msg: &NeighbourMessage) -> Option<MacAddress> {
+pub(super) fn extract_mac(msg: &NeighbourMessage) -> Option<MacAddress> {
     for attr in &msg.attributes {
         if let NeighbourAttribute::LinkLayerAddress(bytes) = attr
             && bytes.len() == 6
