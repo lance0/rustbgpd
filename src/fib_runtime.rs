@@ -41,6 +41,8 @@ use crate::kernel_route_notify::RouteDumpCapability;
 use crate::kernel_route_notify::{
     KernelRouteEvent, KernelRouteEventKind, KernelRouteType, recv_kernel_route_event,
 };
+#[cfg(target_os = "linux")]
+use crate::netlink_request::{DumpError, RequestOutcome};
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 // One idle interval plus the bounded planning interval. Kernel waits are
@@ -3058,73 +3060,18 @@ struct LinuxUnicastFib {
     /// Programming socket: route writes and dumps. Kept separate from the
     /// multicast notification socket so route-event storms on the host cannot
     /// fill the receive buffer that carries this socket's unicast ACKs.
-    requests: Option<LinuxRequestSocket>,
+    requests: Option<crate::netlink_request::RequestSocket>,
     kernel_route_events: Option<mpsc::Receiver<KernelRouteEvent>>,
     route_dump_capability: RouteDumpCapability,
-}
-
-/// A fresh programming socket: its request handle plus the task driving the
-/// connection. Dropping the bundle aborts the driver, retiring pending replies
-/// that can no longer be matched.
-#[cfg(target_os = "linux")]
-struct LinuxRequestSocket {
-    handle: rtnetlink::Handle,
-    driver: tokio::task::JoinHandle<()>,
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for LinuxRequestSocket {
-    fn drop(&mut self) {
-        self.driver.abort();
-    }
-}
-
-/// Open the general-FIB programming socket with explicit ACK and DONE
-/// forwarding and best-effort kernel-side table filtering for route dumps.
-///
-/// Older kernels may reject `NETLINK_GET_STRICT_CHK`. That is not a setup
-/// failure: the returned capability tells the caller to preserve the legacy
-/// full IPv4 + IPv6 dump path instead.
-#[cfg(target_os = "linux")]
-fn connect_request_socket() -> Result<(LinuxRequestSocket, RouteDumpCapability), String> {
-    use rtnetlink::sys::AsyncSocket;
-
-    let (mut connection, handle, _messages) =
-        rtnetlink::new_connection().map_err(|e| format!("open NETLINK_ROUTE: {e}"))?;
-    // Both flags are required by the request path: without them netlink-proto
-    // stops at the ACK/DONE and closes the reply stream, which is
-    // indistinguishable from a dead connection.
-    connection.set_forward_ack(true);
-    connection.set_forward_done(true);
-    let capability = match connection
-        .socket_mut()
-        .socket_mut()
-        .set_netlink_get_strict_chk(true)
-    {
-        Ok(()) => RouteDumpCapability::KernelTableFiltered,
-        Err(error) => {
-            tracing::warn!(
-                error = %error,
-                actor = rustbgpd_telemetry::metrics::NetlinkSubscriber::GeneralFib.as_str(),
-                "kernel rejected strict netlink dump checking; general FIB route snapshots \
-                 degrade to full IPv4 and IPv6 dumps"
-            );
-            RouteDumpCapability::GlobalOnly
-        }
-    };
-    Ok((
-        LinuxRequestSocket {
-            handle,
-            driver: tokio::spawn(connection),
-        },
-        capability,
-    ))
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxUnicastFib {
     fn connect(metrics: BgpMetrics) -> Result<Self, String> {
-        let (requests, route_dump_capability) = connect_request_socket()?;
+        let (requests, route_dump_capability) = crate::netlink_request::RequestSocket::connect(
+            rustbgpd_telemetry::metrics::NetlinkSubscriber::GeneralFib.as_str(),
+            true,
+        )?;
         let kernel_route_events = match crate::kernel_route_notify::subscribe_kernel_route_events(
             rustbgpd_telemetry::metrics::NetlinkSubscriber::GeneralFib,
             metrics,
@@ -3153,7 +3100,10 @@ impl LinuxUnicastFib {
     /// accumulate.
     fn request_handle(&mut self) -> Result<(rtnetlink::Handle, RouteDumpCapability), String> {
         if self.requests.is_none() {
-            let (requests, capability) = connect_request_socket()?;
+            let (requests, capability) = crate::netlink_request::RequestSocket::connect(
+                rustbgpd_telemetry::metrics::NetlinkSubscriber::GeneralFib.as_str(),
+                true,
+            )?;
             self.requests = Some(requests);
             self.route_dump_capability = capability;
             debug!("opened general FIB netlink request socket");
@@ -3162,21 +3112,20 @@ impl LinuxUnicastFib {
             .requests
             .as_ref()
             .expect("request socket was just opened");
-        Ok((requests.handle.clone(), self.route_dump_capability))
+        Ok((requests.handle().clone(), self.route_dump_capability))
     }
 
     #[cfg(test)]
     fn test_request_handle(&self) -> &rtnetlink::Handle {
-        &self
-            .requests
+        self.requests
             .as_ref()
             .expect("test request socket is open")
-            .handle
+            .handle()
     }
 
     #[cfg(test)]
     fn for_test(
-        requests: Option<LinuxRequestSocket>,
+        requests: Option<crate::netlink_request::RequestSocket>,
         route_dump_capability: RouteDumpCapability,
     ) -> Self {
         Self {
@@ -3203,7 +3152,7 @@ impl UnicastFib for LinuxUnicastFib {
                 .request_handle()
                 .map_err(|error| format!("open NETLINK_ROUTE request socket: {error}"))?;
             let result = dump_configured_routes(&handle, tables, capability).await;
-            if matches!(&result, Err(LinuxRouteDumpError::Incomplete(_))) {
+            if matches!(&result, Err(error) if error.retires_socket()) {
                 self.requests = None;
             }
             result.map_err(|error| error.to_string())
@@ -3216,11 +3165,11 @@ impl UnicastFib for LinuxUnicastFib {
     ) -> Pin<Box<dyn Future<Output = Result<(), FibApplyError>> + Send + 'a>> {
         Box::pin(async move {
             let (handle, _capability) = self.request_handle().map_err(FibApplyError::Other)?;
-            let reply = request_route_op(&handle, op).await;
-            if reply.retires_socket() {
+            let outcome = request_route_op(&handle, op).await;
+            if outcome.retires_socket() {
                 self.requests = None;
             }
-            reply.into_result(op)
+            apply_outcome(outcome, op)
         })
     }
 
@@ -3233,45 +3182,28 @@ impl UnicastFib for LinuxUnicastFib {
     }
 }
 
-/// Outcome of one kernel programming request. Only an explicit positive
-/// netlink ACK is a success; a closed, reset, or silent connection is
-/// [`RouteReply::Unconfirmed`] because the request may already have reached
-/// the kernel.
+/// The one conversion from a request outcome to the actor's apply result.
 #[cfg(target_os = "linux")]
-enum RouteReply {
-    Confirmed,
-    Rejected(rtnetlink::Error),
-    Build(String),
-    NotSent(String),
-    Unconfirmed(String),
-}
-
-#[cfg(target_os = "linux")]
-impl RouteReply {
-    /// Whether the request may still be pending on a socket whose reply can no
-    /// longer be matched. Such a socket must be retired before the next use.
-    fn retires_socket(&self) -> bool {
-        matches!(self, Self::NotSent(_) | Self::Unconfirmed(_))
-    }
-
-    /// The one conversion from a kernel reply to the actor's apply result.
-    fn into_result(self, op: &FibOp) -> Result<(), FibApplyError> {
-        match self {
-            Self::Confirmed => Ok(()),
-            Self::Rejected(error) => Err(linux_rejected_apply_error(op, &error)),
-            Self::Build(error) | Self::NotSent(error) => Err(FibApplyError::Other(error)),
-            Self::Unconfirmed(reason) => Err(FibApplyError::Unknown(reason)),
+fn apply_outcome(outcome: RequestOutcome, op: &FibOp) -> Result<(), FibApplyError> {
+    match outcome {
+        RequestOutcome::Confirmed => Ok(()),
+        RequestOutcome::Rejected(error) => Err(linux_rejected_apply_error(op, &error)),
+        RequestOutcome::Build(error) | RequestOutcome::NotSent(error) => {
+            Err(FibApplyError::Other(error))
         }
+        RequestOutcome::Unconfirmed(reason) => Err(FibApplyError::Unknown(reason)),
     }
 }
 
 #[cfg(all(target_os = "linux", test))]
 async fn apply_linux_op(handle: &rtnetlink::Handle, op: &FibOp) -> Result<(), FibApplyError> {
-    request_route_op(handle, op).await.into_result(op)
+    apply_outcome(request_route_op(handle, op).await, op)
 }
 
+/// Build the netlink message for `op`; the shared request path owns the ACK
+/// requirement.
 #[cfg(target_os = "linux")]
-async fn request_route_op(handle: &rtnetlink::Handle, op: &FibOp) -> RouteReply {
+async fn request_route_op(handle: &rtnetlink::Handle, op: &FibOp) -> RequestOutcome {
     use netlink_packet_route::RouteNetlinkMessage;
     use rtnetlink::packet_core::{
         NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST, NetlinkMessage,
@@ -3281,7 +3213,7 @@ async fn request_route_op(handle: &rtnetlink::Handle, op: &FibOp) -> RouteReply 
         FibOp::Add(route) => {
             let route = match build_route_message(route, RouteMessageGateway::Include) {
                 Ok(route) => route,
-                Err(error) => return RouteReply::Build(error),
+                Err(error) => return RequestOutcome::Build(error),
             };
             let mut message = NetlinkMessage::from(RouteNetlinkMessage::NewRoute(route));
             message.header.flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
@@ -3290,7 +3222,7 @@ async fn request_route_op(handle: &rtnetlink::Handle, op: &FibOp) -> RouteReply 
         FibOp::Replace { desired: route, .. } => {
             let route = match build_route_message(route, RouteMessageGateway::Include) {
                 Ok(route) => route,
-                Err(error) => return RouteReply::Build(error),
+                Err(error) => return RequestOutcome::Build(error),
             };
             let mut message = NetlinkMessage::from(RouteNetlinkMessage::NewRoute(route));
             message.header.flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE;
@@ -3299,65 +3231,16 @@ async fn request_route_op(handle: &rtnetlink::Handle, op: &FibOp) -> RouteReply 
         FibOp::Remove(route) => {
             let route = match build_route_message(route, RouteMessageGateway::Omit) {
                 Ok(route) => route,
-                Err(error) => return RouteReply::Build(error),
+                Err(error) => return RequestOutcome::Build(error),
             };
             let mut message = NetlinkMessage::from(RouteNetlinkMessage::DelRoute(route));
             message.header.flags = NLM_F_REQUEST | NLM_F_ACK;
             (message, "del", true)
         }
-        FibOp::Adopt(_) | FibOp::Forget(_) => return RouteReply::Confirmed,
+        FibOp::Adopt(_) | FibOp::Forget(_) => return RequestOutcome::Confirmed,
     };
 
-    let mut handle = handle.clone();
-    let responses = match handle.request(message) {
-        Ok(responses) => responses,
-        Err(error) => {
-            return RouteReply::NotSent(format!(
-                "netlink {action} request could not be sent: {error}"
-            ));
-        }
-    };
-    let mut responses = std::pin::pin!(responses);
-    confirm_route_reply(responses.as_mut(), action, delete).await
-}
-
-/// Require an explicit positive netlink ACK. A closed or reset stream is
-/// [`RouteReply::Unconfirmed`], never success, because the request may already
-/// have reached the kernel.
-#[cfg(target_os = "linux")]
-async fn confirm_route_reply<S>(
-    mut responses: std::pin::Pin<&mut S>,
-    action: &str,
-    delete: bool,
-) -> RouteReply
-where
-    S: futures::Stream<
-            Item = rtnetlink::packet_core::NetlinkMessage<
-                netlink_packet_route::RouteNetlinkMessage,
-            >,
-        > + ?Sized,
-{
-    use futures::StreamExt;
-    use rtnetlink::packet_core::NetlinkPayload;
-
-    while let Some(response) = responses.next().await {
-        let NetlinkPayload::Error(error) = response.payload else {
-            continue;
-        };
-        // `forward_ack` delivers NLMSG_ERROR with no code for a positive ACK;
-        // a kernel NACK carries the errno.
-        if error.code.is_none() {
-            return RouteReply::Confirmed;
-        }
-        let error = rtnetlink::Error::NetlinkError(error);
-        if delete && is_idempotent_route_delete(&error) {
-            return RouteReply::Confirmed;
-        }
-        return RouteReply::Rejected(error);
-    }
-    RouteReply::Unconfirmed(format!(
-        "kernel {action} reply ended without a positive acknowledgement"
-    ))
+    crate::netlink_request::request_route_ack(handle, message, action, delete).await
 }
 
 #[cfg(target_os = "linux")]
@@ -3421,30 +3304,11 @@ fn next_hop_unresolved_for_raw_errno(route: &FibRoute, raw_errno: i32) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Debug)]
-enum LinuxRouteDumpError {
-    /// The reply stream ended or timed out before `NLMSG_DONE`, so the
-    /// snapshot is partial. This includes a dump that produced no route at
-    /// all: only the terminating message proves the kernel finished.
-    Incomplete(String),
-    /// The kernel rejected the dump request.
-    Kernel(String),
-}
-
-impl std::fmt::Display for LinuxRouteDumpError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Incomplete(message) | Self::Kernel(message) => f.write_str(message),
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
 async fn dump_configured_routes(
     handle: &rtnetlink::Handle,
     tables: &[FibTableConfig],
     capability: RouteDumpCapability,
-) -> Result<FibKernelSnapshot, LinuxRouteDumpError> {
+) -> Result<FibKernelSnapshot, DumpError> {
     use rtnetlink::RouteMessageBuilder;
 
     let mut snapshot = FibKernelSnapshot::default();
@@ -3491,22 +3355,16 @@ async fn dump_route_query(
     query: netlink_packet_route::route::RouteMessage,
     tables: &[FibTableConfig],
     snapshot: &mut FibKernelSnapshot,
-) -> Result<(), LinuxRouteDumpError> {
+) -> Result<(), DumpError> {
     use futures::StreamExt;
     use netlink_packet_route::RouteNetlinkMessage;
-    use rtnetlink::packet_core::{NLM_F_DUMP, NLM_F_REQUEST, NetlinkMessage, NetlinkPayload};
+    use rtnetlink::packet_core::NetlinkPayload;
 
-    let mut message = NetlinkMessage::from(RouteNetlinkMessage::GetRoute(query));
-    message.header.flags = NLM_F_REQUEST | NLM_F_DUMP;
-    let mut handle = handle.clone();
-    let mut responses = handle.request(message).map_err(|error| {
-        LinuxRouteDumpError::Incomplete(format!(
-            "kernel {label} route dump request could not be sent: {error}"
-        ))
-    })?;
+    let responses = crate::netlink_request::request_dump(handle, label, query)?;
+    let mut responses = std::pin::pin!(responses);
     let dump = async {
         while let Some(response) = responses.next().await {
-            if let Some(terminal) = dump_terminal(&response, label) {
+            if let Some(terminal) = crate::netlink_request::dump_terminal(&response, label) {
                 return terminal;
             }
             if let NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(message)) =
@@ -3515,61 +3373,13 @@ async fn dump_route_query(
                 ingest_route_message(&message, tables, snapshot);
             }
         }
-        Err(LinuxRouteDumpError::Incomplete(format!(
-            "kernel {label} route dump ended without NLMSG_DONE"
-        )))
+        Err(crate::netlink_request::dump_ended(label))
     };
     match tokio::time::timeout(NETLINK_DUMP_REQUEST_TIMEOUT, dump).await {
         Ok(result) => result,
-        Err(_) => Err(LinuxRouteDumpError::Incomplete(format!(
-            "kernel {label} route dump did not finish within \
-             {NETLINK_DUMP_REQUEST_TIMEOUT:?}"
+        Err(_) => Err(DumpError::Incomplete(format!(
+            "kernel {label} route dump did not finish within {NETLINK_DUMP_REQUEST_TIMEOUT:?}"
         ))),
-    }
-}
-
-/// Terminal status of one dump reply. `None` means more route messages may
-/// follow; `Some(Ok(()))` is a clean `NLMSG_DONE`; anything else leaves the
-/// snapshot unsafe to diff against.
-#[cfg(target_os = "linux")]
-fn dump_terminal(
-    message: &rtnetlink::packet_core::NetlinkMessage<netlink_packet_route::RouteNetlinkMessage>,
-    label: &str,
-) -> Option<Result<(), LinuxRouteDumpError>> {
-    use netlink_packet_route::RouteNetlinkMessage;
-    use rtnetlink::packet_core::{NLM_F_DUMP_INTR, NetlinkPayload};
-
-    if message.header.flags & NLM_F_DUMP_INTR != 0 {
-        return Some(Err(LinuxRouteDumpError::Incomplete(format!(
-            "kernel {label} route dump was interrupted (NLM_F_DUMP_INTR)"
-        ))));
-    }
-    match &message.payload {
-        NetlinkPayload::Done(done) if done.code == 0 => Some(Ok(())),
-        NetlinkPayload::Done(done) => Some(Err(LinuxRouteDumpError::Incomplete(format!(
-            "kernel {label} route dump ended with status {}",
-            done.code
-        )))),
-        NetlinkPayload::Error(error) if error.code.is_none() => {
-            Some(Err(LinuxRouteDumpError::Kernel(format!(
-                "kernel {label} route dump: acknowledged without a dump"
-            ))))
-        }
-        NetlinkPayload::Error(error) => Some(Err(LinuxRouteDumpError::Kernel(format!(
-            "kernel {label} route dump: {error}"
-        )))),
-        NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(_)) | NetlinkPayload::Noop => {
-            None
-        }
-        NetlinkPayload::Overrun(_) => Some(Err(LinuxRouteDumpError::Incomplete(format!(
-            "kernel {label} route dump overran; one or more route messages were lost"
-        )))),
-        NetlinkPayload::InnerMessage(_) => Some(Err(LinuxRouteDumpError::Kernel(format!(
-            "kernel {label} route dump returned an unexpected route message"
-        )))),
-        _ => Some(Err(LinuxRouteDumpError::Kernel(format!(
-            "kernel {label} route dump returned an unexpected netlink response"
-        )))),
     }
 }
 
@@ -3951,19 +3761,6 @@ fn unspecified_for_prefix(prefix: Prefix) -> IpAddr {
     match prefix {
         Prefix::V4(_) => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
         Prefix::V6(_) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn is_idempotent_route_delete(err: &rtnetlink::Error) -> bool {
-    matches!(netlink_errno(err), Some(code) if code == libc::ENOENT || code == libc::ESRCH)
-}
-
-#[cfg(target_os = "linux")]
-fn netlink_errno(err: &rtnetlink::Error) -> Option<i32> {
-    match err {
-        rtnetlink::Error::NetlinkError(msg) => Some(msg.raw_code().unsigned_abs().cast_signed()),
-        _ => None,
     }
 }
 
@@ -4873,33 +4670,6 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn synthetic_ack()
-    -> rtnetlink::packet_core::NetlinkMessage<netlink_packet_route::RouteNetlinkMessage> {
-        use rtnetlink::packet_core::{ErrorMessage, NetlinkHeader, NetlinkMessage, NetlinkPayload};
-        let mut header = NetlinkHeader::default();
-        header.sequence_number = 1;
-        NetlinkMessage::new(header, NetlinkPayload::Error(ErrorMessage::default()))
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn linux_apply_requires_positive_netlink_ack() {
-        let mut responses = std::pin::pin!(futures::stream::iter([synthetic_ack()]));
-        assert!(matches!(
-            confirm_route_reply(responses.as_mut(), "add", false).await,
-            RouteReply::Confirmed
-        ));
-
-        let mut empty = std::pin::pin!(futures::stream::empty::<
-            rtnetlink::packet_core::NetlinkMessage<netlink_packet_route::RouteNetlinkMessage>,
-        >());
-        assert!(matches!(
-            confirm_route_reply(empty.as_mut(), "add", false).await,
-            RouteReply::Unconfirmed(_)
-        ));
-    }
-
-    #[cfg(target_os = "linux")]
     #[tokio::test(start_paused = true)]
     async fn linux_apply_closed_stream_is_unknown_and_retires_socket() {
         let (mut connection, handle, _messages) =
@@ -4909,7 +4679,9 @@ mod tests {
         // The placeholder driver never polls the connection the test owns.
         let driver = tokio::spawn(std::future::pending::<()>());
         let mut fib = LinuxUnicastFib::for_test(
-            Some(LinuxRequestSocket { handle, driver }),
+            Some(crate::netlink_request::RequestSocket::from_parts(
+                handle, driver,
+            )),
             RouteDumpCapability::GlobalOnly,
         );
         let op = FibOp::Add(fib_route(v4(24), ip("192.0.2.1")));
@@ -4935,7 +4707,9 @@ mod tests {
         drop(connection);
         let driver = tokio::spawn(std::future::pending::<()>());
         let mut fib = LinuxUnicastFib::for_test(
-            Some(LinuxRequestSocket { handle, driver }),
+            Some(crate::netlink_request::RequestSocket::from_parts(
+                handle, driver,
+            )),
             RouteDumpCapability::GlobalOnly,
         );
         fib.reset_after_timeout();
@@ -4950,7 +4724,9 @@ mod tests {
         connection.set_forward_done(true);
         let driver = tokio::spawn(std::future::pending::<()>());
         let mut fib = LinuxUnicastFib::for_test(
-            Some(LinuxRequestSocket { handle, driver }),
+            Some(crate::netlink_request::RequestSocket::from_parts(
+                handle, driver,
+            )),
             RouteDumpCapability::GlobalOnly,
         );
         let tables: [FibTableConfig; 0] = [];
@@ -4963,49 +4739,6 @@ mod tests {
             fib.requests.is_none(),
             "an incomplete dump must retire the request socket"
         );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[allow(
-        clippy::field_reassign_with_default,
-        reason = "DoneMessage is non-exhaustive outside netlink-packet-core"
-    )]
-    fn linux_dump_rejects_interrupted_or_failed_terminal() {
-        use netlink_packet_route::RouteNetlinkMessage;
-        use rtnetlink::packet_core::{
-            DoneMessage, NLM_F_DUMP_INTR, NetlinkHeader, NetlinkMessage, NetlinkPayload,
-        };
-
-        let done = |code: i32, flags: u16| {
-            let mut header = NetlinkHeader::default();
-            header.flags = flags;
-            let mut done = DoneMessage::default();
-            done.code = code;
-            NetlinkMessage::new(header, NetlinkPayload::Done(done))
-        };
-        assert!(matches!(dump_terminal(&done(0, 0), "IPv4"), Some(Ok(()))));
-        assert!(matches!(
-            dump_terminal(&done(0, NLM_F_DUMP_INTR), "IPv4"),
-            Some(Err(LinuxRouteDumpError::Incomplete(message))) if message.contains("NLM_F_DUMP_INTR")
-        ));
-        assert!(matches!(
-            dump_terminal(&done(-libc::EIO, 0), "IPv4"),
-            Some(Err(LinuxRouteDumpError::Incomplete(_)))
-        ));
-
-        let route = rtnetlink::RouteMessageBuilder::<std::net::Ipv4Addr>::new()
-            .table_id(1000)
-            .destination_prefix(std::net::Ipv4Addr::new(192, 0, 2, 0), 24)
-            .build();
-        let mut data = done(0, 0);
-        data.payload = NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(route));
-        assert!(dump_terminal(&data, "IPv4").is_none());
-        data.header.flags = NLM_F_DUMP_INTR;
-        assert!(matches!(
-            dump_terminal(&data, "IPv4"),
-            Some(Err(LinuxRouteDumpError::Incomplete(_)))
-        ));
     }
 
     #[cfg(target_os = "linux")]

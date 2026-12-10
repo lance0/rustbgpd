@@ -131,35 +131,12 @@ pub(crate) async fn recv_kernel_route_event(
     }
 }
 
-/// Open the actor's `NETLINK_ROUTE` connection with route-group
-/// multicast membership, returning the request handle plus the parsed
-/// kernel route-event stream.
-///
-/// Membership is added **before** the connection task is spawned (the
-/// evpn-linux `mod.rs` pattern), so no notification can slip past
-/// between socket creation and subscription. A membership failure
-/// warns and degrades: the handle still works and the reconciler
-/// falls back to periodic-only kernel-drift repair.
-#[cfg(target_os = "linux")]
-pub(crate) fn connect_with_route_notifications(
-    subscriber: NetlinkSubscriber,
-    metrics: BgpMetrics,
-) -> Result<(rtnetlink::Handle, mpsc::Receiver<KernelRouteEvent>), String> {
-    let (connection, handle, messages) = open_route_notifications(subscriber, &metrics, false)?;
-    tokio::spawn(connection);
-    let (event_tx, event_rx) = mpsc::channel(KERNEL_ROUTE_EVENT_BUFFER);
-    tokio::spawn(forward_route_notifications(
-        messages, event_tx, subscriber, metrics,
-    ));
-    Ok((handle, event_rx))
-}
-
-/// Subscribe the general-FIB actor to kernel route-table changes on a
-/// connection dedicated to notifications.
+/// Subscribe a reconciler (general FIB or BLACKHOLE) to kernel route-table
+/// changes on a connection dedicated to notifications.
 ///
 /// The socket is bound and its memberships are installed synchronously before
 /// this returns, so no notification can slip past between subscription and the
-/// first FIB pass. The spawned task owns both the connection and the
+/// first reconcile pass. The spawned task owns both the connection and the
 /// forwarder: dropping the actor's receiver ends it even with no traffic, and
 /// a lost subscription merely closes the stream so the actor keeps the
 /// periodic reconcile backstop.
@@ -168,7 +145,7 @@ pub(crate) fn subscribe_kernel_route_events(
     subscriber: NetlinkSubscriber,
     metrics: BgpMetrics,
 ) -> Result<mpsc::Receiver<KernelRouteEvent>, String> {
-    let (connection, handle, messages) = open_route_notifications(subscriber, &metrics, true)?;
+    let (connection, handle, messages) = open_route_notifications(subscriber, &metrics)?;
     let (event_tx, event_rx) = mpsc::channel(KERNEL_ROUTE_EVENT_BUFFER);
     tokio::spawn(async move {
         // Keep the request handle alive with the socket for the lifetime of
@@ -194,7 +171,6 @@ pub(crate) fn subscribe_kernel_route_events(
 fn open_route_notifications(
     subscriber: NetlinkSubscriber,
     metrics: &BgpMetrics,
-    bind_socket: bool,
 ) -> Result<
     (
         RouteNotificationConnection,
@@ -208,16 +184,14 @@ fn open_route_notifications(
     let actor = subscriber.as_str();
     let (mut connection, handle, messages) =
         rtnetlink::new_connection().map_err(|e| format!("open NETLINK_ROUTE: {e}"))?;
-    if bind_socket {
-        // A listener-only socket never sends, so nothing would autobind it.
-        // Bind before adding memberships; the port stays stable for the
-        // connection's lifetime.
-        connection
-            .socket_mut()
-            .socket_mut()
-            .bind(&SocketAddr::new(0, 0))
-            .map_err(|e| format!("bind NETLINK_ROUTE: {e}"))?;
-    }
+    // A listener-only socket never sends, so nothing would autobind it.
+    // Bind before adding memberships; the port stays stable for the
+    // connection's lifetime.
+    connection
+        .socket_mut()
+        .socket_mut()
+        .bind(&SocketAddr::new(0, 0))
+        .map_err(|e| format!("bind NETLINK_ROUTE: {e}"))?;
     for (group, name, label) in [
         (RTNLGRP_IPV4_ROUTE, "RTNLGRP_IPV4_ROUTE", "ipv4_route"),
         (RTNLGRP_IPV6_ROUTE, "RTNLGRP_IPV6_ROUTE", "ipv6_route"),

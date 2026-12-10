@@ -868,6 +868,13 @@ async fn reconcile_once<F>(
         }
     };
 
+    // A request whose reply was lost keeps its receipt but is not confirmed;
+    // this fresh snapshot is the first evidence that can settle it. Settle
+    // before the startup sweep: the sweep prunes a receipted prefix whose
+    // row vanished, and a second release by settlement would then disable
+    // ownership.
+    settle_unconfirmed(state, &presences);
+
     if !state.adoption.swept && state.ownership.available {
         let retained: BTreeSet<Prefix> = state
             .ownership
@@ -909,10 +916,6 @@ async fn reconcile_once<F>(
             }
         }
     }
-
-    // A request whose reply was lost keeps its receipt but is not confirmed;
-    // this fresh snapshot is the first evidence that can settle it.
-    settle_unconfirmed(state, &presences);
 
     let mut kernel_unresponsive =
         withdraw_undesired(fib, metrics, state, &desired, &mut statuses).await;
@@ -1117,7 +1120,9 @@ async fn reconcile_once<F>(
         .await;
     }
 
-    // Drops failed installs and vanished rows from the receipt.
+    // Drop unattempted prefixes from the batch receipt. A process stop
+    // before this flush, or a failed flush, can leave them on disk; restart
+    // cannot distinguish another writer's matching discard at such a prefix.
     state.ownership.flush();
     state.rejected = current_rejected;
     metrics.set_blackhole_discard_active(state.active_count());
@@ -1928,56 +1933,25 @@ trait BlackholeFib {
 struct LinuxBlackholeFib {
     /// Discard writes and dumps, separate from the notification connection so
     /// retiring it cannot drop the kernel drift feed.
-    requests: Option<LinuxRequestSocket>,
-    /// Keeps the listener-only subscription connection alive; it never sends,
-    /// so nothing else would.
-    _notify: Option<rtnetlink::Handle>,
+    requests: Option<crate::netlink_request::RequestSocket>,
     kernel_route_events: Option<mpsc::Receiver<KernelRouteEvent>>,
-}
-
-/// A request handle plus the task driving its connection. Dropping the bundle
-/// aborts the driver, retiring replies that can no longer be matched.
-#[cfg(target_os = "linux")]
-struct LinuxRequestSocket {
-    handle: rtnetlink::Handle,
-    driver: tokio::task::JoinHandle<()>,
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for LinuxRequestSocket {
-    fn drop(&mut self) {
-        self.driver.abort();
-    }
-}
-
-/// Open the discard programming socket with explicit ACK and DONE forwarding;
-/// without them netlink-proto consumes the terminators, leaving a dead
-/// connection indistinguishable from a clean reply.
-#[cfg(target_os = "linux")]
-fn connect_request_socket() -> Result<LinuxRequestSocket, String> {
-    let (mut connection, handle, _messages) =
-        rtnetlink::new_connection().map_err(|error| format!("open NETLINK_ROUTE: {error}"))?;
-    connection.set_forward_ack(true);
-    connection.set_forward_done(true);
-    Ok(LinuxRequestSocket {
-        handle,
-        driver: tokio::spawn(connection),
-    })
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxBlackholeFib {
     fn connect(metrics: BgpMetrics) -> Result<Self, String> {
-        let requests = connect_request_socket()?;
-        // Keeping the subscription on its own connection is what lets a
-        // retired request socket reconnect without losing the drift feed.
-        let (notify, events) = crate::kernel_route_notify::connect_with_route_notifications(
+        let (requests, _capability) = crate::netlink_request::RequestSocket::connect(
+            rustbgpd_telemetry::metrics::NetlinkSubscriber::BlackholeDiscard.as_str(),
+            false,
+        )?;
+        // The subscription keeps its own connection and request handle, so
+        // retiring the programming socket cannot drop the drift feed.
+        let events = crate::kernel_route_notify::subscribe_kernel_route_events(
             rustbgpd_telemetry::metrics::NetlinkSubscriber::BlackholeDiscard,
             metrics,
         )?;
         Ok(Self {
             requests: Some(requests),
-            _notify: Some(notify),
             kernel_route_events: Some(events),
         })
     }
@@ -1986,14 +1960,18 @@ impl LinuxBlackholeFib {
     /// retired.
     fn request_handle(&mut self) -> Result<rtnetlink::Handle, String> {
         if self.requests.is_none() {
-            self.requests = Some(connect_request_socket()?);
+            let (requests, _capability) = crate::netlink_request::RequestSocket::connect(
+                rustbgpd_telemetry::metrics::NetlinkSubscriber::BlackholeDiscard.as_str(),
+                false,
+            )?;
+            self.requests = Some(requests);
             debug!("opened BLACKHOLE netlink request socket");
         }
         let requests = self
             .requests
             .as_ref()
             .expect("request socket was just opened");
-        Ok(requests.handle.clone())
+        Ok(requests.handle().clone())
     }
 
     /// Send one discard add or delete; retire the socket when its reply can no
@@ -2003,15 +1981,39 @@ impl LinuxBlackholeFib {
         prefix: Prefix,
         op: DiscardOp,
     ) -> Result<(), BlackholeFibError> {
+        use netlink_packet_route::RouteNetlinkMessage;
+        use rtnetlink::packet_core::{
+            NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REQUEST, NetlinkMessage,
+        };
+
         let handle = match self.request_handle() {
             Ok(handle) => handle,
             Err(error) => return Err(BlackholeFibError::Known(error)),
         };
-        let reply = request_discard_op(&handle, prefix, op).await;
-        if reply.retires_socket() {
+        let route = build_blackhole_route(prefix);
+        let message = match op {
+            DiscardOp::Install => {
+                let mut message = NetlinkMessage::from(RouteNetlinkMessage::NewRoute(route));
+                message.header.flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
+                message
+            }
+            DiscardOp::Remove => {
+                let mut message = NetlinkMessage::from(RouteNetlinkMessage::DelRoute(route));
+                message.header.flags = NLM_F_REQUEST | NLM_F_ACK;
+                message
+            }
+        };
+        let outcome = crate::netlink_request::request_route_ack(
+            &handle,
+            message,
+            op.action(),
+            matches!(op, DiscardOp::Remove),
+        )
+        .await;
+        if outcome.retires_socket() {
             self.requests = None;
         }
-        reply.into_result(op)
+        discard_outcome(outcome, op)
     }
 }
 
@@ -2077,120 +2079,25 @@ impl DiscardOp {
     }
 }
 
-/// One discard request with the flags rtnetlink's add/del builders use.
+/// The one conversion from a shared request outcome to the worker's result.
 #[cfg(target_os = "linux")]
-async fn request_discard_op(
-    handle: &rtnetlink::Handle,
-    prefix: Prefix,
+fn discard_outcome(
+    outcome: crate::netlink_request::RequestOutcome,
     op: DiscardOp,
-) -> DiscardReply {
-    use netlink_packet_route::RouteNetlinkMessage;
-    use rtnetlink::packet_core::{
-        NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REQUEST, NetlinkMessage,
-    };
+) -> Result<(), BlackholeFibError> {
+    use crate::netlink_request::RequestOutcome;
 
-    let route = build_blackhole_route(prefix);
-    let message = match op {
-        DiscardOp::Install => {
-            let mut message = NetlinkMessage::from(RouteNetlinkMessage::NewRoute(route));
-            message.header.flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
-            message
+    match outcome {
+        RequestOutcome::Confirmed => Ok(()),
+        RequestOutcome::Rejected(error) => Err(BlackholeFibError::Known(format!(
+            "kernel route {}: {error}",
+            op.action()
+        ))),
+        RequestOutcome::Build(error) | RequestOutcome::NotSent(error) => {
+            Err(BlackholeFibError::Known(error))
         }
-        DiscardOp::Remove => {
-            let mut message = NetlinkMessage::from(RouteNetlinkMessage::DelRoute(route));
-            message.header.flags = NLM_F_REQUEST | NLM_F_ACK;
-            message
-        }
-    };
-    let mut handle = handle.clone();
-    let responses = match handle.request(message) {
-        Ok(responses) => responses,
-        Err(error) => {
-            // Nothing was submitted, so the kernel state is unchanged: this
-            // is a known outcome, never an unconfirmed one. The caller still
-            // retires the connection that refused the request.
-            return DiscardReply::NotSent(format!(
-                "kernel route {} request could not be sent: {error}",
-                op.action()
-            ));
-        }
-    };
-    let mut responses = std::pin::pin!(responses);
-    confirm_discard_reply(responses.as_mut(), op.action()).await
-}
-
-/// Outcome of one kernel programming request. Only an explicit netlink ACK is
-/// a success.
-#[cfg(target_os = "linux")]
-enum DiscardReply {
-    Confirmed,
-    Rejected(rtnetlink::Error),
-    /// The request was never submitted; the kernel state is unchanged.
-    NotSent(String),
-    /// The reply stream ended without a positive acknowledgement.
-    Unconfirmed(String),
-}
-
-#[cfg(target_os = "linux")]
-impl DiscardReply {
-    /// Whether the reply stream is in an unknown position, so the socket must
-    /// be retired before its next use.
-    fn retires_socket(&self) -> bool {
-        matches!(self, Self::NotSent(_) | Self::Unconfirmed(_))
+        RequestOutcome::Unconfirmed(reason) => Err(BlackholeFibError::Unconfirmed(reason)),
     }
-
-    fn into_result(self, op: DiscardOp) -> Result<(), BlackholeFibError> {
-        match self {
-            Self::Confirmed => Ok(()),
-            // An absent row on delete is the idempotent success it has always
-            // been; the same errno on install stays a real failure.
-            Self::Rejected(error)
-                if matches!(op, DiscardOp::Remove)
-                    && matches!(netlink_errno(&error), Some(code) if is_idempotent_route_delete_errno(code)) =>
-            {
-                Ok(())
-            }
-            Self::Rejected(error) => Err(BlackholeFibError::Known(format!(
-                "kernel route {}: {error}",
-                op.action()
-            ))),
-            Self::NotSent(error) => Err(BlackholeFibError::Known(error)),
-            Self::Unconfirmed(reason) => Err(BlackholeFibError::Unconfirmed(reason)),
-        }
-    }
-}
-
-/// Require an explicit positive ACK; an ended stream may have applied the
-/// request, so it is never success.
-#[cfg(target_os = "linux")]
-async fn confirm_discard_reply<S>(
-    mut responses: std::pin::Pin<&mut S>,
-    action: &str,
-) -> DiscardReply
-where
-    S: futures::Stream<
-            Item = rtnetlink::packet_core::NetlinkMessage<
-                netlink_packet_route::RouteNetlinkMessage,
-            >,
-        > + ?Sized,
-{
-    use futures::StreamExt;
-    use rtnetlink::packet_core::NetlinkPayload;
-
-    while let Some(response) = responses.next().await {
-        let NetlinkPayload::Error(error) = response.payload else {
-            continue;
-        };
-        // A positive ACK is `NLMSG_ERROR` with no code; a kernel NACK carries
-        // the errno.
-        if error.code.is_none() {
-            return DiscardReply::Confirmed;
-        }
-        return DiscardReply::Rejected(rtnetlink::Error::NetlinkError(error));
-    }
-    DiscardReply::Unconfirmed(format!(
-        "kernel {action} reply ended without a positive acknowledgement"
-    ))
 }
 
 /// One v4 + one v6 main-table dump per pass, parsed into entries.
@@ -2227,83 +2134,35 @@ async fn dump_table_routes(
 ) -> Result<(), BlackholeFibError> {
     use futures::StreamExt;
     use netlink_packet_route::RouteNetlinkMessage;
-    use rtnetlink::packet_core::{NLM_F_DUMP, NLM_F_REQUEST, NetlinkMessage};
+    use rtnetlink::packet_core::NetlinkPayload;
 
-    let mut message = NetlinkMessage::from(RouteNetlinkMessage::GetRoute(query));
-    message.header.flags = NLM_F_REQUEST | NLM_F_DUMP;
-    let mut handle = handle.clone();
-    let responses = handle.request(message).map_err(|error| {
-        BlackholeFibError::Known(format!(
-            "kernel {label} route dump request could not be sent: {error}"
-        ))
-    })?;
+    let responses = crate::netlink_request::request_dump(handle, label, query)?;
     let mut responses = std::pin::pin!(responses);
     while let Some(response) = responses.next().await {
-        match classify_dump_response(response, label)? {
-            DumpStep::Route(route) => {
-                if let Some(entry) = kernel_route_entry(&route) {
-                    entries.push(entry);
-                }
-            }
-            DumpStep::Continue => {}
-            DumpStep::Done => return Ok(()),
+        if let Some(terminal) = crate::netlink_request::dump_terminal(&response, label) {
+            terminal?;
+            return Ok(());
+        }
+        if let NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(route)) = response.payload
+            && let Some(entry) = kernel_route_entry(&route)
+        {
+            entries.push(entry);
         }
     }
-    Err(BlackholeFibError::Unconfirmed(format!(
-        "kernel {label} route dump ended without NLMSG_DONE"
-    )))
+    Err(crate::netlink_request::dump_ended(label).into())
 }
 
-/// One parsed dump reply.
+/// A partial or unexpected reply stream may have applied discard writes, so it
+/// is unconfirmed; a refusal or an unsent request is a known failure.
 #[cfg(target_os = "linux")]
-enum DumpStep {
-    Route(netlink_packet_route::route::RouteMessage),
-    Continue,
-    Done,
-}
+impl From<crate::netlink_request::DumpError> for BlackholeFibError {
+    fn from(error: crate::netlink_request::DumpError) -> Self {
+        use crate::netlink_request::DumpError;
 
-/// Only a clean `NLMSG_DONE` completes a snapshot; an interrupted, overran,
-/// failed, or ended stream leaves it partial.
-#[cfg(target_os = "linux")]
-fn classify_dump_response(
-    message: rtnetlink::packet_core::NetlinkMessage<netlink_packet_route::RouteNetlinkMessage>,
-    label: &str,
-) -> Result<DumpStep, BlackholeFibError> {
-    use netlink_packet_route::RouteNetlinkMessage;
-    use rtnetlink::packet_core::{NLM_F_DUMP_INTR, NetlinkPayload};
-
-    if message.header.flags & NLM_F_DUMP_INTR != 0 {
-        return Err(BlackholeFibError::Unconfirmed(format!(
-            "kernel {label} route dump was interrupted (NLM_F_DUMP_INTR)"
-        )));
-    }
-    match message.payload {
-        NetlinkPayload::Done(done) if done.code == 0 => Ok(DumpStep::Done),
-        NetlinkPayload::Done(done) => Err(BlackholeFibError::Unconfirmed(format!(
-            "kernel {label} route dump ended with status {}",
-            done.code
-        ))),
-        NetlinkPayload::Error(error) if error.code.is_none() => {
-            Err(BlackholeFibError::Unconfirmed(format!(
-                "kernel {label} route dump: acknowledged without a dump"
-            )))
+        match error {
+            DumpError::Incomplete(message) => Self::Unconfirmed(message),
+            DumpError::NotSent(message) | DumpError::Kernel(message) => Self::Known(message),
         }
-        NetlinkPayload::Error(error) => Err(BlackholeFibError::Known(format!(
-            "kernel {label} route dump: {error}"
-        ))),
-        NetlinkPayload::Overrun(_) => Err(BlackholeFibError::Unconfirmed(format!(
-            "kernel {label} route dump overran; one or more route messages were lost"
-        ))),
-        NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(route)) => {
-            Ok(DumpStep::Route(route))
-        }
-        NetlinkPayload::InnerMessage(_) => Err(BlackholeFibError::Known(format!(
-            "kernel {label} route dump returned an unexpected route message"
-        ))),
-        NetlinkPayload::Noop => Ok(DumpStep::Continue),
-        _ => Err(BlackholeFibError::Known(format!(
-            "kernel {label} route dump returned an unexpected netlink response"
-        ))),
     }
 }
 
@@ -2404,19 +2263,6 @@ fn route_has_ownership_marker(msg: &netlink_packet_route::route::RouteMessage) -
     use netlink_packet_route::route::{RouteProtocol, RouteType};
 
     msg.header.protocol == RouteProtocol::Bgp && msg.header.kind == RouteType::BlackHole
-}
-
-#[cfg(target_os = "linux")]
-fn is_idempotent_route_delete_errno(code: i32) -> bool {
-    code == libc::ENOENT || code == libc::ESRCH
-}
-
-#[cfg(target_os = "linux")]
-fn netlink_errno(err: &rtnetlink::Error) -> Option<i32> {
-    match err {
-        rtnetlink::Error::NetlinkError(msg) => Some(msg.raw_code().unsigned_abs().cast_signed()),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -3659,14 +3505,6 @@ pub(super) mod tests {
         assert!(!entry.marker);
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn route_delete_idempotent_errno_set_includes_absent_route_codes() {
-        assert!(is_idempotent_route_delete_errno(libc::ENOENT));
-        assert!(is_idempotent_route_delete_errno(libc::ESRCH));
-        assert!(!is_idempotent_route_delete_errno(libc::EPERM));
-    }
-
     /// Poll `future` once so its request is queued, then leave it pending.
     #[cfg(target_os = "linux")]
     async fn poll_once<F>(mut future: std::pin::Pin<&mut F>)
@@ -3701,8 +3539,9 @@ pub(super) mod tests {
         connection.set_forward_done(true);
         let driver = tokio::spawn(std::future::pending::<()>());
         let fib = LinuxBlackholeFib {
-            requests: Some(LinuxRequestSocket { handle, driver }),
-            _notify: None,
+            requests: Some(crate::netlink_request::RequestSocket::from_parts(
+                handle, driver,
+            )),
             kernel_route_events: None,
         };
         (connection, fib)
@@ -3751,8 +3590,9 @@ pub(super) mod tests {
             rtnetlink::new_connection().expect("open NETLINK_ROUTE");
         let driver = tokio::spawn(std::future::pending::<()>());
         let mut fib = LinuxBlackholeFib {
-            requests: Some(LinuxRequestSocket { handle, driver }),
-            _notify: None,
+            requests: Some(crate::netlink_request::RequestSocket::from_parts(
+                handle, driver,
+            )),
             kernel_route_events: None,
         };
         drop(connection);
@@ -3775,8 +3615,9 @@ pub(super) mod tests {
         let (_event_tx, events) = mpsc::channel(4);
         let driver = tokio::spawn(std::future::pending::<()>());
         let mut fib = LinuxBlackholeFib {
-            requests: Some(LinuxRequestSocket { handle, driver }),
-            _notify: None,
+            requests: Some(crate::netlink_request::RequestSocket::from_parts(
+                handle, driver,
+            )),
             kernel_route_events: Some(events),
         };
         fib.reset_after_timeout();
@@ -3789,57 +3630,6 @@ pub(super) mod tests {
             .await
             .expect("read-only dump reopens the request socket");
         assert!(fib.requests.is_some(), "the retired socket was reopened");
-    }
-
-    /// Only an explicit positive ACK is success; a kernel NACK is a known
-    /// failure, except an absent row on delete, which stays idempotent.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    #[allow(
-        clippy::field_reassign_with_default,
-        reason = "NetlinkHeader and ErrorMessage are non-exhaustive outside netlink-packet-core"
-    )]
-    async fn discard_reply_requires_ack_and_preserves_known_errors() {
-        use netlink_packet_route::RouteNetlinkMessage;
-        use rtnetlink::packet_core::{ErrorMessage, NetlinkHeader, NetlinkMessage, NetlinkPayload};
-        use std::num::NonZeroI32;
-
-        let mut header = NetlinkHeader::default();
-        header.sequence_number = 1;
-        let ack = NetlinkMessage::new(header, NetlinkPayload::Error(ErrorMessage::default()));
-        let mut responses = std::pin::pin!(futures::stream::iter([ack]));
-        assert!(matches!(
-            confirm_discard_reply(responses.as_mut(), "add").await,
-            DiscardReply::Confirmed
-        ));
-        let mut empty =
-            std::pin::pin!(futures::stream::empty::<NetlinkMessage<RouteNetlinkMessage>>());
-        assert!(matches!(
-            confirm_discard_reply(empty.as_mut(), "add").await,
-            DiscardReply::Unconfirmed(_)
-        ));
-
-        let nack = |code: i32| {
-            let mut message = ErrorMessage::default();
-            message.code = NonZeroI32::new(code);
-            DiscardReply::Rejected(rtnetlink::Error::NetlinkError(message))
-        };
-        assert!(matches!(
-            nack(-libc::EEXIST).into_result(DiscardOp::Install),
-            Err(BlackholeFibError::Known(_))
-        ));
-        assert!(matches!(
-            nack(-libc::ENOENT).into_result(DiscardOp::Install),
-            Err(BlackholeFibError::Known(_))
-        ));
-        assert!(matches!(
-            nack(-libc::ENOENT).into_result(DiscardOp::Remove),
-            Ok(())
-        ));
-        assert!(matches!(
-            nack(-libc::ESRCH).into_result(DiscardOp::Remove),
-            Ok(())
-        ));
     }
 
     #[tokio::test]
@@ -4514,7 +4304,8 @@ pub(super) mod tests {
         let second = v4_host(77);
         let mut fib = FakeFib::default();
         fib.hang_after_apply.insert(first);
-        let mut state = actor([]);
+        let (_dir, pinned, ownership) = durable_ownership(owned_state::FaultPoint::None);
+        let mut state = ReconcilerState::new(enabled(), deferred_adoption().reap_after, ownership);
         let routes = blackholed(&[first, second]);
 
         let statuses = bounded_pass(&mut state, &mut fib, routes)
@@ -4538,6 +4329,20 @@ pub(super) mod tests {
             reason_of(&statuses, second),
             (BlackholeState::Failed, "kernel_unresponsive")
         );
+
+        // A second writer installs the same marker we would have sent.
+        // Restart with no BGP intent and an expired reap deferral.
+        drop(state);
+        fib.installed.insert(second);
+        let mut restarted = ReconcilerState::new(
+            enabled(),
+            reapable_adoption().reap_after,
+            OwnershipState::load(Some(pinned)),
+        );
+        assert_eq!(restarted.ownership.prefixes, [first].into());
+        pass(&mut restarted, &mut fib, Vec::new()).await;
+        assert_eq!(fib.remove_calls, [first]);
+        assert_eq!(fib.installed, [second].into());
     }
 
     /// An unanswered remove keeps ownership and stops the pass's kernel
@@ -4682,6 +4487,81 @@ pub(super) mod tests {
             (BlackholeState::Installed, "installed")
         );
         assert!(state.owned.contains_key(&new));
+    }
+
+    /// A lost reap ACK while the startup prune is still incomplete. The
+    /// retried prune sees the row already gone and drops the receipt
+    /// before settlement runs; settlement's second release then disables
+    /// ownership. The unknown delete must be settled from the fresh dump
+    /// before the sweep, for both an absent row and a foreign replacement.
+    #[tokio::test(start_paused = true)]
+    async fn lost_reap_ack_during_incomplete_sweep_keeps_ownership_available() {
+        for became_foreign in [false, true] {
+            let live = v4_host(84);
+            let absent = v4_host(85);
+            let new = v4_host(86);
+            let (_dir, ownership) = ownership_with_receipt(&[live, absent]);
+            ownership
+                .store
+                .as_ref()
+                .unwrap()
+                .fail_next_writes
+                .store(1, Ordering::Relaxed);
+            // A real deferral that has already elapsed: the live leftover
+            // is reapable as soon as the first pass sees it.
+            let reap_after = tokio::time::Instant::now() + Duration::from_secs(1);
+            let mut state = ReconcilerState::new(enabled(), reap_after, ownership);
+            let mut fib = FakeFib::default();
+            fib.installed.insert(live);
+            fib.hang_remove.insert(live);
+            tokio::time::advance(Duration::from_secs(2)).await;
+
+            let statuses = bounded_pass(&mut state, &mut fib, Vec::new())
+                .await
+                .expect("an unanswered reap must not stall the pass");
+            assert!(!state.adoption.swept, "the prune write must fail first");
+            assert_eq!(state.adoption.pending, [live].into());
+            assert_eq!(
+                reason_of(&statuses, live),
+                (BlackholeState::Failed, "remove_unknown")
+            );
+            assert!(state.ownership.prefixes.contains(&live));
+
+            // The delete took effect. The fresh dump shows the row absent
+            // or replaced by a foreign row.
+            fib.installed.remove(&live);
+            if became_foreign {
+                fib.foreign.insert(live);
+            }
+            bounded_pass(&mut state, &mut fib, Vec::new())
+                .await
+                .expect("the settling pass must complete");
+            assert!(state.adoption.swept);
+            assert!(
+                state.ownership.available,
+                "foreign={became_foreign}: the retried prune disabled ownership"
+            );
+            assert!(state.adoption.pending.is_empty());
+            assert!(state.ownership.prefixes.is_empty());
+            assert_eq!(
+                fib.remove_calls,
+                vec![live],
+                "the settled delete must not be retried"
+            );
+            if became_foreign {
+                assert!(fib.foreign.contains(&live), "a foreign row was deleted");
+            }
+
+            let statuses = bounded_pass(&mut state, &mut fib, blackholed(&[new]))
+                .await
+                .expect("the install pass must complete");
+            assert_eq!(
+                reason_of(&statuses, new),
+                (BlackholeState::Installed, "installed"),
+                "foreign={became_foreign}: ownership stayed disabled"
+            );
+            assert!(state.owned.contains_key(&new));
+        }
     }
 
     #[tokio::test]
