@@ -112,3 +112,95 @@ async fn a_restore_without_an_established_session_owes_no_replay() {
         "an idle restore arms no retention"
     );
 }
+
+/// Finding 3 (drop before rollback): a provisional permissive chain accepts a
+/// row, then the session disconnects into Graceful Restart before rollback
+/// restores the denying chain while down. The down-state restore must purge
+/// that retention instead of clearing the bound claim and leaving the row
+/// accepted under the provisional chain retained.
+#[tokio::test(start_paused = true)]
+async fn a_drop_before_restore_withdraws_rows_accepted_under_the_provisional_chain() {
+    let mut rib = GatedRib::spawn();
+    let (mut session, _peer) = provisional_row_session(&mut rib).await;
+    let peer = session.rib_peer();
+
+    tcp_fails(&mut session).await;
+    rib.release().await;
+    assert_eq!(rib.ends, vec![("PeerGracefulRestart", 1)]);
+    assert_eq!(rib.retained_stale(peer).await, 1);
+
+    restore_policy(&mut session, Some(deny_chain())).await;
+    rib.release().await;
+
+    assert_eq!(
+        rib.ends,
+        vec![("PeerGracefulRestart", 1), ("PeerDown", 1)],
+        "down-state restore must purge retention created under the provisional chain"
+    );
+    assert_eq!(rib.retained_stale(peer).await, 0);
+    assert_eq!(rib.loc_rib_count().await, 0);
+}
+
+/// Even if an Enhanced Route Refresh completed under the provisional chain
+/// before the peer disconnected, rolling back to the prior chain while down
+/// must still purge the retention created under that provisional chain.
+#[tokio::test(start_paused = true)]
+async fn a_drop_after_provisional_replay_before_restore_still_withdraws_on_restore() {
+    let mut rib = GatedRib::spawn();
+    let (mut session, _peer) = provisional_row_session(&mut rib).await;
+    let peer = session.rib_peer();
+
+    session
+        .gr_retained_connection
+        .begin_import_replay_window(Afi::Ipv4, Safi::Unicast);
+    session
+        .gr_retained_connection
+        .end_import_replay_window(Afi::Ipv4, Safi::Unicast);
+    assert!(!session.gr_retained_connection.import_retention_claim());
+
+    tcp_fails(&mut session).await;
+    rib.release().await;
+    assert_eq!(rib.ends, vec![("PeerGracefulRestart", 1)]);
+    assert_eq!(rib.retained_stale(peer).await, 1);
+
+    restore_policy(&mut session, Some(deny_chain())).await;
+    rib.release().await;
+
+    assert_eq!(
+        rib.ends,
+        vec![("PeerGracefulRestart", 1), ("PeerDown", 1)],
+        "down-state restore must purge retention replayed under the provisional chain"
+    );
+    assert_eq!(rib.retained_stale(peer).await, 0);
+    assert_eq!(rib.loc_rib_count().await, 0);
+}
+
+/// Control: when the session was already disconnected before a forward change
+/// arrived, its retained rows were accepted under the restored chain, so a
+/// down-state restore disarms the bound claim without purging them.
+#[tokio::test(start_paused = true)]
+async fn a_down_change_rolled_back_still_preserves_prior_retention() {
+    let mut rib = GatedRib::spawn();
+    let (mut session, _peer) = session_with_one_retained_route(&mut rib).await;
+    let peer = session.rib_peer();
+
+    tcp_fails(&mut session).await;
+    rib.release().await;
+    assert_eq!(rib.ends, vec![("PeerGracefulRestart", 1)]);
+    assert_eq!(rib.retained_stale(peer).await, 1);
+
+    install_change(&mut session, Some(deny_chain())).await;
+    assert!(session.gr_retained_connection.import_purge());
+
+    restore_policy(&mut session, None).await;
+    rib.release().await;
+
+    assert_eq!(
+        rib.ends,
+        vec![("PeerGracefulRestart", 1)],
+        "rolling back a down-state change must preserve rows accepted under the prior chain"
+    );
+    assert!(!session.gr_retained_connection.import_retention_claim());
+    assert_eq!(rib.retained_stale(peer).await, 1);
+    assert_eq!(rib.loc_rib_count().await, 1);
+}

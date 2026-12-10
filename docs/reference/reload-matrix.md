@@ -351,7 +351,9 @@ committed, or at commit if the connection dropped first. The same rule applies
 when a state query timed out and the refresh was deferred. If a rollback
 changes the import chain on an Established session, it needs a fresh replay:
 the peer may have sent routes while the provisional chain was active.
-Until that replay completes, a disconnect withdraws the peer's routes.
+Until that replay completes, a disconnect withdraws the peer's routes; if the
+session already disconnected while the provisional chain was active, the
+restore purges those retained routes directly.
 
 With Enhanced Route Refresh, each affected family needs a refresh window
 opened under the new chain. The window closes at End-of-RIB-Refresh or when

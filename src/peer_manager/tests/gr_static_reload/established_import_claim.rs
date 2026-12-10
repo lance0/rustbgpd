@@ -294,14 +294,14 @@ async fn assert_drop_withdraws(fixture: &mut RetainedRows, source: TcpStream) {
     );
 }
 
-/// A later member's refusal restores the source's prior chain. That restore
-/// must disarm the claim this connection bound; otherwise a later committed
-/// scope that re-records a claim would purge rows the restored chain accepts.
+/// A later member's refusal restores the source's prior chain. When the source
+/// was already disconnected before the provisional change arrived, its retained
+/// rows were accepted under the prior chain; rollback must disarm the claim
+/// bound while down so a later committed scope cannot purge them.
 #[tokio::test]
 async fn a_restore_disarms_the_change_before_a_later_commit() {
     let (mut fixture, source) = established_rows().await;
 
-    install_permit_while_established(&fixture).await;
     disconnect_into_retention(&mut fixture, source).await;
 
     let _ = install_import_recording_peer_at(&mut fixture.mgr, &key(REFUSING), false, 1, None);
@@ -337,6 +337,58 @@ async fn a_restore_disarms_the_change_before_a_later_commit() {
     fixture.mgr.record_import_retention(true, &key(SOURCE));
     commit_scope(&mut fixture.mgr).await;
     assert_rows_retained(&fixture).await;
+    fixture.rib_task.abort();
+}
+
+/// Drop before rollback through the peer manager: the source ran Established
+/// under the provisional chain and disconnected into GR retention before a
+/// later member's refusal rolled the transaction back. Because the session ran
+/// under the provisional chain before disconnecting, the down-state restore
+/// must purge that retention instead of leaving provisional rows retained.
+#[tokio::test]
+async fn a_drop_after_provisional_install_is_purged_on_rollback() {
+    let (mut fixture, source) = established_rows().await;
+
+    install_permit_while_established(&fixture).await;
+    disconnect_into_retention(&mut fixture, source).await;
+
+    let _ = install_import_recording_peer_at(&mut fixture.mgr, &key(REFUSING), false, 1, None);
+    let failure = fixture
+        .mgr
+        .apply_resolved_policy_snapshot_classified(
+            vec![
+                ResolvedPeerPolicy {
+                    address: SOURCE,
+                    interface: None,
+                    import_policy: Some(permit_chain()),
+                    export_policy: None,
+                },
+                ResolvedPeerPolicy {
+                    address: REFUSING,
+                    interface: None,
+                    import_policy: Some(permit_chain()),
+                    export_policy: None,
+                },
+            ],
+            false,
+        )
+        .await
+        .expect_err("the second member refuses the cohort edit");
+    assert_eq!(
+        failure.kind,
+        PolicySnapshotFailureKind::FullyCompensated,
+        "the source's prior chain was restored: {}",
+        failure.message
+    );
+
+    assert_eq!(
+        await_retention(&fixture.rib_tx, fixture.source_peer, 0)
+            .await
+            .stale_routes,
+        0,
+        "down-state restore purges retention created under the provisional chain"
+    );
+    await_loc_rib_count(&fixture.rib_tx, 0).await;
     fixture.rib_task.abort();
 }
 
