@@ -642,6 +642,41 @@ fn write_folded(report: &pprof::Report, path: &str) -> io::Result<()> {
     fs::write(path, render_folded(samples)?)
 }
 
+/// Sampling unwinds the interrupted thread inside SIGPROF. Keep that code
+/// out of timing legs; folded stacks are for an explicitly requested diagnosis.
+fn profiling_requested(extra: &[String]) -> bool {
+    let enabled = match extra {
+        [] => false,
+        [flag] if flag == "--profile" => true,
+        _ => {
+            eprintln!("expected no argument after the output prefix, or --profile");
+            std::process::exit(2);
+        }
+    };
+    println!("profiling {}", if enabled { "on" } else { "off" });
+    enabled
+}
+
+fn start_sampling(enabled: bool) -> Option<pprof::ProfilerGuard<'static>> {
+    enabled.then(|| {
+        pprof::ProfilerGuardBuilder::default()
+            .frequency(997)
+            .build()
+            .expect("failed to start pprof")
+    })
+}
+
+fn finish_sampling(guard: Option<pprof::ProfilerGuard<'_>>, out: &str) {
+    if let Some(guard) = guard {
+        let report = guard
+            .report()
+            .build()
+            .expect("failed to build pprof report");
+        drop(guard);
+        write_folded(&report, &format!("{out}.folded")).expect("failed to write folded profile");
+    }
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "benchmark mode dispatch keeps each scenario and its measurements together"
@@ -737,7 +772,8 @@ fn main() {
                 let n_clients: u32 = args[2].parse().unwrap();
                 let n_prefixes: u64 = args[3].parse().unwrap();
                 let secs: u64 = args[4].parse().unwrap();
-                let out = args[5].clone();
+                let out = &args[5];
+                let profiling = profiling_requested(&args[6..]);
                 let h = setup(n_clients, INGRESS_FLOOD).await;
                 println!("# flood clients={n_clients} prefixes={n_prefixes} secs={secs}");
                 println!("rss_established_mib {}", rss_mib());
@@ -752,13 +788,10 @@ fn main() {
                 println!("cold_drained_s {:.3}", drained_t.as_secs_f64());
                 println!("rss_converged_mib {}", rss_mib());
 
-                // Sustained fresh-block window under the profiler.
+                // Sustained fresh-block window.
                 let cpu0 = thread_cpu_secs(h.mgr_tid, h.ticks_per_second)
                     .expect("failed to read initial ribmgr CPU time");
-                let guard = pprof::ProfilerGuardBuilder::default()
-                    .frequency(997)
-                    .build()
-                    .unwrap();
+                let guard = start_sampling(profiling);
                 let w0 = Instant::now();
                 let mut blocks: u64 = 0;
                 while w0.elapsed() < Duration::from_secs(secs) {
@@ -772,10 +805,7 @@ fn main() {
                 let window = w0.elapsed().as_secs_f64();
                 let cpu1 = thread_cpu_secs(h.mgr_tid, h.ticks_per_second)
                     .expect("failed to read final ribmgr CPU time");
-                let report = guard.report().build().unwrap();
-                drop(guard);
-                write_folded(&report, &format!("{out}.folded"))
-                    .expect("failed to write folded profile");
+                finish_sampling(guard, out);
                 println!("sustained_blocks {blocks}");
                 println!("sustained_window_s {window:.3}");
                 println!("mgr_cpu_s {:.3}", cpu1 - cpu0);
@@ -787,7 +817,8 @@ fn main() {
                 let n_cand: u32 = args[3].parse().unwrap();
                 let n_prefixes: u64 = args[4].parse().unwrap();
                 let secs: u64 = args[5].parse().unwrap();
-                let out = args[6].clone();
+                let out = &args[6];
+                let profiling = profiling_requested(&args[7..]);
                 let h = setup(n_clients, n_cand).await;
                 println!(
                     "# churn clients={n_clients} candidates={n_cand} prefixes={n_prefixes} secs={secs}"
@@ -830,15 +861,12 @@ fn main() {
                 println!("prime_s {:.3}", t0.elapsed().as_secs_f64());
                 println!("rss_primed_mib {}", rss_mib());
 
-                // Flap waves under the profiler: rotate the winning source
+                // Flap waves: rotate the winning source
                 // with escalating LOCAL_PREF; every wave = n_prefixes flips
                 // fanned to all clients.
                 let cpu0 = thread_cpu_secs(h.mgr_tid, h.ticks_per_second)
                     .expect("failed to read initial ribmgr CPU time");
-                let guard = pprof::ProfilerGuardBuilder::default()
-                    .frequency(997)
-                    .build()
-                    .unwrap();
+                let guard = start_sampling(profiling);
                 let w0 = Instant::now();
                 let mut waves: u64 = 0;
                 while w0.elapsed() < Duration::from_secs(secs) {
@@ -869,10 +897,7 @@ fn main() {
                 let window = w0.elapsed().as_secs_f64();
                 let cpu1 = thread_cpu_secs(h.mgr_tid, h.ticks_per_second)
                     .expect("failed to read final ribmgr CPU time");
-                let report = guard.report().build().unwrap();
-                drop(guard);
-                write_folded(&report, &format!("{out}.folded"))
-                    .expect("failed to write folded profile");
+                finish_sampling(guard, out);
                 println!("waves {waves}");
                 println!("waves_per_s {:.2}", waves as f64 / window);
                 println!("window_s {window:.3}");

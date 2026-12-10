@@ -5,6 +5,10 @@
 every row advisory, `--max-regression PCT` replaces the pinned gates with one
 uniform regression ceiling on every rung, and `--summary PATH` adds a per-rung
 table.
+
+`parse` requires the harness log to print exactly one `profiling on` or
+`profiling off` line. A profiled leg needs `--folded` and `--classified`; an
+unprofiled leg records blank profile evidence and retains no profile files.
 """
 
 from __future__ import annotations
@@ -51,10 +55,20 @@ RESULT_FIELDS = (
     "cg_teardown_anon_mib",
     "cg_teardown_file_mib",
     "cg_teardown_file_mapped_mib",
+    "profiling",
 )
-# Receipts written before either cgroup schema extension stay readable.
-LEGACY_RESULT_FIELDS = RESULT_FIELDS[:-8]
-PEAK_RESULT_FIELDS = RESULT_FIELDS[:-6]
+# Receipts written before the cgroup extensions or the explicit profiling
+# column stay readable. Those older schemas only existed with profiling on.
+LEGACY_RESULT_FIELDS = RESULT_FIELDS[:-9]
+CGROUP_RESULT_FIELDS = RESULT_FIELDS[-9:-1]
+PEAK_RESULT_FIELDS = RESULT_FIELDS[:-7]
+CURRENT_RESULT_FIELDS = RESULT_FIELDS[:-1]
+RESULT_HEADERS = (
+    RESULT_FIELDS,
+    CURRENT_RESULT_FIELDS,
+    PEAK_RESULT_FIELDS,
+    LEGACY_RESULT_FIELDS,
+)
 STAT_KEYS = tuple(
     f"cg_{phase}_{kind}_bytes"
     for phase in ("settled", "teardown")
@@ -131,6 +145,9 @@ HEADER_RE = {
     ),
 }
 
+PROFILING_LINES = {"profiling on": "on", "profiling off": "off"}
+PROFILING_EVIDENCE = ("folded_sha256", "classified_sha256", "total_samples")
+
 HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 
@@ -175,16 +192,23 @@ def nonnegative_integer(text: str, field: str) -> int:
     return int(text)
 
 
-def parse_log(path: Path, mode: str) -> tuple[tuple[int, ...], dict[str, str]]:
+def parse_log(path: Path, mode: str) -> tuple[str, tuple[int, ...], dict[str, str]]:
     lines = path.read_text(encoding="utf-8").splitlines()
     if not lines:
         raise ValueError(f"{path}: empty log")
     header_matches: list[re.Match[str]] = []
     values: dict[str, str] = {}
+    profiling: str | None = None
     for line_number, line in enumerate(lines, 1):
         match = HEADER_RE[mode].fullmatch(line)
         if match:
             header_matches.append(match)
+            continue
+        printed_mode = PROFILING_LINES.get(line)
+        if printed_mode is not None:
+            if profiling is not None:
+                raise ValueError(f"{path}:{line_number}: duplicate profiling line")
+            profiling = printed_mode
             continue
         if not line or line != line.strip():
             raise ValueError(f"{path}:{line_number}: blank or non-canonical row")
@@ -202,7 +226,9 @@ def parse_log(path: Path, mode: str) -> tuple[tuple[int, ...], dict[str, str]]:
     missing = MODE_KEYS[mode] - values.keys()
     if missing:
         raise ValueError(f"{path}: missing keys: {', '.join(sorted(missing))}")
-    return tuple(int(value) for value in header_matches[0].groups()), values
+    if profiling is None:
+        raise ValueError(f"{path}: missing 'profiling on' or 'profiling off' line")
+    return profiling, tuple(int(value) for value in header_matches[0].groups()), values
 
 
 def validate_classified(path: Path) -> int:
@@ -233,7 +259,7 @@ def validate_classified(path: Path) -> int:
 def parse_cgroup(path: Path | None) -> dict[str, str]:
     """Read the leg's cgroup memory readout; no file means no scope (blank columns)."""
     if path is None:
-        return {field: "" for field in RESULT_FIELDS[len(LEGACY_RESULT_FIELDS):]}
+        return {field: "" for field in CGROUP_RESULT_FIELDS}
     values: dict[str, str] = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         key, _, value = line.partition(" ")
@@ -256,7 +282,7 @@ def parse_cgroup(path: Path | None) -> dict[str, str]:
 
 
 def parse_command(args: argparse.Namespace) -> None:
-    header, values = parse_log(args.log, args.mode)
+    profiling, header, values = parse_log(args.log, args.mode)
     cgroup = parse_cgroup(args.cgroup)
     if args.mode == "flood":
         clients, prefixes, seconds = header
@@ -298,11 +324,22 @@ def parse_command(args: argparse.Namespace) -> None:
         raise ValueError("manager CPU/busy fraction exceeds a single-threaded bound")
     if not math.isclose(busy, cpu / window, abs_tol=0.0025, rel_tol=0.01):
         raise ValueError("mgr_busy_frac does not match mgr_cpu_s/window")
-    if not args.folded.is_file() or args.folded.stat().st_size == 0:
-        raise ValueError(f"{args.folded}: folded profile is missing or empty")
-    if not args.classified.is_file() or args.classified.stat().st_size == 0:
-        raise ValueError(f"{args.classified}: classified profile is missing or empty")
-    total_samples = validate_classified(args.classified)
+    if profiling == "on":
+        if args.folded is None or args.classified is None:
+            raise ValueError("profiling on requires --folded and --classified")
+        if not args.folded.is_file() or args.folded.stat().st_size == 0:
+            raise ValueError(f"{args.folded}: folded profile is missing or empty")
+        if not args.classified.is_file() or args.classified.stat().st_size == 0:
+            raise ValueError(f"{args.classified}: classified profile is missing or empty")
+        total_samples: int | str = validate_classified(args.classified)
+        folded_sha256 = sha256(args.folded)
+        classified_sha256 = sha256(args.classified)
+    else:
+        if args.folded is not None or args.classified is not None:
+            raise ValueError("profiling off does not accept --folded or --classified")
+        total_samples = ""
+        folded_sha256 = ""
+        classified_sha256 = ""
     if args.variant not in ("base", "head"):
         raise ValueError("variant must be base or head")
     if not COMMIT_RE.fullmatch(args.commit):
@@ -342,10 +379,11 @@ def parse_command(args: argparse.Namespace) -> None:
         "work_units": units,
         "mgr_cpu_s": f"{cpu:.6f}",
         "mgr_busy_frac": f"{busy:.6f}",
-        "folded_sha256": sha256(args.folded),
-        "classified_sha256": sha256(args.classified),
+        "folded_sha256": folded_sha256,
+        "classified_sha256": classified_sha256,
         "total_samples": total_samples,
         **cgroup,
+        "profiling": profiling,
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("w", newline="", encoding="utf-8") as handle:
@@ -357,23 +395,38 @@ def parse_command(args: argparse.Namespace) -> None:
 def read_results(path: Path) -> list[dict[str, str]]:
     with path.open(newline="", encoding="utf-8") as handle:
         reader = csv.DictReader(handle)
-        if tuple(reader.fieldnames or ()) not in (
-            RESULT_FIELDS,
-            PEAK_RESULT_FIELDS,
-            LEGACY_RESULT_FIELDS,
-        ):
+        header = tuple(reader.fieldnames or ())
+        if header not in RESULT_HEADERS:
             raise ValueError(f"{path}: unexpected results header")
-        cgroup_fields = tuple(reader.fieldnames or ())[len(LEGACY_RESULT_FIELDS):]
         rows = list(reader)
+    cgroup_fields = tuple(field for field in CGROUP_RESULT_FIELDS if field in header)
+    explicit_mode = "profiling" in header
+    modes: set[str] = set()
     for row in rows:
-        if None in row:
-            raise ValueError(f"{path}: row has more fields than the header names")
+        if None in row or any(value is None for value in row.values()):
+            raise ValueError(f"{path}: row width differs from the header")
         cgroup = [row.get(field, "") for field in cgroup_fields]
         if all(cgroup):
             for field, value in zip(cgroup_fields, cgroup):
                 finite_number(value, field)
         elif any(cgroup):
             raise ValueError(f"{path}: cgroup columns must be all populated or all blank")
+        evidence = tuple(row.get(field, "") for field in PROFILING_EVIDENCE)
+        if explicit_mode:
+            mode = row["profiling"]
+            if mode not in ("on", "off"):
+                raise ValueError(f"{path}: profiling must be 'on' or 'off'")
+            modes.add(mode)
+            if mode == "off":
+                if any(evidence):
+                    raise ValueError(f"{path}: unprofiled row carries profile evidence")
+            elif not all(evidence):
+                raise ValueError(f"{path}: profiled row is missing profile evidence")
+        elif not all(evidence):
+            # Historical schemas always captured a profile.
+            raise ValueError(f"{path}: profiled row is missing profile evidence")
+    if len(modes) > 1:
+        raise ValueError(f"{path}: results mix profiling modes")
     if len(rows) != 16:
         raise ValueError(f"{path}: expected 16 result rows, got {len(rows)}")
     return rows
@@ -383,9 +436,12 @@ def compare_command(args: argparse.Namespace) -> None:
     rows = read_results(args.input)
     pairs: dict[tuple[str, int, int, int, int], dict[str, dict[str, str]]] = {}
     commits: dict[str, str] = {}
+    profiling_modes: set[str] = set()
     expected_raw_names: set[str] = set()
     for row in rows:
         variant = row["variant"]
+        profiling = row.get("profiling") or "on"
+        profiling_modes.add(profiling)
         if variant not in ("base", "head"):
             raise ValueError(f"unexpected variant {variant!r}")
         if not COMMIT_RE.fullmatch(row["commit"]):
@@ -431,11 +487,14 @@ def compare_command(args: argparse.Namespace) -> None:
         if window < seconds or cpu > window * 1.05 or busy > 1.05:
             raise ValueError(f"invalid timing/CPU evidence for {shape}")
         positive_integer(row["work_units"], "work_units")
-        for digest_field in ("folded_sha256", "classified_sha256"):
-            if not HEX_64_RE.fullmatch(row[digest_field]):
-                raise ValueError(f"invalid {digest_field} for {shape}")
-        if positive_integer(row["total_samples"], "total_samples") <= 0:
-            raise AssertionError("unreachable")
+        if profiling == "on":
+            for digest_field in ("folded_sha256", "classified_sha256"):
+                if not HEX_64_RE.fullmatch(row[digest_field]):
+                    raise ValueError(f"invalid {digest_field} for {shape}")
+            if positive_integer(row["total_samples"], "total_samples") <= 0:
+                raise AssertionError("unreachable")
+        elif any(row[field] for field in PROFILING_EVIDENCE):
+            raise ValueError(f"unprofiled row carries profile evidence: {shape}")
         cell = (
             f"{mode}-{clients}-{candidates}-{prefixes}-"
             f"rep{repetition}-{variant}"
@@ -443,19 +502,21 @@ def compare_command(args: argparse.Namespace) -> None:
         cell_paths = {
             "log": args.raw_dir / f"{cell}.log",
             "stderr": args.raw_dir / f"{cell}.stderr",
-            "folded": args.raw_dir / f"{cell}.folded",
-            "classified": args.raw_dir / f"{cell}.cpu.tsv",
         }
+        if profiling == "on":
+            cell_paths["folded"] = args.raw_dir / f"{cell}.folded"
+            cell_paths["classified"] = args.raw_dir / f"{cell}.cpu.tsv"
         expected_raw_names.update(path.name for path in cell_paths.values())
         for kind, path in cell_paths.items():
             if not path.is_file() or path.is_symlink():
                 raise ValueError(f"retained {kind} file is missing or not regular: {path}")
         if cell_paths["stderr"].stat().st_size != 0:
             raise ValueError(f"retained stderr is nonempty: {cell_paths['stderr']}")
-        if sha256(cell_paths["folded"]) != row["folded_sha256"]:
-            raise ValueError(f"retained folded hash differs from results row: {cell}")
-        if sha256(cell_paths["classified"]) != row["classified_sha256"]:
-            raise ValueError(f"retained classified hash differs from results row: {cell}")
+        if profiling == "on":
+            if sha256(cell_paths["folded"]) != row["folded_sha256"]:
+                raise ValueError(f"retained folded hash differs from results row: {cell}")
+            if sha256(cell_paths["classified"]) != row["classified_sha256"]:
+                raise ValueError(f"retained classified hash differs from results row: {cell}")
         key = (mode, clients, candidates, prefixes, repetition)
         variants = pairs.setdefault(key, {})
         if variant in variants:
@@ -469,6 +530,8 @@ def compare_command(args: argparse.Namespace) -> None:
     }
     if set(pairs) != expected_keys or any(set(variants) != {"base", "head"} for variants in pairs.values()):
         raise ValueError("matrix is incomplete or contains an unexpected pair")
+    if len(profiling_modes) != 1:
+        raise ValueError("matrix mixes profiling modes")
     if commits.get("base") == commits.get("head"):
         raise ValueError("base and head commits are identical")
     if not args.raw_dir.is_dir() or args.raw_dir.is_symlink():
@@ -599,8 +662,16 @@ def build_parser() -> argparse.ArgumentParser:
     parse.add_argument("--pair-order", choices=("base-first", "head-first"), required=True)
     parse.add_argument("--run-position", choices=("first", "second"), required=True)
     parse.add_argument("--log", type=Path, required=True)
-    parse.add_argument("--folded", type=Path, required=True)
-    parse.add_argument("--classified", type=Path, required=True)
+    parse.add_argument(
+        "--folded",
+        type=Path,
+        help="folded CPU profile; required when the log reports 'profiling on'",
+    )
+    parse.add_argument(
+        "--classified",
+        type=Path,
+        help="classified CPU table; required when the log reports 'profiling on'",
+    )
     parse.add_argument("--output", type=Path, required=True)
     parse.add_argument(
         "--cgroup",

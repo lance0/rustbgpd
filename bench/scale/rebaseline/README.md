@@ -280,6 +280,15 @@ file. A leg without a swap-fenced user scope leaves all cgroup columns blank.
 Older CSV receipts with just the peak/current pair remain readable. The raw
 `--cgroup` readout for a new leg requires all six stat fields.
 
+Every new results row ends with an explicit `profiling` column. An `on` row
+carries both profile digests and a positive sample count and keeps its
+folded/classified files; an `off` row leaves those three columns blank and
+keeps only the cell log and empty stderr. `parse` requires exactly one
+`profiling on` or `profiling off` line in the harness log, accepts
+`--folded`/`--classified` only for `on`, and refuses a matrix that mixes modes.
+Older headers remain readable and imply `on`, because those campaigns always
+captured a profile.
+
 The native matrix uses its last complete RSS sample for the stat split in
 `cgroup-memory` (`cg_last_sample_*`), then reads `cg_teardown_*` before stopping
 the daemon. The rrharness comparison instead samples `cg_settled_*` when its
@@ -287,8 +296,10 @@ settled RSS marker appears.
 
 Use a dedicated directory and stable names:
 
-- eight `*.folded` CPU profiles and eight `*.cpu.tsv` classified tables. The
-  folded inputs may be retained in one deterministic compressed tar archive;
+- eight `*.folded` CPU profiles and eight `*.cpu.tsv` classified tables when
+  profiling is on. The folded inputs may be retained in one deterministic
+  compressed tar archive; an unprofiled matrix keeps only each cell log and
+  empty stderr;
 - `2p-100k.memory.tsv` and `2p-100k.dhat-derivative.tsv`;
 - the sanitized same-run `2p-100k.csv`;
 - `manifest.json`.

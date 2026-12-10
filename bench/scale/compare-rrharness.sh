@@ -21,6 +21,9 @@ Usage: bench/scale/compare-rrharness.sh [options]
                           of PCT percent (a positive number); applies with or
                           without --pin and replaces the pinned gate set
   --core N                CPU pinned with taskset (default: 5)
+  --profile               Also run the rrharness CPU profiler on every leg
+                          (diagnostics only; changes the measured window, so
+                          it is never part of the default timed comparison)
   --output-dir DIR        New, empty receipt directory
   --preflight-wait N      Per-cell idle wait in seconds (default: 120)
   --timeout N             Per-cell outer timeout in seconds (default: 600)
@@ -42,6 +45,17 @@ harness logs settled RSS, and memory.stat anon/file/file_mapped at that point
 and teardown as trailing columns. Without
 a usable user scope the driver warns and leaves those columns blank.
 
+Profiling is off by default: neither arm receives --profile, raw/ retains only
+each cell's log and empty stderr, and results.csv leaves the folded/classified
+hash and sample-count columns blank. With --profile both arms receive the
+trailing flag, each cell must write a nonempty folded profile, and raw/
+retains the folded and classified artifacts plus folded-profiles.tar.gz.
+Every leg, profiled or not, must print exactly one "profiling on|off" line
+matching the request, and both freshly built binaries are probed before the
+matrix so a pre-contract or miscompiled instrument is refused up front; there
+is no silent unprofiled retry. The profiling mode is recorded in manifest.json,
+execution.tsv, results.csv, and COMPLETED.
+
 Without --pin or --max-regression the receipt is advisory: comparison.csv
 (per cell) and summary.csv (per rung) report head-vs-base throughput with no
 pass/fail gate. With --pin the receipt is marked complete only if every
@@ -61,6 +75,7 @@ pin_path=
 max_regression=
 diff_paths=()
 core=5
+profiling=off
 output_dir=
 preflight_wait_seconds=120
 cell_timeout_seconds=600
@@ -77,6 +92,7 @@ while (($#)); do
       shift 2
       ;;
     --core) core=${2:?--core requires a value}; shift 2 ;;
+    --profile) profiling=on; shift ;;
     --output-dir) output_dir=${2:?--output-dir requires a path}; shift 2 ;;
     --preflight-wait)
       preflight_wait_seconds=${2:?--preflight-wait requires a value}
@@ -480,11 +496,58 @@ summary="$output_dir/summary.csv"
 preflight="$output_dir/preflight.tsv"
 execution="$output_dir/execution.tsv"
 printf '%s\n' \
-  'variant,commit,mode,clients,candidates,prefixes,seconds,repetition,pair_order,run_position,rate_name,rate,rss_established_mib,rss_converged_mib,rss_end_mib,setup_s,window_s,work_units,mgr_cpu_s,mgr_busy_frac,folded_sha256,classified_sha256,total_samples,cg_peak_mib,cg_settled_current_mib,cg_settled_anon_mib,cg_settled_file_mib,cg_settled_file_mapped_mib,cg_teardown_anon_mib,cg_teardown_file_mib,cg_teardown_file_mapped_mib' \
+  'variant,commit,mode,clients,candidates,prefixes,seconds,repetition,pair_order,run_position,rate_name,rate,rss_established_mib,rss_converged_mib,rss_end_mib,setup_s,window_s,work_units,mgr_cpu_s,mgr_busy_frac,folded_sha256,classified_sha256,total_samples,cg_peak_mib,cg_settled_current_mib,cg_settled_anon_mib,cg_settled_file_mib,cg_settled_file_mapped_mib,cg_teardown_anon_mib,cg_teardown_file_mib,cg_teardown_file_mapped_mib,profiling' \
   >"$results"
 printf 'cell\tattempt\tutc\tload_1m\tload_max\tgovernor\tcompeting_count\tcompeting_names\tstatus\n' \
   >"$preflight"
-printf 'cell\tvariant\tcommit\trepetition\tpair_order\trun_position\targv\n' >"$execution"
+printf 'cell\tvariant\tcommit\trepetition\tpair_order\trun_position\tprofiling\targv\n' >"$execution"
+
+# A freshly built rrharness must implement the profiling contract before any
+# cell starts: exactly one "profiling on|off" line matching the requested mode,
+# and a folded profile only under --profile. Probing both binaries here turns a
+# mismatched or pre-contract instrument into an immediate refusal instead of a
+# silently different matrix or a mid-run abort.
+verify_profile_contract() {
+  local side=$1 binary=$2
+  local probe="$scratch/profile-probe-$side" log="$scratch/profile-probe-$side.log"
+  local -a probe_args=(flood 1 1 1 "$probe")
+  local rc=0 observed=
+  [[ $profiling == off ]] || probe_args+=(--profile)
+  timeout --signal=TERM --kill-after=10s 120s taskset -c "$core" \
+    "$binary" "${probe_args[@]}" >"$log" 2>&1 || rc=$?
+  if ((rc != 0)); then
+    printf 'rrharness %s binary failed the capability probe (exit %s):\n' "$side" "$rc" >&2
+    tail -n 20 "$log" >&2
+    exit 1
+  fi
+  observed=$(awk '
+    $0 == "profiling on" { count += 1; mode = "on" }
+    $0 == "profiling off" { count += 1; mode = "off" }
+    END {
+      if (count > 1) exit 2
+      if (count == 1) print mode
+    }
+  ' "$log") || observed=duplicate
+  if [[ $observed != "$profiling" ]]; then
+    printf 'rrharness %s binary reported profiling "%s", expected "%s"; refusing an unsupported instrument\n' \
+      "$side" "$observed" "$profiling" >&2
+    exit 1
+  fi
+  if [[ $profiling == on ]]; then
+    [[ -s "$probe.folded" ]] || {
+      printf 'rrharness %s binary did not write a folded profile under --profile\n' "$side" >&2
+      exit 1
+    }
+  else
+    [[ ! -e "$probe.folded" && ! -L "$probe.folded" ]] || {
+      printf 'rrharness %s binary sampled without --profile\n' "$side" >&2
+      exit 1
+    }
+  fi
+  rm -f -- "$probe" "$probe.folded"
+}
+verify_profile_contract base "$base_binary"
+verify_profile_contract head "$head_binary"
 
 competing_process_names() {
   ps -eo comm=,args= --no-headers | awk '
@@ -550,18 +613,24 @@ run_cell() {
   local out_prefix="$raw_dir/$cell"
   local log="$out_prefix.log" stderr="$out_prefix.stderr"
   local folded="$out_prefix.folded" classified="$out_prefix.cpu.tsv"
-  local row="$rows_dir/$cell.csv"
-  local -a rr_args
-  if [[ $mode == flood ]]; then
-    rr_args=(flood "$clients" "$prefixes" "$seconds" "$out_prefix")
-    logical_argv="rrharness flood $clients $prefixes $seconds raw/$cell"
+  local row="$rows_dir/$cell.csv" observed_profile logical_argv_suffix=
+  local -a rr_args profile_flag=() profile_parse_args=()
+  if [[ $profiling == on ]]; then
+    profile_flag=(--profile)
+    logical_argv_suffix=' --profile'
   else
-    rr_args=(churn "$clients" "$candidates" "$prefixes" "$seconds" "$out_prefix")
-    logical_argv="rrharness churn $clients $candidates $prefixes $seconds raw/$cell"
+    logical_argv_suffix=
   fi
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+  if [[ $mode == flood ]]; then
+    rr_args=(flood "$clients" "$prefixes" "$seconds" "$out_prefix" "${profile_flag[@]}")
+    logical_argv="rrharness flood $clients $prefixes $seconds raw/$cell$logical_argv_suffix"
+  else
+    rr_args=(churn "$clients" "$candidates" "$prefixes" "$seconds" "$out_prefix" "${profile_flag[@]}")
+    logical_argv="rrharness churn $clients $candidates $prefixes $seconds raw/$cell$logical_argv_suffix"
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$cell" "$variant" "$commit" "$repetition" "$pair_order" "$run_position" \
-    "$logical_argv" >>"$execution"
+    "$profiling" "$logical_argv" >>"$execution"
   preflight_cell "$cell"
   local -a leg=(timeout --signal=TERM --kill-after=30s "${cell_timeout_seconds}s"
     taskset -c "$core" "$binary" "${rr_args[@]}")
@@ -578,14 +647,47 @@ run_cell() {
     printf 'rrharness emitted stderr for %s\n' "$cell" >&2
     exit 1
   }
-  [[ -s $folded ]] || { printf 'rrharness omitted folded profile for %s\n' "$cell" >&2; exit 1; }
-  python3 "$source_dir/classify_cpu.py" "$folded" --output "$classified"
-  python3 "$source_dir/classify_cpu.py" "$folded" --check "$classified"
+  observed_profile=$(awk '
+    $0 == "profiling on" { count += 1; mode = "on" }
+    $0 == "profiling off" { count += 1; mode = "off" }
+    END {
+      if (count > 1) exit 2
+      if (count == 1) print mode
+    }
+  ' "$log") || {
+    printf 'rrharness printed more than one profiling mode line for %s\n' "$cell" >&2
+    exit 1
+  }
+  if [[ $profiling == on ]]; then
+    [[ $observed_profile == on ]] || {
+      printf 'rrharness did not report "profiling on" for %s; refusing a silently unprofiled cell\n' \
+        "$cell" >&2
+      exit 1
+    }
+    [[ -s $folded ]] || {
+      printf 'rrharness omitted folded profile for profiled cell %s\n' "$cell" >&2
+      exit 1
+    }
+    python3 "$source_dir/classify_cpu.py" "$folded" --output "$classified"
+    python3 "$source_dir/classify_cpu.py" "$folded" --check "$classified"
+    profile_parse_args=(--folded "$folded" --classified "$classified")
+  else
+    [[ $observed_profile == off ]] || {
+      printf 'rrharness did not report "profiling off" for %s; the binary does not implement the unprofiled default\n' \
+        "$cell" >&2
+      exit 1
+    }
+    [[ ! -e $folded && ! -L $folded ]] || {
+      printf 'rrharness wrote profiler output for unprofiled cell %s\n' "$cell" >&2
+      exit 1
+    }
+    profile_parse_args=()
+  fi
   python3 "$source_dir/parse_rrharness.py" parse \
     --mode "$mode" --variant "$variant" --commit "$commit" \
     --repetition "$repetition" --pair-order "$pair_order" \
-    --run-position "$run_position" --log "$log" --folded "$folded" \
-    --classified "$classified" --output "$row" "${cgroup_args[@]}"
+    --run-position "$run_position" --log "$log" \
+    --output "$row" "${profile_parse_args[@]}" "${cgroup_args[@]}"
   [[ $(wc -l <"$row") -eq 2 ]] || {
     printf 'cell parser did not emit exactly one row: %s\n' "$cell" >&2
     exit 1
@@ -628,26 +730,28 @@ python3 "$source_dir/parse_rrharness.py" compare \
   --input "$results" --raw-dir "$raw_dir" --output "$comparison" \
   --summary "$summary" "${gate_args[@]}"
 
-folded_members="$scratch/folded-members.txt"
-(
-  cd "$output_dir"
-  find raw -type f -name '*.folded' | LC_ALL=C sort >"$folded_members"
-  while IFS= read -r member; do
-    [[ $member != /* && $member != *'..'* ]] || {
-      printf 'unsafe folded archive member: %s\n' "$member" >&2
-      exit 1
-    }
-    [[ -f $member && ! -L $member ]] || {
-      printf 'folded archive member is not a regular file: %s\n' "$member" >&2
-      exit 1
-    }
-  done <"$folded_members"
-  tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 \
-      --numeric-owner -T "$folded_members" -cf - \
-    | gzip -n >folded-profiles.tar.gz
-  tar -tzf folded-profiles.tar.gz | LC_ALL=C sort >folded-archive-members.txt
-  diff -u "$folded_members" folded-archive-members.txt
-)
+if [[ $profiling == on ]]; then
+  folded_members="$scratch/folded-members.txt"
+  (
+    cd "$output_dir"
+    find raw -type f -name '*.folded' | LC_ALL=C sort >"$folded_members"
+    while IFS= read -r member; do
+      [[ $member != /* && $member != *'..'* ]] || {
+        printf 'unsafe folded archive member: %s\n' "$member" >&2
+        exit 1
+      }
+      [[ -f $member && ! -L $member ]] || {
+        printf 'folded archive member is not a regular file: %s\n' "$member" >&2
+        exit 1
+      }
+    done <"$folded_members"
+    tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 \
+        --numeric-owner -T "$folded_members" -cf - \
+      | gzip -n >folded-profiles.tar.gz
+    tar -tzf folded-profiles.tar.gz | LC_ALL=C sort >folded-archive-members.txt
+    diff -u "$folded_members" folded-archive-members.txt
+  )
+fi
 
 run_utc_finish=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 cpu_model=$(awk -F: '/^model name/ { sub(/^[[:space:]]+/, "", $2); print $2; exit }' /proc/cpuinfo)
@@ -718,6 +822,7 @@ manifest = {
     "build": "cargo build --profile <source-workspace-profile> --locked --jobs 1 --manifest-path bench/scale/rrharness/Cargo.toml",
     "launch": "$launch_mode",
     "memory_scope": "$memory_scope_mode",
+    "profiling": "$profiling",
     "rustc": "$(rustc --version)",
     "cargo": "$(cargo --version)",
     "kernel": "$(uname -sr)",
@@ -811,7 +916,7 @@ privacy_require_no_match 'retained credentials or process identity' \
 (
   cd "$output_dir"
   printf 'schema=rustbgpd.rrharness-comparison.v1\n' >COMPLETED
-  printf 'matrix_complete=1\ngates=%s\n' "$receipt_gates" >>COMPLETED
+  printf 'matrix_complete=1\ngates=%s\nprofiling=%s\n' "$receipt_gates" "$profiling" >>COMPLETED
   [[ $receipt_gates != pinned ]] || printf 'throughput_gates_passed=1\n' >>COMPLETED
 )
 

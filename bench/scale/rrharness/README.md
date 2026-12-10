@@ -20,10 +20,12 @@ on its thread, every profiler sample on `ribmgr` is manager-task work — no
 bucketing.
 
 Per run it reports RSS at each phase, cold stage/drain times, sustained
-throughput (blocks or waves) over a profiled window, the manager thread's
-CPU-seconds and busy fraction, and writes a deterministically sorted folded
-profile to `<out>.folded` (root-to-leaf stack order:
-`thread<TAB>frame;frame;...<TAB>count`). Classify it with
+throughput (blocks or waves), and the manager thread's CPU-seconds and busy
+fraction. Sampling is **off by default**. For CPU attribution, append `--profile`
+to write sorted folded stacks to `<out>.folded` (root-to-leaf stack order:
+`thread<TAB>frame;frame;...<TAB>count`). This diagnostic uses an in-process
+signal-handler unwinder that can segfault; do not compare a profiled run with
+an unprofiled run. Classify a successful diagnostic with
 `../rebaseline/classify_cpu.py`; the committed map and fixtures are documented
 in [`../rebaseline/README.md`](../rebaseline/README.md).
 
@@ -183,18 +185,16 @@ cargo build --profile scale --locked -p rrharness
 Profiling and join modes (from `src/main.rs`):
 
 ```text
-rrharness flood <n_clients> <n_prefixes> <secs> <out_prefix>
-rrharness churn <n_clients> <n_cand> <n_prefixes> <secs> <out_prefix>
+rrharness flood <n_clients> <n_prefixes> <secs> <out_prefix> [--profile]
+rrharness churn <n_clients> <n_cand> <n_prefixes> <secs> <out_prefix> [--profile]
 rrharness late-join <n_clients> <n_prefixes>
 ```
 
 - `flood`: `n_clients` RR clients, inject `n_prefixes` distinct /24s, then run
-  fresh-block injection for `secs` under the profiler. Folded output at
-  `<out_prefix>.folded`.
+  fresh-block injection for `secs`.
 - `churn`: prime `n_cand` candidate sources each announcing the full
   `n_prefixes` set, then run best-path flap waves (rotating winning source with
-  escalating LOCAL_PREF) for `secs` under the profiler. Folded output at
-  `<out_prefix>.folded`.
+  escalating LOCAL_PREF) for `secs`.
 - `late-join`: start the real manager with no outbound peers, converge exactly
   `n_prefixes` routes in the Loc-RIB, snapshot process `VmRSS`, `VmSize`, and
   `VmHWM`, then register `n_clients` homogeneous route-reflector clients using
@@ -268,8 +268,10 @@ The companion parser and its adversarial tests live in
 [`../rebaseline/test_parse_rrharness.py`](../rebaseline/test_parse_rrharness.py);
 `bench/tests/test-rrharness-driver.sh` covers the driver's refusals.
 
-A tiny smoke shape (`flood 4 100 2 /tmp/smoke`) runs in a couple of seconds and
-emits a folded profile.
+A tiny smoke shape (`flood 4 100 2 /tmp/smoke`) runs without sampling.
+`just bench-compare-rrharness` also defaults to unprofiled legs. Its
+identical-instrument check rejects a comparison across the profiler-default
+change: use a base that already contains the fix for new unprofiled receipts.
 
 A tiny late-join smoke shape exercises the staged/drained parity contract
 without producing a retained measurement:
