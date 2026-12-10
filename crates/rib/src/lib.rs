@@ -72,7 +72,7 @@ pub use best_path::{
     BestPathReason, MultipathEligibility, best_path_cmp, best_path_reason_detail,
     multipath_eligibility, multipath_equal,
 };
-pub use event::{EvpnRouteEvent, RouteEvent, RouteEventType};
+pub use event::{EvpnRouteEvent, EvpnRouteEventHistoryPage, RouteEvent, RouteEventType};
 /// Shared with transport's address-keyed outbound maps.
 pub use fast_hash::AddrHasher;
 pub use loc_rib::LocRib;

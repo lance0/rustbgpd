@@ -746,7 +746,8 @@ async fn down_dynamic_neighbor_retention_row_lasts_until_sweep() {
                     let _ = reply.send(None);
                 }
                 PeerManagerOperatorQuery::HasPeerAddress { .. }
-                | PeerManagerOperatorQuery::SubscribeSessionEvents { .. } => {
+                | PeerManagerOperatorQuery::SubscribeSessionEvents { .. }
+                | PeerManagerOperatorQuery::SubscribePolicyEvents { .. } => {
                     panic!("unexpected operator query")
                 }
             }

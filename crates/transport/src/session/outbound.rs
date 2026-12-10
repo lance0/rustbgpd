@@ -1076,14 +1076,19 @@ impl PeerSession {
             return false;
         }
         let started = tokio::time::Instant::now();
-        if let Some(close_started) = &self.writer_close_started {
-            let _ = close_started.set(started);
-        }
-        let deadline = started + super::writer::CLOSE_FLUSH_BUDGET;
+        let deadline = self
+            .writer_close_started
+            .as_ref()
+            .map_or(started, |close| close.start(started))
+            + super::writer::CLOSE_FLUSH_BUDGET;
         let drain = async {
             while tokio::time::Instant::now() < deadline {
                 if let Some(pending) = self.pending_outbound.as_ref() {
                     pending.ready(self.writer_bulk_tx.as_ref()).await;
+                    // Capacity arriving at the cutoff does not extend the drain.
+                    if tokio::time::Instant::now() >= deadline {
+                        break;
+                    }
                     self.advance_pending_outbound();
                     tokio::task::yield_now().await;
                     continue;
@@ -3229,6 +3234,21 @@ impl PeerSession {
         if !self.writer_frame_room(max_len)? {
             return Ok(0);
         }
+        // A request whose basic receipt is still awaiting its write takes
+        // the receipt-bearing priority path the command request uses, so the
+        // completed write starts the observation window. An already-stamped
+        // family needs no new proof, and debt-free or enhanced requests and
+        // every marker stay bulk.
+        if subtype == RouteRefreshSubtype::Normal
+            && let Some(receipt) = self.route_refresh_receipt(afi, safi)
+            && !receipt.is_stamped()
+        {
+            if let Err(error) = self.enqueue_normal_refresh(afi, safi, Some(receipt)) {
+                warn!(peer = %self.peer_label, %error, "failed to send ROUTE-REFRESH request");
+                return Err(());
+            }
+            return Ok(1);
+        }
         let message =
             Message::RouteRefresh(RouteRefreshMessage::new_with_subtype(afi, safi, subtype));
         if let Err(error) = self.enqueue_bulk(&message) {
@@ -3236,10 +3256,6 @@ impl PeerSession {
             return Err(());
         }
         if subtype == RouteRefreshSubtype::Normal {
-            // A failback request now occupies a writer slot. Replay markers
-            // also use this sender but do not request inbound routes.
-            self.gr_retained_connection
-                .note_import_refresh_admitted(afi, safi);
             info!(peer = %self.peer_label, ?afi, ?safi, "sent ROUTE-REFRESH request (RIB-manager initiated)");
         }
         self.metrics

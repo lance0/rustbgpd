@@ -1204,3 +1204,55 @@ async fn no_bmp_tx_means_no_synthesis() {
     drop(tx);
     handle.await.unwrap();
 }
+
+/// The exact-export family labels in telemetry cover every family the wire
+/// crate configures: a family added to `CONFIGURED_FAMILIES` without a
+/// telemetry label would appear as `"unknown"` in the export-rejection and
+/// suppressed-family series. Lives in the rib tests because telemetry
+/// depends on no other workspace crate.
+#[test]
+fn exact_export_family_labels_cover_every_configured_family() {
+    for &(label, _afi, _safi) in rustbgpd_wire::CONFIGURED_FAMILIES {
+        assert_eq!(
+            rustbgpd_telemetry::metrics::BgpMetrics::exact_export_family_label(label),
+            label,
+            "CONFIGURED_FAMILIES label {label} must map to itself"
+        );
+    }
+}
+
+/// The GR-stale sweep derives its family tuples from the wire crate's one
+/// `CONFIGURED_FAMILIES` list. This pins that derivation against the
+/// hand-written list the sweep used to carry, so removing a family from
+/// `CONFIGURED_FAMILIES` (or the sweep losing one) fails here instead of
+/// silently not sweeping that family's stale routes at GR/LLGR expiry.
+#[test]
+fn gr_sweep_tuples_equal_the_configured_family_list() {
+    const HAND_WRITTEN: [(Afi, Safi); 14] = [
+        (Afi::Ipv4, Safi::Unicast),
+        (Afi::Ipv6, Safi::Unicast),
+        (Afi::Ipv4, Safi::FlowSpec),
+        (Afi::Ipv6, Safi::FlowSpec),
+        (Afi::Ipv4, Safi::FlowSpecVpn),
+        (Afi::Ipv6, Safi::FlowSpecVpn),
+        (Afi::L2Vpn, Safi::Evpn),
+        (Afi::BgpLs, Safi::BgpLs),
+        (Afi::BgpLs, Safi::BgpLsVpn),
+        (Afi::Ipv4, Safi::MplsVpn),
+        (Afi::Ipv6, Safi::MplsVpn),
+        (Afi::Ipv4, Safi::LabeledUnicast),
+        (Afi::Ipv6, Safi::LabeledUnicast),
+        (Afi::Ipv4, Safi::RtConstrain),
+    ];
+    let derived: Vec<(Afi, Safi)> = rustbgpd_wire::CONFIGURED_FAMILIES
+        .iter()
+        .map(|&(_, afi, safi)| (afi, safi))
+        .collect();
+    let key = |family: &(Afi, Safi)| format!("{family:?}");
+    let expected: std::collections::HashSet<String> = HAND_WRITTEN.iter().map(key).collect();
+    let derived: std::collections::HashSet<String> = derived.iter().map(key).collect();
+    assert_eq!(
+        derived, expected,
+        "the GR sweep's derived family list changed against the pinned tuples"
+    );
+}

@@ -484,7 +484,7 @@ impl RibManager {
             }
             Err(error) => {
                 // The registration sends its table in its own turn.
-                let cause = super::update_groups::RecoveryFallbackCause::from(error.cause);
+                let cause = error.cause;
                 self.note_paced_fallback(PacedJob::InitialReplay, cause.into(), peer);
                 #[cfg(feature = "bench-internals")]
                 self.observe_initial_replay(

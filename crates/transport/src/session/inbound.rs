@@ -1338,8 +1338,12 @@ impl PeerSession {
         // Every `PeerUp` and session end this session emits passes here, so
         // the open epoch is tracked where no emitter can miss it. A purge of
         // routes retained from an earlier connection names that session.
-        match &update {
-            RibUpdate::PeerUp { peer, .. } => {
+        let event = match &update {
+            RibUpdate::LateSessionEnd(end) => end.as_ref(),
+            other => other,
+        };
+        match event {
+            RibUpdate::PeerUp { peer, .. } if !matches!(&update, RibUpdate::LateSessionEnd(_)) => {
                 self.established.rollback().replace(None);
                 self.rollback_read = None;
                 self.rib_epoch = Some(*peer);
@@ -1348,12 +1352,12 @@ impl PeerSession {
             | RibUpdate::PeerGracefulRestart {
                 peer, session_id, ..
             } if *session_id == self.session_identity.id => {
+                // The wrapper changes RIB ownership checks, not which local
+                // epoch ends. Its confirmation joins the FIFO behind `update`.
                 if self.rib_epoch == Some(*peer) {
                     self.rollback_read = self.established.rollback().end(*peer, *session_id);
                 }
                 self.rib_epoch = None;
-                // The ended epoch's routes keep their permits on the old
-                // budget; they never pace the next connection.
                 if self.ingest_budget.is_some() {
                     self.ingest_budget = Some(rustbgpd_rib::ingest_budget::IngestBudget::new());
                 }
@@ -2042,7 +2046,9 @@ impl PeerSession {
     /// The RIB, not this TCP session, owns routes retained from the old
     /// connection. Its `PeerUp` keeps listed GR/LLGR families until their
     /// End-of-RIB. A retained connection can reconnect with the R-bit clear.
-    fn rib_may_retain(&self, family: (Afi, Safi)) -> bool {
+    /// Shared with the disconnect decision: a family this session accepted
+    /// nothing in can still hold the previous connection's rows.
+    pub(super) fn rib_may_retain(&self, family: (Afi, Safi)) -> bool {
         !self.received_eor_families.contains(&family)
             && self.negotiated.as_ref().is_some_and(|n| {
                 (self.inherited_stale_replay || n.peer_restart_state)
@@ -2601,6 +2607,28 @@ impl PeerSession {
             })
             .collect();
         let mut parsed = revised.update;
+        // Only wire UPDATEs count, including family-specific withdrawals and
+        // End-of-RIB. Neither policy acceptance nor a local replay is evidence
+        // about whether this peer answered on this connection.
+        if self.observing_basic_refresh
+            && let Some(wire) = update
+        {
+            self.observing_basic_refresh =
+                self.gr_retained_connection
+                    .observe_basic_update(|afi, safi| {
+                        ((afi, safi) == (Afi::Ipv4, Safi::Unicast)
+                            && (!wire.nlri.is_empty()
+                                || !wire.withdrawn_routes.is_empty()
+                                || wire.path_attributes.is_empty()))
+                            || parsed.attributes.iter().any(|attr| match attr {
+                                PathAttribute::MpReachNlri(mp) => (mp.afi, mp.safi) == (afi, safi),
+                                PathAttribute::MpUnreachNlri(mp) => {
+                                    (mp.afi, mp.safi) == (afi, safi)
+                                }
+                                _ => false,
+                            })
+                    });
+        }
         for (route_type, discarded) in evpn_discarded {
             self.record_evpn_discard(route_type, discarded);
         }

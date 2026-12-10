@@ -338,7 +338,7 @@ the relevant owner has the state from which a summary could be produced.
 | advertised/export explain | RIB `ExplainAdvertisedRoute`; no fixed helper deadline | classification depends on carrying all dry-run inputs, including installed export chain and advertised state; excluded from the initial summary scope |
 | EVPN, FlowSpec, BGP-LS, VPN, labeled, RTC, topology and ORR reads | family-specific RIB queries; no fixed helper deadline | actor-owned tables or cached topology state; assess each surface separately |
 | route and EVPN event history | RIB bounded-ring queries; no fixed helper deadline | actor-owned retained event rings |
-| `WatchEvents` | actor subscription messages; bounded admission | receiver acquisition, not a state snapshot; existing broadcast behavior remains |
+| `WatchEvents` | operator `SubscribeSessionEvents` and `SubscribePolicyEvents` (2 s); RIB route/EVPN broadcast subscribe (no fixed helper deadline) | receiver acquisition, not a state snapshot; session and policy admission bypass the ordinary peer-manager lane during policy waits while preserving existing broadcast behavior (constructors without an operator sender retain the ordinary-lane fallback) |
 | periodic BMP statistics | concurrent session, peer-RIB and Loc-RIB queries, each under its existing 100 ms input budget | mixed independent observations; both RIB queries bound send plus reply; nonblocking output and omission on unavailable data |
 | BMP/MRT dumps and warm checkpoint capture | RIB snapshot queries and explicit capture paths | actor-owned tables; warm capture also needs session generations, so the combined surface is mixed |
 

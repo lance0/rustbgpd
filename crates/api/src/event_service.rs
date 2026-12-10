@@ -24,8 +24,10 @@ use filters::{
     parse_list_session_events_filter, parse_watch_events_filter,
 };
 
-use crate::actor_read::{peer_manager_read, rib_manager_read};
-use crate::peer_types::{PeerManagerCommand, SessionEvent};
+use crate::actor_read::{peer_manager_operator_read, peer_manager_read, rib_manager_read};
+use crate::peer_types::{
+    EnqueuedOperatorQuery, PeerManagerCommand, PeerManagerOperatorQuery, SessionEvent,
+};
 use crate::proto;
 use crate::rib_service::{BlackholeDiscardSnapshotFn, FibRouteSnapshotReader};
 use rustbgpd_rib::RibUpdate;
@@ -56,6 +58,7 @@ pub(crate) fn dataplane_event_broadcaster() -> DataplaneEventBroadcaster {
 pub struct EventService {
     rib_tx: tokio::sync::mpsc::Sender<RibUpdate>,
     peer_mgr_tx: tokio::sync::mpsc::Sender<PeerManagerCommand>,
+    operator_tx: Option<tokio::sync::mpsc::Sender<EnqueuedOperatorQuery>>,
     blackhole_discard_snapshot: BlackholeDiscardSnapshotFn,
     fib_route_snapshot: FibRouteSnapshotReader,
     dataplane_events: DataplaneEventBroadcaster,
@@ -147,6 +150,7 @@ impl EventService {
         Self {
             rib_tx,
             peer_mgr_tx,
+            operator_tx: None,
             blackhole_discard_snapshot,
             fib_route_snapshot,
             dataplane_events,
@@ -164,6 +168,17 @@ impl EventService {
         roster: crate::import_roster::ImportRosterReader,
     ) -> Self {
         self.roster = Some(roster);
+        self
+    }
+
+    /// Route `WatchEvents` session and policy admission through the peer
+    /// manager's operator-read lane instead of the ordinary command queue.
+    #[must_use]
+    pub(crate) fn with_operator_queries(
+        mut self,
+        operator_tx: tokio::sync::mpsc::Sender<EnqueuedOperatorQuery>,
+    ) -> Self {
+        self.operator_tx = Some(operator_tx);
         self
     }
 
@@ -250,9 +265,11 @@ impl proto::event_service_server::EventService for EventService {
 
         let session_stream: Pin<Box<dyn Stream<Item = Result<proto::BgpEvent, Status>> + Send>> =
             if filter.wants_session_events() {
-                let broadcast_rx = peer_manager_read(&self.peer_mgr_tx, |reply| {
-                    PeerManagerCommand::SubscribeSessionEvents { reply }
-                })
+                let broadcast_rx = peer_manager_operator_read(
+                    &self.peer_mgr_tx,
+                    self.operator_tx.as_ref(),
+                    |reply| PeerManagerOperatorQuery::SubscribeSessionEvents { reply },
+                )
                 .await?;
                 let session_filter = filter.clone();
                 let session_metrics = self.metrics.clone();
@@ -292,9 +309,11 @@ impl proto::event_service_server::EventService for EventService {
 
         let policy_stream: Pin<Box<dyn Stream<Item = Result<proto::BgpEvent, Status>> + Send>> =
             if filter.wants_policy_events() {
-                let broadcast_rx = peer_manager_read(&self.peer_mgr_tx, |reply| {
-                    PeerManagerCommand::SubscribePolicyEvents { reply }
-                })
+                let broadcast_rx = peer_manager_operator_read(
+                    &self.peer_mgr_tx,
+                    self.operator_tx.as_ref(),
+                    |reply| PeerManagerOperatorQuery::SubscribePolicyEvents { reply },
+                )
                 .await?;
                 let policy_filter = filter.clone();
                 let policy_metrics = self.metrics.clone();
@@ -501,8 +520,17 @@ impl proto::event_service_server::EventService for EventService {
         &self,
         request: Request<proto::ListEvpnEventsRequest>,
     ) -> Result<Response<proto::ListEvpnEventsResponse>, Status> {
+        use prost::Message as _;
+
+        // Keep each page comfortably under tonic's 4 MiB default decode limit
+        // even when routes carry thousands of extended communities / RTs.
+        const EVPN_EVENT_PAGE_MAX_BYTES: usize = 3 * 1024 * 1024;
+        // Reserve tag + varint length framing per repeated BgpEvent field.
+        const REPEATED_FIELD_FRAMING_BYTES: usize = 8;
+
         let filter = parse_list_evpn_events_filter(&request.into_inner())?;
-        let events = rib_manager_read(&self.rib_tx, |reply| {
+        let query_identity = filter.query_identity;
+        let page = rib_manager_read(&self.rib_tx, |reply| {
             RibUpdate::QueryEvpnRouteEventHistory {
                 peer: filter.peer.as_ref().map(|peer| peer.address),
                 peer_interface: filter.peer.and_then(|peer| peer.interface).map(Arc::from),
@@ -510,12 +538,41 @@ impl proto::event_service_server::EventService for EventService {
                 rd: filter.rd,
                 event_types: filter.event_types,
                 limit: filter.limit,
+                before_seq: filter.before_seq,
                 reply,
             }
         })
         .await?;
+
+        let mut kept = Vec::with_capacity(page.events.len());
+        let mut encoded_bytes = 0usize;
+        let mut oldest_included_seq = None;
+        let mut trimmed = false;
+        // Walk newest-to-oldest so trimming preserves the most recent window
+        // and continues seamlessly at the oldest returned event.
+        for (seq, event) in page.events.iter().rev() {
+            let proto_event = evpn_event_to_bgp_event(event);
+            let event_bytes = proto_event.encoded_len() + REPEATED_FIELD_FRAMING_BYTES;
+            if !kept.is_empty()
+                && encoded_bytes.saturating_add(event_bytes) > EVPN_EVENT_PAGE_MAX_BYTES
+            {
+                trimmed = true;
+                break;
+            }
+            encoded_bytes = encoded_bytes.saturating_add(event_bytes);
+            oldest_included_seq = Some(*seq);
+            kept.push(proto_event);
+        }
+        kept.reverse();
+        let next_page_token = match oldest_included_seq {
+            Some(seq) if page.has_more || trimmed => {
+                filters::encode_evpn_events_page_token(seq, &query_identity)
+            }
+            _ => String::new(),
+        };
         Ok(Response::new(proto::ListEvpnEventsResponse {
-            events: events.iter().map(evpn_event_to_bgp_event).collect(),
+            events: kept,
+            next_page_token,
         }))
     }
 
@@ -2025,12 +2082,14 @@ mod tests {
                 route_type_filter: 2,
                 rd_filter: "65000:100".to_string(),
                 limit: 10,
+                page_token: String::new(),
             }))
             .await
             .unwrap()
             .into_inner();
 
         assert_eq!(response.events.len(), 1);
+        assert_eq!(response.next_page_token, "");
         let event = &response.events[0];
         assert_eq!(event.category, proto::EventCategory::Evpn as i32);
         assert_eq!(
@@ -2038,6 +2097,188 @@ mod tests {
             proto::BgpEventType::EvpnRouteBestChanged as i32
         );
         assert_eq!(event.previous_peer_address, peer1.to_string());
+    }
+
+    #[tokio::test]
+    async fn list_evpn_events_bounds_limit_zero_and_pages_to_completion() {
+        let peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let total = rustbgpd_rib::manager::EVPN_ROUTE_EVENT_HISTORY_MAX_PAGE_SIZE + 45;
+        let history: Vec<_> = (0..total)
+            .map(|idx| {
+                let mut event = evpn_event(RouteEventType::Added, Some(peer), None);
+                event.timestamp_unix_ms = i64::try_from(idx + 1).unwrap();
+                event
+            })
+            .collect();
+        let rib_tx = spawn_fake_rib_with_evpn_history(history);
+        let (peer_tx, _, _) = spawn_fake_peer_manager();
+        let service = EventService::new(rib_tx, peer_tx);
+
+        let first = service
+            .list_evpn_events(Request::new(proto::ListEvpnEventsRequest {
+                limit: 0,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            first.events.len(),
+            rustbgpd_rib::manager::EVPN_ROUTE_EVENT_HISTORY_MAX_PAGE_SIZE
+        );
+        assert_ne!(first.next_page_token, "");
+
+        // Malformed, forged/foreign-signed, or filter-mismatched page_token is rejected.
+        let (payload, _sig) = first
+            .next_page_token
+            .rsplit_once('|')
+            .expect("signed token carries a signature separator");
+        for bad_token in [
+            "bad-token".to_string(),
+            payload.to_string(),
+            format!("{payload}|0000000000000000"),
+        ] {
+            let bad = service
+                .list_evpn_events(Request::new(proto::ListEvpnEventsRequest {
+                    page_token: bad_token,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(bad.code(), tonic::Code::InvalidArgument);
+        }
+        let mismatch = service
+            .list_evpn_events(Request::new(proto::ListEvpnEventsRequest {
+                route_type_filter: 2,
+                page_token: first.next_page_token.clone(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(mismatch.code(), tonic::Code::InvalidArgument);
+
+        let second = service
+            .list_evpn_events(Request::new(proto::ListEvpnEventsRequest {
+                limit: 0,
+                page_token: first.next_page_token,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(second.events.len(), 45);
+        assert_eq!(second.next_page_token, "");
+
+        let timestamps: Vec<i64> = second
+            .events
+            .iter()
+            .chain(first.events.iter())
+            .map(|event| event.timestamp_unix_ms)
+            .collect();
+        let expected: Vec<i64> = (1..=i64::try_from(total).unwrap()).collect();
+        assert_eq!(timestamps, expected);
+    }
+
+    #[tokio::test]
+    async fn list_evpn_events_splits_wide_rt_pages_by_encoded_byte_budget() {
+        use prost::Message as _;
+
+        let peer1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let peer2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        // 4,096 extended communities on both route and previous_route (~75-85 KB
+        // per event): 50 events stay well below the 256-event count cap while
+        // exceeding 4 MiB unpaged, forcing a byte-budget split.
+        let wide_ext: Vec<rustbgpd_wire::ExtendedCommunity> = (0..4096_u64)
+            .map(|i| {
+                rustbgpd_wire::ExtendedCommunity::new(
+                    0x0002_0000_0000_0000_u64 | (65_000_u64 << 32) | i,
+                )
+            })
+            .collect();
+        let wide_attrs = rustbgpd_rib::AttrSet::new(vec![
+            rustbgpd_wire::PathAttribute::Origin(rustbgpd_wire::Origin::Igp),
+            rustbgpd_wire::PathAttribute::ExtendedCommunities(wide_ext),
+        ]);
+        let total = 90usize;
+        let history: Vec<_> = (0..total)
+            .map(|idx| {
+                let mut event = evpn_event(RouteEventType::BestChanged, Some(peer2), Some(peer1));
+                event.timestamp_unix_ms = i64::try_from(idx + 1).unwrap();
+                if let Some(best) = event.best.as_mut() {
+                    best.attributes = Arc::clone(&wide_attrs);
+                }
+                if let Some(prev) = event.previous_best.as_mut() {
+                    prev.attributes = Arc::clone(&wide_attrs);
+                }
+                event
+            })
+            .collect();
+
+        let rib_tx = spawn_fake_rib_with_evpn_history(history);
+        let (peer_tx, _, _) = spawn_fake_peer_manager();
+        let service = EventService::new(rib_tx, peer_tx);
+
+        let mut pages = Vec::new();
+        let mut token = String::new();
+        loop {
+            let resp = service
+                .list_evpn_events(Request::new(proto::ListEvpnEventsRequest {
+                    limit: 0,
+                    page_token: token,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(
+                resp.encoded_len() <= 3 * 1024 * 1024 + 4096,
+                "page must stay within the ~3 MiB byte budget (got {} bytes)",
+                resp.encoded_len()
+            );
+            assert_ne!(resp.events.len(), 0);
+            pages.push(resp.events);
+            if resp.next_page_token.is_empty() {
+                break;
+            }
+            token = resp.next_page_token;
+        }
+        assert!(
+            pages.len() >= 2,
+            "50 wide-RT BestChanged events must split across multiple byte-bounded pages"
+        );
+        let timestamps: Vec<i64> = pages
+            .into_iter()
+            .rev()
+            .flatten()
+            .map(|e| e.timestamp_unix_ms)
+            .collect();
+        let expected: Vec<i64> = (1..=i64::try_from(total).unwrap()).collect();
+        assert_eq!(timestamps, expected);
+    }
+
+    #[tokio::test]
+    async fn watch_events_rejects_non_unicast_afi_safi() {
+        let (rib_tx, _) = spawn_fake_rib();
+        let (peer_tx, _, _) = spawn_fake_peer_manager();
+        let service = EventService::new(rib_tx, peer_tx);
+
+        for family in [
+            proto::AddressFamily::L2vpnEvpn,
+            proto::AddressFamily::BgpLs,
+            proto::AddressFamily::Ipv4Flowspec,
+            proto::AddressFamily::Ipv6Flowspec,
+        ] {
+            let Err(err) = service
+                .watch_events(Request::new(proto::WatchEventsRequest {
+                    afi_safi: family as i32,
+                    ..Default::default()
+                }))
+                .await
+            else {
+                panic!("expected WatchEvents to reject non-unicast family {family:?}");
+            };
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
     }
 
     #[tokio::test]
@@ -2618,5 +2859,122 @@ mod tests {
             IpAddr::V6(Ipv6Addr::LOCALHOST),
         );
         assert!(!filter.matches_route_event(&event));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watch_events_session_and_policy_admission_use_operator_lane_with_ordinary_parked() {
+        let (rib_tx, _rib_rx) = tokio::sync::mpsc::channel(1);
+        let (peer_tx, mut peer_rx) = tokio::sync::mpsc::channel(1);
+        let (operator_tx, mut operator_rx) = tokio::sync::mpsc::channel::<EnqueuedOperatorQuery>(2);
+
+        let (session_events_tx, _) = broadcast::channel(4);
+        let (policy_events_tx, _) = broadcast::channel(4);
+        let session_tx = session_events_tx.clone();
+        let policy_tx = policy_events_tx.clone();
+
+        // Park the ordinary command receiver (simulating a long reload > 2 s)
+        // while the operator lane continues to answer admission queries.
+        let actor = tokio::spawn(async move {
+            for _ in 0..2 {
+                let enqueued = operator_rx.recv().await.expect("expected operator query");
+                match enqueued.query {
+                    PeerManagerOperatorQuery::SubscribeSessionEvents { reply } => {
+                        reply.send(session_tx.subscribe()).unwrap();
+                    }
+                    PeerManagerOperatorQuery::SubscribePolicyEvents { reply } => {
+                        reply.send(policy_tx.subscribe()).unwrap();
+                    }
+                    _ => panic!("unexpected operator query"),
+                }
+            }
+        });
+
+        let service = EventService::new(rib_tx, peer_tx).with_operator_queries(operator_tx);
+
+        // Advance paused time past the 2 s peer-manager read deadline before
+        // subscribing, with ordinary peer_rx completely undrained.
+        tokio::time::advance(std::time::Duration::from_secs(3)).await;
+
+        let mut stream = service
+            .watch_events(Request::new(proto::WatchEventsRequest {
+                categories: vec![
+                    proto::EventCategory::Session as i32,
+                    proto::EventCategory::Policy as i32,
+                ],
+                ..Default::default()
+            }))
+            .await
+            .expect("WatchEvents admission must succeed via operator lane while ordinary is parked")
+            .into_inner();
+
+        actor.await.unwrap();
+        assert!(
+            peer_rx.try_recv().is_err(),
+            "ordinary command lane must remain unused when operator lane is configured"
+        );
+
+        session_events_tx
+            .send(Arc::new(SessionEvent::Lifecycle(
+                crate::peer_types::SessionLifecycleEvent {
+                    event_type: crate::peer_types::SessionLifecycleEventType::PeerEnabled,
+                    peer: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                    peer_label: None,
+                    old_state: None,
+                    new_state: None,
+                    session_role: None,
+                    timestamp_unix_ms: 1_000,
+                    reason: "enabled".to_string(),
+                },
+            )))
+            .unwrap();
+        policy_events_tx
+            .send(Arc::new(crate::peer_types::PolicyEvent {
+                operation: "set",
+                target_type: "policy",
+                target: "edge-in".to_string(),
+                peer: None,
+                peer_label: None,
+                affected_peer_count: 1,
+                timestamp_unix_ms: 1_001,
+                reason: "updated".to_string(),
+            }))
+            .unwrap();
+
+        let mut categories = Vec::new();
+        for _ in 0..2 {
+            let ev = stream.next().await.unwrap().unwrap();
+            categories.push(ev.category);
+        }
+        categories.sort_unstable();
+        assert_eq!(
+            categories,
+            vec![
+                proto::EventCategory::Session as i32,
+                proto::EventCategory::Policy as i32,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn watch_events_operator_lane_outage_does_not_fall_back_to_ordinary_lane() {
+        let (rib_tx, _rib_rx) = tokio::sync::mpsc::channel(1);
+        let (peer_tx, mut peer_rx) = tokio::sync::mpsc::channel(1);
+        let (operator_tx, operator_rx) = tokio::sync::mpsc::channel::<EnqueuedOperatorQuery>(1);
+        drop(operator_rx);
+
+        let service = EventService::new(rib_tx, peer_tx).with_operator_queries(operator_tx);
+        for category in [proto::EventCategory::Session, proto::EventCategory::Policy] {
+            let Err(err) = service
+                .watch_events(Request::new(proto::WatchEventsRequest {
+                    categories: vec![category as i32],
+                    ..Default::default()
+                }))
+                .await
+            else {
+                panic!("expected Unavailable when operator lane is closed");
+            };
+            assert_eq!(err.code(), tonic::Code::Unavailable);
+            assert!(peer_rx.try_recv().is_err());
+        }
     }
 }

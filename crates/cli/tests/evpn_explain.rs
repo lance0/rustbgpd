@@ -43,6 +43,123 @@ async fn evpn_history_command_preserves_current_and_previous_interfaces() {
     assert_eq!(event["previous_route"]["peer_address"], "fe80::1%eth0");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evpn_history_all_pages_to_completion_in_chronological_order() {
+    use std::sync::atomic::Ordering;
+
+    let server = test_support::spawn_mock_server(None).await;
+    *server.state.evpn_event_page_size.lock().await = Some(2);
+    {
+        let mut events = server.state.evpn_events.lock().await;
+        for seq in 1..=5_i64 {
+            events.push(proto::BgpEvent {
+                category: proto::EventCategory::Evpn as i32,
+                event_type: proto::BgpEventType::EvpnRouteAdded as i32,
+                timestamp_unix_ms: seq * 1_000,
+                peer_address: "198.51.100.1".into(),
+                payload: Some(proto::bgp_event::Payload::Evpn(proto::EvpnRouteEvent {
+                    peer_address: "198.51.100.1".into(),
+                    route_type: 2,
+                    rd: format!("65000:{seq}"),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+        }
+    }
+
+    let output = run(&server.addr, &["--json", "events", "evpn", "--all"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        server.state.list_evpn_events_calls.load(Ordering::SeqCst),
+        3
+    );
+    let rds: Vec<String> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+            value["rd"].as_str().unwrap().to_string()
+        })
+        .collect();
+    assert_eq!(
+        rds,
+        vec!["65000:1", "65000:2", "65000:3", "65000:4", "65000:5"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evpn_history_all_pages_wide_rt_events_past_4mib_limit() {
+    use prost::Message as _;
+    use std::sync::atomic::Ordering;
+
+    let server = test_support::spawn_mock_server(None).await;
+    // Allow up to 256 events by count so only the 3 MiB encoded byte budget
+    // splits this 50-event wide-RT fixture (> 5 MiB total unpaged).
+    *server.state.evpn_event_page_size.lock().await = Some(256);
+    let wide_rts: Vec<u64> = (0..4096_u64)
+        .map(|i| 0x0002_0000_0000_0000_u64 | (65_000_u64 << 32) | i)
+        .collect();
+    let total = 90usize;
+    let mut all_events = Vec::with_capacity(total);
+    for seq in 1..=total {
+        let route = proto::EvpnRouteEntry {
+            peer_address: "198.51.100.1".into(),
+            route_type: 2,
+            rd: format!("65000:{seq}"),
+            extended_communities: wide_rts.clone(),
+            ..Default::default()
+        };
+        all_events.push(proto::BgpEvent {
+            category: proto::EventCategory::Evpn as i32,
+            event_type: proto::BgpEventType::EvpnRouteBestChanged as i32,
+            timestamp_unix_ms: i64::try_from(seq).unwrap() * 1_000,
+            peer_address: "198.51.100.1".into(),
+            payload: Some(proto::bgp_event::Payload::Evpn(proto::EvpnRouteEvent {
+                peer_address: "198.51.100.1".into(),
+                previous_peer_address: "198.51.100.2".into(),
+                route_type: 2,
+                rd: format!("65000:{seq}"),
+                route: Some(route.clone()),
+                previous_route: Some(route),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+    }
+    let unpaged_bytes = proto::ListEvpnEventsResponse {
+        events: all_events.clone(),
+        next_page_token: String::new(),
+    }
+    .encoded_len();
+    assert!(
+        unpaged_bytes > 5 * 1024 * 1024,
+        "fixture must exceed 4 MiB unpaged (got {unpaged_bytes} bytes)"
+    );
+    *server.state.evpn_events.lock().await = all_events;
+
+    let output = run(&server.addr, &["--json", "events", "evpn", "--all"]);
+    assert!(
+        output.status.success(),
+        "rbgp events evpn --all must succeed on >5 MiB wide-RT history: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        server.state.list_evpn_events_calls.load(Ordering::SeqCst) >= 2,
+        "wide-RT history must span multiple byte-bounded pages"
+    );
+    let rds: Vec<String> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+            value["rd"].as_str().unwrap().to_string()
+        })
+        .collect();
+    let expected: Vec<String> = (1..=total).map(|seq| format!("65000:{seq}")).collect();
+    assert_eq!(rds, expected);
+}
+
 fn run(addr: &str, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_rbgp"))
         .args(["--addr", addr])

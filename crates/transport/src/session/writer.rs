@@ -42,8 +42,10 @@
 //! frame too (RFC 4271 §4.5): the writer flushes the bulk frames queued
 //! before it within a bounded budget, discards the rest, writes the
 //! NOTIFICATION, and writes nothing after it (see
-//! `WriterTask::close_with_notification`). Priority preemption applies to
-//! KEEPALIVE, OPEN and ROUTE-REFRESH frames only.
+//! `WriterTask::close_with_notification`). The bulk drain and final write
+//! have separate deadlines measured from the same close. A write still
+//! pending at the later deadline may be partial; nothing follows it.
+//! Priority preemption applies to KEEPALIVE, OPEN and ROUTE-REFRESH only.
 //!
 //! # Bulk write coalescing (LAN-332)
 //!
@@ -99,6 +101,8 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{Instrument, debug, warn};
 
+pub(super) use crate::handle::RefreshReceipt;
+
 /// Why the writer task ended, beyond a clean both-senders-dropped exit.
 #[derive(Debug)]
 pub(super) enum WriterExit {
@@ -112,6 +116,9 @@ pub(super) enum WriterExit {
         /// The configured `SendHoldTime` that elapsed.
         limit: Duration,
     },
+    /// Ordinary close abandoned a pending write rather than appending data
+    /// after a possibly partial frame.
+    CloseWriteExpired,
     /// Session-requested hard close after a local `Cease/8`:
     /// the queued bulk backlog was discarded — never drained — the
     /// Cease was flushed best-effort within [`TEARDOWN_LINGER`], and
@@ -221,6 +228,44 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// Single-shot handshake for a receipt-bearing write on a test's runtime thread.
+#[cfg(test)]
+pub(super) mod refresh_write_gate {
+    use std::cell::RefCell;
+    use tokio::sync::oneshot;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(in crate::session) enum Point {
+        Before,
+        After,
+    }
+    struct Gate {
+        at: Point,
+        reached: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    }
+    thread_local! { static NEXT: RefCell<Option<Gate>> = const { RefCell::new(None) }; }
+
+    pub(in crate::session) fn arm(at: Point) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, paused) = oneshot::channel();
+        let (resume, release) = oneshot::channel();
+        let gate = Gate {
+            at,
+            reached,
+            release,
+        };
+        assert!(NEXT.with(|slot| slot.replace(Some(gate))).is_none());
+        (paused, resume)
+    }
+
+    pub(super) async fn wait(at: Point) {
+        if let Some(gate) = NEXT.with(|slot| slot.borrow_mut().take_if(|gate| gate.at == at)) {
+            let _ = gate.reached.send(());
+            let _ = gate.release.await;
+        }
+    }
+}
+
 /// A point inside a publication where a test can run one interleaved step.
 #[cfg(test)]
 type InterleavePoint = std::thread::LocalKey<std::cell::RefCell<Option<Box<dyn FnOnce()>>>>;
@@ -300,16 +345,14 @@ impl WriterBytes {
     }
 }
 
-/// How long a closing writer may spend flushing queued bulk frames ahead of
-/// its NOTIFICATION before it discards the rest. The peer manager gives a
-/// shutting-down session 500 ms before aborting it (and the writer with it);
-/// spending at most half of that on the flush leaves the rest for the
-/// NOTIFICATION, so a peer that is reading, however slowly, still receives
-/// its Cease rather than a bare close. Error NOTIFICATIONs have no outer
-/// deadline and use the same budget. An administrative close also spends
-/// this budget, not a second one, draining the updates the RIB had queued
-/// for the session (`PeerSession::drain_outbound_before_close`).
+/// Stop taking bulk frames 250 ms after close begins. The session's
+/// pre-close drain and the writer's drain share this cutoff.
 pub(super) const CLOSE_FLUSH_BUDGET: Duration = Duration::from_millis(250);
+
+/// Give the in-flight write and final NOTIFICATION until 450 ms from the
+/// same close, below the manager's 500 ms shutdown abort. A writable
+/// NOTIFICATION still follows the last whole frame after the bulk cutoff.
+const CLOSE_WRITE_LIMIT: Duration = Duration::from_millis(450);
 
 /// Whether a queued frame is a BGP NOTIFICATION (type 3).
 fn is_notification(frame: &[u8]) -> bool {
@@ -327,37 +370,53 @@ fn route_refresh_request_family(frame: &[u8]) -> Option<(u16, u8)> {
     }
 }
 
-/// Families with a normal ROUTE-REFRESH request queued on the priority
-/// channel that the writer has not yet taken. The session queues a request
-/// only for a family not in the set, and the writer removes the family when
-/// it takes that frame, so at most one request per family is queued. A
-/// request for a family that is already queued is redundant: the queued one
-/// reaches the peer after whatever prompted both.
+// The session creates one [`RefreshReceipt`] per family per changed install
+// and attaches it to the queued request; the writer publishes its window
+// start only in the poll that completes that exact request's write. An
+// unstamped receipt means the request never reached the wire, so the
+// install's replay debt is not proven by elapsed time.
+type QueuedRefreshes = std::collections::HashMap<(u16, u8), Option<RefreshReceipt>>;
+
+/// The writer removes a family on dequeue. Until then a new install can
+/// attach its receipt to the queued request instead of sending a duplicate.
 #[derive(Clone, Default)]
-pub(super) struct RefreshPending(Arc<std::sync::Mutex<std::collections::HashSet<(u16, u8)>>>);
+pub(super) struct RefreshPending(Arc<std::sync::Mutex<QueuedRefreshes>>);
 
 impl RefreshPending {
-    fn set(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<(u16, u8)>> {
+    fn queued(&self) -> std::sync::MutexGuard<'_, QueuedRefreshes> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Reserve the family's queue slot; false when a request is queued.
-    pub(super) fn claim(&self, family: (u16, u8)) -> bool {
-        self.set().insert(family)
+    /// Reserve the family's queue slot for a request that carries `receipt`
+    /// when it is sent; false when a request is already queued. A coalesced
+    /// request updates the slot to the newest receipt but never clears one:
+    /// an ordinary request cannot erase a changed install's proof.
+    pub(super) fn claim(&self, family: (u16, u8), receipt: Option<RefreshReceipt>) -> bool {
+        let mut queued = self.queued();
+        if let Some(slot) = queued.get_mut(&family) {
+            if receipt.is_some() {
+                *slot = receipt;
+            }
+            return false;
+        }
+        queued.insert(family, receipt);
+        true
     }
 
     /// Give a reserved slot back after its frame could not be queued.
     pub(super) fn release(&self, family: (u16, u8)) {
-        self.set().remove(&family);
+        self.queued().remove(&family);
     }
 
-    /// The writer took `frame` off the priority channel.
-    fn taken(&self, frame: &[u8]) {
-        if let Some(family) = route_refresh_request_family(frame) {
-            self.release(family);
-        }
+    /// The writer took `frame` off the priority channel. Release the family's
+    /// slot and hand back the receipt of the request now in flight; the caller
+    /// stamps it only after the write and flush complete. A newer install
+    /// claims a fresh slot, so this request's completion cannot prove it.
+    fn taken(&self, frame: &[u8]) -> Option<RefreshReceipt> {
+        let family = route_refresh_request_family(frame)?;
+        self.queued().remove(&family).flatten()
     }
 }
 
@@ -477,6 +536,71 @@ const KEEPALIVE_FRAME: [u8; 19] = {
     frame
 };
 
+/// What the writer writes to. Production always uses the TCP half; a test
+/// can substitute a sink whose writes never complete, modelling a peer that
+/// has stopped draining without involving a socket, so the close-budget
+/// behaviour is deterministic under the paused clock.
+#[cfg(not(test))]
+type WriterSink = OwnedWriteHalf;
+
+#[cfg(test)]
+type WriterSink = Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
+
+/// A test sink whose writes never complete: the peer's window never opens.
+/// Its first `poll_write` signals the test, so a test synchronizes on the
+/// actual in-flight write rather than on a queue-depth sample.
+#[cfg(test)]
+struct StalledSink(Option<tokio::sync::oneshot::Sender<()>>);
+
+#[cfg(test)]
+impl tokio::io::AsyncWrite for StalledSink {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if let Some(first_poll) = self.get_mut().0.take() {
+            let _ = first_poll.send(());
+        }
+        std::task::Poll::Pending
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// A writer whose sink never completes a write, plus the signal its first
+/// polled write fires. Test-only: the session close paths can then be driven
+/// against a peer that stopped draining without a socket or a real wedge.
+#[cfg(test)]
+pub(super) fn spawn_stalled(
+    bulk_buffer: usize,
+    metrics: BgpMetrics,
+    peer_label: String,
+    send_hold_time: Option<Duration>,
+) -> (WriterHandle, tokio::sync::oneshot::Receiver<()>) {
+    let (first_poll, polled) = tokio::sync::oneshot::channel();
+    let handle = spawn_with(
+        Box::new(StalledSink(Some(first_poll))),
+        bulk_buffer,
+        metrics,
+        peer_label,
+        send_hold_time,
+    );
+    (handle, polled)
+}
+
 /// Spawn a writer task for the given TCP write half. `bulk_buffer` sets
 /// the bounded channel depth — production callers pass `OUTBOUND_BUFFER`
 /// (defined in `session/mod.rs`); tests can pass a smaller value to
@@ -485,6 +609,18 @@ const KEEPALIVE_FRAME: [u8; 19] = {
 /// complete within it ends the task with [`WriterExit::SendHoldExpired`].
 pub(super) fn spawn(
     write_half: OwnedWriteHalf,
+    bulk_buffer: usize,
+    metrics: BgpMetrics,
+    peer_label: String,
+    send_hold_time: Option<Duration>,
+) -> WriterHandle {
+    #[cfg(test)]
+    let write_half: WriterSink = Box::new(write_half);
+    spawn_with(write_half, bulk_buffer, metrics, peer_label, send_hold_time)
+}
+
+fn spawn_with(
+    write_half: WriterSink,
     bulk_buffer: usize,
     metrics: BgpMetrics,
     peer_label: String,
@@ -504,7 +640,7 @@ pub(super) fn spawn(
     let refresh_pending = RefreshPending::default();
     let (keepalive_tx, keepalive_rx) = watch::channel(None);
     let (teardown_tx, teardown_rx) = watch::channel(false);
-    let close_started = CloseStarted::default();
+    let close_started = CloseStarted(watch::Sender::new(None));
     let task = WriterTask {
         write_half,
         bulk_rx,
@@ -514,7 +650,8 @@ pub(super) fn spawn(
         refresh_pending: refresh_pending.clone(),
         keepalive_rx,
         teardown_rx,
-        close_started: Arc::clone(&close_started),
+        close_rx: close_started.0.subscribe(),
+        close_started: close_started.clone(),
         metrics,
         peer_label,
         send_hold_time,
@@ -535,11 +672,35 @@ pub(super) fn spawn(
     }
 }
 
-/// The start of an ordinary close, shared by the session and its writer.
-pub(super) type CloseStarted = Arc<std::sync::OnceLock<tokio::time::Instant>>;
+/// Both cutoffs run from the first close stamp, whether the writer or the
+/// session observes the close first.
+#[derive(Clone)]
+pub(super) struct CloseStarted(watch::Sender<Option<tokio::time::Instant>>);
+
+impl CloseStarted {
+    fn set(&self, mut instant: tokio::time::Instant) -> Result<(), tokio::time::Instant> {
+        if self.0.send_if_modified(|started| {
+            if let Some(first) = *started {
+                instant = first;
+                false
+            } else {
+                *started = Some(instant);
+                true
+            }
+        }) {
+            Ok(())
+        } else {
+            Err(instant)
+        }
+    }
+
+    pub(super) fn start(&self, instant: tokio::time::Instant) -> tokio::time::Instant {
+        self.set(instant).err().unwrap_or(instant)
+    }
+}
 
 struct WriterTask {
-    write_half: OwnedWriteHalf,
+    write_half: WriterSink,
     bulk_rx: mpsc::Receiver<Bytes>,
     completed_tx: watch::Sender<u64>,
     bytes: Arc<WriterBytes>,
@@ -547,6 +708,7 @@ struct WriterTask {
     refresh_pending: RefreshPending,
     keepalive_rx: watch::Receiver<Option<Duration>>,
     teardown_rx: watch::Receiver<bool>,
+    close_rx: watch::Receiver<Option<tokio::time::Instant>>,
     close_started: CloseStarted,
     metrics: BgpMetrics,
     peer_label: String,
@@ -580,6 +742,17 @@ async fn teardown_requested(rx: &mut watch::Receiver<bool>) {
     }
 }
 
+/// A write already pending when the session starts closing must wake even
+/// with send hold disabled. The writer holds the sender until it exits.
+async fn close_write_deadline(close_started: &mut watch::Receiver<Option<tokio::time::Instant>>) {
+    let started = close_started
+        .wait_for(Option::is_some)
+        .await
+        .expect("writer owns the close sender")
+        .expect("waited for the close timestamp");
+    tokio::time::sleep_until(started + CLOSE_WRITE_LIMIT).await;
+}
+
 /// Apply the RFC 9687 send-hold bound to a write when configured.
 /// `Err(limit)` means the timer expired.
 async fn with_send_hold(
@@ -594,7 +767,7 @@ async fn with_send_hold(
 
 impl WriterTask {
     async fn run(mut self) -> Result<(), WriterExit> {
-        #[cfg(all(target_os = "linux", feature = "bench-internals"))]
+        #[cfg(all(target_os = "linux", feature = "bench-internals", not(test)))]
         configure_bench_unsent_threshold(self.write_half.as_ref(), &self.peer_label)
             .map_err(WriterExit::Io)?;
         let mut bulk_open = true;
@@ -624,7 +797,7 @@ impl WriterTask {
             // The bool marks bulk-arm frames as coalescible; priority
             // and cadence frames always write alone (module docs,
             // "Bulk write coalescing").
-            let (bytes, from_bulk) = tokio::select! {
+            let (bytes, from_bulk, refresh_receipt) = tokio::select! {
                 biased;
                 changed = self.teardown_rx.changed(), if teardown_open => {
                     if changed.is_err() {
@@ -648,11 +821,11 @@ impl WriterTask {
                 }
                 msg = self.priority_rx.recv(), if priority_open => {
                     if let Some(b) = msg {
-                        self.refresh_pending.taken(&b);
+                        let receipt = self.refresh_pending.taken(&b);
                         if is_notification(&b) {
                             return self.close_with_notification(b).await;
                         }
-                        (b, false)
+                        (b, false, receipt)
                     } else {
                         priority_open = false;
                         continue;
@@ -668,11 +841,11 @@ impl WriterTask {
                     }
                     self.metrics
                         .record_message_sent(&self.peer_label, "keepalive");
-                    (Bytes::from_static(&KEEPALIVE_FRAME), false)
+                    (Bytes::from_static(&KEEPALIVE_FRAME), false, None)
                 }
                 msg = self.bulk_rx.recv(), if bulk_open => {
                     if let Some(b) = msg {
-                        (b, true)
+                        (b, true, None)
                     } else {
                         bulk_open = false;
                         continue;
@@ -696,7 +869,15 @@ impl WriterTask {
             } else {
                 bytes
             };
-            self.write_message(&bytes).await?;
+            #[cfg(test)]
+            if refresh_receipt.is_some() {
+                refresh_write_gate::wait(refresh_write_gate::Point::Before).await;
+            }
+            self.write_message(&bytes, refresh_receipt.as_ref()).await?;
+            #[cfg(test)]
+            if refresh_receipt.is_some() {
+                refresh_write_gate::wait(refresh_write_gate::Point::After).await;
+            }
             if from_bulk {
                 self.record_bulk_completed(bytes.len())?;
             }
@@ -726,35 +907,23 @@ impl WriterTask {
     /// the NOTIFICATION. The session always drops its senders right after the
     /// NOTIFICATION; the writer waits for that, discarding anything queued
     /// later, so the session observes its exit only after the close.
-    async fn close_with_notification(mut self, notification: Bytes) -> Result<(), WriterExit> {
-        // The budget runs from the close, so a batch that was already in
-        // flight counts against it. One frame per write after that, so the
-        // budget is overshot by at most one frame.
-        let deadline = self
-            .close_started
-            .get()
-            .copied()
-            .unwrap_or_else(tokio::time::Instant::now)
-            + CLOSE_FLUSH_BUDGET;
+    ///
+    /// Both cutoffs start with the first close stamp. Crossing the bulk
+    /// cutoff between whole frames does not suppress the NOTIFICATION.
+    async fn close_with_notification(&mut self, notification: Bytes) -> Result<(), WriterExit> {
+        // The budget runs from the close, so a batch already in flight counts
+        // against it. The session stamps the instant in `close_tcp`, just
+        // after enqueueing this NOTIFICATION; if the writer dequeues it first,
+        // stamping here starts the same budget (first stamp wins).
+        let deadline = self.close_started.start(tokio::time::Instant::now()) + CLOSE_FLUSH_BUDGET;
         while !*self.teardown_rx.borrow() && tokio::time::Instant::now() < deadline {
             let Ok(frame) = self.bulk_rx.try_recv() else {
                 break;
             };
-            self.write_message(&frame).await?;
+            self.write_message(&frame, None).await?;
             self.record_bulk_completed(frame.len())?;
         }
-        let mut discarded = 0usize;
-        while self.bulk_rx.try_recv().is_ok() {
-            discarded += 1;
-        }
-        if discarded > 0 {
-            debug!(
-                discarded,
-                budget_ms = CLOSE_FLUSH_BUDGET.as_millis(),
-                "writer: discarded queued bulk frames to send the closing NOTIFICATION"
-            );
-        }
-        self.write_message(&notification).await?;
+        self.write_message(&notification, None).await?;
         let (mut bulk_open, mut priority_open, mut teardown_open) = (true, true, true);
         while (bulk_open || priority_open) && !*self.teardown_rx.borrow() {
             tokio::select! {
@@ -777,13 +946,19 @@ impl WriterTask {
     /// whole bulk frames), bounded by the RFC 9687 send hold timer
     /// when configured, and raced against the session's hard-teardown
     /// signal — a writer wedged mid-write on a saturated TCP window
-    /// must not delay the teardown indefinitely.
-    async fn write_message(&mut self, bytes: &Bytes) -> Result<(), WriterExit> {
+    /// must not delay the teardown indefinitely. Only a pending write can be
+    /// abandoned at the ordinary close limit; a ready write wins the race.
+    async fn write_message(
+        &mut self,
+        bytes: &Bytes,
+        receipt: Option<&RefreshReceipt>,
+    ) -> Result<(), WriterExit> {
         #[cfg(test)]
         LAST_WRITE_START.with(|start| start.set(Some(tokio::time::Instant::now())));
         let Self {
             write_half,
             teardown_rx,
+            close_rx,
             send_hold_time,
             peer_label,
             #[cfg(all(target_os = "linux", feature = "bench-internals"))]
@@ -795,6 +970,20 @@ impl WriterTask {
             write_half.flush().await
         };
         tokio::pin!(write);
+        // An already-published receipt needs no second window start: the
+        // family's window began at the earlier write, so this request writes
+        // without taking the cell lock.
+        let receipt = receipt.filter(|pending| !pending.is_stamped());
+        // The completing poll and the receipt's publication are one critical
+        // section shared with UPDATE observation, so an UPDATE the peer sends
+        // after the request's write cannot land in a gap between them. A
+        // pending poll holds the lock for that poll alone, never across an
+        // await, so activity while the write is blocked is not credited.
+        let completed = std::future::poll_fn(|cx| match receipt {
+            Some(pending) => pending.poll_write(write.as_mut(), cx),
+            None => write.as_mut().poll(cx),
+        });
+        tokio::pin!(completed);
         #[cfg(all(target_os = "linux", feature = "bench-internals"))]
         let started = instrument.then(std::time::SystemTime::now);
         #[cfg(all(target_os = "linux", feature = "bench-internals"))]
@@ -802,7 +991,7 @@ impl WriterTask {
         let outcome = {
             #[cfg(all(target_os = "linux", feature = "bench-internals"))]
             let mut measured_write = std::future::poll_fn(|context| {
-                let result = write.as_mut().poll(context);
+                let result = completed.as_mut().poll(context);
                 if *instrument {
                     polls += 1;
                     pending_polls += u64::from(result.is_pending());
@@ -812,11 +1001,15 @@ impl WriterTask {
             #[cfg(all(target_os = "linux", feature = "bench-internals"))]
             let bounded_write = with_send_hold(&mut measured_write, *send_hold_time);
             #[cfg(not(all(target_os = "linux", feature = "bench-internals")))]
-            let bounded_write = with_send_hold(write.as_mut(), *send_hold_time);
+            let bounded_write = with_send_hold(completed.as_mut(), *send_hold_time);
             tokio::select! {
                 biased;
                 result = bounded_write => Some(result),
                 () = teardown_requested(teardown_rx) => None,
+                () = close_write_deadline(close_rx) => {
+                    debug!(peer = %peer_label, "closing write stalled; closing without further frames");
+                    return Err(WriterExit::CloseWriteExpired);
+                }
             }
         };
         #[cfg(all(target_os = "linux", feature = "bench-internals"))]
@@ -848,7 +1041,7 @@ impl WriterTask {
                 // Cease) may be written after an abandoned write. On
                 // completion the run loop's top-of-iteration check
                 // routes into `teardown_close`.
-                match tokio::time::timeout(TEARDOWN_LINGER, write.as_mut()).await {
+                match tokio::time::timeout(TEARDOWN_LINGER, completed.as_mut()).await {
                     Ok(result) => result,
                     Err(_elapsed) => {
                         debug!(
@@ -878,7 +1071,7 @@ impl WriterTask {
     /// pending priority frames best-effort within [`TEARDOWN_LINGER`]
     /// and exit. Returning drops the write half, which closes the
     /// socket without draining.
-    async fn teardown_close(mut self) -> Result<(), WriterExit> {
+    async fn teardown_close(&mut self) -> Result<(), WriterExit> {
         let deadline = tokio::time::Instant::now() + TEARDOWN_LINGER;
         // The session enqueues the Cease before signalling teardown and
         // then drops its senders, so `try_recv` yields exactly the
@@ -902,7 +1095,7 @@ impl WriterTask {
 
 // An unshipped, Linux-only experiment. Connection creation captures the process
 // override; reconnects read it again. No listener or host-wide sysctl is changed.
-#[cfg(all(target_os = "linux", feature = "bench-internals"))]
+#[cfg(all(target_os = "linux", feature = "bench-internals", not(test)))]
 fn configure_bench_unsent_threshold(
     stream: &tokio::net::TcpStream,
     peer_label: &str,
@@ -966,6 +1159,7 @@ fn verify_bench_unsent_readback(requested: Option<u32>, actual: u32) -> std::io:
 mod tests {
     use super::*;
 
+    use rustbgpd_wire::{Afi, Safi};
     use tokio::io::AsyncReadExt;
     use tokio::net::tcp::OwnedReadHalf;
     use tokio::net::{TcpListener, TcpStream};
@@ -1016,6 +1210,15 @@ mod tests {
     }
 
     const SLOW_PEER_FRAMES: usize = 512;
+
+    /// One 4 KiB UPDATE frame, as the wedged fixture queues it.
+    fn backlog_frame() -> Vec<u8> {
+        let mut frame = vec![0u8; 4096];
+        frame[..16].fill(0xff);
+        frame[16..18].copy_from_slice(&4096u16.to_be_bytes());
+        frame[18] = 2;
+        frame
+    }
 
     /// A writer wedged behind a peer that has stopped reading, with
     /// [`SLOW_PEER_FRAMES`] 4 KiB UPDATEs and then a Cease queued.
@@ -1137,6 +1340,81 @@ mod tests {
         let types = read_frame_types(&mut peer, Duration::ZERO).await;
         assert!(join.await.unwrap().is_ok());
         assert_cease_last_and_backlog_cut(&types);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_partial_update_is_not_followed_by_a_notification() {
+        // Only a prefix fits. Reading one byte proves the write began;
+        // even after the read the rest of the frame cannot fit.
+        let (sink, mut reader) = tokio::io::duplex(32);
+        let handle = spawn_with(Box::new(sink), 2, BgpMetrics::new(), "partial".into(), None);
+        let update = Bytes::from(backlog_frame());
+        handle.bulk_tx.send(update.clone()).await.unwrap();
+        let first = reader.read_u8().await.unwrap();
+        let mut cease = vec![0xff; 16];
+        cease.extend_from_slice(&[0, 21, 3, 6, 2]);
+        handle.priority_tx.send(Bytes::from(cease)).unwrap();
+        handle.close_started.start(tokio::time::Instant::now());
+        drop((handle.bulk_tx, handle.priority_tx));
+        let exit = tokio::time::timeout(Duration::from_millis(500), handle.join)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(exit, Err(WriterExit::CloseWriteExpired)));
+        let mut received = vec![first];
+        reader.read_to_end(&mut received).await.unwrap();
+        assert!(received.len() < update.len());
+        assert_eq!(received.as_slice(), &update[..received.len()]);
+    }
+
+    /// With the send hold timer disabled (`send_hold_time = 0`), the close
+    /// must still be bounded. The peer that stopped draining is modelled by
+    /// a sink whose writes never complete, and the session's close (a Hold
+    /// Timer Expired NOTIFICATION, stamped and followed by the sender drop,
+    /// as the established shutdown path does) must end the writer within the
+    /// close budget. No socket is involved, so the paused clock is the only
+    /// time source and the test does not wait on a real wedge.
+    #[tokio::test(start_paused = true)]
+    async fn close_budget_joins_a_stalled_write_with_the_send_hold_disabled() {
+        let metrics = BgpMetrics::new();
+        let (handle, polled) = spawn_stalled(128, metrics.clone(), "stalled-peer".into(), None);
+        // 66 frames: one full 64-frame coalesce batch goes in flight and two
+        // frames stay queued, so the queue-depth gauge has a backlog to
+        // release when the writer exits.
+        for _ in 0..66 {
+            handle
+                .bulk_tx
+                .send(Bytes::from(vec![0u8; 4096]))
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(1), polled)
+            .await
+            .expect("the writer must take its first stalled write")
+            .unwrap();
+        assert_eq!(metrics.peer_outbound_queue_depth("stalled-peer"), 2);
+        // Hold Timer Expired (RFC 4271 §6.5): type 3, code 4, queued by the
+        // session's FSM on the path into `close_tcp`.
+        let mut notification = vec![0xffu8; 16];
+        notification.extend_from_slice(&[0, 21, 3, 4, 0]);
+        handle.priority_tx.send(Bytes::from(notification)).unwrap();
+        let WriterHandle {
+            bulk_tx,
+            priority_tx,
+            close_started,
+            join,
+            ..
+        } = handle;
+        close_started.start(tokio::time::Instant::now());
+        drop((bulk_tx, priority_tx));
+        // One bounded wait from the close: the writer's own budget timer fires
+        // first when the bound works; otherwise this expires instead.
+        let exit = tokio::time::timeout(Duration::from_millis(500), join)
+            .await
+            .expect("the close budget must end a stalled write with the send hold disabled")
+            .unwrap();
+        assert!(matches!(exit, Err(WriterExit::CloseWriteExpired)));
+        assert_eq!(metrics.peer_outbound_queue_depth("stalled-peer"), 0);
     }
 
     #[tokio::test]
@@ -1768,6 +2046,122 @@ mod tests {
             result.is_ok(),
             "writer should exit Ok on dropped senders, got: {result:?}"
         );
+    }
+
+    /// A normal ROUTE-REFRESH request frame (RFC 2918 subtype 0) for the raw
+    /// AFI/SAFI pair, shaped like the writer's `route_refresh_request_family`.
+    fn refresh_frame(afi: u16, safi: u8) -> Bytes {
+        let mut frame = vec![0xFFu8; 16];
+        frame.extend_from_slice(&[0, 23, 5]);
+        frame.extend_from_slice(&afi.to_be_bytes());
+        frame.push(0);
+        frame.push(safi);
+        Bytes::from(frame)
+    }
+
+    fn receipt_cell() -> crate::handle::RetainedConnectionState {
+        let cell = crate::handle::RetainedConnectionState::default();
+        cell.arm_import_replay_debt([(Afi::Ipv4, Safi::Unicast)]);
+        cell
+    }
+
+    fn receipt(cell: &crate::handle::RetainedConnectionState) -> RefreshReceipt {
+        cell.basic_refresh_receipt(Afi::Ipv4, Safi::Unicast)
+            .expect("the armed claim owes the family")
+    }
+
+    /// Admission and dequeue prove nothing: the receipt is stamped only in
+    /// the poll that completes the request's write. Coalesced requests keep
+    /// the newest install's receipt, and a request already in flight cannot
+    /// stamp a newer install's receipt.
+    #[tokio::test]
+    async fn refresh_receipt_is_stamped_only_for_the_written_request_and_keeps_the_newest_install()
+    {
+        let pending = RefreshPending::default();
+        let family = (1u16, 1u8);
+        let cell = receipt_cell();
+        let first = receipt(&cell);
+        // A second install while the request is still queued coalesces onto
+        // the same frame and must prove the newer chain.
+        cell.arm_import_replay_debt([(Afi::Ipv4, Safi::Unicast)]);
+        let second = receipt(&cell);
+        assert!(pending.claim(family, Some(first.clone())));
+        assert!(!pending.claim(family, Some(second.clone())));
+        assert!(!first.is_stamped(), "admission must not stamp a receipt");
+        assert!(!second.is_stamped(), "coalescing must not stamp a receipt");
+
+        let in_flight = pending
+            .taken(&refresh_frame(1, 1))
+            .expect("the taken request carries the newest install's receipt");
+        assert!(in_flight.same_request(&second));
+        assert!(!second.is_stamped(), "dequeue must not stamp a receipt");
+        assert!(!first.is_stamped());
+
+        // A third install lands while the older request is still writing: it
+        // claims a fresh slot, so the older completion must not prove it.
+        cell.arm_import_replay_debt([(Afi::Ipv4, Safi::Unicast)]);
+        let third = receipt(&cell);
+        assert!(pending.claim(family, Some(third.clone())));
+        in_flight.stamp_for_test();
+        assert!(
+            !third.is_stamped(),
+            "an in-flight request must not stamp a newer install's receipt"
+        );
+        let next = pending
+            .taken(&refresh_frame(1, 1))
+            .expect("the newer request carries the third install's receipt");
+        assert!(next.same_request(&third));
+    }
+
+    /// A queued request without a receipt releases its family slot when taken
+    /// and hands back no receipt; a non-refresh frame leaves the slot alone.
+    #[test]
+    fn refresh_slot_releases_on_take_without_a_receipt() {
+        let pending = RefreshPending::default();
+        let family = (2u16, 1u8);
+        assert!(pending.claim(family, None));
+        assert!(pending.taken(b"not-a-refresh").is_none());
+        assert!(!pending.claim(family, None), "the slot must still be held");
+        assert!(pending.taken(&refresh_frame(2, 1)).is_none());
+        assert!(
+            pending.claim(family, None),
+            "taking the frame must release the slot"
+        );
+    }
+
+    /// The receipt is stamped by the writer only after the queued request is
+    /// flushed to the peer, not when the session claims the slot or enqueues.
+    #[tokio::test]
+    async fn refresh_receipt_is_stamped_after_the_request_reaches_the_peer() {
+        let (server, mut peer) = tcp_pair().await;
+        let (_read, write) = server.into_split();
+        let handle = spawn(write, 8, BgpMetrics::new(), "refresh-peer".into(), None);
+        let cell = receipt_cell();
+        let receipt = receipt(&cell);
+        let family = (1u16, 1u8);
+        assert!(handle.refresh_pending.claim(family, Some(receipt.clone())));
+        assert!(
+            !receipt.is_stamped(),
+            "claiming and enqueueing must not stamp a receipt"
+        );
+
+        handle
+            .priority_tx
+            .send(refresh_frame(1, 1))
+            .expect("priority channel is open");
+        let mut wire = [0u8; 23];
+        peer.read_exact(&mut wire).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !receipt.is_stamped() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the completed write must stamp the receipt");
+
+        drop(handle.bulk_tx);
+        drop(handle.priority_tx);
+        handle.join.await.unwrap().unwrap();
     }
 }
 

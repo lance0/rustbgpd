@@ -1640,16 +1640,16 @@ changes do not retroactively re-evaluate existing Adj-RIB-In state; use
 
 | RPC | Description |
 |-----|-------------|
-| `ListPolicies` | List all named policy definitions |
-| `GetPolicy` | Return one named policy definition |
+| `ListPolicies` | List named TOML policy definitions; excludes `.rpol` policies |
+| `GetPolicy` | Return one named TOML policy definition; does not look up `.rpol` policies |
 | `SetPolicy` | Create or replace a named policy definition |
 | `DeletePolicy` | Delete a named policy definition (rejected while referenced) |
 | `ListNeighborSets` / `GetNeighborSet` | List or fetch a named neighbor set |
 | `SetNeighborSet` / `DeleteNeighborSet` | Create/replace or delete a named neighbor set |
 | `GetGlobalPolicyChains` | Return global import/export chain assignments |
-| `SetGlobalImportChain` / `SetGlobalExportChain` | Replace the global chain assignment. Sessions positively down (Idle/Connect/Active) accept the chain for their next `PeerUp`. A changed import chain withdraws GR/LLGR-retained routes at commit if the connection was already down at install, or if it drops before the change commits with required Route Refresh requests still outstanding. An export-only change does not withdraw retained input. Ambiguous sessions (`SessionGone` / state-query timeout) fail closed with `INTERNAL` and full compensation. IPv4/IPv6-unicast Route Refresh requires an Established session with Route Refresh negotiated. |
+| `SetGlobalImportChain` / `SetGlobalExportChain` | Replace the global chain assignment. Sessions positively down (Idle/Connect/Active) accept the chain for their next `PeerUp`. A changed import chain withdraws GR/LLGR-retained input at commit if the connection was already down at install or dropped with a required replay still outstanding. If that connection drops after commit with replay still outstanding, it withdraws its input on disconnect instead. See [Import replay and graceful restart](reload-matrix.md#import-replay-and-graceful-restart). An export-only change does not withdraw retained input. Ambiguous sessions (`SessionGone` / state-query timeout) fail closed with `INTERNAL` and full compensation. IPv4/IPv6-unicast Route Refresh requires an Established session with Route Refresh negotiated. |
 | `ClearGlobalImportChain` / `ClearGlobalExportChain` | Remove the global chain assignment |
-| `GetNeighborPolicyChains` | Return one neighbor's import/export chain assignments |
+| `GetNeighborPolicyChains` | Return the named chains assigned directly to one neighbor, not its effective policy |
 | `SetNeighborImportChain` / `SetNeighborExportChain` | Replace one neighbor's chain assignment; the chain also replaces that neighbor's inline `import_policy` / `export_policy` in the same direction, since the two are mutually exclusive. An empty `policy_names` returns `INVALID_ARGUMENT` with no change; use `ClearNeighborImportChain` / `ClearNeighborExportChain` to remove the assignment |
 | `ClearNeighborImportChain` / `ClearNeighborExportChain` | Remove one neighbor's chain assignment |
 | `ExplainImportPolicy` | Explain why a prefix was permitted / denied / withdrawn / evicted / stale / not-seen on import for a given neighbor, reading the per-session import-decision cache (ADR-0073). For `.rpol` chain members the statement trace names the deciding term and carries per-term trace lines (ADR-0096). An all-path query above 4096 matches returns `RESOURCE_EXHAUSTED`; specify `path_id` for a point lookup. A bounded read timeout returns `DEADLINE_EXCEEDED`, not synthetic `NO_SESSION`. Side-effect-free; IPv4/IPv6 unicast only. `SensitiveRead` tier. |
@@ -2280,6 +2280,9 @@ the bounded `ListBgpLsRibRoutes` with `ADDRESS_FAMILY_BGP_LS` (6),
 
 The unicast route-listing RPCs `ListReceivedRoutes`, `ListBestRoutes`, and
 `ListAdvertisedRoutes` support pagination via `page_size` and `page_token`.
+`ListBestRoutes` is the global Loc-RIB view and rejects a non-empty
+`neighbor_address` with `INVALID_ARGUMENT` (use `ListReceivedRoutes` for a
+neighbor's received view).
 `ListFibRoutes` also supports optional pagination; unlike the route-listing
 RPCs, `page_size = 0` preserves the legacy behavior and returns the full
 filtered FIB status snapshot. The bounded family reads are described in
@@ -2414,10 +2417,11 @@ follows a continuation into a potentially changing table on its own. When more
 routes match, human output prints `Next page token: <token>`, `--json` adds
 `next_page_token` to its envelope, and the `rbgp-rib/1.1` JSON-lines `end`
 record carries the same field. Pass it back with `--page-token` and the same
-view, `--limit`, and filters for the next page; a table change between pages
-makes the daemon refuse the continuation with `ABORTED`, so restart without the
-token. Unbounded CLI listings retain the version-fenced full-walk behavior
-described above.
+view, `--limit`, filters, and output mode for the next page. Human output walks
+the live table: a table change does not return `ABORTED`. A matching row present
+throughout the walk appears exactly once; a row added behind the cursor is missed.
+JSON and JSON-lines output use fenced pages: if a mutation invalidates the
+continuation, restart without the token.
 
 `Route.validation_state` is the route's recorded RPKI origin-validation
 verdict, not a configuration/readiness sentinel. `not_found` means the
@@ -3195,7 +3199,8 @@ Returns one row per currently observed best route carrying the RFC 7999
 `adopted_pending_reap`, `broad_prefix`, `not_ebgp`, `active_limit_exceeded`,
 `install_rate_limited`, `route_churn_deferred`, `foreign_route_exists`,
 `ownership_state_unavailable`, `receipt_write_failed`, `dump_failed`,
-`remove_failed`, `reap_failed`, or the kernel install error string.
+`install_unknown`, `remove_unknown`, `kernel_unresponsive`, `remove_failed`,
+`reap_failed`, or the kernel install error string.
 `receipt_write_failed` marks an install refused because the ownership receipt
 could not be written ahead of it; the next pass retries. Both limit reasons are retryable and may
 transition to installed when active capacity or a token becomes available.
@@ -3438,16 +3443,20 @@ a bounded channel that is separate from the lossless TCP collision-coordination
 path, so high churn can drop observability events without risking collision
 handling. Live lag warnings emit for route, session, per-route dataplane, EVPN,
 and BFD sources, but not policy or peerless dataplane.
-Prefix and family
-filters match unicast route events and per-route FIB dataplane events; session,
-policy, EVPN, BFD, and peerless dataplane summary events do not match requests
-that set `prefix` or `afi_safi`. Peer filters match route, session, EVPN, BFD,
-and per-route FIB dataplane events; route events also match
-`target_peer_address` for `route_policy_filtered`. Peer filters do not match
-peerless dataplane summary events. `BgpEvent` repeats common fields such as peer, target peer,
-prefix, type, and severity at the top level even when the payload also carries
-them so category-agnostic clients can render or filter events without unpacking
-the `oneof`.
+`afi_safi` accepts only `ADDRESS_FAMILY_UNSPECIFIED` (no family filter),
+`ADDRESS_FAMILY_IPV4_UNICAST`, and `ADDRESS_FAMILY_IPV6_UNICAST`; non-unicast
+families — including EVPN (`ADDRESS_FAMILY_L2VPN_EVPN`), BGP-LS
+(`ADDRESS_FAMILY_BGP_LS`), and FlowSpec (`ADDRESS_FAMILY_IPV4_FLOWSPEC`,
+`ADDRESS_FAMILY_IPV6_FLOWSPEC`) — are rejected with `INVALID_ARGUMENT`.
+When a valid unicast `afi_safi` or `prefix` filter is set, it matches unicast
+route events and per-route FIB dataplane events; session, policy, EVPN, BFD,
+and peerless dataplane summary events do not match those requests. Peer filters
+match route, session, EVPN, BFD, and per-route FIB dataplane events; route
+events also match `target_peer_address` for `route_policy_filtered`. Peer
+filters do not match peerless dataplane summary events. `BgpEvent` repeats
+common fields such as peer, target peer, prefix, type, and severity at the top
+level even when the payload also carries them so category-agnostic clients can
+render or filter events without unpacking the `oneof`.
 
 `ListSessionEvents` accepts `neighbor_address`, lifecycle-only `event_types`,
 and `limit` filters. Valid `event_types` are the eight session lifecycle types:
@@ -3508,7 +3517,7 @@ history ring holds at most 4096 events, is process-local, and resets on daemon
 restart.
 
 `ListEvpnEvents` accepts `neighbor_address`, EVPN route-event `event_types`,
-`route_type_filter`, `rd_filter`, and `limit`. Valid event types are
+`route_type_filter`, `rd_filter`, `limit`, and `page_token`. Valid event types are
 `BGP_EVENT_TYPE_EVPN_ROUTE_ADDED`,
 `BGP_EVENT_TYPE_EVPN_ROUTE_WITHDRAWN`, and
 `BGP_EVENT_TYPE_EVPN_ROUTE_BEST_CHANGED`; empty `event_types` means all three.
@@ -3517,7 +3526,16 @@ withdrawals and best-path moves away from a peer remain visible to
 peer-scoped dashboards. `route_type_filter` accepts EVPN route types 1 through 6
 (RFC 7432 / RFC 9136 / RFC 9251), and `rd_filter` uses the same display format as
 `ListBestEvpnRoutes`. The history ring holds at most 4096 events, is process-local,
-and resets on daemon restart.
+and resets on daemon restart. Each response returns at most 256 events (`limit = 0` uses the 256-event count
+cap, and larger values clamp to 256) and trims pages by encoded protobuf size to
+a 3 MiB byte budget (always keeping at least one event) so wide
+extended-community / route-target lists stay below default 4 MiB gRPC decode
+limits. Events within a page are ordered oldest-to-newest, together with a
+signed, process-local `next_page_token` when older matching retained events
+remain. Pass `next_page_token` verbatim with the same filters to walk older
+pages; malformed, pre-restart, or filter-mismatched tokens return
+`INVALID_ARGUMENT`. `rbgp events evpn --all` pages until `next_page_token` is
+empty and prints all retained events in chronological order.
 
 Slow live-stream consumers do not block the daemon. If a `WatchEvents`
 subscriber falls behind the bounded broadcast channel, missed events are
@@ -4942,7 +4960,7 @@ Daemon lifecycle, health checks, and metrics.
 | `GetHealth` | Returns health status, uptime, active peers, total routes; core actor probes are bounded by the same 200 ms deadline as HTTP `/readyz` |
 | `GetMetrics` | Returns Prometheus metrics as text; returns `DEADLINE_EXCEEDED` when the wait for the shared one-at-a-time render exceeds 5 s; the render itself is not cancelled |
 | `Shutdown` | Initiates graceful shutdown |
-| `TriggerMrtDump` | Triggers an on-demand MRT TABLE_DUMP_V2 dump |
+| `TriggerMrtDump` | Triggers an on-demand MRT TABLE_DUMP_V2 dump; bounded server-side to 30 minutes (`DEADLINE_EXCEEDED`), cancelling an unfinished queued or in-flight dump while leaving an already-published file committed |
 
 ### Health check
 
@@ -5038,6 +5056,13 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
 ```
 
 ### Trigger MRT dump
+
+`TriggerMrtDump` applies a 30-minute server-side timeout (`MRT_DUMP_TIMEOUT`)
+across both queueing into the MRT manager and awaiting dump completion. On
+expiry it returns `DEADLINE_EXCEEDED` and drops the reply channel, which
+cancels an unfinished queued or in-flight dump (snapshot queueing, RIB chunk
+wait, and encoding/writing); a file that has already finished publishing
+remains committed.
 
 ```bash
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \

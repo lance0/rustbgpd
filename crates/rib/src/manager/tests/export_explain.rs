@@ -498,6 +498,48 @@ async fn add_path_source_explain_fails_closed_for_mode_and_identity_mismatch() {
     handle.await.unwrap();
 }
 
+/// A classic (single-best) explain for an Add-Path-send peer skips the
+/// path-0 Adj-RIB-Out diff and points at the peer-scoped view. That footer
+/// must name a command `rbgp` actually has: `rib best` is not one.
+#[tokio::test]
+async fn add_path_send_hint_names_the_peer_scoped_explain_command() {
+    let (tx, rx) = mpsc::channel(64);
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+
+    let target = PeerId::from_addr("192.0.2.90".parse().unwrap());
+    let source = Ipv4Addr::new(198, 51, 100, 90);
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 125, 0), 24);
+    let _out_rx = add_path_explain_peer_up(&tx, target, 2, None).await;
+    tx.send(registering_peer_up(peer_v4(source), 0))
+        .await
+        .unwrap();
+    feed_routes(&tx, peer_v4(source), vec![make_route(prefix, source)]).await;
+
+    let explain = query_explain_advertised_route(&tx, target, Prefix::V4(prefix)).await;
+    assert_eq!(explain.decision, crate::update::ExplainDecision::Advertise);
+    let hint = explain
+        .gates
+        .iter()
+        .find(|step| step.gate == "adj_rib_out" && step.code == "add_path_send")
+        .expect("Add-Path send peers get the single-best carve-out note");
+    assert_eq!(hint.verdict, ExportGateVerdict::NotApplicable);
+    assert!(
+        hint.detail
+            .contains("`rbgp rib --prefix <prefix> --explain --explain-peer <peer>`"),
+        "hint must name the peer-scoped explain invocation: {}",
+        hint.detail
+    );
+    assert!(
+        !hint.detail.contains("rib best"),
+        "`rib best` is not an rbgp command: {}",
+        hint.detail
+    );
+
+    drop(tx);
+    handle.await.unwrap();
+}
+
 #[tokio::test]
 async fn family_gate_stops_route_for_family_mismatch() {
     let (tx, rx) = mpsc::channel(64);

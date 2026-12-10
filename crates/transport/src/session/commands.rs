@@ -220,19 +220,15 @@ impl PeerSession {
         }
     }
 
-    /// A changed install on an Established session owes a Route Refresh on
-    /// this connection for every family the peer can actually be asked to
-    /// replay. Each family's debt ends when a local or RIB-initiated
-    /// refresh request is admitted to the writer.
+    /// A changed install on an Established session owes a replay on this
+    /// connection for every family the peer can actually be asked about.
     fn record_import_refresh_debt(&self) {
-        let families = self
-            .negotiated_families()
-            .iter()
-            .copied()
-            .filter(|family| requests_route_refresh(*family))
-            .collect();
-        self.gr_retained_connection
-            .begin_import_refresh_debt(families);
+        self.gr_retained_connection.arm_import_replay_debt(
+            self.negotiated_families()
+                .iter()
+                .copied()
+                .filter(|family| requests_route_refresh(*family)),
+        );
     }
 
     /// Purge the routes an earlier close left retained, as an owner-checked
@@ -356,40 +352,73 @@ impl PeerSession {
     ///
     /// A family [`requests_route_refresh`] excludes is never requested: an
     /// inbound soft reset has nothing to replay and succeeds without a
-    /// message. Every successful path is one admission boundary: the peer
-    /// replays the family under the installed import chain, so an import
-    /// change stops owing that family here.
+    /// message. Admission alone settles no import replay obligation.
     pub(super) fn send_route_refresh(&mut self, afi: Afi, safi: Safi) -> Result<(), String> {
         if requests_route_refresh((afi, safi)) {
-            let family = (afi as u16, safi as u8);
-            let writer_open = self
-                .writer_priority_tx
-                .as_ref()
-                .is_some_and(|tx| !tx.is_closed());
-            let pending = self.writer_refresh_pending.clone().filter(|_| writer_open);
-            if pending
-                .as_ref()
-                .is_some_and(|pending| !pending.claim(family))
-            {
-                debug!(peer = %self.peer_label, ?afi, ?safi, "ROUTE-REFRESH already queued");
-            } else {
-                let msg = Message::RouteRefresh(RouteRefreshMessage::new(afi, safi));
-                if let Err(error) = self.enqueue_priority(&msg) {
-                    if let Some(pending) = pending {
-                        pending.release(family);
-                    }
-                    return Err(error.to_string());
-                }
-                info!(peer = %self.peer_label, ?afi, ?safi, "sent ROUTE-REFRESH");
-                self.metrics
-                    .record_message_sent(&self.peer_label, "route_refresh");
-            }
+            // The completed write starts the basic peer's observation window;
+            // enhanced peers use their ordered refresh boundaries instead.
+            let receipt = self.route_refresh_receipt(afi, safi);
+            self.enqueue_normal_refresh(afi, safi, receipt)?;
         } else {
             debug!(peer = %self.peer_label, ?afi, ?safi, "ROUTE-REFRESH not sent: received VPN FlowSpec is discarded");
-            return Ok(());
         }
-        self.gr_retained_connection
-            .note_import_refresh_admitted(afi, safi);
+        Ok(())
+    }
+
+    /// The write receipt this connection's Normal request must carry: only a
+    /// basic peer with a live replay claim for the family has a five-minute
+    /// window to start. Enhanced peers use ordered refresh boundaries instead,
+    /// and a family with no debt needs no proof.
+    pub(super) fn route_refresh_receipt(
+        &self,
+        afi: Afi,
+        safi: Safi,
+    ) -> Option<super::writer::RefreshReceipt> {
+        self.negotiated
+            .as_ref()
+            .filter(|negotiated| {
+                negotiated.peer_route_refresh && !negotiated.peer_enhanced_route_refresh
+            })
+            .and_then(|_| self.gr_retained_connection.basic_refresh_receipt(afi, safi))
+    }
+
+    /// Queue one plain ROUTE-REFRESH on the priority channel, adopting
+    /// `receipt` as the write proof its family waits for. A request already
+    /// queued for the family keeps its place and takes the newest receipt
+    /// instead of writing a second frame; the log and counter record only a
+    /// newly admitted physical request, while a coalesced one still settles
+    /// its caller's row.
+    pub(super) fn enqueue_normal_refresh(
+        &mut self,
+        afi: Afi,
+        safi: Safi,
+        receipt: Option<super::writer::RefreshReceipt>,
+    ) -> Result<(), String> {
+        let family = (afi as u16, safi as u8);
+        let observe_updates = receipt.is_some();
+        let writer_open = self
+            .writer_priority_tx
+            .as_ref()
+            .is_some_and(|tx| !tx.is_closed());
+        let pending = self.writer_refresh_pending.clone().filter(|_| writer_open);
+        if pending
+            .as_ref()
+            .is_some_and(|pending| !pending.claim(family, receipt))
+        {
+            debug!(peer = %self.peer_label, ?afi, ?safi, "ROUTE-REFRESH already queued");
+        } else {
+            let msg = Message::RouteRefresh(RouteRefreshMessage::new(afi, safi));
+            if let Err(error) = self.enqueue_priority(&msg) {
+                if let Some(pending) = pending {
+                    pending.release(family);
+                }
+                return Err(error.to_string());
+            }
+            info!(peer = %self.peer_label, ?afi, ?safi, "sent ROUTE-REFRESH");
+            self.metrics
+                .record_message_sent(&self.peer_label, "route_refresh");
+        }
+        self.observing_basic_refresh |= observe_updates;
         Ok(())
     }
 
@@ -2012,21 +2041,10 @@ impl PeerSession {
                     let _ = reply.send(Err(PeerCommandError::RouteRefreshUnsupported));
                     return ControlFlow::Continue(());
                 }
-                // Installing is not a commit: a cohort member can still fail
-                // after this member acknowledged, and the rollback reinstalls
-                // the prior chain. Bind the purge obligation to this exact
-                // retention, but end it only when the peer manager's whole
-                // transaction commits, through
-                // [`PeerCommand::PurgeImportRetention`]. A restore reinstates
-                // the chain those rows were accepted under and never owes it.
-                //
-                // An Established install owes a Route Refresh instead. Its
-                // claim is the refreshable families of this connection's
-                // epoch: if the session drops before they are admitted, the
-                // retention this same epoch creates becomes the purge
-                // target. Every Established transition and every
-                // non-retaining end clears the claim, so it cannot name
-                // another connection.
+                // Installation is provisional. A disconnect with only this
+                // change outstanding binds retention for commit or restore;
+                // if an earlier committed replay is still owed, the actor
+                // already owns the withdrawal at disconnect.
                 match install {
                     ImportPolicyInstall::Change
                         if changes_chain && self.fsm.state() != SessionState::Established =>
@@ -2037,7 +2055,7 @@ impl PeerSession {
                         self.record_import_refresh_debt();
                     }
                     ImportPolicyInstall::Restore => {
-                        self.gr_retained_connection.clear_import_purge();
+                        self.gr_retained_connection.restore_import_replay_debt();
                     }
                     ImportPolicyInstall::Change => {}
                 }

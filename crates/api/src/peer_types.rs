@@ -1835,6 +1835,10 @@ pub enum PeerManagerOperatorQuery {
     SubscribeSessionEvents {
         reply: oneshot::Sender<broadcast::Receiver<Arc<SessionEvent>>>,
     },
+    /// Subscribe to live policy events.
+    SubscribePolicyEvents {
+        reply: oneshot::Sender<broadcast::Receiver<Arc<PolicyEvent>>>,
+    },
 }
 
 /// One operator query stamped with its send instant, so the peer manager can
@@ -1867,6 +1871,9 @@ impl From<PeerManagerOperatorQuery> for PeerManagerCommand {
             }
             PeerManagerOperatorQuery::SubscribeSessionEvents { reply } => {
                 Self::SubscribeSessionEvents { reply }
+            }
+            PeerManagerOperatorQuery::SubscribePolicyEvents { reply } => {
+                Self::SubscribePolicyEvents { reply }
             }
         }
     }

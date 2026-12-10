@@ -30,7 +30,7 @@ use crate::dataplane::{
 };
 use crate::error::DataplaneError;
 use crate::l3_adoption::{
-    AdoptedL3Route, AdoptedL3VxlanFdb, AdoptedL3VxlanFdbTarget, L3AdoptionDump,
+    AdoptedL3Neighbor, AdoptedL3Route, AdoptedL3VxlanFdb, AdoptedL3VxlanFdbTarget, L3AdoptionDump,
 };
 use crate::nh_id_alloc::NhIdAllocator;
 use crate::snapshot::{
@@ -1195,7 +1195,13 @@ impl InMemoryDataplane {
                 out.foreign_neighbors.insert((ifindex, next_hop));
                 continue;
             }
-            out.neighbors.insert((ifindex, next_hop), vrf_id);
+            out.neighbors.insert(
+                (ifindex, next_hop),
+                AdoptedL3Neighbor {
+                    vrf_id,
+                    router_mac: Some(row.router_mac),
+                },
+            );
         }
         for (&(ifindex, router_mac), row) in &state.l3_vxlan_fdb {
             let Some(vrf_id) = managed.get(&ifindex).copied() else {
@@ -1206,7 +1212,11 @@ impl InMemoryDataplane {
                 continue;
             }
             let target = match row.target {
-                InMemoryL3VxlanFdbTarget::SingleDst { .. } => AdoptedL3VxlanFdbTarget::SingleDst,
+                InMemoryL3VxlanFdbTarget::SingleDst { next_hop } => {
+                    AdoptedL3VxlanFdbTarget::SingleDst {
+                        dst: Some(next_hop),
+                    }
+                }
                 InMemoryL3VxlanFdbTarget::Nhg { nh_id } => {
                     AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id }
                 }

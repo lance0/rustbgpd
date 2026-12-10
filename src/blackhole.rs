@@ -44,6 +44,11 @@ const ROUTE_EVENT_DEBOUNCE: Duration = Duration::from_millis(200);
 const RIB_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 const PLANNING_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Ceiling on one BLACKHOLE kernel request. The planning deadline covers the
+/// RIB queries, not the kernel steps that follow, so each dump, install and
+/// remove needs its own bound or a lost reply stalls the actor.
+const BLACKHOLE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+const BLACKHOLE_DUMP_TIMEOUT: Duration = PLANNING_TIMEOUT;
 // How long adopted-but-unclaimed rows keep discarding before the reap
 // (ADR-0079 rule 3: reap only after reconvergence). There is no explicit
 // converged-intent signal in this actor, so the bound matches FRR
@@ -208,6 +213,23 @@ impl AdoptionSweep {
     }
 }
 
+/// One kernel request whose reply never arrived. A pass stops kernel work
+/// after it, so at most one can be pending; the next fresh dump settles it
+/// before any ownership receipt is released. An install carries the source
+/// its status row would report; a delete needs none.
+enum UnconfirmedRequest {
+    Install(Prefix, OwnedBlackhole),
+    Remove(Prefix),
+}
+
+impl UnconfirmedRequest {
+    fn prefix(&self) -> Prefix {
+        match self {
+            Self::Install(prefix, _) | Self::Remove(prefix) => *prefix,
+        }
+    }
+}
+
 /// The reconciler's mutable per-lifetime state, threaded through every
 /// pass together.
 struct ReconcilerState {
@@ -216,6 +238,8 @@ struct ReconcilerState {
     adoption: AdoptionSweep,
     ownership: OwnershipState,
     limits: limits::InstallLimits,
+    /// The pass-stopping request whose outcome only a fresh dump can settle.
+    unconfirmed: Option<UnconfirmedRequest>,
 }
 
 impl ReconcilerState {
@@ -234,6 +258,7 @@ impl ReconcilerState {
                 config.install_rate_per_minute,
                 config.install_burst,
             ),
+            unconfirmed: None,
         }
     }
 
@@ -805,18 +830,50 @@ async fn reconcile_once<F>(
     // One kernel dump per pass replaces the previous per-candidate
     // full-table lookups: presence for every candidate, the adoption
     // sweep, and the reap all read this snapshot.
-    let presences = match fib.dump().await {
+    let dump = match tokio::time::timeout(BLACKHOLE_DUMP_TIMEOUT, fib.dump()).await {
+        Ok(result) => result,
+        Err(_) => Err(BlackholeFibError::Unconfirmed(format!(
+            "kernel route dump timeout: reply did not arrive within {}s",
+            BLACKHOLE_DUMP_TIMEOUT.as_secs()
+        ))),
+    };
+    let presences = match dump {
         Ok(entries) => presence_by_prefix(&entries),
         Err(e) => {
             metrics.record_blackhole_discard_kernel_failure("dump");
+            // Without a snapshot the pass cannot tell an uncertain install
+            // from an absent one, and an unconfirmed dump means the request
+            // socket must be retired. Either way, no kernel request may run
+            // on that evidence: removals of no-longer-desired rows wait for
+            // the next successful dump.
+            let kernel_unresponsive = matches!(e, BlackholeFibError::Unconfirmed(_));
+            if kernel_unresponsive {
+                fib.reset_after_timeout();
+            }
             warn!(
                 error = %e,
-                "failed to dump kernel routes for BLACKHOLE reconcile; pass degraded to removals only"
+                kernel_unresponsive,
+                "failed to dump kernel routes for BLACKHOLE reconcile; pass degraded"
             );
-            degraded_pass_without_dump(fib, metrics, status_tx, state, derived).await;
+            degraded_pass_without_dump(
+                fib,
+                metrics,
+                status_tx,
+                state,
+                derived,
+                !kernel_unresponsive && state.unconfirmed.is_none(),
+            )
+            .await;
             return;
         }
     };
+
+    // A request whose reply was lost keeps its receipt but is not confirmed;
+    // this fresh snapshot is the first evidence that can settle it. Settle
+    // before the startup sweep: the sweep prunes a receipted prefix whose
+    // row vanished, and a second release by settlement would then disable
+    // ownership.
+    settle_unconfirmed(state, &presences);
 
     if !state.adoption.swept && state.ownership.available {
         let retained: BTreeSet<Prefix> = state
@@ -860,7 +917,8 @@ async fn reconcile_once<F>(
         }
     }
 
-    withdraw_undesired(fib, metrics, state, &desired, &mut statuses).await;
+    let mut kernel_unresponsive =
+        withdraw_undesired(fib, metrics, state, &desired, &mut statuses).await;
 
     for candidate in derived {
         if !candidate.installable {
@@ -1024,34 +1082,116 @@ async fn reconcile_once<F>(
         eligible.push(candidate);
     }
 
-    install_eligible(
-        fib,
-        metrics,
-        state,
-        eligible,
-        &mut statuses,
-        &mut current_rejected,
-    )
-    .await;
+    if kernel_unresponsive {
+        // The withdrawal retired the request socket, so no install may run.
+        // Surface the candidates the pass would otherwise silently omit.
+        for candidate in eligible {
+            statuses.push(BlackholeStatus {
+                prefix: candidate.prefix,
+                peer: candidate.route.peer.addr(),
+                peer_interface: candidate.route.peer_interface(),
+                state: BlackholeState::Failed,
+                reason: "kernel_unresponsive".to_string(),
+            });
+        }
+    } else {
+        kernel_unresponsive = install_eligible(
+            fib,
+            metrics,
+            state,
+            eligible,
+            &mut statuses,
+            &mut current_rejected,
+        )
+        .await;
+    }
+    if !kernel_unresponsive {
+        reap_or_report_adopted(
+            fib,
+            metrics,
+            &state.owned,
+            &mut state.adoption,
+            &mut state.ownership,
+            &desired,
+            &presences,
+            &mut state.unconfirmed,
+            &mut statuses,
+        )
+        .await;
+    }
 
-    reap_or_report_adopted(
-        fib,
-        metrics,
-        &state.owned,
-        &mut state.adoption,
-        &mut state.ownership,
-        &desired,
-        &presences,
-        &mut statuses,
-    )
-    .await;
-
-    // Drops failed installs and vanished rows from the receipt.
+    // Drop unattempted prefixes from the batch receipt. A process stop
+    // before this flush, or a failed flush, can leave them on disk; restart
+    // cannot distinguish another writer's matching discard at such a prefix.
     state.ownership.flush();
     state.rejected = current_rejected;
     metrics.set_blackhole_discard_active(state.active_count());
     statuses.sort_by_key(|status| status.prefix);
     status_tx.send_replace(statuses);
+}
+
+/// Settle the one request whose acknowledgement was lost against the pass's
+/// fresh snapshot. A marker row means the kernel applied an install (the
+/// prefix becomes owned) and that a delete did not take effect (ownership
+/// stays); an absent or foreign row means an install never landed, or a
+/// delete took effect, so the receipt and owned row are released. Without a
+/// snapshot this never runs and neither the receipt nor the kernel is
+/// touched.
+fn settle_unconfirmed(
+    state: &mut ReconcilerState,
+    presences: &HashMap<Prefix, KernelRoutePresence>,
+) {
+    let Some(pending) = state.unconfirmed.take() else {
+        return;
+    };
+    let prefix = pending.prefix();
+    let presence = presences
+        .get(&prefix)
+        .copied()
+        .unwrap_or(KernelRoutePresence::Absent);
+    match (pending, presence) {
+        (UnconfirmedRequest::Install(prefix, source), KernelRoutePresence::Marker) => {
+            state.owned.insert(prefix, source);
+            info!(
+                %prefix,
+                "fresh kernel snapshot confirmed an unacknowledged BLACKHOLE install"
+            );
+        }
+        (
+            UnconfirmedRequest::Install(prefix, _),
+            KernelRoutePresence::Absent | KernelRoutePresence::Foreign,
+        ) => {
+            state.ownership.remove(prefix);
+            info!(
+                %prefix,
+                "fresh kernel snapshot cleared an unacknowledged BLACKHOLE install"
+            );
+        }
+        (UnconfirmedRequest::Remove(prefix), KernelRoutePresence::Marker) => {
+            info!(
+                %prefix,
+                "fresh kernel snapshot found the unacknowledged BLACKHOLE delete still present"
+            );
+        }
+        (
+            UnconfirmedRequest::Remove(prefix),
+            KernelRoutePresence::Absent | KernelRoutePresence::Foreign,
+        ) => {
+            if state.ownership.remove(prefix) {
+                state.owned.remove(&prefix);
+                // An unknown reap delete also owns this pending adoption;
+                // releasing only the receipt would make the retried reap
+                // release it again and disable ownership.
+                state.adoption.pending.remove(&prefix);
+                info!(
+                    %prefix,
+                    "fresh kernel snapshot cleared an unacknowledged BLACKHOLE delete"
+                );
+            } else {
+                state.unconfirmed = Some(UnconfirmedRequest::Remove(prefix));
+            }
+        }
+    }
 }
 
 /// Status reason for an install refused because the receipt could not be
@@ -1084,6 +1224,36 @@ fn reject_for_limit(
     });
 }
 
+/// Await one kernel install under the shared request deadline. A deadline is
+/// an unconfirmed outcome, never a success: the caller retires the request
+/// socket and issues no further kernel work this pass.
+async fn install_with_deadline<F>(fib: &mut F, prefix: Prefix) -> Result<(), BlackholeFibError>
+where
+    F: BlackholeFib,
+{
+    match tokio::time::timeout(BLACKHOLE_REQUEST_TIMEOUT, fib.install(prefix)).await {
+        Ok(result) => result,
+        Err(_) => Err(BlackholeFibError::Unconfirmed(format!(
+            "kernel route add timeout: reply did not arrive within {}s",
+            BLACKHOLE_REQUEST_TIMEOUT.as_secs()
+        ))),
+    }
+}
+
+/// [`install_with_deadline`] for one kernel delete.
+async fn remove_with_deadline<F>(fib: &mut F, prefix: Prefix) -> Result<(), BlackholeFibError>
+where
+    F: BlackholeFib,
+{
+    match tokio::time::timeout(BLACKHOLE_REQUEST_TIMEOUT, fib.remove(prefix)).await {
+        Ok(result) => result,
+        Err(_) => Err(BlackholeFibError::Unconfirmed(format!(
+            "kernel route del timeout: reply did not arrive within {}s",
+            BLACKHOLE_REQUEST_TIMEOUT.as_secs()
+        ))),
+    }
+}
+
 /// Install the pass's eligible candidates. The receipt names them first,
 /// in one write, so it is a superset of the kernel rows the actor owns at
 /// every instant: a crash after any install leaves a receipt that adopts
@@ -1106,7 +1276,8 @@ async fn install_eligible<F>(
     mut eligible: Vec<Candidate>,
     statuses: &mut Vec<BlackholeStatus>,
     current_rejected: &mut HashSet<RejectedBlackhole>,
-) where
+) -> bool
+where
     F: BlackholeFib,
 {
     let receipt_room = owned_state::MAX_PREFIXES.saturating_sub(state.ownership.prefixes.len());
@@ -1127,7 +1298,7 @@ async fn install_eligible<F>(
         );
     }
     if eligible.is_empty() {
-        return;
+        return false;
     }
     state
         .ownership
@@ -1149,9 +1320,10 @@ async fn install_eligible<F>(
                 reason: reason.to_string(),
             });
         }
-        return;
+        return false;
     }
-    for candidate in eligible {
+    let mut candidates = eligible.into_iter();
+    while let Some(candidate) = candidates.next() {
         if let Err(reason) = state
             .limits
             .admit(state.active_count(), tokio::time::Instant::now())
@@ -1169,7 +1341,7 @@ async fn install_eligible<F>(
         }
 
         state.limits.attempted(candidate.prefix);
-        match fib.install(candidate.prefix).await {
+        match install_with_deadline(fib, candidate.prefix).await {
             Ok(()) => {
                 debug_assert!(!state.adoption.pending.contains(&candidate.prefix));
                 state.owned.insert(
@@ -1193,7 +1365,7 @@ async fn install_eligible<F>(
                     reason: "installed".to_string(),
                 });
             }
-            Err(e) => {
+            Err(BlackholeFibError::Known(e)) => {
                 state.ownership.prefixes.remove(&candidate.prefix);
                 metrics.record_blackhole_discard_kernel_failure("install");
                 warn!(
@@ -1210,8 +1382,51 @@ async fn install_eligible<F>(
                     reason: e,
                 });
             }
+            Err(BlackholeFibError::Unconfirmed(e)) => {
+                // The request may have taken effect. Keep the write-ahead
+                // receipt for the next fresh dump to settle, but stop the
+                // pass: the request socket is retired, so every further
+                // request would wait out its own deadline.
+                fib.reset_after_timeout();
+                state.unconfirmed = Some(UnconfirmedRequest::Install(
+                    candidate.prefix,
+                    OwnedBlackhole {
+                        peer: candidate.route.peer.addr(),
+                        peer_interface: candidate.route.peer_interface(),
+                    },
+                ));
+                metrics.record_blackhole_discard_kernel_failure("install");
+                warn!(
+                    prefix = %candidate.prefix,
+                    peer = %candidate.route.peer,
+                    error = %e,
+                    "BLACKHOLE discard install outcome is unknown; stopping kernel work for this pass"
+                );
+                statuses.push(BlackholeStatus {
+                    prefix: candidate.prefix,
+                    peer: candidate.route.peer.addr(),
+                    peer_interface: candidate.route.peer_interface(),
+                    state: BlackholeState::Failed,
+                    reason: "install_unknown".to_string(),
+                });
+                for unsent in candidates {
+                    // Never sent, so the kernel cannot have applied it. Drop
+                    // it from the write-ahead receipt rather than leaving it
+                    // for a snapshot that would only find it absent.
+                    state.ownership.prefixes.remove(&unsent.prefix);
+                    statuses.push(BlackholeStatus {
+                        prefix: unsent.prefix,
+                        peer: unsent.route.peer.addr(),
+                        peer_interface: unsent.route.peer_interface(),
+                        state: BlackholeState::Failed,
+                        reason: "kernel_unresponsive".to_string(),
+                    });
+                }
+                return true;
+            }
         }
     }
+    false
 }
 
 /// Remove owned rows no longer desired, reporting failed removals.
@@ -1221,7 +1436,8 @@ async fn withdraw_undesired<F>(
     state: &mut ReconcilerState,
     desired: &HashSet<Prefix>,
     statuses: &mut Vec<BlackholeStatus>,
-) where
+) -> bool
+where
     F: BlackholeFib,
 {
     let undesired = state
@@ -1230,9 +1446,13 @@ async fn withdraw_undesired<F>(
         .copied()
         .filter(|prefix| !desired.contains(prefix))
         .collect();
-    for (prefix, removal) in
-        remove_then_release(fib, metrics, &mut state.ownership, undesired).await
-    {
+    let mut kernel_unresponsive = false;
+    let (removals, unconfirmed) =
+        remove_then_release(fib, metrics, &mut state.ownership, undesired).await;
+    if let Some(prefix) = unconfirmed {
+        state.unconfirmed = Some(UnconfirmedRequest::Remove(prefix));
+    }
+    for (prefix, removal) in removals {
         match removal {
             Removal::Removed => {
                 state.owned.remove(&prefix);
@@ -1249,9 +1469,32 @@ async fn withdraw_undesired<F>(
                     reason: "remove_failed".to_string(),
                 });
             }
+            Removal::Unknown => {
+                kernel_unresponsive = true;
+                let installed = &state.owned[&prefix];
+                statuses.push(BlackholeStatus {
+                    prefix,
+                    peer: installed.peer,
+                    peer_interface: installed.peer_interface.clone(),
+                    state: BlackholeState::Failed,
+                    reason: "remove_unknown".to_string(),
+                });
+            }
+            Removal::Unresponsive => {
+                kernel_unresponsive = true;
+                let installed = &state.owned[&prefix];
+                statuses.push(BlackholeStatus {
+                    prefix,
+                    peer: installed.peer,
+                    peer_interface: installed.peer_interface.clone(),
+                    state: BlackholeState::Failed,
+                    reason: "kernel_unresponsive".to_string(),
+                });
+            }
             Removal::OwnershipUnavailable => {}
         }
     }
+    kernel_unresponsive
 }
 
 fn ownership_unavailable_status(candidate: &Candidate) -> BlackholeStatus {
@@ -1267,6 +1510,13 @@ fn ownership_unavailable_status(candidate: &Candidate) -> BlackholeStatus {
 enum Removal {
     Removed,
     KernelFailed,
+    /// The request may have reached the kernel but no confirmation
+    /// arrived. Ownership and its receipt are retained for the next fresh
+    /// dump to settle.
+    Unknown,
+    /// Not attempted because an earlier request in this pass retired the
+    /// request socket; ownership is unchanged.
+    Unresponsive,
     OwnershipUnavailable,
 }
 
@@ -1279,18 +1529,21 @@ async fn remove_then_release<F>(
     metrics: &BgpMetrics,
     ownership: &mut OwnershipState,
     prefixes: Vec<Prefix>,
-) -> Vec<(Prefix, Removal)>
+) -> (Vec<(Prefix, Removal)>, Option<Prefix>)
 where
     F: BlackholeFib,
 {
     if prefixes.is_empty() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     if !ownership.available {
-        return prefixes
-            .into_iter()
-            .map(|prefix| (prefix, Removal::OwnershipUnavailable))
-            .collect();
+        return (
+            prefixes
+                .into_iter()
+                .map(|prefix| (prefix, Removal::OwnershipUnavailable))
+                .collect(),
+            None,
+        );
     }
     if let Some(prefix) = prefixes
         .iter()
@@ -1298,28 +1551,50 @@ where
     {
         warn!(%prefix, reason = "receipt lacks owned prefix", "BLACKHOLE ownership disabled");
         ownership.available = false;
-        return prefixes
-            .into_iter()
-            .map(|prefix| (prefix, Removal::OwnershipUnavailable))
-            .collect();
+        return (
+            prefixes
+                .into_iter()
+                .map(|prefix| (prefix, Removal::OwnershipUnavailable))
+                .collect(),
+            None,
+        );
     }
     let mut removals = Vec::with_capacity(prefixes.len());
-    for prefix in prefixes {
-        let removal = match fib.remove(prefix).await {
+    let mut unconfirmed = None;
+    let mut pending = prefixes.into_iter();
+    while let Some(prefix) = pending.next() {
+        let removal = match remove_with_deadline(fib, prefix).await {
             Ok(()) => {
                 ownership.remove(prefix);
                 Removal::Removed
             }
-            Err(error) => {
+            Err(BlackholeFibError::Known(error)) => {
                 metrics.record_blackhole_discard_kernel_failure("remove");
                 warn!(%prefix, %error, "failed to remove BLACKHOLE discard route; keeping it owned");
                 Removal::KernelFailed
+            }
+            Err(BlackholeFibError::Unconfirmed(error)) => {
+                // The delete may have taken effect. Keep the prefix owned and
+                // receipted for the next dump to settle, retire the request
+                // socket, and stop: each further delete would wait out its
+                // own deadline against a connection with no reply stream.
+                fib.reset_after_timeout();
+                metrics.record_blackhole_discard_kernel_failure("remove");
+                warn!(
+                    %prefix,
+                    %error,
+                    "BLACKHOLE discard remove outcome is unknown; keeping it owned and stopping kernel work"
+                );
+                removals.push((prefix, Removal::Unknown));
+                unconfirmed = Some(prefix);
+                removals.extend(pending.map(|prefix| (prefix, Removal::Unresponsive)));
+                break;
             }
         };
         removals.push((prefix, removal));
     }
     ownership.flush();
-    removals
+    (removals, unconfirmed)
 }
 
 /// Reap adopted-but-unclaimed rows after the deferral, or surface them
@@ -1337,6 +1612,7 @@ async fn reap_or_report_adopted<F>(
     ownership: &mut OwnershipState,
     desired: &HashSet<Prefix>,
     presences: &HashMap<Prefix, KernelRoutePresence>,
+    unconfirmed: &mut Option<UnconfirmedRequest>,
     statuses: &mut Vec<BlackholeStatus>,
 ) where
     F: BlackholeFib,
@@ -1383,7 +1659,11 @@ async fn reap_or_report_adopted<F>(
         }
         reap.push(prefix);
     }
-    for (prefix, removal) in remove_then_release(fib, metrics, ownership, reap).await {
+    let (removals, unknown) = remove_then_release(fib, metrics, ownership, reap).await;
+    if let Some(prefix) = unknown {
+        *unconfirmed = Some(UnconfirmedRequest::Remove(prefix));
+    }
+    for (prefix, removal) in removals {
         match removal {
             Removal::Removed => {
                 adoption.pending.remove(&prefix);
@@ -1402,6 +1682,30 @@ async fn reap_or_report_adopted<F>(
                         peer_interface: None,
                         state: BlackholeState::Failed,
                         reason: "reap_failed".to_string(),
+                    },
+                );
+            }
+            Removal::Unknown => {
+                upsert_blackhole_status(
+                    statuses,
+                    BlackholeStatus {
+                        prefix,
+                        peer: unspecified_peer(prefix),
+                        peer_interface: None,
+                        state: BlackholeState::Failed,
+                        reason: "remove_unknown".to_string(),
+                    },
+                );
+            }
+            Removal::Unresponsive => {
+                upsert_blackhole_status(
+                    statuses,
+                    BlackholeStatus {
+                        prefix,
+                        peer: unspecified_peer(prefix),
+                        peer_interface: None,
+                        state: BlackholeState::Failed,
+                        reason: "kernel_unresponsive".to_string(),
                     },
                 );
             }
@@ -1430,16 +1734,19 @@ fn unspecified_peer(prefix: Prefix) -> IpAddr {
     }
 }
 
-/// Fallback pass when the kernel dump failed: removals of no-longer-
-/// desired owned routes still run (`remove` is idempotent and needs no
-/// presence data), but installs, claims, and reaping are skipped and
-/// every installable candidate is surfaced as degraded.
+/// Fallback pass when the kernel dump failed. After a definite failure,
+/// removals of no-longer-desired owned routes still run (`remove` is
+/// idempotent and needs no presence data); after an unconfirmed one the
+/// request socket is retired, so `allow_removals` is false and no kernel
+/// request runs. Installs, claims, and reaping are always skipped and every
+/// installable candidate is surfaced as degraded.
 async fn degraded_pass_without_dump<F>(
     fib: &mut F,
     metrics: &BgpMetrics,
     status_tx: &watch::Sender<Vec<BlackholeStatus>>,
     state: &mut ReconcilerState,
     derived: Vec<Candidate>,
+    allow_removals: bool,
 ) where
     F: BlackholeFib,
 {
@@ -1450,7 +1757,12 @@ async fn degraded_pass_without_dump<F>(
     let mut statuses = Vec::with_capacity(derived.len() + state.owned.len());
     let mut current_rejected = HashSet::new();
 
-    withdraw_undesired(fib, metrics, state, &desired, &mut statuses).await;
+    // An unconfirmed dump retires the request socket and cannot place an
+    // uncertain install, so a delete would race a reply that can no longer
+    // be matched. Only a definite dump failure may still remove known rows.
+    if allow_removals {
+        withdraw_undesired(fib, metrics, state, &desired, &mut statuses).await;
+    }
 
     for candidate in derived {
         if candidate.installable {
@@ -1495,8 +1807,25 @@ async fn drain_owned<F>(fib: &mut F, metrics: &BgpMetrics, state: &mut Reconcile
 where
     F: BlackholeFib,
 {
-    let owned = state.owned.keys().copied().collect();
-    for (prefix, removal) in remove_then_release(fib, metrics, &mut state.ownership, owned).await {
+    // A delete whose outcome is unknown must be settled by a fresh snapshot,
+    // not retried at shutdown: a retry could clear the receipt for a row the
+    // first request already removed.
+    let owned: Vec<Prefix> = state
+        .owned
+        .keys()
+        .copied()
+        .filter(|prefix| {
+            state
+                .unconfirmed
+                .as_ref()
+                .is_none_or(|pending| pending.prefix() != *prefix)
+        })
+        .collect();
+    let (removals, unknown) = remove_then_release(fib, metrics, &mut state.ownership, owned).await;
+    if let Some(prefix) = unknown {
+        state.unconfirmed = Some(UnconfirmedRequest::Remove(prefix));
+    }
+    for (prefix, removal) in removals {
         if matches!(removal, Removal::Removed) {
             state.owned.remove(&prefix);
             metrics.record_blackhole_discard_withdrawn();
@@ -1552,19 +1881,44 @@ fn is_host_prefix(prefix: Prefix) -> bool {
     }
 }
 
+/// Why one kernel discard request did not succeed. `Unconfirmed` may still
+/// have taken effect, so its write-ahead receipt survives until a fresh dump
+/// settles the row; `Known` definitely did not.
+#[derive(Debug)]
+enum BlackholeFibError {
+    /// No confirmation arrived: the reply stream ended without a positive
+    /// acknowledgement, or a dump ended without its `NLMSG_DONE`.
+    Unconfirmed(String),
+    /// The kernel refused the request, or it was never sent.
+    Known(String),
+}
+
+impl std::fmt::Display for BlackholeFibError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unconfirmed(message) | Self::Known(message) => f.write_str(message),
+        }
+    }
+}
+
 trait BlackholeFib {
     /// Dump every main-table kernel route once per reconcile pass.
     fn dump(
         &mut self,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<KernelRouteEntry>, String>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<KernelRouteEntry>, BlackholeFibError>> + Send + '_>>;
     fn install(
         &mut self,
         prefix: Prefix,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Result<(), BlackholeFibError>> + Send + '_>>;
     fn remove(
         &mut self,
         prefix: Prefix,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Result<(), BlackholeFibError>> + Send + '_>>;
+
+    /// Called once after a request exceeded its deadline: retire the
+    /// connection whose pending reply can no longer be matched. Fakes and
+    /// non-Linux backings have nothing to retire.
+    fn reset_after_timeout(&mut self) {}
 
     /// Take the kernel route-change notification stream, if the
     /// backing can surface one. Called once at actor startup; `None`
@@ -1577,21 +1931,89 @@ trait BlackholeFib {
 
 #[cfg(target_os = "linux")]
 struct LinuxBlackholeFib {
-    handle: rtnetlink::Handle,
+    /// Discard writes and dumps, separate from the notification connection so
+    /// retiring it cannot drop the kernel drift feed.
+    requests: Option<crate::netlink_request::RequestSocket>,
     kernel_route_events: Option<mpsc::Receiver<KernelRouteEvent>>,
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxBlackholeFib {
     fn connect(metrics: BgpMetrics) -> Result<Self, String> {
-        let (handle, events) = crate::kernel_route_notify::connect_with_route_notifications(
+        let (requests, _capability) = crate::netlink_request::RequestSocket::connect(
+            rustbgpd_telemetry::metrics::NetlinkSubscriber::BlackholeDiscard.as_str(),
+            false,
+        )?;
+        // The subscription keeps its own connection and request handle, so
+        // retiring the programming socket cannot drop the drift feed.
+        let events = crate::kernel_route_notify::subscribe_kernel_route_events(
             rustbgpd_telemetry::metrics::NetlinkSubscriber::BlackholeDiscard,
             metrics,
         )?;
         Ok(Self {
-            handle,
+            requests: Some(requests),
             kernel_route_events: Some(events),
         })
+    }
+
+    /// Clone the programming handle, opening a fresh connection after one was
+    /// retired.
+    fn request_handle(&mut self) -> Result<rtnetlink::Handle, String> {
+        if self.requests.is_none() {
+            let (requests, _capability) = crate::netlink_request::RequestSocket::connect(
+                rustbgpd_telemetry::metrics::NetlinkSubscriber::BlackholeDiscard.as_str(),
+                false,
+            )?;
+            self.requests = Some(requests);
+            debug!("opened BLACKHOLE netlink request socket");
+        }
+        let requests = self
+            .requests
+            .as_ref()
+            .expect("request socket was just opened");
+        Ok(requests.handle().clone())
+    }
+
+    /// Send one discard add or delete; retire the socket when its reply can no
+    /// longer be trusted.
+    async fn discard_request(
+        &mut self,
+        prefix: Prefix,
+        op: DiscardOp,
+    ) -> Result<(), BlackholeFibError> {
+        use netlink_packet_route::RouteNetlinkMessage;
+        use rtnetlink::packet_core::{
+            NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REQUEST, NetlinkMessage,
+        };
+
+        let handle = match self.request_handle() {
+            Ok(handle) => handle,
+            Err(error) => return Err(BlackholeFibError::Known(error)),
+        };
+        let route = build_blackhole_route(prefix);
+        let message = match op {
+            DiscardOp::Install => {
+                let mut message = NetlinkMessage::from(RouteNetlinkMessage::NewRoute(route));
+                message.header.flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
+                message
+            }
+            DiscardOp::Remove => {
+                let mut message = NetlinkMessage::from(RouteNetlinkMessage::DelRoute(route));
+                message.header.flags = NLM_F_REQUEST | NLM_F_ACK;
+                message
+            }
+        };
+        let outcome = crate::netlink_request::request_route_ack(
+            &handle,
+            message,
+            op.action(),
+            matches!(op, DiscardOp::Remove),
+        )
+        .await;
+        if outcome.retires_socket() {
+            self.requests = None;
+        }
+        discard_outcome(outcome, op)
     }
 }
 
@@ -1599,43 +2021,40 @@ impl LinuxBlackholeFib {
 impl BlackholeFib for LinuxBlackholeFib {
     fn dump(
         &mut self,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<KernelRouteEntry>, String>> + Send + '_>> {
-        Box::pin(async move { dump_main_table_routes(&self.handle).await })
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<KernelRouteEntry>, BlackholeFibError>> + Send + '_>>
+    {
+        Box::pin(async move {
+            let handle = match self.request_handle() {
+                Ok(handle) => handle,
+                Err(error) => return Err(BlackholeFibError::Known(error)),
+            };
+            let result = dump_main_table_routes(&handle).await;
+            if result.is_err() {
+                // A dump that did not reach its terminating message leaves the
+                // reply stream in an unknown position; the next pass starts
+                // from a fresh socket.
+                self.requests = None;
+            }
+            result
+        })
     }
 
     fn install(
         &mut self,
         prefix: Prefix,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
-        Box::pin(async move {
-            let msg = build_blackhole_route(prefix);
-            self.handle
-                .route()
-                .add(msg)
-                .execute()
-                .await
-                .map_err(|e| format!("kernel route add: {e}"))
-        })
+    ) -> Pin<Box<dyn Future<Output = Result<(), BlackholeFibError>> + Send + '_>> {
+        Box::pin(self.discard_request(prefix, DiscardOp::Install))
     }
 
     fn remove(
         &mut self,
         prefix: Prefix,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
-        Box::pin(async move {
-            let msg = build_blackhole_route(prefix);
-            match self.handle.route().del(msg).execute().await {
-                Ok(()) => Ok(()),
-                Err(e) => {
-                    if matches!(netlink_errno(&e), Some(code) if is_idempotent_route_delete_errno(code))
-                    {
-                        Ok(())
-                    } else {
-                        Err(format!("kernel route del: {e}"))
-                    }
-                }
-            }
-        })
+    ) -> Pin<Box<dyn Future<Output = Result<(), BlackholeFibError>> + Send + '_>> {
+        Box::pin(self.discard_request(prefix, DiscardOp::Remove))
+    }
+
+    fn reset_after_timeout(&mut self) {
+        self.requests = None;
     }
 
     fn take_kernel_route_events(&mut self) -> Option<mpsc::Receiver<KernelRouteEvent>> {
@@ -1643,35 +2062,108 @@ impl BlackholeFib for LinuxBlackholeFib {
     }
 }
 
-/// One v4 + one v6 netlink dump per pass, parsed into main-table
-/// entries. This replaces the previous per-candidate full-table scans —
-/// the route count parsed per pass is now independent of how many
-/// blackhole candidates exist.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiscardOp {
+    Install,
+    Remove,
+}
+
+#[cfg(target_os = "linux")]
+impl DiscardOp {
+    fn action(self) -> &'static str {
+        match self {
+            Self::Install => "add",
+            Self::Remove => "del",
+        }
+    }
+}
+
+/// The one conversion from a shared request outcome to the worker's result.
+#[cfg(target_os = "linux")]
+fn discard_outcome(
+    outcome: crate::netlink_request::RequestOutcome,
+    op: DiscardOp,
+) -> Result<(), BlackholeFibError> {
+    use crate::netlink_request::RequestOutcome;
+
+    match outcome {
+        RequestOutcome::Confirmed => Ok(()),
+        RequestOutcome::Rejected(error) => Err(BlackholeFibError::Known(format!(
+            "kernel route {}: {error}",
+            op.action()
+        ))),
+        RequestOutcome::Build(error) | RequestOutcome::NotSent(error) => {
+            Err(BlackholeFibError::Known(error))
+        }
+        RequestOutcome::Unconfirmed(reason) => Err(BlackholeFibError::Unconfirmed(reason)),
+    }
+}
+
+/// One v4 + one v6 main-table dump per pass, parsed into entries.
 #[cfg(target_os = "linux")]
 async fn dump_main_table_routes(
     handle: &rtnetlink::Handle,
-) -> Result<Vec<KernelRouteEntry>, String> {
-    use futures::TryStreamExt;
+) -> Result<Vec<KernelRouteEntry>, BlackholeFibError> {
     use rtnetlink::RouteMessageBuilder;
 
     let mut entries = Vec::new();
-    let queries = [
-        RouteMessageBuilder::<std::net::Ipv4Addr>::new().build(),
-        RouteMessageBuilder::<std::net::Ipv6Addr>::new().build(),
-    ];
-    for query in queries {
-        let mut stream = handle.route().get(query).execute();
-        while let Some(route) = stream
-            .try_next()
-            .await
-            .map_err(|e| format!("kernel route dump: {e}"))?
-        {
-            if let Some(entry) = kernel_route_entry(&route) {
-                entries.push(entry);
-            }
-        }
+    for (label, query) in [
+        (
+            "IPv4",
+            RouteMessageBuilder::<std::net::Ipv4Addr>::new().build(),
+        ),
+        (
+            "IPv6",
+            RouteMessageBuilder::<std::net::Ipv6Addr>::new().build(),
+        ),
+    ] {
+        dump_table_routes(handle, label, query, &mut entries).await?;
     }
     Ok(entries)
+}
+
+/// Run one route-dump request until `NLMSG_DONE`; a stream that ends first is a
+/// partial snapshot.
+#[cfg(target_os = "linux")]
+async fn dump_table_routes(
+    handle: &rtnetlink::Handle,
+    label: &str,
+    query: netlink_packet_route::route::RouteMessage,
+    entries: &mut Vec<KernelRouteEntry>,
+) -> Result<(), BlackholeFibError> {
+    use futures::StreamExt;
+    use netlink_packet_route::RouteNetlinkMessage;
+    use rtnetlink::packet_core::NetlinkPayload;
+
+    let responses = crate::netlink_request::request_dump(handle, label, query)?;
+    let mut responses = std::pin::pin!(responses);
+    while let Some(response) = responses.next().await {
+        if let Some(terminal) = crate::netlink_request::dump_terminal(&response, label) {
+            terminal?;
+            return Ok(());
+        }
+        if let NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(route)) = response.payload
+            && let Some(entry) = kernel_route_entry(&route)
+        {
+            entries.push(entry);
+        }
+    }
+    Err(crate::netlink_request::dump_ended(label).into())
+}
+
+/// A partial or unexpected reply stream may have applied discard writes, so it
+/// is unconfirmed; a refusal or an unsent request is a known failure.
+#[cfg(target_os = "linux")]
+impl From<crate::netlink_request::DumpError> for BlackholeFibError {
+    fn from(error: crate::netlink_request::DumpError) -> Self {
+        use crate::netlink_request::DumpError;
+
+        match error {
+            DumpError::Incomplete(message) => Self::Unconfirmed(message),
+            DumpError::NotSent(message) | DumpError::Kernel(message) => Self::Known(message),
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1773,19 +2265,6 @@ fn route_has_ownership_marker(msg: &netlink_packet_route::route::RouteMessage) -
     msg.header.protocol == RouteProtocol::Bgp && msg.header.kind == RouteType::BlackHole
 }
 
-#[cfg(target_os = "linux")]
-fn is_idempotent_route_delete_errno(code: i32) -> bool {
-    code == libc::ENOENT || code == libc::ESRCH
-}
-
-#[cfg(target_os = "linux")]
-fn netlink_errno(err: &rtnetlink::Error) -> Option<i32> {
-    match err {
-        rtnetlink::Error::NetlinkError(msg) => Some(msg.raw_code().unsigned_abs().cast_signed()),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -1813,6 +2292,15 @@ pub(super) mod tests {
         fail_install: HashMap<Prefix, String>,
         fail_remove: HashMap<Prefix, String>,
         fail_dump: Option<String>,
+        /// Request futures that never settle, so a pass without a reply
+        /// deadline hangs in the kernel step. `hang_install` leaves the
+        /// kernel untouched; `hang_after_apply` applies the row first,
+        /// modelling an acknowledgement lost after the kernel accepted
+        /// the request. Each set entry is consumed by one request.
+        hang_install: HashSet<Prefix>,
+        hang_after_apply: HashSet<Prefix>,
+        hang_remove: HashSet<Prefix>,
+        hang_dump: bool,
         receipt: Option<BTreeSet<Prefix>>,
         receipt_disk: Option<BTreeSet<Prefix>>,
         receipt_path: Option<PathBuf>,
@@ -1848,12 +2336,17 @@ pub(super) mod tests {
     impl BlackholeFib for FakeFib {
         fn dump(
             &mut self,
-        ) -> Pin<Box<dyn Future<Output = Result<Vec<KernelRouteEntry>, String>> + Send + '_>>
-        {
+        ) -> Pin<
+            Box<dyn Future<Output = Result<Vec<KernelRouteEntry>, BlackholeFibError>> + Send + '_>,
+        > {
             self.dump_calls += 1;
+            let hang = self.hang_dump;
             Box::pin(async move {
+                if hang {
+                    std::future::pending::<()>().await;
+                }
                 if let Some(error) = &self.fail_dump {
-                    return Err(error.clone());
+                    return Err(BlackholeFibError::Known(error.clone()));
                 }
                 let mut entries: Vec<KernelRouteEntry> = self
                     .installed
@@ -1878,7 +2371,7 @@ pub(super) mod tests {
         fn install(
             &mut self,
             prefix: Prefix,
-        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        ) -> Pin<Box<dyn Future<Output = Result<(), BlackholeFibError>> + Send + '_>> {
             self.install_calls.push(prefix);
             if let Some(counter) = &self.install_counter {
                 counter.fetch_add(1, Ordering::SeqCst);
@@ -1886,12 +2379,20 @@ pub(super) mod tests {
             if let Some(log) = &self.install_log {
                 log.lock().unwrap().push(prefix);
             }
+            let hang = self.hang_install.remove(&prefix);
+            let hang_after_apply = self.hang_after_apply.remove(&prefix);
             Box::pin(async move {
                 assert!(receipt_names(self.receipt_path.as_deref(), prefix));
                 if let Some(error) = self.fail_install.get(&prefix) {
-                    return Err(error.clone());
+                    return Err(BlackholeFibError::Known(error.clone()));
+                }
+                if hang {
+                    std::future::pending::<()>().await;
                 }
                 self.installed.insert(prefix);
+                if hang_after_apply {
+                    std::future::pending::<()>().await;
+                }
                 if let Some(path) = &self.crash_receipt {
                     self.crash_snapshot = std::fs::read(path).ok();
                 }
@@ -1902,12 +2403,16 @@ pub(super) mod tests {
         fn remove(
             &mut self,
             prefix: Prefix,
-        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        ) -> Pin<Box<dyn Future<Output = Result<(), BlackholeFibError>> + Send + '_>> {
             self.remove_calls.push(prefix);
+            let hang = self.hang_remove.remove(&prefix);
             Box::pin(async move {
                 assert!(receipt_names(self.receipt_path.as_deref(), prefix));
                 if let Some(error) = self.fail_remove.get(&prefix) {
-                    return Err(error.clone());
+                    return Err(BlackholeFibError::Known(error.clone()));
+                }
+                if hang {
+                    std::future::pending::<()>().await;
                 }
                 self.installed.remove(&prefix);
                 if let Some(path) = &self.crash_receipt {
@@ -2608,6 +3113,7 @@ pub(super) mod tests {
                 config.install_rate_per_minute,
                 config.install_burst,
             ),
+            unconfirmed: None,
         };
         reconcile_once(config, &rib_tx, fib, metrics, &status_tx, &mut state).await;
         *owned = state.owned;
@@ -2999,12 +3505,131 @@ pub(super) mod tests {
         assert!(!entry.marker);
     }
 
+    /// Poll `future` once so its request is queued, then leave it pending.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn route_delete_idempotent_errno_set_includes_absent_route_codes() {
-        assert!(is_idempotent_route_delete_errno(libc::ENOENT));
-        assert!(is_idempotent_route_delete_errno(libc::ESRCH));
-        assert!(!is_idempotent_route_delete_errno(libc::EPERM));
+    async fn poll_once<F>(mut future: std::pin::Pin<&mut F>)
+    where
+        F: Future + ?Sized,
+    {
+        std::future::poll_fn(|cx| match future.as_mut().poll(cx) {
+            std::task::Poll::Pending => std::task::Poll::Ready(()),
+            std::task::Poll::Ready(_) => {
+                panic!("future completed before it was expected to pend")
+            }
+        })
+        .await;
+    }
+
+    /// A request socket whose driver is never polled: requests are queued but
+    /// never reach the kernel.
+    #[cfg(target_os = "linux")]
+    #[allow(
+        clippy::type_complexity,
+        reason = "the rtnetlink connection is held apart so the test can drop it"
+    )]
+    fn unpolled_request_fib() -> (
+        rtnetlink::proto::Connection<netlink_packet_route::RouteNetlinkMessage>,
+        LinuxBlackholeFib,
+    ) {
+        let (mut connection, handle, _messages) =
+            rtnetlink::new_connection().expect("open NETLINK_ROUTE");
+        // Set before the driver is spawned; otherwise the terminators are
+        // consumed and a dead connection looks like a clean reply.
+        connection.set_forward_ack(true);
+        connection.set_forward_done(true);
+        let driver = tokio::spawn(std::future::pending::<()>());
+        let fib = LinuxBlackholeFib {
+            requests: Some(crate::netlink_request::RequestSocket::from_parts(
+                handle, driver,
+            )),
+            kernel_route_events: None,
+        };
+        (connection, fib)
+    }
+
+    /// A dropped connection ends the reply stream with no acknowledgement.
+    /// Install, remove and dump alike must report an unknown outcome, never
+    /// success, and retire the socket whose reply can no longer be matched.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn dropped_connection_is_unconfirmed_and_retires_the_socket() {
+        for op in [DiscardOp::Install, DiscardOp::Remove] {
+            let (connection, mut fib) = unpolled_request_fib();
+            let mut request = match op {
+                DiscardOp::Install => fib.install(v4_host(66)),
+                DiscardOp::Remove => fib.remove(v4_host(66)),
+            };
+            poll_once(request.as_mut()).await;
+            drop(connection);
+            let result = request.await;
+            assert!(
+                matches!(result, Err(BlackholeFibError::Unconfirmed(_))),
+                "{op:?} with no confirmation must not report success: {result:?}"
+            );
+            assert!(fib.requests.is_none(), "{op:?} must retire the socket");
+        }
+
+        let (connection, mut fib) = unpolled_request_fib();
+        let mut dump = fib.dump();
+        poll_once(dump.as_mut()).await;
+        drop(connection);
+        let result = dump.await;
+        assert!(
+            matches!(result, Err(BlackholeFibError::Unconfirmed(_))),
+            "a truncated dump must not look complete: {result:?}"
+        );
+        assert!(fib.requests.is_none(), "the dump must retire the socket");
+    }
+
+    /// A connection already gone when the request is built can never have
+    /// submitted it, so it is a known failure, not an unknown outcome.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn closed_connection_is_known_and_retires_the_socket() {
+        let (connection, handle, _messages) =
+            rtnetlink::new_connection().expect("open NETLINK_ROUTE");
+        let driver = tokio::spawn(std::future::pending::<()>());
+        let mut fib = LinuxBlackholeFib {
+            requests: Some(crate::netlink_request::RequestSocket::from_parts(
+                handle, driver,
+            )),
+            kernel_route_events: None,
+        };
+        drop(connection);
+        let result = fib.install(v4_host(66)).await;
+        assert!(
+            matches!(&result, Err(BlackholeFibError::Known(_))),
+            "a request that was never sent is a known failure: {result:?}"
+        );
+        assert!(fib.requests.is_none(), "the dead socket must be retired");
+    }
+
+    /// Retiring the programming socket leaves the kernel route-event feed
+    /// alone, and the next dump reopens it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn reset_after_timeout_retires_only_the_request_socket() {
+        let (connection, handle, _messages) =
+            rtnetlink::new_connection().expect("open NETLINK_ROUTE");
+        drop(connection);
+        let (_event_tx, events) = mpsc::channel(4);
+        let driver = tokio::spawn(std::future::pending::<()>());
+        let mut fib = LinuxBlackholeFib {
+            requests: Some(crate::netlink_request::RequestSocket::from_parts(
+                handle, driver,
+            )),
+            kernel_route_events: Some(events),
+        };
+        fib.reset_after_timeout();
+        assert!(fib.requests.is_none(), "the request socket must be retired");
+        assert!(
+            fib.kernel_route_events.is_some(),
+            "the notification feed must survive a retired request socket"
+        );
+        fib.dump()
+            .await
+            .expect("read-only dump reopens the request socket");
+        assert!(fib.requests.is_some(), "the retired socket was reopened");
     }
 
     #[tokio::test]
@@ -3444,6 +4069,499 @@ pub(super) mod tests {
         assert_eq!(statuses.len(), 1);
         assert_eq!(statuses[0].state, BlackholeState::Failed);
         assert_eq!(statuses[0].reason, "remove_failed");
+    }
+
+    /// One reconcile pass under an outer bound. A request future the fake
+    /// never settles must be bounded by the pass itself; without a
+    /// per-request deadline this returns `None` (with paused time the
+    /// bound fires at once) instead of hanging the suite.
+    async fn bounded_pass(
+        state: &mut ReconcilerState,
+        fib: &mut FakeFib,
+        routes: Vec<Route>,
+    ) -> Option<Vec<BlackholeStatus>> {
+        tokio::time::timeout(Duration::from_secs(120), pass(state, fib, routes))
+            .await
+            .ok()
+    }
+
+    /// A default actor with the given in-memory receipt.
+    fn actor(receipt: impl IntoIterator<Item = Prefix>) -> ReconcilerState {
+        ReconcilerState::new(
+            enabled(),
+            tokio::time::Instant::now() + Duration::from_hours(1),
+            OwnershipState::ephemeral(receipt),
+        )
+    }
+
+    /// An actor whose startup sweep already ran, with confirmed owned rows.
+    fn adopting(owned: &[Prefix], receipt: &[Prefix]) -> ReconcilerState {
+        let mut state = actor(receipt.iter().copied());
+        state.adoption.swept = true;
+        for prefix in owned {
+            state.owned.insert(
+                *prefix,
+                owned_blackhole(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))),
+            );
+        }
+        state
+    }
+
+    /// Read the persisted receipt without going through the live store.
+    fn receipt_file(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("blackhole-owned.json")).unwrap_or_default()
+    }
+
+    /// An install whose reply never arrives may have been applied. The
+    /// receipt is the only evidence that the row can exist, so it must
+    /// survive the pass; the next fresh dump confirms the marker row and
+    /// claims it instead of reinstalling.
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_install_keeps_receipt_until_fresh_dump_confirms_route() {
+        let prefix = v4_host(70);
+        let routes = blackholed(&[prefix]);
+        let mut fib = FakeFib::default();
+        fib.hang_after_apply.insert(prefix);
+        let mut state = actor([]);
+
+        let statuses = bounded_pass(&mut state, &mut fib, routes.clone())
+            .await
+            .expect("an unanswered install must not stall the pass");
+        assert_eq!(fib.install_calls, vec![prefix]);
+        assert!(
+            fib.installed.contains(&prefix),
+            "the fake applied the request"
+        );
+        assert!(
+            state.ownership.prefixes.contains(&prefix),
+            "the receipt must survive an install whose reply was lost"
+        );
+        assert!(
+            !state.owned.contains_key(&prefix),
+            "an unconfirmed install is not ownership"
+        );
+        assert_eq!(
+            reason_of(&statuses, prefix),
+            (BlackholeState::Failed, "install_unknown")
+        );
+
+        let statuses = bounded_pass(&mut state, &mut fib, routes)
+            .await
+            .expect("the confirming pass must complete");
+        assert!(
+            state.owned.contains_key(&prefix),
+            "a fresh dump showing the marker row confirms ownership"
+        );
+        assert!(state.ownership.prefixes.contains(&prefix));
+        assert_eq!(
+            fib.install_calls,
+            vec![prefix],
+            "a confirmed row is claimed, not reinstalled"
+        );
+        assert_eq!(
+            reason_of(&statuses, prefix),
+            (BlackholeState::Installed, "owned")
+        );
+    }
+
+    /// The same lost acknowledgement, but the kernel never applied the
+    /// request. The next fresh dump reports the prefix absent, which
+    /// releases the receipt and retries the install.
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_install_missing_from_fresh_dump_is_released_and_reinstalled() {
+        let prefix = v4_host(71);
+        let routes = blackholed(&[prefix]);
+        let mut fib = FakeFib::default();
+        fib.hang_install.insert(prefix);
+        let mut state = actor([]);
+
+        let statuses = bounded_pass(&mut state, &mut fib, routes.clone())
+            .await
+            .expect("an unanswered install must not stall the pass");
+        assert!(!fib.installed.contains(&prefix));
+        assert!(state.ownership.prefixes.contains(&prefix));
+        assert!(!state.owned.contains_key(&prefix));
+        assert_eq!(
+            reason_of(&statuses, prefix),
+            (BlackholeState::Failed, "install_unknown")
+        );
+
+        let statuses = bounded_pass(&mut state, &mut fib, routes)
+            .await
+            .expect("the settling pass must complete");
+        assert_eq!(fib.install_calls, vec![prefix, prefix]);
+        assert!(state.owned.contains_key(&prefix));
+        assert!(state.ownership.prefixes.contains(&prefix));
+        assert_eq!(
+            reason_of(&statuses, prefix),
+            (BlackholeState::Installed, "installed")
+        );
+    }
+
+    /// A withdrawn prefix whose install was never acknowledged must not
+    /// be dropped from the receipt on withdrawal. A fresh dump showing
+    /// the marker row turns it into confirmed ownership, and the ordinary
+    /// withdrawal removes the kernel row.
+    #[tokio::test(start_paused = true)]
+    async fn withdrawn_unanswered_install_is_removed_after_fresh_dump() {
+        let prefix = v4_host(72);
+        let (dir, _pinned, ownership) = durable_ownership(owned_state::FaultPoint::None);
+        let mut fib = FakeFib::default();
+        fib.hang_after_apply.insert(prefix);
+        let mut state = ReconcilerState::new(
+            enabled(),
+            tokio::time::Instant::now() + Duration::from_hours(1),
+            ownership,
+        );
+        let statuses = bounded_pass(&mut state, &mut fib, blackholed(&[prefix]))
+            .await
+            .expect("an unanswered install must not stall the pass");
+        assert_eq!(
+            reason_of(&statuses, prefix),
+            (BlackholeState::Failed, "install_unknown")
+        );
+        assert!(
+            receipt_file(dir.path()).contains(&format!("\"{prefix}\"")),
+            "the unknown install must be durably receipted after the pass"
+        );
+
+        bounded_pass(&mut state, &mut fib, Vec::new())
+            .await
+            .expect("the withdrawal pass must complete");
+        assert_eq!(fib.remove_calls, vec![prefix]);
+        assert!(!fib.installed.contains(&prefix));
+        assert!(state.owned.is_empty());
+        assert!(state.ownership.prefixes.is_empty());
+        assert_eq!(
+            receipt_file(dir.path()),
+            "",
+            "the settled and removed prefix is durably released"
+        );
+    }
+
+    /// A failed dump cannot confirm or deny an uncertain install, so the
+    /// receipt and the kernel row must be left alone; a later withdrawal
+    /// must not delete a row it cannot first verify.
+    #[tokio::test(start_paused = true)]
+    async fn failed_dump_keeps_withdrawn_unanswered_install_receipt() {
+        let prefix = v4_host(73);
+        let mut fib = FakeFib::default();
+        fib.hang_after_apply.insert(prefix);
+        let mut state = actor([]);
+        let advertised = vec![route(
+            prefix,
+            RouteOrigin::Ebgp,
+            vec![rustbgpd_wire::COMMUNITY_BLACKHOLE],
+        )];
+        bounded_pass(&mut state, &mut fib, advertised)
+            .await
+            .expect("an unanswered install must not stall the pass");
+
+        fib.fail_dump = Some("netlink dump down".to_string());
+        bounded_pass(&mut state, &mut fib, Vec::new())
+            .await
+            .expect("a degraded pass must still complete");
+        assert!(state.ownership.prefixes.contains(&prefix));
+        assert!(!state.owned.contains_key(&prefix));
+        assert_eq!(fib.remove_calls.as_slice(), &[] as &[Prefix]);
+        assert!(fib.installed.contains(&prefix));
+    }
+
+    /// An unanswered dump retires the kernel connection for the pass: no
+    /// install or remove may run on a socket whose replies cannot be
+    /// matched, and every removal would otherwise burn its own deadline.
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_dump_degrades_without_touching_owned_rows() {
+        let owned = v4_host(74);
+        let desired = v4_host(75);
+        let mut fib = FakeFib {
+            hang_dump: true,
+            ..FakeFib::default()
+        };
+        fib.installed.insert(owned);
+        let mut state = adopting(&[owned], &[owned]);
+
+        let statuses = bounded_pass(&mut state, &mut fib, blackholed(&[desired]))
+            .await
+            .expect("an unanswered dump must be bounded by the pass");
+        assert_eq!(fib.dump_calls, 1);
+        assert_eq!(fib.install_calls.as_slice(), &[] as &[Prefix]);
+        assert_eq!(fib.remove_calls.as_slice(), &[] as &[Prefix]);
+        assert!(state.owned.contains_key(&owned));
+        assert!(state.ownership.prefixes.contains(&owned));
+        assert_eq!(
+            reason_of(&statuses, desired),
+            (BlackholeState::Failed, "dump_failed")
+        );
+    }
+
+    /// One unanswered install ends the pass's kernel work. A candidate
+    /// whose request was never sent is not uncertain: it is released from
+    /// the write-ahead receipt rather than left for the next snapshot.
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_install_stops_the_batch_after_one_deadline() {
+        let first = v4_host(76);
+        let second = v4_host(77);
+        let mut fib = FakeFib::default();
+        fib.hang_after_apply.insert(first);
+        let (_dir, pinned, ownership) = durable_ownership(owned_state::FaultPoint::None);
+        let mut state = ReconcilerState::new(enabled(), deferred_adoption().reap_after, ownership);
+        let routes = blackholed(&[first, second]);
+
+        let statuses = bounded_pass(&mut state, &mut fib, routes)
+            .await
+            .expect("an unanswered install must not stall the pass");
+        assert_eq!(
+            fib.install_calls,
+            vec![first],
+            "the second request must not start its own deadline"
+        );
+        assert!(state.ownership.prefixes.contains(&first));
+        assert!(
+            !state.ownership.prefixes.contains(&second),
+            "a request never sent is known not applied"
+        );
+        assert_eq!(
+            reason_of(&statuses, first),
+            (BlackholeState::Failed, "install_unknown")
+        );
+        assert_eq!(
+            reason_of(&statuses, second),
+            (BlackholeState::Failed, "kernel_unresponsive")
+        );
+
+        // A second writer installs the same marker we would have sent.
+        // Restart with no BGP intent and an expired reap deferral.
+        drop(state);
+        fib.installed.insert(second);
+        let mut restarted = ReconcilerState::new(
+            enabled(),
+            reapable_adoption().reap_after,
+            OwnershipState::load(Some(pinned)),
+        );
+        assert_eq!(restarted.ownership.prefixes, [first].into());
+        pass(&mut restarted, &mut fib, Vec::new()).await;
+        assert_eq!(fib.remove_calls, [first]);
+        assert_eq!(fib.installed, [second].into());
+    }
+
+    /// An unanswered remove keeps ownership and stops the pass's kernel
+    /// work, exactly like a known remove error but with the outcome
+    /// recorded as unknown.
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_remove_keeps_ownership_and_stops_the_batch() {
+        let first = v4_host(78);
+        let second = v4_host(79);
+        let new = v4_host(80);
+        let mut fib = FakeFib::default();
+        fib.installed.extend([first, second]);
+        fib.hang_remove.extend([first, second]);
+        let mut state = adopting(&[first, second], &[first, second]);
+
+        let statuses = bounded_pass(&mut state, &mut fib, blackholed(&[new]))
+            .await
+            .expect("an unanswered remove must not stall the pass");
+        let &[attempted] = fib.remove_calls.as_slice() else {
+            panic!("expected exactly one delete, got {:?}", fib.remove_calls);
+        };
+        let skipped = if attempted == first { second } else { first };
+        assert_eq!(fib.install_calls.as_slice(), &[] as &[Prefix]);
+        assert!(state.owned.contains_key(&first));
+        assert!(state.owned.contains_key(&second));
+        assert!(state.ownership.prefixes.contains(&first));
+        assert!(state.ownership.prefixes.contains(&second));
+        assert_eq!(
+            reason_of(&statuses, attempted),
+            (BlackholeState::Failed, "remove_unknown")
+        );
+        assert_eq!(
+            reason_of(&statuses, skipped),
+            (BlackholeState::Failed, "kernel_unresponsive")
+        );
+        assert_eq!(
+            reason_of(&statuses, new),
+            (BlackholeState::Failed, "kernel_unresponsive"),
+            "an install the interrupted pass skipped must still be visible"
+        );
+    }
+
+    /// An unanswered delete is not retried on evidence that cannot settle it:
+    /// neither a degraded pass after a known dump failure nor shutdown drain
+    /// may issue the delete again. Only a fresh snapshot releases ownership.
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_remove_waits_for_a_fresh_dump_before_any_retry() {
+        let prefix = v4_host(81);
+        let mut fib = FakeFib::default();
+        fib.installed.insert(prefix);
+        fib.hang_remove.insert(prefix);
+        let mut state = adopting(&[prefix], &[prefix]);
+
+        let statuses = bounded_pass(&mut state, &mut fib, Vec::new())
+            .await
+            .expect("an unanswered remove must not stall the pass");
+        assert_eq!(
+            reason_of(&statuses, prefix),
+            (BlackholeState::Failed, "remove_unknown")
+        );
+        assert!(state.owned.contains_key(&prefix));
+        assert!(state.ownership.prefixes.contains(&prefix));
+
+        fib.fail_dump = Some("netlink dump down".to_string());
+        bounded_pass(&mut state, &mut fib, Vec::new())
+            .await
+            .expect("a degraded pass must still complete");
+        assert_eq!(
+            fib.remove_calls,
+            vec![prefix],
+            "no delete on evidence that cannot settle the first one"
+        );
+        assert!(state.owned.contains_key(&prefix));
+        assert!(state.ownership.prefixes.contains(&prefix));
+
+        let metrics = BgpMetrics::with_registry(Registry::new());
+        drain_owned(&mut fib, &metrics, &mut state).await;
+        assert_eq!(
+            fib.remove_calls,
+            vec![prefix],
+            "shutdown must not retry an unsettled delete"
+        );
+        assert!(state.owned.contains_key(&prefix));
+        assert!(state.ownership.prefixes.contains(&prefix));
+
+        fib.fail_dump = None;
+        fib.installed.remove(&prefix);
+        bounded_pass(&mut state, &mut fib, Vec::new())
+            .await
+            .expect("the settling pass must complete");
+        assert!(state.owned.is_empty());
+        assert!(state.ownership.prefixes.is_empty());
+        assert_eq!(
+            fib.remove_calls,
+            vec![prefix],
+            "the fresh snapshot settled it without another delete"
+        );
+    }
+
+    /// An unknown reap delete keeps its pending adoption. A fresh dump that
+    /// shows the row gone must release the receipt and the pending row
+    /// together: a retried reap that found the receipt already clear would
+    /// disable ownership for every later install.
+    #[tokio::test(start_paused = true)]
+    async fn settled_lost_reap_keeps_ownership_available() {
+        let leftover = v4_host(82);
+        let new = v4_host(83);
+        let mut fib = FakeFib::default();
+        fib.installed.insert(leftover);
+        fib.hang_remove.insert(leftover);
+        let mut state = actor([leftover]);
+        state.adoption = reapable_adoption();
+        state.adoption.swept = true;
+        state.adoption.pending.insert(leftover);
+
+        let statuses = bounded_pass(&mut state, &mut fib, Vec::new())
+            .await
+            .expect("an unanswered reap must not stall the pass");
+        assert_eq!(
+            reason_of(&statuses, leftover),
+            (BlackholeState::Failed, "remove_unknown")
+        );
+        assert!(state.adoption.pending.contains(&leftover));
+        assert!(state.ownership.prefixes.contains(&leftover));
+
+        fib.installed.remove(&leftover);
+        bounded_pass(&mut state, &mut fib, Vec::new())
+            .await
+            .expect("the settling pass must complete");
+        assert!(state.adoption.pending.is_empty());
+        assert!(state.ownership.prefixes.is_empty());
+        assert!(
+            state.ownership.available,
+            "settling the reap must not disable ownership"
+        );
+
+        let statuses = bounded_pass(&mut state, &mut fib, blackholed(&[new]))
+            .await
+            .expect("the install pass must complete");
+        assert_eq!(
+            reason_of(&statuses, new),
+            (BlackholeState::Installed, "installed")
+        );
+        assert!(state.owned.contains_key(&new));
+    }
+
+    /// A lost reap ACK while the startup prune is still incomplete. The
+    /// retried prune sees the row already gone and drops the receipt
+    /// before settlement runs; settlement's second release then disables
+    /// ownership. The unknown delete must be settled from the fresh dump
+    /// before the sweep, for both an absent row and a foreign replacement.
+    #[tokio::test(start_paused = true)]
+    async fn lost_reap_ack_during_incomplete_sweep_keeps_ownership_available() {
+        for became_foreign in [false, true] {
+            let live = v4_host(84);
+            let absent = v4_host(85);
+            let new = v4_host(86);
+            let (_dir, ownership) = ownership_with_receipt(&[live, absent]);
+            ownership
+                .store
+                .as_ref()
+                .unwrap()
+                .fail_next_writes
+                .store(1, Ordering::Relaxed);
+            // A real deferral that has already elapsed: the live leftover
+            // is reapable as soon as the first pass sees it.
+            let reap_after = tokio::time::Instant::now() + Duration::from_secs(1);
+            let mut state = ReconcilerState::new(enabled(), reap_after, ownership);
+            let mut fib = FakeFib::default();
+            fib.installed.insert(live);
+            fib.hang_remove.insert(live);
+            tokio::time::advance(Duration::from_secs(2)).await;
+
+            let statuses = bounded_pass(&mut state, &mut fib, Vec::new())
+                .await
+                .expect("an unanswered reap must not stall the pass");
+            assert!(!state.adoption.swept, "the prune write must fail first");
+            assert_eq!(state.adoption.pending, [live].into());
+            assert_eq!(
+                reason_of(&statuses, live),
+                (BlackholeState::Failed, "remove_unknown")
+            );
+            assert!(state.ownership.prefixes.contains(&live));
+
+            // The delete took effect. The fresh dump shows the row absent
+            // or replaced by a foreign row.
+            fib.installed.remove(&live);
+            if became_foreign {
+                fib.foreign.insert(live);
+            }
+            bounded_pass(&mut state, &mut fib, Vec::new())
+                .await
+                .expect("the settling pass must complete");
+            assert!(state.adoption.swept);
+            assert!(
+                state.ownership.available,
+                "foreign={became_foreign}: the retried prune disabled ownership"
+            );
+            assert!(state.adoption.pending.is_empty());
+            assert!(state.ownership.prefixes.is_empty());
+            assert_eq!(
+                fib.remove_calls,
+                vec![live],
+                "the settled delete must not be retried"
+            );
+            if became_foreign {
+                assert!(fib.foreign.contains(&live), "a foreign row was deleted");
+            }
+
+            let statuses = bounded_pass(&mut state, &mut fib, blackholed(&[new]))
+                .await
+                .expect("the install pass must complete");
+            assert_eq!(
+                reason_of(&statuses, new),
+                (BlackholeState::Installed, "installed"),
+                "foreign={became_foreign}: ownership stayed disabled"
+            );
+            assert!(state.owned.contains_key(&new));
+        }
     }
 
     #[tokio::test]
@@ -5252,6 +6370,71 @@ pub(super) mod tests {
                     .any(|row| row.contains(gateway) && row.contains("metric 100")),
                 "{text} foreign static row deleted: {rows}"
             );
+        }
+    }
+
+    /// Privileged netns proof: the kernel route-event observer keeps
+    /// delivering v4 and v6 route changes after the programming socket is
+    /// retired, so a lost reply cannot silently drop kernel-side drift
+    /// repair. Run via
+    /// `bash crates/evpn-linux/tests/docker/run-netns-tests.sh blackhole_discard`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn netns_blackhole_discard_route_events_survive_programming_socket_retirement() {
+        if !enter_blackhole_netns(
+            "netns_blackhole_discard_route_events_survive_programming_socket_retirement",
+        ) {
+            return;
+        }
+
+        let metrics = BgpMetrics::with_registry(Registry::new());
+        let mut fib = LinuxBlackholeFib::connect(metrics).expect("netlink connect");
+        let mut events = fib
+            .take_kernel_route_events()
+            .expect("kernel route-event subscription");
+        // The same retirement a lost request reply applies.
+        fib.reset_after_timeout();
+        assert!(fib.requests.is_none(), "the programming socket was retired");
+
+        let v4_route = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24));
+        let v6_route = Prefix::V6(Ipv6Prefix::new(
+            Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 0),
+            64,
+        ));
+        ip_cmd(&[
+            "route",
+            "add",
+            "blackhole",
+            "198.51.100.0/24",
+            "metric",
+            "4242",
+        ]);
+        ip_cmd(&[
+            "-6",
+            "route",
+            "add",
+            "blackhole",
+            "2001:db8:2::/64",
+            "metric",
+            "4242",
+        ]);
+
+        let mut seen_v4 = false;
+        let mut seen_v6 = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !(seen_v4 && seen_v6) {
+            let event = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("kernel route event after programming-socket retirement")
+                .expect("kernel route-event stream still open");
+            if event.kind != KernelRouteEventKind::New {
+                continue;
+            }
+            match event.prefix {
+                Some(prefix) if prefix == v4_route => seen_v4 = true,
+                Some(prefix) if prefix == v6_route => seen_v6 = true,
+                _ => {}
+            }
         }
     }
 }

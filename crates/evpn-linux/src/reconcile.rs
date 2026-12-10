@@ -1899,7 +1899,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                 );
                             }
                         }
-                        for (&(ifindex, next_hop), &vrf_id) in &dump.neighbors {
+                        for (&(ifindex, next_hop), row) in &dump.neighbors {
+                            let vrf_id = row.vrf_id;
                             if !self
                                 .state
                                 .l3_owned
@@ -4225,7 +4226,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 continue;
             }
             let res = match row.target {
-                AdoptedL3VxlanFdbTarget::SingleDst => {
+                AdoptedL3VxlanFdbTarget::SingleDst { .. } => {
                     let op = DataplaneOp::RemoveL3VxlanFdb {
                         vrf_id: row.vrf_id,
                         l3vxlan_ifindex: ifindex,

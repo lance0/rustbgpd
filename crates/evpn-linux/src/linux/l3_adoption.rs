@@ -55,7 +55,7 @@ use rustbgpd_evpn::{EvpnIpPrefixValue, MacAddress};
 
 use crate::error::DataplaneError;
 use crate::l3_adoption::{
-    AdoptedL3Route, AdoptedL3VxlanFdb, AdoptedL3VxlanFdbTarget, L3AdoptionDump,
+    AdoptedL3Neighbor, AdoptedL3Route, AdoptedL3VxlanFdb, AdoptedL3VxlanFdbTarget, L3AdoptionDump,
 };
 
 use super::ip_vrf;
@@ -207,13 +207,13 @@ pub(crate) fn classify_foreign_route(
 /// not adopted either: the ADR-0082 decision 4 stamp-or-legacy
 /// migration window closed once v0.38.0 shipped stamping on every
 /// install site, so absence means "not ours".
-/// Returns the `(ifindex, next_hop) → vrf_id` pair the
-/// adoption dump records, or `None` for foreign / unmanaged rows.
+/// Keeps the observed router MAC if present; adoption eligibility does
+/// not depend on the presence of a link-layer address.
 #[must_use]
 pub(crate) fn classify_adoption_neighbor(
     msg: &NeighbourMessage,
     managed_l3vxlan: &HashMap<u32, IpVrfId>,
-) -> Option<((u32, IpAddr), IpVrfId)> {
+) -> Option<((u32, IpAddr), AdoptedL3Neighbor)> {
     let ifindex = msg.header.ifindex;
     let vrf_id = managed_l3vxlan.get(&ifindex).copied()?;
     if !state_has_permanent(msg.header.state)
@@ -232,7 +232,13 @@ pub(crate) fn classify_adoption_neighbor(
         NeighbourAttribute::Destination(NeighbourAddress::Inet6(v6)) => Some(IpAddr::V6(*v6)),
         _ => None,
     })?;
-    Some(((ifindex, next_hop), vrf_id))
+    Some((
+        (ifindex, next_hop),
+        AdoptedL3Neighbor {
+            vrf_id,
+            router_mac: super::notify::extract_mac(msg),
+        },
+    ))
 }
 
 /// LAN-283 foreign-neighbor classifier: a row on a managed L3VXLAN
@@ -322,14 +328,7 @@ pub(crate) fn classify_adoption_l3vxlan_fdb(
     if extract_protocol(msg).is_some_and(|p| p != RouteProtocol::Bgp) {
         return None;
     }
-    let router_mac = msg.attributes.iter().find_map(|attr| match attr {
-        NeighbourAttribute::LinkLayerAddress(bytes) if bytes.len() == 6 => {
-            let mut arr = [0u8; 6];
-            arr.copy_from_slice(bytes);
-            Some(MacAddress::new(arr))
-        }
-        _ => None,
-    })?;
+    let router_mac = super::notify::extract_mac(msg)?;
     let target = if let Some(nh_id) = extract_nh_id(msg) {
         if !crate::nh_id_alloc::NhIdAllocator::is_l3_nhg(nh_id) {
             return None;
@@ -341,7 +340,11 @@ pub(crate) fn classify_adoption_l3vxlan_fdb(
         {
             return None;
         }
-        AdoptedL3VxlanFdbTarget::SingleDst
+        let dst = msg.attributes.iter().find_map(|attr| match attr {
+            NeighbourAttribute::Destination(addr) => super::fdb::neighbour_address_ip(addr),
+            _ => None,
+        });
+        AdoptedL3VxlanFdbTarget::SingleDst { dst }
     };
     Some(((ifindex, router_mac), AdoptedL3VxlanFdb { vrf_id, target }))
 }
@@ -514,8 +517,8 @@ async fn dump_neighbors_one_family(
     while let Some(msg) = stream.try_next().await.map_err(|e| {
         DataplaneError::Other(format!("L3 adoption neighbor dump ({family:?}): {e}"))
     })? {
-        if let Some((key, vrf_id)) = classify_adoption_neighbor(&msg, managed_l3vxlan) {
-            out.neighbors.insert(key, vrf_id);
+        if let Some((key, row)) = classify_adoption_neighbor(&msg, managed_l3vxlan) {
+            out.neighbors.insert(key, row);
         } else if let Some(key) = classify_foreign_neighbor(&msg, managed_l3vxlan) {
             out.foreign_neighbors.insert(key);
         }
@@ -934,6 +937,64 @@ mod tests {
         );
     }
 
+    #[test]
+    fn observation_distinguishes_neighbor_mac_at_the_same_key() {
+        let observed = |mac| {
+            let msg = with_protocol(
+                neigh_msg(
+                    AddressFamily::Inet,
+                    42,
+                    NeighbourState::Permanent,
+                    NeighbourFlags::ExtLearned,
+                    Some(Ipv4Addr::new(10, 0, 0, 2)),
+                    Some(mac),
+                ),
+                RouteProtocol::Bgp,
+            );
+            classify_adoption_neighbor(&msg, &managed(&[(42, 101)])).unwrap()
+        };
+        assert_ne!(observed([2, 0, 0, 0, 0, 1]), observed([2, 0, 0, 0, 0, 2]));
+        assert_eq!(
+            observed([2, 0, 0, 0, 0, 1]).1.router_mac,
+            Some(MacAddress::new([2, 0, 0, 0, 0, 1]))
+        );
+    }
+
+    #[test]
+    fn observation_distinguishes_fdb_destination_at_the_same_key() {
+        let observed = |dst: &[u8]| {
+            let mut msg = neigh_msg(
+                AddressFamily::Bridge,
+                42,
+                NeighbourState::Permanent,
+                NeighbourFlags::Own | NeighbourFlags::ExtLearned,
+                None,
+                Some([2, 0, 0, 0, 0, 1]),
+            );
+            // AF_BRIDGE dumps decode NDA_DST as raw IPv4 or IPv6 octets.
+            msg.attributes
+                .push(NeighbourAttribute::Destination(NeighbourAddress::Other(
+                    dst.to_vec(),
+                )));
+            classify_adoption_l3vxlan_fdb(&msg, &managed(&[(42, 101)])).unwrap()
+        };
+        assert_ne!(observed(&[192, 0, 2, 1]), observed(&[192, 0, 2, 2]));
+        for ip in [IpAddr::from([192, 0, 2, 1]), IpAddr::from([0xab; 16])] {
+            let row = match ip {
+                IpAddr::V4(v4) => observed(&v4.octets()),
+                IpAddr::V6(v6) => observed(&v6.octets()),
+            };
+            assert_eq!(
+                row.1.target,
+                AdoptedL3VxlanFdbTarget::SingleDst { dst: Some(ip) }
+            );
+        }
+        assert_eq!(
+            observed(&[0; 5]).1.target,
+            AdoptedL3VxlanFdbTarget::SingleDst { dst: None }
+        );
+    }
+
     // ── neighbor classifier ──
 
     #[test]
@@ -1026,7 +1087,13 @@ mod tests {
         );
         assert_eq!(
             classify_adoption_neighbor(&msg, &managed(&[(42, 101)])),
-            Some(((42, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))), vrf_id(101))),
+            Some((
+                (42, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
+                AdoptedL3Neighbor {
+                    vrf_id: vrf_id(101),
+                    router_mac: None
+                },
+            )),
         );
     }
 
@@ -1094,7 +1161,7 @@ mod tests {
             classify_adoption_l3vxlan_fdb(&msg, &managed(&[(42, 101)])),
             Some((
                 (42, MacAddress::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01])),
-                adopted_fdb(101, AdoptedL3VxlanFdbTarget::SingleDst),
+                adopted_fdb(101, AdoptedL3VxlanFdbTarget::SingleDst { dst: None }),
             )),
         );
     }
@@ -1244,7 +1311,7 @@ mod tests {
             classify_adoption_l3vxlan_fdb(&msg, &managed(&[(42, 101)])),
             Some((
                 (42, MacAddress::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01])),
-                adopted_fdb(101, AdoptedL3VxlanFdbTarget::SingleDst),
+                adopted_fdb(101, AdoptedL3VxlanFdbTarget::SingleDst { dst: None }),
             )),
         );
     }
@@ -1291,7 +1358,7 @@ mod tests {
             classify_adoption_l3vxlan_fdb(&msg, &managed(&[(42, 101)])),
             Some((
                 (42, MacAddress::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01])),
-                adopted_fdb(101, AdoptedL3VxlanFdbTarget::SingleDst),
+                adopted_fdb(101, AdoptedL3VxlanFdbTarget::SingleDst { dst: None }),
             )),
         );
     }
