@@ -352,7 +352,7 @@ fn parse_fdb_entry(msg: &NeighbourMessage, cache: &LinkCache) -> Option<FdbSnaps
 /// attribute by the message's address family, and an `AF_BRIDGE` FDB
 /// dump is neither `Inet` nor `Inet6`, so a real kernel row arrives as
 /// raw `Other` bytes: 4 octets for an IPv4 VTEP, 16 for IPv6.
-fn neighbour_address_ip(addr: &NeighbourAddress) -> Option<IpAddr> {
+pub(super) fn neighbour_address_ip(addr: &NeighbourAddress) -> Option<IpAddr> {
     match addr {
         NeighbourAddress::Inet(v4) => Some(IpAddr::V4(*v4)),
         NeighbourAddress::Inet6(v6) => Some(IpAddr::V6(*v6)),
