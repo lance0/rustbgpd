@@ -219,7 +219,7 @@ async fn established_with(
 }
 
 /// A session for the one test peer that has not connected yet.
-fn idle_session(
+pub(super) fn idle_session(
     rib_tx: mpsc::Sender<RibUpdate>,
     id: u64,
     rib_peer: Option<PeerId>,
