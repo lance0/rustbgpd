@@ -134,8 +134,12 @@ the default `0` disables those warnings. See
 [native gRPC certificate expiry](operations.md#native-grpc-certificate-expiry)
 for metrics, successful-client metadata logs, and bundle-date limits.
 
-Native mTLS accepts TLS 1.2 and TLS 1.3 using the rustls/ring default cipher
-suites; protocol versions and cipher suites have no configuration overrides.
+Native mTLS negotiates TLS 1.3 only, with the `X25519MLKEM768` hybrid
+key-exchange group preferred and P-384 as the only classical group; protocol
+versions, groups and cipher suites have no configuration overrides. A TLS
+1.2-only client, or one that supports neither group, fails the handshake. See
+[TLS protocol and key exchange](security.md#grpc-tls-protocol-and-key-exchange)
+for client behavior and certificate guidance.
 A client whose certificate is trusted can complete TLS without a mapped
 principal, but its RPCs receive `PERMISSION_DENIED` from role authorization.
 

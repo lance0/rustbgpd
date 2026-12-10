@@ -1,0 +1,20 @@
+[package]
+publish = false
+name = "rustbgpd-tls"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "TLS 1.3 policy and X25519MLKEM768 key exchange for rustbgpd's gRPC listener and rbgp"
+readme = "README.md"
+
+[dependencies]
+tokio-rustls.workspace = true
+# ML-KEM-768 for the X25519MLKEM768 hybrid. Pure Rust; the caller supplies
+# all randomness, so the optional `rand` feature stays off. The version is
+# pinned exactly: a bump is a deliberate, reviewed change.
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem768"] }
+zeroize.workspace = true

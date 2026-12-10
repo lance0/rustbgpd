@@ -116,6 +116,9 @@ fn log_tls_client_expiry(
         event = "grpc_tls_client_certificate",
         client = tcp.peer_addr().ok().map(tracing::field::display),
         certificate_not_after_seconds,
+        key_exchange_group = session
+            .negotiated_key_exchange_group()
+            .map(|group| tracing::field::debug(group.name())),
         "accepted gRPC mTLS client certificate"
     );
     if certificate_not_after_seconds.is_some_and(|not_after| {
@@ -4223,18 +4226,18 @@ mod tests {
                     .await
                     .unwrap();
             });
-            // Real TLS 1.2 and 1.3 handshakes, using the production staged server defaults.
-            for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
-                let mut client = connect(addr, client_config(roots.clone(), Some(&valid), version))
-                    .await
-                    .unwrap();
-                assert_eq!(client.get_ref().1.protocol_version(), Some(version.version));
-                let mut byte = [0];
-                tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut byte))
-                    .await
-                    .unwrap()
-                    .unwrap();
-            }
+            // A real TLS 1.3 handshake, using the production staged server defaults.
+            let version = &rustls::version::TLS13;
+            let mut client = connect(addr, client_config(roots.clone(), Some(&valid), version))
+                .await
+                .unwrap();
+            assert_eq!(client.get_ref().1.protocol_version(), Some(version.version));
+            let mut byte = [0];
+            tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut byte))
+                .await
+                .unwrap()
+                .unwrap();
+            drop(client);
             let channel = tonic::transport::Endpoint::from_shared(format!("https://{addr}"))
                 .unwrap()
                 .tls_config(
@@ -4294,6 +4297,23 @@ mod tests {
                 assert_eq!(failure_count(&metrics, reason), 1);
                 assert_eq!(authz_count(&metrics), 1);
             }
+            // A TLS 1.2-only client with a valid certificate is refused during
+            // the handshake and counted, before any RPC authorization.
+            let config = client_config(roots.clone(), Some(&valid), &rustls::version::TLS12);
+            let error = connect(addr, config).await.unwrap_err();
+            assert!(
+                matches!(
+                    error
+                        .get_ref()
+                        .and_then(|error| error.downcast_ref::<rustls::Error>()),
+                    Some(rustls::Error::AlertReceived(
+                        rustls::AlertDescription::ProtocolVersion
+                    ))
+                ),
+                "{error:?}"
+            );
+            assert_eq!(failure_count(&metrics, "tls_error"), 1);
+            assert_eq!(authz_count(&metrics), 1);
             let stalled = TcpStream::connect(addr).await.unwrap();
             tokio::time::timeout(GRPC_TLS_HANDSHAKE_TIMEOUT + Duration::from_secs(2), async {
                 while failure_count(&metrics, "timeout") == 0 {

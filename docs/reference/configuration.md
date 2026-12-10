@@ -759,6 +759,8 @@ rejected at `Config::load`. There is no "TLS-without-mTLS" half-mode by
 design. When enabled, the daemon presents the server certificate, requires
 every client to present a certificate signed by `tls_client_ca_file`, and
 rejects unverified clients at the TLS layer before any gRPC handler runs.
+The listener negotiates TLS 1.3 only, with two key-exchange groups; see
+[TLS protocol and key exchange](security.md#grpc-tls-protocol-and-key-exchange).
 Config loading checks file readability and PEM framing. Both `--check` modes
 also run startup credential staging to parse the TLS material and check the
 cert/key match without binding listeners. SIGHUP

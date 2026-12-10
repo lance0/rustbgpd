@@ -141,6 +141,13 @@ remote_asn = 65002
         command.args(args);
         assert_success(&output(command).await);
     }
+    // rbgp and the listener prefer the same post-quantum hybrid group.
+    let logs = fs::read_to_string(&log).unwrap();
+    assert!(
+        logs.contains(r#""key_exchange_group":"X25519MLKEM768""#),
+        "{logs}"
+    );
+    assert!(!logs.contains("secp384r1"), "{logs}");
     let token = dir.join("bearer.token");
     fs::write(&token, "private-fixture-token\n").unwrap();
     let mut command = cli(&addr, &certs, Some("operator"));

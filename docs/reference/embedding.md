@@ -26,9 +26,9 @@ This document is the contract for embedders: which crate to depend on, what the
 | `rrharness` | Disabled | `rustbgpd-rib`, `rustbgpd-telemetry`, `rustbgpd-transport`, `rustbgpd-wire` | In-process route-reflector scale and profiling harness. |
 | `rrtransport` | Disabled | `rustbgpd-evpn-load`, `rustbgpd-fsm`, `rustbgpd-policy`, `rustbgpd-rib`, `rustbgpd-telemetry`, `rustbgpd-transport`, `rustbgpd-wire` | Route-reflector transport scale and receipt harness. |
 | `rs-config-render` | Disabled | `rustbgpd-policy` | Route-server configuration rendering tool. |
-| `rustbgpctl` | Disabled | `rustbgpd-policy`, `rustbgpd-wire` | Thin gRPC management CLI and support library. |
+| `rustbgpctl` | Disabled | `rustbgpd-policy`, `rustbgpd-tls`, `rustbgpd-wire` | Thin gRPC management CLI and support library. |
 | `rustbgpd` | Disabled | `rustbgpd-api`, `rustbgpd-bfd`, `rustbgpd-bmp`, `rustbgpd-evpn`, `rustbgpd-evpn-linux`, `rustbgpd-fsm`, `rustbgpd-mrt`, `rustbgpd-policy`, `rustbgpd-rib`, `rustbgpd-rpki`, `rustbgpd-telemetry`, `rustbgpd-transport`, `rustbgpd-wire` | Daemon binary and internal assembly library. |
-| `rustbgpd-api` | Disabled | `rustbgpd-evpn`, `rustbgpd-fsm`, `rustbgpd-policy`, `rustbgpd-rib`, `rustbgpd-rpki`, `rustbgpd-telemetry`, `rustbgpd-transport`, `rustbgpd-wire` | gRPC server, generated bindings, and service types. |
+| `rustbgpd-api` | Disabled | `rustbgpd-evpn`, `rustbgpd-fsm`, `rustbgpd-policy`, `rustbgpd-rib`, `rustbgpd-rpki`, `rustbgpd-telemetry`, `rustbgpd-tls`, `rustbgpd-transport`, `rustbgpd-wire` | gRPC server, generated bindings, and service types. |
 | `rustbgpd-bfd` | Disabled | None | Pure BFD packet codec and session state machine. |
 | `rustbgpd-bmp` | Disabled | `rustbgpd-telemetry`, `rustbgpd-wire` | RFC 7854 BMP export. |
 | `rustbgpd-evpn` | Disabled | `rustbgpd-wire` | EVPN VTEP domain model. |
@@ -42,6 +42,7 @@ This document is the contract for embedders: which crate to depend on, what the
 | `rustbgpd-rib` | Disabled | `rustbgpd-bmp`, `rustbgpd-policy`, `rustbgpd-rpki`, `rustbgpd-telemetry`, `rustbgpd-wire` | Adj-RIB and Loc-RIB best-path data structures. |
 | `rustbgpd-rpki` | Enabled | `rustbgpd-wire` | VRP/ASPA tables, RTR client, and validation. |
 | `rustbgpd-telemetry` | Disabled | None | Prometheus metrics and structured tracing. |
+| `rustbgpd-tls` | Disabled | None | TLS 1.3 policy and `X25519MLKEM768` key exchange for the gRPC listener and `rbgp`. |
 | `rustbgpd-transport` | Disabled | `rustbgpd-bmp`, `rustbgpd-fsm`, `rustbgpd-policy`, `rustbgpd-rib`, `rustbgpd-rpki`, `rustbgpd-telemetry`, `rustbgpd-wire` | Async TCP session runtime. |
 | `rustbgpd-wire` | Enabled | None | Pure BGP message encode/decode. |
 <!-- END EMBEDDING CRATE MAP -->

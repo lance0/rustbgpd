@@ -188,7 +188,8 @@ fn root_daemon_depends_on_every_graphed_library_crate() {
     let daemon_dependencies = regular_internal_dependencies(&root_manifest);
     let expected = graph
         .keys()
-        .filter(|name| name.as_str() != "cli")
+        // The daemon reaches `tls` only through `api`; the client crate uses it too.
+        .filter(|name| !matches!(name.as_str(), "cli" | "tls"))
         .cloned()
         .collect::<BTreeSet<_>>();
     let graphed_crates = graph.keys().cloned().collect::<BTreeSet<_>>();

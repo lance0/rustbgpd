@@ -43,7 +43,9 @@ rbgp -s https://192.0.2.1:50051 --tls-server-name router.example \
 
 The matching environment variables are `RUSTBGPD_TLS_CA`, `RUSTBGPD_TLS_CERT`,
 `RUSTBGPD_TLS_KEY`, and `RUSTBGPD_TLS_SERVER_NAME`. HTTPS is the native mTLS
-client mode, so the CA, client certificate and client key are required. TLS
+client mode, so the CA, client certificate and client key are required. The
+client negotiates TLS 1.3 only and offers the `X25519MLKEM768` hybrid
+key-exchange group, then P-384. TLS
 options are rejected for Unix sockets and plaintext TCP before files are read
 or a connection is attempted. The daemon's `[security.grpc.roles]` map must
 authorize the client certificate's principal.

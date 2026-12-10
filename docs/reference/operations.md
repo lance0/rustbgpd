@@ -3316,7 +3316,8 @@ The setting does not reject startup solely because a certificate date is past.
 
 After each successful native TLS handshake, the `grpc_tls_client_certificate`
 log event reports the observed client's leaf `certificate_not_after_seconds`
-when available. A positive warning window also enables the
+when available, and the connection's negotiated `key_exchange_group`
+(`X25519MLKEM768` or `secp384r1`). A positive warning window also enables the
 `grpc_tls_client_certificate_expiry` warning event. These records describe
 clients that completed a handshake, not unseen clients or a guarantee about
 future connections. RPC role authorization remains a separate check. There

@@ -80,8 +80,11 @@ The daemon derives the principal from the client certificate (URI SAN, then
 email SAN, then Subject CN) and looks it up in `[security.grpc.roles]`. A
 `rustbgpd://` URI SAN keeps the principal string explicit and greppable.
 
-Native mTLS accepts TLS 1.2 and TLS 1.3 with the rustls/ring default cipher
-suites; protocol versions and cipher suites have no configuration overrides.
+Native mTLS negotiates TLS 1.3 only, with the `X25519MLKEM768` hybrid
+key-exchange group preferred and P-384 as the only classical group; protocol
+versions, groups and cipher suites have no configuration overrides. grpcio
+1.86.0 negotiates the hybrid group; a build without ML-KEM support
+negotiates P-384.
 A trusted certificate can complete TLS even without a mapped principal, but
 its RPCs then receive `PERMISSION_DENIED` from role authorization.
 
