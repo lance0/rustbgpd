@@ -1274,6 +1274,37 @@ def memory_dispatch_snippets(source: str) -> tuple[str, ...]:
     return blocks
 
 
+PPROF_MANIFEST_BASELINE = 'pprof = "0.15"'
+PPROF_MANIFEST_FRAME_POINTER = 'pprof = { version = "0.15", features = ["frame-pointer"] }'
+
+
+def normalize_harness_manifest(source: str) -> str:
+    """Normalize only the profiling-only pprof frame-pointer feature in [dependencies]."""
+    lines = source.splitlines(keepends=True)
+    section = None
+    normalized = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped
+        if section == "[dependencies]" and stripped == PPROF_MANIFEST_FRAME_POINTER:
+            normalized.append(
+                line.replace(PPROF_MANIFEST_FRAME_POINTER, PPROF_MANIFEST_BASELINE, 1)
+            )
+        else:
+            normalized.append(line)
+    return "".join(normalized)
+
+
+def check_harness_manifest_parity(candidate: Path, control: Path) -> None:
+    """Require rrharness manifests to match apart from the profiling-only pprof unwinder feature."""
+    require(
+        normalize_harness_manifest(candidate.read_text(encoding="utf-8"))
+        == normalize_harness_manifest(control.read_text(encoding="utf-8")),
+        "harness manifest drift would confound the shared harness",
+    )
+
+
 def normalize_memory_entrypoint(path: Path) -> None:
     """Derive the same memory-only main for all historical/candidate roles."""
     source = path.read_text()
@@ -1811,6 +1842,9 @@ def main() -> None:
     control_api.add_argument("tree", type=Path)
     normalize = sub.add_parser("normalize-memory-entrypoint")
     normalize.add_argument("path", type=Path)
+    manifest = sub.add_parser("check-harness-manifest")
+    manifest.add_argument("candidate", type=Path)
+    manifest.add_argument("control", type=Path)
     old_drop = sub.add_parser("derive-retirement-control")
     old_drop.add_argument("path", type=Path)
     scope = sub.add_parser("scope-check")
@@ -1843,6 +1877,8 @@ def main() -> None:
             derive_control_api(args.tree)
         elif args.command == "normalize-memory-entrypoint":
             normalize_memory_entrypoint(args.path)
+        elif args.command == "check-harness-manifest":
+            check_harness_manifest_parity(args.candidate, args.control)
         elif args.command == "derive-retirement-control":
             args.path.write_text(retirement_control(args.path.read_text()))
         elif args.command == "scope-check":

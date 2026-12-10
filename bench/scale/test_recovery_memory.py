@@ -2743,6 +2743,59 @@ python3() { return 0; }
                 self.assertEqual((output / "driver.exit").read_text(), f"{expected}\n")
                 self.assertEqual((output / "scratch-retained.txt").exists(), expected != 0)
 
+    def test_harness_manifest_parity_allows_only_pprof_frame_pointer(self):
+        baseline = textwrap.dedent("""\
+            [package]
+            name = "rrharness"
+            version = "0.1.0"
+
+            [dependencies]
+            tokio.workspace = true
+            pprof = "0.15"
+            libc.workspace = true
+            """)
+        frame_pointer = baseline.replace(
+            'pprof = "0.15"',
+            'pprof = { version = "0.15", features = ["frame-pointer"] }',
+            1,
+        )
+        control = self.root / "control.toml"
+        candidate = self.root / "candidate.toml"
+        control.write_text(baseline)
+        candidate.write_text(frame_pointer)
+        receipt.check_harness_manifest_parity(candidate, control)
+
+        for name, mutated in (
+            ("pprof_version", baseline.replace('pprof = "0.15"', 'pprof = "0.16"', 1)),
+            (
+                "pprof_extra_feature",
+                baseline.replace(
+                    'pprof = "0.15"',
+                    'pprof = { version = "0.15", features = ["frame-pointer", "protobuf-codec"] }',
+                    1,
+                ),
+            ),
+            (
+                "non_profiling_feature",
+                frame_pointer.replace(
+                    "tokio.workspace = true",
+                    'tokio = { workspace = true, features = ["full"] }',
+                    1,
+                ),
+            ),
+            (
+                "package_version",
+                frame_pointer.replace('version = "0.1.0"', 'version = "0.2.0"', 1),
+            ),
+        ):
+            with self.subTest(case=name):
+                candidate.write_text(mutated)
+                with self.assertRaisesRegex(
+                    receipt.InvalidReceipt,
+                    "harness manifest drift would confound the shared harness",
+                ):
+                    receipt.check_harness_manifest_parity(candidate, control)
+
 
 if __name__ == "__main__":
     unittest.main()
