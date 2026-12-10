@@ -1671,6 +1671,18 @@ async fn assert_generation_operator_read_boundaries(
                 .await
                 .unwrap();
             assert!(response.await.unwrap());
+            let (reply, response) = oneshot::channel();
+            operator_tx
+                .send(PeerManagerOperatorQuery::SubscribeSessionEvents { reply }.into())
+                .await
+                .unwrap();
+            let _session_rx = response.await.unwrap();
+            let (reply, response) = oneshot::channel();
+            operator_tx
+                .send(PeerManagerOperatorQuery::SubscribePolicyEvents { reply }.into())
+                .await
+                .unwrap();
+            let _policy_rx = response.await.unwrap();
             // Dataset status reads the published roster, not a lane.
             assert!(import_roster.load().datasets().is_empty());
             assert!(matches!(

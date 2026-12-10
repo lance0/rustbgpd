@@ -66,6 +66,21 @@ async fn operator_lane_session_subscription_receives_published_events() {
     assert_eq!(event.event_type, SessionLifecycleEventType::PeerEnabled);
 }
 
+#[tokio::test]
+async fn operator_lane_policy_subscription_receives_published_events() {
+    let mut manager = test_peer_manager();
+    let (reply, receiver) = oneshot::channel();
+    manager
+        .answer_operator_query(
+            rustbgpd_api::peer_types::PeerManagerOperatorQuery::SubscribePolicyEvents { reply },
+        )
+        .await;
+    let mut events = receiver.await.unwrap();
+    let expected = test_policy_event("edge-in", None);
+    manager.publish_policy_event(expected.clone());
+    assert_eq!(events.try_recv().unwrap().as_ref(), &expected);
+}
+
 fn test_policy_event(target: &str, peer: Option<IpAddr>) -> PolicyEvent {
     PolicyEvent {
         operation: "set",

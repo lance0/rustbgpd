@@ -1539,6 +1539,9 @@ impl PeerManager {
             PeerManagerOperatorQuery::SubscribeSessionEvents { reply } => {
                 let _ = reply.send(self.session_events_tx.subscribe());
             }
+            PeerManagerOperatorQuery::SubscribePolicyEvents { reply } => {
+                let _ = reply.send(self.policy_events_tx.subscribe());
+            }
         }
     }
 

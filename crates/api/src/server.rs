@@ -2121,7 +2121,8 @@ async fn run_tcp_listener(
             bfd_events,
             metrics.clone(),
         )
-        .with_peer_roster(import_roster.clone()),
+        .with_peer_roster(import_roster.clone())
+        .with_operator_queries(peer_mgr_operator_tx.clone()),
         interceptor.clone(),
     ));
     routes.add_service(BfdServiceServer::with_interceptor(
@@ -2411,7 +2412,8 @@ async fn run_uds_listener(
             bfd_events,
             metrics.clone(),
         )
-        .with_peer_roster(import_roster.clone()),
+        .with_peer_roster(import_roster.clone())
+        .with_operator_queries(peer_mgr_operator_tx.clone()),
         interceptor.clone(),
     ));
     routes.add_service(BfdServiceServer::with_interceptor(
