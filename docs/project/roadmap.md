@@ -1767,17 +1767,14 @@ branch is between features.
   follow-ups are RIB-manager temporary prefix/peer sets and other
   non-adversarial control-plane maps that show up in `dhat` or Criterion.
 - [ ] **Unmaintained-crate advisory ignores (`deny.toml`, `.cargo/audit.toml`).**
-  Three informational RUSTSEC "unmaintained" notices are deliberately ignored,
+  Two informational RUSTSEC "unmaintained" notices are deliberately ignored,
   none a vulnerability. RUSTSEC-2024-0436 (`paste`): the sole chain is
   `tikv-jemalloc-ctl`, a build-time proc-macro surface. RUSTSEC-2026-0543
   (`chrono`, all versions affected; alternatives `jiff` and `time`): `chrono`
   remains in the MCP server through `rmcp` and its `schemars/chrono04` feature,
   and in differential tests through `bgpkit-parser/parser`. Remove its ignore
-  when both paths are gone. RUSTSEC-2026-0173 (`proc-macro-error2`): locked
-  only through the `cfg(hax)` verification-tool dependencies of
-  `libcrux-ml-kem` and never compiled in a normal build; remove its ignore
-  when a libcrux release drops the chain. Reassess any exception if a
-  vulnerability is published against the corresponding crate.
+  when both paths are gone. Reassess any exception if a vulnerability is
+  published against the corresponding crate.
 
 ---
 

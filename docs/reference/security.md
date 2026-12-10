@@ -121,9 +121,10 @@ Preferred posture:
   client certificates may use ECDSA P-256, ECDSA P-384, Ed25519, or RSA from
   2048 to 8192 bits. For new certificates use ECDSA P-384 or RSA with at
   least 3072 bits. P-521 certificates are not supported.
-- Signatures, certificate verification, P-384 and the cipher suites come from
-  rustls with the ring provider. The hybrid group combines ring's X25519 with
-  ML-KEM-768 from `libcrux-ml-kem`, which is pure Rust and runs on any CPU.
+- Signatures, certificate verification, both key-exchange groups and the
+  cipher suites come from rustls with its aws-lc-rs provider, the default
+  rustls crypto stack: one BoringSSL-derived C and assembly codebase for the
+  whole workspace, built with a plain C compiler on the supported targets.
 - Connect with `rbgp` using an explicit CA and client identity. The server-name
   override verifies the certificate's DNS name when connecting by IP; it does
   not disable verification. The equivalent `grpcurl` invocation is shown below:

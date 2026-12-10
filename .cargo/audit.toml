@@ -30,11 +30,4 @@ ignore = [
     # published against chrono. Tracked under "Unmaintained-crate advisory
     # ignores" in docs/project/roadmap.md.
     "RUSTSEC-2026-0543",
-    # RUSTSEC-2026-0173 — `proc-macro-error2` unmaintained. Informational,
-    # no security vulnerability. It is in the lockfile only through
-    # libcrux's `cfg(hax)` dependencies (hax-lib-macros), which are enabled
-    # for formal-verification extraction and never compiled in a normal
-    # build. Remove when a libcrux release drops the chain. Tracked under
-    # "Unmaintained-crate advisory ignores" in docs/project/roadmap.md.
-    "RUSTSEC-2026-0173",
 ]

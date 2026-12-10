@@ -548,7 +548,7 @@ mod tests {
     }
 
     fn tls_bundle(name: &str) -> TlsBundle {
-        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut params = CertificateParams::new(Vec::new()).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params
@@ -684,7 +684,7 @@ mod tests {
 
     #[test]
     fn tls_expiry_metrics_follow_atomic_generation_and_ignore_old_snapshots() {
-        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (leaf, key) = dated_certificate(2032, false);
         let (chain, _) = dated_certificate(2029, true);
         let (ca, _) = dated_certificate(2030, true);
@@ -1082,7 +1082,7 @@ mod tests {
         const REVOKED_SERIAL: u64 = 0x2926;
 
         fn new() -> Self {
-            let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+            let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
             let mut params = CertificateParams::new(Vec::new()).unwrap();
             params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
             params.distinguished_name.push(DnType::CommonName, "crl CA");
@@ -1659,11 +1659,11 @@ mod tests {
             }
         }
 
-        /// A ring client offering `groups`, in that order. The hybrid is this
-        /// tree's own group; the classical groups are ring's.
+        /// An aws-lc-rs client offering `groups`, in that order. Both the
+        /// hybrid and the classical groups are the provider's own.
         fn client(groups: &[NamedGroup]) -> CryptoProvider {
-            let mut provider = rustls::crypto::ring::default_provider();
-            let known = [rustbgpd_tls::X25519MLKEM768]
+            let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+            let known = [rustbgpd_tls::provider().kx_groups[0]]
                 .into_iter()
                 .chain(provider.kx_groups.iter().copied())
                 .collect::<Vec<_>>();
@@ -1680,7 +1680,7 @@ mod tests {
 
         impl rustls::crypto::SupportedKxGroup for TruncatedShare {
             fn start(&self) -> Result<Box<dyn rustls::crypto::ActiveKeyExchange>, rustls::Error> {
-                let inner = rustbgpd_tls::X25519MLKEM768.start()?;
+                let inner = rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768.start()?;
                 let share = inner.pub_key()[..inner.pub_key().len() - 1].to_vec();
                 Ok(Box::new(TruncatedActive { inner, share }))
             }
@@ -1842,21 +1842,17 @@ mod tests {
                     "{groups:?}"
                 );
             }
-            // The stock ring client sends an X25519 share and also lists
-            // P-256 and P-384: one HelloRetryRequest moves it to P-384.
-            let ring = rustls::crypto::ring::default_provider();
-            assert_eq!(
-                ring.kx_groups
+            // The stock aws-lc-rs client sends an X25519 share and also
+            // lists the ML-KEM hybrids and P-384: one HelloRetryRequest
+            // moves it onto P-384.
+            let stock = rustls::crypto::aws_lc_rs::default_provider();
+            assert!(
+                stock
+                    .kx_groups
                     .iter()
-                    .map(|group| group.name())
-                    .collect::<Vec<_>>(),
-                [
-                    NamedGroup::X25519,
-                    NamedGroup::secp256r1,
-                    NamedGroup::secp384r1
-                ]
+                    .any(|group| group.name() == NamedGroup::secp384r1)
             );
-            let outcome = handshake(&fixture, ring, TLS13).await;
+            let outcome = handshake(&fixture, stock, TLS13).await;
             assert_eq!(outcome.server, Ok(NamedGroup::secp384r1));
             assert_eq!(
                 outcome.client,

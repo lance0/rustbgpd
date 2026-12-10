@@ -13,8 +13,4 @@ readme = "README.md"
 
 [dependencies]
 tokio-rustls.workspace = true
-# ML-KEM-768 for the X25519MLKEM768 hybrid. Pure Rust; the caller supplies
-# all randomness, so the optional `rand` feature stays off. The version is
-# pinned exactly: a bump is a deliberate, reviewed change.
-libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem768"] }
-zeroize.workspace = true
+rustls.workspace = true

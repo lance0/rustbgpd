@@ -4180,7 +4180,7 @@ mod tests {
             reason = "One live listener and authenticated connection span the rejection matrix and timeout"
         )]
         async fn live_rejections_are_counted_before_rpc_authorization() {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
             let (ca_cert, issuer) = ca("trusted CA");
             let tls = server_config(&ca_cert, &issuer);
             let valid = leaf(&issuer, ExtendedKeyUsagePurpose::ClientAuth, None);
