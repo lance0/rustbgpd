@@ -18,7 +18,10 @@ use rustbgpd_evpn::{
     BridgeVlan, EvpnInstance, EvpnInstanceId, EvpnInstanceTable, MacAddress, RouteDistinguisher,
     RouteTarget,
 };
+use rustbgpd_evpn::{DataplaneIntent, RemoteMacEntry, RemoteMacSource, RemoteMacTable};
 use rustbgpd_evpn_linux::{Dataplane, DataplaneOp, InstanceProbe, LinuxDataplane};
+use rustbgpd_evpn_linux::{ReconcileActor, ReconcileActorConfig};
+use std::{sync::Arc, time::Duration};
 
 fn netns_gate() -> bool {
     std::env::var("EVPN_LINUX_NETNS").as_deref() == Ok("1")
@@ -280,4 +283,128 @@ async fn svd_topology_is_ready_and_programs_vni_scoped_fdb_rows_inner() {
             .is_some(),
         "VNI 200 same-MAC row was removed by VNI 100 withdraw: {snapshot:?}"
     );
+
+    prove_svd_startup_cleanup(dp, table, test_mac).await;
+}
+
+// Restart over a desired VNI 200 MAC, two marked VNI 100 leftovers, and
+// an unmarked master row. Check the kernel itself, not just the parsed dump.
+async fn prove_svd_startup_cleanup(
+    mut dp: LinuxDataplane,
+    table: EvpnInstanceTable,
+    wanted: MacAddress,
+) {
+    let master_only = mac(0x45);
+    let foreign = mac(0x47);
+    for (addr, marked) in [(master_only, true), (foreign, false)] {
+        let mac = addr.to_string();
+        let mut args = vec![
+            "fdb",
+            "add",
+            &mac,
+            "dev",
+            "vxlan0",
+            "master",
+            "vlan",
+            "10",
+            "permanent",
+        ];
+        if marked {
+            args.push("extern_learn");
+        }
+        run("bridge", &args);
+    }
+    dp.apply(&DataplaneOp::AddRemoteFdb {
+        vni: vni(100),
+        mac: wanted,
+        vlan: Some(10),
+        dst: "127.0.0.20".parse().unwrap(),
+    })
+    .await
+    .unwrap();
+    let dump = dp.dump_snapshot().await.unwrap();
+    let row = dump
+        .find_fdb_in_vlan(vni(100), master_only, Some(10))
+        .expect("missing SVD master-only leftover");
+    assert!(row.flags.master && row.is_extern_learned() && row.dst.is_none());
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(
+        vni(200),
+        wanted,
+        RemoteMacEntry {
+            remote_vtep_ip: "127.0.0.21".parse().unwrap(),
+            mobility_sequence: None,
+            alias_vtep_ips: vec![],
+            alias_group_key: None,
+            single_active_backup_vtep_ip: None,
+            source: RemoteMacSource::EvpnRibBestPath,
+        },
+    )
+    .unwrap();
+    let mut intent = DataplaneIntent {
+        generation: 1,
+        instances: Arc::new(table),
+        remote_macs: Arc::new(macs.build()),
+        ..DataplaneIntent::empty()
+    };
+    let (tx, rx) = tokio::sync::watch::channel(Arc::new(intent.clone()));
+    let (reports, mut report_rx) = tokio::sync::mpsc::channel(64);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let cfg = ReconcileActorConfig {
+        fdb_adoption_reap_deferral: Duration::ZERO,
+        ..ReconcileActorConfig::for_tests()
+    };
+    let actor = tokio::spawn(ReconcileActor::new(cfg, dp, rx, reports, stop.clone()).run());
+    for generation in 1..=2 {
+        intent.generation = generation;
+        tx.send(Arc::new(intent.clone())).unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let report = report_rx.recv().await.unwrap();
+                if report.intent_generation == generation {
+                    break report;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        if generation == 2 {
+            assert!(
+                report.applied.is_empty(),
+                "steady SVD MAC was rewritten: {:?}",
+                report.applied
+            );
+        }
+    }
+    let rows = run("bridge", &["-d", "fdb", "show", "dev", "vxlan0"]).stdout;
+    let rows = String::from_utf8(rows).unwrap();
+    assert!(
+        !rows.contains(&master_only.to_string()),
+        "startup left a marked master-only row:\n{rows}"
+    );
+    assert!(
+        rows.contains(&foreign.to_string()),
+        "startup removed a foreign master row:\n{rows}"
+    );
+    let wanted = wanted.to_string();
+    let own: Vec<_> = rows
+        .lines()
+        .filter(|line| line.starts_with(&wanted))
+        .collect();
+    assert_eq!(
+        own.len(),
+        2,
+        "one master and one self leg should survive:\n{rows}"
+    );
+    assert!(
+        own.iter()
+            .any(|line| line.contains("vlan 20") && line.contains("master"))
+    );
+    assert!(
+        own.iter()
+            .any(|line| line.contains("src_vni 200") && line.contains("127.0.0.21"))
+    );
+    stop.cancel();
+    actor.await.unwrap();
 }
