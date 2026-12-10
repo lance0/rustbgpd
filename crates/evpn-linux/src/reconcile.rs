@@ -556,14 +556,8 @@ struct ActorState {
     /// BUM maps: changing the desired bridge shape clears the
     /// suppression.
     managed_permanent_failures: BTreeMap<ManagedNetdevOpKey, DataplaneOp>,
-    /// IDs whose kernel `del_nexthop` failed transiently during
-    /// steady-state L2 or L3 FDB-NHG GC (drift heal, member updates,
-    /// group teardown, partial-install rollback). The allocator slot
-    /// is *not* released until the delete actually lands, so the
-    /// allocator can't hand out an ID that's still live in the
-    /// kernel. Drained once per reconcile pass after the apply phase
-    /// — successes release the slot + drop from the set, persistent
-    /// failures keep retrying.
+    /// Locally unreferenced nexthops awaiting kernel reference checks and deletion.
+    /// Keep their allocator slots reserved until a delete is acknowledged.
     pending_deletes: BTreeSet<u32>,
     /// `(VNI, MAC)` keys we've already warned about for the
     /// ADR-0059 IPv6-alias fallback. The diff pass emits the set of
@@ -1310,7 +1304,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // row, and the install pass must not "repair" ours back over
         // it (the diff's own foreign gates then fail closed for the
         // key while the foreign row persists).
-        self.relinquish_foreign_l2(&snapshot).await;
+        self.relinquish_foreign_l2(&snapshot);
 
         // A locally learned takeover relinquishes peer-sync ownership before
         // any withdrawal can target it. Adopted rows share the startup grace.
@@ -1606,13 +1600,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             snapshot.clone()
         };
 
-        // Retry any kernel-nexthop deletes left over from steady-state
-        // FDB-NHG GC failures (see `try_del_and_release_alloc`). Runs
-        // every pass — the queue is empty in steady state, so this is
-        // a no-op cost most of the time. Independent of the one-shot
-        // adoption cleanup below: that one walks `adopted_unreferenced`
-        // (set populated at first-dump), this one walks
-        // `pending_deletes` (set populated as apply-time deletes fail).
+        // Batch nexthop retirement after this pass's L2 FDB writes.
         self.drain_pending_deletes().await;
 
         // ADR-0059 slice 3b: one-shot stale-NHID cleanup. Anything
@@ -2710,36 +2698,77 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         (applied, failed)
     }
 
-    /// Retry any kernel-nexthop deletes that failed during this or a
-    /// previous reconcile pass's steady-state GC. Successes release
-    /// the allocator slot + drop from the queue; persistent failures
-    /// stay queued for the next pass. Bounded by the count of
-    /// distinct IDs that have ever hit a transient `del_nexthop`
-    /// failure — usually empty in steady state.
     async fn drain_pending_deletes(&mut self) {
-        // Drain in dependency order: NHG IDs first, then VTEP member
-        // IDs. `BTreeSet<u32>` iterates ascending, and our tag scheme
-        // puts members (`0x3000_xxxx` / L3 `0x5000_xxxx`) below their
-        // groups (`0x4000_xxxx` / L3 `0x6000_xxxx`) — naive iteration
-        // would delete members before their parent group, which the
-        // kernel can reject with `EINVAL` and which also defeats
-        // ADR-0059 §5 invariant 2 (FDB row → group → members).
-        // Partition by group tag first.
-        let (groups, members): (Vec<u32>, Vec<u32>) =
-            self.state.pending_deletes.iter().copied().partition(|id| {
-                crate::nh_id_alloc::NhIdAllocator::is_nhg(*id)
-                    || crate::nh_id_alloc::NhIdAllocator::is_l3_nhg(*id)
-            });
-        for id in groups.into_iter().chain(members) {
+        let candidates = self.state.pending_deletes.iter().copied().collect();
+        self.collect_unreferenced_nexthops(candidates, false).await;
+    }
+
+    /// Local ownership decides which IDs we may retire, not whether the kernel
+    /// still uses them. In particular, deleting a referenced group removes the
+    /// VXLAN self rows that name it. Work from a complete namespace-wide dump,
+    /// not the subset of bridge rows attributable to configured VNIs.
+    async fn collect_unreferenced_nexthops(
+        &mut self,
+        candidates: Vec<u32>,
+        adoption: bool,
+    ) -> bool {
+        if candidates.is_empty() {
+            return true;
+        }
+        let mut refs = match self.dataplane.fdb_nexthop_references().await {
+            Ok(refs) => refs,
+            Err(error) => {
+                tracing::warn!(%error, "nexthop GC deferred: incomplete kernel reference dump");
+                return false;
+            }
+        };
+        let (groups, members): (Vec<_>, Vec<_>) = candidates.into_iter().partition(|&id| {
+            crate::nh_id_alloc::NhIdAllocator::is_nhg(id)
+                || crate::nh_id_alloc::NhIdAllocator::is_l3_nhg(id)
+        });
+        let mut ok = true;
+        for id in groups {
             self.state.progress.checkpoint();
-            match self.dataplane.del_nexthop(id).await {
-                Ok(()) => {
-                    forget_deleted_nhid(&mut self.state, id);
-                    tracing::debug!(id, "pending_deletes: drained on retry");
+            if !refs.fdb_ids.contains(&id) {
+                if self.delete_retired_nexthop(id, adoption).await {
+                    refs.groups.remove(&id);
+                } else {
+                    ok = false;
                 }
-                Err(e) => {
-                    tracing::trace!(error = %e, id, "pending_deletes: still failing");
+            }
+        }
+        if !members.is_empty() {
+            // Include foreign groups and groups whose delete was not confirmed.
+            // As with FDB removal, netlink cannot exclude an independent writer
+            // installing a reference between the final observation and delete.
+            for ids in refs.groups.into_values() {
+                refs.fdb_ids.extend(ids);
+            }
+            for id in members {
+                self.state.progress.checkpoint();
+                if !refs.fdb_ids.contains(&id) {
+                    ok &= self.delete_retired_nexthop(id, adoption).await;
                 }
+            }
+        }
+        ok
+    }
+
+    async fn delete_retired_nexthop(&mut self, id: u32, adoption: bool) -> bool {
+        match self.dataplane.del_nexthop(id).await {
+            Ok(()) => {
+                forget_deleted_nhid(&mut self.state, id);
+                if adoption {
+                    self.state.fdb_nhg_drift_since_report.orphans_cleaned += 1;
+                }
+                true
+            }
+            Err(error) => {
+                if !adoption && error.class() == FailureClass::Permanent {
+                    self.state.pending_deletes.remove(&id);
+                }
+                tracing::warn!(id, %error, "nexthop GC: delete failed; keeping ID reserved");
+                false
             }
         }
     }
@@ -2861,45 +2890,14 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
         }
 
-        // Drain in dependency order: NHG IDs before per-VTEP members
-        // (`BTreeSet<u32>` ascending iteration plus our tag scheme
-        // would delete members first and let the kernel reject the
-        // group del with `EINVAL`).
-        let (stale_groups, stale_members): (Vec<u32>, Vec<u32>) = self
+        let candidates = self
             .state
             .adopted_unreferenced
             .keys()
             .copied()
             .filter(|id| !retain.contains(id))
-            .partition(|id| crate::nh_id_alloc::NhIdAllocator::is_nhg(*id));
-
-        let mut all_ok = true;
-        for id in stale_groups.into_iter().chain(stale_members) {
-            self.state.progress.checkpoint();
-            // `del_nexthop` is idempotent on `ENOENT` (slice 2). Only
-            // release + drop tracking on `Ok` — on `Err`, leave the
-            // slot reserved + the entry in the map so the next
-            // reconcile pass retries.
-            match self.dataplane.del_nexthop(id).await {
-                Ok(()) => {
-                    forget_deleted_nhid(&mut self.state, id);
-                    self.state.fdb_nhg_drift_since_report.orphans_cleaned += 1;
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        id,
-                        "adoption cleanup: del_nexthop failed; leaving reserved for next pass"
-                    );
-                    all_ok = false;
-                }
-            }
-        }
-        // Retained IDs stay in `adopted_unreferenced` so the next
-        // pass re-evaluates them — if a kernel FDB row gets removed
-        // or replaced, they become deletable; if a MAC's Install
-        // succeeds, `apply_nhg_op` removes them at record time.
-        all_ok
+            .collect();
+        self.collect_unreferenced_nexthops(candidates, true).await
     }
 
     /// Rebuild the in-memory L3 FDB-NHG ownership map for an adopted
@@ -3063,33 +3061,14 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
         }
 
-        let (stale_groups, stale_members): (Vec<u32>, Vec<u32>) = self
+        let candidates = self
             .state
             .adopted_l3_unreferenced
             .keys()
             .copied()
             .filter(|id| !retain.contains(id))
-            .partition(|id| crate::nh_id_alloc::NhIdAllocator::is_l3_nhg(*id));
-
-        let mut all_ok = true;
-        for id in stale_groups.into_iter().chain(stale_members) {
-            self.state.progress.checkpoint();
-            match self.dataplane.del_nexthop(id).await {
-                Ok(()) => {
-                    forget_deleted_nhid(&mut self.state, id);
-                    self.state.fdb_nhg_drift_since_report.orphans_cleaned += 1;
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        id,
-                        "L3 adoption cleanup: del_nexthop failed; leaving reserved for next pass"
-                    );
-                    all_ok = false;
-                }
-            }
-        }
-        all_ok
+            .collect();
+        self.collect_unreferenced_nexthops(candidates, true).await
     }
 
     /// Reap one adopted L3VXLAN FDB row whose target is `NDA_NH_ID`.
@@ -3138,20 +3117,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 "L3 adoption reap: tracked group ID differs from adopted FDB row NHID"
             );
         }
-        self.dataplane.del_nexthop(tracked_id).await?;
-        forget_deleted_nhid(&mut self.state, tracked_id);
+        self.state.pending_deletes.insert(tracked_id);
         for ip in members {
             self.state.progress.checkpoint();
             if self.state.l3_groups.vtep_nh_is_orphan(&ip)
                 && let Some(id) = self.state.l3_groups.drop_vtep_nh(&ip)
             {
-                try_del_and_release_alloc(
-                    &mut self.dataplane,
-                    &mut self.state,
-                    id,
-                    "l3_adoption_reap_member",
-                )
-                .await;
+                self.state.pending_deletes.insert(id);
             }
         }
         Ok(())
@@ -3198,7 +3170,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// All failures are non-fatal: logged + deferred. Allocator
     /// integrity is preserved end-to-end — we never release a slot
     /// before the kernel confirms the delete (the
-    /// `try_del_and_release_alloc` invariant from slice 3b).
+    /// confirmed-delete invariant from slice 3b).
     ///
     /// Returns `true` when the dump succeeded (caller advances
     /// `last_drift_check`), `false` on dump failure. On a
@@ -3414,7 +3386,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             .iter_fdb()
             .filter_map(|((vni, mac), entry)| {
                 let nh_id = entry.nh_id?;
-                if !NhIdAllocator::is_ours(nh_id) {
+                if !entry.is_owned_remote() || !NhIdAllocator::is_ours(nh_id) {
                     return None;
                 }
                 if tracked_ids.contains(&nh_id) {
@@ -3786,7 +3758,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// tagged kernel nexthop objects (still ours) are GC'd when this
     /// MAC was the last referrer. A missing row is NOT a takeover
     /// (interface flap self-heals through the normal diff).
-    async fn relinquish_foreign_l2(&mut self, snapshot: &KernelSnapshot) {
+    fn relinquish_foreign_l2(&mut self, snapshot: &KernelSnapshot) {
         let flood_takeovers: Vec<(EvpnInstanceId, IpAddr)> = self
             .state
             .owned
@@ -3820,20 +3792,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             self.state.owned.record_withdrawn(vni, mac);
             self.state.retry.record_success((vni, mac));
             if let OwnedEntryKind::FdbNhg { group_key } = kind {
-                // Bookkeeping-only unref: the FDB row is foreign now,
-                // but the group / member NHIDs are still rustbgpd's
-                // tagged objects. GC failures land in
-                // `pending_deletes` via `try_del_and_release_alloc`
-                // and retry next pass, so the Err is already
-                // handled internally.
-                let _ = release_fdb_nhg_group_refs(
-                    &mut self.dataplane,
-                    &mut self.state,
-                    vni,
-                    mac,
-                    group_key,
-                )
-                .await;
+                release_fdb_nhg_group_refs(&mut self.state, vni, mac, group_key);
             }
             self.state.foreign_since_report.owned_relinquished += 1;
             tracing::warn!(
@@ -4905,6 +4864,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         let ready_l3vxlan_empty: std::collections::BTreeMap<IpVrfId, u32> =
             std::collections::BTreeMap::new();
 
+        let drain_timeout = self.config.drain_timeout;
         let drain_fut = async {
             // A port may have been replaced after the last pass, with its
             // ifindex taken by an unrelated link. Revalidate each restore
@@ -5224,9 +5184,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     );
                 }
             }
+            self.drain_pending_deletes().await;
         };
 
-        if tokio::time::timeout(self.config.drain_timeout, drain_fut)
+        if tokio::time::timeout(drain_timeout, drain_fut)
             .await
             .is_err()
         {
@@ -7561,7 +7522,7 @@ where
             let id = match state.nh_id_alloc.alloc_l3_vtep_nh() {
                 Ok(id) => id,
                 Err(e) => {
-                    rollback_l3_partial_install(dataplane, state, &new_members, None).await;
+                    rollback_l3_partial_install(state, &new_members, None);
                     return Err(crate::error::DataplaneError::InvalidArgument(format!(
                         "ADR-0090: L3 VTEP NH alloc failed: {e}"
                     )));
@@ -7569,7 +7530,7 @@ where
             };
             if let Err(e) = dataplane.add_nexthop_member(id, *ip).await {
                 state.nh_id_alloc.release_l3(id);
-                rollback_l3_partial_install(dataplane, state, &new_members, None).await;
+                rollback_l3_partial_install(state, &new_members, None);
                 return Err(e);
             }
             state.l3_groups.record_member_install(*ip, id);
@@ -7596,7 +7557,7 @@ where
         let new_members_set: BTreeSet<_> = members.iter().copied().collect();
         if old_members != new_members_set {
             if let Err(e) = dataplane.add_nexthop_group(id, &member_ids).await {
-                rollback_l3_partial_install(dataplane, state, &new_members, None).await;
+                rollback_l3_partial_install(state, &new_members, None);
                 return Err(e);
             }
             let removed = state
@@ -7607,7 +7568,7 @@ where
                 if state.l3_groups.vtep_nh_is_orphan(&ip)
                     && let Some(member_id) = state.l3_groups.drop_vtep_nh(&ip)
                 {
-                    try_del_and_release_alloc(dataplane, state, member_id, "l3_member_drift").await;
+                    state.pending_deletes.insert(member_id);
                 }
             }
         }
@@ -7616,7 +7577,7 @@ where
         let id = match state.nh_id_alloc.alloc_l3_nhg() {
             Ok(id) => id,
             Err(e) => {
-                rollback_l3_partial_install(dataplane, state, &new_members, None).await;
+                rollback_l3_partial_install(state, &new_members, None);
                 return Err(crate::error::DataplaneError::InvalidArgument(format!(
                     "ADR-0090: L3 NHG alloc failed: {e}"
                 )));
@@ -7624,7 +7585,7 @@ where
         };
         if let Err(e) = dataplane.add_nexthop_group(id, &member_ids).await {
             state.nh_id_alloc.release_l3(id);
-            rollback_l3_partial_install(dataplane, state, &new_members, None).await;
+            rollback_l3_partial_install(state, &new_members, None);
             return Err(e);
         }
         state
@@ -7638,12 +7599,12 @@ where
         .install_l3_fdb_nhg_row(l3vxlan_ifindex, router_mac, group_id)
         .await
     {
-        rollback_l3_partial_install(dataplane, state, &new_members, new_group).await;
+        rollback_l3_partial_install(state, &new_members, new_group);
         return Err(e);
     }
 
     if let Some(delta) = state.l3_groups.record_route_ref(group_key, route) {
-        cleanup_l3_ref_delta(dataplane, state, delta).await;
+        cleanup_l3_ref_delta(state, delta);
     }
     Ok(())
 }
@@ -7682,22 +7643,15 @@ where
             .remove_l3_fdb_nhg_row(l3vxlan_ifindex, router_mac)
             .await?;
     }
-    dataplane.del_nexthop(group.id).await?;
-    forget_deleted_nhid(state, group.id);
+    state.pending_deletes.insert(group.id);
     let delta = state
         .l3_groups
         .record_route_unref_from_group(group_key, route);
-    cleanup_l3_ref_delta(dataplane, state, delta).await;
+    cleanup_l3_ref_delta(state, delta);
     Ok(())
 }
 
-async fn cleanup_l3_ref_delta<D>(
-    dataplane: &mut D,
-    state: &mut ActorState,
-    delta: crate::group_state::L3RefDelta,
-) where
-    D: crate::dataplane::NexthopOps,
-{
+fn cleanup_l3_ref_delta(state: &mut ActorState, delta: crate::group_state::L3RefDelta) {
     let crate::group_state::L3RefDelta::GroupShouldDelete { members, .. } = delta else {
         return;
     };
@@ -7706,30 +7660,27 @@ async fn cleanup_l3_ref_delta<D>(
         if state.l3_groups.vtep_nh_is_orphan(&ip)
             && let Some(id) = state.l3_groups.drop_vtep_nh(&ip)
         {
-            try_del_and_release_alloc(dataplane, state, id, "l3_group_unref").await;
+            state.pending_deletes.insert(id);
         }
     }
 }
 
-async fn rollback_l3_partial_install<D>(
-    dataplane: &mut D,
+fn rollback_l3_partial_install(
     state: &mut ActorState,
     new_members: &[(std::net::IpAddr, u32)],
     new_group: Option<(crate::group_state::L3NhgKey, u32)>,
-) where
-    D: crate::dataplane::NexthopOps,
-{
+) {
     if let Some((group_key, expected_id)) = new_group
         && let Some((tracked_id, _members)) = state.l3_groups.drop_unreferenced_group(&group_key)
     {
         debug_assert_eq!(tracked_id, expected_id, "L3 rollback ID mismatch");
-        try_del_and_release_alloc(dataplane, state, tracked_id, "l3_rollback_group").await;
+        state.pending_deletes.insert(tracked_id);
     }
     for (ip, id) in new_members.iter().rev() {
         state.progress.checkpoint();
         if state.l3_groups.vtep_nh_is_orphan(ip) {
             state.l3_groups.drop_vtep_nh(ip);
-            try_del_and_release_alloc(dataplane, state, *id, "l3_rollback_member").await;
+            state.pending_deletes.insert(*id);
         }
     }
 }
@@ -7777,14 +7728,7 @@ where
             let id = match state.nh_id_alloc.alloc_vtep_nh() {
                 Ok(id) => id,
                 Err(e) => {
-                    rollback_partial_install(
-                        dataplane,
-                        state,
-                        &new_members,
-                        new_group,
-                        "install_step1_alloc",
-                    )
-                    .await;
+                    rollback_partial_install(state, &new_members, new_group, "install_step1_alloc");
                     // Allocator failure (exhaustion or tag-bit
                     // collision) won't heal on retry — surface as
                     // permanent so the actor suppresses + flags the
@@ -7796,14 +7740,7 @@ where
             };
             if let Err(e) = dataplane.add_nexthop_member(id, *ip).await {
                 state.nh_id_alloc.release(id);
-                rollback_partial_install(
-                    dataplane,
-                    state,
-                    &new_members,
-                    new_group,
-                    "install_step1_add",
-                )
-                .await;
+                rollback_partial_install(state, &new_members, new_group, "install_step1_add");
                 return Err(e);
             }
             state.groups.record_member_install(*ip, id);
@@ -7837,7 +7774,7 @@ where
             if let Some(old_ip) = old_standby
                 && let Some(vtep_id) = state.groups.record_standby_unref(old_ip, group_key)
             {
-                try_del_and_release_alloc(dataplane, state, vtep_id, "install_standby").await;
+                state.pending_deletes.insert(vtep_id);
             }
         } else {
             // Member set drifted (e.g., re-install after
@@ -7847,14 +7784,7 @@ where
             // members removed by the drift heal stay orphaned in
             // `vtep_nhs` and in-kernel.
             if let Err(e) = dataplane.add_nexthop_group(g_id, &member_ids).await {
-                rollback_partial_install(
-                    dataplane,
-                    state,
-                    &new_members,
-                    new_group,
-                    "install_step2_replace",
-                )
-                .await;
+                rollback_partial_install(state, &new_members, new_group, "install_step2_replace");
                 return Err(e);
             }
             // ADR-0083 slice 3: when the plan carried an Install for
@@ -7875,13 +7805,13 @@ where
             for ip in removed {
                 state.progress.checkpoint();
                 if let Some(vtep_id) = state.groups.record_member_unref(ip, group_key) {
-                    try_del_and_release_alloc(dataplane, state, vtep_id, "install_drift").await;
+                    state.pending_deletes.insert(vtep_id);
                 }
             }
             if let Some(old_ip) = old_standby
                 && let Some(vtep_id) = state.groups.record_standby_unref(old_ip, group_key)
             {
-                try_del_and_release_alloc(dataplane, state, vtep_id, "install_standby").await;
+                state.pending_deletes.insert(vtep_id);
             }
         }
         g_id
@@ -7889,14 +7819,7 @@ where
         let id = match state.nh_id_alloc.alloc_nhg() {
             Ok(id) => id,
             Err(e) => {
-                rollback_partial_install(
-                    dataplane,
-                    state,
-                    &new_members,
-                    new_group,
-                    "install_step2_alloc",
-                )
-                .await;
+                rollback_partial_install(state, &new_members, new_group, "install_step2_alloc");
                 // Permanent for the same reason as the vtep_nh path
                 // above — allocator failure doesn't heal on retry.
                 return Err(crate::error::DataplaneError::InvalidArgument(format!(
@@ -7906,14 +7829,7 @@ where
         };
         if let Err(e) = dataplane.add_nexthop_group(id, &member_ids).await {
             state.nh_id_alloc.release(id);
-            rollback_partial_install(
-                dataplane,
-                state,
-                &new_members,
-                new_group,
-                "install_step2_add",
-            )
-            .await;
+            rollback_partial_install(state, &new_members, new_group, "install_step2_add");
             return Err(e);
         }
         let members_set: BTreeSet<_> = members.iter().copied().collect();
@@ -7932,8 +7848,7 @@ where
     // deletes by MAC regardless of the row's shape and treats ENOENT
     // as ACK, so a row that vanished since the snapshot is harmless.
     if convert_from_dst && let Err(e) = dataplane.remove_fdb_nhg_row(vni, mac, vlan).await {
-        rollback_partial_install(dataplane, state, &new_members, new_group, "install_convert")
-            .await;
+        rollback_partial_install(state, &new_members, new_group, "install_convert");
         return Err(e);
     }
     // Step 3: install the FDB row pointing at the group. On failure,
@@ -7943,7 +7858,7 @@ where
         .install_fdb_nhg_row(vni, mac, vlan, group_id)
         .await
     {
-        rollback_partial_install(dataplane, state, &new_members, new_group, "install_step3").await;
+        rollback_partial_install(state, &new_members, new_group, "install_step3");
         return Err(e);
     }
     state.groups.record_mac_ref(group_key, vni, mac);
@@ -7976,14 +7891,7 @@ where
             let id = match state.nh_id_alloc.alloc_vtep_nh() {
                 Ok(id) => id,
                 Err(e) => {
-                    rollback_partial_install(
-                        dataplane,
-                        state,
-                        &new_members,
-                        None,
-                        "update_step1_alloc",
-                    )
-                    .await;
+                    rollback_partial_install(state, &new_members, None, "update_step1_alloc");
                     // Allocator failure (exhaustion or tag-bit
                     // collision) won't heal on retry — surface as
                     // permanent so the actor suppresses + flags the
@@ -7995,8 +7903,7 @@ where
             };
             if let Err(e) = dataplane.add_nexthop_member(id, *ip).await {
                 state.nh_id_alloc.release(id);
-                rollback_partial_install(dataplane, state, &new_members, None, "update_step1_add")
-                    .await;
+                rollback_partial_install(state, &new_members, None, "update_step1_add");
                 return Err(e);
             }
             state.groups.record_member_install(*ip, id);
@@ -8027,14 +7934,14 @@ where
         // Surface as permanent so the actor suppresses + flags it
         // rather than spinning indefinitely on a bug / invariant
         // violation.
-        rollback_partial_install(dataplane, state, &new_members, None, "update_no_group").await;
+        rollback_partial_install(state, &new_members, None, "update_no_group");
         return Err(crate::error::DataplaneError::InvalidArgument(format!(
             "ADR-0059: UpdateFdbNhgMembers for {group_key:?} but group missing \
              from GroupOwnedMap (owned/groups state drift)",
         )));
     };
     if let Err(e) = dataplane.add_nexthop_group(g_id, &member_ids).await {
-        rollback_partial_install(dataplane, state, &new_members, None, "update_step2").await;
+        rollback_partial_install(state, &new_members, None, "update_step2");
         return Err(e);
     }
     // ADR-0083 slice 3: a one-member → one-member membership change is
@@ -8053,14 +7960,14 @@ where
     for ip in removed {
         state.progress.checkpoint();
         if let Some(vtep_id) = state.groups.record_member_unref(ip, group_key) {
-            try_del_and_release_alloc(dataplane, state, vtep_id, "update_members").await;
+            state.pending_deletes.insert(vtep_id);
         }
     }
     // GC the old standby if the change unpinned its last reference.
     if let Some(old_ip) = old_standby
         && let Some(vtep_id) = state.groups.record_standby_unref(old_ip, group_key)
     {
-        try_del_and_release_alloc(dataplane, state, vtep_id, "update_standby").await;
+        state.pending_deletes.insert(vtep_id);
     }
     Ok(())
 }
@@ -8080,7 +7987,8 @@ where
 {
     // FDB row first (ADR §5 invariant 2).
     dataplane.remove_fdb_nhg_row(vni, mac, vlan).await?;
-    release_fdb_nhg_group_refs(dataplane, state, vni, mac, group_key).await
+    release_fdb_nhg_group_refs(state, vni, mac, group_key);
+    Ok(())
 }
 
 /// Drop one MAC's reference on its FDB nexthop group and GC the
@@ -8089,20 +7997,16 @@ where
 /// [`apply_remove_fdb_nhg`] (which deletes the row first) and the
 /// LAN-283 foreign-takeover relinquish path (where the row is no
 /// longer ours to delete but the tagged NHID objects still are).
-async fn release_fdb_nhg_group_refs<D>(
-    dataplane: &mut D,
+fn release_fdb_nhg_group_refs(
     state: &mut ActorState,
     vni: rustbgpd_evpn::EvpnInstanceId,
     mac: rustbgpd_evpn::MacAddress,
     group_key: crate::group_state::AliasGroupKey,
-) -> Result<(), crate::error::DataplaneError>
-where
-    D: crate::dataplane::NexthopOps,
-{
+) {
     use crate::group_state::RefDelta;
 
     match state.groups.record_mac_unref(group_key, vni, mac) {
-        RefDelta::GroupStillReferenced => Ok(()),
+        RefDelta::GroupStillReferenced => (),
         RefDelta::GroupShouldDelete {
             id,
             members,
@@ -8126,11 +8030,11 @@ where
                      group intent"
                 );
             }
-            try_del_and_release_alloc(dataplane, state, id, "remove_group").await;
+            state.pending_deletes.insert(id);
             for ip in members {
                 state.progress.checkpoint();
                 if let Some(vtep_id) = state.groups.record_member_unref(ip, group_key) {
-                    try_del_and_release_alloc(dataplane, state, vtep_id, "remove_member").await;
+                    state.pending_deletes.insert(vtep_id);
                 }
             }
             // ADR-0083: the group's standby pin died with the group's
@@ -8139,9 +8043,8 @@ where
             if let Some(ip) = standby
                 && let Some(vtep_id) = state.groups.record_standby_unref(ip, group_key)
             {
-                try_del_and_release_alloc(dataplane, state, vtep_id, "remove_standby").await;
+                state.pending_deletes.insert(vtep_id);
             }
-            Ok(())
         }
     }
 }
@@ -8383,12 +8286,8 @@ fn record_l3_prerequisite_failure(
 /// — without this, the surrounding op would return `Err` and the
 /// actor would drop the `(VNI, MAC)` retry state on permanent
 /// failures, leaving the in-flight members + group permanently
-/// orphaned in the kernel + allocator. Each delete attempt routes
-/// through `try_del_and_release_alloc`, which keeps the allocator
-/// slot reserved when the kernel delete fails (transient → queued
-/// for retry; permanent → operator intervention).
-async fn rollback_partial_install<D: crate::dataplane::NexthopOps>(
-    dataplane: &mut D,
+/// orphaned in the kernel + allocator. Queue them for checked collection.
+fn rollback_partial_install(
     state: &mut ActorState,
     new_members: &[(std::net::IpAddr, u32)],
     new_group: Option<(crate::group_state::AliasGroupKey, u32)>,
@@ -8405,7 +8304,7 @@ async fn rollback_partial_install<D: crate::dataplane::NexthopOps>(
             state.groups.drop_unreferenced_group(&group_key)
     {
         debug_assert_eq!(tracked_id, expected_id, "rollback ID mismatch");
-        try_del_and_release_alloc(dataplane, state, tracked_id, site).await;
+        state.pending_deletes.insert(tracked_id);
     }
     // Members in reverse-creation order (the ADR-0083 standby NH, if
     // newly created this op, rides this list too — the orphan check
@@ -8422,7 +8321,7 @@ async fn rollback_partial_install<D: crate::dataplane::NexthopOps>(
         state.progress.checkpoint();
         if state.groups.vtep_nh_is_orphan(ip) {
             state.groups.drop_vtep_nh(ip);
-            try_del_and_release_alloc(dataplane, state, *id, site).await;
+            state.pending_deletes.insert(*id);
         } else {
             tracing::debug!(
                 ?ip,
@@ -8448,46 +8347,6 @@ fn forget_deleted_nhid(state: &mut ActorState, id: u32) {
     state.pending_deletes.remove(&id);
     state.adopted_unreferenced.remove(&id);
     state.adopted_l3_unreferenced.remove(&id);
-}
-
-/// Best-effort delete of a tagged L2 or L3 kernel nexthop, releasing
-/// the allocator slot only if the delete succeeded. On `Err` the slot
-/// stays reserved (so the allocator cannot hand out an ID still live
-/// in the kernel). Transient failures get queued into
-/// `state.pending_deletes` for retry on the next reconcile pass —
-/// permanent failures (e.g., `PermissionDenied`, `KernelTooOld`) are
-/// NOT queued because retrying can't help; they log once at warn and
-/// the kernel orphan stays until the drift sweep or operator
-/// intervention. See `drain_pending_deletes`.
-async fn try_del_and_release_alloc<D: crate::dataplane::NexthopOps>(
-    dataplane: &mut D,
-    state: &mut ActorState,
-    id: u32,
-    site: &'static str,
-) {
-    use crate::error::FailureClass;
-    match dataplane.del_nexthop(id).await {
-        Ok(()) => forget_deleted_nhid(state, id),
-        Err(e) => match e.class() {
-            FailureClass::Permanent => {
-                tracing::warn!(
-                    error = %e,
-                    id,
-                    site,
-                    "FDB-NHG GC: del_nexthop permanently failed; allocator slot retained, kernel orphan needs operator intervention"
-                );
-            }
-            FailureClass::Transient | FailureClass::Conflict => {
-                tracing::warn!(
-                    error = %e,
-                    id,
-                    site,
-                    "FDB-NHG GC: del_nexthop failed transiently; queued for retry, allocator slot retained"
-                );
-                state.pending_deletes.insert(id);
-            }
-        },
-    }
 }
 
 /// VNI carried by an FDB op. BUM ops have no VNI surface — the
@@ -10394,11 +10253,8 @@ mod managed_netdev_tests {
 
 #[cfg(test)]
 mod l3_delete_bookkeeping_tests {
-    //! The two L3 paths that delete a *tracked* group and propagate a
-    //! failed delete instead of queueing it. Nothing reachable puts a
-    //! tracked group's ID into the retry sets, so these tests seed
-    //! that state directly and check the confirmed delete clears it:
-    //! a stale entry would delete whichever object reuses the ID.
+    //! A retired ID must leave all retry sets when its deletion succeeds;
+    //! otherwise GC can delete the next object that reuses its slot.
 
     use super::*;
     use crate::dataplane::{KernelNexthop, KernelNexthopKind, NexthopOps};
@@ -10406,6 +10262,29 @@ mod l3_delete_bookkeeping_tests {
     use rustbgpd_evpn::Ipv4Prefix;
 
     const IFINDEX: u32 = 42;
+
+    #[tokio::test]
+    async fn failed_group_delete_retains_members_until_group_is_gone() {
+        let mut f = fixture();
+        let id = install(&mut f).await;
+        let before = f.handle.nexthop_ops();
+        apply_remove_l3_fdb_nhg(
+            &mut f.actor.dataplane,
+            &mut f.actor.state,
+            route(),
+            key(),
+            router_mac(),
+            IFINDEX,
+            false,
+        )
+        .await
+        .unwrap();
+        f.handle.inject_del_nexthop_failure_io(id);
+        f.actor.drain_pending_deletes().await;
+        assert_eq!(f.handle.nexthop_ops(), before);
+        f.actor.drain_pending_deletes().await;
+        assert!(f.handle.nexthop_ops().is_empty());
+    }
 
     struct Fixture {
         actor: ReconcileActor<InMemoryDataplane>,
@@ -10541,6 +10420,7 @@ mod l3_delete_bookkeeping_tests {
         .await
         .unwrap();
 
+        f.actor.drain_pending_deletes().await;
         assert!(!f.handle.nexthop_ops().contains_key(&id));
         assert!(
             !f.actor.state.pending_deletes.contains(&id),
@@ -10591,6 +10471,7 @@ mod l3_delete_bookkeeping_tests {
             .await
             .unwrap();
 
+        f.actor.drain_pending_deletes().await;
         assert!(
             f.handle.nexthop_ops().is_empty(),
             "{:?}",

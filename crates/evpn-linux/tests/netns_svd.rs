@@ -11,12 +11,13 @@
 
 #![cfg(target_os = "linux")]
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::process::Command;
 
 use rustbgpd_evpn::{
-    BridgeVlan, EvpnInstance, EvpnInstanceId, EvpnInstanceTable, MacAddress, RouteDistinguisher,
-    RouteTarget,
+    BridgeVlan, EthernetSegmentIdentifier, EthernetTagId, EvpnInstance, EvpnInstanceId,
+    EvpnInstanceTable, MacAddress, RouteDistinguisher, RouteTarget,
 };
 use rustbgpd_evpn::{DataplaneIntent, RemoteMacEntry, RemoteMacSource, RemoteMacTable};
 use rustbgpd_evpn_linux::{Dataplane, DataplaneOp, InstanceProbe, LinuxDataplane};
@@ -476,4 +477,322 @@ async fn prove_svd_startup_cleanup(
         2,
         "VNI 100 two-leg leftover survived:\n{rows}"
     );
+}
+
+// ─── review 2: foreign bridge-master leg and FDB-referenced NHG ──────
+//
+// An alias-group MAC is programmed as an FDB-NHG row: a VXLAN-self leg
+// carrying `NDA_NH_ID`, plus the bridge-master leg the kernel derives
+// from the same write. When another writer replaces just the
+// bridge-master leg with an unmarked dynamic entry, the merged MAC is
+// foreign, but the VXLAN-self leg still references the nexthop group.
+// The actor must relinquish the MAC without deleting kernel nexthop
+// objects an FDB row still references: deleting the group cascades to
+// the self leg. An untouched control MAC proves ordinary withdrawal
+// still tears its group, members, and row down.
+
+fn ipa(s: &str) -> IpAddr {
+    s.parse().unwrap()
+}
+
+fn alias_entry(primary: &str, alias: &str, seed: u8) -> RemoteMacEntry {
+    RemoteMacEntry {
+        remote_vtep_ip: ipa(primary),
+        mobility_sequence: None,
+        alias_vtep_ips: vec![ipa(alias)],
+        alias_group_key: Some((EthernetSegmentIdentifier::new([seed; 10]), EthernetTagId(0))),
+        single_active_backup_vtep_ip: None,
+        source: RemoteMacSource::EvpnRibBestPath,
+    }
+}
+
+fn parse_nh_id(token: &str) -> Option<u32> {
+    let token = token.trim_end_matches(',');
+    match token.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => token.parse().ok(),
+    }
+}
+
+#[derive(Debug, Default)]
+struct NexthopView {
+    members_by_ip: BTreeMap<IpAddr, u32>,
+    groups: BTreeMap<u32, Vec<u32>>,
+}
+
+fn nexthop_view() -> NexthopView {
+    let out = run("ip", &["nexthop", "show"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut view = NexthopView::default();
+    for line in text.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let Some(id_pos) = tokens.iter().position(|t| *t == "id") else {
+            continue;
+        };
+        let Some(id) = tokens.get(id_pos + 1).and_then(|t| parse_nh_id(t)) else {
+            continue;
+        };
+        if let Some(group_pos) = tokens.iter().position(|t| *t == "group") {
+            let Some(field) = tokens.get(group_pos + 1) else {
+                continue;
+            };
+            let members: Vec<u32> = field.split('/').filter_map(parse_nh_id).collect();
+            if !members.is_empty() {
+                view.groups.insert(id, members);
+            }
+        } else if let Some(via_pos) = tokens.iter().position(|t| *t == "via")
+            && let Some(ip) = tokens.get(via_pos + 1).and_then(|t| t.parse().ok())
+        {
+            view.members_by_ip.insert(ip, id);
+        }
+    }
+    view
+}
+
+fn group_for(view: &NexthopView, ips: &[IpAddr]) -> u32 {
+    let member_ids: Vec<u32> = ips
+        .iter()
+        .map(|ip| {
+            *view
+                .members_by_ip
+                .get(ip)
+                .unwrap_or_else(|| panic!("no per-VTEP nexthop for {ip}: {view:?}"))
+        })
+        .collect();
+    view.groups
+        .iter()
+        .find(|(_, members)| member_ids.iter().all(|id| members.contains(id)))
+        .map(|(group, _)| *group)
+        .unwrap_or_else(|| panic!("no group over {member_ids:?}: {view:?}"))
+}
+
+/// The FDB row is foreign (unmarked dynamic master) but the VXLAN-self
+/// leg still references `group_id`; both distinct legs, the group, and
+/// every member must survive.
+fn assert_nhg_survives(stage: &str, mac: MacAddress, ips: &[IpAddr], group_id: u32) {
+    let view = nexthop_view();
+    assert!(
+        view.groups.contains_key(&group_id),
+        "{stage}: FDB-referenced nexthop group {group_id} was deleted: {view:?}"
+    );
+    for ip in ips {
+        assert!(
+            view.members_by_ip.contains_key(ip),
+            "{stage}: per-VTEP nexthop for {ip} was deleted: {view:?}"
+        );
+    }
+    let rows = raw_fdb_rows();
+    let lines = rows_for(&rows, &mac);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains(&format!("nhid {group_id}")) && l.contains("self")),
+        "{stage}: owned VXLAN-self leg referencing nhid {group_id} was deleted: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("vlan 10") && l.contains("master") && !l.contains("extern_learn")),
+        "{stage}: foreign dynamic bridge-master leg was not preserved: {lines:?}"
+    );
+}
+
+async fn wait_for_generation(
+    rx: &mut tokio::sync::mpsc::Receiver<rustbgpd_evpn::DataplaneReport>,
+    generation: u64,
+) -> rustbgpd_evpn::DataplaneReport {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let report = rx.recv().await.expect("actor report channel closed");
+            if report.intent_generation >= generation {
+                return report;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for intent generation {generation}"))
+}
+
+#[tokio::test]
+async fn foreign_bridge_master_leg_keeps_fdb_referenced_nexthop_group() {
+    const MARKER: &str = "svd-nhg-master-foreign";
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged netns test");
+        return;
+    }
+    if std::env::var("RUSTBGPD_NETNS_INNER").as_deref() == Ok(MARKER) {
+        foreign_bridge_master_leg_keeps_fdb_referenced_nexthop_group_inner().await;
+        return;
+    }
+
+    let ns = NetnsFixture::create("svd-nhg-master-foreign");
+    setup_svd_topology(&ns);
+
+    let exe = std::env::current_exe().expect("self-exe");
+    let test_name = "foreign_bridge_master_leg_keeps_fdb_referenced_nexthop_group";
+    let status = Command::new("ip")
+        .args(["netns", "exec", &ns.name])
+        .arg(&exe)
+        .args(["--exact", "--nocapture", test_name])
+        .env("RUSTBGPD_NETNS_INNER", MARKER)
+        .env("EVPN_LINUX_NETNS", "1")
+        .status()
+        .expect("spawn inner");
+    assert!(status.success(), "inner test invocation failed");
+}
+
+async fn foreign_bridge_master_leg_keeps_fdb_referenced_nexthop_group_inner() {
+    let mut dp = LinuxDataplane::connect()
+        .await
+        .expect("netlink connect inside netns");
+    let table = table_with_svd_instances();
+    let probes = dp.probe(&table).await;
+    assert!(
+        matches!(probes.get(vni(100)), Some(InstanceProbe::Ready)),
+        "SVD VNI 100 must be Ready: {probes:?}"
+    );
+
+    let victim = mac(0x51);
+    let control = mac(0x52);
+    let victim_ips = [ipa("10.0.0.2"), ipa("10.0.0.3")];
+    let control_ips = [ipa("10.0.0.4"), ipa("10.0.0.5")];
+
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(vni(100), victim, alias_entry("10.0.0.2", "10.0.0.3", 7))
+        .unwrap();
+    macs.insert(vni(100), control, alias_entry("10.0.0.4", "10.0.0.5", 8))
+        .unwrap();
+
+    let mut intent = DataplaneIntent {
+        generation: 1,
+        instances: Arc::new(table),
+        remote_macs: Arc::new(macs.build()),
+        ..DataplaneIntent::empty()
+    };
+    let (tx, rx) = tokio::sync::watch::channel(Arc::new(intent.clone()));
+    let (reports, mut report_rx) = tokio::sync::mpsc::channel(64);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let cfg = ReconcileActorConfig {
+        coalesce_window: Duration::ZERO,
+        ..ReconcileActorConfig::for_tests()
+    };
+    let actor = tokio::spawn(ReconcileActor::new(cfg, dp, rx, reports, stop.clone()).run());
+
+    let first = wait_for_generation(&mut report_rx, 1).await;
+    assert!(
+        first.failed.is_empty(),
+        "install failed: {:?}",
+        first.failed
+    );
+
+    let view = nexthop_view();
+    let victim_group = group_for(&view, &victim_ips);
+    let control_group = group_for(&view, &control_ips);
+    assert_ne!(victim_group, control_group);
+    let control_members: Vec<u32> = control_ips
+        .iter()
+        .map(|ip| *view.members_by_ip.get(ip).expect("control member"))
+        .collect();
+
+    let rows = raw_fdb_rows();
+    assert!(
+        rows_for(&rows, &victim)
+            .iter()
+            .any(|l| { l.contains(&format!("nhid {victim_group}")) && l.contains("self") }),
+        "victim self leg missing before tamper: {rows}"
+    );
+    assert!(
+        rows_for(&rows, &victim)
+            .iter()
+            .any(|l| l.contains("vlan 10") && l.contains("master") && l.contains("extern_learn")),
+        "victim marked master leg missing before tamper: {rows}"
+    );
+
+    // Replace only the bridge-master leg with an unmarked dynamic entry.
+    // The VXLAN-self leg keeps its nhid, so an FDB row still references
+    // the group.
+    let victim_key = victim.to_string();
+    run(
+        "bridge",
+        &[
+            "fdb",
+            "del",
+            &victim_key,
+            "dev",
+            "vxlan0",
+            "vlan",
+            "10",
+            "master",
+        ],
+    );
+    run(
+        "bridge",
+        &[
+            "fdb",
+            "add",
+            &victim_key,
+            "dev",
+            "vxlan0",
+            "vlan",
+            "10",
+            "master",
+            "dynamic",
+        ],
+    );
+    let rows = raw_fdb_rows();
+    assert!(
+        rows_for(&rows, &victim)
+            .iter()
+            .any(|l| l.contains(&format!("nhid {victim_group}")) && l.contains("self")),
+        "tamper must retain the self nhid: {rows}"
+    );
+    assert_nhg_survives("after tamper", victim, &victim_ips, victim_group);
+
+    // Convergence over the foreign MAC: relinquish must not delete the
+    // group or the leg the kernel FDB row still references.
+    intent.generation = 2;
+    tx.send(Arc::new(intent.clone())).unwrap();
+    let second = wait_for_generation(&mut report_rx, 2).await;
+    assert!(
+        second.failed.is_empty(),
+        "converge failed: {:?}",
+        second.failed
+    );
+    assert_nhg_survives("after convergence", victim, &victim_ips, victim_group);
+
+    // Withdraw both MACs. The untouched control tears down completely;
+    // the foreign victim keeps every dependency it still references.
+    intent.generation = 3;
+    intent.remote_macs = Arc::new(RemoteMacTable::new());
+    tx.send(Arc::new(intent.clone())).unwrap();
+    let third = wait_for_generation(&mut report_rx, 3).await;
+    assert!(
+        third.failed.is_empty(),
+        "withdraw failed: {:?}",
+        third.failed
+    );
+
+    let after_withdraw = nexthop_view();
+    assert!(
+        !after_withdraw.groups.contains_key(&control_group),
+        "control group {control_group} not cleaned up: {after_withdraw:?}"
+    );
+    for id in &control_members {
+        assert!(
+            !after_withdraw.members_by_ip.values().any(|v| v == id),
+            "control member {id} not cleaned up: {after_withdraw:?}"
+        );
+    }
+    let rows = raw_fdb_rows();
+    assert!(
+        rows_for(&rows, &control).is_empty(),
+        "control FDB legs not cleaned up: {rows}"
+    );
+    assert_nhg_survives("after withdraw", victim, &victim_ips, victim_group);
+
+    // Graceful shutdown drains owned state; the foreign victim's
+    // referenced dependencies must still survive.
+    stop.cancel();
+    actor.await.expect("actor task");
+    assert_nhg_survives("after shutdown", victim, &victim_ips, victim_group);
 }

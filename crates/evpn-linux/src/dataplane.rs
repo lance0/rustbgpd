@@ -26,7 +26,7 @@
 //! - ADR-0054 §3 (kernel observation surface)
 //! - ADR-0054 §6 (reconcile-on-event plus periodic full resync)
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 
 use rustbgpd_evpn::ip_vrf::{IpVrfRouteDump, IpVrfStatus, IpVrfTable};
@@ -808,6 +808,52 @@ pub trait NexthopOps: Send {
     ) -> impl Future<Output = Result<Vec<KernelNexthop>, DataplaneError>> + Send {
         async { Ok(Vec::new()) }
     }
+
+    /// Census the kernel-side FDB nexthop references used to gate
+    /// garbage collection of tagged nexthops.
+    ///
+    /// One batched call returns both halves of the live picture:
+    /// [`FdbNexthopReferences::fdb_ids`] is every direct `NDA_NH_ID`
+    /// observed on a fresh host-wide `AF_BRIDGE` dump, before
+    /// VNI/VLAN/MAC attribution, so rows on unassignable ports, rows
+    /// belonging to other VNIs, and L3VXLAN self rows all count.
+    /// [`FdbNexthopReferences::groups`] is every FDB nexthop group
+    /// currently in the kernel with its members. Foreign-owned and
+    /// non-rustbgpd-range IDs are included: an object another writer
+    /// still references must never be deleted just because our
+    /// allocator does not know about it.
+    ///
+    /// Both halves are always fetched: no FDB row naming a group does
+    /// not mean the group is gone. The caller protects every
+    /// `fdb_ids` entry, deletes the groups it decided to collect,
+    /// removes the groups whose delete the kernel acknowledged, and
+    /// only then may
+    /// delete members absent from every remaining group. That order
+    /// keeps a member alive when its group delete failed, while a
+    /// group nobody references stays collectible.
+    ///
+    /// Failure is all-or-nothing. A missing, interrupted, overrun,
+    /// truncated, unterminated, or timed-out dump returns `Err`; it
+    /// never yields a partial view. Callers must skip every deletion
+    /// for that pass.
+    fn fdb_nexthop_references(
+        &mut self,
+    ) -> impl Future<Output = Result<FdbNexthopReferences, DataplaneError>> + Send;
+}
+
+/// Kernel-side FDB nexthop references, for the garbage-collection gate.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FdbNexthopReferences {
+    /// Every `NDA_NH_ID` observed on a live `AF_BRIDGE` row, with no
+    /// VNI / VLAN / MAC attribution filter. Covers the VXLAN-self and
+    /// bridge-master legs, unknown ports, other VNIs, and L3VXLAN
+    /// self rows.
+    pub fdb_ids: BTreeSet<u32>,
+    /// Every FDB nexthop group currently in the kernel, mapped to its
+    /// member IDs, whether or not an FDB row still names it. The
+    /// caller drops groups it successfully deleted before using this
+    /// map to protect members.
+    pub groups: BTreeMap<u32, Vec<u32>>,
 }
 
 /// One nexthop entry surfaced by [`NexthopOps::dump_owned_nexthops`]

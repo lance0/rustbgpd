@@ -26,7 +26,8 @@ use rustbgpd_evpn::{
 use tokio::sync::mpsc;
 
 use crate::dataplane::{
-    Dataplane, DataplaneOp, KernelEvent, KernelNexthop, KernelNexthopKind, NexthopOps,
+    Dataplane, DataplaneOp, FdbNexthopReferences, KernelEvent, KernelNexthop, KernelNexthopKind,
+    NexthopOps,
 };
 use crate::error::DataplaneError;
 use crate::l3_adoption::{
@@ -1410,6 +1411,47 @@ impl NexthopOps for InMemoryDataplane {
             .cloned()
             .collect())
     }
+
+    async fn fdb_nexthop_references(&mut self) -> Result<FdbNexthopReferences, DataplaneError> {
+        let mut state = self.state.lock().expect("poisoned");
+        if let Some(e) = take_universal_failure(&mut state) {
+            return Err(e);
+        }
+        // Mirror the raw kernel dump: every AF_BRIDGE row that names
+        // an NHID, whatever tag range or owner it belongs to
+        // (including L3VXLAN self rows), plus every group currently
+        // in the kernel.
+        let fdb_ids: BTreeSet<u32> = state
+            .kernel
+            .iter_fdb()
+            .filter_map(|(_, entry)| entry.nh_id)
+            .chain(
+                state
+                    .kernel
+                    .local_fdb
+                    .values()
+                    .filter_map(|(_, entry)| entry.nh_id),
+            )
+            .chain(
+                state
+                    .l3_vxlan_fdb
+                    .values()
+                    .filter_map(|row| match &row.target {
+                        InMemoryL3VxlanFdbTarget::Nhg { nh_id } => Some(*nh_id),
+                        InMemoryL3VxlanFdbTarget::SingleDst { .. } => None,
+                    }),
+            )
+            .collect();
+        let groups: BTreeMap<u32, Vec<u32>> = state
+            .nexthop_ops
+            .values()
+            .filter_map(|nh| match &nh.kind {
+                KernelNexthopKind::Group { member_ids } => Some((nh.id, member_ids.clone())),
+                KernelNexthopKind::Member { .. } | KernelNexthopKind::ShapeConflict => None,
+            })
+            .collect();
+        Ok(FdbNexthopReferences { fdb_ids, groups })
+    }
 }
 
 /// Test-side handle for inspecting / mutating fake state.
@@ -2428,6 +2470,149 @@ mod tests {
             .map(|nh| nh.id)
             .collect();
         assert_eq!(l3, vec![0x5000_0001, 0x6000_0001]);
+    }
+
+    fn fdb_nh_row(mac_b: u8, nh_id: u32) -> KernelFdbEntry {
+        KernelFdbEntry {
+            mac: mac(mac_b),
+            vlan: None,
+            dst: None,
+            nh_id: Some(nh_id),
+            protocol: None,
+            flags: KernelFdbFlags {
+                extern_learn: true,
+                master: true,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn fdb_reference_census_returns_groups_without_fdb_rows() {
+        let mut dp = InMemoryDataplane::new();
+        let h = dp.handle();
+        h.pre_load_nexthop_op(KernelNexthop {
+            id: 0x4000_0001,
+            kind: KernelNexthopKind::Group {
+                member_ids: vec![0x3000_0001],
+            },
+        });
+        // A dst-only FDB row references a VTEP, not a nexthop.
+        h.pre_load_fdb(
+            vni(100),
+            KernelFdbEntry {
+                mac: mac(1),
+                vlan: None,
+                dst: Some(ip("10.0.0.2")),
+                nh_id: None,
+                protocol: None,
+                flags: KernelFdbFlags::default(),
+            },
+        );
+
+        let refs = dp.fdb_nexthop_references().await.unwrap();
+        assert!(refs.fdb_ids.is_empty());
+        assert_eq!(
+            refs.groups,
+            BTreeMap::from([(0x4000_0001, vec![0x3000_0001])]),
+            "the group half must be fetched even when no FDB row names a group"
+        );
+    }
+
+    #[tokio::test]
+    async fn fdb_reference_census_separates_direct_ids_from_all_groups() {
+        let mut dp = InMemoryDataplane::new();
+        let h = dp.handle();
+        h.pre_load_fdb(vni(100), fdb_nh_row(1, 0x4000_0001));
+        h.pre_load_nexthop_op(KernelNexthop {
+            id: 0x4000_0001,
+            kind: KernelNexthopKind::Group {
+                member_ids: vec![0x3000_0001, 0x3000_0002],
+            },
+        });
+        // The actor, not the dataplane, decides whether an
+        // unreferenced group is collectible.
+        h.pre_load_nexthop_op(KernelNexthop {
+            id: 0x4000_0009,
+            kind: KernelNexthopKind::Group {
+                member_ids: vec![0x3000_0009],
+            },
+        });
+
+        let refs = dp.fdb_nexthop_references().await.unwrap();
+        assert_eq!(refs.fdb_ids, BTreeSet::from([0x4000_0001]));
+        assert_eq!(
+            refs.groups,
+            BTreeMap::from([
+                (0x4000_0001, vec![0x3000_0001, 0x3000_0002]),
+                (0x4000_0009, vec![0x3000_0009]),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn fdb_reference_census_keeps_foreign_ids_shared_members_and_l3_rows() {
+        let mut dp = InMemoryDataplane::new();
+        let h = dp.handle();
+        // A foreign writer's group (outside every rustbgpd tag range)
+        // is directly referenced; its tagged member is shared with a
+        // second group reached through a local FDB row.
+        h.pre_load_fdb(vni(100), fdb_nh_row(1, 0x00AB_CDEF));
+        h.pre_load_local_fdb(vni(200), 7, fdb_nh_row(2, 0x4000_0002));
+        // The kernel emits an L3VXLAN FDB row as an AF_BRIDGE self row
+        // too, so its NHID is a direct reference.
+        h.pre_load_l3_vxlan_fdb_nhg(9, mac(3), 0x6000_0001, true);
+        h.pre_load_nexthop_op(KernelNexthop {
+            id: 0x00AB_CDEF,
+            kind: KernelNexthopKind::Group {
+                member_ids: vec![0x3000_0007, 0x00AB_0001],
+            },
+        });
+        h.pre_load_nexthop_op(KernelNexthop {
+            id: 0x4000_0002,
+            kind: KernelNexthopKind::Group {
+                member_ids: vec![0x3000_0007],
+            },
+        });
+
+        let refs = dp.fdb_nexthop_references().await.unwrap();
+        assert_eq!(
+            refs.fdb_ids,
+            BTreeSet::from([0x00AB_CDEF, 0x4000_0002, 0x6000_0001])
+        );
+        assert_eq!(
+            refs.groups,
+            BTreeMap::from([
+                (0x00AB_CDEF, vec![0x3000_0007, 0x00AB_0001]),
+                (0x4000_0002, vec![0x3000_0007]),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn fdb_reference_census_fails_closed_on_injected_dump_failure() {
+        let mut dp = InMemoryDataplane::new();
+        let h = dp.handle();
+        h.pre_load_fdb(vni(100), fdb_nh_row(1, 0x4000_0001));
+        h.pre_load_nexthop_op(KernelNexthop {
+            id: 0x4000_0001,
+            kind: KernelNexthopKind::Group {
+                member_ids: vec![0x3000_0001],
+            },
+        });
+        h.inject_failure_io(None);
+
+        assert!(
+            dp.fdb_nexthop_references().await.is_err(),
+            "a failed census must not look like an empty reference set"
+        );
+        // The injection is one-shot; the retry returns the real picture.
+        let refs = dp.fdb_nexthop_references().await.unwrap();
+        assert_eq!(refs.fdb_ids, BTreeSet::from([0x4000_0001]));
+        assert_eq!(
+            refs.groups,
+            BTreeMap::from([(0x4000_0001, vec![0x3000_0001])])
+        );
     }
 
     #[tokio::test]

@@ -1168,35 +1168,28 @@ mod tests {
         // leg has dst, the master leg none; either may carry the
         // NDA_PROTOCOL stamp. Shape is unioned, ownership evidence is
         // intersected, so both arrival orders must agree.
-        fn row(
-            dst: Option<&str>,
-            master: bool,
-            self_flag: bool,
-            extern_learn: bool,
-            permanent: bool,
-            protocol: Option<u8>,
-        ) -> KernelFdbEntry {
+        fn row(dst: Option<&str>, marked: bool, protocol: Option<u8>) -> KernelFdbEntry {
             let mut row = fdb_row(
                 dst,
                 flags(FlagSet {
-                    extern_learn,
-                    master,
-                    self_flag,
-                    permanent,
+                    extern_learn: marked,
+                    master: dst.is_none(),
+                    self_flag: dst.is_some(),
+                    permanent: marked,
                 }),
             );
             row.protocol = protocol;
             row
         }
 
-        let marked_self = row(Some("10.0.0.2"), false, true, true, true, None);
-        let marked_master = row(None, true, false, true, true, None);
-        let bgp_self = row(Some("10.0.0.2"), false, true, true, true, Some(186));
-        let bgp_master = row(None, true, false, true, true, Some(186));
-        let foreign_self = row(Some("10.0.0.2"), false, true, true, true, Some(11));
-        let foreign_master = row(None, true, false, true, true, Some(11));
-        let dynamic_self = row(Some("10.0.0.2"), false, true, false, false, None);
-        let dynamic_master = row(None, true, false, false, false, None);
+        let marked_self = row(Some("10.0.0.2"), true, None);
+        let marked_master = row(None, true, None);
+        let bgp_self = row(Some("10.0.0.2"), true, Some(186));
+        let bgp_master = row(None, true, Some(186));
+        let foreign_self = row(Some("10.0.0.2"), true, Some(11));
+        let foreign_master = row(None, true, Some(11));
+        let dynamic_self = row(Some("10.0.0.2"), false, None);
+        let dynamic_master = row(None, false, None);
 
         let cases = [
             ("both unstamped", &marked_self, &marked_master, true),

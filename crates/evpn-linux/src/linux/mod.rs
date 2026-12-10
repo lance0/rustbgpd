@@ -970,6 +970,15 @@ impl crate::dataplane::NexthopOps for LinuxDataplane {
             .await
             .map_err(map_nexthop_error)
     }
+
+    async fn fdb_nexthop_references(
+        &mut self,
+    ) -> Result<crate::dataplane::FdbNexthopReferences, DataplaneError> {
+        self.nexthop_socket
+            .fdb_nexthop_references()
+            .await
+            .map_err(map_nexthop_error)
+    }
 }
 
 /// Map `NexthopError` (slice-2 socket-layer typed failure) into the
