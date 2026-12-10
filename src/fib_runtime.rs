@@ -51,6 +51,10 @@ const ROUTE_EVENT_DEBOUNCE: Duration = Duration::from_millis(200);
 const RIB_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 const PLANNING_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounds one route write, including writes during shutdown. The drain's
+/// opening kernel dump has a separate deadline; this is not a bound on the
+/// whole drain.
+const FIB_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Runtime config resolved from `[[fib_tables]]`.
 #[derive(Debug, Clone)]
@@ -1260,10 +1264,10 @@ where
     )
     .await;
     if outcome.owned_changed || outcome.write_ahead_persisted || in_flight_resolved {
-        // A failure here is counted and logged by `persist_owned_state`. The
-        // file on disk is then the write-ahead record (or the last good
-        // state), which still names every row the kernel may hold, so the
-        // next successful write converges it.
+        // This cleanup drops unattempted targets from the batch receipt. If
+        // the process stops before it runs, or publication fails and the
+        // batch receipt survives, restart may claim a matching BGP row that
+        // another writer installed for an unattempted target.
         let _ = persist_owned_state(config, owned, metrics);
     }
     let mut statuses = build_statuses(
@@ -1410,6 +1414,9 @@ where
         outcome.write_ahead_persisted = result.is_ok();
         result.err()
     });
+    // Stop after the first unconfirmed request rather than waiting once per
+    // remaining route on an unresponsive dependency.
+    let mut dependency_unresponsive = false;
     for op in &plan.ops {
         fib.worker_progress().checkpoint();
         if shutdown.is_cancelled() {
@@ -1453,6 +1460,19 @@ where
             ));
             continue;
         }
+        if dependency_unresponsive {
+            // No request was sent. Leave in-memory ownership unchanged so
+            // the post-pass receipt rewrite excludes this target.
+            if !unresolved.routes.contains_key(&route.key) {
+                outcome.failed_keys.insert(route.key);
+                outcome.failures.push(status_for_route(
+                    route,
+                    FibRuntimeState::Failed,
+                    format!("{}_not_attempted", op_action(op)),
+                ));
+            }
+            continue;
+        }
         let result = tokio::select! {
             biased;
             () = shutdown.cancelled() => {
@@ -1464,7 +1484,7 @@ where
                 outcome.owned_changed |= record_write_ahead(owned, op_route(op));
                 break;
             }
-            result = fib.apply(op) => result,
+            result = apply_with_deadline(fib, op) => result,
         };
         match result {
             Ok(()) => {
@@ -1534,6 +1554,25 @@ where
                     },
                 );
             }
+            Err(FibApplyError::Unknown(e)) => {
+                // The request may have taken effect. Never report it as
+                // applied or withdrawn; keep the target write-ahead owned so
+                // the next dump settles the kernel value. One unconfirmed
+                // outcome already describes a dependency that cannot confirm
+                // work, so this pass issues no further kernel ops.
+                dependency_unresponsive = true;
+                fib.reset_after_timeout();
+                unresolved.routes.remove(&route.key);
+                record_unconfirmed_apply(
+                    &mut outcome,
+                    metrics,
+                    owned,
+                    event_tx,
+                    op,
+                    route,
+                    format!("{}_unknown:{e}", op_action(op)),
+                );
+            }
             Err(FibApplyError::Other(e)) => {
                 unresolved.routes.remove(&route.key);
                 let action = op_action(op);
@@ -1558,6 +1597,46 @@ where
     outcome
 }
 
+/// Record an apply whose kernel outcome is unknown: the request may or may
+/// not have taken effect. The target stays write-ahead owned so restart and
+/// the next dump reconcile it, and the op surfaces as Failed — never as an
+/// install or withdrawal.
+fn record_unconfirmed_apply(
+    outcome: &mut ApplyPlanOutcome,
+    metrics: &BgpMetrics,
+    owned: &mut FibOwnedState,
+    event_tx: &broadcast::Sender<FibRuntimeEvent>,
+    op: &FibOp,
+    route: &FibRoute,
+    reason: String,
+) {
+    outcome.owned_changed |= record_write_ahead(owned, route);
+    let action = op_action(op);
+    metrics.record_fib_kernel_failure(action);
+    warn!(action, reason = %reason, "general FIB route outcome is unknown");
+    outcome.failed_keys.insert(route.key);
+    emit_fib_event(event_tx, FibRuntimeEventKind::Failed, route, reason.clone());
+    outcome
+        .failures
+        .push(status_for_route(route, FibRuntimeState::Failed, reason));
+}
+
+/// Await one kernel apply under the shared per-request deadline. A deadline
+/// is an unconfirmed outcome (the request may already have reached the
+/// kernel), never a success; the caller decides how to retire the backend.
+async fn apply_with_deadline<F>(fib: &mut F, op: &FibOp) -> Result<(), FibApplyError>
+where
+    F: UnicastFib,
+{
+    match tokio::time::timeout(FIB_REQUEST_TIMEOUT, fib.apply(op)).await {
+        Ok(result) => result,
+        Err(_) => Err(FibApplyError::Unknown(format!(
+            "kernel route {} timeout: reply did not arrive within {FIB_REQUEST_TIMEOUT:?}",
+            op_action(op)
+        ))),
+    }
+}
+
 /// Whether `apply_plan` leaves this op alone because it re-targets an
 /// unchanged unresolved hold that this pass does not retry.
 fn skips_unchanged_hold(op: &FibOp, unresolved: &UnresolvedHolds, retry_held: &HeldRetry) -> bool {
@@ -1570,14 +1649,9 @@ fn skips_unchanged_hold(op: &FibOp, unresolved: &UnresolvedHolds, retry_held: &H
         && !retry_held.includes(route.key)
 }
 
-/// The owned state to persist before a pass sends `attempted` Add/Replace ops
-/// to the kernel, or `None` when the current owned state already records
-/// every target. A new key is recorded as owned; a key owned at another
-/// target keeps that value and records the new one as its in-flight
-/// alternate, so restart adopts whichever of the two the kernel holds. A
-/// recorded target that never reached the kernel is harmless: restart finds
-/// no row (re-add or idempotent remove) or a row that does not match
-/// (reported as drifted, never deleted).
+/// Prepare ownership for the batch. A replacement keeps the prior target
+/// plus an in-flight alternate. Only the post-pass rewrite can distinguish
+/// targets never attempted from those for which an ACK was lost.
 fn write_ahead_owned_state<'a>(
     owned: &FibOwnedState,
     attempted: impl Iterator<Item = &'a FibOp>,
@@ -1699,6 +1773,9 @@ async fn drain_owned_with_events<F>(
     };
     let mut owned_changed = resolve_in_flight(owned, &snapshot);
     let routes = owned.routes.values().cloned().collect::<Vec<_>>();
+    // One missed deadline ends the drain's kernel work; still-owned rows stay
+    // in the persisted state for the first dump after restart.
+    let mut dependency_unresponsive = false;
     for route in routes {
         match snapshot.routes.get(&route.key) {
             None => {
@@ -1726,8 +1803,12 @@ async fn drain_owned_with_events<F>(
                 continue;
             }
         }
+        if dependency_unresponsive {
+            continue;
+        }
         let op = FibOp::Remove(route.clone());
-        match fib.apply(&op).await {
+        let result = apply_with_deadline(fib, &op).await;
+        match result {
             Ok(()) => {
                 metrics.record_fib_route_withdrawn();
                 emit_fib_event(
@@ -1739,6 +1820,12 @@ async fn drain_owned_with_events<F>(
                 owned_changed |= record_fib_success(owned, &op);
             }
             Err(e) => {
+                if matches!(&e, FibApplyError::Unknown(_)) {
+                    // An unconfirmed delete ends the drain's kernel work; the
+                    // row stays owned for the next boot.
+                    dependency_unresponsive = true;
+                    fib.reset_after_timeout();
+                }
                 metrics.record_fib_kernel_failure("remove");
                 warn!(
                     table = %route.table_name,
@@ -2916,6 +3003,9 @@ fn status_for_route(route: &FibRoute, state: FibRuntimeState, reason: String) ->
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FibApplyError {
     Unresolved,
+    /// The request may have reached the kernel, but no confirmation arrived
+    /// (deadline, closed or reset request connection). Never a success.
+    Unknown(String),
     Other(String),
 }
 
@@ -2923,7 +3013,7 @@ impl std::fmt::Display for FibApplyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unresolved => f.write_str("next hop unresolved"),
-            Self::Other(error) => f.write_str(error),
+            Self::Unknown(reason) | Self::Other(reason) => f.write_str(reason),
         }
     }
 }
@@ -2941,6 +3031,12 @@ trait UnicastFib {
         op: &'a FibOp,
     ) -> Pin<Box<dyn Future<Output = Result<(), FibApplyError>> + Send + 'a>>;
 
+    /// Called once after an apply request exceeded its deadline, before the
+    /// pass stops issuing kernel ops. The backend may discard connection
+    /// state whose pending reply can no longer be matched; the default
+    /// (fakes, non-Linux) has nothing to discard.
+    fn reset_after_timeout(&mut self) {}
+
     /// Take the kernel route-change notification stream, if the
     /// backing can surface one. Called once at actor startup; `None`
     /// (fakes, non-Linux, subscription unavailable) leaves kernel-side
@@ -2950,28 +3046,145 @@ trait UnicastFib {
     }
 }
 
+/// Ceiling on one route-dump request (a family or table). Dumps run after the
+/// planning-deadline check and are not covered by it, so each request needs
+/// its own bound or a dead reply stalls the actor.
+#[cfg(target_os = "linux")]
+const NETLINK_DUMP_REQUEST_TIMEOUT: Duration = PLANNING_TIMEOUT;
+
 #[cfg(target_os = "linux")]
 struct LinuxUnicastFib {
     progress: WorkerProgress,
-    handle: rtnetlink::Handle,
+    /// Programming socket: route writes and dumps. Kept separate from the
+    /// multicast notification socket so route-event storms on the host cannot
+    /// fill the receive buffer that carries this socket's unicast ACKs.
+    requests: Option<LinuxRequestSocket>,
     kernel_route_events: Option<mpsc::Receiver<KernelRouteEvent>>,
     route_dump_capability: RouteDumpCapability,
+}
+
+/// A fresh programming socket: its request handle plus the task driving the
+/// connection. Dropping the bundle aborts the driver, retiring pending replies
+/// that can no longer be matched.
+#[cfg(target_os = "linux")]
+struct LinuxRequestSocket {
+    handle: rtnetlink::Handle,
+    driver: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxRequestSocket {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+
+/// Open the general-FIB programming socket with explicit ACK and DONE
+/// forwarding and best-effort kernel-side table filtering for route dumps.
+///
+/// Older kernels may reject `NETLINK_GET_STRICT_CHK`. That is not a setup
+/// failure: the returned capability tells the caller to preserve the legacy
+/// full IPv4 + IPv6 dump path instead.
+#[cfg(target_os = "linux")]
+fn connect_request_socket() -> Result<(LinuxRequestSocket, RouteDumpCapability), String> {
+    use rtnetlink::sys::AsyncSocket;
+
+    let (mut connection, handle, _messages) =
+        rtnetlink::new_connection().map_err(|e| format!("open NETLINK_ROUTE: {e}"))?;
+    // Both flags are required by the request path: without them netlink-proto
+    // stops at the ACK/DONE and closes the reply stream, which is
+    // indistinguishable from a dead connection.
+    connection.set_forward_ack(true);
+    connection.set_forward_done(true);
+    let capability = match connection
+        .socket_mut()
+        .socket_mut()
+        .set_netlink_get_strict_chk(true)
+    {
+        Ok(()) => RouteDumpCapability::KernelTableFiltered,
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                actor = rustbgpd_telemetry::metrics::NetlinkSubscriber::GeneralFib.as_str(),
+                "kernel rejected strict netlink dump checking; general FIB route snapshots \
+                 degrade to full IPv4 and IPv6 dumps"
+            );
+            RouteDumpCapability::GlobalOnly
+        }
+    };
+    Ok((
+        LinuxRequestSocket {
+            handle,
+            driver: tokio::spawn(connection),
+        },
+        capability,
+    ))
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxUnicastFib {
     fn connect(metrics: BgpMetrics) -> Result<Self, String> {
-        let (handle, events, route_dump_capability) =
-            crate::kernel_route_notify::connect_with_filtered_route_notifications(
-                rustbgpd_telemetry::metrics::NetlinkSubscriber::GeneralFib,
-                metrics,
-            )?;
+        let (requests, route_dump_capability) = connect_request_socket()?;
+        let kernel_route_events = match crate::kernel_route_notify::subscribe_kernel_route_events(
+            rustbgpd_telemetry::metrics::NetlinkSubscriber::GeneralFib,
+            metrics,
+        ) {
+            Ok(events) => Some(events),
+            Err(error) => {
+                warn!(
+                    error = %error,
+                    "kernel route-event subscription failed; kernel-side drift repair \
+                     degrades to the periodic reconcile backstop"
+                );
+                None
+            }
+        };
         Ok(Self {
             progress: WorkerProgress::default(),
-            handle,
-            kernel_route_events: Some(events),
+            requests: Some(requests),
+            kernel_route_events,
             route_dump_capability,
         })
+    }
+
+    /// Clone the programming socket's handle, opening a fresh connection when
+    /// the previous one was retired. A retired bundle is dropped together with
+    /// its driver so a request whose reply can never be matched does not
+    /// accumulate.
+    fn request_handle(&mut self) -> Result<(rtnetlink::Handle, RouteDumpCapability), String> {
+        if self.requests.is_none() {
+            let (requests, capability) = connect_request_socket()?;
+            self.requests = Some(requests);
+            self.route_dump_capability = capability;
+            debug!("opened general FIB netlink request socket");
+        }
+        let requests = self
+            .requests
+            .as_ref()
+            .expect("request socket was just opened");
+        Ok((requests.handle.clone(), self.route_dump_capability))
+    }
+
+    #[cfg(test)]
+    fn test_request_handle(&self) -> &rtnetlink::Handle {
+        &self
+            .requests
+            .as_ref()
+            .expect("test request socket is open")
+            .handle
+    }
+
+    #[cfg(test)]
+    fn for_test(
+        requests: Option<LinuxRequestSocket>,
+        route_dump_capability: RouteDumpCapability,
+    ) -> Self {
+        Self {
+            progress: WorkerProgress::default(),
+            requests,
+            kernel_route_events: None,
+            route_dump_capability,
+        }
     }
 }
 
@@ -2986,7 +3199,14 @@ impl UnicastFib for LinuxUnicastFib {
         tables: &'a [FibTableConfig],
     ) -> Pin<Box<dyn Future<Output = Result<FibKernelSnapshot, String>> + Send + 'a>> {
         Box::pin(async move {
-            dump_configured_routes(&self.handle, tables, self.route_dump_capability).await
+            let (handle, capability) = self
+                .request_handle()
+                .map_err(|error| format!("open NETLINK_ROUTE request socket: {error}"))?;
+            let result = dump_configured_routes(&handle, tables, capability).await;
+            if matches!(&result, Err(LinuxRouteDumpError::Incomplete(_))) {
+                self.requests = None;
+            }
+            result.map_err(|error| error.to_string())
         })
     }
 
@@ -2994,7 +3214,18 @@ impl UnicastFib for LinuxUnicastFib {
         &'a mut self,
         op: &'a FibOp,
     ) -> Pin<Box<dyn Future<Output = Result<(), FibApplyError>> + Send + 'a>> {
-        Box::pin(async move { apply_linux_op(&self.handle, op).await })
+        Box::pin(async move {
+            let (handle, _capability) = self.request_handle().map_err(FibApplyError::Other)?;
+            let reply = request_route_op(&handle, op).await;
+            if reply.retires_socket() {
+                self.requests = None;
+            }
+            reply.into_result(op)
+        })
+    }
+
+    fn reset_after_timeout(&mut self) {
+        self.requests = None;
     }
 
     fn take_kernel_route_events(&mut self) -> Option<mpsc::Receiver<KernelRouteEvent>> {
@@ -3002,39 +3233,149 @@ impl UnicastFib for LinuxUnicastFib {
     }
 }
 
+/// Outcome of one kernel programming request. Only an explicit positive
+/// netlink ACK is a success; a closed, reset, or silent connection is
+/// [`RouteReply::Unconfirmed`] because the request may already have reached
+/// the kernel.
 #[cfg(target_os = "linux")]
-async fn apply_linux_op(handle: &rtnetlink::Handle, op: &FibOp) -> Result<(), FibApplyError> {
-    match op {
-        FibOp::Add(route) => {
-            let msg = build_route_message(route, RouteMessageGateway::Include)
-                .map_err(FibApplyError::Other)?;
-            handle
-                .route()
-                .add(msg)
-                .execute()
-                .await
-                .map_err(|error| classify_linux_apply_error(op, &error, "add"))
+enum RouteReply {
+    Confirmed,
+    Rejected(rtnetlink::Error),
+    Build(String),
+    NotSent(String),
+    Unconfirmed(String),
+}
+
+#[cfg(target_os = "linux")]
+impl RouteReply {
+    /// Whether the request may still be pending on a socket whose reply can no
+    /// longer be matched. Such a socket must be retired before the next use.
+    fn retires_socket(&self) -> bool {
+        matches!(self, Self::NotSent(_) | Self::Unconfirmed(_))
+    }
+
+    /// The one conversion from a kernel reply to the actor's apply result.
+    fn into_result(self, op: &FibOp) -> Result<(), FibApplyError> {
+        match self {
+            Self::Confirmed => Ok(()),
+            Self::Rejected(error) => Err(linux_rejected_apply_error(op, &error)),
+            Self::Build(error) | Self::NotSent(error) => Err(FibApplyError::Other(error)),
+            Self::Unconfirmed(reason) => Err(FibApplyError::Unknown(reason)),
         }
-        FibOp::Adopt(_) | FibOp::Forget(_) => Ok(()),
+    }
+}
+
+#[cfg(all(target_os = "linux", test))]
+async fn apply_linux_op(handle: &rtnetlink::Handle, op: &FibOp) -> Result<(), FibApplyError> {
+    request_route_op(handle, op).await.into_result(op)
+}
+
+#[cfg(target_os = "linux")]
+async fn request_route_op(handle: &rtnetlink::Handle, op: &FibOp) -> RouteReply {
+    use netlink_packet_route::RouteNetlinkMessage;
+    use rtnetlink::packet_core::{
+        NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST, NetlinkMessage,
+    };
+
+    let (message, action, delete) = match op {
+        FibOp::Add(route) => {
+            let route = match build_route_message(route, RouteMessageGateway::Include) {
+                Ok(route) => route,
+                Err(error) => return RouteReply::Build(error),
+            };
+            let mut message = NetlinkMessage::from(RouteNetlinkMessage::NewRoute(route));
+            message.header.flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
+            (message, "add", false)
+        }
         FibOp::Replace { desired: route, .. } => {
-            let msg = build_route_message(route, RouteMessageGateway::Include)
-                .map_err(FibApplyError::Other)?;
-            handle
-                .route()
-                .add(msg)
-                .replace()
-                .execute()
-                .await
-                .map_err(|error| classify_linux_apply_error(op, &error, "replace"))
+            let route = match build_route_message(route, RouteMessageGateway::Include) {
+                Ok(route) => route,
+                Err(error) => return RouteReply::Build(error),
+            };
+            let mut message = NetlinkMessage::from(RouteNetlinkMessage::NewRoute(route));
+            message.header.flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE;
+            (message, "replace", false)
         }
         FibOp::Remove(route) => {
-            let msg = build_route_message(route, RouteMessageGateway::Omit)
-                .map_err(FibApplyError::Other)?;
-            match handle.route().del(msg).execute().await {
-                Ok(()) => Ok(()),
-                Err(e) if is_idempotent_route_delete(&e) => Ok(()),
-                Err(e) => Err(FibApplyError::Other(format!("kernel route del: {e}"))),
-            }
+            let route = match build_route_message(route, RouteMessageGateway::Omit) {
+                Ok(route) => route,
+                Err(error) => return RouteReply::Build(error),
+            };
+            let mut message = NetlinkMessage::from(RouteNetlinkMessage::DelRoute(route));
+            message.header.flags = NLM_F_REQUEST | NLM_F_ACK;
+            (message, "del", true)
+        }
+        FibOp::Adopt(_) | FibOp::Forget(_) => return RouteReply::Confirmed,
+    };
+
+    let mut handle = handle.clone();
+    let responses = match handle.request(message) {
+        Ok(responses) => responses,
+        Err(error) => {
+            return RouteReply::NotSent(format!(
+                "netlink {action} request could not be sent: {error}"
+            ));
+        }
+    };
+    let mut responses = std::pin::pin!(responses);
+    confirm_route_reply(responses.as_mut(), action, delete).await
+}
+
+/// Require an explicit positive netlink ACK. A closed or reset stream is
+/// [`RouteReply::Unconfirmed`], never success, because the request may already
+/// have reached the kernel.
+#[cfg(target_os = "linux")]
+async fn confirm_route_reply<S>(
+    mut responses: std::pin::Pin<&mut S>,
+    action: &str,
+    delete: bool,
+) -> RouteReply
+where
+    S: futures::Stream<
+            Item = rtnetlink::packet_core::NetlinkMessage<
+                netlink_packet_route::RouteNetlinkMessage,
+            >,
+        > + ?Sized,
+{
+    use futures::StreamExt;
+    use rtnetlink::packet_core::NetlinkPayload;
+
+    while let Some(response) = responses.next().await {
+        let NetlinkPayload::Error(error) = response.payload else {
+            continue;
+        };
+        // `forward_ack` delivers NLMSG_ERROR with no code for a positive ACK;
+        // a kernel NACK carries the errno.
+        if error.code.is_none() {
+            return RouteReply::Confirmed;
+        }
+        let error = rtnetlink::Error::NetlinkError(error);
+        if delete && is_idempotent_route_delete(&error) {
+            return RouteReply::Confirmed;
+        }
+        return RouteReply::Rejected(error);
+    }
+    RouteReply::Unconfirmed(format!(
+        "kernel {action} reply ended without a positive acknowledgement"
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_rejected_apply_error(op: &FibOp, error: &rtnetlink::Error) -> FibApplyError {
+    match op {
+        FibOp::Add(_) | FibOp::Replace { .. } => {
+            let action = match op {
+                FibOp::Add(_) => "add",
+                FibOp::Replace { .. } => "replace",
+                FibOp::Adopt(_) | FibOp::Remove(_) | FibOp::Forget(_) => {
+                    unreachable!("only add/replace reach this arm")
+                }
+            };
+            classify_linux_apply_error(op, error, action)
+        }
+        FibOp::Remove(_) => FibApplyError::Other(format!("kernel route del: {error}")),
+        FibOp::Adopt(_) | FibOp::Forget(_) => {
+            unreachable!("metadata-only ops do not send kernel requests")
         }
     }
 }
@@ -3080,12 +3421,30 @@ fn next_hop_unresolved_for_raw_errno(route: &FibRoute, raw_errno: i32) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Debug)]
+enum LinuxRouteDumpError {
+    /// The reply stream ended or timed out before `NLMSG_DONE`, so the
+    /// snapshot is partial. This includes a dump that produced no route at
+    /// all: only the terminating message proves the kernel finished.
+    Incomplete(String),
+    /// The kernel rejected the dump request.
+    Kernel(String),
+}
+
+impl std::fmt::Display for LinuxRouteDumpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Incomplete(message) | Self::Kernel(message) => f.write_str(message),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 async fn dump_configured_routes(
     handle: &rtnetlink::Handle,
     tables: &[FibTableConfig],
     capability: RouteDumpCapability,
-) -> Result<FibKernelSnapshot, String> {
-    use futures::TryStreamExt;
+) -> Result<FibKernelSnapshot, LinuxRouteDumpError> {
     use rtnetlink::RouteMessageBuilder;
 
     let mut snapshot = FibKernelSnapshot::default();
@@ -3102,32 +3461,116 @@ async fn dump_configured_routes(
                     RouteMessageBuilder::<std::net::Ipv6Addr>::new().build(),
                 ),
             ] {
-                let mut routes = handle.route().get(query).execute();
-                while let Some(msg) = routes
-                    .try_next()
-                    .await
-                    .map_err(|e| format!("kernel {family} route dump: {e}"))?
-                {
-                    ingest_route_message(&msg, tables, &mut snapshot);
-                }
+                dump_route_query(handle, family, query, tables, &mut snapshot).await?;
             }
         }
         RouteDumpPlan::KernelTables(table_ids) => {
             for table_id in table_ids {
                 let query = kernel_table_filtered_route_query(table_id);
-                let mut routes = handle.route().get(query).execute();
-                while let Some(msg) = routes
-                    .try_next()
-                    .await
-                    .map_err(|e| format!("kernel table {table_id} route dump: {e}"))?
-                {
-                    ingest_route_message(&msg, tables, &mut snapshot);
-                }
+                dump_route_query(
+                    handle,
+                    &format!("table {table_id}"),
+                    query,
+                    tables,
+                    &mut snapshot,
+                )
+                .await?;
             }
         }
     }
 
     Ok(snapshot)
+}
+
+/// Run one route-dump request until its explicit `NLMSG_DONE`. A stream that
+/// ends without it is an incomplete snapshot, never an empty success.
+#[cfg(target_os = "linux")]
+async fn dump_route_query(
+    handle: &rtnetlink::Handle,
+    label: &str,
+    query: netlink_packet_route::route::RouteMessage,
+    tables: &[FibTableConfig],
+    snapshot: &mut FibKernelSnapshot,
+) -> Result<(), LinuxRouteDumpError> {
+    use futures::StreamExt;
+    use netlink_packet_route::RouteNetlinkMessage;
+    use rtnetlink::packet_core::{NLM_F_DUMP, NLM_F_REQUEST, NetlinkMessage, NetlinkPayload};
+
+    let mut message = NetlinkMessage::from(RouteNetlinkMessage::GetRoute(query));
+    message.header.flags = NLM_F_REQUEST | NLM_F_DUMP;
+    let mut handle = handle.clone();
+    let mut responses = handle.request(message).map_err(|error| {
+        LinuxRouteDumpError::Incomplete(format!(
+            "kernel {label} route dump request could not be sent: {error}"
+        ))
+    })?;
+    let dump = async {
+        while let Some(response) = responses.next().await {
+            if let Some(terminal) = dump_terminal(&response, label) {
+                return terminal;
+            }
+            if let NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(message)) =
+                response.payload
+            {
+                ingest_route_message(&message, tables, snapshot);
+            }
+        }
+        Err(LinuxRouteDumpError::Incomplete(format!(
+            "kernel {label} route dump ended without NLMSG_DONE"
+        )))
+    };
+    match tokio::time::timeout(NETLINK_DUMP_REQUEST_TIMEOUT, dump).await {
+        Ok(result) => result,
+        Err(_) => Err(LinuxRouteDumpError::Incomplete(format!(
+            "kernel {label} route dump did not finish within \
+             {NETLINK_DUMP_REQUEST_TIMEOUT:?}"
+        ))),
+    }
+}
+
+/// Terminal status of one dump reply. `None` means more route messages may
+/// follow; `Some(Ok(()))` is a clean `NLMSG_DONE`; anything else leaves the
+/// snapshot unsafe to diff against.
+#[cfg(target_os = "linux")]
+fn dump_terminal(
+    message: &rtnetlink::packet_core::NetlinkMessage<netlink_packet_route::RouteNetlinkMessage>,
+    label: &str,
+) -> Option<Result<(), LinuxRouteDumpError>> {
+    use netlink_packet_route::RouteNetlinkMessage;
+    use rtnetlink::packet_core::{NLM_F_DUMP_INTR, NetlinkPayload};
+
+    if message.header.flags & NLM_F_DUMP_INTR != 0 {
+        return Some(Err(LinuxRouteDumpError::Incomplete(format!(
+            "kernel {label} route dump was interrupted (NLM_F_DUMP_INTR)"
+        ))));
+    }
+    match &message.payload {
+        NetlinkPayload::Done(done) if done.code == 0 => Some(Ok(())),
+        NetlinkPayload::Done(done) => Some(Err(LinuxRouteDumpError::Incomplete(format!(
+            "kernel {label} route dump ended with status {}",
+            done.code
+        )))),
+        NetlinkPayload::Error(error) if error.code.is_none() => {
+            Some(Err(LinuxRouteDumpError::Kernel(format!(
+                "kernel {label} route dump: acknowledged without a dump"
+            ))))
+        }
+        NetlinkPayload::Error(error) => Some(Err(LinuxRouteDumpError::Kernel(format!(
+            "kernel {label} route dump: {error}"
+        )))),
+        NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(_)) | NetlinkPayload::Noop => {
+            None
+        }
+        NetlinkPayload::Overrun(_) => Some(Err(LinuxRouteDumpError::Incomplete(format!(
+            "kernel {label} route dump overran; one or more route messages were lost"
+        )))),
+        NetlinkPayload::InnerMessage(_) => Some(Err(LinuxRouteDumpError::Kernel(format!(
+            "kernel {label} route dump returned an unexpected route message"
+        )))),
+        _ => Some(Err(LinuxRouteDumpError::Kernel(format!(
+            "kernel {label} route dump returned an unexpected netlink response"
+        )))),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -3596,18 +4039,26 @@ mod tests {
             if let Some(hook) = &mut self.on_apply {
                 hook(op);
             }
-            if std::mem::take(&mut self.hang_next_apply) {
+            if self.hang_next_apply {
                 // The request takes effect in the kernel; its reply never
-                // arrives.
-                if let FibOp::Add(route) = op {
-                    self.kernel.routes.insert(
-                        route.key,
-                        FibKernelRoute {
-                            target: route.target.clone(),
-                            protocol: FibKernelProtocol::Bgp,
-                        },
-                    );
+                // arrives. Add and Replace install the target, Remove deletes
+                // the row, so a timeout really leaves the kernel unconfirmed.
+                match op {
+                    FibOp::Add(route) | FibOp::Replace { desired: route, .. } => {
+                        self.kernel.routes.insert(
+                            route.key,
+                            FibKernelRoute {
+                                target: route.target.clone(),
+                                protocol: FibKernelProtocol::Bgp,
+                            },
+                        );
+                    }
+                    FibOp::Remove(route) => {
+                        self.kernel.routes.remove(&route.key);
+                    }
+                    FibOp::Adopt(_) | FibOp::Forget(_) => return Box::pin(async { Ok(()) }),
                 }
+                self.hang_next_apply = false;
                 return Box::pin(std::future::pending());
             }
             Box::pin(async move {
@@ -3716,7 +4167,9 @@ mod tests {
             progress: Some(fib.progress.subscribe()),
             freshness: READINESS_FRESHNESS,
         };
-        let routes = (1..=5)
+        // One second per handshake stays under the per-request deadline while
+        // the pass still outlives the 60 s readiness freshness window.
+        let routes = (1..=61)
             .map(|n| {
                 route(
                     Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, n), 32)),
@@ -3740,9 +4193,9 @@ mod tests {
             fib.progress.complete_pass();
             fib
         });
-        for _ in 0..5 {
+        for _ in 0..61 {
             let ack = steps_rx.recv().await.expect("next kernel operation");
-            tokio::time::advance(Duration::from_secs(20)).await;
+            tokio::time::advance(Duration::from_secs(1)).await;
             assert_eq!(
                 probe.failure(),
                 None,
@@ -3751,7 +4204,7 @@ mod tests {
             ack.send(()).unwrap();
         }
         let fib = pass.await.unwrap();
-        assert_eq!(fib.applied.len(), 5);
+        assert_eq!(fib.applied.len(), 61);
         assert_eq!(probe.failure(), None);
         drop(fib);
         assert_eq!(probe.failure(), Some("closed"));
@@ -4362,7 +4815,7 @@ mod tests {
         };
         let message = build_route_message(route, RouteMessageGateway::Include).unwrap();
         let error = fib
-            .handle
+            .test_request_handle()
             .route()
             .add(message)
             .execute()
@@ -4373,6 +4826,199 @@ mod tests {
         };
         assert_eq!(message.raw_code(), expected);
         assert!(is_next_hop_unresolved(&op, &error));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn linux_apply_queued_request_dropped_without_reply_is_unknown() {
+        // A real NETLINK_ROUTE request socket whose driver task is never
+        // polled: the Add is queued on the connection but never reaches the
+        // kernel. Dropping the connection closes the reply stream without an
+        // ACK. That must not be reported as an installed route.
+        let (mut connection, handle, _messages) =
+            rtnetlink::new_connection().expect("open NETLINK_ROUTE");
+        connection.set_forward_ack(true);
+        connection.set_forward_done(true);
+        let op = FibOp::Add(fib_route(v4(24), ip("192.0.2.1")));
+        let mut apply = Box::pin(apply_linux_op(&handle, &op));
+        std::future::poll_fn(|cx| match apply.as_mut().poll(cx) {
+            std::task::Poll::Pending => std::task::Poll::Ready(()),
+            std::task::Poll::Ready(result) => {
+                panic!("route request settled before the connection was dropped: {result:?}")
+            }
+        })
+        .await;
+        drop(connection);
+        let result = tokio::time::timeout(Duration::from_secs(1), apply)
+            .await
+            .expect("an apply must settle after its connection drops");
+        assert!(
+            result.is_err(),
+            "a request with no kernel confirmation must not report success: {result:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn poll_once<F>(mut future: std::pin::Pin<&mut F>)
+    where
+        F: std::future::Future + ?Sized,
+    {
+        std::future::poll_fn(|cx| match future.as_mut().poll(cx) {
+            std::task::Poll::Pending => std::task::Poll::Ready(()),
+            std::task::Poll::Ready(_) => {
+                panic!("future completed before it was expected to pend")
+            }
+        })
+        .await;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn synthetic_ack()
+    -> rtnetlink::packet_core::NetlinkMessage<netlink_packet_route::RouteNetlinkMessage> {
+        use rtnetlink::packet_core::{ErrorMessage, NetlinkHeader, NetlinkMessage, NetlinkPayload};
+        let mut header = NetlinkHeader::default();
+        header.sequence_number = 1;
+        NetlinkMessage::new(header, NetlinkPayload::Error(ErrorMessage::default()))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_apply_requires_positive_netlink_ack() {
+        let mut responses = std::pin::pin!(futures::stream::iter([synthetic_ack()]));
+        assert!(matches!(
+            confirm_route_reply(responses.as_mut(), "add", false).await,
+            RouteReply::Confirmed
+        ));
+
+        let mut empty = std::pin::pin!(futures::stream::empty::<
+            rtnetlink::packet_core::NetlinkMessage<netlink_packet_route::RouteNetlinkMessage>,
+        >());
+        assert!(matches!(
+            confirm_route_reply(empty.as_mut(), "add", false).await,
+            RouteReply::Unconfirmed(_)
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn linux_apply_closed_stream_is_unknown_and_retires_socket() {
+        let (mut connection, handle, _messages) =
+            rtnetlink::new_connection().expect("open NETLINK_ROUTE");
+        connection.set_forward_ack(true);
+        connection.set_forward_done(true);
+        // The placeholder driver never polls the connection the test owns.
+        let driver = tokio::spawn(std::future::pending::<()>());
+        let mut fib = LinuxUnicastFib::for_test(
+            Some(LinuxRequestSocket { handle, driver }),
+            RouteDumpCapability::GlobalOnly,
+        );
+        let op = FibOp::Add(fib_route(v4(24), ip("192.0.2.1")));
+        let mut apply = fib.apply(&op);
+        poll_once(apply.as_mut()).await;
+        drop(connection);
+        let result = apply.await;
+        assert!(
+            matches!(result, Err(FibApplyError::Unknown(_))),
+            "{result:?}"
+        );
+        assert!(
+            fib.requests.is_none(),
+            "a lost reply must retire the request socket"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn linux_reset_after_timeout_drops_request_socket() {
+        let (connection, handle, _messages) =
+            rtnetlink::new_connection().expect("open NETLINK_ROUTE");
+        drop(connection);
+        let driver = tokio::spawn(std::future::pending::<()>());
+        let mut fib = LinuxUnicastFib::for_test(
+            Some(LinuxRequestSocket { handle, driver }),
+            RouteDumpCapability::GlobalOnly,
+        );
+        fib.reset_after_timeout();
+        assert!(fib.requests.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn linux_dump_rejects_stream_end_without_done() {
+        let (mut connection, handle, _messages) =
+            rtnetlink::new_connection().expect("open NETLINK_ROUTE");
+        connection.set_forward_done(true);
+        let driver = tokio::spawn(std::future::pending::<()>());
+        let mut fib = LinuxUnicastFib::for_test(
+            Some(LinuxRequestSocket { handle, driver }),
+            RouteDumpCapability::GlobalOnly,
+        );
+        let tables: [FibTableConfig; 0] = [];
+        let mut dump = fib.dump(&tables);
+        poll_once(dump.as_mut()).await;
+        drop(connection);
+        let error = dump.await.expect_err("a dump without NLMSG_DONE must fail");
+        assert!(error.contains("NLMSG_DONE"), "{error}");
+        assert!(
+            fib.requests.is_none(),
+            "an incomplete dump must retire the request socket"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(
+        clippy::field_reassign_with_default,
+        reason = "DoneMessage is non-exhaustive outside netlink-packet-core"
+    )]
+    fn linux_dump_rejects_interrupted_or_failed_terminal() {
+        use netlink_packet_route::RouteNetlinkMessage;
+        use rtnetlink::packet_core::{
+            DoneMessage, NLM_F_DUMP_INTR, NetlinkHeader, NetlinkMessage, NetlinkPayload,
+        };
+
+        let done = |code: i32, flags: u16| {
+            let mut header = NetlinkHeader::default();
+            header.flags = flags;
+            let mut done = DoneMessage::default();
+            done.code = code;
+            NetlinkMessage::new(header, NetlinkPayload::Done(done))
+        };
+        assert!(matches!(dump_terminal(&done(0, 0), "IPv4"), Some(Ok(()))));
+        assert!(matches!(
+            dump_terminal(&done(0, NLM_F_DUMP_INTR), "IPv4"),
+            Some(Err(LinuxRouteDumpError::Incomplete(message))) if message.contains("NLM_F_DUMP_INTR")
+        ));
+        assert!(matches!(
+            dump_terminal(&done(-libc::EIO, 0), "IPv4"),
+            Some(Err(LinuxRouteDumpError::Incomplete(_)))
+        ));
+
+        let route = rtnetlink::RouteMessageBuilder::<std::net::Ipv4Addr>::new()
+            .table_id(1000)
+            .destination_prefix(std::net::Ipv4Addr::new(192, 0, 2, 0), 24)
+            .build();
+        let mut data = done(0, 0);
+        data.payload = NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(route));
+        assert!(dump_terminal(&data, "IPv4").is_none());
+        data.header.flags = NLM_F_DUMP_INTR;
+        assert!(matches!(
+            dump_terminal(&data, "IPv4"),
+            Some(Err(LinuxRouteDumpError::Incomplete(_)))
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_dump_reopens_retired_socket_with_explicit_done() {
+        let mut fib = LinuxUnicastFib::for_test(None, RouteDumpCapability::GlobalOnly);
+        // The local table is small and stable, so its read-only dump
+        // terminates with NLMSG_DONE on both the strict and legacy paths.
+        let tables = [table("edge", 255, 0, &["ipv4_unicast"])];
+        fib.dump(&tables)
+            .await
+            .expect("read-only dump after reopening the request socket");
+        assert!(fib.requests.is_some(), "the retired socket was reopened");
     }
 
     #[cfg(target_os = "linux")]
@@ -6282,6 +6928,76 @@ metric = 200
             .map_or(0.0, |metric| metric.get_counter().get_value())
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn restart_after_cleanup_preserves_unattempted_bgp_rows() {
+        for previous in [None, Some(ip("192.0.2.99"))] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = config();
+            config.owned_state_path = Some(dir.path().join("fib-owned.json"));
+            let first = fib_route(v4(24), ip("192.0.2.1"));
+            let skipped = fib_route(v4(25), ip("192.0.2.2"));
+            let mut owned = FibOwnedState::default();
+            let mut fib = FakeFib::default();
+            if let Some(hop) = previous {
+                let old = fib_route(v4(25), hop);
+                fib.kernel.routes.insert(
+                    old.key,
+                    FibKernelRoute {
+                        target: old.target.clone(),
+                        protocol: FibKernelProtocol::Bgp,
+                    },
+                );
+                owned.routes.insert(old.key, old);
+            }
+            fib.hang_next_apply = true;
+            let test_metrics = metrics();
+            let (status, _) = watch::channel(Arc::default());
+            reconcile_once(
+                &config,
+                &rib_with_routes(vec![
+                    route(first.key.prefix, ip("192.0.2.1")),
+                    route(skipped.key.prefix, ip("192.0.2.2")),
+                ]),
+                &mut fib,
+                &test_metrics,
+                &status,
+                &mut owned,
+                &CancellationToken::new(),
+            )
+            .await;
+            assert!(matches!(fib.applied.as_slice(), [FibOp::Add(row)] if row.key == first.key));
+            assert_eq!(persist_failures(&test_metrics).to_bits(), 0.0_f64.to_bits());
+
+            let mut restarted = load_owned_state(&config);
+            // Another BGP writer now owns exactly the forwarding value the
+            // second operation would have installed. Protocol alone cannot distinguish it.
+            fib.kernel.routes.insert(
+                skipped.key,
+                FibKernelRoute {
+                    target: skipped.target.clone(),
+                    protocol: FibKernelProtocol::Bgp,
+                },
+            );
+            fib.applied.clear();
+            reconcile_once(
+                &config,
+                &rib_with_routes(Vec::new()),
+                &mut fib,
+                &test_metrics,
+                &status,
+                &mut restarted,
+                &CancellationToken::new(),
+            )
+            .await;
+            assert!(
+                fib.kernel.routes.contains_key(&skipped.key),
+                "restart withdrew the unattempted target (previous hop {previous:?})"
+            );
+            assert!(!fib.kernel.routes.contains_key(&first.key));
+            assert!(restarted.routes.is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn crash_between_kernel_add_and_persist_leaves_route_removable() {
         // The write-ahead record must reach disk before the kernel Add, so a
@@ -6760,6 +7476,461 @@ metric = 200
         assert_eq!(statuses[0].state, FibRuntimeState::Installed);
         assert!(!load_owned_state(&config).routes.contains_key(&added.key));
         handle.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_apply_deadline_marks_unknown_and_keeps_write_ahead() {
+        // A kernel request whose reply never arrives must not wedge the pass.
+        // Within its deadline the op is reported Failed rather than Installed,
+        // and the write-ahead row stays durable so a later dump can settle it.
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config();
+        config.owned_state_path = Some(dir.path().join("fib-owned.json"));
+        let mut fib = FakeFib {
+            hang_next_apply: true,
+            ..FakeFib::default()
+        };
+        let mut owned = FibOwnedState::default();
+        let metrics = metrics();
+        let (status_tx, status_rx) = watch::channel(Arc::new(Vec::new()));
+        let rib_tx = rib_with_routes(vec![route(v4(24), ip("192.0.2.1"))]);
+        let installed = fib_route(v4(24), ip("192.0.2.1"));
+
+        // An adoption has no kernel request to lose. The missing reply must
+        // still affect the next real write, exercised by the pass below.
+        apply_with_deadline(&mut fib, &FibOp::Adopt(installed.clone()))
+            .await
+            .unwrap();
+        let pass = tokio::time::timeout(
+            Duration::from_secs(10),
+            reconcile_once(
+                &config,
+                &rib_tx,
+                &mut fib,
+                &metrics,
+                &status_tx,
+                &mut owned,
+                &CancellationToken::new(),
+            ),
+        )
+        .await;
+        assert!(
+            pass.is_ok(),
+            "a reconcile pass must finish when the kernel never answers"
+        );
+
+        let statuses = status_rx.borrow().as_ref().clone();
+        let status = statuses
+            .iter()
+            .find(|status| status.prefix == installed.key.prefix)
+            .unwrap_or_else(|| panic!("no status for the unanswered install: {statuses:?}"));
+        assert_eq!(status.state, FibRuntimeState::Failed, "{status:?}");
+        assert!(
+            status.reason.contains("timeout"),
+            "unexpected reason: {}",
+            status.reason
+        );
+        // The request took effect in the fake kernel, so a restart must still
+        // find the row through the durable write-ahead record.
+        assert!(fib.kernel.routes.contains_key(&installed.key));
+        let restarted = load_owned_state(&config);
+        assert!(
+            restarted.routes.contains_key(&installed.key),
+            "{restarted:?}"
+        );
+
+        // The next pass dumps, sees the write-ahead row in the kernel, and
+        // settles it as owned instead of re-installing or withdrawing it.
+        reconcile_once(
+            &config,
+            &rib_tx,
+            &mut fib,
+            &metrics,
+            &status_tx,
+            &mut owned,
+            &CancellationToken::new(),
+        )
+        .await;
+        let statuses = status_rx.borrow().as_ref().clone();
+        assert_eq!(statuses.len(), 1, "{statuses:?}");
+        assert_eq!(statuses[0].state, FibRuntimeState::Installed);
+        assert_eq!(statuses[0].reason, "owned");
+        assert!(fib.kernel.routes.contains_key(&installed.key));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_replace_keeps_both_owner_targets_until_dump_settles() {
+        // A Replace whose reply never arrives may have retargeted the kernel
+        // row. Both the old owned target and the write-ahead alternate must
+        // survive, and the next dump must adopt whichever one the kernel
+        // holds instead of reporting the op installed.
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config();
+        config.owned_state_path = Some(dir.path().join("fib-owned.json"));
+        let metrics = metrics();
+        let (status_tx, status_rx) = watch::channel(Arc::new(Vec::new()));
+        let old = fib_route(v4(24), ip("192.0.2.1"));
+        let new = fib_route(v4(24), ip("192.0.2.2"));
+        let mut fib = FakeFib::default();
+        let mut owned = FibOwnedState::default();
+        let rib_tx = rib_with_routes(vec![route(v4(24), ip("192.0.2.1"))]);
+        reconcile_once(
+            &config,
+            &rib_tx,
+            &mut fib,
+            &metrics,
+            &status_tx,
+            &mut owned,
+            &CancellationToken::new(),
+        )
+        .await;
+        let statuses = status_rx.borrow().as_ref().clone();
+        assert_eq!(statuses[0].state, FibRuntimeState::Installed);
+
+        fib.hang_next_apply = true;
+        let rib_tx = rib_with_routes(vec![route(v4(24), ip("192.0.2.2"))]);
+        let pass = tokio::time::timeout(
+            Duration::from_secs(10),
+            reconcile_once(
+                &config,
+                &rib_tx,
+                &mut fib,
+                &metrics,
+                &status_tx,
+                &mut owned,
+                &CancellationToken::new(),
+            ),
+        )
+        .await;
+        assert!(
+            pass.is_ok(),
+            "an unanswered replace must not wedge the pass"
+        );
+        let statuses = status_rx.borrow().as_ref().clone();
+        assert_eq!(statuses[0].state, FibRuntimeState::Failed, "{statuses:?}");
+        assert!(
+            statuses[0].reason.contains("unknown"),
+            "{}",
+            statuses[0].reason
+        );
+        let restarted = load_owned_state(&config);
+        assert_eq!(restarted.routes[&old.key].target, old.target);
+        assert_eq!(restarted.in_flight[&new.key].target, new.target);
+
+        // The dump on the next pass sees the alternate in the kernel and
+        // adopts it, clearing the in-flight record.
+        let rib_tx = rib_with_routes(vec![route(v4(24), ip("192.0.2.2"))]);
+        reconcile_once(
+            &config,
+            &rib_tx,
+            &mut fib,
+            &metrics,
+            &status_tx,
+            &mut owned,
+            &CancellationToken::new(),
+        )
+        .await;
+        let statuses = status_rx.borrow().as_ref().clone();
+        assert_eq!(statuses.len(), 1, "{statuses:?}");
+        assert_eq!(statuses[0].state, FibRuntimeState::Installed);
+        assert_eq!(statuses[0].reason, "owned");
+        let restarted = load_owned_state(&config);
+        assert_eq!(restarted.routes[&new.key].target, new.target);
+        assert!(restarted.in_flight.is_empty(), "{restarted:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_remove_keeps_ownership_until_next_dump_settles() {
+        // The kernel may have honoured the delete even though its reply never
+        // arrived. Ownership must survive until the next dump proves the row
+        // gone, then the idempotent remove releases it.
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config();
+        config.owned_state_path = Some(dir.path().join("fib-owned.json"));
+        let metrics = metrics();
+        let (status_tx, status_rx) = watch::channel(Arc::new(Vec::new()));
+        let route = fib_route(v4(24), ip("192.0.2.1"));
+        let mut owned = FibOwnedState::default();
+        owned.routes.insert(route.key, route.clone());
+        persist_owned_state(&config, &owned, &metrics).unwrap();
+        let mut fib = FakeFib::default();
+        fib.kernel.routes.insert(
+            route.key,
+            FibKernelRoute {
+                target: route.target.clone(),
+                protocol: FibKernelProtocol::Bgp,
+            },
+        );
+        fib.hang_next_apply = true;
+
+        let rib_tx = rib_with_routes(Vec::new());
+        let pass = tokio::time::timeout(
+            Duration::from_secs(10),
+            reconcile_once(
+                &config,
+                &rib_tx,
+                &mut fib,
+                &metrics,
+                &status_tx,
+                &mut owned,
+                &CancellationToken::new(),
+            ),
+        )
+        .await;
+        assert!(pass.is_ok(), "an unanswered remove must not wedge the pass");
+        let statuses = status_rx.borrow().as_ref().clone();
+        assert_eq!(statuses.len(), 1, "{statuses:?}");
+        assert_eq!(statuses[0].state, FibRuntimeState::Failed);
+        assert!(fib.kernel.routes.is_empty(), "{:?}", fib.kernel);
+        assert!(load_owned_state(&config).routes.contains_key(&route.key));
+
+        // The next dump proves the row is gone; the re-issued idempotent
+        // remove releases ownership.
+        reconcile_once(
+            &config,
+            &rib_tx,
+            &mut fib,
+            &metrics,
+            &status_tx,
+            &mut owned,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(owned.routes.is_empty(), "{owned:?}");
+        assert!(load_owned_state(&config).routes.is_empty());
+        assert!(fib.kernel.routes.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_apply_stops_remaining_ops_in_the_same_pass() {
+        // One lost reply ends this pass's kernel work: the second op is not
+        // sent, so the pass cannot wait out another deadline. Only the
+        // attempted op gains unknown ownership; the skipped op must not be
+        // claimed, or a later pass could withdraw another writer's row.
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config();
+        config.owned_state_path = Some(dir.path().join("fib-owned.json"));
+        let metrics = metrics();
+        let (status_tx, status_rx) = watch::channel(Arc::new(Vec::new()));
+        let first = fib_route(v4(24), ip("192.0.2.1"));
+        let second = fib_route(v4(25), ip("192.0.2.2"));
+        let mut fib = FakeFib {
+            hang_next_apply: true,
+            ..FakeFib::default()
+        };
+        let mut owned = FibOwnedState::default();
+        let rib_tx = rib_with_routes(vec![
+            route(v4(24), ip("192.0.2.1")),
+            route(v4(25), ip("192.0.2.2")),
+        ]);
+
+        let pass = tokio::time::timeout(
+            Duration::from_secs(10),
+            reconcile_once(
+                &config,
+                &rib_tx,
+                &mut fib,
+                &metrics,
+                &status_tx,
+                &mut owned,
+                &CancellationToken::new(),
+            ),
+        )
+        .await;
+        assert!(pass.is_ok(), "an unanswered apply must not wedge the pass");
+        assert_eq!(fib.applied.len(), 1, "{:?}", fib.applied);
+        let statuses = status_rx.borrow().as_ref().clone();
+        assert_eq!(statuses.len(), 2, "{statuses:?}");
+        assert!(
+            statuses
+                .iter()
+                .all(|status| status.state == FibRuntimeState::Failed),
+            "{statuses:?}"
+        );
+        assert!(statuses[0].reason.contains("_unknown:"), "{statuses:?}");
+        assert_eq!(statuses[1].reason, "install_not_attempted", "{statuses:?}");
+        // Only the attempted op is owned, in memory and on disk.
+        assert!(owned.routes.contains_key(&first.key), "{owned:?}");
+        assert!(!owned.routes.contains_key(&second.key), "{owned:?}");
+        let restarted = load_owned_state(&config);
+        assert!(restarted.routes.contains_key(&first.key), "{restarted:?}");
+        assert!(!restarted.routes.contains_key(&second.key), "{restarted:?}");
+
+        // Another writer installs the skipped prefix. The next pass must drop
+        // it as foreign instead of withdrawing a row this daemon never sent.
+        fib.kernel.routes.insert(
+            second.key,
+            FibKernelRoute {
+                target: second.target.clone(),
+                protocol: FibKernelProtocol::Other,
+            },
+        );
+        reconcile_once(
+            &config,
+            &rib_tx,
+            &mut fib,
+            &metrics,
+            &status_tx,
+            &mut owned,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            !fib.applied
+                .iter()
+                .any(|op| matches!(op, FibOp::Remove(route) if route.key == second.key)),
+            "{:?}",
+            fib.applied
+        );
+        assert!(fib.kernel.routes.contains_key(&second.key));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn skipped_retry_keeps_an_unchanged_unresolved_hold_single_status() {
+        // A held unresolved route that this pass does not retry must keep its
+        // single Unresolved row, not gain a second not-attempted failure.
+        // Drive both passes through the explicit-holds entry point so the
+        // second pass really retries the same held route.
+        let metrics = metrics();
+        let held = fib_route(v4(25), ip("192.0.2.9"));
+        let mut owned = FibOwnedState::default();
+        let mut unresolved = UnresolvedHolds::default();
+        let mut fib = FakeFib {
+            fail_apply: vec![FibApplyError::Unresolved],
+            ..FakeFib::default()
+        };
+        let (status_tx, status_rx) = watch::channel(Arc::new(Vec::new()));
+        let (event_tx, _event_rx) = broadcast::channel(16);
+        reconcile_once_with_events(
+            &config(),
+            &rib_with_routes(vec![route(v4(25), ip("192.0.2.9"))]),
+            &mut fib,
+            &metrics,
+            &status_tx,
+            &event_tx,
+            &mut owned,
+            &mut unresolved,
+            HeldRetry::All,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(
+            status_rx.borrow().as_ref()[0].state,
+            FibRuntimeState::Unresolved
+        );
+
+        fib.hang_next_apply = true;
+        reconcile_once_with_events(
+            &config(),
+            &rib_with_routes(vec![
+                route(v4(24), ip("192.0.2.1")),
+                route(v4(25), ip("192.0.2.9")),
+            ]),
+            &mut fib,
+            &metrics,
+            &status_tx,
+            &event_tx,
+            &mut owned,
+            &mut unresolved,
+            HeldRetry::All,
+            &CancellationToken::new(),
+        )
+        .await;
+        let statuses = status_rx.borrow().as_ref().clone();
+        let held_statuses: Vec<_> = statuses
+            .iter()
+            .filter(|status| status.prefix == held.key.prefix)
+            .collect();
+        assert_eq!(held_statuses.len(), 1, "{statuses:?}");
+        assert_eq!(held_statuses[0].state, FibRuntimeState::Unresolved);
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_apply_reports_failed_and_stops_the_pass() {
+        // A backend that lost its reply stream (closed or reset connection)
+        // returns Unknown. The op must surface Failed, not Installed, and the
+        // pass must not send the remaining queued ops to the same dependency.
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config();
+        config.owned_state_path = Some(dir.path().join("fib-owned.json"));
+        let metrics = metrics();
+        let (status_tx, status_rx) = watch::channel(Arc::new(Vec::new()));
+        let first = fib_route(v4(24), ip("192.0.2.1"));
+        let second = fib_route(v4(25), ip("192.0.2.2"));
+        let mut fib = FakeFib {
+            fail_apply: vec![FibApplyError::Unknown("connection closed".to_string())],
+            ..FakeFib::default()
+        };
+        let mut owned = FibOwnedState::default();
+        let rib_tx = rib_with_routes(vec![
+            route(v4(24), ip("192.0.2.1")),
+            route(v4(25), ip("192.0.2.2")),
+        ]);
+
+        reconcile_once(
+            &config,
+            &rib_tx,
+            &mut fib,
+            &metrics,
+            &status_tx,
+            &mut owned,
+            &CancellationToken::new(),
+        )
+        .await;
+
+        assert_eq!(fib.applied.len(), 1, "{:?}", fib.applied);
+        let statuses = status_rx.borrow().as_ref().clone();
+        assert_eq!(statuses.len(), 2, "{statuses:?}");
+        assert!(
+            statuses
+                .iter()
+                .all(|status| status.state == FibRuntimeState::Failed),
+            "{statuses:?}"
+        );
+        assert_eq!(
+            statuses[0].reason, "install_unknown:connection closed",
+            "{statuses:?}"
+        );
+        assert_eq!(statuses[1].reason, "install_not_attempted", "{statuses:?}");
+        // The skipped op was never sent, so it owns nothing in memory or on
+        // disk; only the unconfirmed attempt survives write-ahead.
+        assert!(!owned.routes.contains_key(&second.key), "{owned:?}");
+        let restarted = load_owned_state(&config);
+        assert!(restarted.routes.contains_key(&first.key), "{restarted:?}");
+        assert!(!restarted.routes.contains_key(&second.key), "{restarted:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_drain_deadline_keeps_unknown_remove_owned() {
+        // Shutdown must return even when the final delete never gets a reply.
+        // The row stays owned on disk so the next boot's dump settles it.
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config();
+        config.owned_state_path = Some(dir.path().join("fib-owned.json"));
+        let metrics = metrics();
+        let (status_tx, _status_rx) = watch::channel(Arc::new(Vec::new()));
+        let route = fib_route(v4(24), ip("192.0.2.1"));
+        let mut owned = FibOwnedState::default();
+        owned.routes.insert(route.key, route.clone());
+        persist_owned_state(&config, &owned, &metrics).unwrap();
+        let mut fib = FakeFib::default();
+        fib.kernel.routes.insert(
+            route.key,
+            FibKernelRoute {
+                target: route.target.clone(),
+                protocol: FibKernelProtocol::Bgp,
+            },
+        );
+        fib.hang_next_apply = true;
+
+        let drained = tokio::time::timeout(
+            Duration::from_secs(10),
+            drain_owned(&config, &mut fib, &metrics, &status_tx, &mut owned),
+        )
+        .await;
+        assert!(drained.is_ok(), "the drain must not wait forever");
+        assert!(owned.routes.contains_key(&route.key), "{owned:?}");
+        assert!(load_owned_state(&config).routes.contains_key(&route.key));
     }
 
     #[tokio::test]
@@ -10142,10 +11313,13 @@ metric = 200
             installed.contains("metric 200"),
             "metric missing: {installed}"
         );
-        let dumped =
-            dump_configured_routes(&fib.handle, &config().tables, fib.route_dump_capability)
-                .await
-                .expect("dump_configured_routes");
+        let dumped = dump_configured_routes(
+            fib.test_request_handle(),
+            &config().tables,
+            fib.route_dump_capability,
+        )
+        .await
+        .expect("dump_configured_routes");
         let installed_key = key(prefix);
         assert_eq!(
             dumped
@@ -10205,17 +11379,23 @@ metric = 200
         );
         add_static_route(2000, "192.0.2.128/25");
 
-        let filtered =
-            dump_configured_routes(&fib.handle, &config().tables, fib.route_dump_capability)
-                .await
-                .expect("filtered dump");
+        let filtered = dump_configured_routes(
+            fib.test_request_handle(),
+            &config().tables,
+            fib.route_dump_capability,
+        )
+        .await
+        .expect("filtered dump");
         assert_eq!(
             fib.route_dump_capability,
             RouteDumpCapability::KernelTableFiltered,
             "the netns receipt requires strict kernel table filtering"
         );
-        let (legacy_connection, legacy_handle, _) =
+        let (mut legacy_connection, legacy_handle, _) =
             rtnetlink::new_connection().expect("legacy NETLINK_ROUTE socket");
+        // Explicit NLMSG_DONE is how a complete dump is distinguished from a
+        // connection that died mid-stream.
+        legacy_connection.set_forward_done(true);
         let legacy_task = tokio::spawn(legacy_connection);
         let legacy = dump_configured_routes(
             &legacy_handle,
@@ -10249,11 +11429,15 @@ metric = 200
             prefix: Prefix::V4(Ipv4Prefix::new("192.0.2.128".parse().unwrap(), 25)),
         }));
         assert!(
-            dump_configured_routes(&fib.handle, &[], RouteDumpCapability::KernelTableFiltered,)
-                .await
-                .expect("empty filtered dump")
-                .routes
-                .is_empty()
+            dump_configured_routes(
+                fib.test_request_handle(),
+                &[],
+                RouteDumpCapability::KernelTableFiltered,
+            )
+            .await
+            .expect("empty filtered dump")
+            .routes
+            .is_empty()
         );
 
         try_run(
@@ -10446,10 +11630,13 @@ metric = 200
             installed.contains("metric 200"),
             "metric missing: {installed}"
         );
-        let dumped =
-            dump_configured_routes(&fib.handle, &config().tables, fib.route_dump_capability)
-                .await
-                .expect("dump_configured_routes");
+        let dumped = dump_configured_routes(
+            fib.test_request_handle(),
+            &config().tables,
+            fib.route_dump_capability,
+        )
+        .await
+        .expect("dump_configured_routes");
         let dumped_target = &dumped
             .routes
             .get(&key(prefix))

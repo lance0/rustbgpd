@@ -3498,9 +3498,9 @@ FIB runtime. The actor is still default-off; configure at least one
 | `bgp_fib_routes_rejected_total{reason="route_limit_exceeded"}` | Desired route suppressed because the table exceeded its `max_routes` hard cap; existing owned rows are frozen in place |
 | `bgp_fib_kernel_failures_total{action="setup"}` | Runtime could not open the Linux FIB programming surface at startup |
 | `bgp_fib_kernel_failures_total{action="dump"}` | Runtime could not dump configured route tables during a reconcile pass |
-| `bgp_fib_kernel_failures_total{action="install"}` | Kernel rejected an add operation for a reason other than a classified unresolved next hop |
-| `bgp_fib_kernel_failures_total{action="replace"}` | Kernel rejected a replace operation for a reason other than a classified unresolved next hop |
-| `bgp_fib_kernel_failures_total{action="remove"}` | Kernel rejected a remove operation |
+| `bgp_fib_kernel_failures_total{action="install"}` | An add failed or its outcome is unknown; classified unresolved next hops are counted separately |
+| `bgp_fib_kernel_failures_total{action="replace"}` | A replacement failed or its outcome is unknown; classified unresolved next hops are counted separately |
+| `bgp_fib_kernel_failures_total{action="remove"}` | A removal failed or its outcome is unknown |
 | `bgp_fib_owned_state_persist_failures_total` | A write of `<runtime_state_dir>/fib-owned.json` failed (for example a full or read-only filesystem). While the write fails, route installs and replacements are held with status `failed` / `owned_state_persist_failed:*`; removals continue, and the next reconcile retries the write |
 | `bgp_dataplane_reconcile_planning_failures_total{actor="general_fib",reason}` | Pre-kernel planning aborts; the last successful status snapshot and all kernel/ownership state remain unchanged |
 | `bgp_kernel_route_notify_dropped_total{actor,reason="channel_full"}` | Kernel route-event wake feed dropped an event before the FIB or BLACKHOLE reconciler could consume it; periodic reconcile remains the repair backstop |
@@ -3508,6 +3508,11 @@ FIB runtime. The actor is still default-off; configure at least one
 | `bgp_netlink_subscription_overruns_total{actor}` | The kernel reported a receive-buffer overrun to the `link_carrier`, `general_fib`, `blackhole_discard`, or `fast_external_failover` NETLINK_ROUTE actor. Each increment is one overrun notification—not a count of lost events—and proves only that one or more multicast events may have been lost |
 | `bgp_session_notification_outstanding` | Current lossless session notifications from sender entry through successful PeerManager dequeue. This includes synchronous in-flight reservations plus queued notifications; handling occurs after the value is decremented. |
 | `bgp_session_notification_outstanding_high_watermark` | Monotonic daemon-lifetime high-water mark of that outstanding population. It resets only when the daemon restarts and is not an exact per-flap or per-round peak. |
+
+If the general FIB worker loses the kernel's reply to a route change, it
+reports the operation as failed. The route may still have changed. The worker
+uses a fresh socket to check the kernel table before deciding whether to retry.
+`/dp-readyz` reports worker progress, not whether a particular route was installed.
 
 Alert on recent planning aborts without assuming the status RPC was refreshed:
 
