@@ -480,14 +480,19 @@ bench-rrharness mode *args:
     fi
     source tests/soak/host-lock.sh
     acquire_rustbgpd_host_lock || exit $?
-    build_rustflags="${RUSTFLAGS:-}"
+    want_profile=0
     for arg in "$@"; do
         if [[ $arg == --profile ]]; then
-            build_rustflags="${build_rustflags:+${build_rustflags} }-C force-frame-pointers=yes"
+            want_profile=1
             break
         fi
     done
-    if [[ -n $build_rustflags ]]; then
+    if [[ $want_profile -eq 1 && ${CARGO_ENCODED_RUSTFLAGS+x} == x ]]; then
+        sep=$'\x1f'
+        encoded_rustflags="${CARGO_ENCODED_RUSTFLAGS:+${CARGO_ENCODED_RUSTFLAGS}${sep}}-C${sep}force-frame-pointers=yes"
+        CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags" env -u CARGO_TARGET_DIR cargo build --profile scale --locked -p rrharness
+    elif [[ $want_profile -eq 1 ]]; then
+        build_rustflags="${RUSTFLAGS:+${RUSTFLAGS} }-C force-frame-pointers=yes"
         RUSTFLAGS="$build_rustflags" env -u CARGO_TARGET_DIR cargo build --profile scale --locked -p rrharness
     else
         env -u CARGO_TARGET_DIR cargo build --profile scale --locked -p rrharness

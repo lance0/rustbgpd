@@ -450,19 +450,33 @@ build_variant() {
   local variant=$1 tree=$2 target=$3 profile=$4
   local log="$build_log_dir/${variant}.log"
   local rustflags="${RUSTFLAGS:-}"
+  local use_encoded=0 encoded_rustflags=
+  local sep=$'\x1f'
   if [[ ${profiling:-off} == on ]]; then
-    rustflags="${rustflags:+${rustflags} }-C force-frame-pointers=yes"
+    if [[ ${CARGO_ENCODED_RUSTFLAGS+x} == x ]]; then
+      use_encoded=1
+      encoded_rustflags="${CARGO_ENCODED_RUSTFLAGS:+${CARGO_ENCODED_RUSTFLAGS}${sep}}-C${sep}force-frame-pointers=yes"
+    else
+      rustflags="${rustflags:+${rustflags} }-C force-frame-pointers=yes"
+    fi
   fi
   {
     printf 'utc_start=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     printf 'variant=%s\n' "$variant"
     printf 'commit=%s\n' "$(git -C "$tree" rev-parse HEAD)"
-    [[ -z $rustflags ]] || printf 'rustflags=%s\n' "$rustflags"
+    if [[ $use_encoded -eq 1 ]]; then
+      printf 'cargo_encoded_rustflags=%s\n' "${encoded_rustflags//$sep/ }"
+    elif [[ -n $rustflags ]]; then
+      printf 'rustflags=%s\n' "$rustflags"
+    fi
     printf 'command=cargo build --profile %s --locked --jobs 1 --manifest-path bench/scale/rrharness/Cargo.toml\n' "$profile"
   } >"$log"
   (
     cd "$tree"
-    if [[ -n $rustflags ]]; then
+    if [[ $use_encoded -eq 1 ]]; then
+      CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags" CARGO_TARGET_DIR="$target" cargo build --profile "$profile" --locked --jobs 1 \
+        --manifest-path bench/scale/rrharness/Cargo.toml
+    elif [[ -n $rustflags ]]; then
       RUSTFLAGS="$rustflags" CARGO_TARGET_DIR="$target" cargo build --profile "$profile" --locked --jobs 1 \
         --manifest-path bench/scale/rrharness/Cargo.toml
     else

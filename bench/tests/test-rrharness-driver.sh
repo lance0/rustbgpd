@@ -246,10 +246,11 @@ binary.write_text('#!/bin/sh\\n')
 binary.chmod(0o755)
 (target / 'argv.json').write_text(json.dumps(args))
 (target / 'rustflags.txt').write_text(os.environ.get('RUSTFLAGS', ''))
+(target / 'encoded_rustflags.json').write_text(json.dumps(os.environ.get('CARGO_ENCODED_RUSTFLAGS')))
 ''')
             for tool in tools.iterdir():
                 tool.chmod(0o755)
-            env = {k: v for k, v in os.environ.items() if k != 'RUSTFLAGS'} | {'PATH': f"{tools}:{os.environ['PATH']}"}
+            env = {k: v for k, v in os.environ.items() if k not in ('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS')} | {'PATH': f"{tools}:{os.environ['PATH']}"}
             logs = root / 'logs'
             logs.mkdir()
             env['build_log_dir'] = str(logs)
@@ -276,6 +277,22 @@ binary.chmod(0o755)
                         assert '-C force-frame-pointers=yes' in rf, (side, rf)
                     else:
                         assert '-C force-frame-pointers=yes' not in rf, (side, rf)
+            # When CARGO_ENCODED_RUSTFLAGS is set (even empty), cargo ignores
+            # RUSTFLAGS, so --profile must append using the 0x1f separator.
+            sep = '\x1f'
+            for initial, expected_on in [
+                ('', f'-C{sep}force-frame-pointers=yes'),
+                (f'-C{sep}target-cpu=native', f'-C{sep}target-cpu=native{sep}-C{sep}force-frame-pointers=yes'),
+            ]:
+                for mode, expected_val in [('off', initial), ('on', expected_on)]:
+                    run_env = env | {'profiling': mode, 'CARGO_ENCODED_RUSTFLAGS': initial}
+                    result = subprocess.run(['bash', '-eu', '-c', program + '\nprintf "%s\\n" "$base_binary" "$head_binary"'], env=run_env, text=True, capture_output=True)
+                    assert result.returncode == 0, result.stderr
+                    for side, profile in zip(('base', 'head'), profiles):
+                        args = json.loads((Path(env[f'{side}_target']) / 'argv.json').read_text())
+                        assert args == ['build', '--profile', profile, '--locked', '--jobs', '1', '--manifest-path', 'bench/scale/rrharness/Cargo.toml'], args
+                        enc = json.loads((Path(env[f'{side}_target']) / 'encoded_rustflags.json').read_text())
+                        assert enc == expected_val, (mode, initial, side, enc)
 
 probe(build)
 for old, new in [('base_profile=scale', 'base_profile=release'), ('[[ ! -f $base_tree/bench/scale/Cargo.toml ]] || base_profile=release', 'true'), ('cargo build --profile "$profile" --locked', 'cargo build --profile "$profile"'), ('base_binary="$base_target/$base_profile/rrharness"', 'base_binary="$base_target/release/rrharness"')]:
