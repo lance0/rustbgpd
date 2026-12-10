@@ -1978,3 +1978,156 @@ async fn an_update_behind_a_held_eorr_waits_instead_of_counting_before_the_sweep
         "in stream order the UPDATE fits after the sweep"
     );
 }
+/// A closed drain must apply held refresh boundaries before counting a
+/// drained UPDATE behind them (LAN-3888): the peer's stream is a `BoRR`, its
+/// `EoRR` and a two-identity UPDATE behind a held burst, then the close. In
+/// stream order the `BoRR` opens W2 (snapshotting the burst's identities),
+/// the `EoRR` sweeps them, and the UPDATE counts 2 — far below the limit of
+/// BLOCK + 1. On the parent the drain counts the UPDATE against the
+/// unswept burst (BLOCK + 2 > BLOCK + 1): one trip, a Cease, and the
+/// session ends as a max-prefix teardown. With GR negotiated the correct
+/// end keeps the peer's routes retained: the close stays a TCP failure.
+/// Red proof: the probe log in the ticket (trips 1, `PeerDown`).
+#[tokio::test(start_paused = true)]
+async fn a_drained_update_behind_held_refresh_boundaries_counts_after_them() {
+    let limit = u32::try_from(BLOCK).unwrap() + 1;
+    let Metered {
+        mut session,
+        mut rib_rx,
+        mut server,
+        commands: _commands,
+        ..
+    } = metered_session().await;
+    session.config.max_prefixes = Some(limit);
+    super::run_loop::negotiate_graceful_restart(&mut session, false);
+    accept_enhanced_refresh(&mut session);
+
+    // W1 opens with an empty stale set; the burst's identities are
+    // announced after it, so W1's sweep removes nothing and the boundaries
+    // reach the backlog only when the closed drain decodes them.
+    session.begin_refresh_accounting(Afi::Ipv4, Safi::Unicast);
+    fill_rib_channel(&session);
+    buffer_and_process(&mut session, &[block_pdu(40, BLOCK, 24)]).await;
+    assert_eq!(session.rib_backlog.len(), 1, "the burst is held");
+    assert_eq!(session.known_prefix_count(), BLOCK);
+
+    let frames = [
+        refresh_pdu(Afi::Ipv4, RouteRefreshSubtype::BoRR),
+        refresh_pdu(Afi::Ipv4, RouteRefreshSubtype::EoRR),
+        block_pdu(50, 2, 24),
+    ]
+    .concat();
+    peer_sends(&mut server, &mut session, &frames).await;
+    server.shutdown().await.unwrap();
+
+    let mut expiries = 0;
+    while hold_expiry(&mut session).await {
+        expiries += 1;
+        assert!(expiries < 16, "the close ends the session");
+    }
+
+    // The count evidence is the trip itself: the update's identities are
+    // counted at exactly 2 (the sweep removed the burst first), far below
+    // the limit, where counting them against the unswept burst (BLOCK + 2
+    // over BLOCK + 1) is the parent's latched shutdown.
+    assert_eq!(
+        max_prefix_trips(&session),
+        0.0,
+        "the drained UPDATE counts after the boundaries' stream order"
+    );
+    assert_eq!(notifications_sent(&session, "6"), 0.0, "no Cease");
+    assert_eq!(
+        session_end(&session, &mut rib_rx),
+        "PeerGracefulRestart",
+        "the close stays a TCP failure, retaining the peer's routes"
+    );
+    // The RIB still gets the whole peer stream in order: the burst, both
+    // boundary markers, then the update's routes — the walk applied only
+    // the local admission hooks early.
+    let held: Vec<String> = session
+        .rib_backlog
+        .iter()
+        .map(|(update, _)| match update {
+            RibUpdate::BeginRouteRefresh { .. } => "begin".to_string(),
+            RibUpdate::EndRouteRefresh { .. } => "end".to_string(),
+            other => format!(
+                "routes {}",
+                burst_block(other).map_or(-1, |(block, _)| i32::from(block))
+            ),
+        })
+        .collect();
+    let position = |name: &str| held.iter().position(|entry| entry == name);
+    let burst = position("routes 40").expect("the burst's message is held");
+    let begin = position("begin").expect("the BoRR is held");
+    let end = position("end").expect("the EoRR is held");
+    let update = position("routes 50").expect("the update's message is held");
+    assert!(
+        burst < begin && begin < end && end < update,
+        "the boundaries and the update reach the RIB in stream order: {held:?}"
+    );
+}
+
+/// The second closed-drain case (LAN-3888): a `BoRR` held behind a fleet
+/// hold is in the backlog before the drain walk first runs, and the `EoRR`
+/// is decoded in the drain behind it. The walk applies the `BoRR`'s begin —
+/// opening W2, whose snapshot includes the burst — and then the `EoRR`'s end
+/// lands on W2, not on W1: on the parent the end clears W1's stale set (the
+/// one stale identity), the burst stays counted, and the drained UPDATE
+/// trips; in stream order W2's sweep removes the burst too and the UPDATE
+/// counts at exactly 2.
+#[tokio::test(start_paused = true)]
+async fn a_closed_drain_end_applies_to_the_window_the_held_borr_opened() {
+    let limit = u32::try_from(BLOCK).unwrap() + 1;
+    let (mut metered, _fleet, _others, _stale) =
+        fleet_hold_with_a_refresh_window(Some(limit)).await;
+    let session = &mut metered.session;
+    super::run_loop::negotiate_graceful_restart(session, false);
+    accept_enhanced_refresh(session);
+
+    // The BoRR is decoded one past the held burst and held behind it: its
+    // begin is in the backlog before the drain walk first runs.
+    peer_sends(
+        &mut metered.server,
+        session,
+        &refresh_pdu(Afi::Ipv4, RouteRefreshSubtype::BoRR),
+    )
+    .await;
+    assert!(hold_expiry(session).await);
+    assert!(
+        session
+            .rib_backlog
+            .iter()
+            .any(|(update, _)| matches!(update, RibUpdate::BeginRouteRefresh { .. })),
+        "the BoRR is held behind the burst"
+    );
+
+    // An exhausted admission budget parks the rest of the stream: the EoRR
+    // and a two-identity UPDATE arrive with the close, so the drain decodes
+    // both behind the walk.
+    session.gate_hold_admissions = MAX_GATE_HOLD_ADMISSIONS;
+    let frames = [
+        refresh_pdu(Afi::Ipv4, RouteRefreshSubtype::EoRR),
+        block_pdu(50, 2, 24),
+    ]
+    .concat();
+    peer_sends(&mut metered.server, session, &frames).await;
+    metered.server.shutdown().await.unwrap();
+
+    let mut expiries = 0;
+    while hold_expiry(session).await {
+        expiries += 1;
+        assert!(expiries < 16, "the close ends the session");
+    }
+
+    assert_eq!(
+        max_prefix_trips(session),
+        0.0,
+        "the end must land on W2, the window the held BoRR opened"
+    );
+    assert_eq!(notifications_sent(session, "6"), 0.0, "no Cease");
+    assert_eq!(
+        session_end(session, &mut metered.rib_rx),
+        "PeerGracefulRestart",
+        "the close stays a TCP failure, retaining the peer's routes"
+    );
+}

@@ -310,37 +310,54 @@ impl PeerSession {
     }
 
     /// The refresh correction before each frame of a connection the peer has
-    /// closed. Nothing more is read, so a window end queued behind held
-    /// messages (a due timeout, or a peer `EoRR`) is applied to the
-    /// max-prefix counts at once, not when the RIB admits it: the drained
-    /// frames would otherwise be counted against identities it sweeps, and a
-    /// false breach would turn a TCP failure into a latched shutdown. The RIB
-    /// still gets each end in stream order.
+    /// closed. Nothing more is read, so a refresh boundary queued behind
+    /// held messages (a due timeout, a peer `EoRR`, or a `BoRR` whose
+    /// window would open) is applied to the max-prefix bookkeeping at once,
+    /// in backlog order — a `BoRR` before the `EoRR` that ends the window it
+    /// opened — not when the RIB admits it. Drained frames would otherwise
+    /// be counted against identities the boundary sweeps (a false breach
+    /// would turn a TCP failure into a latched shutdown), or into bookkeeping
+    /// a `BoRR` is about to replace (an undercount: the sweep would then
+    /// forget what the RIB keeps). The RIB still gets each boundary message
+    /// in stream order; only the local admission hook is applied early.
     ///
-    /// Only a session with an open window walks the held messages, once per
-    /// frame plus once per end applied, and the walk stops when no window is
-    /// left: a drain is one read buffer, once per connection.
+    /// The walk happens per drained frame while any boundary is held, plus
+    /// once per boundary applied: a drain is one read buffer, once per
+    /// connection. A timeout is reconciled after the applies, as before.
     pub(super) fn settle_refresh_windows_for_closed_drain(&mut self) -> Result<(), ()> {
         loop {
-            if self.refresh_accounting.windows.is_empty() {
+            let boundary_held = |then: &super::inbound::OnRibAdmission| {
+                matches!(
+                    then,
+                    super::inbound::OnRibAdmission::BeginRefreshAccounting(..)
+                        | super::inbound::OnRibAdmission::EndRefreshAccounting(..)
+                )
+            };
+            if !self.rib_backlog.iter().any(|(_, then)| boundary_held(then)) {
+                self.expire_refresh_accounting_windows()?;
                 return Ok(());
             }
-            self.expire_refresh_accounting_windows()?;
             #[cfg(test)]
             HELD_REFRESH_END_WALKS.with(|walks| walks.set(walks.get() + 1));
-            let mut ended = false;
+            let mut applied = false;
             for index in 0..self.rib_backlog.len() {
-                if self.refresh_accounting.windows.is_empty() {
-                    break;
-                }
                 let then = &mut self.rib_backlog[index].1;
-                if let super::inbound::OnRibAdmission::EndRefreshAccounting(afi, safi) = *then {
-                    *then = super::inbound::OnRibAdmission::Nothing;
-                    self.end_refresh_accounting(afi, safi);
-                    ended = true;
+                match *then {
+                    super::inbound::OnRibAdmission::BeginRefreshAccounting(afi, safi) => {
+                        *then = super::inbound::OnRibAdmission::Nothing;
+                        self.begin_refresh_accounting(afi, safi);
+                        applied = true;
+                    }
+                    super::inbound::OnRibAdmission::EndRefreshAccounting(afi, safi) => {
+                        *then = super::inbound::OnRibAdmission::Nothing;
+                        self.end_refresh_accounting(afi, safi);
+                        applied = true;
+                    }
+                    _ => {}
                 }
             }
-            if !ended {
+            self.expire_refresh_accounting_windows()?;
+            if !applied {
                 return Ok(());
             }
         }
