@@ -309,6 +309,11 @@ async fn bfd_down_before_open_withdraws_the_retained_sessions_routes_once() {
             let _connection = enter(&mut session, state).await;
             assert_eq!(session.fsm.state(), state);
 
+            // The purge is owner-checked: it reaches the RIB as a late
+            // session end, not a plain PeerDown that would tear the
+            // retention down regardless of who owns it now. With the
+            // plain purge swapped in this stays 0 and the test is red.
+            let late_mark = rib.late_ends;
             let mark = rib.ends.len();
             let _ = session.handle_command(PeerCommand::BfdDown).await;
             rib.release().await;
@@ -316,6 +321,12 @@ async fn bfd_down_before_open_withdraws_the_retained_sessions_routes_once() {
                 &rib.ends[mark..],
                 &[("PeerDown", 1)],
                 "{state:?}, {retention:?}"
+            );
+            assert_eq!(
+                rib.late_ends,
+                late_mark + 1,
+                "the pre-OPEN BFD Down ends retention as a late session end, \
+                 {state:?}, {retention:?}"
             );
             assert_eq!(rib.retained_stale(peer).await, 0);
             assert_eq!(rib.loc_rib_count().await, 0);
@@ -325,8 +336,81 @@ async fn bfd_down_before_open_withdraws_the_retained_sessions_routes_once() {
             let _ = session.handle_command(PeerCommand::BfdDown).await;
             rib.release().await;
             assert_eq!(&rib.ends[mark..], &[("PeerDown", 1)], "no second end");
+            assert_eq!(rib.late_ends, late_mark + 1, "no second late end");
         }
     }
+}
+
+/// The same owner-checked end is discarded when a newer session owns the
+/// retention: the reconnecting session holds the earlier session's
+/// retained-connection cell, but the peer's retention has since been
+/// re-created by a later session's graceful teardown. The RIB drops the
+/// end and counts it under `bgp_rib_stale_peer_down_ignored_total`, so the
+/// newer session's rows stay. A plain `PeerDown` here would purge the
+/// newer session's retention; with the owner-checked late end the rows
+/// survive.
+#[tokio::test(start_paused = true)]
+async fn bfd_down_before_open_discards_the_end_when_a_newer_session_owns_retention() {
+    let mut rib = GatedRib::spawn();
+    let (mut first_session, _commands, _server) = super::abort_handoff::established(&rib, 1).await;
+    let peer = first_session.rib_peer();
+    retain(&mut first_session, Retention::Gr, false);
+    receive(&mut first_session, first());
+    first_session.process_read_buffer().await;
+    tcp_fails(&mut first_session).await;
+    rib.release().await;
+    assert_eq!(rib.retained_stale(peer).await, 1);
+    // The stale cell the reconnect will inherit, still pointing at session 1.
+    let stale_cell = first_session.gr_retained_connection.get();
+    assert!(stale_cell.is_some());
+
+    // A later session establishes and ends gracefully: it now owns the
+    // peer's retention, and its rows are the retained ones.
+    let (mut second_session, _commands, _server) = super::abort_handoff::established(&rib, 2).await;
+    retain(&mut second_session, Retention::Gr, false);
+    receive(&mut second_session, first());
+    second_session.process_read_buffer().await;
+    rib.release().await;
+    assert_eq!(rib.loc_rib_count().await, 1);
+    tcp_fails(&mut second_session).await;
+    rib.release().await;
+    assert_eq!(
+        rib.retained_stale(peer).await,
+        1,
+        "session 2 owns the retention"
+    );
+
+    // The reconnect before OPEN inherits the STALE session-1 cell; its
+    // BFD Down sends that end. The RIB sees the retention owner is
+    // session 2, discards the late end, and keeps session 2's rows.
+    let (mut third_session, _commands) =
+        super::abort_handoff::idle_session(rib.relay_tx.clone(), 3, Some(peer), None);
+    third_session.gr_retained_connection.set(stale_cell);
+    let _connection = enter(&mut third_session, SessionState::Connect).await;
+
+    let ignored_before = counter(
+        &rib.metrics,
+        "bgp_rib_stale_peer_down_ignored_total",
+        &[("peer", &peer.label())],
+    );
+    let late_mark = rib.late_ends;
+    let _ = third_session.handle_command(PeerCommand::BfdDown).await;
+    rib.release().await;
+    assert_eq!(rib.late_ends, late_mark + 1, "the end arrives late");
+    assert_eq!(
+        counter(
+            &rib.metrics,
+            "bgp_rib_stale_peer_down_ignored_total",
+            &[("peer", &peer.label())],
+        ),
+        ignored_before + 1.0,
+        "the discarded end is counted under stale_peer_down_ignored"
+    );
+    assert_eq!(
+        rib.retained_stale(peer).await,
+        1,
+        "the newer session's retained rows stay"
+    );
 }
 
 /// A session lost to a TCP failure leaves its routes retained (GR or LLGR).

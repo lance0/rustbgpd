@@ -21,10 +21,10 @@ fn second() -> Ipv4Prefix {
 }
 
 pub(super) struct GatedRib {
-    relay_tx: mpsc::Sender<RibUpdate>,
+    pub(super) relay_tx: mpsc::Sender<RibUpdate>,
     relay_rx: mpsc::Receiver<RibUpdate>,
-    rib_tx: mpsc::Sender<RibUpdate>,
-    metrics: BgpMetrics,
+    pub(super) rib_tx: mpsc::Sender<RibUpdate>,
+    pub(super) metrics: BgpMetrics,
     /// Session-end messages forwarded to the RIB so far, in order.
     pub(super) ends: Vec<(&'static str, u64)>,
     /// Every forwarded message from a session, as `(kind, session id)`.
@@ -32,7 +32,7 @@ pub(super) struct GatedRib {
     /// Every message forwarded through the relay other than its fillers.
     from_sessions: usize,
     /// Session ends forwarded as `LateSessionEnd`.
-    late_ends: usize,
+    pub(super) late_ends: usize,
 }
 
 impl GatedRib {
