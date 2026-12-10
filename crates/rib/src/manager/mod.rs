@@ -56,7 +56,7 @@ mod retention_deadlines;
 mod route_refresh;
 mod selection_deferral;
 mod service_opportunity;
-mod slice_timing;
+pub(crate) mod slice_timing;
 mod source_departure;
 mod update_groups;
 

@@ -1261,17 +1261,12 @@ impl GroupRibOut {
         {
             writes.note(delta.prefix);
         }
-        if let Some(old) = self.table.get(&delta.prefix, delta.path_id) {
-            let old_peer = old.peer;
-            self.dec_source(old_peer, &delta.prefix);
-        }
         if let Some((route, nh)) = &delta.new {
             debug_assert_eq!(
                 delta.policy_label.as_deref(),
                 self.permit_policy_label.as_deref(),
                 "staged Permit attribution must match the immutable chain default"
             );
-            self.inc_source(route.peer, &delta.prefix);
             if !self.source_control_passthrough {
                 match &delta.source_attrs {
                     Some(attrs) => {
@@ -1284,13 +1279,25 @@ impl GroupRibOut {
             }
             #[cfg(feature = "bench-internals")]
             let observation = table_growth_observation(&self.table);
-            self.table
+            let old_peer = self
+                .table
                 .insert_with_next_hop(route.clone(), nh.clone(), &mut || {});
             self.table.set_local_export_source(key, delta.local_source);
             #[cfg(feature = "bench-internals")]
             observe_table_growth(&self.table, "commit", observation);
+            if old_peer != Some(route.peer) {
+                if let Some(old_peer) = old_peer {
+                    self.dec_source(old_peer, &delta.prefix);
+                }
+                self.inc_source(route.peer, &delta.prefix);
+            }
         } else {
-            self.table.withdraw(&delta.prefix, delta.path_id);
+            if let Some(old_peer) = self
+                .table
+                .withdraw_returning_peer(&delta.prefix, delta.path_id)
+            {
+                self.dec_source(old_peer, &delta.prefix);
+            }
             if !self.source_control_passthrough {
                 self.source_attrs.remove(&key);
             }
@@ -1353,6 +1360,16 @@ impl GroupRibOut {
     /// The next-hop-override flag staged for a table entry.
     pub(in crate::manager) fn nh_override(&self, key: (Prefix, u32)) -> Option<NextHopAction> {
         self.table.next_hop_override(&key.0, key.1).cloned()
+    }
+
+    pub(in crate::manager) fn nh_override_with_handle(
+        &self,
+        key: (Prefix, u32),
+        handle: Option<u32>,
+    ) -> Option<NextHopAction> {
+        self.table
+            .next_hop_override_with_handle(&key.0, key.1, handle)
+            .cloned()
     }
 
     /// The members whose wire slot at `key` may differ from `adv(m)`, or
@@ -1897,15 +1914,27 @@ impl GroupRibOut {
     /// a difference policy erased post-policy — rs-control members'
     /// suppress/prepend verdicts may flip even though the shared wire
     /// form did not, so the pass records an [`RsTagTransition`].
+    #[cfg(test)]
     fn rs_tag_transition(
         &self,
         prefix: Prefix,
         source_attrs: Option<&Arc<AttrSet>>,
     ) -> Option<RsTagTransition> {
+        let handle = self.table.handle(&prefix, 0);
+        self.rs_tag_transition_with_staged(prefix, self.table.get(&prefix, 0), handle, source_attrs)
+    }
+
+    fn rs_tag_transition_with_staged(
+        &self,
+        prefix: Prefix,
+        staged: Option<&Route>,
+        staged_handle: Option<u32>,
+        source_attrs: Option<&Arc<AttrSet>>,
+    ) -> Option<RsTagTransition> {
         if self.source_control_passthrough {
             return None;
         }
-        let staged = self.table.get(&prefix, 0)?;
+        let staged = staged?;
         let key = (prefix, 0);
         let prior = self.source_attrs.get(&key);
         (source_control_input(source_attrs) != source_control_input(prior)).then(|| {
@@ -1913,7 +1942,7 @@ impl GroupRibOut {
                 prefix,
                 path_id: 0,
                 route: staged.clone(),
-                nh: self.nh_override(key),
+                nh: self.nh_override_with_handle(key, staged_handle),
                 prior_source_attrs: prior.cloned(),
                 source_attrs: source_attrs.cloned(),
             }

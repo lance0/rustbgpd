@@ -67,21 +67,23 @@ pub(in crate::manager) struct PriorGroupSlots {
 }
 
 impl PriorGroupSlots {
-    pub(super) fn capture(
+    pub(super) fn capture_with_route(
         group: &GroupRibOut,
         prefix: Prefix,
         path_id: u32,
+        prior_route: Option<&Route>,
+        prior_handle: Option<u32>,
         checkpoint: &mut impl FnMut(bool),
     ) -> Option<Box<Self>> {
         if !group.per_client_best {
             return None;
         }
-        let route = group.table.get(&prefix, path_id)?;
+        let route = prior_route?;
         checkpoint(true);
         let prior = Box::new(Self {
             route: route.clone(),
             local_source: group.table.local_export_source(&prefix, path_id),
-            nh: group.nh_override((prefix, path_id)),
+            nh: group.nh_override_with_handle((prefix, path_id), prior_handle),
             source_attrs: if group.source_control_passthrough {
                 capture_source_attrs(route)
             } else {
@@ -259,15 +261,16 @@ impl GroupDelta {
     }
 }
 
-pub(super) fn capture_prior_source_attrs(
+pub(super) fn capture_prior_source_attrs_with_route(
     group: &GroupRibOut,
     prefix: Prefix,
     path_id: u32,
+    prior_route: Option<&Route>,
 ) -> Option<Arc<AttrSet>> {
     if group.per_client_best {
         return None;
     }
-    let route = group.table.get(&prefix, path_id)?;
+    let route = prior_route?;
     if group.source_control_passthrough {
         capture_source_attrs(route)
     } else {

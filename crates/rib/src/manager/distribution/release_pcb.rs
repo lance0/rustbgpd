@@ -155,7 +155,7 @@ impl RibManager {
             };
             if pcb.walk.consume(
                 candidate,
-                (!S::FIRST_GROUP).then_some(&group.table),
+                (!S::FIRST_GROUP).then_some((&group.table, None)),
                 &prefix,
                 group.local_role,
                 export_pol,
@@ -180,7 +180,7 @@ impl RibManager {
         }
         Some(PreparedPcb {
             stage: std::mem::take(&mut pcb.walk).finish(
-                &group.table,
+                &group.table.path_ids_for_prefix(&prefix),
                 &prefix,
                 &mut pcb.rows,
                 &mut || {},

@@ -389,7 +389,8 @@ impl RibManager {
                 #[cfg(test)]
                 super::super::slice_timing::record_work("group_staged_key", 1);
                 self.replacement_checkpoint(false);
-                let old_source = group.table.get(prefix, 0).map(|r| r.peer);
+                let prior_prefix = group.table.lookup_prefix(prefix);
+                let old_source = prior_prefix.route.map(|r| r.peer);
                 if group.per_client_best {
                     // ADR-0126 Decision 2: first-permitted winner walk
                     // + runner-up lane.
@@ -416,6 +417,7 @@ impl RibManager {
                             &self.ribs,
                             &self.unicast_prefix_peers,
                             &group.table,
+                            &prior_prefix,
                             &self.peer_is_rr_client,
                             prefix,
                             self.selection_deferral.as_ref().is_some_and(|deferral| {
@@ -449,15 +451,29 @@ impl RibManager {
                         .drain(..)
                         .zip(per_client_best_result.next_hop_override.drain(..))
                     {
-                        let prior_source_attrs = super::payload::capture_prior_source_attrs(
+                        let (prior_route, prior_handle) = if route.path_id == 0 {
+                            (prior_prefix.route, prior_prefix.handle)
+                        } else {
+                            let h = group.table.handle(&route.prefix, route.path_id);
+                            (group.table.get(&route.prefix, route.path_id), h)
+                        };
+                        let prior_source_attrs =
+                            super::payload::capture_prior_source_attrs_with_route(
+                                group,
+                                *prefix,
+                                route.path_id,
+                                prior_route,
+                            );
+                        let prior = PriorGroupSlots::capture_with_route(
                             group,
                             *prefix,
                             route.path_id,
-                        );
-                        let prior =
-                            PriorGroupSlots::capture(group, *prefix, route.path_id, &mut |force| {
+                            prior_route,
+                            prior_handle,
+                            &mut |force| {
                                 self.replacement_checkpoint(force);
-                            });
+                            },
+                        );
                         out.deltas.push(GroupDelta {
                             prefix: *prefix,
                             path_id: route.path_id,
@@ -474,18 +490,35 @@ impl RibManager {
                         });
                     }
                     for (p, path_id) in per_client_best_result.withdraw.drain(..) {
+                        let (prior_route, prior_handle) = if path_id == 0 {
+                            (prior_prefix.route, prior_prefix.handle)
+                        } else {
+                            let h = group.table.handle(&p, path_id);
+                            (group.table.get(&p, path_id), h)
+                        };
                         out.deltas.push(GroupDelta {
                             prefix: p,
                             path_id,
                             new: None,
                             local_source: None,
                             old_source,
-                            prior_source_attrs: super::payload::capture_prior_source_attrs(
-                                group, p, path_id,
+                            prior_source_attrs:
+                                super::payload::capture_prior_source_attrs_with_route(
+                                    group,
+                                    p,
+                                    path_id,
+                                    prior_route,
+                                ),
+                            prior: PriorGroupSlots::capture_with_route(
+                                group,
+                                p,
+                                path_id,
+                                prior_route,
+                                prior_handle,
+                                &mut |force| {
+                                    self.replacement_checkpoint(force);
+                                },
                             ),
-                            prior: PriorGroupSlots::capture(group, p, path_id, &mut |force| {
-                                self.replacement_checkpoint(force);
-                            }),
                             policy_label: None,
                             source_attrs: None,
                             lane: None,
@@ -502,8 +535,12 @@ impl RibManager {
                     // compared by the same predicate below.
                     let mut rs_view_moved = false;
                     if out.deltas.len() == deltas_before
-                        && let Some(transition) =
-                            group.rs_tag_transition(*prefix, stage.winner_source_attrs.as_ref())
+                        && let Some(transition) = group.rs_tag_transition_with_staged(
+                            *prefix,
+                            prior_prefix.route,
+                            prior_prefix.handle,
+                            stage.winner_source_attrs.as_ref(),
+                        )
                     {
                         if out.rs_transitions.capacity() == 0 {
                             self.replacement_checkpoint(true);
@@ -623,9 +660,16 @@ impl RibManager {
                                 )
                             }))
                     {
-                        let prior = PriorGroupSlots::capture(group, *prefix, 0, &mut |force| {
-                            self.replacement_checkpoint(force);
-                        });
+                        let prior = PriorGroupSlots::capture_with_route(
+                            group,
+                            *prefix,
+                            0,
+                            prior_prefix.route,
+                            prior_prefix.handle,
+                            &mut |force| {
+                                self.replacement_checkpoint(force);
+                            },
+                        );
                         if out.rs_priors.capacity() == 0 {
                             self.replacement_checkpoint(true);
                             out.rs_priors.reserve_exact(prefixes.len());
@@ -647,9 +691,10 @@ impl RibManager {
                     local_role: group.local_role,
                     otc_blocked: &mut out.otc_blocked,
                 };
-                Self::distribute_single_best_prefix(
+                Self::distribute_single_best_prefix_with_prior(
                     &self.loc_rib,
                     &group.table,
+                    Some(&prior_prefix),
                     &self.peer_is_rr_client,
                     prefix,
                     self.selection_deferred(crate::manager::helpers::prefix_family(prefix)),
@@ -675,6 +720,7 @@ impl RibManager {
                     // metadata changes (for example peer_router_id) must reach
                     // the adopted table even when a reload clears the policy.
                     replace_existing && old_source.is_some(),
+                    &mut || {},
                 );
                 // Single-best stages at most one evaluation per prefix;
                 // its decision-attribution label tags the staged entry (or
@@ -685,18 +731,17 @@ impl RibManager {
                     .drain(..)
                     .zip(result.next_hop_override.drain(..))
                 {
-                    if group
-                        .table
-                        .get(&route.prefix, route.path_id)
-                        .is_some_and(|old| {
-                            crate::manager::helpers::routes_equal_for_target(
-                                old,
-                                &route,
-                                group.is_ebgp,
-                            )
-                        })
-                    {
-                        let action = group.nh_override((route.prefix, route.path_id));
+                    let (prior_route, prior_handle) = if route.path_id == 0 {
+                        (prior_prefix.route, prior_prefix.handle)
+                    } else {
+                        let h = group.table.handle(&route.prefix, route.path_id);
+                        (group.table.get(&route.prefix, route.path_id), h)
+                    };
+                    if prior_route.is_some_and(|old| {
+                        crate::manager::helpers::routes_equal_for_target(old, &route, group.is_ebgp)
+                    }) {
+                        let action = group
+                            .nh_override_with_handle((route.prefix, route.path_id), prior_handle);
                         if action != nh {
                             self.replacement_checkpoint(true);
                             out.prior_equal_actions
@@ -704,12 +749,22 @@ impl RibManager {
                             self.replacement_checkpoint(true);
                         }
                     }
-                    let prior_source_attrs =
-                        super::payload::capture_prior_source_attrs(group, *prefix, route.path_id);
-                    let prior =
-                        PriorGroupSlots::capture(group, *prefix, route.path_id, &mut |force| {
+                    let prior_source_attrs = super::payload::capture_prior_source_attrs_with_route(
+                        group,
+                        *prefix,
+                        route.path_id,
+                        prior_route,
+                    );
+                    let prior = PriorGroupSlots::capture_with_route(
+                        group,
+                        *prefix,
+                        route.path_id,
+                        prior_route,
+                        prior_handle,
+                        &mut |force| {
                             self.replacement_checkpoint(force);
-                        });
+                        },
+                    );
                     out.deltas.push(GroupDelta {
                         prefix: *prefix,
                         path_id: route.path_id,
@@ -724,26 +779,46 @@ impl RibManager {
                     });
                 }
                 for (p, path_id) in result.withdraw.drain(..) {
+                    let (prior_route, prior_handle) = if path_id == 0 {
+                        (prior_prefix.route, prior_prefix.handle)
+                    } else {
+                        let h = group.table.handle(&p, path_id);
+                        (group.table.get(&p, path_id), h)
+                    };
                     out.deltas.push(GroupDelta {
                         prefix: p,
                         path_id,
                         new: None,
                         local_source: None,
                         old_source,
-                        prior_source_attrs: super::payload::capture_prior_source_attrs(
-                            group, p, path_id,
+                        prior_source_attrs: super::payload::capture_prior_source_attrs_with_route(
+                            group,
+                            p,
+                            path_id,
+                            prior_route,
                         ),
-                        prior: PriorGroupSlots::capture(group, p, path_id, &mut |force| {
-                            self.replacement_checkpoint(force);
-                        }),
+                        prior: PriorGroupSlots::capture_with_route(
+                            group,
+                            p,
+                            path_id,
+                            prior_route,
+                            prior_handle,
+                            &mut |force| {
+                                self.replacement_checkpoint(force);
+                            },
+                        ),
                         policy_label: None,
                         source_attrs: None,
                         lane: None,
                     });
                 }
                 if out.deltas.len() == deltas_before
-                    && let Some(transition) =
-                        group.rs_tag_transition(*prefix, source_attrs.as_ref())
+                    && let Some(transition) = group.rs_tag_transition_with_staged(
+                        *prefix,
+                        prior_prefix.route,
+                        prior_prefix.handle,
+                        source_attrs.as_ref(),
+                    )
                 {
                     if out.rs_transitions.capacity() == 0 {
                         self.replacement_checkpoint(true);

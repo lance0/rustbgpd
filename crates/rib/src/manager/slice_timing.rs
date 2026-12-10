@@ -142,7 +142,7 @@ impl Drop for GroupBuildWork {
 
 /// Charge actual visits made by a build substep to the enclosing actor poll.
 #[cfg(test)]
-pub(super) fn record_work(stage: &'static str, units: usize) {
+pub(crate) fn record_work(stage: &'static str, units: usize) {
     GROUP_WORK.with_borrow_mut(|counts| *counts.entry(stage).or_default() += units);
 }
 
