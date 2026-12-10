@@ -10,6 +10,16 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
   Message Error / Unsupported Capability, as for any other empty family
   intersection. Peers that omit Multiprotocol are unaffected.
 
+- A structurally malformed ORF capability value (RFC 5291 §5) and
+  any non-empty value in a capability that defines a zero-length one
+  (Route Refresh RFC 2918, Enhanced Route Refresh RFC 7313, Extended
+  Messages RFC 8654, Link-Local Next Hop
+  draft-ietf-idr-linklocal-capability-06) are rejected with OPEN
+  Message Error / Unspecific, instead of being silently skipped while
+  the peer believes they were negotiated. A well-formed ORF value
+  naming only unmodeled families stays accepted. No public API
+  changes.
+
 ## 0.15.1 - 2026-11-15
 
 - A `ConnectRetryTimerExpires` in Connect, a dial that got no answer, now
