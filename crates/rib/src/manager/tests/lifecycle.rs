@@ -3115,6 +3115,70 @@ fn session_peer_scope_reads_only_the_active_session() {
     assert_eq!(installed_interface(&mut manager), None);
 }
 
+#[test]
+fn source_context_seeds_outbound_route_drop_counter_for_increase_alerts() {
+    // `increase()` cannot see the increment that creates a series, so the
+    // RIB-written bgp_outbound_route_drops_total pages through
+    // BgpOutboundRouteDrops only if the series exists at 0 before the first
+    // writer-unavailable event. The RIB seeds it when it binds the
+    // session's source context — the same point it re-seeds the
+    // exact-export series — because an earlier identity's deletion handled
+    // in between reaps the label's series.
+    use crate::update::PeerSourceContext;
+    use rustbgpd_telemetry::metrics::BgpMetrics;
+    let (_tx, rx) = mpsc::channel(64);
+    let metrics = BgpMetrics::new();
+    let metrics_view = metrics.clone();
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, metrics);
+    let peer = PeerId::from_addr("192.0.2.9".parse().unwrap());
+    let context = Arc::new(PeerSourceContext {
+        exact_export_families: Vec::new(),
+        dampening_admission: None,
+        peer_interface: None,
+        accepted_dynamic_range: None,
+        route_server_client: false,
+    });
+    manager.handle_update(RibUpdate::SetPeerSourceContext {
+        peer,
+        session_id: 1,
+        context,
+    });
+    let seeded = |metrics: &BgpMetrics| {
+        metrics
+            .registry()
+            .gather()
+            .into_iter()
+            .find(|family| family.name() == "bgp_outbound_route_drops_total")
+            .and_then(|family| {
+                family.get_metric().iter().find_map(|metric| {
+                    metric
+                        .get_label()
+                        .iter()
+                        .any(|label| label.name() == "peer" && label.value() == "192.0.2.9")
+                        .then(|| metric.get_counter().get_value())
+                })
+            })
+    };
+    assert_eq!(seeded(&metrics_view), Some(0.0));
+
+    // An earlier identity's deletion reaps the label's RIB series; a new
+    // session's source context binds after that and must seed again.
+    metrics_view.reap_rib_peer_series("192.0.2.9");
+    assert_eq!(seeded(&metrics_view), None);
+    manager.handle_update(RibUpdate::SetPeerSourceContext {
+        peer,
+        session_id: 2,
+        context: Arc::new(PeerSourceContext {
+            exact_export_families: Vec::new(),
+            dampening_admission: None,
+            peer_interface: None,
+            accepted_dynamic_range: None,
+            route_server_client: false,
+        }),
+    });
+    assert_eq!(seeded(&metrics_view), Some(0.0));
+}
+
 #[tokio::test]
 async fn accepted_source_context_survives_collision_failback_and_stamps_pending_input() {
     use crate::update::{AcceptedDynamicRange, PeerSourceContext};

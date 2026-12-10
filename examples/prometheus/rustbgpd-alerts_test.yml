@@ -2116,6 +2116,29 @@ tests:
         alertname: BgpSendHoldExpired
         exp_alerts: []
 
+  # ── BgpSendHoldExpired, series born at 1 ─────────────────────
+  # The counter-class pin: increase() cannot see the increment that
+  # CREATES a series (there is no prior sample to difference against),
+  # so an unseeded peer's first send-hold expiry never pages. The daemon
+  # therefore seeds every per-peer event counter at 0 at provisioning
+  # (seed_peer_truth_metrics); peers 50/51 above show the seeded shape
+  # firing. This block pins the unseeded shape staying quiet: peer 55's
+  # series is born at 1 — its first-ever scrape sample is already the
+  # expired event — and the alert must not fire at any point in the
+  # window. This documents why the seeding exists; a failure here means
+  # either the seeding was removed or the rule changed semantics.
+  - interval: 1m
+    input_series:
+      - series: 'bgp_send_hold_expirations_total{peer="192.0.2.55", instance="edge1:9179"}'
+        values: "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BgpSendHoldExpired
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: BgpSendHoldExpired
+        exp_alerts: []
+
   # ── BgpSessionEventSourceDrops ────────────────────────────
   - interval: 1m
     input_series:

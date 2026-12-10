@@ -4935,7 +4935,8 @@ impl BgpMetrics {
         removed
     }
 
-    /// Remove the exact configured-peer gauge identity.
+    /// Remove the exact configured-peer gauge identity, together with the
+    /// per-peer event counters provisioning seeds at zero.
     ///
     /// Unlike [`Self::reap_peer_series`], this preserves a scoped sibling
     /// with the same link-local address on another interface.
@@ -4945,6 +4946,11 @@ impl BgpMetrics {
         let _ = self.0.max_prefix_latched.remove_label_values(labels);
         let _ = self.0.session_task_crashes.remove_label_values(labels);
         let _ = self.0.peer_session_established.remove_label_values(labels);
+        // The provisionally seeded event counters belong to the same
+        // identity: a failed start must not leave zero series behind for
+        // a peer that was never installed.
+        let _ = self.0.send_hold_expirations.remove_label_values(&[peer]);
+        let _ = self.0.max_prefix_exceeded.remove_label_values(&[peer]);
         {
             let mut identities = self
                 .0
@@ -5097,6 +5103,30 @@ impl BgpMetrics {
             .0
             .session_task_crashes
             .with_label_values(&[peer, interface]);
+    }
+
+    /// Seed the per-peer event counters that page through `increase()` at
+    /// zero, so a series born by its first event still pages: without the
+    /// zero series, `increase()` cannot see the increment that creates a
+    /// series, and the peer's first event never fires the alert.
+    ///
+    /// Both counters are written only by the session and the peer manager,
+    /// which are reaped together when the neighbor is deleted;
+    /// `bgp_outbound_route_drops_total` is RIB-written and is seeded where
+    /// the RIB binds the session's source context, after any earlier
+    /// deletion under the label was handled (the same ordering
+    /// `bgp_exact_export_rejections_total` relies on).
+    pub fn seed_per_peer_alert_counters(&self, peer: &str) {
+        let _ = self.0.send_hold_expirations.with_label_values(&[peer]);
+        let _ = self.0.max_prefix_exceeded.with_label_values(&[peer]);
+    }
+
+    /// Seed the per-peer outbound-drop counter (RIB writer; see
+    /// [`Self::seed_per_peer_alert_counters`]) at 0 so a series born by a
+    /// first writer-unavailable event still pages the
+    /// `BgpOutboundRouteDrops` alert.
+    pub fn seed_rib_outbound_route_drops(&self, peer: &str) {
+        let _ = self.0.outbound_route_drops.with_label_values(&[peer]);
     }
 
     /// Publish the configured identity of one exact `(peer, interface)` peer

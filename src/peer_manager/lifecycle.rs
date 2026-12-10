@@ -362,6 +362,11 @@ impl PeerManager {
         // At 0 before the first crash, so `increase()` sees that one too.
         self.metrics
             .seed_session_task_crashes(&peer_label, interface);
+        // Same class (an `increase(... > 0)` alert that cannot see the
+        // increment that creates a series) for the send-hold, max-prefix
+        // and outbound-drop event counters: seeded at 0 so every first
+        // event pages, not just the second one.
+        self.metrics.seed_per_peer_alert_counters(&peer_label);
         self.metrics
             .set_peer_session_established(&peer_label, interface, false);
         self.metrics
