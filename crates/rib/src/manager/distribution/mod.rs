@@ -17,6 +17,7 @@ use rustbgpd_policy::{
     evaluate_chain_with_attribution,
 };
 use rustbgpd_telemetry::BgpMetrics;
+use rustbgpd_telemetry::metrics::RibActorWorkUnit;
 use rustbgpd_telemetry::reason_labels::OutboundCommitRefusal;
 use rustbgpd_wire::{
     AddressPrefixOrf, Afi, BgpRole, OrfAction, OrfMatch, Prefix, RouteRefreshSubtype, Safi,
@@ -11146,7 +11147,8 @@ impl RibManager {
         } else {
             self.finish_route_batch(&mut pending);
         }
-        self.metrics.observe_rib_actor_work("route_chunk", ingest);
+        self.metrics
+            .observe_rib_actor_work(RibActorWorkUnit::RouteChunk, ingest);
         true
     }
 
@@ -11158,7 +11160,7 @@ impl RibManager {
         let started = std::time::Instant::now();
         let parked = self.advance_evpn_fanout();
         self.metrics
-            .observe_rib_actor_work("route_chunk", started.elapsed());
+            .observe_rib_actor_work(RibActorWorkUnit::RouteChunk, started.elapsed());
         if parked
             || !self
                 .pending_route_batches
@@ -11297,8 +11299,10 @@ impl RibManager {
         let withdrawn = std::mem::take(&mut self.pending_exact_export_withdrawals);
         let retire_started = std::time::Instant::now();
         self.retire_exact_export_rejections(withdrawn);
-        self.metrics
-            .observe_rib_actor_work("exact_export_retire", retire_started.elapsed());
+        self.metrics.observe_rib_actor_work(
+            RibActorWorkUnit::ExactExportRetire,
+            retire_started.elapsed(),
+        );
     }
 
     /// Distribute the best-path changes accumulated across a distribution
@@ -11326,7 +11330,7 @@ impl RibManager {
             .map(|pair| self.clean_pair_targets(pair, false));
         self.distribute_ingest_changes(&changed, &affected, outside.as_ref());
         self.metrics
-            .observe_rib_actor_work("distribute_flush", started.elapsed());
+            .observe_rib_actor_work(RibActorWorkUnit::DistributeFlush, started.elapsed());
     }
 
     /// Register `peer` as a unicast announcer for `prefix` in the reverse
