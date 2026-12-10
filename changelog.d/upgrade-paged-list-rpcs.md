@@ -11,3 +11,5 @@
   backward-compatible.
 - `NeighborService.ListDynamicNeighbors` now sorts its response by prefix
   (previously config order) for both whole-view and paged calls.
+- Peer-group names longer than 1,024 bytes now fail configuration validation
+  and `PeerGroupService.SetPeerGroup` validation.

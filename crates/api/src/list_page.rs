@@ -6,12 +6,9 @@
 //! (always including at least one row) with opaque process-local signed
 //! continuation tokens.
 
-use std::collections::VecDeque;
 use std::fmt::Write as _;
-use std::sync::{Mutex, OnceLock, PoisonError};
 
 use prost::Message;
-use sha2::{Digest, Sha256};
 use tonic::Status;
 
 use crate::rib_service::{sign_page_token, verified_page_token_payload};
@@ -22,63 +19,9 @@ pub(crate) const LIST_PAGE_TOKEN_MAX_LEN: usize = 4096;
 /// headroom below tonic's 4 MiB default message limit while always admitting
 /// at least one row so wide entries still make progress.
 pub(crate) const LIST_PAGE_MAX_BYTES: usize = 3 * 1024 * 1024;
-const MAX_INLINE_STRING_KEY_BYTES: usize = 1024;
-const MAX_LONG_CURSOR_ENTRIES: usize = 256;
-const MAX_LONG_CURSOR_BYTES: usize = 4 * 1024 * 1024;
-
-#[derive(Default)]
-struct LongStringCursorCache {
-    entries: VecDeque<([u8; 32], String)>,
-    total_bytes: usize,
-}
-
-impl LongStringCursorCache {
-    fn insert(&mut self, digest: [u8; 32], value: &str) {
-        if let Some(pos) = self.entries.iter().position(|(key, _)| *key == digest) {
-            if let Some(existing) = self.entries.remove(pos) {
-                self.entries.push_back(existing);
-            }
-            return;
-        }
-        while !self.entries.is_empty()
-            && (self.entries.len() >= MAX_LONG_CURSOR_ENTRIES
-                || self.total_bytes.saturating_add(value.len()) > MAX_LONG_CURSOR_BYTES)
-        {
-            if let Some((_, evicted)) = self.entries.pop_front() {
-                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
-            }
-        }
-        self.total_bytes = self.total_bytes.saturating_add(value.len());
-        self.entries.push_back((digest, value.to_owned()));
-    }
-
-    fn lookup(&mut self, digest: &[u8; 32]) -> Option<String> {
-        let pos = self.entries.iter().position(|(key, _)| key == digest)?;
-        let entry = self.entries.remove(pos)?;
-        let value = entry.1.clone();
-        self.entries.push_back(entry);
-        Some(value)
-    }
-}
-
-fn long_string_cursor_cache() -> &'static Mutex<LongStringCursorCache> {
-    static CACHE: OnceLock<Mutex<LongStringCursorCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(LongStringCursorCache::default()))
-}
-
-fn insert_long_string_cursor(digest: [u8; 32], value: &str) {
-    long_string_cursor_cache()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(digest, value);
-}
-
-fn lookup_long_string_cursor(digest: &[u8; 32]) -> Option<String> {
-    long_string_cursor_cache()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .lookup(digest)
-}
+/// Maximum byte length of a peer-group name so exact keyset cursors stay
+/// comfortably within [`LIST_PAGE_TOKEN_MAX_LEN`].
+pub const MAX_PEER_GROUP_NAME_BYTES: usize = 1024;
 
 pub(crate) fn repeated_message_encoded_len<T: Message>(item: &T) -> usize {
     let body = item.encoded_len();
@@ -111,33 +54,16 @@ pub(crate) fn decode_string_key(value: &str) -> Result<String, Status> {
     String::from_utf8(bytes).map_err(|_| Status::invalid_argument("invalid page_token"))
 }
 
-/// Encode a continuation cursor for arbitrarily long string keys (such as
-/// peer-group names). Keys up to [`MAX_INLINE_STRING_KEY_BYTES`] are carried
-/// inline for strict keyset ordering; longer keys are held in a bounded
-/// process-local cursor table keyed by SHA-256 digest so emitted tokens stay
-/// well below [`LIST_PAGE_TOKEN_MAX_LEN`] without falling back to an offset.
+/// Encode an exact keyset continuation cursor for a string key.
 pub(crate) fn encode_string_cursor(value: &str) -> String {
-    if value.len() <= MAX_INLINE_STRING_KEY_BYTES {
-        format!("e:{}", hex_encode(value.as_bytes()))
-    } else {
-        let digest: [u8; 32] = Sha256::digest(value.as_bytes()).into();
-        insert_long_string_cursor(digest, value);
-        format!("h:{}", hex_encode(&digest))
-    }
+    format!("e:{}", hex_encode(value.as_bytes()))
 }
 
 pub(crate) fn decode_string_cursor(value: &str) -> Result<String, Status> {
-    let invalid = || Status::invalid_argument("invalid page_token");
-    if let Some(hex) = value.strip_prefix("e:") {
-        return decode_string_key(hex);
-    }
-    if let Some(digest_hex) = value.strip_prefix("h:") {
-        let bytes = hex_decode(digest_hex).ok_or_else(invalid)?;
-        let digest: [u8; 32] = bytes.try_into().map_err(|_| invalid())?;
-        return lookup_long_string_cursor(&digest)
-            .ok_or_else(|| Status::invalid_argument("expired page_token"));
-    }
-    Err(invalid())
+    let hex = value
+        .strip_prefix("e:")
+        .ok_or_else(|| Status::invalid_argument("invalid page_token"))?;
+    decode_string_key(hex)
 }
 
 /// Validate `page_size` and `page_token` for an additive paged list RPC.
@@ -275,27 +201,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn long_string_cursor_cache_is_bounded_and_evicts_oldest() {
-        let mut cache = LongStringCursorCache::default();
-        let mut digests = Vec::new();
-        for i in 0..=MAX_LONG_CURSOR_ENTRIES {
-            let key = format!("{}-{i:04}", "k".repeat(MAX_INLINE_STRING_KEY_BYTES + 16));
-            let digest: [u8; 32] = Sha256::digest(key.as_bytes()).into();
-            cache.insert(digest, &key);
-            digests.push((digest, key));
-        }
-        assert_eq!(cache.entries.len(), MAX_LONG_CURSOR_ENTRIES);
-        assert!(cache.lookup(&digests[0].0).is_none());
-        assert_eq!(
-            cache.lookup(&digests[MAX_LONG_CURSOR_ENTRIES].0).as_deref(),
-            Some(digests[MAX_LONG_CURSOR_ENTRIES].1.as_str())
-        );
-    }
-
-    #[test]
-    fn decode_unknown_hashed_cursor_fails_closed() {
-        let missing = format!("h:{}", hex_encode(&[0x5a; 32]));
-        let err = decode_string_cursor(&missing).expect_err("unindexed hash must fail closed");
+    fn legacy_hashed_cursor_token_is_refused_as_invalid() {
+        let legacy = format!("h:{}", hex_encode(&[0x5a; 32]));
+        let err = decode_string_cursor(&legacy).expect_err("h: cursor must be refused");
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(err.message(), "invalid page_token");
+
+        let signed = encode_list_page_token("peer_groups", "", &legacy);
+        let err = parse_list_page_params(1, &signed, "peer_groups", "", decode_string_cursor)
+            .expect_err("signed h: token must be refused");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(err.message(), "invalid page_token");
     }
 }

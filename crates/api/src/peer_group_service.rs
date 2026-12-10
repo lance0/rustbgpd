@@ -749,6 +749,12 @@ impl proto::peer_group_service_server::PeerGroupService for PeerGroupService {
         if req.name.trim().is_empty() {
             return Err(Status::invalid_argument("name is required"));
         }
+        if req.name.len() > crate::MAX_PEER_GROUP_NAME_BYTES {
+            return Err(Status::invalid_argument(format!(
+                "peer-group name exceeds {}-byte limit",
+                crate::MAX_PEER_GROUP_NAME_BYTES
+            )));
+        }
         let definition = req
             .definition
             .ok_or_else(|| Status::invalid_argument("definition is required"))?;
@@ -2665,172 +2671,158 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_peer_groups_pages_long_names_past_token_length_cap() {
+    async fn set_peer_group_rejects_name_over_1024_bytes_and_accepts_1024_bytes() {
+        let (peer_tx, mut peer_rx) = mpsc::channel(16);
+        let (config_tx, mut config_rx) = mpsc::channel(16);
+        let svc = PeerGroupService::new(AuthTier::OperatorOnly, peer_tx, Some(config_tx), None);
+
+        let too_long = "g".repeat(crate::MAX_PEER_GROUP_NAME_BYTES + 1);
+        let err = PeerGroupServiceRpc::set_peer_group(
+            &svc,
+            Request::new(proto::SetPeerGroupRequest {
+                name: too_long,
+                definition: Some(sample_definition()),
+            }),
+        )
+        .await
+        .expect_err("1,025-byte peer-group name must be rejected");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(
+            err.message().contains("1024"),
+            "error should name the limit: {}",
+            err.message()
+        );
+
+        let max_len = "g".repeat(crate::MAX_PEER_GROUP_NAME_BYTES);
+        let max_len_expected = max_len.clone();
+        let max_len_config = max_len.clone();
+        let responder = tokio::spawn(async move {
+            while let Some(cmd) = peer_rx.recv().await {
+                match cmd {
+                    PeerManagerCommand::GetPeerGroup { reply, .. } => {
+                        let _ = reply.send(None);
+                    }
+                    PeerManagerCommand::OwnedCatalogMutation {
+                        mutation: OwnedCatalogMutation::SetPeerGroup { name, .. },
+                        reply,
+                    } => {
+                        assert_eq!(name, max_len_expected);
+                        let _ = reply.send(OwnedCatalogMutationOutcome::Success);
+                    }
+                    PeerManagerCommand::ConfiguredOwnerPublication { operation, reply } => {
+                        assert!(matches!(
+                            operation,
+                            ConfiguredOwnerPublicationOperation::Begin
+                                | ConfiguredOwnerPublicationOperation::Publish(PUBLICATION)
+                        ));
+                        reply.send(Ok(PUBLICATION)).unwrap();
+                    }
+                    _ => panic!("unexpected peer-manager command"),
+                }
+            }
+        });
+        let config_responder = tokio::spawn(async move {
+            match config_rx.recv().await {
+                Some(ConfigEvent::SetPeerGroup { name, ack, .. }) => {
+                    assert_eq!(name, max_len_config);
+                    ack.expect("persisted mutation must carry an ack")
+                        .accept()
+                        .await;
+                }
+                Some(_) => panic!("unexpected config event"),
+                None => panic!("missing config event"),
+            }
+        });
+        PeerGroupServiceRpc::set_peer_group(
+            &svc,
+            Request::new(proto::SetPeerGroupRequest {
+                name: max_len,
+                definition: Some(sample_definition()),
+            }),
+        )
+        .await
+        .expect("1,024-byte peer-group name must be accepted");
+        drop(svc);
+        responder.await.unwrap();
+        config_responder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_peer_groups_pages_max_length_names_across_cursor_deletion() {
+        fn names(resp: &proto::ListPeerGroupsResponse) -> Vec<&str> {
+            resp.peer_groups.iter().map(|g| g.name.as_str()).collect()
+        }
+
         let def = proto_definition_to_input(sample_definition()).unwrap();
-        let shared = "g".repeat(2100);
-        let long_a = format!("{shared}-a");
-        let long_b = format!("{shared}-b");
-        let long_c = format!("{shared}-c");
-        let groups = vec![
-            NamedPeerGroupSnapshot {
-                name: long_c.clone(),
-                definition: def.clone(),
-            },
-            NamedPeerGroupSnapshot {
-                name: long_a.clone(),
-                definition: def.clone(),
-            },
-            NamedPeerGroupSnapshot {
-                name: long_b.clone(),
-                definition: def,
-            },
-        ];
+        let make = |name: &String| NamedPeerGroupSnapshot {
+            name: name.clone(),
+            definition: def.clone(),
+        };
+        let shared = "g".repeat(crate::MAX_PEER_GROUP_NAME_BYTES - 2);
+        let (long_a, long_b, long_c) = (
+            format!("{shared}-a"),
+            format!("{shared}-b"),
+            format!("{shared}-c"),
+        );
+        assert_eq!(long_a.len(), crate::MAX_PEER_GROUP_NAME_BYTES);
+        let initial = vec![make(&long_c), make(&long_a), make(&long_b)];
+        let after_delete = vec![make(&long_b), make(&long_c)];
 
         let (peer_tx, mut peer_rx) = mpsc::channel(16);
         let svc = PeerGroupService::new(AuthTier::SensitiveRead, peer_tx, None, None);
         tokio::spawn(async move {
-            while let Some(cmd) = peer_rx.recv().await {
-                if let PeerManagerCommand::ListPeerGroups { reply } = cmd {
-                    let _ = reply.send(groups.clone());
-                }
+            let mut call = 0usize;
+            while let Some(PeerManagerCommand::ListPeerGroups { reply }) = peer_rx.recv().await {
+                call += 1;
+                let _ = reply.send(if call == 1 {
+                    initial.clone()
+                } else {
+                    after_delete.clone()
+                });
             }
         });
 
-        let (mut names, mut token, mut pages) = (Vec::new(), String::new(), 0);
-        loop {
-            let resp = PeerGroupServiceRpc::list_peer_groups(
+        let fetch = |token: String| {
+            PeerGroupServiceRpc::list_peer_groups(
                 &svc,
                 Request::new(proto::ListPeerGroupsRequest {
                     page_size: 1,
                     page_token: token,
                 }),
             )
-            .await
-            .unwrap()
-            .into_inner();
-            assert_eq!(resp.total_count, 3);
-            assert!(
-                resp.next_page_token.len() <= crate::list_page::LIST_PAGE_TOKEN_MAX_LEN,
-                "token exceeded cap: {} bytes",
-                resp.next_page_token.len()
-            );
-            names.extend(resp.peer_groups.into_iter().map(|pg| pg.name));
-            pages += 1;
-            if resp.next_page_token.is_empty() {
-                break;
-            }
-            token = resp.next_page_token;
-        }
-        assert_eq!(pages, 3);
-        assert_eq!(names, [long_a, long_b, long_c]);
+        };
+        let p1 = fetch(String::new()).await.unwrap().into_inner();
+        assert_eq!(p1.total_count, 3);
+        assert!(p1.next_page_token.len() <= crate::list_page::LIST_PAGE_TOKEN_MAX_LEN);
+        assert_eq!(names(&p1), vec![long_a.as_str()]);
+        assert_ne!(p1.next_page_token, "");
+
+        // `long_a` is deleted before page 2; exact keyset resume returns `long_b`.
+        let p2 = fetch(p1.next_page_token).await.unwrap().into_inner();
+        assert_eq!(names(&p2), vec![long_b.as_str()]);
+        assert_ne!(p2.next_page_token, "");
+
+        let p3 = fetch(p2.next_page_token).await.unwrap().into_inner();
+        assert_eq!(names(&p3), vec![long_c.as_str()]);
+        assert_eq!(p3.next_page_token, "");
     }
 
     #[tokio::test]
-    async fn list_peer_groups_long_name_cursor_deletion_does_not_skip_next_group() {
-        let def = proto_definition_to_input(sample_definition()).unwrap();
-        let shared = "g".repeat(2100);
-        let long_a = format!("{shared}-a");
-        let long_b = format!("{shared}-b");
-        let long_c = format!("{shared}-c");
-        let initial = vec![
-            NamedPeerGroupSnapshot {
-                name: long_a.clone(),
-                definition: def.clone(),
-            },
-            NamedPeerGroupSnapshot {
-                name: long_b.clone(),
-                definition: def.clone(),
-            },
-            NamedPeerGroupSnapshot {
-                name: long_c.clone(),
-                definition: def.clone(),
-            },
-        ];
-        let after_delete = vec![
-            NamedPeerGroupSnapshot {
-                name: long_b.clone(),
-                definition: def.clone(),
-            },
-            NamedPeerGroupSnapshot {
-                name: long_c.clone(),
-                definition: def,
-            },
-        ];
-
-        let (peer_tx, mut peer_rx) = mpsc::channel(16);
+    async fn list_peer_groups_refuses_legacy_hashed_cursor_token() {
+        let (peer_tx, _peer_rx) = mpsc::channel(4);
         let svc = PeerGroupService::new(AuthTier::SensitiveRead, peer_tx, None, None);
-        tokio::spawn(async move {
-            let mut call = 0usize;
-            while let Some(cmd) = peer_rx.recv().await {
-                if let PeerManagerCommand::ListPeerGroups { reply } = cmd {
-                    call += 1;
-                    let snapshot = if call == 1 {
-                        initial.clone()
-                    } else {
-                        after_delete.clone()
-                    };
-                    let _ = reply.send(snapshot);
-                }
-            }
-        });
-
-        let p1 = PeerGroupServiceRpc::list_peer_groups(
+        let legacy_token =
+            crate::list_page::encode_list_page_token("peer_groups", "", "h:deadbeef");
+        let err = PeerGroupServiceRpc::list_peer_groups(
             &svc,
             Request::new(proto::ListPeerGroupsRequest {
                 page_size: 1,
-                page_token: String::new(),
+                page_token: legacy_token,
             }),
         )
         .await
-        .unwrap()
-        .into_inner();
-        assert_eq!(
-            p1.peer_groups
-                .iter()
-                .map(|g| g.name.as_str())
-                .collect::<Vec<_>>(),
-            vec![long_a.as_str()]
-        );
-        assert_ne!(p1.next_page_token, "");
-
-        // `long_a` is deleted before page 2; keyset resume must return `long_b`,
-        // not fall back to index 1 and skip to `long_c`.
-        let p2 = PeerGroupServiceRpc::list_peer_groups(
-            &svc,
-            Request::new(proto::ListPeerGroupsRequest {
-                page_size: 1,
-                page_token: p1.next_page_token,
-            }),
-        )
-        .await
-        .unwrap()
-        .into_inner();
-        assert_eq!(
-            p2.peer_groups
-                .iter()
-                .map(|g| g.name.as_str())
-                .collect::<Vec<_>>(),
-            vec![long_b.as_str()]
-        );
-        assert_ne!(p2.next_page_token, "");
-
-        let p3 = PeerGroupServiceRpc::list_peer_groups(
-            &svc,
-            Request::new(proto::ListPeerGroupsRequest {
-                page_size: 1,
-                page_token: p2.next_page_token,
-            }),
-        )
-        .await
-        .unwrap()
-        .into_inner();
-        assert_eq!(
-            p3.peer_groups
-                .iter()
-                .map(|g| g.name.as_str())
-                .collect::<Vec<_>>(),
-            vec![long_c.as_str()]
-        );
-        assert_eq!(p3.next_page_token, "");
+        .expect_err("legacy h: page_token must be refused");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(err.message(), "invalid page_token");
     }
 }

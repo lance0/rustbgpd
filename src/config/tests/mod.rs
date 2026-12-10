@@ -2537,6 +2537,28 @@ fn assert_not_reserved_deny(chain: Option<&PolicyChain>) {
     }
 }
 
+#[test]
+fn peer_group_name_length_limit_accepts_1024_and_rejects_1025_bytes() {
+    let max_name = "g".repeat(rustbgpd_api::MAX_PEER_GROUP_NAME_BYTES);
+    let ok_toml = format!(
+        "{}\n[peer_groups.\"{max_name}\"]\nhold_time = 90\n",
+        valid_toml()
+    );
+    parse(&ok_toml).expect("1,024-byte peer-group name must pass validation");
+
+    let over_name = "g".repeat(rustbgpd_api::MAX_PEER_GROUP_NAME_BYTES + 1);
+    let bad_toml = format!(
+        "{}\n[peer_groups.\"{over_name}\"]\nhold_time = 90\n",
+        valid_toml()
+    );
+    let err = parse(&bad_toml).expect_err("1,025-byte peer-group name must fail validation");
+    let message = err.to_string();
+    assert!(
+        message.contains("1024"),
+        "validation error must name the 1,024-byte limit: {message}"
+    );
+}
+
 mod conditional_advertisement;
 mod dataplane;
 mod datasets;
