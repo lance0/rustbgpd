@@ -137,6 +137,13 @@ thread_local! {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Yields the destination prestage and retirement branch took after a
+    /// primary unit.
+    static PRESTAGE_DRAIN_YIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 fn distinct_reload_visits() -> (usize, usize, usize) {
     (
         DENIAL_LOC_VISITS.get(),
@@ -5773,14 +5780,20 @@ impl RibManager {
 
     /// Apply one queued actor unit before timer or idle-only work. Returning
     /// `true` keeps that work deferred until the primary backlog is empty.
-    fn drain_ready_updates(&mut self) -> impl Future<Output = bool> {
-        self.drain_primary_unit(false)
+    async fn drain_ready_updates(&mut self) -> bool {
+        if !self.drain_primary_unit(false) {
+            return false;
+        }
+        tokio::task::yield_now().await;
+        true
     }
 
-    async fn drain_primary_unit(&mut self, retiring: bool) -> bool {
+    /// Apply one queued primary unit (one route chunk or one message) and
+    /// serve the read seams after it, without yielding; the caller decides.
+    fn drain_primary_unit(&mut self, retiring: bool) -> bool {
         // Finish an older route batch before receiving its following EoR or
-        // other primary message. Yielding between chunks preserves that FIFO
-        // while giving operator reads and the executor their ordinary seam.
+        // other primary message. One unit per call preserves that FIFO and
+        // gives operator reads their ordinary seam between units.
         // A drained empty batch can return false after closing an older
         // distribution window. Keep that work and any previously indexed
         // read-ahead out of a combined admission and chunk.
@@ -5802,7 +5815,7 @@ impl RibManager {
                 // answers. With only one successor inspected, a normal FIFO
                 // admission from a populated source may spend this turn on its
                 // first route chunk. Its successor stays parked, so finishing
-                // the chunk cannot admit a second message in this poll.
+                // the chunk cannot admit a second message in this unit.
                 let can_start_chunk = fresh_fifo
                     && fifo
                     && self.parked.len() <= 1
@@ -5830,7 +5843,6 @@ impl RibManager {
         // A newly accepted cohort owns the next actor turn. Its own
         // between-poll seam decides when general queries can be served.
         self.drain_general_queries_if_unfenced();
-        tokio::task::yield_now().await;
         true
     }
 
@@ -9467,8 +9479,25 @@ impl RibManager {
                 let slice_owed = primary_since.elapsed() >= self.flush_poll_budget
                     && self.pending_route_batches.is_empty();
                 let retiring = self.transition_source_retiring().is_some();
-                if !slice_owed && self.drain_primary_unit(retiring).await {
-                    continue;
+                if !slice_owed {
+                    let started =
+                        primary_run.start(std::time::Instant::now(), &self.actor_suspended);
+                    if self.drain_primary_unit(retiring) {
+                        // Yield on the receive path's flush budget, not per
+                        // unit: while other tasks saturate the workers, each
+                        // yield costs far more than a unit, and the queue
+                        // behind it drains at a fraction of its rate.
+                        if primary_run.should_yield(
+                            started,
+                            std::time::Instant::now(),
+                            self.flush_poll_budget,
+                        ) {
+                            #[cfg(test)]
+                            PRESTAGE_DRAIN_YIELDS.set(PRESTAGE_DRAIN_YIELDS.get() + 1);
+                            tokio::task::yield_now().await;
+                        }
+                        continue;
+                    }
                 }
                 prestage_primary_since = None;
                 self.drain_readiness_queries(None);

@@ -155,6 +155,7 @@ async fn routes_pass_an_optional_prepare_and_follow_an_effective_policy_on_eithe
 
 // Poll the real actor once at a time. Record both the RIB's selected marker
 // and the first copy of each announced prefix on an established receiver.
+// Stop once the marker is emitted and a read has seen it.
 fn observe_retirement_input(
     mut manager: RibManager,
     receivers: &mut [mpsc::Receiver<OutboundRouteUpdate>],
@@ -230,14 +231,17 @@ fn observe_retirement_input(
                 finished.entry(*key).or_insert(turn);
             }
         }
-        if sent.contains_key(&marker.prefix) {
+        if sent.contains_key(&marker.prefix) && applied.is_some() {
             break;
         }
     }
-    assert_eq!(
-        applied,
-        Some(sent[&marker.prefix]),
-        "RIB application and emission"
+    // A read is answered at the first unit seam of its poll, so the read in
+    // the emission poll can predate the marker. No earlier read sees it, and
+    // the next one does.
+    let emitted = sent[&marker.prefix];
+    assert!(
+        applied.is_some_and(|turn| turn == emitted || turn == emitted + 1),
+        "RIB application {applied:?} and emission {emitted}"
     );
     dispatches
         .lock()
@@ -308,12 +312,16 @@ fn send_metered_answer(
 #[tokio::test(start_paused = true)]
 async fn a_ready_refresh_answer_applies_its_first_chunk_before_yielding_for_optional_retirement() {
     let mut measured = Vec::new();
+    // The fixture's writers hold eight messages and this harness drains them
+    // only between polls. Changed replies each send one message, so seven of
+    // them leave room for the marker in the same poll; an eighth would push
+    // it to the writer's backlog retry.
     for (answers, strict_fifo, history, unchanged) in [
         (1, false, false, true),
         (8, false, false, true),
         (8, true, false, true),
-        (8, false, true, false),
-        (8, false, false, false),
+        (7, false, true, false),
+        (7, false, false, false),
     ] {
         let (mut manager, peers, mut receivers) = rs_fixture(2, 32);
         manager.parked.strict_fifo = strict_fifo;
@@ -379,9 +387,8 @@ async fn a_ready_refresh_answer_applies_its_first_chunk_before_yielding_for_opti
             "the admitted FIFO replies each finish their chunk before yielding"
         );
         assert_eq!(
-            marker_poll,
-            2 * usize::from(answers) + 2,
-            "one poll per reply, one per EoR, then marker admission and delivery"
+            marker_poll, 1,
+            "replies={answers}: the backlog drains within one unspent flush budget"
         );
     }
 }
@@ -431,12 +438,11 @@ fn queue_retirement_batch_and_successor(
 }
 
 #[tokio::test(start_paused = true)]
-async fn optional_retirement_keeps_query_seams_and_one_chunk_per_physical_poll() {
-    use std::future::Future;
-    use std::task::{Context, Waker};
+async fn optional_retirement_keeps_query_seams_and_one_chunk_per_unit() {
     let limit = crate::manager::ROUTES_RECEIVED_CHUNK_SIZE;
     // A following ordinary UPDATE keeps its existing coalescing opportunity;
-    // a large preceding batch keeps each full chunk in a separate poll.
+    // a large preceding batch keeps each full chunk in a separate unit. The
+    // caller yields on the flush budget, not per unit.
     for (rows, follows_with_eor, closes_prior_window, increments) in [
         (limit, true, false, vec![limit]),
         (573, true, false, vec![573]),
@@ -449,7 +455,6 @@ async fn optional_retirement_keeps_query_seams_and_one_chunk_per_physical_poll()
         complete_prestage(&mut manager, peers[0], &active);
         commit_fenced(&mut manager, &peers, &active);
         assert!(manager.transition_source_retiring().is_some());
-        manager.flush_poll_budget = std::time::Duration::MAX;
         crate::manager::tests::distribution_window::untimed_window(&mut manager);
         let (tx, rx) = mpsc::channel(4);
         manager.rx = rx;
@@ -463,7 +468,6 @@ async fn optional_retirement_keeps_query_seams_and_one_chunk_per_physical_poll()
             closes_prior_window,
         );
         let mut last_count = manager.loc_rib.len();
-        let mut actor = Box::pin(manager.run_actor());
         for expected in increments {
             let (reply, mut count) = oneshot::channel();
             general
@@ -479,13 +483,8 @@ async fn optional_retirement_keeps_query_seams_and_one_chunk_per_physical_poll()
                     .unwrap();
             }
             let before = group_work();
-            assert!(
-                actor
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending()
-            );
-            // An independent general query served after this poll's route work.
+            assert!(manager.drain_primary_unit(true));
+            // An independent general query served after this unit's route work.
             let received = count
                 .try_recv()
                 .expect("query answered in each service unit");
@@ -517,19 +516,112 @@ async fn optional_retirement_keeps_query_seams_and_one_chunk_per_physical_poll()
                     reply,
                 })
                 .unwrap();
+            assert!(manager.drain_primary_unit(true));
+            assert!(stale.try_recv().unwrap().is_none());
+            assert_eq!(
+                count.try_recv().unwrap(),
+                last_count - 1,
+                "EoR retires exactly the stale sentinel in unit three"
+            );
+        }
+    }
+}
+
+/// While OLD retires, queued primary units yield on the flush budget, not
+/// once per unit: the branch's yields stay flat as the backlog grows, and a
+/// unit that spends the budget still yields.
+#[tokio::test(start_paused = true)]
+async fn optional_retirement_drain_yields_on_the_flush_budget() {
+    use crate::manager::PRESTAGE_DRAIN_YIELDS;
+    use std::future::Future;
+    use std::task::{Context, Waker};
+    let count = |general: &mpsc::Sender<RibUpdate>| {
+        let (reply, count) = oneshot::channel();
+        general
+            .try_send(RibUpdate::QueryLocRibCount { reply })
+            .unwrap();
+        count
+    };
+    for backlog in [8_u8, 32] {
+        let (mut manager, _, _receivers) = retirement_input_fixture();
+        let (tx, rx) = mpsc::channel(usize::from(backlog));
+        manager.rx = rx;
+        let (general, queries) = mpsc::channel(4);
+        manager.query_rx = queries;
+        manager.flush_poll_budget = std::time::Duration::MAX;
+        for index in 0..backlog {
+            tx.try_send(test_routes_received(
+                peer_v4(SOURCE),
+                vec![source_route(40 + index, 200, false)],
+            ))
+            .unwrap();
+        }
+        let before = manager.loc_rib.len();
+        PRESTAGE_DRAIN_YIELDS.set(0);
+        let mut actor = Box::pin(manager.run_actor());
+        let mut polls = 0;
+        while tx.capacity() < tx.max_capacity() {
+            polls += 1;
+            assert!(polls <= usize::from(backlog), "backlog={backlog}");
             assert!(
                 actor
                     .as_mut()
                     .poll(&mut Context::from_waker(Waker::noop()))
                     .is_pending()
             );
-            assert!(stale.try_recv().unwrap().is_none());
-            assert_eq!(
-                count.try_recv().unwrap(),
-                last_count - 1,
-                "EoR retires exactly the stale sentinel on poll three"
-            );
         }
+        assert_eq!(
+            (polls, PRESTAGE_DRAIN_YIELDS.get()),
+            (1, 0),
+            "backlog={backlog}: one poll, no per-unit yield"
+        );
+        // The next poll serves a read from its retirement page seam.
+        let mut after = count(&general);
+        assert!(
+            actor
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert_eq!(
+            after.try_recv().unwrap() - before,
+            usize::from(backlog),
+            "every queued unit applied"
+        );
+    }
+
+    // A spent budget still yields after the unit that spent it: each poll
+    // applies one chunk of a batch that was already pending.
+    let (mut manager, _tx, _receivers) = retirement_input_fixture();
+    let (general, queries) = mpsc::channel(4);
+    manager.query_rx = queries;
+    let chunk = crate::manager::ROUTES_RECEIVED_CHUNK_SIZE;
+    let routes = (0..u32::try_from(3 * chunk).unwrap())
+        .map(|i| {
+            let prefix = Ipv4Prefix::new(Ipv4Addr::from(0xc612_8000 + i), 32);
+            crate::test_support::make_route_with_lp(prefix, SOURCE, 100)
+        })
+        .collect();
+    manager.handle_update(test_routes_received(peer_v4(SOURCE), routes));
+    assert_eq!(manager.pending_route_batches.len(), 1);
+    manager.flush_poll_budget = std::time::Duration::ZERO;
+    let before = manager.loc_rib.len();
+    PRESTAGE_DRAIN_YIELDS.set(0);
+    let mut actor = Box::pin(manager.run_actor());
+    for poll in 1..=3 {
+        let mut applied = count(&general);
+        assert!(
+            actor
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert_eq!(applied.try_recv().unwrap() - before, poll * chunk);
+        assert_eq!(
+            PRESTAGE_DRAIN_YIELDS.get(),
+            poll,
+            "one yield per spent budget"
+        );
     }
 }
 
@@ -569,7 +661,7 @@ async fn retirement_chunk_start_leaves_a_passed_session_end_at_the_head() {
     })
     .unwrap();
     let (key, permit) = send_metered_answer(&tx, vec![source_route(210, 200, false)], false);
-    assert!(manager.drain_primary_unit(true).await);
+    assert!(manager.drain_primary_unit(true));
     assert_eq!(
         crate::manager::tests::inbound_overtake::overtakes(&manager),
         [("drain".to_owned(), 1.0)]
@@ -579,7 +671,7 @@ async fn retirement_chunk_start_leaves_a_passed_session_end_at_the_head() {
     );
     assert!(manager.loc_rib.get(&key).is_none());
     assert_eq!(permit.unfinished(), 1);
-    assert!(manager.drain_primary_unit(true).await);
+    assert!(manager.drain_primary_unit(true));
     assert_eq!(permit.unfinished(), 0);
     assert!(manager.loc_rib.get(&key).is_some());
 }
@@ -595,12 +687,12 @@ async fn retirement_chunk_start_leaves_a_successor_beyond_the_expiry_cutoff_unre
         .observe(timer, Some(now), now, manager.primary_backlog());
     tx.try_send(retirement_eor(peer_v4(SOURCE))).unwrap();
     // The ordinary expiry drain also disables combined work at its caller.
-    assert!(manager.drain_primary_unit(true).await);
+    assert!(manager.drain_primary_unit(true));
     assert_eq!(manager.expiry_cutoffs.remaining(timer), 0);
     assert_eq!((manager.parked.len(), manager.rx.len()), (0, 1));
     assert!(manager.loc_rib.get(&key).is_none());
     assert_eq!(permit.unfinished(), 1);
-    assert!(manager.drain_primary_unit(true).await);
+    assert!(manager.drain_primary_unit(true));
     assert_eq!(permit.unfinished(), 0);
     assert!(manager.loc_rib.get(&key).is_some());
 }
@@ -621,12 +713,12 @@ async fn retirement_chunk_start_defers_a_previously_indexed_fifo_head() {
     set_peer(&mut row, other);
     let (small_key, small) = send_metered_answer(&tx, vec![row], false);
     tx.try_send(retirement_eor(peer_v4(SOURCE))).unwrap();
-    assert!(manager.drain_primary_unit(true).await);
+    assert!(manager.drain_primary_unit(true));
     assert_eq!(
         crate::manager::tests::inbound_overtake::overtakes(&manager),
         [("drain".to_owned(), 1.0)]
     );
-    assert!(manager.drain_primary_unit(true).await);
+    assert!(manager.drain_primary_unit(true));
     // The small chunk opened the window and admitted the first wide input.
     assert!(manager.loc_rib.get(&small_key).is_some());
     assert!(manager.loc_rib.get(&first_key).is_none());
@@ -636,7 +728,7 @@ async fn retirement_chunk_start_defers_a_previously_indexed_fifo_head() {
         (manager.parked.len(), manager.parked.indexed_rows()),
         (1, 17)
     );
-    assert!(manager.drain_primary_unit(true).await);
+    assert!(manager.drain_primary_unit(true));
     assert!(manager.loc_rib.get(&first_key).is_some());
     assert_eq!((small.unfinished(), first.unfinished()), (0, 0));
     assert_eq!(
@@ -644,10 +736,10 @@ async fn retirement_chunk_start_defers_a_previously_indexed_fifo_head() {
         (1, 17)
     );
     assert!(manager.pending_route_batches.is_empty());
-    assert!(manager.drain_primary_unit(true).await);
+    assert!(manager.drain_primary_unit(true));
     assert_eq!(second.unfinished(), 17);
     assert!(manager.loc_rib.get(&key).is_none());
-    assert!(manager.drain_primary_unit(true).await);
+    assert!(manager.drain_primary_unit(true));
     assert_eq!(second.unfinished(), 0);
     assert!(manager.loc_rib.get(&key).is_some());
 }
@@ -672,17 +764,17 @@ async fn retirement_chunk_start_requires_at_most_one_parked_head_before_and_afte
         }
         tx.try_send(retirement_eor(peer_v4(SOURCE))).unwrap();
         if context_first {
-            assert!(manager.drain_primary_unit(true).await);
+            assert!(manager.drain_primary_unit(true));
             assert_eq!(
                 (manager.parked.len(), manager.parked.indexed_rows()),
                 (2, 0)
             );
         }
-        assert!(manager.drain_primary_unit(true).await);
+        assert!(manager.drain_primary_unit(true));
         assert_eq!(manager.parked.len(), if context_first { 1 } else { 2 });
         assert_eq!(permit.unfinished(), 17);
         assert!(manager.loc_rib.get(&key).is_none());
-        assert!(manager.drain_primary_unit(true).await);
+        assert!(manager.drain_primary_unit(true));
         assert!(manager.loc_rib.get(&key).is_some());
         assert_eq!(permit.unfinished(), 0);
     }
