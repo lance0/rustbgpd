@@ -109,9 +109,7 @@ const RUNTIME_CONFIG_OUTCOME_METADATA: &str = "rustbgpd-runtime-config-outcome";
 fn key_exchange_group_name(
     group: &dyn tokio_rustls::rustls::crypto::SupportedKxGroup,
 ) -> &'static str {
-    // RED-PROOF: a wrong group value must fail the mtls test.
-    let _ = group;
-    "secp384r1"
+    group.name().as_str().unwrap_or("unknown")
 }
 
 fn log_tls_client_expiry(

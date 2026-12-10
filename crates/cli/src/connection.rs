@@ -649,14 +649,14 @@ async fn connect_tcp(uri: &str, display_addr: &str, tls: &TlsOptions) -> Result<
     fn invalid_address(error: impl std::fmt::Display) -> CliError {
         CliError::Argument(format!("invalid address: {error}"))
     }
-    let Some(authority) = uri.strip_prefix("https://") else {
+    if !uri.starts_with("https://") {
         return Endpoint::from_shared(uri.to_string())
             .map_err(invalid_address)?
             .connect_timeout(CONNECT_TIMEOUT)
             .connect()
             .await
             .map_err(|e| connect_error(display_addr, &e));
-    };
+    }
     let origin: Uri = uri.parse().map_err(invalid_address)?;
     let host = origin
         .host()
@@ -670,7 +670,15 @@ async fn connect_tcp(uri: &str, display_addr: &str, tls: &TlsOptions) -> Result<
     // provider, on every https:// endpoint. Dial through this connector on an
     // http:// endpoint instead and keep https:// as the request origin, so
     // the TLS version and key-exchange groups are the ones chosen above.
-    let endpoint = Endpoint::from_shared(format!("http://{authority}"))
+    // The endpoint carries the same explicit port the TCP dial below uses,
+    // so a URI without one dials 443 in both places instead of the scheme's
+    // implied 80.
+    let host_for_uri = if origin.host().is_some_and(|host| host.starts_with('[')) {
+        format!("[{host}]")
+    } else {
+        host.clone()
+    };
+    let endpoint = Endpoint::from_shared(format!("http://{host_for_uri}:{port}"))
         .map_err(invalid_address)?
         .origin(origin)
         .connect_timeout(CONNECT_TIMEOUT);

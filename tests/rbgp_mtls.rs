@@ -143,7 +143,10 @@ remote_asn = 65002
     }
     // rbgp and the listener prefer the same post-quantum hybrid group:
     // every certificate event this test's connections produced carries the
-    // hybrid group, and none carries the classical fallback.
+    // hybrid group, and none carries the classical fallback. The daemon
+    // logs JSON in this test, but the event filter and the field check
+    // accept the logfmt spelling too, so the assertion does not depend on
+    // the configured log format.
     let logs = fs::read_to_string(&log).unwrap();
     let certificate_events: Vec<&str> = logs
         .lines()
@@ -156,16 +159,37 @@ remote_asn = 65002
         !certificate_events.is_empty(),
         "no grpc_tls_client_certificate events: {logs}"
     );
+    let group_of = |line: &str| {
+        if let Some(value) = line
+            .split(r#""key_exchange_group":""#)
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+        {
+            return Some(value.to_string());
+        }
+        if let Some(value) = line
+            .split("key_exchange_group=")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+        {
+            return Some(value.trim().to_string());
+        }
+        None
+    };
+    let groups: Vec<Option<String>> = certificate_events
+        .iter()
+        .map(|line| group_of(line))
+        .collect();
     assert!(
-        certificate_events
+        groups
             .iter()
-            .any(|line| line.contains(r#""key_exchange_group":"X25519MLKEM768""#)),
+            .any(|group| group.as_deref() == Some("X25519MLKEM768")),
         "{certificate_events:?}"
     );
     assert!(
-        certificate_events
+        groups
             .iter()
-            .all(|line| !line.contains(r#""key_exchange_group":"secp384r1""#)),
+            .all(|group| group.as_deref() != Some("secp384r1")),
         "{certificate_events:?}"
     );
     let token = dir.join("bearer.token");
