@@ -2162,12 +2162,14 @@ message ListRejectedRoutesResponse {
   // is a configuration fact, not "nothing was rejected".
   bool retention_enabled = 2;
 
-  // The session's retention cap. When routes.len() == capacity the
-  // listing shows the most recent `capacity` rejections, not
-  // necessarily all of them.
+  // The session's retention cap. When the store is full (total_count ==
+  // capacity on paged calls, or routes.len() == capacity when page_size == 0),
+  // the listing shows the most recent `capacity` rejections, not necessarily
+  // all of them.
   uint32 capacity = 3;
 
-  // Every retained rejection, sorted by (afi, safi, prefix, path_id).
+  // Retained rejections in this response (one page when page_size > 0, or the
+  // whole store when page_size == 0), sorted by (afi, safi, prefix, path_id).
   repeated RejectedRoute routes = 4;
 
   // Exact number of older retained rejections displaced by this

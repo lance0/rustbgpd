@@ -993,6 +993,53 @@ fn rejected_route_to_proto(
     }
 }
 
+fn build_rejected_routes_page(
+    entries: Vec<(
+        rustbgpd_transport::ImportDecisionKey,
+        rustbgpd_transport::RejectedRouteEntry,
+    )>,
+    session_has_more: bool,
+    session_total_count: u64,
+    paged: bool,
+    scope: &str,
+) -> (Vec<proto::RejectedRoute>, String, u64) {
+    if !paged {
+        let routes = entries
+            .into_iter()
+            .map(|(key, entry)| rejected_route_to_proto(&key, entry))
+            .collect();
+        return (routes, String::new(), 0);
+    }
+    let mut routes = Vec::with_capacity(entries.len());
+    let mut page_bytes = 0usize;
+    let mut last_key = None;
+    let mut truncated_by_bytes = false;
+    for (key, entry) in entries {
+        let proto_route = rejected_route_to_proto(&key, entry);
+        let item_bytes = crate::list_page::repeated_message_encoded_len(&proto_route);
+        if !routes.is_empty()
+            && page_bytes.saturating_add(item_bytes) > crate::list_page::LIST_PAGE_MAX_BYTES
+        {
+            truncated_by_bytes = true;
+            break;
+        }
+        page_bytes = page_bytes.saturating_add(item_bytes);
+        last_key = Some(key);
+        routes.push(proto_route);
+    }
+    let next_page_token = match last_key {
+        Some(key) if session_has_more || truncated_by_bytes => {
+            crate::list_page::encode_list_page_token(
+                "rejected_routes",
+                scope,
+                &encode_rejected_route_page_key(&key),
+            )
+        }
+        _ => String::new(),
+    };
+    (routes, next_page_token, session_total_count)
+}
+
 #[tonic::async_trait]
 impl proto::policy_service_server::PolicyService for PolicyService {
     async fn get_validation_policy_posture(
@@ -1733,24 +1780,13 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             )));
         };
 
-        let (next_page_token, total_count) = if page_size.is_some() {
-            let next = match reply.entries.last() {
-                Some((last_key, _)) if reply.has_more => crate::list_page::encode_list_page_token(
-                    "rejected_routes",
-                    &scope,
-                    &encode_rejected_route_page_key(last_key),
-                ),
-                _ => String::new(),
-            };
-            (next, reply.total_count)
-        } else {
-            (String::new(), 0)
-        };
-        let routes = reply
-            .entries
-            .into_iter()
-            .map(|(key, entry)| rejected_route_to_proto(&key, entry))
-            .collect();
+        let (routes, next_page_token, total_count) = build_rejected_routes_page(
+            reply.entries,
+            reply.has_more,
+            reply.total_count,
+            page_size.is_some(),
+            &scope,
+        );
 
         Ok(Response::new(proto::ListRejectedRoutesResponse {
             peer_address: crate::peer_selector::address_echo(&req.peer_address, &peer),

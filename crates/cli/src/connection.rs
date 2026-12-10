@@ -1504,6 +1504,7 @@ mod tests {
                 1,
                 1,
             ),
+            ("tui/data.rs", include_str!("tui/data.rs"), 1, 0),
         ];
 
         let mut total_ctors = 0;
@@ -1529,7 +1530,7 @@ mod tests {
             total_ctors += ctors;
             total_rpcs += rpcs;
         }
-        assert_eq!(total_ctors, 20, "inventoried constructor sites");
+        assert_eq!(total_ctors, 21, "inventoried constructor sites");
         assert_eq!(total_rpcs, 22, "inventoried listing RPC invocations");
     }
 

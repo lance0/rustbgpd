@@ -442,35 +442,58 @@ impl RejectedRouteStore {
     }
 
     /// Clone out one canonically sorted page of retained rejections, ordered by
-    /// `(AFI, SAFI, prefix, path_id)`. Only the lightweight keys are sorted;
-    /// full [`RejectedRouteEntry`] values are cloned only for the returned
-    /// page. When `page_size` is `None`, returns the whole store.
+    /// `(AFI, SAFI, prefix, path_id)`. Only keys strictly greater than `after`
+    /// are selected via `select_nth_unstable` in O(N) time and only the
+    /// returned page is sorted and cloned. When `page_size` is `None`, returns
+    /// the whole store.
     #[must_use]
     pub fn snapshot_page(
         &self,
         after: Option<&ImportDecisionKey>,
         page_size: Option<usize>,
     ) -> (Vec<(ImportDecisionKey, RejectedRouteEntry)>, bool, u64) {
+        let sort_key = |k: &ImportDecisionKey| (k.afi as u16, k.safi as u8, k.prefix, k.path_id);
+        self.snapshot_page_with_cmp(after, page_size, |a, b| sort_key(a).cmp(&sort_key(b)))
+    }
+
+    fn snapshot_page_with_cmp(
+        &self,
+        after: Option<&ImportDecisionKey>,
+        page_size: Option<usize>,
+        mut cmp: impl FnMut(&ImportDecisionKey, &ImportDecisionKey) -> std::cmp::Ordering,
+    ) -> (Vec<(ImportDecisionKey, RejectedRouteEntry)>, bool, u64) {
         let Some(entries) = self.entries.as_ref() else {
             return (Vec::new(), false, 0);
         };
-        let sort_key = |k: &ImportDecisionKey| (k.afi as u16, k.safi as u8, k.prefix, k.path_id);
-        let mut keys: Vec<&ImportDecisionKey> = entries.iter().map(|(k, _)| k).collect();
-        let total_count = u64::try_from(keys.len()).unwrap_or(u64::MAX);
-        keys.sort_unstable_by_key(|k| sort_key(k));
-        let bound = after.map(sort_key);
-        let mut filtered = keys
-            .into_iter()
-            .filter(|k| bound.is_none_or(|b| sort_key(k) > b));
-        let (selected, has_more) = match page_size {
-            Some(limit) => {
-                let page: Vec<&ImportDecisionKey> = filtered.by_ref().take(limit).collect();
-                let more = filtered.next().is_some();
-                (page, more)
+        let total_count = u64::try_from(entries.len()).unwrap_or(u64::MAX);
+        let mut keys: Vec<&ImportDecisionKey> = entries
+            .iter()
+            .map(|(k, _)| k)
+            .filter(|k| after.is_none_or(|bound| cmp(k, bound).is_gt()))
+            .collect();
+        let has_more = match page_size {
+            Some(0) => {
+                let more = !keys.is_empty();
+                keys.clear();
+                more
             }
-            None => (filtered.collect(), false),
+            Some(limit) => {
+                let more = if keys.len() > limit {
+                    keys.select_nth_unstable_by(limit, |a, b| cmp(a, b));
+                    keys.truncate(limit);
+                    true
+                } else {
+                    false
+                };
+                keys.sort_unstable_by(|a, b| cmp(a, b));
+                more
+            }
+            None => {
+                keys.sort_unstable_by(|a, b| cmp(a, b));
+                false
+            }
         };
-        let out = selected
+        let out = keys
             .into_iter()
             .filter_map(|k| entries.peek(k).map(|v| (k.clone(), v.clone())))
             .collect();
@@ -982,5 +1005,87 @@ mod tests {
             })
             .collect();
         assert_eq!(collected, expected);
+    }
+
+    #[test]
+    fn snapshot_page_selects_without_sorting_whole_store() {
+        const TOTAL: usize = 16_384;
+        const PAGE: usize = 16;
+        let mut store = RejectedRouteStore::with_capacity(TOTAL);
+        let entry = RejectedRouteEntry {
+            reason: ImportRejectReason::PolicyReject,
+            detail: None,
+            next_hop: None,
+            as_path: String::new(),
+            communities: Vec::new(),
+            communities_dropped: 0,
+            large_communities: Vec::new(),
+            large_communities_dropped: 0,
+            rpki: RpkiValidation::NotFound,
+            aspa: AspaValidation::Unknown,
+            aspa_invalid_hop: None,
+            rejected_at: SystemTime::UNIX_EPOCH,
+        };
+        for raw in 0..TOTAL {
+            // Bijective permutation mod 2^14 so keys enter the LRU scrambled.
+            let mixed = raw.wrapping_mul(11_035) & (TOTAL - 1);
+            let id = mixed ^ (mixed >> 5);
+            let b1 = u8::try_from((id >> 8) & 0xff).unwrap();
+            let b2 = u8::try_from(id & 0xff).unwrap();
+            let key = ImportDecisionKey {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+                prefix: Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, b1, b2, 0), 24)),
+                path_id: 0,
+            };
+            store.insert(key, entry.clone());
+        }
+        assert_eq!(store.len(), TOTAL);
+
+        let sort_key = |k: &ImportDecisionKey| (k.afi as u16, k.safi as u8, k.prefix, k.path_id);
+        let mut cmp_count = 0usize;
+        let (page1, has_more1, total1) = store.snapshot_page_with_cmp(None, Some(PAGE), |a, b| {
+            cmp_count += 1;
+            sort_key(a).cmp(&sort_key(b))
+        });
+        assert_eq!(total1, u64::try_from(TOTAL).unwrap());
+        assert!(has_more1);
+        assert_eq!(page1.len(), PAGE);
+        // Full sort of 16,384 scrambled keys takes ~14*N (~230k+) comparisons;
+        // O(N) select_nth_unstable + sort of 16 keys stays well below 6*N.
+        assert!(
+            cmp_count < 6 * TOTAL,
+            "page 1 used {cmp_count} comparisons for {TOTAL} entries (expected O(N) < {})",
+            6 * TOTAL
+        );
+        for (idx, (key, _)) in page1.iter().enumerate() {
+            let b2 = u8::try_from(idx).unwrap();
+            assert_eq!(
+                key.prefix,
+                Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, b2, 0), 24))
+            );
+        }
+
+        let mut cmp_count2 = 0usize;
+        let (page2, has_more2, total2) =
+            store.snapshot_page_with_cmp(Some(&page1[PAGE - 1].0), Some(PAGE), |a, b| {
+                cmp_count2 += 1;
+                sort_key(a).cmp(&sort_key(b))
+            });
+        assert_eq!(total2, u64::try_from(TOTAL).unwrap());
+        assert!(has_more2);
+        assert_eq!(page2.len(), PAGE);
+        assert!(
+            cmp_count2 < 6 * TOTAL,
+            "page 2 used {cmp_count2} comparisons for {TOTAL} entries (expected O(N) < {})",
+            6 * TOTAL
+        );
+        for (idx, (key, _)) in page2.iter().enumerate() {
+            let b2 = u8::try_from(PAGE + idx).unwrap();
+            assert_eq!(
+                key.prefix,
+                Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, b2, 0), 24))
+            );
+        }
     }
 }

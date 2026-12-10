@@ -672,7 +672,7 @@ impl proto::peer_group_service_server::PeerGroupService for PeerGroupService {
             &req.page_token,
             "peer_groups",
             "",
-            crate::list_page::decode_string_key,
+            crate::list_page::decode_string_cursor,
         )?;
         let peer_groups = peer_manager_read(&self.peer_mgr_tx, |reply| {
             PeerManagerCommand::ListPeerGroups { reply }
@@ -688,12 +688,11 @@ impl proto::peer_group_service_server::PeerGroupService for PeerGroupService {
         proto_groups.sort_by(|left, right| left.name.cmp(&right.name));
         let (peer_groups, next_page_token, total_count) = match paging {
             None => (proto_groups, String::new(), 0),
-            Some((limit, after)) => crate::list_page::paginate_sorted(
+            Some((limit, after)) => crate::list_page::paginate_sorted_strings(
                 proto_groups,
                 limit,
                 after.as_ref(),
-                |pg| pg.name.clone(),
-                |key| crate::list_page::encode_string_key(key),
+                |pg| pg.name.as_str(),
                 "peer_groups",
                 "",
             ),
@@ -2599,5 +2598,130 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(bad.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn list_peer_groups_splits_wide_inline_policies_by_byte_budget() {
+        use prost::Message;
+
+        let mut wide_proto = sample_definition();
+        // ~1.1 MiB of inline import_policy statements per peer group so 4
+        // groups exceed tonic's 4 MiB default limit even at page_size = 100.
+        wide_proto.import_policy = (0..18_000_u32)
+            .map(|i| proto::PolicyStatement {
+                action: "permit".to_string(),
+                prefix: Some(format!("10.{}.{}.0/24", (i >> 8) & 0xff, i & 0xff)),
+                match_as_path: Some(format!("^65001_65002_{i}$")),
+                ..Default::default()
+            })
+            .collect();
+        let wide_def = proto_definition_to_input(wide_proto).unwrap();
+        let groups: Vec<NamedPeerGroupSnapshot> = ["g1", "g2", "g3", "g4"]
+            .into_iter()
+            .map(|name| NamedPeerGroupSnapshot {
+                name: name.to_string(),
+                definition: wide_def.clone(),
+            })
+            .collect();
+
+        let (peer_tx, mut peer_rx) = mpsc::channel(16);
+        let svc = PeerGroupService::new(AuthTier::SensitiveRead, peer_tx, None, None);
+        tokio::spawn(async move {
+            while let Some(cmd) = peer_rx.recv().await {
+                if let PeerManagerCommand::ListPeerGroups { reply } = cmd {
+                    let _ = reply.send(groups.clone());
+                }
+            }
+        });
+
+        let (mut names, mut token, mut pages) = (Vec::new(), String::new(), 0);
+        loop {
+            let resp = PeerGroupServiceRpc::list_peer_groups(
+                &svc,
+                Request::new(proto::ListPeerGroupsRequest {
+                    page_size: 100,
+                    page_token: token,
+                }),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            assert_eq!(resp.total_count, 4);
+            assert!(
+                resp.encoded_len() <= crate::list_page::LIST_PAGE_MAX_BYTES + 256,
+                "wide page exceeded byte budget: {} bytes",
+                resp.encoded_len()
+            );
+            assert_ne!(resp.peer_groups.len(), 0);
+            names.extend(resp.peer_groups.into_iter().map(|pg| pg.name));
+            pages += 1;
+            if resp.next_page_token.is_empty() {
+                break;
+            }
+            token = resp.next_page_token;
+        }
+        assert!(pages >= 2, "wide peer groups must split by byte budget");
+        assert_eq!(names, ["g1", "g2", "g3", "g4"]);
+    }
+
+    #[tokio::test]
+    async fn list_peer_groups_pages_long_names_past_token_length_cap() {
+        let def = proto_definition_to_input(sample_definition()).unwrap();
+        let shared = "g".repeat(2100);
+        let long_a = format!("{shared}-a");
+        let long_b = format!("{shared}-b");
+        let long_c = format!("{shared}-c");
+        let groups = vec![
+            NamedPeerGroupSnapshot {
+                name: long_c.clone(),
+                definition: def.clone(),
+            },
+            NamedPeerGroupSnapshot {
+                name: long_a.clone(),
+                definition: def.clone(),
+            },
+            NamedPeerGroupSnapshot {
+                name: long_b.clone(),
+                definition: def,
+            },
+        ];
+
+        let (peer_tx, mut peer_rx) = mpsc::channel(16);
+        let svc = PeerGroupService::new(AuthTier::SensitiveRead, peer_tx, None, None);
+        tokio::spawn(async move {
+            while let Some(cmd) = peer_rx.recv().await {
+                if let PeerManagerCommand::ListPeerGroups { reply } = cmd {
+                    let _ = reply.send(groups.clone());
+                }
+            }
+        });
+
+        let (mut names, mut token, mut pages) = (Vec::new(), String::new(), 0);
+        loop {
+            let resp = PeerGroupServiceRpc::list_peer_groups(
+                &svc,
+                Request::new(proto::ListPeerGroupsRequest {
+                    page_size: 1,
+                    page_token: token,
+                }),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            assert_eq!(resp.total_count, 3);
+            assert!(
+                resp.next_page_token.len() <= crate::list_page::LIST_PAGE_TOKEN_MAX_LEN,
+                "token exceeded cap: {} bytes",
+                resp.next_page_token.len()
+            );
+            names.extend(resp.peer_groups.into_iter().map(|pg| pg.name));
+            pages += 1;
+            if resp.next_page_token.is_empty() {
+                break;
+            }
+            token = resp.next_page_token;
+        }
+        assert_eq!(pages, 3);
+        assert_eq!(names, [long_a, long_b, long_c]);
     }
 }

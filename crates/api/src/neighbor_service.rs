@@ -525,6 +525,11 @@ fn retention_only_neighbor(snapshot: &NeighborRibSnapshot) -> proto::NeighborSta
     let mut state = proto::NeighborState {
         config: Some(proto::NeighborConfig {
             address: snapshot.peer.to_string(),
+            interface: snapshot
+                .peer
+                .interface()
+                .map(|iface| iface.to_string())
+                .unwrap_or_default(),
             remote_asn: snapshot.remote_asn.unwrap_or(0),
             ..Default::default()
         }),
@@ -1606,6 +1611,7 @@ fn finalize_neighbor_list_page(
                 after.as_ref(),
                 |(key, _)| key.clone(),
                 encode_neighbor_page_key,
+                |(_, state)| crate::list_page::repeated_message_encoded_len(state),
                 "neighbors",
                 "",
             );
@@ -1758,11 +1764,20 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
             ));
         }
         if !snapshots.retained.is_empty() {
-            // Merge the retention-only rows into address order. The RIB
-            // excluded every listed address, so no address appears twice.
+            // Merge the retention-only rows into (address, interface) order.
+            // The RIB excluded every listed PeerId, so no (address, interface)
+            // pair appears twice.
             for snapshot in &snapshots.retained {
                 keyed.push((
-                    (0, Some(snapshot.peer.addr()), String::new()),
+                    (
+                        0,
+                        Some(snapshot.peer.addr()),
+                        snapshot
+                            .peer
+                            .interface()
+                            .map(|iface| iface.to_string())
+                            .unwrap_or_default(),
+                    ),
                     retention_only_neighbor(snapshot),
                 ));
             }
@@ -2048,7 +2063,7 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
             &req.page_token,
             "dynamic_neighbors",
             "",
-            crate::list_page::decode_string_key,
+            crate::list_page::decode_string_cursor,
         )?;
         // Query the current dynamic neighbor ranges from PeerManager.
         // For now, return the ranges configured in the running config.
@@ -2070,12 +2085,11 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
 
         let (ranges, next_page_token, total_count) = match paging {
             None => (proto_ranges, String::new(), 0),
-            Some((limit, after)) => crate::list_page::paginate_sorted(
+            Some((limit, after)) => crate::list_page::paginate_sorted_strings(
                 proto_ranges,
                 limit,
                 after.as_ref(),
-                |range| range.prefix.clone(),
-                |key| crate::list_page::encode_string_key(key),
+                |range| range.prefix.as_str(),
                 "dynamic_neighbors",
                 "",
             ),
@@ -6940,5 +6954,83 @@ mod tests {
         ] {
             assert_eq!(err.code(), tonic::Code::InvalidArgument);
         }
+    }
+
+    #[tokio::test]
+    async fn list_neighbors_pages_retained_scoped_neighbors_without_skipping() {
+        let (peer_tx, mut peer_rx) = mpsc::channel(16);
+        let (rib_tx, mut rib_rx) = mpsc::channel(16);
+        let addr: IpAddr = "fe80::1".parse().unwrap();
+        let peer_swp1 = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(addr, Some("swp1")));
+        let peer_swp2 = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(addr, Some("swp2")));
+        let retained = [(peer_swp2, 65002_u32), (peer_swp1, 65001_u32)];
+
+        tokio::spawn(async move {
+            while let Some(cmd) = peer_rx.recv().await {
+                if let PeerManagerCommand::ListPeers { reply } = cmd {
+                    let _ = reply.send(Vec::new());
+                }
+            }
+        });
+        tokio::spawn(async move {
+            while let Some(update) = rib_rx.recv().await {
+                if let RibUpdate::QueryNeighborRibSnapshots { reply, .. } = update {
+                    let retained_rows = retained
+                        .iter()
+                        .copied()
+                        .map(|(peer, asn)| NeighborRibSnapshot {
+                            peer,
+                            advertised_count: 0,
+                            policy_stats: rustbgpd_rib::NeighborPolicyStats::default(),
+                            outbound: rustbgpd_rib::PeerOutboundState {
+                                update_group: String::new(),
+                                effective_distribution_mode: EffectiveDistributionMode::SingleBest,
+                                selection_deferral: vec![],
+                                outbound_prefix_limits: vec![],
+                            },
+                            remote_asn: Some(asn),
+                            gr_retention: Vec::new(),
+                            outbound_resync: rustbgpd_rib::OutboundResyncState::default(),
+                        })
+                        .collect();
+                    let _ = reply.send(NeighborRibSnapshotResponse {
+                        snapshots: Vec::new(),
+                        retained: retained_rows,
+                        comparison: None,
+                    });
+                }
+            }
+        });
+
+        let svc = NeighborService::new(65000, AuthTier::SensitiveRead, peer_tx, rib_tx, None);
+        let (mut seen, mut token, mut pages) = (Vec::new(), String::new(), 0);
+        loop {
+            let resp = svc
+                .list_neighbors(Request::new(proto::ListNeighborsRequest {
+                    page_size: 1,
+                    page_token: token,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(resp.total_count, 2);
+            seen.extend(resp.neighbors.into_iter().map(|n| {
+                let cfg = n.config.unwrap();
+                (cfg.address, cfg.interface, cfg.remote_asn)
+            }));
+            pages += 1;
+            if resp.next_page_token.is_empty() {
+                break;
+            }
+            token = resp.next_page_token;
+        }
+        assert_eq!(pages, 2);
+        assert_eq!(
+            seen,
+            [
+                ("fe80::1".to_string(), "swp1".to_string(), 65001),
+                ("fe80::1".to_string(), "swp2".to_string(), 65002),
+            ]
+        );
     }
 }
