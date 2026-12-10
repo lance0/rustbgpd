@@ -179,11 +179,13 @@ thread_local! {
 /// matching group finds the origin and only its max-length needs
 /// checking. Reads one auth per matching group, not one per entry.
 fn group_authorizes(group: &VrpGroup<impl Copy>, origin_asn: u32, route_len: u8) -> bool {
-    #[cfg(test)]
-    AUTH_SCAN_VISITS.with(|visits| visits.set(visits.get() + 1));
     group
         .auths
-        .binary_search_by_key(&origin_asn, |auth| auth.origin_asn)
+        .binary_search_by_key(&origin_asn, |auth| {
+            #[cfg(test)]
+            AUTH_SCAN_VISITS.with(|visits| visits.set(visits.get() + 1));
+            auth.origin_asn
+        })
         .is_ok_and(|index| route_len <= group.auths[index].max_len)
 }
 
@@ -402,10 +404,6 @@ impl VrpTable {
                         // pass already counted the group's authorizer when it
                         // authorizes this route; the second pass must not
                         // count it again.
-                        // The auth the first pass already counted and
-                        // pushed for this group, iff it authorizes this
-                        // route: auths are compressed to one entry per
-                        // origin, so at most one index to exclude.
                         let authorizer_index = (origin_asn != 0)
                             .then(|| {
                                 group
@@ -416,12 +414,12 @@ impl VrpTable {
                             .flatten()
                             .filter(|&index| route_len <= group.auths[index].max_len);
                         for (auth_index, auth) in group.auths.iter().enumerate() {
+                            #[cfg(test)]
+                            AUTH_SCAN_VISITS.with(|visits| visits.set(visits.get() + 1));
                             if Some(auth_index) == authorizer_index {
                                 continue;
                             }
                             if rows.len() < limit {
-                                #[cfg(test)]
-                                AUTH_SCAN_VISITS.with(|visits| visits.set(visits.get() + 1));
                                 total += 1;
                                 rows.push(CoveringVrp {
                                     prefix: IpAddr::$addr(group.network.into()),
@@ -438,8 +436,6 @@ impl VrpTable {
                                 let remain = group.auths.len()
                                     - auth_index
                                     - usize::from(authorizer_index.is_some_and(|i| i > auth_index));
-                                #[cfg(test)]
-                                AUTH_SCAN_VISITS.with(|visits| visits.set(visits.get() + 1));
                                 total += remain as u64;
                                 break;
                             }
@@ -758,11 +754,15 @@ mod tests {
 
     // ── Binary-search validation and bulk-tail work counts ──────
 
-    /// The auth-probe visit count must be O(log N + limit), not one read
+    /// The auth-entry read count must be O(log N + limit), not one read
     /// per stored origin: one group under the route's covering prefix
-    /// carries 100,000 distinct origins. Red on the parent: the linear
-    /// `any` scan and the full walk of every non-authorizing auth read
-    /// on the order of 100,000 entries per call.
+    /// carries 100,000 distinct origins. `validate` reads one auth per
+    /// binary-search probe step; `covering_vrps` reads one auth per
+    /// row-walked or skipped entry while the bounded row set fills, then
+    /// one bulk count per group. Red proof: with the parent's linear
+    /// scans restored behind the same counter, `validate` reads ~50,000
+    /// entries (half, the scan stops at the matching origin) and
+    /// `covering_vrps` reads all 100,001 (log kept in the work notes).
     #[test]
     fn validate_and_covering_vrps_visit_o_log_n_plus_limit_auths() {
         let entries: Vec<_> = (1..=100_000u32)
@@ -775,9 +775,10 @@ mod tests {
         let verdict = table.validate(&route, 50_000);
         assert_eq!(verdict, RpkiValidation::Valid);
         let validate_visits = AUTH_SCAN_VISITS.with(std::cell::Cell::get);
+        // ce_log2(100,001) probe-key reads for the one matching group.
         assert!(
-            validate_visits <= 33,
-            "validate visited {validate_visits} auths for one matching group"
+            validate_visits <= 20,
+            "validate read {validate_visits} auths for one matching group"
         );
 
         AUTH_SCAN_VISITS.with(|visits| visits.set(0));
@@ -786,11 +787,12 @@ mod tests {
         assert_eq!(covered.rows.len(), 256);
         // Total rows: the one authorizer plus 99,999 non-authorizers.
         assert_eq!(covered.omitted, 100_000 - 256);
+        // Loop 1 probes ~17 keys; loop 2 walks one entry per row until
+        // the set fills (256), then one bulk count per remaining group.
         assert!(
-            covering_visits <= 1 + 256 + 33 * 2,
-            "covering_vrps visited {covering_visits} auths; the tail must be bulk-counted"
+            covering_visits <= 20 + 256 + 2,
+            "covering_vrps read {covering_visits} auths; the tail must be bulk-counted"
         );
-        let _ = validate_visits;
     }
 
     /// The row-walk shape is unchanged: descending prefix length,
@@ -940,7 +942,9 @@ mod tests {
 
     #[test]
     fn binary_search_validation_matches_the_linear_reference() {
-        // Deterministic LCG keeps the test seedless and repeatable.
+        // Deterministic LCG keeps the test seedless and repeatable:
+        // `next(None)` is a raw u32 draw; `next(Some(n))` is bounded by n
+        // through the checked conversion the production code uses.
         let mut next = {
             let mut state = 0x5EED_1234_u64;
             move |bound: Option<u8>| -> u32 {
@@ -950,19 +954,27 @@ mod tests {
                 let draw = (state >> 33) as u32;
                 match bound {
                     None => draw,
-                    Some(limit) => {
-                        // A draw bounded by `limit`, via the checked
-                        // conversion the production code already uses.
-                        u32::from(
-                            u8::try_from(draw % u32::from(limit)).expect("bounded by the argument"),
-                        )
-                    }
+                    Some(limit) => u32::from(
+                        u8::try_from(draw % u32::from(limit)).expect("bounded by the argument"),
+                    ),
                 }
             }
         };
-        // Ensure both the authorize and the non-authorize hit get exercised.
-        let mut origin_alternative = 0u32;
-        for round in 0..300 {
+        // Ensure the authorize and the non-authorize hits, and the AS0
+        // origin (never authorizes) all get exercised.
+        let draw_origin = |next: &mut dyn FnMut(Option<u8>) -> u32, tick: &mut u32| -> u32 {
+            *tick += 1;
+            match *tick % 12 {
+                0 => 0,
+                m if m % 4 == 0 => 64_512 + next(None) % 8,
+                _ => 64_500 + next(None) % 90,
+            }
+        };
+        // Randomized v4 tables with duplicate origins per ASN and, in
+        // the third round pattern, an AS0 row that stays visible but
+        // never authorizes. Verdicts and exact covering rows/omitted
+        // must match the references everywhere.
+        for round in 0..300u32 {
             let mut entries = Vec::new();
             for _ in 0..=next(Some(40)) {
                 let asn = 64_512 + next(None) % 8;
@@ -975,40 +987,100 @@ mod tests {
                     ));
                 }
             }
+            if round % 4 == 1 {
+                entries.push(v4_vrp(Ipv4Addr::new(10, 0, 0, 0), 8, 32, 0));
+            }
             let table = VrpTable::new(entries);
+            let mut tick = round * 60;
             for _ in 0..60 {
-                let route = Prefix::V4(Ipv4Prefix::new(
+                let Prefix::V4(route) = Prefix::V4(Ipv4Prefix::new(
                     Ipv4Addr::from((next(None) % 0x0100_0000) | 0x0A00_0000),
                     8 + u8::try_from(next(Some(25))).expect("bounded"),
-                ));
-                let origin = if origin_alternative.is_multiple_of(4) {
-                    64_512 + (next(None) % 8)
-                } else {
-                    64_500 + (next(None) % 90)
+                )) else {
+                    unreachable!("constructed v4");
                 };
-                origin_alternative += 1;
-                let got = table.validate(&route, origin);
-                let want = linear_validate(&table, &route, origin);
+                let origin = draw_origin(&mut next, &mut tick);
+                let got = table.validate(&Prefix::V4(route), origin);
+                let want = linear_validate(&table, &Prefix::V4(route), origin);
                 assert_eq!(got, want, "round {round}: verdict for {route:?} {origin}");
-
-                let Prefix::V4(v4) = route else {
-                    unreachable!("v4-only differential");
-                };
-                let got = table.covering_vrps(&route, origin, 6);
-                let want = linear_covering_v4(&table, v4, origin, 6);
+                let got = table.covering_vrps(&Prefix::V4(route), origin, 6);
+                let want = linear_covering_v4(&table, route, origin, 6);
                 assert_eq!(
                     (got.rows, got.omitted),
                     (want.rows, want.omitted),
                     "round {round}: covering rows for {route:?} {origin}"
                 );
-                // Byte-level: also a wide limit close to the row count.
-                let got = table.covering_vrps(&route, origin, 200);
-                let want = linear_covering_v4(&table, v4, origin, 200);
+                let got = table.covering_vrps(&Prefix::V4(route), origin, 200);
+                let want = linear_covering_v4(&table, route, origin, 200);
                 assert_eq!(
                     (got.rows, got.omitted),
                     (want.rows, want.omitted),
                     "round {round}: wide limit covering for {route:?} {origin}"
                 );
+            }
+        }
+    }
+
+    /// The v6 family's validate verdicts must match the linear reference
+    /// too (the covering reference covers the v4 family only).
+    #[test]
+    fn binary_search_validation_matches_the_linear_reference_v6() {
+        let mut next = {
+            let mut state = 0x5EED_9876_u64;
+            move |bound: Option<u8>| -> u32 {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let draw = (state >> 33) as u32;
+                match bound {
+                    None => draw,
+                    Some(limit) => u32::from(
+                        u8::try_from(draw % u32::from(limit)).expect("bounded by the argument"),
+                    ),
+                }
+            }
+        };
+        let v6_addr = |next: &mut dyn FnMut(Option<u8>) -> u32| {
+            Ipv6Addr::new(
+                0x2001,
+                0xdb8,
+                u16::try_from(next(None) % 0x1_0000).expect("bounded below 2^16"),
+                u16::try_from(next(None) % 0x1_0000).expect("bounded below 2^16"),
+                0,
+                0,
+                0,
+                0,
+            )
+        };
+        for round in 0..75 {
+            let mut entries = Vec::new();
+            for _ in 0..=next(Some(40)) {
+                let asn = 64_512 + next(None) % 8;
+                for _ in 0..=next(Some(3)) {
+                    entries.push(v6_vrp(
+                        v6_addr(&mut next),
+                        32 + u8::try_from(next(Some(9))).expect("bounded"),
+                        32 + u8::try_from(next(Some(25))).expect("bounded"),
+                        asn,
+                    ));
+                }
+            }
+            let table = VrpTable::new(entries);
+            for _ in 0..60 {
+                let route = Prefix::V6(Ipv6Prefix::new(
+                    v6_addr(&mut next),
+                    32 + u8::try_from(next(Some(25))).expect("bounded"),
+                ));
+                let origin = if next(None) % 12 == 0 {
+                    0
+                } else if next(None) % 4 == 0 {
+                    64_512 + next(None) % 8
+                } else {
+                    64_500 + next(None) % 90
+                };
+                let got = table.validate(&route, origin);
+                let want = linear_validate(&table, &route, origin);
+                assert_eq!(got, want, "round {round}: verdict for {route:?} {origin}");
             }
         }
     }
