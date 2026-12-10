@@ -74,6 +74,57 @@ use rustbgpd_evpn::runtime_plan_shape::{
 #[cfg(test)]
 std::thread_local! {
     static DECOMPOSE_ROW_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LIVE_DECOMPOSED_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PEAK_DECOMPOSED_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LiveCandidateGuard;
+
+#[cfg(test)]
+impl LiveCandidateGuard {
+    fn new() -> Self {
+        LIVE_DECOMPOSED_STEPS.with(|live| {
+            let next = live.get() + 1;
+            live.set(next);
+            PEAK_DECOMPOSED_STEPS.with(|peak| {
+                if next > peak.get() {
+                    peak.set(next);
+                }
+            });
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Clone for LiveCandidateGuard {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+impl Drop for LiveCandidateGuard {
+    fn drop(&mut self) {
+        LIVE_DECOMPOSED_STEPS.with(|live| {
+            live.set(live.get().saturating_sub(1));
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reset_peak_live_decomposed_steps() {
+    LIVE_DECOMPOSED_STEPS.with(|live| {
+        let current = live.get();
+        PEAK_DECOMPOSED_STEPS.with(|peak| peak.set(current));
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn peak_live_decomposed_steps() -> usize {
+    PEAK_DECOMPOSED_STEPS.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
@@ -97,6 +148,19 @@ pub(crate) struct DecomposedStep {
     /// Full-model candidate for this step; applied through the
     /// existing converge path and committed as its own generation.
     pub(crate) candidate: EvpnRuntimeCandidate,
+    #[cfg(test)]
+    _live_guard: LiveCandidateGuard,
+}
+
+impl DecomposedStep {
+    pub(crate) fn new(description: String, candidate: EvpnRuntimeCandidate) -> Self {
+        Self {
+            description,
+            candidate,
+            #[cfg(test)]
+            _live_guard: LiveCandidateGuard::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,7 +342,7 @@ impl StepDelta {
 }
 
 /// Validated phase-ordered EVPN decomposition plan whose steps materialize
-/// lazily one at a time, keeping memory and decomposition work O(M + R)
+/// lazily one at a time, keeping peak transient memory to O(1) full models
 /// instead of holding R full-model candidate clones simultaneously.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DecomposedPlan {
@@ -390,10 +454,10 @@ fn materialize_step(
         StepDelta::FinalAdds { .. } => final_candidate.clone(),
         _ => working.build_candidate()?,
     };
-    Ok(DecomposedStep {
-        description: delta.description().to_string(),
+    Ok(DecomposedStep::new(
+        delta.description().to_string(),
         candidate,
-    })
+    ))
 }
 
 /// Why a candidate did not decompose.
@@ -584,6 +648,11 @@ pub(crate) fn decompose_evpn_runtime_candidate(
     // accepts exactly one, and rejects identity redefines fail-closed).
     let mut redefined_vrfs = plan.ip_vrfs.redefined.clone();
     redefined_vrfs.sort();
+    if let Some([dup, ..]) = redefined_vrfs.windows(2).find(|pair| pair[0] == pair[1]) {
+        return Err(unsupported(format!(
+            "cannot decompose: duplicate planned IP-VRF redefine key {dup:?}"
+        )));
+    }
     for name in &redefined_vrfs {
         let row = candidate.ip_vrfs().get(name).ok_or_else(|| {
             unsupported(format!(
@@ -606,6 +675,11 @@ pub(crate) fn decompose_evpn_runtime_candidate(
     // step here.
     let mut redefined_esis = plan.ethernet_segments.redefined.clone();
     redefined_esis.sort();
+    if let Some([dup, ..]) = redefined_esis.windows(2).find(|pair| pair[0] == pair[1]) {
+        return Err(unsupported(format!(
+            "cannot decompose: duplicate planned Ethernet Segment redefine key {dup}"
+        )));
+    }
     for esi in &redefined_esis {
         let cand_row = candidate
             .ethernet_segments()
@@ -695,6 +769,40 @@ pub(crate) fn decompose_evpn_runtime_candidate(
     })
 }
 
+fn describe_ip_vrf_identity_conflicts(
+    sim_vrfs: &BTreeMap<String, IpVrf>,
+    name: &str,
+    row: &IpVrf,
+) -> Option<String> {
+    let mut conflicts = Vec::new();
+    for (other_name, other) in sim_vrfs {
+        if other_name == name {
+            continue;
+        }
+        let mut fields = Vec::new();
+        if other.id == row.id {
+            fields.push(format!("L3VNI {}", row.id.as_u32()));
+        }
+        if other.vrf_device == row.vrf_device {
+            fields.push(format!("vrf_device {:?}", row.vrf_device));
+        }
+        if other.l3vxlan_device == row.l3vxlan_device {
+            fields.push(format!("l3vxlan_device {:?}", row.l3vxlan_device));
+        }
+        if other.table_id == row.table_id {
+            fields.push(format!("table_id {}", row.table_id));
+        }
+        if !fields.is_empty() {
+            conflicts.push(format!("IP-VRF {other_name:?} ({})", fields.join(", ")));
+        }
+    }
+    if conflicts.is_empty() {
+        None
+    } else {
+        Some(format!("conflicts with committed {}", conflicts.join("; ")))
+    }
+}
+
 fn validate_decomposed_deltas(
     initial: &WorkingModel,
     current: &EvpnRuntimeModel,
@@ -722,15 +830,28 @@ fn validate_decomposed_deltas(
                         "planned redefined IP-VRF {name:?} is not committed"
                     ))
                 })?;
-                validate_ip_vrf_redefine_identity(name, old, row)
-                    .map_err(|err| step_err(err.message()))?;
+                if old == row {
+                    return Err(step_err(&format!(
+                        "planned IP-VRF {name:?} redefine is a no-op"
+                    )));
+                }
+                if let Err(err) = validate_ip_vrf_redefine_identity(name, old, row) {
+                    let detail = match describe_ip_vrf_identity_conflicts(&sim.vrfs, name, row) {
+                        Some(conflict) => format!("{}; {conflict}", err.message()),
+                        None => err.message().to_string(),
+                    };
+                    return Err(step_err(&detail));
+                }
                 sim.apply_delta(delta);
                 sim_model = None;
             }
             StepDelta::RedefineEthernetSegment { esi, row, .. } => {
-                if !sim.segments.contains_key(esi) {
+                let old = sim.segments.get(esi).ok_or_else(|| {
+                    step_err(&format!("planned Ethernet Segment {esi} is not committed"))
+                })?;
+                if old == row {
                     return Err(step_err(&format!(
-                        "planned Ethernet Segment {esi} is not committed"
+                        "planned Ethernet Segment {esi} redefine is a no-op"
                     )));
                 }
                 if row.member_vnis.is_empty() {
@@ -1633,8 +1754,11 @@ table_id = 100
         );
     }
 
+    // Measures decomposer-only row clones (before step materialization during
+    // apply). Peak live candidates across the full apply path are pinned in
+    // `evpn_runtime_converger::tests::apply_evpn_runtime_ip_vrf_redefines_keeps_peak_live_candidates_constant`.
     #[test]
-    fn decompose_ip_vrf_redefines_row_clones_grow_linearly() {
+    fn decompose_ip_vrf_redefines_decomposer_row_clones_grow_linearly() {
         use std::fmt::Write as _;
 
         let build_toml = |count: usize, rt_suffix: u32| {
@@ -1695,5 +1819,229 @@ table_id = 100
             materialized[15].description,
             "IP-VRF \"tenant-0015\" redefine"
         );
+    }
+
+    #[test]
+    fn decompose_ip_vrf_table_id_swap_names_both_vrfs() {
+        let current = with_header(
+            r#"
+[[evpn_ip_vrfs]]
+name = "alpha"
+vni = 5001
+rd = "65000:5001"
+route_targets = ["65000:5001"]
+local_vtep_ip = "10.0.0.1"
+router_mac = "02:00:00:00:50:01"
+vrf_device = "vrf-alpha"
+l3vxlan_device = "vxlan5001"
+table_id = 100
+
+[[evpn_ip_vrfs]]
+name = "beta"
+vni = 5002
+rd = "65000:5002"
+route_targets = ["65000:5002"]
+local_vtep_ip = "10.0.0.1"
+router_mac = "02:00:00:00:50:02"
+vrf_device = "vrf-beta"
+l3vxlan_device = "vxlan5002"
+table_id = 200
+"#,
+        );
+        let candidate = with_header(
+            r#"
+[[evpn_ip_vrfs]]
+name = "alpha"
+vni = 5001
+rd = "65000:5001"
+route_targets = ["65000:5001"]
+local_vtep_ip = "10.0.0.1"
+router_mac = "02:00:00:00:50:01"
+vrf_device = "vrf-alpha"
+l3vxlan_device = "vxlan5001"
+table_id = 200
+
+[[evpn_ip_vrfs]]
+name = "beta"
+vni = 5002
+rd = "65000:5002"
+route_targets = ["65000:5002"]
+local_vtep_ip = "10.0.0.1"
+router_mac = "02:00:00:00:50:02"
+vrf_device = "vrf-beta"
+l3vxlan_device = "vxlan5002"
+table_id = 100
+"#,
+        );
+        let Err(EvpnDecomposeError::Unsupported(message)) = decompose(&current, &candidate) else {
+            panic!("swapping two VRFs' table IDs must fail closed");
+        };
+        assert!(
+            message.contains("restart-required by design"),
+            "must explain identity change: {message}"
+        );
+        assert!(
+            message.contains("alpha") && message.contains("beta"),
+            "error must name both conflicting VRFs: {message}"
+        );
+    }
+
+    #[test]
+    fn decompose_rejects_duplicate_redefine_keys_in_synthetic_plan() {
+        let current = model_from_toml(&with_header(
+            r#"
+[[evpn_ip_vrfs]]
+name = "alpha"
+vni = 5001
+rd = "65000:5001"
+route_targets = ["65000:1"]
+local_vtep_ip = "10.0.0.1"
+router_mac = "02:00:00:00:50:01"
+vrf_device = "vrf-alpha"
+l3vxlan_device = "vxlan5001"
+table_id = 100
+"#,
+        ));
+        let candidate = candidate_from_toml(&with_header(
+            r#"
+[[evpn_ip_vrfs]]
+name = "alpha"
+vni = 5001
+rd = "65000:5001"
+route_targets = ["65000:2"]
+local_vtep_ip = "10.0.0.1"
+router_mac = "02:00:00:00:50:01"
+vrf_device = "vrf-alpha"
+l3vxlan_device = "vxlan5001"
+table_id = 100
+"#,
+        ));
+        let mut plan = current.plan_candidate(&candidate);
+        plan.ip_vrfs.redefined.push("alpha".to_string());
+        let Err(EvpnDecomposeError::Unsupported(message)) =
+            decompose_evpn_runtime_candidate(&current, &candidate, &plan)
+        else {
+            panic!("synthetic duplicate IP-VRF redefine key must fail closed");
+        };
+        assert!(
+            message.contains("alpha"),
+            "duplicate refusal must name the VRF: {message}"
+        );
+
+        let es_current = model_from_toml(&with_header(
+            r#"
+[[evpn_instances]]
+vni = 100
+rd = "65000:100"
+route_targets = ["65000:100"]
+local_vtep_ip = "10.0.0.1"
+
+[[evpn_instances]]
+vni = 200
+rd = "65000:200"
+route_targets = ["65000:200"]
+local_vtep_ip = "10.0.0.1"
+
+[[ethernet_segments]]
+esi = "00:00:00:00:00:00:00:00:00:01"
+member_vnis = [100]
+originator_ip = "10.0.0.1"
+"#,
+        ));
+        let es_candidate = candidate_from_toml(&with_header(
+            r#"
+[[evpn_instances]]
+vni = 100
+rd = "65000:100"
+route_targets = ["65000:100"]
+local_vtep_ip = "10.0.0.1"
+
+[[evpn_instances]]
+vni = 200
+rd = "65000:200"
+route_targets = ["65000:200"]
+local_vtep_ip = "10.0.0.1"
+
+[[ethernet_segments]]
+esi = "00:00:00:00:00:00:00:00:00:01"
+member_vnis = [100, 200]
+originator_ip = "10.0.0.1"
+"#,
+        ));
+        let mut es_plan = es_current.plan_candidate(&es_candidate);
+        let esi = es_plan.ethernet_segments.redefined[0];
+        es_plan.ethernet_segments.redefined.push(esi);
+        let Err(EvpnDecomposeError::Unsupported(es_message)) =
+            decompose_evpn_runtime_candidate(&es_current, &es_candidate, &es_plan)
+        else {
+            panic!("synthetic duplicate Ethernet Segment redefine key must fail closed");
+        };
+        assert!(
+            es_message.contains(&esi.to_string()),
+            "duplicate refusal must name the ESI: {es_message}"
+        );
+    }
+
+    #[test]
+    fn decompose_ip_vrf_redefines_accepts_descending_esi_order_segments() {
+        let build = |rt_suffix: u32| {
+            with_header(&format!(
+                r#"
+[[evpn_instances]]
+vni = 100
+rd = "65000:100"
+route_targets = ["65000:100"]
+local_vtep_ip = "10.0.0.1"
+
+[[evpn_instances]]
+vni = 200
+rd = "65000:200"
+route_targets = ["65000:200"]
+local_vtep_ip = "10.0.0.1"
+
+[[evpn_ip_vrfs]]
+name = "alpha"
+vni = 5001
+rd = "65000:5001"
+route_targets = ["65000:{rt_suffix}"]
+local_vtep_ip = "10.0.0.1"
+router_mac = "02:00:00:00:50:01"
+vrf_device = "vrf-alpha"
+l3vxlan_device = "vxlan5001"
+table_id = 100
+
+[[evpn_ip_vrfs]]
+name = "beta"
+vni = 5002
+rd = "65000:5002"
+route_targets = ["65000:{rt_suffix}"]
+local_vtep_ip = "10.0.0.1"
+router_mac = "02:00:00:00:50:02"
+vrf_device = "vrf-beta"
+l3vxlan_device = "vxlan5002"
+table_id = 200
+
+[[ethernet_segments]]
+esi = "00:00:00:00:00:00:00:00:00:02"
+member_vnis = [200]
+originator_ip = "10.0.0.1"
+
+[[ethernet_segments]]
+esi = "00:00:00:00:00:00:00:00:00:01"
+member_vnis = [100]
+originator_ip = "10.0.0.1"
+"#
+            ))
+        };
+
+        let steps = decompose(&build(1), &build(2))
+            .expect("unchanged Ethernet Segments in descending ESI order must not trigger a spurious no-op add step");
+        assert_eq!(
+            steps.len(),
+            2,
+            "expected only the two IP-VRF redefine steps"
+        );
+        assert_eq!(steps[0].description, "IP-VRF \"alpha\" redefine");
+        assert_eq!(steps[1].description, "IP-VRF \"beta\" redefine");
     }
 }
