@@ -216,6 +216,8 @@ pub(crate) struct MockState {
     pub(crate) session_events: Mutex<Vec<server_proto::BgpEvent>>,
     pub(crate) policy_events: Mutex<Vec<server_proto::BgpEvent>>,
     pub(crate) evpn_events: Mutex<Vec<server_proto::BgpEvent>>,
+    pub(crate) evpn_event_page_size: Mutex<Option<usize>>,
+    pub(crate) list_evpn_events_calls: AtomicUsize,
     pub(crate) session_events_error: Mutex<Option<(Code, String)>>,
     pub(crate) policy_events_error: Mutex<Option<(Code, String)>>,
     pub(crate) config_confirm_error: Mutex<Option<(Code, String)>>,
@@ -2208,10 +2210,57 @@ impl rustbgpd_api::proto::event_service_server::EventService for MockEventServic
 
     async fn list_evpn_events(
         &self,
-        _request: Request<server_proto::ListEvpnEventsRequest>,
+        request: Request<server_proto::ListEvpnEventsRequest>,
     ) -> Result<Response<server_proto::ListEvpnEventsResponse>, Status> {
+        self.state
+            .list_evpn_events_calls
+            .fetch_add(1, Ordering::SeqCst);
+        let req = request.into_inner();
+        let all = self.state.evpn_events.lock().await.clone();
+        let Some(page_size) = *self.state.evpn_event_page_size.lock().await else {
+            return Ok(Response::new(server_proto::ListEvpnEventsResponse {
+                events: all,
+                next_page_token: String::new(),
+            }));
+        };
+        let page_size = if req.limit == 0 {
+            page_size
+        } else {
+            (req.limit as usize).min(page_size)
+        }
+        .max(1);
+        let end = if req.page_token.is_empty() {
+            all.len()
+        } else {
+            req.page_token
+                .strip_prefix("before:")
+                .and_then(|s| s.parse::<usize>().ok())
+                .ok_or_else(|| Status::invalid_argument("invalid page_token"))?
+                .min(all.len())
+        };
+        const MAX_BYTES: usize = 3 * 1024 * 1024;
+        let mut kept = Vec::new();
+        let mut bytes = 0usize;
+        let mut start = end;
+        while start > 0 && kept.len() < page_size {
+            let candidate = &all[start - 1];
+            let sz = prost::Message::encoded_len(candidate) + 8;
+            if !kept.is_empty() && bytes.saturating_add(sz) > MAX_BYTES {
+                break;
+            }
+            bytes = bytes.saturating_add(sz);
+            start -= 1;
+            kept.push(candidate.clone());
+        }
+        kept.reverse();
+        let next_page_token = if start > 0 {
+            format!("before:{start}")
+        } else {
+            String::new()
+        };
         Ok(Response::new(server_proto::ListEvpnEventsResponse {
-            events: self.state.evpn_events.lock().await.clone(),
+            events: kept,
+            next_page_token,
         }))
     }
 

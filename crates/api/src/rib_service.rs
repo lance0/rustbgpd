@@ -3250,6 +3250,11 @@ impl proto::rib_service_server::RibService for RibService {
     ) -> Result<Response<proto::ListRoutesResponse>, Status> {
         let req = request.into_inner();
         validate_unicast_afi_safi(req.afi_safi)?;
+        if !req.neighbor_address.is_empty() {
+            return Err(Status::invalid_argument(
+                "neighbor_address is not valid for best view",
+            ));
+        }
         let filters = RouteFilters::from_request(&req)?;
         let query_identity = route_page_query_identity(req.afi_safi, &filters, req.live_paging);
         let scope = RouteQueryScope::Best;
@@ -12377,6 +12382,36 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
         assert!(err.message().contains("page_token"));
+    }
+
+    #[tokio::test]
+    async fn list_best_routes_rejects_neighbor_address() {
+        let (tx, mut rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            while let Some(update) = rx.recv().await {
+                if let RibUpdate::QueryRoutesPage { reply, .. } = update {
+                    let _ = reply.send(Ok(RoutePage {
+                        routes: Vec::new(),
+                        total: 0,
+                        has_more: false,
+                        version: RoutePageVersion::default(),
+                        injection: Vec::new(),
+                        peer_scope: rustbgpd_rib::PeerScope::default(),
+                        releasing: [false; 2],
+                    }));
+                }
+            }
+        });
+        let svc = RibService::new(tx);
+        let err = svc
+            .list_best_routes(Request::new(proto::ListRoutesRequest {
+                neighbor_address: "198.51.100.1".to_string(),
+                ..list_routes_request()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(err.message(), "neighbor_address is not valid for best view");
     }
 }
 
