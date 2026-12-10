@@ -195,11 +195,16 @@ resolved.
     outbound credit, in one RIB turn that grows with the family's table.
 
 - **Bulk unicast input delays an unrelated UPDATE past the 50 ms target at
-  one measured route-server shape.** On release candidate `0413cfd82`, the
-  longest wait in the bulk window was 131 ms in one run. On the earlier
-  main `7d24a5ac3` (untagged, after v0.84.0), it was 115–123 ms over five
-  runs. The project's target is under 50 ms, so this is a miss, not a
-  pass. Each figure is a run's worst wait, not a typical one.
+  one measured route-server shape.** On v0.86.0 the longest wait in the
+  bulk window was 468 ms in one run, and later main measures about the
+  same. The earlier measurements were 131 ms in one run on release
+  candidate `0413cfd82` (v0.85.0) and 115–123 ms over five runs on main
+  `7d24a5ac3` (untagged, after v0.84.0). The rise in v0.86.0 comes from
+  bounding small UPDATE envelopes in the shared ingest queue, described in
+  the reload entry below. In untimed runs on later main, a quieter sender
+  (one UPDATE in flight, one every 250 ms) waited at most 111–130 ms in
+  this window. The project's target is under 50 ms, so this is a miss, not
+  a pass. Each figure is a run's worst wait, not a typical one.
   All runs used one lab host and the skewed pacing-window workload in
   the [reload-stall harness](../../bench/scale/reloadstall/README.md): 700
   route-server clients and a base table of 400,400 IPv4 prefixes in total
@@ -220,14 +225,38 @@ resolved.
   does not cover reloads. See the [bulk-window maxima](../perf/rib-pacing-waits-2026-12.md#bulk-input-and-policy-reloads).
 
 - **Policy reloads can delay unrelated route updates even when readiness
-  stays responsive.** At 700 clients and 400,400 IPv4 routes, the release
-  candidate `0413cfd82` measured worst waits of 45 and 60 ms in its two
-  reload windows in one run; the earlier `7d24a5ac3` runs measured
-  49.9–64.0 ms. When every client's export policy changed at each reload,
-  the whole-reload maximum was 52.6 ms (21.5 ms inside the transition
-  fence) on `373b9ff18`, with the shorter commit path in this release.
-  Before that change, the same full change measured 341–363 ms per reload
-  on `afbcac6b6`. See the [reload measurements and later comparison](../perf/rib-pacing-waits-2026-12.md#bulk-input-and-policy-reloads).
+  stays responsive.** At 700 clients and 400,400 IPv4 routes, in the same
+  harness and workload as the bulk entry above, v0.86.0 measured worst
+  waits of 310 and 317 ms in its two reload windows in one run, and later
+  main measures about 300 ms. After v0.86.0, a change that lets a reload's
+  pre-staging work yield on the RIB's flush budget brought the first
+  reload window's worst wait to 216–234 ms, against 298–371 ms on its
+  parent; the second window varied more, from 45 to 254 ms. The project's
+  target is under 50 ms, so this is a miss, not a pass.
+  Two fixes in v0.86.0 account for the rise from the earlier
+  measurements. A route-refresh request is now answered while a shared
+  export encode runs, so the refresh answers overlap the encode and the
+  RIB works through queued UPDATEs more slowly during a reload. Small
+  UPDATE envelopes in the shared ingest queue are now bounded: a source
+  with more than two small envelopes still queued toward the RIB waits for
+  ingest credit behind bulk and refresh envelopes. The harness's unrelated
+  sender, one UPDATE every 20 ms, is such a source; about three quarters
+  of its reload-window wait was this ingest-credit metering. A sender with
+  no more than two small UPDATE envelopes queued is not metered. In four
+  untimed runs on later main, after the pre-staging change, such a sender
+  (one UPDATE in flight, one every 250 ms) never waited for ingest credit
+  and waited at most 25–55 ms per reload window, behind queued
+  route-refresh answers in the RIB, and 111–130 ms in the bulk window.
+  Work continues on the reload-window waits; there is no known workaround.
+  The earlier measurement, on release candidate `0413cfd82` (v0.85.0), was
+  45 and 60 ms in one run, and the `7d24a5ac3` runs measured 49.9–64.0 ms.
+  When every client's export policy changed at each reload, the
+  whole-reload maximum was 52.6 ms (21.5 ms inside the transition fence)
+  on `373b9ff18`, with the shorter commit path; before that change, the
+  same full change measured 341–363 ms per reload on `afbcac6b6`. Both
+  full-change runs predate v0.86.0. These results do not cover
+  other client counts, table sizes, address families, hardware or
+  versions. See the [reload measurements and later comparison](../perf/rib-pacing-waits-2026-12.md#bulk-input-and-policy-reloads).
 
 - **A burst of peers negotiating IPv4 unicast and FlowSpec can delay other
   updates during initial replay, even with no FlowSpec routes.** With 32
