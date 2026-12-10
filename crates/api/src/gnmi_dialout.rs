@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use rustbgpd_telemetry::BgpMetrics;
-use tokio_stream::{StreamExt, wrappers::ReceiverStream};
+use tokio_stream::StreamExt;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 use tracing::{debug, error, info, warn};
 use zeroize::Zeroizing;
@@ -36,7 +36,7 @@ use zeroize::Zeroizing;
 use crate::gnmi;
 use crate::gnmi_dialout_proto::gnmi_dialout_client::GnmiDialoutClient;
 pub use crate::gnmi_service::GnmiService;
-use crate::gnmi_service::validate_stream_subscription_list;
+use crate::gnmi_service::{SubscribeQueueProbe, validate_stream_subscription_list};
 
 /// How long a single connection attempt may sit in TCP/TLS/HTTP-2
 /// establishment before it counts as failed and enters backoff.
@@ -449,19 +449,11 @@ fn session_restarts_backoff(outcome: &Result<(), SessionError>) -> bool {
     )
 }
 
-fn subscription_queue_depth(
-    probe: &tokio::sync::mpsc::WeakSender<Result<gnmi::SubscribeResponse, tonic::Status>>,
-) -> usize {
-    probe.upgrade().map_or(0, |sender| {
-        sender.max_capacity().saturating_sub(sender.capacity())
-    })
+fn subscription_queue_depth(probe: &SubscribeQueueProbe) -> usize {
+    probe.queued_items()
 }
 
-fn refresh_queue_depth(
-    metrics: &BgpMetrics,
-    target: &str,
-    probe: &tokio::sync::mpsc::WeakSender<Result<gnmi::SubscribeResponse, tonic::Status>>,
-) {
+fn refresh_queue_depth(metrics: &BgpMetrics, target: &str, probe: &SubscribeQueueProbe) {
     metrics.set_gnmi_dialout_queue_depth(target, subscription_queue_depth(probe));
 }
 
@@ -526,7 +518,7 @@ async fn publish_session(
     let published = Arc::new(AtomicBool::new(false));
     let failure = Arc::new(Mutex::new(None::<tonic::Status>));
     let (published_flag, failure_slot) = (Arc::clone(&published), Arc::clone(&failure));
-    let outbound = ReceiverStream::new(subscription.responses).map_while(move |item| match item {
+    let outbound = subscription.responses.map_while(move |item| match item {
         Ok(response) => {
             #[cfg(test)]
             let _writes_done = outbound_poll_gate(&publish_series.target);
@@ -1354,7 +1346,7 @@ mod tests {
     async fn queue_probe_tracks_bounded_subscription_backlog() {
         let metrics = BgpMetrics::new();
         metrics.set_gnmi_dialout_connected("collector-queue", false);
-        let (tx, mut rx) = mpsc::channel(2);
+        let (tx, mut rx) = crate::gnmi_service::subscribe_channel(2);
         let probe = tx.downgrade();
 
         refresh_queue_depth(&metrics, "collector-queue", &probe);
