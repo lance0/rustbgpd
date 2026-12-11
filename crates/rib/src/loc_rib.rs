@@ -1669,9 +1669,10 @@ impl LocRib {
 }
 
 /// Three-tier stale ranking for EVPN: fresh (0) > GR-stale (1) > LLGR-stale (2),
-/// via [`crate::best_path::stale_tier`] (a received `LLGR_STALE` ranks 2).
+/// matching unicast `stale_tier` (a received `LLGR_STALE` community ranks 2).
 /// Lower value = more preferred.
-fn evpn_stale_rank(route: &EvpnRibRoute) -> u8 {
+#[must_use]
+pub fn evpn_stale_rank(route: &EvpnRibRoute) -> u8 {
     crate::best_path::stale_tier(route.is_stale, route.is_llgr_stale, || {
         route.attributes.summary().llgr_stale
     })

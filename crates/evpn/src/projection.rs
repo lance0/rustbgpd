@@ -19,17 +19,23 @@
 //! with the same `(VNI, MAC)` only briefly during MAC mobility
 //! transitions, but the function tolerates it deterministically:
 //!
-//! 1. Higher [`ProjectedEvpnRoute::mobility_sequence`] wins. RFC 7432
+//! 1. Fresh sticky beats non-sticky: a route with
+//!    [`ProjectedEvpnRoute::sticky`] set (RFC 7432 §15.2; callers set
+//!    this only for fresh routes) outranks any non-sticky contender
+//!    regardless of sequence number.
+//! 2. Higher [`ProjectedEvpnRoute::mobility_sequence`] wins. RFC 7432
 //!    §15 puts the higher seq in the more recent advertisement and
 //!    treats an absent sequence as zero.
-//! 2. On equal effective sequence, the route whose `next_hop`
-//!    sorts lower wins. RFC 7432 §15 resolves an equal-sequence
-//!    contest between PEs by the lowest PE IP address.
-//! 3. The RFC leaves a tie between two routes from the same VTEP at the
-//!    same sequence open (for example the same MAC under two RDs, or
-//!    with different ESIs). The lower RD, then ESI, Ethernet Tag, host
-//!    IP, label and MAC wins, then an explicit zero beats an absent
-//!    sequence, so the winner never depends on input order.
+//! 3. On equal sticky bit and effective sequence (for example when
+//!    multiple leaves advertise the same static gateway MAC as sticky),
+//!    the route whose `next_hop` sorts lower wins. RFC 7432 §15
+//!    resolves an equal-sequence contest between PEs by the lowest PE
+//!    IP address.
+//! 4. The RFC leaves a tie between two routes from the same VTEP at the
+//!    same sticky bit and sequence open (for example the same MAC under
+//!    two RDs, or with different ESIs). The lower RD, then ESI, Ethernet
+//!    Tag, host IP, label and MAC wins, then an explicit zero beats an
+//!    absent sequence, so the winner never depends on input order.
 //!
 //! [`ProjectedEvpnRoute::preference_cmp`] is the single definition of
 //! this order.
@@ -71,6 +77,11 @@ pub struct ProjectedEvpnRoute {
     /// MAC mobility sequence (RFC 7432 §15) if the originating route
     /// carried a `MAC Mobility` extended community.
     pub mobility_sequence: Option<u32>,
+    /// Effective static/sticky flag (RFC 7432 §7.7 / §15.2) from the
+    /// `MAC Mobility` extended community. Callers set this only for fresh
+    /// routes (never for GR-stale, LLGR-stale, or received `LLGR_STALE`
+    /// routes); `false` when no `MAC Mobility` extended community is present.
+    pub sticky: bool,
     /// Ethernet Segment Identifier carried on the Type 2 NLRI.
     /// `EthernetSegmentIdentifier::ZERO` for single-homed CEs;
     /// non-zero when the originator advertises the MAC as part of a
@@ -432,19 +443,25 @@ impl ProjectedEvpnRoute {
     /// Total preference order between two Type 2 candidates for the same
     /// `(VNI, MAC)`; `Ordering::Greater` means `self` is preferred.
     ///
-    /// Higher mobility sequence wins (RFC 7432 §15, `None` means zero),
-    /// then the lower `next_hop` (RFC 7432 §15: lowest PE IP on
+    /// Fresh sticky routes (RFC 7432 §15.2) outrank any non-sticky route
+    /// regardless of sequence. When both candidates share the same sticky
+    /// bit, higher mobility sequence wins (RFC 7432 §15, `None` means
+    /// zero), then the lower `next_hop` (RFC 7432 §15: lowest PE IP on
     /// equal sequence). The RFC leaves ties between routes from the same
     /// VTEP open; those fall to the lower `rd`, `esi`, `ethernet_tag`,
     /// `host_ip`, `label1` and `mac`, in that order. Finally, an explicit
-    /// zero wins over an absent sequence. Every field takes
-    /// part, so only identical routes compare `Equal` and the winner is
-    /// independent of the order candidates are seen in.
+    /// zero wins over an absent sequence. Every field takes part, so only
+    /// identical routes compare `Equal` and the winner is independent of
+    /// the order candidates are seen in.
     #[must_use]
     pub fn preference_cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.mobility_sequence
-            .unwrap_or(0)
-            .cmp(&other.mobility_sequence.unwrap_or(0))
+        self.sticky
+            .cmp(&other.sticky)
+            .then_with(|| {
+                self.mobility_sequence
+                    .unwrap_or(0)
+                    .cmp(&other.mobility_sequence.unwrap_or(0))
+            })
             .then_with(|| other.next_hop.cmp(&self.next_hop))
             .then_with(|| other.rd.cmp(&self.rd))
             .then_with(|| other.esi.cmp(&self.esi))
@@ -536,6 +553,7 @@ mod tests {
             label1: label(v),
             next_hop: ipa(dst),
             mobility_sequence: seq,
+            sticky: false,
             esi: rustbgpd_wire::EthernetSegmentIdentifier::ZERO,
             ethernet_tag: rustbgpd_wire::EthernetTagId(0),
         }
@@ -1270,5 +1288,72 @@ mod tests {
         let a = project_evpn_routes(&one_local(100), routes_a);
         let b = project_evpn_routes(&one_local(100), routes_b);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn sticky_outranks_higher_sequence_non_sticky_in_both_orders() {
+        let mut sticky = route(100, 1, "10.0.0.4", Some(0));
+        sticky.rd = rd(65001, 100);
+        sticky.sticky = true;
+        let mut non_sticky = route(100, 1, "10.0.0.2", Some(9));
+        non_sticky.rd = rd(65002, 100);
+
+        assert!(sticky.preference_cmp(&non_sticky).is_gt());
+        assert!(non_sticky.preference_cmp(&sticky).is_lt());
+
+        for routes in [
+            vec![sticky.clone(), non_sticky.clone()],
+            vec![non_sticky, sticky],
+        ] {
+            let table = project_evpn_routes(&one_local(100), routes);
+            let entry = table.get(vni(100), mac(1)).unwrap();
+            assert_eq!(entry.remote_vtep_ip, ipa("10.0.0.4"));
+            assert_eq!(entry.mobility_sequence, Some(0));
+        }
+    }
+
+    #[test]
+    fn both_sticky_tie_breaks_by_lower_next_hop_in_both_orders() {
+        let mut lower_nh = route(100, 1, "10.0.0.2", Some(0));
+        lower_nh.rd = rd(65002, 100);
+        lower_nh.sticky = true;
+        let mut higher_nh = route(100, 1, "10.0.0.3", Some(0));
+        higher_nh.rd = rd(65001, 100);
+        higher_nh.sticky = true;
+
+        assert!(lower_nh.preference_cmp(&higher_nh).is_gt());
+        assert!(higher_nh.preference_cmp(&lower_nh).is_lt());
+
+        for routes in [
+            vec![lower_nh.clone(), higher_nh.clone()],
+            vec![higher_nh, lower_nh],
+        ] {
+            let table = project_evpn_routes(&one_local(100), routes);
+            let entry = table.get(vni(100), mac(1)).unwrap();
+            assert_eq!(entry.remote_vtep_ip, ipa("10.0.0.2"));
+        }
+    }
+
+    #[test]
+    fn both_sticky_prefers_higher_sequence_in_both_orders() {
+        let mut lower_seq = route(100, 1, "10.0.0.2", Some(1));
+        lower_seq.rd = rd(65001, 100);
+        lower_seq.sticky = true;
+        let mut higher_seq = route(100, 1, "10.0.0.4", Some(3));
+        higher_seq.rd = rd(65002, 100);
+        higher_seq.sticky = true;
+
+        assert!(higher_seq.preference_cmp(&lower_seq).is_gt());
+        assert!(lower_seq.preference_cmp(&higher_seq).is_lt());
+
+        for routes in [
+            vec![lower_seq.clone(), higher_seq.clone()],
+            vec![higher_seq, lower_seq],
+        ] {
+            let table = project_evpn_routes(&one_local(100), routes);
+            let entry = table.get(vni(100), mac(1)).unwrap();
+            assert_eq!(entry.remote_vtep_ip, ipa("10.0.0.4"));
+            assert_eq!(entry.mobility_sequence, Some(3));
+        }
     }
 }
