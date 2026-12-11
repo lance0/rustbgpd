@@ -618,6 +618,8 @@ impl<'a> SighupMutationProgress<'a> {
     }
 
     fn pending_evpn_restart(&self, current: &Config, desired: &Config) {
+        let Some(trace) = &self.trace else { return };
+        let mut trace = trace.lock().expect("SIGHUP trace poisoned");
         for (changed, field) in [
             (
                 current.evpn_instances != desired.evpn_instances,
@@ -637,7 +639,13 @@ impl<'a> SighupMutationProgress<'a> {
             ),
         ] {
             if changed {
-                self.pending_restart(field);
+                trace
+                    .pending_restart_required_fields
+                    .insert(field.to_owned());
+            } else {
+                // An RPC between preflight and sequential apply may have
+                // brought a previously held section in line with the file.
+                trace.pending_restart_required_fields.remove(field);
             }
         }
     }
@@ -2639,12 +2647,40 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         );
     }
 
-    if let Err(error) = new_config.validate() {
+    // Validate the *combined* runtime projection. Both a held IP-VRF and a
+    // startup-managed VRF can still own a table the file gives to the FIB.
+    let binding_changes = config::managed_svd_binding_changes(current, &new_config);
+    let svd_pinned = !binding_changes.is_empty();
+    if svd_pinned {
+        for change in &binding_changes {
+            progress.pending_restart(change);
+            error!("{change} requires restart; keeping the committed EVPN runtime model");
+        }
+        if let Some(apply) = evpn_runtime_apply {
+            apply.copy_committed_evpn_fields_to(&mut new_config);
+        } else {
+            copy_evpn_runtime_fields(&mut new_config, current);
+        }
+        progress.pending_evpn_restart(&new_config, &desired_config);
+    }
+    if new_config.managed_netdevs != current.managed_netdevs {
+        progress.pending_restart("[managed_netdevs]");
         error!(
-            error = %error,
-            "reload pinning produced an invalid runtime configuration; refusing reload before any runtime actor mutation. Restart rustbgpd to change startup-owned TCP authentication, MSS, or BFD profile boundaries"
+            "[managed_netdevs] changed — the ADR-0091 managed-netdev lifecycle \
+             reads this table once at startup. Restart rustbgpd to apply; the \
+             dataplane keeps reconciling the startup netdev set until then."
         );
-        return clean_reload_failure("reload.validate", error.to_string());
+        new_config.managed_netdevs = current.managed_netdevs.clone();
+    }
+    if let Err(error) = new_config.validate() {
+        let message = match binding_changes.first() {
+            Some(change) => {
+                format!("{change} requires restart; holding the committed EVPN model: {error}")
+            }
+            None => error.to_string(),
+        };
+        error!(error = %message, "reload pinning produced an invalid runtime configuration; refusing reload before any runtime actor mutation");
+        return clean_reload_failure("reload.validate", message);
     }
 
     let dialout_targets = match config::gnmi_dialout_targets(&new_config) {
@@ -2692,31 +2728,6 @@ async fn reload_config_with_tcp_ao_recorded_inner(
              keeps its startup configuration until then."
         );
         new_config.inbound_admission = current.inbound_admission.clone();
-    }
-    // Pin the coupled EVPN model before choosing the executor. Otherwise
-    // an unrelated generation edit would be rejected as a mixed reload.
-    let binding_changes = config::managed_svd_binding_changes(current, &new_config);
-    let svd_pinned = !binding_changes.is_empty();
-    if svd_pinned {
-        progress.pending_evpn_restart(current, &new_config);
-        for change in binding_changes {
-            progress.pending_restart(&change);
-            error!("{change} requires restart; keeping the committed EVPN runtime model");
-        }
-        if let Some(apply) = evpn_runtime_apply {
-            apply.copy_committed_evpn_fields_to(&mut new_config);
-        } else {
-            copy_evpn_runtime_fields(&mut new_config, current);
-        }
-    }
-    if new_config.managed_netdevs != current.managed_netdevs {
-        progress.pending_restart("[managed_netdevs]");
-        error!(
-            "[managed_netdevs] changed — the ADR-0091 managed-netdev lifecycle \
-             reads this table once at startup. Restart rustbgpd to apply; the \
-             dataplane keeps reconciling the startup netdev set until then."
-        );
-        new_config.managed_netdevs = current.managed_netdevs.clone();
     }
     // `[[fib_tables]]` is hot-applied to the running FIB reconciler below
     // (after the honor knobs), ack-gated on the actor accepting the new set —
@@ -3441,8 +3452,24 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             EvpnRuntimeReloadTerminal::Unchanged => {
                 // ApplyEvpnRuntime may have committed other EVPN changes
                 // since the peer-manager snapshot. Never replay that snapshot.
-                if svd_pinned {
+                if svd_pinned && evpn_runtime_changed(&new_config, &attempt.baseline) {
                     copy_evpn_runtime_fields(&mut new_config, &attempt.baseline);
+                    progress.pending_evpn_restart(&new_config, &desired_config);
+                    if let Err(error) = new_config.validate() {
+                        let message = format!(
+                            "EVPN changed during reload while {} requires restart: {error}",
+                            binding_changes[0]
+                        );
+                        if !progress.accepted_effect {
+                            return clean_reload_failure("reload.validate", message);
+                        }
+                        return fenced_reload_failure(
+                            &progress,
+                            "reload.validate",
+                            ReloadStepError::Rejected(message),
+                            RuntimeConfigFenceReason::KnownDivergence,
+                        );
+                    }
                 }
                 if let Some(trace) = &progress.trace {
                     trace
@@ -5703,6 +5730,109 @@ bridge = "br100"
         check_managed_svd_reload(Some(200), Some(300), "VLAN 20 -> VNI 300").await;
     }
 
+    const BLUE_IP_VRF: &str = r#"
+[[evpn_ip_vrfs]]
+name = "tenant-blue"
+vni = 5000
+rd = "65000:5000"
+route_targets = ["65000:5000"]
+local_vtep_ip = "10.0.0.100"
+router_mac = "02:00:00:00:00:01"
+vrf_device = "vrf-blue"
+l3vxlan_device = "vni5000"
+table_id = 5000
+"#;
+
+    #[tokio::test]
+    async fn managed_svd_pin_rejects_fib_collision_before_dispatch() {
+        check_pinned_table(BLUE_IP_VRF, "[[evpn_ip_vrfs]]").await;
+        check_pinned_table(
+            "\n[[managed_netdevs.vrfs]]\nname = \"vrf-blue\"\ntable_id = 5000\n",
+            "[managed_netdevs]",
+        )
+        .await;
+    }
+
+    async fn check_pinned_table(owner: &str, field: &str) {
+        let source = managed_svd_source(Some(200));
+        let initial = load_config_from_toml("svd-start", &(source + owner));
+        let (apply, coordinator) = evpn_reload_apply(&initial, Ok(()));
+        let generation = coordinator.lock().unwrap().model().generation();
+        let desired = managed_svd_source(Some(300))
+            + "\n[[fib_tables]]\nname = \"edge\"\ntable_id = 5000\nmetric = 200\n";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, desired).unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let (fib, mut fib_rx) = mpsc::channel(1);
+        let trace: SighupReloadTraceHandle = Arc::default();
+        let outcome = tokio::select! {
+            outcome = reload_config_recorded(
+                path.to_str().unwrap(), &initial, None, None, &tx, Some(&fib),
+                Some(&apply), Some(trace.clone()),
+            ) => outcome,
+            _ = fib_rx.recv() => panic!("FIB actor received the held IP-VRF's table"),
+            _ = rx.recv() => panic!("peer manager received an invalid candidate"),
+        };
+        let SighupReloadOutcome::CleanNoEffect(error) = outcome else {
+            panic!("invalid pinned runtime must be rejected");
+        };
+        let message = error.to_string();
+        for detail in ["vx-svd", "restart", "5000", "fib_tables"] {
+            assert!(message.contains(detail), "{message}");
+        }
+        assert_eq!(coordinator.lock().unwrap().model().generation(), generation);
+        assert!(
+            trace
+                .lock()
+                .unwrap()
+                .pending_restart_required_fields
+                .contains(field)
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_svd_receipt_uses_committed_ip_vrfs() {
+        let source = managed_svd_source(Some(200));
+        let initial = load_config_from_toml("svd-start", &source);
+        let (apply, _) = evpn_reload_apply(&initial, Ok(()));
+        let live = load_config_from_toml("svd-api", &(source + BLUE_IP_VRF));
+        apply.apply_config(&live).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let (tx, _rx) = mpsc::channel(1);
+        for (vrfs, held) in [("", true), (BLUE_IP_VRF, false)] {
+            std::fs::write(&path, managed_svd_source(Some(300)) + vrfs).unwrap();
+            let trace: SighupReloadTraceHandle = Arc::default();
+            let authority = reload_config_recorded(
+                path.to_str().unwrap(),
+                &initial,
+                None,
+                None,
+                &tx,
+                None,
+                Some(&apply),
+                Some(trace.clone()),
+            )
+            .await
+            .expect("remap must be pinned");
+            assert_eq!(authority.runtime.evpn_ip_vrfs, live.evpn_ip_vrfs);
+            let record = crate::last_sighup_record(
+                std::time::SystemTime::now(),
+                &Ok(Ok(authority)),
+                &trace.lock().unwrap(),
+            );
+            assert_eq!(
+                record
+                    .pending_restart_required_fields
+                    .iter()
+                    .any(|field| field == "[[evpn_ip_vrfs]]"),
+                held,
+                "{record:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn managed_svd_diff_allows_independent_generation_and_same_bindings() {
         let source = managed_svd_source(None);
@@ -7141,20 +7271,7 @@ local_vtep_ip = "10.0.0.1"
 
     #[tokio::test]
     async fn rejected_ip_vrf_reload_reports_only_changed_kernel_identity_fields() {
-        let source = format!(
-            r#"{EVPN_VNI_100_TOML}
-[[evpn_ip_vrfs]]
-name = "tenant-blue"
-vni = 5000
-rd = "65000:5000"
-route_targets = ["65000:5000"]
-local_vtep_ip = "10.0.0.100"
-router_mac = "02:00:00:00:00:01"
-vrf_device = "vrf-blue"
-l3vxlan_device = "vni5000"
-table_id = 5000
-"#
-        );
+        let source = format!("{EVPN_VNI_100_TOML}{BLUE_IP_VRF}");
         let initial = load_config_from_toml("reload-ip-vrf-identity", &source);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
