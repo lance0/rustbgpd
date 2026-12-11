@@ -29,7 +29,8 @@ api            ──► wire, fsm, rib, policy, transport, telemetry, evpn, rpk
 cli            ──► wire, policy, tls    (dev tests also use api, evpn, bmp, telemetry)
 ```
 
-The daemon binary (`src/`) depends on every crate above except `cli`; it wires them
+The daemon binary (`src/`) depends directly on every crate above except `cli` and
+`tls` (it reaches `tls` (`rustbgpd-tls`) only indirectly through `api`); it wires them
 together and owns the runtime actors that are not themselves crates (the
 unicast Linux FIB, the BFD socket actor, and the EVPN dataplane glue).
 The other workspace members, the `bench/` harnesses, the `examples/`

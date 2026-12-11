@@ -107,6 +107,7 @@ mod unix {
     use std::net::IpAddr;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use ureq::Agent;
@@ -402,7 +403,7 @@ mod unix {
         Ok(Zeroizing::new(text.to_owned()))
     }
 
-    fn agent(timeout: Duration) -> Result<Agent> {
+    pub(super) fn agent(timeout: Duration) -> Result<Agent> {
         if !(Duration::from_secs(1)..=Duration::from_secs(300)).contains(&timeout) {
             return Err(Error::Refused("request timeout must be 1..=300 seconds"));
         }
@@ -415,6 +416,9 @@ mod unix {
             .tls_config(
                 TlsConfig::builder()
                     .provider(TlsProvider::Rustls)
+                    .unversioned_rustls_crypto_provider(Arc::new(
+                        rustls::crypto::aws_lc_rs::default_provider(),
+                    ))
                     .root_certs(RootCerts::PlatformVerifier)
                     .build(),
             )
@@ -879,3 +883,30 @@ pub(crate) use unix::{
 };
 #[cfg(unix)]
 pub use unix::{resume, run};
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::time::Duration;
+
+    use rustls::NamedGroup;
+
+    #[test]
+    fn lifecycle_agent_passes_explicit_pq_preferring_provider() {
+        let agent = super::unix::agent(Duration::from_secs(5)).expect("valid timeout");
+        let provider = agent
+            .config()
+            .tls_config()
+            .unversioned_rustls_crypto_provider()
+            .as_ref()
+            .expect("ureq TlsConfig must carry an explicit rustls CryptoProvider");
+        let groups: Vec<NamedGroup> = provider
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(groups.first().copied(), Some(NamedGroup::X25519MLKEM768));
+        assert!(groups.contains(&NamedGroup::X25519));
+        assert!(groups.contains(&NamedGroup::secp256r1));
+        assert!(groups.contains(&NamedGroup::secp384r1));
+    }
+}

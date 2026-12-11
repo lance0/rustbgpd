@@ -526,12 +526,6 @@ fn lifecycle_exit(
     reason = "the entrypoint keeps subcommand dispatch, argument validation, and exit-code mapping together"
 )]
 fn main() -> ExitCode {
-    // ureq's rustls ships without a crypto provider: install the workspace's
-    // one provider here once, so IXP Manager HTTPS keeps the same stack as
-    // the daemon's listener.
-    rustls::crypto::aws_lc_rs::default_provider()
-        .install_default()
-        .expect("process-default TLS provider installs once");
     if let Some(args) = parse_status() {
         let binding = match args.host.binding() {
             Ok(binding) => binding,

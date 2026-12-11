@@ -1842,17 +1842,10 @@ mod tests {
                     "{groups:?}"
                 );
             }
-            // The stock aws-lc-rs client sends an X25519 share and also
-            // lists the ML-KEM hybrids and P-384: one HelloRetryRequest
-            // moves it onto P-384.
-            let stock = rustls::crypto::aws_lc_rs::default_provider();
-            assert!(
-                stock
-                    .kx_groups
-                    .iter()
-                    .any(|group| group.name() == NamedGroup::secp384r1)
-            );
-            let outcome = handshake(&fixture, stock, TLS13).await;
+            // A classical client that sends an X25519 share and also lists
+            // P-384 is moved onto P-384 by one HelloRetryRequest.
+            let classical_hrr = client(&[NamedGroup::X25519, NamedGroup::secp384r1]);
+            let outcome = handshake(&fixture, classical_hrr, TLS13).await;
             assert_eq!(outcome.server, Ok(NamedGroup::secp384r1));
             assert_eq!(
                 outcome.client,
@@ -1860,6 +1853,26 @@ mod tests {
                     HandshakeKind::FullWithHelloRetryRequest,
                     ProtocolVersion::TLSv1_3
                 ))
+            );
+            // The stock aws-lc-rs client prefers the X25519MLKEM768 hybrid
+            // (keeping the classical groups behind it) and negotiates the
+            // hybrid in one round trip without a HelloRetryRequest.
+            let stock = rustls::crypto::aws_lc_rs::default_provider();
+            assert_eq!(
+                stock.kx_groups.first().map(|group| group.name()),
+                Some(NamedGroup::X25519MLKEM768)
+            );
+            assert!(
+                stock
+                    .kx_groups
+                    .iter()
+                    .any(|group| group.name() == NamedGroup::secp384r1)
+            );
+            let outcome = handshake(&fixture, stock, TLS13).await;
+            assert_eq!(outcome.server, Ok(NamedGroup::X25519MLKEM768));
+            assert_eq!(
+                outcome.client,
+                Ok((HandshakeKind::Full, ProtocolVersion::TLSv1_3))
             );
         }
 
