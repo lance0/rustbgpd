@@ -68,9 +68,11 @@ mod l3_adoption;
 pub mod link_carrier;
 mod links;
 mod managed_netdev;
+pub mod netlink_request;
 pub mod nexthop_raw;
 mod notify;
 mod probe;
+mod request;
 mod routes;
 mod vlan_tunnel;
 
@@ -84,6 +86,7 @@ const IP_NEIGHBOUR_MAC_CACHE_LIMIT: usize = 16_384;
 /// `probe()` and the FDB dump pass see consistent state.
 pub struct LinuxDataplane {
     handle: Handle,
+    fdb_request: request::FdbRequest,
     /// Last full link inventory from a successful dump. `probe` reads
     /// this to resolve bridge names to ifindex without hammering
     /// netlink. Wrapped in `Mutex` because the trait methods take
@@ -159,6 +162,7 @@ impl LinuxDataplane {
     where
         F: Fn(&'static str) + Send + Sync + 'static,
     {
+        let fdb_request = request::FdbRequest::connect()?;
         let (mut connection, handle, messages) =
             rtnetlink::new_connection().map_err(DataplaneError::Io)?;
 
@@ -296,6 +300,7 @@ impl LinuxDataplane {
 
         Ok(Self {
             handle,
+            fdb_request,
             link_cache,
             local_mac_rx: Some(local_mac_rx),
             kernel_event_rx,
@@ -547,7 +552,7 @@ impl Dataplane for LinuxDataplane {
             *guard = Arc::clone(&cache);
             cache
         };
-        let fdb_entries = fdb::dump_fdb(&self.handle, &cache).await?;
+        let fdb_entries = fdb::dump_fdb(&mut self.fdb_request, &cache).await?;
         let mut snap = KernelSnapshot::new();
         snap.local_fdb = fdb_entries.local;
         for ((vni, _vlan, _mac), entry) in fdb_entries.unicast {
@@ -714,7 +719,16 @@ impl Dataplane for LinuxDataplane {
         desired: Option<IpAddr>,
     ) -> Result<(), DataplaneError> {
         let cache = link_cache_snapshot(&self.link_cache).await;
-        fdb::apply_remote_self(&self.handle, &cache, vni, mac, vlan, expected, desired).await
+        fdb::apply_remote_self(
+            &mut self.fdb_request,
+            &cache,
+            vni,
+            mac,
+            vlan,
+            expected,
+            desired,
+        )
+        .await
     }
 
     async fn apply(&mut self, op: &DataplaneOp) -> Result<(), DataplaneError> {
@@ -733,21 +747,21 @@ impl Dataplane for LinuxDataplane {
             }
             DataplaneOp::AddPeerSyncFdb { .. } | DataplaneOp::RemovePeerSyncFdb { .. } => {
                 let cache = link_cache_snapshot(&self.link_cache).await;
-                fdb::apply_peer_sync_op(&self.handle, &cache, op).await
+                fdb::apply_peer_sync_op(&mut self.fdb_request, &cache, op).await
             }
             DataplaneOp::AddRemoteFdb { .. }
             | DataplaneOp::UpdateRemoteFdb { .. }
             | DataplaneOp::RemoveRemoteFdb { .. } => {
                 let cache = link_cache_snapshot(&self.link_cache).await;
-                fdb::apply_op(&self.handle, &cache, op).await
+                fdb::apply_op(&mut self.fdb_request, &cache, op).await
             }
             DataplaneOp::AddFloodFdb { vni, dst } => {
                 let cache = link_cache_snapshot(&self.link_cache).await;
-                fdb::apply_flood_op(&self.handle, &cache, *vni, *dst, true).await
+                fdb::apply_flood_op(&mut self.fdb_request, &cache, *vni, *dst, true).await
             }
             DataplaneOp::RemoveFloodFdb { vni, dst } => {
                 let cache = link_cache_snapshot(&self.link_cache).await;
-                fdb::apply_flood_op(&self.handle, &cache, *vni, *dst, false).await
+                fdb::apply_flood_op(&mut self.fdb_request, &cache, *vni, *dst, false).await
             }
             DataplaneOp::AddRemoteIpRoute { .. }
             | DataplaneOp::RemoveRemoteIpRoute { .. }
@@ -789,6 +803,18 @@ impl Dataplane for LinuxDataplane {
                     .into(),
             )),
         }
+    }
+
+    async fn reap_remote_fdb(
+        &mut self,
+        vni: rustbgpd_evpn::EvpnInstanceId,
+        vlan: Option<u16>,
+        mac: MacAddress,
+        dst: Option<IpAddr>,
+        current: impl FnOnce() -> bool + Send,
+    ) -> Result<crate::dataplane::ReapOutcome, DataplaneError> {
+        let cache = link_cache_snapshot(&self.link_cache).await;
+        fdb::reap_remote_fdb(&mut self.fdb_request, &cache, vni, vlan, mac, dst, current).await
     }
 
     fn next_event(&mut self) -> impl Future<Output = Option<KernelEvent>> + Send {
@@ -1039,6 +1065,82 @@ fn map_nexthop_kernel_errno(errno: i32) -> DataplaneError {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    #[ignore = "requires iproute2 and permission to create a network namespace"]
+    async fn fdb_reconnect_preserves_multicast_feeds() {
+        use std::process::Command;
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        if std::env::var_os("EVPN_OBSERVER_TEST_INNER").is_none() {
+            let status = Command::new("unshare")
+                .args(["--net", "--"])
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "linux::tests::fdb_reconnect_preserves_multicast_feeds",
+                    "--ignored",
+                ])
+                .env("EVPN_OBSERVER_TEST_INNER", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        assert_ne!(
+            std::fs::read_link("/proc/self/ns/net").unwrap(),
+            std::fs::read_link("/proc/1/ns/net").unwrap()
+        );
+        let run = |script| {
+            assert!(
+                Command::new("sh")
+                    .args(["-ec", script])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        run("ip link set lo up
+             ip addr add 10.255.0.1/32 dev lo
+             ip link add br100 type bridge
+             ip link add vx100 type vxlan id 100 local 10.255.0.1 dstport 4789 nolearning
+             ip link add ac100 type dummy
+             ip link set vx100 master br100
+             ip link set ac100 master br100
+             ip link set br100 up
+             ip link set vx100 up
+             ip link set ac100 up");
+        let mut dp = LinuxDataplane::connect().await.unwrap();
+        let mut observations = dp.take_local_mac_rx().unwrap();
+        dp.fdb_request.retire().await;
+        dp.dump_snapshot()
+            .await
+            .expect("FDB dump on replacement socket");
+
+        let bound = Duration::from_secs(2);
+        run("ip route add 192.0.2.0/24 dev lo table 100 proto static");
+        assert!(matches!(
+            timeout(bound, dp.next_event()).await,
+            Ok(Some(KernelEvent::KernelStateChanged))
+        ));
+        run("ip link set vx100 mtu 1400");
+        assert!(matches!(
+            timeout(bound, dp.next_event()).await,
+            Ok(Some(KernelEvent::KernelStateChanged))
+        ));
+        run("bridge fdb add 02:00:00:00:00:09 dev ac100 master static");
+        timeout(bound, async {
+            loop {
+                if matches!(observations.recv().await.expect("original feed closed"),
+                    LocalMacObservation::Learned { vni, mac, .. }
+                    if vni.as_u32() == 100 && mac == rustbgpd_evpn::MacAddress::new([2, 0, 0, 0, 0, 9]))
+                {
+                    break;
+                }
+            }
+        }).await.expect("local MAC update after reconnect");
+    }
 
     /// Constructing the dataplane via `connect()` must not panic on
     /// hosts where the netlink socket fails (e.g., container without

@@ -649,6 +649,24 @@ impl KernelFdbEntry {
         self.flags.extern_learn && self.protocol.is_none_or(|p| p == RTPROT_BGP)
     }
 
+    /// `true` when the observed row still carries the shape this daemon
+    /// adopted for `dst`: ownership proof through
+    /// [`Self::is_owned_remote`], the same exact destination, no nexthop
+    /// alias, and — for a bridge-master-only adoption — the master leg
+    /// without a SELF row.
+    ///
+    /// A bridge-master-only row matches only when it carries positive
+    /// ownership evidence (the `NDA_PROTOCOL` stamp); an unstamped master
+    /// is another controller's leg and the reap must preserve it. A
+    /// repair-only SELF leg is a veto signal in `is_owned_remote`, so it
+    /// never matches an adoption either.
+    pub(crate) fn matches_adopted(&self, dst: Option<IpAddr>) -> bool {
+        self.is_owned_remote()
+            && self.nh_id.is_none()
+            && self.dst == dst
+            && (dst.is_some() || (self.flags.master && !self.flags.self_flag))
+    }
+
     /// A remote FDB row with no VXLAN destination or nexthop ID may be
     /// another controller's bridge-master leg. Its marker alone is not
     /// evidence of ownership. Local peer-sync entries have a separate contract.

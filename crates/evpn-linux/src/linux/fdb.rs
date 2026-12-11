@@ -41,10 +41,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::IpAddr;
 
-use futures::stream::{StreamExt, TryStreamExt};
-use netlink_packet_core::{
-    NLM_F_ACK, NLM_F_APPEND, NLM_F_CREATE, NLM_F_REQUEST, NetlinkMessage, NetlinkPayload, Nla,
-};
+use futures::stream::TryStreamExt;
+use netlink_packet_core::Nla;
 use netlink_packet_route::AddressFamily;
 use netlink_packet_route::RouteNetlinkMessage;
 use netlink_packet_route::neighbour::{
@@ -53,12 +51,14 @@ use netlink_packet_route::neighbour::{
 use netlink_packet_route::route::{RouteProtocol, RouteType};
 use rtnetlink::Handle;
 use rustbgpd_evpn::{EvpnInstanceId, MacAddress};
+use tokio::time::Instant;
 
 use crate::dataplane::{DataplaneOp, SelfLegAction, plan_self_leg};
 use crate::error::DataplaneError;
 use crate::snapshot::{ForeignFdbEntries, KernelFdbEntry, KernelFdbFlags, RTPROT_BGP};
 
 use super::links::{LinkCache, matching_svd_vxlan_ports, unique_fdb_vxlan_target_for_vni};
+use super::request::{self, DUMP_TIMEOUT, FdbRequest, FdbWrite};
 
 /// `NDA_NH_ID` neighbour attribute (kind = 13). Not exposed as a typed
 /// variant by `netlink-packet-route 0.32.1`; we read it via the
@@ -112,15 +112,36 @@ const NUD_NOARP_PERMANENT: u16 = NUD_NOARP | NUD_PERMANENT;
 /// list: one entry per VNI holding many destinations, each dumped as its
 /// own `NTF_SELF` row. They go to [`FdbDump::flood`] instead of the
 /// `(VNI, VLAN, MAC)` map, which would collapse them into one row.
+/// The accumulator is local, so a dump that never reaches a clean
+/// `NLMSG_DONE` cannot escape as a partial or empty snapshot.
 pub(crate) async fn dump_fdb(
-    handle: &Handle,
+    fdb_request: &mut FdbRequest,
     cache: &LinkCache,
 ) -> Result<FdbDump, DataplaneError> {
-    let mut out = UnicastRows::new();
-    let mut flood = Vec::new();
-    let mut local = BTreeMap::new();
-    let mut legacy = LegacyMasterCopies::new(cache);
-    let fixed_self_vlans = fixed_self_vlans(cache);
+    let mut rows = DumpRows::new(cache);
+    fdb_request
+        .dump(
+            request::neighbour_dump(AddressFamily::Bridge),
+            Instant::now() + DUMP_TIMEOUT,
+            &mut rows,
+            |message, rows| {
+                if let RouteNetlinkMessage::NewNeighbour(msg) = message {
+                    rows.absorb(msg);
+                }
+            },
+        )
+        .await
+        .map_err(|err| DataplaneError::Other(format!("FDB dump: {err}")))?;
+    Ok(rows.finish())
+}
+
+/// Observer-socket dump for [`guard_foreign_fdb`]'s FDB-NHG callers.
+///
+/// That path shares the observer connection, which drops `NLMSG_DONE`, so
+/// it keeps its pre-existing best-effort shape. The dataplane's own
+/// snapshot uses [`dump_fdb`] on the request connection.
+async fn dump_fdb_shared(handle: &Handle, cache: &LinkCache) -> Result<FdbDump, DataplaneError> {
+    let mut rows = DumpRows::new(cache);
     let mut req = handle.neighbours().get();
     req.message_mut().header.family = AddressFamily::Bridge;
     let mut stream = req.execute();
@@ -129,24 +150,58 @@ pub(crate) async fn dump_fdb(
         .await
         .map_err(|e| DataplaneError::Other(format!("fdb dump: {e}")))?
     {
-        let Some((mut key, mut entry)) = parse_fdb_entry(&msg, cache) else {
-            continue;
+        rows.absorb(&msg);
+    }
+    Ok(rows.finish())
+}
+
+/// Accumulated rows for one bridge FDB dump.
+///
+/// The legacy-copy pass can only classify a row after the whole dump, so
+/// the accumulators live outside [`FdbDump`] and [`finish`](Self::finish)
+/// publishes them in one step: a dump that never reaches a clean
+/// `NLMSG_DONE` cannot escape as a partial or empty snapshot.
+struct DumpRows<'a> {
+    cache: &'a LinkCache,
+    unicast: UnicastRows,
+    flood: Vec<(EvpnInstanceId, IpAddr, bool)>,
+    local: BTreeMap<(EvpnInstanceId, Option<u16>, MacAddress), (u32, KernelFdbEntry)>,
+    legacy: LegacyMasterCopies<'a>,
+    fixed_self_vlans: HashMap<u32, Option<u16>>,
+}
+
+impl<'a> DumpRows<'a> {
+    fn new(cache: &'a LinkCache) -> Self {
+        Self {
+            cache,
+            unicast: UnicastRows::new(),
+            flood: Vec::new(),
+            local: BTreeMap::new(),
+            legacy: LegacyMasterCopies::new(cache),
+            fixed_self_vlans: fixed_self_vlans(cache),
+        }
+    }
+
+    fn absorb(&mut self, msg: &NeighbourMessage) {
+        let cache = self.cache;
+        let Some((mut key, mut entry)) = parse_fdb_entry(msg, cache) else {
+            return;
         };
         if !cache.vxlan_ifindex_to_vni.contains_key(&msg.header.ifindex)
             && !cache.svd_vxlan_ifindexes.contains(&msg.header.ifindex)
         {
-            local.insert(key, (msg.header.ifindex, entry.clone()));
+            self.local.insert(key, (msg.header.ifindex, entry.clone()));
             // Ordinary remote mobility may replace a dynamic local learn; only
             // foreign static locals participate in its existing conflict gate.
             if entry.flags.extern_learn || !(entry.flags.permanent || entry.flags.noarp) {
-                continue;
+                return;
             }
         }
         if entry.mac == ZERO_MAC {
             if let Some(dst) = entry.dst {
-                flood.push((key.0, dst, entry.is_extern_learned()));
+                self.flood.push((key.0, dst, entry.is_extern_learned()));
             }
-            continue;
+            return;
         }
         // Fixed-VNI VXLAN dumps the self leg without NDA_VLAN even when the
         // write was VLAN-scoped. Join it to the explicitly bound bridge VLAN
@@ -154,29 +209,40 @@ pub(crate) async fn dump_fdb(
         if entry.vlan.is_none()
             && entry.flags.self_flag
             && (entry.dst.is_some() || entry.nh_id.is_some())
-            && let Some(&Some(vlan)) = fixed_self_vlans.get(&msg.header.ifindex)
+            && let Some(&Some(vlan)) = self.fixed_self_vlans.get(&msg.header.ifindex)
         {
             key.1 = Some(vlan);
             entry.vlan = Some(vlan);
         }
-        if legacy.is_candidate(msg.header.ifindex, &entry) {
-            legacy.copies.push((msg.header.ifindex, (key, entry)));
+        if self.legacy.is_candidate(msg.header.ifindex, &entry) {
+            self.legacy.copies.push((msg.header.ifindex, (key, entry)));
         } else {
-            insert_fdb_row(&mut out, (key, entry));
+            insert_fdb_row(&mut self.unicast, (key, entry));
         }
     }
-    legacy.finish(&mut out);
-    Ok(FdbDump {
-        unicast: out,
-        local,
-        flood,
-    })
+
+    fn finish(self) -> FdbDump {
+        let Self {
+            mut unicast,
+            flood,
+            local,
+            legacy,
+            ..
+        } = self;
+        legacy.finish(&mut unicast);
+        FdbDump {
+            local,
+            unicast,
+            flood,
+        }
+    }
 }
 
 /// All-zero MAC: the VXLAN driver's default-destination (flood) entry.
 const ZERO_MAC: MacAddress = MacAddress::new([0; 6]);
 
 /// Result of one bridge FDB dump.
+#[derive(Debug)]
 pub(crate) struct FdbDump {
     pub(crate) local: BTreeMap<(EvpnInstanceId, Option<u16>, MacAddress), (u32, KernelFdbEntry)>,
     /// Per-MAC rows keyed by `(VNI, VLAN, MAC)`.
@@ -193,11 +259,29 @@ pub(crate) async fn guard_foreign_fdb(
     mac: MacAddress,
     vlan: Option<u16>,
 ) -> Result<(), DataplaneError> {
+    check_foreign(&dump_fdb_shared(handle, cache).await?, vni, mac, vlan)
+}
+
+/// [`guard_foreign_fdb`] on the request connection, for FDB apply paths.
+async fn guard_foreign_fdb_fresh(
+    fdb_request: &mut FdbRequest,
+    cache: &LinkCache,
+    vni: EvpnInstanceId,
+    mac: MacAddress,
+    vlan: Option<u16>,
+) -> Result<(), DataplaneError> {
+    check_foreign(&dump_fdb(fdb_request, cache).await?, vni, mac, vlan)
+}
+
+fn check_foreign(
+    dump: &FdbDump,
+    vni: EvpnInstanceId,
+    mac: MacAddress,
+    vlan: Option<u16>,
+) -> Result<(), DataplaneError> {
     // shortcut: AF_BRIDGE has no atomic owner comparison, revisit when the kernel supports it.
-    let current = dump_fdb(handle, cache).await?;
     let foreign = ForeignFdbEntries::new(
-        current
-            .unicast
+        dump.unicast
             .iter()
             .map(|(&(vni, _, mac), row)| ((vni, mac), row)),
     );
@@ -669,7 +753,7 @@ fn build_peer_sync_fdb_message(
 }
 
 pub(crate) async fn apply_peer_sync_op(
-    handle: &Handle,
+    fdb_request: &mut FdbRequest,
     cache: &LinkCache,
     op: &DataplaneOp,
 ) -> Result<(), DataplaneError> {
@@ -703,7 +787,7 @@ pub(crate) async fn apply_peer_sync_op(
             .is_some_and(|(port, row)| *port == ifindex && row.is_extern_learned())
     };
     // shortcut: AF_BRIDGE lacks atomic owner comparison, revisit when the kernel supports it.
-    let current = dump_fdb(handle, cache).await?;
+    let current = dump_fdb(fdb_request, cache).await?;
     if add {
         if owns(&current) {
             return Ok(());
@@ -717,13 +801,14 @@ pub(crate) async fn apply_peer_sync_op(
         }
         // Linux's ExtLearned path ignores EXCL; the fresh dump above is the
         // available ownership check, not an atomic compare-and-insert.
-        let mut request = handle.neighbours().add_bridge(ifindex, &mac.octets());
-        *request.message_mut() = build_peer_sync_fdb_message(ifindex, mac, vlan);
-        request
-            .execute()
-            .await
-            .map_err(|error| classify_apply_error(&error))?;
-        if !owns(&dump_fdb(handle, cache).await?) {
+        let msg = build_peer_sync_fdb_message(ifindex, mac, vlan);
+        fdb_request.write_neighbour(FdbWrite::Add, msg).await?;
+        let verified = dump_fdb(fdb_request, cache).await.map_err(|err| {
+            DataplaneError::Unconfirmed(format!(
+                "peer-sync add acknowledged but not verified: {err}"
+            ))
+        })?;
+        if !owns(&verified) {
             return Err(DataplaneError::LocalMacConflict { vni, mac });
         }
     } else if owns(&current) {
@@ -736,9 +821,7 @@ pub(crate) async fn apply_peer_sync_op(
             return Err(DataplaneError::LocalMacConflict { vni, mac });
         }
         let msg = build_peer_sync_fdb_message(ifindex, mac, vlan);
-        if let Err(error) = handle.neighbours().del(msg).execute().await {
-            classify_remove_apply_error(&error)?;
-        }
+        fdb_request.write_neighbour(FdbWrite::Delete, msg).await?;
     }
     Ok(())
 }
@@ -769,7 +852,7 @@ pub(crate) async fn apply_peer_sync_op(
 /// `Remove` symmetrically sends one `RTM_DELNEIGH` with
 /// `NTF_SELF | NTF_MASTER`; the kernel cleans up both rows.
 pub(crate) async fn apply_op(
-    handle: &Handle,
+    fdb_request: &mut FdbRequest,
     cache: &LinkCache,
     op: &DataplaneOp,
 ) -> Result<(), DataplaneError> {
@@ -820,38 +903,27 @@ pub(crate) async fn apply_op(
     };
 
     let target = unique_fdb_vxlan_target_for_vni(cache, vni)?;
-    super::links::confirm_fdb_vxlan_target(handle, target, vni).await?;
+    fdb_request.confirm_target(target, vni).await?;
 
     match op {
         DataplaneOp::AddRemoteFdb { dst, vlan, .. }
         | DataplaneOp::UpdateRemoteFdb { dst, vlan, .. } => {
-            guard_foreign_fdb(handle, cache, vni, mac, *vlan).await?;
+            guard_foreign_fdb_fresh(fdb_request, cache, vni, mac, *vlan).await?;
             // Single message matching what iproute2 sends for
             // `bridge fdb add MAC dev vxlanX master dst R self
             // extern_learn` (verified via strace on FRR's exact wire
             // shape) — see [`build_remote_fdb_message`] for the
             // field-by-field rationale. The kernel programs both the
             // VXLAN-self encap row and the bridge-master row from
-            // this one RTM_NEWNEIGH. The builder request is just the
-            // transport; the message shape lives in the pure
-            // function so it unit-tests without a netlink socket.
-            let mut req = handle
-                .neighbours()
-                .add_bridge(target.ifindex, &mac.octets())
-                .replace();
-            *req.message_mut() =
-                build_remote_fdb_message(target.ifindex, mac, *dst, *vlan, target.source_vni);
-            req.execute().await.map_err(|e| classify_apply_error(&e))?;
-            Ok(())
+            // this one RTM_NEWNEIGH. The message shape lives in the
+            // pure function so it unit-tests without a netlink socket.
+            let msg = build_remote_fdb_message(target.ifindex, mac, *dst, *vlan, target.source_vni);
+            fdb_request.write_neighbour(FdbWrite::Replace, msg).await
         }
         DataplaneOp::RemoveRemoteFdb { vlan, .. } => {
-            guard_foreign_fdb(handle, cache, vni, mac, *vlan).await?;
+            guard_foreign_fdb_fresh(fdb_request, cache, vni, mac, *vlan).await?;
             let msg = build_remove_fdb_message(target.ifindex, mac, *vlan, target.source_vni);
-            match handle.neighbours().del(msg).execute().await {
-                Ok(()) => Ok(()),
-                Err(e) => classify_remove_apply_error(&e),
-            }?;
-            Ok(())
+            fdb_request.write_neighbour(FdbWrite::Delete, msg).await
         }
         DataplaneOp::AddPeerSyncFdb { .. }
         | DataplaneOp::RemovePeerSyncFdb { .. }
@@ -898,10 +970,10 @@ pub(crate) async fn apply_op(
 /// [`apply_op`] programs both legs from one message; this path only ever
 /// writes or removes the encap leg, for a pair whose bridge-master row
 /// survives with unproven ownership. Every mode starts from a fresh
-/// [`dump_fdb`] and the exact `(VNI, VLAN, MAC)` row; [`plan_self_leg`]
-/// holds the guard.
+/// [`dump_fdb`] and the exact `(VNI, VLAN, MAC)` row on the replaceable
+/// request socket; [`plan_self_leg`] holds the guard.
 pub(crate) async fn apply_remote_self(
-    handle: &Handle,
+    fdb_request: &mut FdbRequest,
     cache: &LinkCache,
     vni: EvpnInstanceId,
     mac: MacAddress,
@@ -910,9 +982,9 @@ pub(crate) async fn apply_remote_self(
     desired: Option<IpAddr>,
 ) -> Result<(), DataplaneError> {
     let target = unique_fdb_vxlan_target_for_vni(cache, vni)?;
-    super::links::confirm_fdb_vxlan_target(handle, target, vni).await?;
+    fdb_request.confirm_target(target, vni).await?;
     // shortcut: AF_BRIDGE has no atomic owner comparison, revisit when the kernel supports it.
-    let current = dump_fdb(handle, cache).await?;
+    let current = dump_fdb(fdb_request, cache).await?;
     let observed = current.unicast.get(&(vni, vlan, mac));
     match plan_self_leg(vni, mac, observed, expected, desired)? {
         SelfLegAction::Done => {
@@ -934,31 +1006,15 @@ pub(crate) async fn apply_remote_self(
             let mut msg =
                 build_remote_fdb_message(target.ifindex, mac, dst, vlan, target.source_vni);
             scoped_self_message(&mut msg);
-            let mut req = handle
-                .neighbours()
-                .add_bridge(target.ifindex, &mac.octets());
-            *req.message_mut() = msg;
-            match req.execute().await {
-                Ok(()) => Ok(()),
-                Err(rtnetlink::Error::NetlinkError(e)) if e.raw_code() == -libc::EEXIST => {
-                    Err(DataplaneError::Other(format!(
-                        "VXLAN self leg for {mac} in VNI {vni}: a self leg appeared \
-                         during the repair; retrying after the next dump"
-                    )))
-                }
-                Err(e) => Err(classify_apply_error(&e)),
-            }
+            fdb_request
+                .write_neighbour_with(FdbWrite::Add, msg, |err| self_create_error(vni, mac, err))
+                .await
         }
         SelfLegAction::Replace(dst) => {
             let mut msg =
                 build_remote_fdb_message(target.ifindex, mac, dst, vlan, target.source_vni);
             scoped_self_message(&mut msg);
-            let mut req = handle
-                .neighbours()
-                .add_bridge(target.ifindex, &mac.octets())
-                .replace();
-            *req.message_mut() = msg;
-            req.execute().await.map_err(|e| classify_apply_error(&e))
+            fdb_request.write_neighbour(FdbWrite::Replace, msg).await
         }
         SelfLegAction::Delete(dst) => {
             let mut msg = build_remove_fdb_message(target.ifindex, mac, vlan, target.source_vni);
@@ -968,12 +1024,23 @@ pub(crate) async fn apply_remote_self(
                     IpAddr::V4(v4) => NeighbourAddress::Inet(v4),
                     IpAddr::V6(v6) => NeighbourAddress::Inet6(v6),
                 }));
-            match handle.neighbours().del(msg).execute().await {
-                Ok(()) => Ok(()),
-                Err(e) => classify_remove_apply_error(&e),
-            }
+            fdb_request.write_neighbour(FdbWrite::Delete, msg).await
         }
     }
+}
+
+fn self_create_error(
+    vni: EvpnInstanceId,
+    mac: MacAddress,
+    err: &rtnetlink::Error,
+) -> DataplaneError {
+    if matches!(err, rtnetlink::Error::NetlinkError(e) if e.raw_code() == -libc::EEXIST) {
+        return DataplaneError::Other(format!(
+            "VXLAN self leg for {mac} in VNI {vni}: a self leg appeared \
+             during the repair; retrying after the next dump"
+        ));
+    }
+    classify_apply_error(err)
 }
 
 /// Turn a full-pair message into the SELF-only repair shape.
@@ -1019,6 +1086,57 @@ fn build_remove_fdb_message(
     msg
 }
 
+/// Reap one adopted row only when a fresh dump still shows its adopted shape.
+/// Not atomic: a concurrent writer can still win between dump and delete.
+pub(crate) async fn reap_remote_fdb(
+    fdb_request: &mut FdbRequest,
+    cache: &LinkCache,
+    vni: EvpnInstanceId,
+    vlan: Option<u16>,
+    mac: MacAddress,
+    dst: Option<IpAddr>,
+    current: impl FnOnce() -> bool + Send,
+) -> Result<crate::dataplane::ReapOutcome, DataplaneError> {
+    use crate::dataplane::ReapOutcome;
+    let target = unique_fdb_vxlan_target_for_vni(cache, vni)?;
+    fdb_request.confirm_target(target, vni).await?;
+    let dump = dump_fdb(fdb_request, cache).await?;
+    let Some(row) = dump
+        .unicast
+        .get(&(vni, vlan, mac))
+        .filter(|row| row.matches_adopted(dst) && dst.is_none_or(|_| row.flags.self_flag))
+    else {
+        return Ok(ReapOutcome::Replaced);
+    };
+    check_foreign(&dump, vni, mac, vlan)?;
+    // A `dst`-less row is the bridge-master-only leg: the kernel keys it
+    // by port and VLAN and cannot match it with `NDA_SRC_VNI`, which
+    // scopes VXLAN-self rows.
+    let source_vni = if dst.is_some() {
+        target.source_vni
+    } else {
+        None
+    };
+    let mut msg = build_remove_fdb_message(target.ifindex, mac, vlan, source_vni);
+    msg.header.flags = match (dst.is_some(), row.flags.master) {
+        (true, true) => NeighbourFlags::Own | NeighbourFlags::Controller,
+        (true, false) => NeighbourFlags::Own,
+        (false, _) => NeighbourFlags::Controller,
+    };
+    if let Some(dst) = dst {
+        msg.attributes
+            .push(NeighbourAttribute::Destination(match dst {
+                IpAddr::V4(v4) => NeighbourAddress::Inet(v4),
+                IpAddr::V6(v6) => NeighbourAddress::Inet6(v6),
+            }));
+    }
+    if !current() {
+        return Ok(ReapOutcome::Deferred);
+    }
+    fdb_request.write_neighbour(FdbWrite::Delete, msg).await?;
+    Ok(ReapOutcome::Removed)
+}
+
 /// Build the `RTM_NEWNEIGH` / `RTM_DELNEIGH` message for one zero-MAC
 /// ingress-replication row: `bridge fdb append 00:00:00:00:00:00 dev
 /// vxlanX dst REMOTE self extern_learn permanent`, plus `src_vni` on an
@@ -1062,33 +1180,21 @@ fn build_flood_fdb_message(
 /// the destination, so the kernel drops only that remote; a missing row
 /// is success.
 pub(crate) async fn apply_flood_op(
-    handle: &Handle,
+    fdb_request: &mut FdbRequest,
     cache: &LinkCache,
     vni: EvpnInstanceId,
     dst: IpAddr,
     add: bool,
 ) -> Result<(), DataplaneError> {
     let target = unique_fdb_vxlan_target_for_vni(cache, vni)?;
-    super::links::confirm_fdb_vxlan_target(handle, target, vni).await?;
+    fdb_request.confirm_target(target, vni).await?;
     let msg = build_flood_fdb_message(target.ifindex, dst, target.source_vni);
-    if !add {
-        return match handle.neighbours().del(msg).execute().await {
-            Ok(()) => Ok(()),
-            Err(e) => classify_remove_apply_error(&e),
-        };
-    }
-    let mut req = NetlinkMessage::from(RouteNetlinkMessage::NewNeighbour(msg));
-    req.header.flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_APPEND;
-    let mut response = handle
-        .clone()
-        .request(req)
-        .map_err(|e| classify_apply_error(&e))?;
-    while let Some(message) = response.next().await {
-        if let NetlinkPayload::Error(err) = message.payload {
-            return Err(classify_apply_error(&rtnetlink::Error::NetlinkError(err)));
-        }
-    }
-    Ok(())
+    let mode = if add {
+        FdbWrite::Append
+    } else {
+        FdbWrite::Delete
+    };
+    fdb_request.write_neighbour(mode, msg).await
 }
 
 #[cfg(test)]
@@ -1154,7 +1260,7 @@ pub(super) fn classify_remove_apply_error(err: &rtnetlink::Error) -> Result<(), 
     Err(classify_apply_error(err))
 }
 
-fn errno_to_remove_apply_result(errno: i32, detail: &str) -> Result<(), DataplaneError> {
+pub(super) fn errno_to_remove_apply_result(errno: i32, detail: &str) -> Result<(), DataplaneError> {
     if errno == libc::ENOENT || errno == libc::ESRCH {
         return Ok(());
     }
@@ -1174,7 +1280,7 @@ fn errno_to_remove_apply_result(errno: i32, detail: &str) -> Result<(), Dataplan
 ///   error).
 /// - Anything else → [`DataplaneError::Other`] (Transient — backoff
 ///   schedule retries).
-fn errno_to_dataplane_error(errno: i32, detail: &str) -> DataplaneError {
+pub(super) fn errno_to_dataplane_error(errno: i32, detail: &str) -> DataplaneError {
     match errno {
         libc::EPERM | libc::EACCES => DataplaneError::PermissionDenied(detail.to_owned()),
         libc::EOPNOTSUPP => DataplaneError::KernelTooOld {
@@ -1201,6 +1307,25 @@ mod tests {
 
     fn ipa(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn self_create_reports_a_racing_leg_without_hiding_other_rejections() {
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let mac = MacAddress::new([2, 0, 0, 0, 0, 1]);
+        let nack = |errno: i32| {
+            let mut msg = netlink_packet_core::ErrorMessage::default();
+            msg.code = std::num::NonZeroI32::new(-errno);
+            rtnetlink::Error::NetlinkError(msg)
+        };
+        let err = self_create_error(vni, mac, &nack(libc::EEXIST));
+        assert!(
+            matches!(err, DataplaneError::Other(s) if s.contains(&format!("{mac} in VNI {vni}")) && s.contains("a self leg appeared during the repair"))
+        );
+        assert!(matches!(
+            self_create_error(vni, mac, &nack(libc::EPERM)),
+            DataplaneError::PermissionDenied(_)
+        ));
     }
 
     fn vlan_row(vid: u16) -> KernelBridgeVlanInfo {

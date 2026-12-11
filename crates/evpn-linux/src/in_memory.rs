@@ -23,7 +23,7 @@ use rustbgpd_evpn::{
     EvpnInstanceId, EvpnInstanceTable, EvpnIpPrefixValue, LocalMacObservation, MacAddress,
     parse_ownership_stamp,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::dataplane::{
     Dataplane, DataplaneOp, FdbNexthopReferences, KernelEvent, KernelNexthop, KernelNexthopKind,
@@ -68,6 +68,7 @@ pub struct InMemoryDataplane {
 struct State {
     kernel: KernelSnapshot,
     snapshot_dump_failures: u32,
+    snapshot_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     probes: InstanceProbes,
     /// Failure injection — popped FIFO. Each entry is consumed once
     /// per matching `apply` call; once the queue empties, applies
@@ -126,6 +127,11 @@ struct State {
     /// Nexthop IDs whose next `del_nexthop` fails with a transient
     /// I/O error. Each entry is consumed by one call for that ID.
     del_nexthop_failures: Vec<u32>,
+    /// Pending lost replies for guarded SELF-leg writes. Each entry is
+    /// consumed by the next write that changes the kernel; `true`
+    /// applies it before reporting `Unconfirmed`, `false` leaves the
+    /// pre-write row in place.
+    self_lost_replies: VecDeque<bool>,
     /// Successful L3 `apply` calls in arrival order. The ADR-0079
     /// reap-order test asserts route → neighbor → FDB teardown
     /// sequencing, which no end-state map can capture.
@@ -208,6 +214,7 @@ struct InjectedFailure {
 enum ErrorTemplate {
     Io,
     Other(String),
+    LostReply { applied: bool },
     KernelTooOld,
 }
 
@@ -216,6 +223,7 @@ impl ErrorTemplate {
         match self {
             Self::Io => DataplaneError::Io(std::io::Error::other("injected I/O failure")),
             Self::Other(s) => DataplaneError::Other(s.clone()),
+            Self::LostReply { .. } => DataplaneError::Unconfirmed("injected lost reply".into()),
             Self::KernelTooOld => DataplaneError::KernelTooOld {
                 feature: "injected feature".to_string(),
             },
@@ -239,6 +247,7 @@ impl InMemoryDataplane {
                 nexthop_ops: BTreeMap::new(),
                 kernel: KernelSnapshot::new(),
                 snapshot_dump_failures: 0,
+                snapshot_gate: None,
                 probes: InstanceProbes::new(),
                 failures: VecDeque::new(),
                 apply_count: 0,
@@ -251,6 +260,7 @@ impl InMemoryDataplane {
                 l3vxlan_ifindexes: BTreeMap::new(),
                 l3_adoption_dump_failures: 0,
                 del_nexthop_failures: Vec::new(),
+                self_lost_replies: VecDeque::new(),
                 l3_op_log: Vec::new(),
             })),
             events_rx,
@@ -317,7 +327,12 @@ impl Dataplane for InMemoryDataplane {
         let failed = state.snapshot_dump_failures > 0;
         state.snapshot_dump_failures = state.snapshot_dump_failures.saturating_sub(1);
         let snap = state.kernel.clone();
+        let gate = state.snapshot_gate.take();
         async move {
+            if let Some((started, resume)) = gate {
+                let _ = started.send(());
+                let _ = resume.await;
+            }
             if failed {
                 Err(DataplaneError::Io(std::io::Error::other(
                     "injected snapshot dump failure",
@@ -334,6 +349,28 @@ impl Dataplane for InMemoryDataplane {
     ) -> impl Future<Output = Result<(), DataplaneError>> + Send {
         let result = self.apply_inner(op);
         async move { result }
+    }
+
+    async fn reap_remote_fdb(
+        &mut self,
+        vni: EvpnInstanceId,
+        vlan: Option<u16>,
+        mac: MacAddress,
+        dst: Option<IpAddr>,
+        current: impl FnOnce() -> bool + Send,
+    ) -> Result<crate::ReapOutcome, DataplaneError> {
+        let snapshot = self.dump_snapshot().await?;
+        if !snapshot
+            .find_fdb_in_vlan(vni, mac, vlan)
+            .is_some_and(|row| row.matches_adopted(dst))
+        {
+            return Ok(crate::ReapOutcome::Replaced);
+        }
+        if !current() {
+            return Ok(crate::ReapOutcome::Deferred);
+        }
+        self.apply_inner(&DataplaneOp::RemoveRemoteFdb { vni, mac, vlan })?;
+        Ok(crate::ReapOutcome::Removed)
     }
 
     fn probe_ip_vrfs(
@@ -411,9 +448,18 @@ impl InMemoryDataplane {
         }
         let observed = state.kernel.find_fdb_in_vlan(vni, mac, vlan).cloned();
         let action = plan_self_leg(vni, mac, observed.as_ref(), expected, desired)?;
+        let lost_reply = if matches!(action, SelfLegAction::Done) {
+            None
+        } else {
+            state.self_lost_replies.pop_front()
+        };
         let Some(mut row) = observed else {
             return Ok(());
         };
+        let lost = || DataplaneError::Unconfirmed("injected lost SELF-leg reply".into());
+        if lost_reply == Some(false) {
+            return Err(lost());
+        }
         match action {
             SelfLegAction::Done => {}
             SelfLegAction::Create(dst) | SelfLegAction::Replace(dst) => {
@@ -429,16 +475,15 @@ impl InMemoryDataplane {
                 state.kernel.insert_fdb(vni, row);
             }
         }
+        if lost_reply == Some(true) {
+            return Err(lost());
+        }
         Ok(())
     }
 
     /// Synchronous half of `apply` — does the fail-injection lookup
     /// and the kernel-state mutation under the same lock so the test
     /// can't observe a partially-applied op.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one arm per operation shape keeps the in-memory dispatch mirror readable"
-    )]
     fn apply_inner(&self, op: &DataplaneOp) -> Result<(), DataplaneError> {
         let mut state = self.state.lock().expect("poisoned");
         state.apply_count += 1;
@@ -449,9 +494,19 @@ impl InMemoryDataplane {
             Some(target) => target == op,
         }) {
             let failure = state.failures.remove(idx).unwrap();
+            if matches!(failure.error, ErrorTemplate::LostReply { applied: true }) {
+                Self::apply_to_kernel(&mut state, op)?;
+            }
             return Err(failure.error.realize());
         }
+        Self::apply_to_kernel(&mut state, op)
+    }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per operation shape keeps the in-memory dispatch mirror readable"
+    )]
+    fn apply_to_kernel(state: &mut State, op: &DataplaneOp) -> Result<(), DataplaneError> {
         match op {
             DataplaneOp::AddPeerSyncFdb {
                 vni,
@@ -1606,6 +1661,16 @@ impl InMemoryHandle {
             .insert(vni, probe);
     }
 
+    /// Pause one snapshot after it captures the kernel view. The caller waits
+    /// for entry, then releases it after publishing the concurrent change.
+    #[must_use]
+    pub fn gate_next_snapshot(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, started) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        self.state.lock().expect("poisoned").snapshot_gate = Some((entered, resume));
+        (started, release)
+    }
+
     /// Fail the next complete snapshot dump, before a plan is available.
     pub fn inject_snapshot_dump_failure(&self) {
         self.state.lock().expect("poisoned").snapshot_dump_failures += 1;
@@ -1634,6 +1699,29 @@ impl InMemoryHandle {
                 target,
                 error: ErrorTemplate::Other(msg.to_owned()),
             });
+    }
+
+    /// Lose the reply to the next matching mutation, with or without changing the kernel.
+    pub fn inject_lost_reply(&self, op: DataplaneOp, applied: bool) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .failures
+            .push_back(InjectedFailure {
+                target: Some(op),
+                error: ErrorTemplate::LostReply { applied },
+            });
+    }
+
+    /// Lose the reply to the next guarded SELF-leg write, with or
+    /// without changing the kernel. Consumed only by a write that
+    /// actually changes the leg (`Done` leaves it queued).
+    pub fn inject_self_lost_reply(&self, applied: bool) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .self_lost_replies
+            .push_back(applied);
     }
 
     /// Inject a `KernelTooOld` failure (permanent, unretryable).

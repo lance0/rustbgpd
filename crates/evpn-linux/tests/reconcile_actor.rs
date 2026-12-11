@@ -7476,3 +7476,836 @@ async fn peer_sync_local_takeover_survives_withdrawal_and_shutdown() {
         "peer-only ownership must trigger shutdown drain"
     );
 }
+
+// ─── Drift cycle defers to an unsettled FDB write ───
+//
+// `reconcile_once` dumps, applies, then runs a due drift sweep, so the
+// sweep judges a snapshot taken before an FDB write whose reply was
+// lost in this pass. The cycle defers without latching off, and the
+// next pass (which settles the attempt) still sweeps.
+mod drift_stale_row_defers_to_unsettled_write {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn held_scalar_write_defers_stale_row_removal() {
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+        h.intent_tx
+            .send(intent(1, inst.clone(), RemoteMacTable::new()))
+            .unwrap();
+        wait_for_generation(&mut h, 1).await;
+
+        // Prior-daemon leftover: an FDB row on an untracked tagged
+        // NHID with no tracked/owned/desired claim — stale-row
+        // eligible for the drift sweep.
+        let stale_id: u32 = 0x4000_0BAD;
+        h.handle.pre_load_fdb(
+            vni(100),
+            KernelFdbEntry {
+                mac: mac(9),
+                vlan: None,
+                dst: None,
+                nh_id: Some(stale_id),
+                protocol: None,
+                flags: KernelFdbFlags {
+                    extern_learn: true,
+                    master: true,
+                    ..Default::default()
+                },
+            },
+        );
+
+        // A scalar add loses its reply (applied) as drift comes due.
+        h.handle.inject_lost_reply(
+            DataplaneOp::AddRemoteFdb {
+                vni: vni(100),
+                mac: mac(2),
+                vlan: None,
+                dst: ipa("10.0.0.2"),
+            },
+            true,
+        );
+        let mut macs = RemoteMacTable::builder();
+        macs.insert(vni(100), mac(2), entry("10.0.0.2", None))
+            .unwrap();
+        let macs = macs.build();
+        h.intent_tx
+            .send(intent(2, inst.clone(), macs.clone()))
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(61)).await;
+
+        let holding = wait_for_generation(&mut h, 2).await;
+        assert_eq!(holding.failed.len(), 1, "expected a held FDB write");
+        assert!(
+            h.handle.kernel_has_fdb(vni(100), mac(9)),
+            "drift removed a stale-classified row from the pre-write snapshot while \
+             the FDB write was unconfirmed; kernel={:?}",
+            h.handle.kernel_snapshot(),
+        );
+
+        // The next pass settles the attempt; the deferred, still-due
+        // sweep then removes the row.
+        h.intent_tx.send(intent(3, inst, macs)).unwrap();
+        wait_for_generation(&mut h, 3).await;
+        assert!(
+            !h.handle.kernel_has_fdb(vni(100), mac(9)),
+            "deferred stale-row removal must run once the attempt settles; \
+             kernel={:?}",
+            h.handle.kernel_snapshot(),
+        );
+        h.shutdown().await;
+    }
+}
+
+mod fdb_request_recovery {
+    use super::*;
+
+    fn desired(entries: &[(u8, &str)]) -> RemoteMacTable {
+        let mut rows = RemoteMacTable::builder();
+        for &(id, dst) in entries {
+            rows.insert(vni(100), mac(id), entry(dst, None)).unwrap();
+        }
+        rows.build()
+    }
+
+    async fn lost_add(applied: bool) -> (Harness, EvpnInstanceTable) {
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+        h.handle.inject_lost_reply(
+            DataplaneOp::AddRemoteFdb {
+                vni: vni(100),
+                mac: mac(1),
+                vlan: None,
+                dst: ipa("10.0.0.2"),
+            },
+            applied,
+        );
+        h.intent_tx
+            .send(intent(
+                1,
+                instances.clone(),
+                desired(&[(1, "10.0.0.2"), (2, "10.0.0.3")]),
+            ))
+            .unwrap();
+        let first = wait_for_generation(&mut h, 1).await;
+        assert_eq!(first.failed.len(), 1);
+        assert_eq!(h.handle.kernel_has_fdb(vni(100), mac(1)), applied);
+        (h, instances)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_dump_cannot_settle_applied_write_after_withdrawal() {
+        let (mut h, instances) = lost_add(true).await;
+        assert!(
+            !h.handle.kernel_has_fdb(vni(100), mac(2)),
+            "later FDB write ran without a fresh dump"
+        );
+        h.handle.inject_snapshot_dump_failure();
+        h.intent_tx
+            .send(intent(2, instances.clone(), desired(&[(2, "10.0.0.3")])))
+            .unwrap();
+        wait_for_generation(&mut h, 2).await;
+        assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+        assert!(!h.handle.kernel_has_fdb(vni(100), mac(2)));
+        h.intent_tx
+            .send(intent(3, instances, desired(&[(2, "10.0.0.3")])))
+            .unwrap();
+        wait_for_generation(&mut h, 3).await;
+        assert!(
+            !h.handle.kernel_has_fdb(vni(100), mac(1)),
+            "withdrawn applied row leaked"
+        );
+        assert!(h.handle.kernel_has_fdb(vni(100), mac(2)));
+        h.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unapplied_write_converges_to_replacement_intent() {
+        let (mut h, instances) = lost_add(false).await;
+        assert!(
+            !h.handle.kernel_has_fdb(vni(100), mac(2)),
+            "later MAC installed before the unapplied write was settled"
+        );
+        h.intent_tx
+            .send(intent(2, instances, desired(&[(1, "10.0.0.9")])))
+            .unwrap();
+        wait_for_generation(&mut h, 2).await;
+        assert_eq!(
+            h.handle
+                .kernel_snapshot()
+                .find_fdb(vni(100), mac(1))
+                .and_then(|row| row.dst),
+            Some(ipa("10.0.0.9"))
+        );
+        h.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn generation_churn_during_dump_cannot_starve_settlement() {
+        let (h, instances) = lost_add(false).await;
+        let publish = |generation| {
+            intent(
+                generation,
+                instances.clone(),
+                desired(&[(1, "10.0.0.2"), (2, "10.0.0.3")]),
+            )
+        };
+        let (entered, mut release) = h.handle.gate_next_snapshot();
+        h.intent_tx.send(publish(2)).unwrap();
+        entered.await.unwrap();
+        // Publish during every dump. Observe progress while the next dump
+        // is still blocked: no quiet generation can rescue the assertion.
+        for generation in 3..=7 {
+            h.intent_tx.send(publish(generation)).unwrap();
+            let (entered, next_release) = h.handle.gate_next_snapshot();
+            release.send(()).unwrap();
+            release = next_release;
+            entered.await.unwrap();
+        }
+        assert!(
+            h.handle.kernel_has_fdb(vni(100), mac(1)),
+            "unconfirmed add starved across five complete dumps"
+        );
+        assert!(
+            h.handle.kernel_has_fdb(vni(100), mac(2)),
+            "later write stayed blocked"
+        );
+        release.send(()).unwrap();
+        h.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn withdrawn_generation_cannot_write_after_settle_dump() {
+        let (mut h, instances) = lost_add(false).await;
+        let before = h.handle.apply_count();
+        let (started, release) = h.handle.gate_next_snapshot();
+        h.intent_tx
+            .send(intent(2, instances.clone(), desired(&[(3, "10.0.0.3")])))
+            .unwrap();
+        started.await.unwrap();
+        h.intent_tx
+            .send(intent(3, instances, desired(&[])))
+            .unwrap();
+        release.send(()).unwrap();
+        wait_for_generation(&mut h, 3).await;
+        assert_eq!(h.handle.apply_count(), before, "superseded FDB write ran");
+        h.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_overlay_remove_waits_for_dump_before_peer_sync_install() {
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        setup_peer_sync(&h);
+        h.handle
+            .pre_load_fdb(vni(100), extern_learn_row(mac(1), "10.0.0.2"));
+        h.handle.inject_lost_reply(
+            DataplaneOp::RemoveRemoteFdb {
+                vni: vni(100),
+                mac: mac(1),
+                vlan: None,
+            },
+            true,
+        );
+        h.intent_tx.send(peer_sync_intent(1)).unwrap();
+        let first = wait_for_generation(&mut h, 1).await;
+        assert_eq!(first.failed.len(), 1);
+        assert!(!h.handle.kernel_has_fdb(vni(100), mac(1)));
+        assert!(h.handle.kernel_snapshot().local_fdb.is_empty());
+        h.intent_tx.send(peer_sync_intent(2)).unwrap();
+        wait_for_generation(&mut h, 2).await;
+        assert!(
+            h.handle
+                .kernel_snapshot()
+                .local_fdb
+                .contains_key(&(vni(100), None, mac(1)))
+        );
+        h.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn withdrawn_flood_destination_is_removed_after_lost_append_reply() {
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+        h.handle.inject_lost_reply(
+            DataplaneOp::AddFloodFdb {
+                vni: vni(100),
+                dst: ipa("10.0.0.2"),
+            },
+            true,
+        );
+        h.intent_tx
+            .send(intent(
+                1,
+                inst.clone(),
+                flood_table(&["10.0.0.2", "10.0.0.3"]),
+            ))
+            .unwrap();
+        let first = wait_for_generation(&mut h, 1).await;
+        assert_eq!(first.failed.len(), 1);
+        assert_eq!(
+            h.handle.kernel_flood_dsts(vni(100)),
+            flood_set(&["10.0.0.2"])
+        );
+        h.intent_tx
+            .send(intent(2, inst, flood_table(&["10.0.0.3"])))
+            .unwrap();
+        wait_for_generation(&mut h, 2).await;
+        assert_eq!(
+            h.handle.kernel_flood_dsts(vni(100)),
+            flood_set(&["10.0.0.3"])
+        );
+        h.shutdown().await;
+    }
+
+    fn adopted_row_dst(handle: &InMemoryHandle) -> Option<IpAddr> {
+        handle
+            .kernel_snapshot()
+            .find_fdb(vni(100), mac(1))
+            .and_then(|row| row.dst)
+    }
+
+    async fn adopted_harness(
+        deferral: Duration,
+        row: KernelFdbEntry,
+    ) -> (Harness, EvpnInstanceTable) {
+        let h = Harness::spawn(ReconcileActorConfig {
+            fdb_adoption_reap_deferral: deferral,
+            ..ReconcileActorConfig::for_tests()
+        });
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        h.handle.pre_load_fdb(vni(100), row);
+        let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+        (h, instances)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_self_repair_settles_only_the_observed_forwarding_leg() {
+        for (applied, replaced) in [(false, false), (true, false), (true, true)] {
+            let mut master = extern_learn_row(mac(1), "10.0.0.2");
+            master.dst = None;
+            let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+            let v = vni(100);
+            h.handle.set_probe(v, InstanceProbe::Ready);
+            let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+            h.intent_tx
+                .send(intent(1, instances.clone(), desired(&[(1, "10.0.0.2")])))
+                .unwrap();
+            wait_for_generation(&mut h, 1).await;
+            // Lose the repair ACK after SELF disappears under a scalar receipt.
+            h.handle.pre_load_fdb(v, master.clone());
+            h.handle.inject_self_lost_reply(applied);
+            h.intent_tx
+                .send(intent(
+                    2,
+                    instances.clone(),
+                    desired(&[(1, "10.0.0.2"), (2, "10.0.0.3")]),
+                ))
+                .unwrap();
+            wait_for_generation(&mut h, 2).await;
+            assert_eq!(adopted_row_dst(&h.handle).is_some(), applied);
+            assert!(
+                !h.handle.kernel_has_fdb(v, mac(2)),
+                "later write overtook the lost repair"
+            );
+            let before = h.handle.apply_count();
+            h.handle.inject_snapshot_dump_failure();
+            h.intent_tx
+                .send(intent(3, instances.clone(), desired(&[])))
+                .unwrap();
+            wait_for_generation(&mut h, 3).await;
+            assert_eq!(
+                h.handle.apply_count(),
+                before,
+                "incomplete dump released a write"
+            );
+            if replaced {
+                // Same physical destination, but a permanent SELF, not our
+                // repaired leg. Even the drain must not try to withdraw it.
+                let mut other = extern_learn_row(mac(1), "10.0.0.2");
+                other.flags.self_flag = true;
+                other.flags.permanent = true;
+                h.handle.pre_load_fdb(v, other.clone());
+                let handle = h.handle.clone();
+                h.shutdown().await;
+                assert_eq!(
+                    handle.apply_count(),
+                    before,
+                    "wrong SELF shape was credited"
+                );
+                assert_eq!(handle.kernel_snapshot().find_fdb(v, mac(1)), Some(&other));
+                continue;
+            }
+            h.intent_tx
+                .send(intent(4, instances, desired(&[])))
+                .unwrap();
+            wait_for_generation(&mut h, 4).await;
+            assert_eq!(
+                h.handle.kernel_snapshot().find_fdb(v, mac(1)),
+                Some(&master)
+            );
+            assert_eq!(
+                h.handle.apply_count() - before,
+                usize::from(applied),
+                "only an observed applied repair needs a SELF withdrawal"
+            );
+            h.shutdown().await;
+        }
+    }
+
+    // Adoption with a lost reap reply: settlement must keep the row
+    // tracked and the next pass must reap it. `master_only` is the
+    // crash leftover that landed only the bridge-master leg.
+    async fn adopted_reap_retry(master_only: bool) {
+        let mut row = extern_learn_row(mac(1), "10.0.0.2");
+        if master_only {
+            row.dst = None;
+            row.protocol = Some(186); // RTPROT_BGP: a marker alone is not ownership.
+        }
+        let (mut h, instances) = adopted_harness(Duration::ZERO, row).await;
+        h.handle.inject_lost_reply(
+            DataplaneOp::RemoveRemoteFdb {
+                vni: vni(100),
+                mac: mac(1),
+                vlan: None,
+            },
+            false,
+        );
+        h.intent_tx
+            .send(intent(1, instances.clone(), RemoteMacTable::new()))
+            .unwrap();
+        wait_for_generation(&mut h, 1).await;
+        assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+        h.intent_tx
+            .send(intent(2, instances, RemoteMacTable::new()))
+            .unwrap();
+        wait_for_generation(&mut h, 2).await;
+        assert!(
+            !h.handle.kernel_has_fdb(vni(100), mac(1)),
+            "settled reap must land"
+        );
+        h.shutdown().await;
+    }
+
+    // Replacement in the pass-entry snapshot, with the original restored
+    // before the pass judges it: a removed guard (or its release) leaves
+    // the managed follow-up pass to reap the restored row. `settle_out`
+    // instead puts the replacement in a settling pass whose out-of-intent
+    // instance leaves only settlement able to release the key.
+    async fn adopted_reap_replacement(settle_out: bool) {
+        let deferral = if settle_out {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(1)
+        };
+        let (mut h, instances) =
+            adopted_harness(deferral, extern_learn_row(mac(1), "10.0.0.2")).await;
+        if settle_out {
+            h.handle.inject_lost_reply(
+                DataplaneOp::RemoveRemoteFdb {
+                    vni: vni(100),
+                    mac: mac(1),
+                    vlan: None,
+                },
+                false,
+            );
+        }
+        h.intent_tx
+            .send(intent(1, instances.clone(), RemoteMacTable::new()))
+            .unwrap();
+        wait_for_generation(&mut h, 1).await;
+        assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+
+        let (started, release) = h.handle.gate_next_snapshot();
+        h.handle
+            .pre_load_fdb(vni(100), extern_learn_row(mac(1), "10.0.0.9"));
+        let table = if settle_out {
+            EvpnInstanceTable::new()
+        } else {
+            instances.clone()
+        };
+        tokio::time::advance(deferral + Duration::from_millis(1)).await;
+        h.intent_tx
+            .send(intent(2, table, RemoteMacTable::new()))
+            .unwrap();
+        started.await.unwrap();
+        h.handle
+            .pre_load_fdb(vni(100), extern_learn_row(mac(1), "10.0.0.2"));
+        release.send(()).unwrap();
+        wait_for_generation(&mut h, 2).await;
+        h.intent_tx
+            .send(intent(3, instances, RemoteMacTable::new()))
+            .unwrap();
+        wait_for_generation(&mut h, 3).await;
+        assert_eq!(
+            adopted_row_dst(&h.handle),
+            Some(ipa("10.0.0.2")),
+            "a released adopted key must spare the restored original"
+        );
+        let handle = h.handle.clone();
+        h.shutdown().await;
+        assert_eq!(adopted_row_dst(&handle), Some(ipa("10.0.0.2")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adopted_unicast_reap_keeps_prior_vtep_and_spares_other_vtep() {
+        // Unchanged target: the lost reply settles Retry, then the reap lands.
+        adopted_reap_retry(false).await;
+        // A positively stamped master-only leftover has no VTEP.
+        adopted_reap_retry(true).await;
+        // The actor guard sees the replacement; the backend would see the
+        // restored original, so removing either the guard or its release
+        // leaves the row to the managed follow-up pass.
+        adopted_reap_replacement(false).await;
+        // Only settlement can release the key on the removed-instance pass.
+        adopted_reap_replacement(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unknown_flood_reap_defers_unicast_reap_until_next_dump() {
+        let mut h = Harness::spawn(ReconcileActorConfig {
+            fdb_adoption_reap_deferral: Duration::ZERO,
+            ..ReconcileActorConfig::for_tests()
+        });
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        let dst = ipa("10.0.0.2");
+        h.handle.pre_load_flood_row(vni(100), dst, true);
+        h.handle
+            .pre_load_fdb(vni(100), extern_learn_row(mac(1), "10.0.0.3"));
+        h.handle
+            .inject_lost_reply(DataplaneOp::RemoveFloodFdb { vni: vni(100), dst }, true);
+        let inst = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+        for generation in [1, 2] {
+            h.intent_tx
+                .send(intent(generation, inst.clone(), RemoteMacTable::new()))
+                .unwrap();
+            wait_for_generation(&mut h, generation).await;
+            assert!(h.handle.kernel_flood_dsts(vni(100)).is_empty());
+            assert_eq!(h.handle.kernel_has_fdb(vni(100), mac(1)), generation == 1);
+        }
+        h.shutdown().await;
+    }
+
+    async fn change_during_reap(reclaim: bool) {
+        let (mut h, instances) = lost_add(false).await;
+        let mut partial = extern_learn_row(mac(1), "10.0.0.2");
+        partial.flags.master = false;
+        partial.flags.self_flag = true;
+        h.handle.pre_load_fdb(vni(100), partial);
+        h.intent_tx
+            .send(intent(2, instances.clone(), desired(&[])))
+            .unwrap();
+        wait_for_generation(&mut h, 2).await;
+        let (started, resume) = h.handle.gate_next_snapshot();
+        tokio::time::advance(Duration::from_secs(501)).await;
+        started.await.unwrap();
+        if reclaim {
+            h.intent_tx
+                .send(intent(3, instances, desired(&[(1, "10.0.0.2")])))
+                .unwrap();
+        } else {
+            h.handle
+                .pre_load_fdb(vni(100), extern_learn_row(mac(1), "10.0.0.9"));
+        }
+        resume.send(()).unwrap();
+        let report = h.next_report().await;
+        assert_eq!(
+            report.fdb_nhg_drift_counters.single_dst_reaped, 0,
+            "stale reap deleted a live row"
+        );
+        let snapshot = h.handle.kernel_snapshot();
+        assert_eq!(
+            snapshot.find_fdb(vni(100), mac(1)).and_then(|row| row.dst),
+            Some(ipa(if reclaim { "10.0.0.2" } else { "10.0.0.9" }))
+        );
+        h.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reap_spares_mac_reclaimed_by_newer_intent() {
+        change_during_reap(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reap_spares_marked_vtep_replaced_after_snapshot() {
+        change_during_reap(false).await;
+    }
+
+    // A lost add reply whose VXLAN self leg landed but whose
+    // bridge-master leg did not must not settle as applied: the marked
+    // row alone cannot forward, so the next pass must re-program both
+    // legs and leave a foreign sibling row untouched.
+    #[tokio::test(start_paused = true)]
+    async fn lost_add_self_only_row_is_repaired_not_credited() {
+        use rustbgpd_evpn::DataplaneOpKind;
+
+        let (mut h, instances) = lost_add(false).await;
+        let foreign = foreign_fdb_entry(mac(2), "10.0.0.9");
+        h.handle.pre_load_fdb(vni(100), foreign.clone());
+        let mut self_only = extern_learn_row(mac(1), "10.0.0.2");
+        self_only.flags.master = false;
+        self_only.flags.self_flag = true;
+        h.handle.pre_load_fdb(vni(100), self_only);
+        h.intent_tx
+            .send(intent(2, instances.clone(), desired(&[])))
+            .unwrap();
+        wait_for_generation(&mut h, 2).await;
+        assert!(
+            h.handle.kernel_has_fdb(vni(100), mac(1)),
+            "premature ownership credit caused immediate withdrawal instead of deferred reap"
+        );
+
+        h.intent_tx
+            .send(intent(3, instances, desired(&[(1, "10.0.0.2")])))
+            .unwrap();
+        let second = wait_for_generation(&mut h, 3).await;
+        let snap = h.handle.kernel_snapshot();
+        let repaired = snap
+            .find_fdb(vni(100), mac(1))
+            .expect("desired row must stay programmed");
+        assert!(
+            repaired.flags.master,
+            "self-only row was credited instead of repaired: {repaired:?}"
+        );
+        assert_eq!(second.applied.len(), 1, "applied: {:?}", second.applied);
+        assert!(
+            matches!(
+                second.applied[0].kind,
+                DataplaneOpKind::UpdateRemoteFdb { mac: m, dst }
+                    if m == mac(1) && dst == ipa("10.0.0.2")
+            ),
+            "repair must re-program both legs, got {:?}",
+            second.applied[0].kind,
+        );
+        assert_eq!(snap.find_fdb(vni(100), mac(2)), Some(&foreign));
+        h.shutdown().await;
+    }
+
+    // A replacement carrying a different VTEP can land after the drain
+    // snapshot but before the delete. Shutdown must revalidate the exact
+    // destination against a fresh read at delete time, not the pass-entry
+    // snapshot, or it deletes a marked row that no longer belongs to it.
+    // The intent sender is already gone here: a closed channel must not
+    // defer every remaining delete.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_scalar_drain_spares_vtep_replaced_after_snapshot() {
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+        h.intent_tx
+            .send(intent(
+                1,
+                instances,
+                desired(&[(1, "10.0.0.2"), (2, "10.0.0.3")]),
+            ))
+            .unwrap();
+        wait_for_generation(&mut h, 1).await;
+        assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+        assert!(h.handle.kernel_has_fdb(vni(100), mac(2)));
+
+        let handle = h.handle.clone();
+        let (started, release) = handle.gate_next_snapshot();
+        drop(h.intent_tx);
+        started.await.unwrap();
+        handle.pre_load_fdb(vni(100), extern_learn_row(mac(1), "10.0.0.9"));
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), h.actor_join)
+            .await
+            .unwrap()
+            .unwrap();
+        let snap = handle.kernel_snapshot();
+        assert_eq!(
+            snap.find_fdb(vni(100), mac(1)).and_then(|row| row.dst),
+            Some(ipa("10.0.0.9")),
+            "shutdown deleted a marked replacement VTEP instead of revalidating"
+        );
+        assert_eq!(
+            snap.find_fdb(vni(100), mac(2)),
+            None,
+            "a closed intent sender must not defer removal of an unchanged owned row"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_settles_applied_write_and_spares_foreign_replacement() {
+        let mut other_vlan = extern_learn_row(mac(1), "10.0.0.2");
+        other_vlan.vlan = Some(22);
+        for replacement in [
+            None,
+            Some(foreign_fdb_entry(mac(1), "10.0.0.2")),
+            Some(extern_learn_row(mac(1), "10.0.0.9")),
+            Some(other_vlan),
+        ] {
+            let (h, _) = lost_add(true).await;
+            let handle = h.handle.clone();
+            if let Some(row) = &replacement {
+                handle.pre_load_fdb(vni(100), row.clone());
+            }
+            h.shutdown.cancel();
+            tokio::time::timeout(Duration::from_secs(2), h.actor_join)
+                .await
+                .unwrap()
+                .unwrap();
+            let snap = handle.kernel_snapshot();
+            for vlan in [None, Some(22)] {
+                assert_eq!(
+                    snap.find_fdb_in_vlan(vni(100), mac(1), vlan),
+                    replacement.as_ref().filter(|row| row.vlan == vlan)
+                );
+            }
+        }
+    }
+
+    // The three outcomes the settlement of an unconfirmed repaired-SELF
+    // write must tell apart: the ACK was lost after the leg changed, the
+    // leg did not change, or another writer holds the slot.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum SelfSettle {
+        Landed,
+        Unapplied,
+        Replaced,
+    }
+
+    /// Establish a tracked repaired-SELF receipt for `mac(1)` at `dst`:
+    /// a full pair, then a master-only leftover the scoped pass repairs.
+    async fn tracked_self(dst: &str) -> (Harness, EvpnInstanceTable) {
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+        h.intent_tx
+            .send(intent(1, instances.clone(), desired(&[(1, dst)])))
+            .unwrap();
+        wait_for_generation(&mut h, 1).await;
+        let mut master = extern_learn_row(mac(1), dst);
+        master.dst = None;
+        h.handle.pre_load_fdb(vni(100), master);
+        h.intent_tx
+            .send(intent(2, instances.clone(), desired(&[(1, dst)])))
+            .unwrap();
+        wait_for_generation(&mut h, 2).await;
+        let row = adopted_row(&h.handle).unwrap();
+        assert!(
+            row.is_repaired_self(),
+            "setup must leave the SELF leg tracked, got {row:?}"
+        );
+        (h, instances)
+    }
+
+    fn adopted_row(handle: &InMemoryHandle) -> Option<KernelFdbEntry> {
+        handle.kernel_snapshot().find_fdb(vni(100), mac(1)).cloned()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tracked_self_replace_and_delete_settle_from_the_observed_leg() {
+        const R: &str = "10.0.0.2";
+        const T: &str = "10.0.0.9";
+        for target in [Some(T), None] {
+            for outcome in [
+                SelfSettle::Landed,
+                SelfSettle::Unapplied,
+                SelfSettle::Replaced,
+            ] {
+                let (mut h, instances) = tracked_self(R).await;
+                let publish = |generation, target: Option<&str>| {
+                    let rows = target.map(|dst| [(1, dst)]);
+                    intent(
+                        generation,
+                        instances.clone(),
+                        desired(rows.as_ref().map_or(&[], |r| r.as_slice())),
+                    )
+                };
+                let retry = outcome == SelfSettle::Unapplied;
+                let replaced = outcome == SelfSettle::Replaced;
+                h.handle.inject_self_lost_reply(!retry);
+                h.intent_tx.send(publish(3, target)).unwrap();
+                wait_for_generation(&mut h, 3).await;
+                let after_attempt = if retry { Some(R) } else { target };
+                assert_eq!(
+                    adopted_row_dst(&h.handle),
+                    after_attempt.map(ipa),
+                    "{target:?} {outcome:?}"
+                );
+                let other = foreign_fdb_entry(mac(1), target.unwrap_or(R));
+                if replaced {
+                    h.handle.pre_load_fdb(vni(100), other.clone());
+                }
+
+                let before = h.handle.apply_count();
+                h.intent_tx.send(publish(4, target)).unwrap();
+                let settled = wait_for_generation(&mut h, 4).await;
+                assert_eq!(
+                    h.handle.apply_count() - before,
+                    usize::from(retry),
+                    "{target:?} {outcome:?}: retry only the write that did not land"
+                );
+                assert_eq!(
+                    settled.foreign_state_counters.owned_relinquished,
+                    u64::from(replaced),
+                    "{target:?} {outcome:?}"
+                );
+                if replaced {
+                    assert_eq!(adopted_row(&h.handle), Some(other.clone()));
+                } else {
+                    let row = adopted_row(&h.handle).unwrap();
+                    assert_eq!(row.dst, target.map(ipa));
+                    assert_eq!(row.is_repaired_self(), target.is_some());
+                }
+
+                // Withdraw only a retained retarget receipt. An already
+                // deleted leg or a replacement must cost no further write.
+                let before = h.handle.apply_count();
+                h.intent_tx.send(publish(5, None)).unwrap();
+                wait_for_generation(&mut h, 5).await;
+                assert_eq!(
+                    h.handle.apply_count() - before,
+                    usize::from(target.is_some() && !replaced),
+                    "{target:?} {outcome:?}"
+                );
+                if replaced {
+                    assert_eq!(adopted_row(&h.handle), Some(other));
+                } else {
+                    let mut master = extern_learn_row(mac(1), R);
+                    master.dst = None;
+                    assert_eq!(adopted_row(&h.handle), Some(master));
+                }
+                h.shutdown().await;
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_repaired_self_lost_ack_stops_remaining_fdb_drain() {
+        let (mut h, instances) = tracked_self("10.0.0.2").await;
+        h.intent_tx
+            .send(intent(
+                3,
+                instances,
+                desired(&[(1, "10.0.0.2"), (2, "10.0.0.3")]),
+            ))
+            .unwrap();
+        wait_for_generation(&mut h, 3).await;
+        assert!(h.handle.kernel_has_fdb(vni(100), mac(2)));
+
+        let handle = h.handle.clone();
+        let before = handle.apply_count();
+        h.handle.inject_self_lost_reply(true);
+        h.shutdown().await;
+        assert_eq!(
+            handle.apply_count() - before,
+            1,
+            "a lost repaired-SELF ACK must stop the drain before later rows"
+        );
+        let snap = handle.kernel_snapshot();
+        assert_eq!(
+            snap.find_fdb(vni(100), mac(1)).and_then(|row| row.dst),
+            None,
+            "the repaired SELF delete landed before its ACK was lost"
+        );
+        assert!(
+            snap.find_fdb(vni(100), mac(2)).is_some(),
+            "the drain continued past the lost repaired-SELF ACK; kernel={snap:?}"
+        );
+    }
+}

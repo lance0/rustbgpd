@@ -20,8 +20,10 @@ use rustbgpd_evpn::{
     EvpnInstanceTable, MacAddress, RouteDistinguisher, RouteTarget,
 };
 use rustbgpd_evpn::{DataplaneIntent, RemoteMacEntry, RemoteMacSource, RemoteMacTable};
-use rustbgpd_evpn_linux::{Dataplane, DataplaneOp, InstanceProbe, LinuxDataplane};
-use rustbgpd_evpn_linux::{ReconcileActor, ReconcileActorConfig};
+use rustbgpd_evpn_linux::{
+    Dataplane, DataplaneOp, InstanceProbe, LinuxDataplane, ReapOutcome, ReconcileActor,
+    ReconcileActorConfig,
+};
 use std::{sync::Arc, time::Duration};
 
 fn netns_gate() -> bool {
@@ -247,42 +249,133 @@ async fn svd_topology_is_ready_and_programs_vni_scoped_fdb_rows_inner() {
     );
 
     let snapshot = dp.dump_snapshot().await.expect("dump snapshot");
-    let entry = snapshot
+    let steady = snapshot
         .find_fdb_in_vlan(vni(100), test_mac, Some(10))
         .unwrap_or_else(|| panic!("src_vni FDB row missing from parsed snapshot: {snapshot:?}"));
-    assert_eq!(entry.vlan, Some(10));
-    assert_eq!(entry.dst, Some("127.0.0.20".parse().unwrap()));
-    assert!(entry.flags.extern_learn);
-    assert!(
-        snapshot
-            .find_fdb_in_vlan(vni(200), test_mac, Some(20))
-            .is_some(),
-        "VNI 200 row missing from parsed snapshot: {snapshot:?}"
+    assert_eq!(steady.vlan, Some(10));
+    assert_eq!(steady.dst, Some("127.0.0.20".parse().unwrap()));
+    assert!(steady.flags.extern_learn);
+
+    // An older writer removed only the VXLAN-self leg of the VNI 200 row.
+    // The remaining bridge-master leg arrives without NDA_SRC_VNI; it must
+    // stay visible, or a remove whose ACK was lost looks complete.
+    run(
+        "bridge",
+        &[
+            "fdb",
+            "del",
+            &test_mac.to_string(),
+            "dev",
+            "vxlan0",
+            "self",
+            "dst",
+            "127.0.0.21",
+            "vlan",
+            "20",
+            "src_vni",
+            "200",
+        ],
     );
-
-    dp.apply(&DataplaneOp::RemoveRemoteFdb {
-        vni: vni(100),
-        mac: test_mac,
-        vlan: Some(10),
-    })
-    .await
-    .expect("remove VNI 100 SVD FDB row");
-
     let snapshot = dp
         .dump_snapshot()
         .await
-        .expect("dump snapshot after remove");
+        .expect("dump snapshot after partial remove");
+    let partial = snapshot.find_fdb_in_vlan(vni(200), test_mac, Some(20));
     assert!(
-        snapshot
-            .find_fdb_in_vlan(vni(100), test_mac, Some(10))
-            .is_none(),
-        "VNI 100 row survived scoped remove: {snapshot:?}"
+        steady.flags.master && steady.flags.self_flag,
+        "both SVD legs must merge onto one key: {steady:?}"
+    );
+    let partial = partial.expect("remaining VNI 200 bridge-master leg must be attributed");
+    assert_eq!(partial.dst, None);
+    assert!(partial.flags.master && partial.is_extern_learned());
+    prove_svd_settlement(&table, steady, partial, vni(200)).await;
+
+    // A two-leg reap removes both the VXLAN-self and bridge-master rows and
+    // leaves the other VNI's same-MAC row alone.
+    assert_eq!(
+        dp.reap_remote_fdb(
+            vni(100),
+            Some(10),
+            test_mac,
+            Some("127.0.0.20".parse().unwrap()),
+            || true
+        )
+        .await
+        .unwrap(),
+        ReapOutcome::Removed
+    );
+    let dump = raw_fdb_rows();
+    assert!(
+        !dump.contains(&format!("{test_mac} vlan 10"))
+            && dump.contains(&format!("{test_mac} vlan 20")),
+        "two-leg reap left a VNI 100 leg or removed the VNI 200 master row:\n{dump}"
+    );
+
+    // A VLAN binding identifies a master-only leftover, not its owner.
+    assert_eq!(
+        dp.reap_remote_fdb(vni(200), Some(20), test_mac, None, || true)
+            .await
+            .unwrap(),
+        ReapOutcome::Replaced
+    );
+    assert!(raw_fdb_rows().contains(&format!("{test_mac} vlan 20")));
+    // Restore the fixture's forwarding leg for the steady-state check below.
+    run(
+        "bridge",
+        &[
+            "fdb",
+            "add",
+            &test_mac.to_string(),
+            "dev",
+            "vxlan0",
+            "self",
+            "dst",
+            "127.0.0.21",
+            "src_vni",
+            "200",
+            "extern_learn",
+            "permanent",
+        ],
+    );
+
+    // A foreign master row (unmarked, VLAN without a configured binding)
+    // belongs to no instance and is never deleted.
+    let foreign_mac = mac(0x47);
+    run("bridge", &["vlan", "add", "vid", "30", "dev", "vxlan0"]);
+    run(
+        "bridge",
+        &["vlan", "add", "vid", "30", "dev", "brvlan", "self"],
+    );
+    run(
+        "bridge",
+        &[
+            "fdb",
+            "add",
+            &foreign_mac.to_string(),
+            "dev",
+            "vxlan0",
+            "master",
+            "vlan",
+            "30",
+        ],
     );
     assert!(
-        snapshot
-            .find_fdb_in_vlan(vni(200), test_mac, Some(20))
-            .is_some(),
-        "VNI 200 same-MAC row was removed by VNI 100 withdraw: {snapshot:?}"
+        dp.dump_snapshot()
+            .await
+            .unwrap()
+            .find_fdb_in_vlan(vni(100), foreign_mac, Some(30))
+            .is_none(),
+        "unbound-VLAN master row must stay unattributed"
+    );
+    assert_eq!(
+        dp.reap_remote_fdb(vni(100), Some(30), foreign_mac, None, || true)
+            .await
+            .unwrap(),
+        ReapOutcome::Replaced
+    );
+    assert!(
+        raw_fdb_rows().contains(&foreign_mac.to_string()),
+        "foreign master row was deleted"
     );
 
     prove_svd_startup_cleanup(dp, table, test_mac).await;
@@ -795,4 +888,95 @@ async fn foreign_bridge_master_leg_keeps_fdb_referenced_nexthop_group_inner() {
     stop.cancel();
     actor.await.expect("actor task");
     assert_nhg_survives("after shutdown", victim, &victim_ips, victim_group);
+}
+
+// Use rows from the real SVD dump; inject the missing ACK at the actor's
+// dataplane boundary so write/settle ordering is deterministic.
+async fn prove_svd_settlement(
+    table: &EvpnInstanceTable,
+    steady: &rustbgpd_evpn_linux::KernelFdbEntry,
+    partial: &rustbgpd_evpn_linux::KernelFdbEntry,
+    partial_vni: EvpnInstanceId,
+) {
+    use rustbgpd_evpn_linux::InMemoryDataplane;
+    use tokio::sync::{mpsc, watch};
+    let dp = InMemoryDataplane::new();
+    let h = dp.handle();
+    let v = vni(100);
+    let dst = steady.dst.unwrap();
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(
+        v,
+        steady.mac,
+        RemoteMacEntry {
+            remote_vtep_ip: dst,
+            mobility_sequence: None,
+            alias_vtep_ips: vec![],
+            alias_group_key: None,
+            single_active_backup_vtep_ip: None,
+            source: RemoteMacSource::EvpnRibBestPath,
+        },
+    )
+    .unwrap();
+    let mut intent = DataplaneIntent {
+        generation: 1,
+        instances: Arc::new(table.clone()),
+        remote_macs: Arc::new(macs.build()),
+        ..DataplaneIntent::empty()
+    };
+    h.set_probe(v, InstanceProbe::Ready);
+    h.set_probe(partial_vni, InstanceProbe::Ready);
+    h.inject_lost_reply(
+        DataplaneOp::AddRemoteFdb {
+            vni: v,
+            vlan: steady.vlan,
+            mac: steady.mac,
+            dst,
+        },
+        false,
+    );
+    h.pre_load_fdb(partial_vni, partial.clone());
+    let (tx, rx) = watch::channel(Arc::new(intent.clone()));
+    let (reports, mut result) = mpsc::channel(8);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let cfg = ReconcileActorConfig {
+        fdb_adoption_reap_deferral: Duration::ZERO,
+        ..ReconcileActorConfig::for_tests()
+    };
+    let actor = tokio::spawn(ReconcileActor::new(cfg, dp, rx, reports, stop.clone()).run());
+    for generation in 1..=4 {
+        if generation > 1 {
+            intent.generation = generation;
+            if generation == 4 {
+                intent.remote_macs = Arc::new(RemoteMacTable::new());
+            }
+            tx.send(Arc::new(intent.clone())).unwrap();
+        }
+        let report = wait_for_generation(&mut result, generation).await;
+        if generation == 1 {
+            assert_eq!(report.failed.len(), 1);
+            h.pre_load_fdb(v, steady.clone());
+        } else if generation < 4 {
+            assert!(
+                report.applied.is_empty(),
+                "converged SVD MAC was rewritten: {:?}",
+                report.applied
+            );
+            assert!(
+                h.kernel_snapshot()
+                    .find_fdb_in_vlan(partial_vni, partial.mac, partial.vlan)
+                    .is_some(),
+                "settlement must not claim the other VNI's unstamped master"
+            );
+        } else {
+            assert!(
+                h.kernel_snapshot()
+                    .find_fdb_in_vlan(v, steady.mac, steady.vlan)
+                    .is_none(),
+                "lost add was never credited; withdrawal left the row"
+            );
+        }
+    }
+    stop.cancel();
+    actor.await.unwrap();
 }

@@ -1,0 +1,347 @@
+//! Bounded, replaceable FDB transport over the shared `NETLINK_ROUTE`
+//! request socket.
+//!
+//! FDB writes, dumps and target preflight reads run on their own connection,
+//! separate from the observer connection that carries the multicast
+//! neighbour, route and link feeds. Retiring this connection after an unknown
+//! outcome therefore never disturbs those feeds, and the next request
+//! reconnects without replacing the observer.
+//!
+//! Reply accounting lives in [`super::netlink_request`]: a write succeeds
+//! only on a positive ACK, and a dump only on a clean `NLMSG_DONE`; every
+//! admitted request without a confirmed outcome is
+//! [`DataplaneError::Unconfirmed`].
+
+use std::time::Duration;
+
+use netlink_packet_core::{
+    NLM_F_ACK, NLM_F_APPEND, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST, NetlinkMessage,
+};
+use netlink_packet_route::neighbour::NeighbourMessage;
+use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
+use rtnetlink::Handle;
+use tokio::time::{Instant, timeout_at};
+
+use super::netlink_request::{self, DumpError, RequestOutcome, RequestSocket};
+use crate::error::DataplaneError;
+
+/// Deadline for one mutation.
+pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Deadline for one multipart dump or preflight read.
+pub(crate) const DUMP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Bridge-FDB mutation shape; the adapter owns the flags and deadlines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FdbWrite {
+    Add,
+    Replace,
+    Append,
+    Delete,
+}
+
+/// One dedicated `NETLINK_ROUTE` connection for FDB writes and dumps.
+pub(crate) struct FdbRequest {
+    socket: Option<RequestSocket>,
+}
+
+impl FdbRequest {
+    /// # Errors
+    /// [`DataplaneError::Io`] if the kernel refuses the socket.
+    pub(crate) fn connect() -> Result<Self, DataplaneError> {
+        let (socket, _) = RequestSocket::connect("evpn-fdb", false)
+            .map_err(|detail| DataplaneError::Io(std::io::Error::other(detail)))?;
+        Ok(Self {
+            socket: Some(socket),
+        })
+    }
+
+    /// The live handle, reconnecting after a retirement.
+    fn current(&mut self) -> Result<Handle, DataplaneError> {
+        if let Some(socket) = &self.socket {
+            return Ok(socket.handle().clone());
+        }
+        let (socket, _) = RequestSocket::connect("evpn-fdb", false)
+            .map_err(|detail| DataplaneError::Io(std::io::Error::other(detail)))?;
+        let handle = socket.handle().clone();
+        self.socket = Some(socket);
+        Ok(handle)
+    }
+
+    /// Close this connection and await its driver. The observer connection
+    /// and its feeds are untouched.
+    pub(crate) async fn retire(&mut self) {
+        if let Some(mut socket) = self.socket.take() {
+            socket.retire().await;
+        }
+    }
+
+    /// Program one bridge-FDB neighbour mutation.
+    ///
+    /// A delete treats an absent row as success. A NACK is classified with
+    /// the same errno mapping as every other FDB write.
+    ///
+    /// # Errors
+    /// [`DataplaneError::Io`] when the request was not submitted,
+    /// [`DataplaneError::Unconfirmed`] when it was admitted but no ACK
+    /// arrived, or the classified kernel error.
+    pub(super) async fn write_neighbour(
+        &mut self,
+        mode: FdbWrite,
+        message: NeighbourMessage,
+    ) -> Result<(), DataplaneError> {
+        self.write_neighbour_with(mode, message, super::fdb::classify_apply_error)
+            .await
+    }
+
+    /// Use the caller's diagnostic for a kernel rejection. Deadlines, ACK
+    /// handling, and socket retirement are identical for all FDB writes.
+    pub(super) async fn write_neighbour_with(
+        &mut self,
+        mode: FdbWrite,
+        message: NeighbourMessage,
+        rejected: impl FnOnce(&rtnetlink::Error) -> DataplaneError,
+    ) -> Result<(), DataplaneError> {
+        let (inner, flags, action, delete) = match mode {
+            FdbWrite::Add => (
+                RouteNetlinkMessage::NewNeighbour(message),
+                NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
+                "add",
+                false,
+            ),
+            FdbWrite::Replace => (
+                RouteNetlinkMessage::NewNeighbour(message),
+                NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+                "replace",
+                false,
+            ),
+            FdbWrite::Append => (
+                RouteNetlinkMessage::NewNeighbour(message),
+                NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_APPEND,
+                "append",
+                false,
+            ),
+            FdbWrite::Delete => (
+                RouteNetlinkMessage::DelNeighbour(message),
+                NLM_F_REQUEST | NLM_F_ACK,
+                "del",
+                true,
+            ),
+        };
+        let mut message = NetlinkMessage::from(inner);
+        message.header.flags = flags;
+
+        let handle = self.current()?;
+        let Ok(outcome) = timeout_at(
+            Instant::now() + WRITE_TIMEOUT,
+            netlink_request::request_route_ack(&handle, message, action, delete),
+        )
+        .await
+        else {
+            self.retire().await;
+            return Err(DataplaneError::Unconfirmed(
+                "no ACK before the write deadline".to_owned(),
+            ));
+        };
+        if outcome.retires_socket() {
+            self.retire().await;
+        }
+        match outcome {
+            RequestOutcome::Confirmed => Ok(()),
+            RequestOutcome::Rejected(error) => Err(rejected(&error)),
+            RequestOutcome::Build(detail) | RequestOutcome::NotSent(detail) => {
+                Err(DataplaneError::Io(std::io::Error::other(detail)))
+            }
+            RequestOutcome::Unconfirmed(detail) => Err(DataplaneError::Unconfirmed(detail)),
+        }
+    }
+
+    /// Run one multipart dump, staging rows into `out` through `ingest`.
+    /// `Ok(())` means `NLMSG_DONE` with code 0. On `Err`, `out` holds rows
+    /// from an incomplete dump and must not be published.
+    ///
+    /// # Errors
+    /// [`DataplaneError::Io`] before the send, or
+    /// [`DataplaneError::Unconfirmed`] when the dump did not complete.
+    pub(crate) async fn dump<T>(
+        &mut self,
+        message: NetlinkMessage<RouteNetlinkMessage>,
+        deadline: Instant,
+        out: &mut T,
+        ingest: impl FnMut(&RouteNetlinkMessage, &mut T),
+    ) -> Result<(), DataplaneError> {
+        let handle = self.current()?;
+        let Ok(result) = timeout_at(
+            deadline,
+            netlink_request::collect_dump_message(
+                &handle,
+                "FDB",
+                message,
+                |row| matches!(row, RouteNetlinkMessage::NewNeighbour(_)),
+                out,
+                ingest,
+            ),
+        )
+        .await
+        else {
+            self.retire().await;
+            return Err(DataplaneError::Unconfirmed(
+                "no NLMSG_DONE before the dump deadline".to_owned(),
+            ));
+        };
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if error.retires_socket() {
+                    self.retire().await;
+                }
+                Err(dump_error(error))
+            }
+        }
+    }
+
+    /// Re-read the cached VXLAN target on the request socket before a write.
+    ///
+    /// # Errors
+    /// [`DataplaneError::Other`] on a stale target or an expired deadline;
+    /// the link read's own error otherwise.
+    pub(crate) async fn confirm_target(
+        &mut self,
+        target: super::links::FdbVxlanTarget,
+        vni: rustbgpd_evpn::EvpnInstanceId,
+    ) -> Result<(), DataplaneError> {
+        let handle = self.current()?;
+        let Ok(result) = tokio::time::timeout(
+            DUMP_TIMEOUT,
+            super::links::confirm_fdb_vxlan_target(&handle, target, vni),
+        )
+        .await
+        else {
+            self.retire().await;
+            return Err(DataplaneError::Other(format!(
+                "VXLAN target verification did not finish within {DUMP_TIMEOUT:?}; \
+                 retrying after the next link dump"
+            )));
+        };
+        result
+    }
+}
+
+fn dump_error(error: DumpError) -> DataplaneError {
+    match error {
+        DumpError::Incomplete(detail) | DumpError::Kernel(detail) => {
+            DataplaneError::Unconfirmed(detail)
+        }
+        DumpError::NotSent(detail) => DataplaneError::Io(std::io::Error::other(detail)),
+    }
+}
+
+/// Neighbour-table dump for one family (`AF_BRIDGE` for FDB). The shared dump
+/// sender adds `REQUEST | DUMP`.
+#[must_use]
+pub(crate) fn neighbour_dump(family: AddressFamily) -> NetlinkMessage<RouteNetlinkMessage> {
+    let mut message = NeighbourMessage::default();
+    message.header.family = family;
+    NetlinkMessage::from(RouteNetlinkMessage::GetNeighbour(message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::Poll;
+
+    fn from_handle(handle: Handle) -> FdbRequest {
+        // A placeholder driver never polls the connection the test owns.
+        let driver = tokio::spawn(std::future::pending::<()>());
+        FdbRequest {
+            socket: Some(RequestSocket::from_parts(handle, driver)),
+        }
+    }
+
+    /// Poll `future` once so its request is queued, then leave it pending.
+    async fn poll_once<F: Future + ?Sized>(mut future: Pin<&mut F>) {
+        std::future::poll_fn(|cx| match future.as_mut().poll(cx) {
+            Poll::Pending => Poll::Ready(()),
+            Poll::Ready(_) => panic!("future completed before the connection was lost"),
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_write_is_unconfirmed_and_retires() {
+        let Ok((connection, handle, _messages)) = rtnetlink::new_connection() else {
+            return;
+        };
+        let mut request = from_handle(handle);
+        let result = tokio::time::timeout(
+            WRITE_TIMEOUT * 2,
+            request.write_neighbour(FdbWrite::Delete, NeighbourMessage::default()),
+        )
+        .await
+        .expect("write exceeded its deadline");
+        assert!(
+            matches!(result, Err(DataplaneError::Unconfirmed(_))),
+            "unanswered write: {result:?}"
+        );
+        assert!(request.socket.is_none());
+        drop(connection);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_fdb_dump_expires_without_publishing_an_empty_snapshot() {
+        let Ok((connection, handle, _messages)) = rtnetlink::new_connection() else {
+            return;
+        };
+        let mut request = from_handle(handle);
+        let cache = super::super::links::LinkCache::default();
+        let result = tokio::time::timeout(
+            DUMP_TIMEOUT * 2,
+            super::super::fdb::dump_fdb(&mut request, &cache),
+        )
+        .await
+        .expect("dump exceeded its deadline");
+        assert!(result.is_err(), "silent dump published a snapshot");
+        assert!(request.socket.is_none());
+        drop(connection);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closed_reply_stream_is_unconfirmed_and_retires() {
+        let Ok((connection, handle, _messages)) = rtnetlink::new_connection() else {
+            return;
+        };
+        let mut request = from_handle(handle);
+        let mut write =
+            Box::pin(request.write_neighbour(FdbWrite::Delete, NeighbourMessage::default()));
+        poll_once(write.as_mut()).await;
+        drop(connection);
+        let error = write.await.unwrap_err();
+        assert!(
+            matches!(error, DataplaneError::Unconfirmed(_)),
+            "closed reply stream: {error:?}"
+        );
+        assert!(request.socket.is_none());
+    }
+
+    #[tokio::test]
+    async fn retirement_reconnects_the_request_socket() {
+        let Ok(mut request) = FdbRequest::connect() else {
+            return;
+        };
+        request.retire().await;
+        assert!(request.socket.is_none());
+
+        // The next request reconnects and receives a real kernel reply; a
+        // NACK is classified, never reported as an unknown outcome.
+        let result = request
+            .write_neighbour(FdbWrite::Delete, NeighbourMessage::default())
+            .await;
+        assert!(
+            !matches!(
+                result,
+                Err(DataplaneError::Unconfirmed(_) | DataplaneError::Io(_))
+            ),
+            "retired request socket did not reconnect: {result:?}"
+        );
+    }
+}
