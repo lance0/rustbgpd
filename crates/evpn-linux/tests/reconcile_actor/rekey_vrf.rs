@@ -267,7 +267,7 @@ async fn rekey_with_a_changed_route_value_preserves_the_replacement() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn probe_migration_then_rekey_withdraws_resolution_rows() {
+async fn migration_then_rekey_withdraws_resolution_rows() {
     let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
     let base = l3_ip_vrfs();
     h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
@@ -305,7 +305,7 @@ async fn adopt_rows(vrfs: &IpVrfTable) -> Harness {
 }
 
 #[tokio::test(start_paused = true)]
-async fn probe_adopted_receipts_for_removed_vrf_settle() {
+async fn removed_vrf_adoption_reaps_once_and_stops_redumping() {
     let remaining = l3_vrf_with_vni(102, "vrf102", 202, "l3vxlan102");
     let mut both = l3_ip_vrfs();
     both.insert(remaining.iter().next().unwrap().clone())
@@ -327,7 +327,7 @@ async fn probe_adopted_receipts_for_removed_vrf_settle() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn probe_adopted_route_replaced_before_reap_is_spared() {
+async fn adopted_route_replaced_before_reap_is_spared() {
     let vrfs = l3_ip_vrfs();
     let mut h = adopt_rows(&vrfs).await;
     let replacement = ipa("10.0.0.9");

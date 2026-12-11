@@ -26,12 +26,12 @@
 //! - [`L3OwnedState::kernel_neighbors`] — `(l3vxlan_ifindex,
 //!   next_hop) → L3ResolutionReceipt<MacAddress>` map for every L3
 //!   neighbor row we have programmed. The receipt carries the
-//!   lladdr (value drift must replace) and the physical identity
-//!   (`vrf`, source `table`) that programmed it.
+//!   lladdr (value drift must replace) and the IP-VRF that
+//!   programmed it.
 //! - [`L3OwnedState::kernel_fdb`] — `(l3vxlan_ifindex,
 //!   router_mac) → L3ResolutionReceipt<IpAddr>` map for every
 //!   L3VXLAN FDB row. The receipt carries the dst (VTEP drift must
-//!   replace) and the programming `(vrf, table)`.
+//!   replace) and the programming IP-VRF.
 //!
 //! With this split, the diff derives `desired_neighbors` /
 //! `desired_fdb` from the live `want` set (not from `installs`), so a
@@ -137,8 +137,8 @@ pub struct L3OwnedState {
     pub installed_route_counts: BTreeMap<IpVrfId, u64>,
     /// `(l3vxlan_ifindex, next_hop) → receipt` for every programmed
     /// L3 neighbor row. The lladdr drives replacement on drift; the
-    /// source VRF and table are retained so cleanup names the
-    /// original owner even when no route install remains.
+    /// VRF is retained so cleanup names the original owner even when
+    /// no route install remains.
     pub kernel_neighbors: BTreeMap<(u32, IpAddr), L3ResolutionReceipt<MacAddress>>,
     /// `(l3vxlan_ifindex, router_mac) → receipt` for every programmed
     /// L3VXLAN FDB row. Same lifecycle as `kernel_neighbors`; the dst
@@ -147,19 +147,13 @@ pub struct L3OwnedState {
 }
 
 /// Exact receipt for one programmed L3 resolution row: the
-/// load-bearing value plus the physical identity (`vrf`, `table`)
-/// whose successful write programmed it. The ifindex is already part
-/// of the owning map's key. The identity and the row share one
-/// lifetime, so teardown after the VRF left configuration still names
-/// the original identity.
+/// load-bearing value plus the IP-VRF whose successful write
+/// programmed it. The VRF and the row share one lifetime, so teardown
+/// after the VRF left configuration still names the original identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct L3ResolutionReceipt<T> {
     /// IP-VRF whose successful write programmed the row.
     pub vrf_id: IpVrfId,
-    /// Route table the owning IP-VRF used when the row was written.
-    /// Recorded at ACK so a later VRF table migration cannot rewrite
-    /// the row's source identity.
-    pub table_id: u32,
     /// The row's load-bearing programmed value.
     pub value: T,
 }
@@ -168,7 +162,6 @@ impl<T> L3ResolutionReceipt<T> {
     pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> L3ResolutionReceipt<U> {
         L3ResolutionReceipt {
             vrf_id: self.vrf_id,
-            table_id: self.table_id,
             value: f(self.value),
         }
     }
@@ -885,17 +878,6 @@ fn record_route_install_success(
     );
 }
 
-fn resolution_receipt<T>(vrf_id: IpVrfId, value: T, plan: &IpVrfTable) -> L3ResolutionReceipt<T> {
-    L3ResolutionReceipt {
-        vrf_id,
-        table_id: plan
-            .get_by_id(vrf_id)
-            .expect("L3 add ops are planned from the same IP-VRF snapshot")
-            .table_id,
-        value,
-    }
-}
-
 /// Apply a successful op to the owned state. Called once per
 /// `Ok(())` from `Dataplane::apply`. Failed ops leave the state
 /// unchanged so the next reconcile pass retries.
@@ -904,19 +886,12 @@ fn resolution_receipt<T>(vrf_id: IpVrfId, value: T, plan: &IpVrfTable) -> L3Reso
 /// searching the intent or the current Ready map: the op names the
 /// physical identity the kernel was asked to program, so a plan
 /// applied after a config reload still records what was actually
-/// written. The one exception is the resolution rows' source table,
-/// which the op does not carry; it is resolved from the same IP-VRF
-/// snapshot the plan was built from.
-///
-/// # Panics
-///
-/// Panics if a successful resolution add names a VRF missing from `ip_vrfs`.
-/// Pass the snapshot used to plan the write, not a newer definition table.
+/// written.
 #[allow(
     clippy::too_many_lines,
     reason = "exhaustive dispatch requires each new dataplane op to declare whether it records an L3 receipt"
 )]
-pub fn record_l3_success(owned: &mut L3OwnedState, op: &DataplaneOp, ip_vrfs: &IpVrfTable) {
+pub fn record_l3_success(owned: &mut L3OwnedState, op: &DataplaneOp) {
     match op {
         DataplaneOp::AddRemoteIpRoute {
             vrf_id,
@@ -972,10 +947,15 @@ pub fn record_l3_success(owned: &mut L3OwnedState, op: &DataplaneOp, ip_vrfs: &I
             next_hop,
             router_mac,
         } => {
-            let receipt = resolution_receipt(*vrf_id, *router_mac, ip_vrfs);
-            owned
-                .kernel_neighbors
-                .insert((*l3vxlan_ifindex, *next_hop), receipt);
+            // Insert-or-replace with the VRF whose confirmed write
+            // programmed the row.
+            owned.kernel_neighbors.insert(
+                (*l3vxlan_ifindex, *next_hop),
+                L3ResolutionReceipt {
+                    vrf_id: *vrf_id,
+                    value: *router_mac,
+                },
+            );
         }
         DataplaneOp::RemoveL3Neighbor {
             l3vxlan_ifindex,
@@ -992,10 +972,15 @@ pub fn record_l3_success(owned: &mut L3OwnedState, op: &DataplaneOp, ip_vrfs: &I
             router_mac,
             next_hop,
         } => {
-            let receipt = resolution_receipt(*vrf_id, *next_hop, ip_vrfs);
-            owned
-                .kernel_fdb
-                .insert((*l3vxlan_ifindex, *router_mac), receipt);
+            // Insert-or-replace with the VRF whose confirmed write
+            // programmed the row.
+            owned.kernel_fdb.insert(
+                (*l3vxlan_ifindex, *router_mac),
+                L3ResolutionReceipt {
+                    vrf_id: *vrf_id,
+                    value: *next_hop,
+                },
+            );
         }
         DataplaneOp::RemoveL3VxlanFdb {
             l3vxlan_ifindex,
@@ -1004,7 +989,6 @@ pub fn record_l3_success(owned: &mut L3OwnedState, op: &DataplaneOp, ip_vrfs: &I
         } => {
             owned.kernel_fdb.remove(&(*l3vxlan_ifindex, *router_mac));
         }
-        // Other operations (including L3 nexthop groups) have separate ownership.
         DataplaneOp::AddPeerSyncFdb { .. }
         | DataplaneOp::RemovePeerSyncFdb { .. }
         | DataplaneOp::AddRemoteFdb { .. }
@@ -1030,7 +1014,10 @@ pub fn record_l3_success(owned: &mut L3OwnedState, op: &DataplaneOp, ip_vrfs: &I
         | DataplaneOp::UpdateFdbNhgMembers { .. }
         | DataplaneOp::RemoveFdbNhg { .. }
         | DataplaneOp::InstallL3FdbNhg { .. }
-        | DataplaneOp::RemoveL3FdbNhg { .. } => {}
+        | DataplaneOp::RemoveL3FdbNhg { .. } => {
+            // L2 FDB / BUM / AC-gate / FDB-NHG ops have their own
+            // owned state.
+        }
     }
 }
 
@@ -1093,10 +1080,9 @@ mod tests {
         IpAddr::V4(Ipv4Addr::new(a, b, c, d))
     }
 
-    fn receipt<T>(vrf: u32, table: u32, value: T) -> L3ResolutionReceipt<T> {
+    fn receipt<T>(vrf: u32, value: T) -> L3ResolutionReceipt<T> {
         L3ResolutionReceipt {
             vrf_id: IpVrfId::new(vrf).unwrap(),
-            table_id: table,
             value,
         }
     }
@@ -1196,10 +1182,8 @@ mod tests {
                 vrf_id,
             },
         );
-        owned
-            .kernel_neighbors
-            .insert((42, nh), receipt(101, 201, rmac));
-        owned.kernel_fdb.insert((42, rmac), receipt(101, 201, nh));
+        owned.kernel_neighbors.insert((42, nh), receipt(101, rmac));
+        owned.kernel_fdb.insert((42, rmac), receipt(101, nh));
 
         let intent = intent_with(
             &ip_vrfs,
@@ -1249,10 +1233,8 @@ mod tests {
                 },
             );
         }
-        owned
-            .kernel_neighbors
-            .insert((42, nh), receipt(101, 201, rmac));
-        owned.kernel_fdb.insert((42, rmac), receipt(101, 201, nh));
+        owned.kernel_neighbors.insert((42, nh), receipt(101, rmac));
+        owned.kernel_fdb.insert((42, rmac), receipt(101, nh));
 
         let intent = intent_with(&ip_vrfs, vec![t5(prefix_a, nh, 101, rmac)]);
         let ready = BTreeMap::from([(vrf_id, 42_u32)]);
@@ -1300,10 +1282,8 @@ mod tests {
                 vrf_id,
             },
         );
-        owned
-            .kernel_neighbors
-            .insert((42, nh), receipt(101, 201, rmac));
-        owned.kernel_fdb.insert((42, rmac), receipt(101, 201, nh));
+        owned.kernel_neighbors.insert((42, nh), receipt(101, rmac));
+        owned.kernel_fdb.insert((42, rmac), receipt(101, nh));
 
         let intent = RemoteIpPrefixTable::new();
         let ready = BTreeMap::from([(vrf_id, 42_u32)]);
@@ -1345,10 +1325,8 @@ mod tests {
                 vrf_id,
             },
         );
-        owned
-            .kernel_neighbors
-            .insert((42, nh), receipt(101, 201, rmac));
-        owned.kernel_fdb.insert((42, rmac), receipt(101, 201, nh));
+        owned.kernel_neighbors.insert((42, nh), receipt(101, rmac));
+        owned.kernel_fdb.insert((42, rmac), receipt(101, nh));
 
         let intent = intent_with(&ip_vrfs, vec![t5(prefix, nh, 101, rmac)]);
         let ready = BTreeMap::new(); // no Ready ifindex → drop
@@ -1375,16 +1353,16 @@ mod tests {
         let mut owned = L3OwnedState::default();
         let plan = compute_l3_diff(&intent, &owned, &L3FdbNhgOwnedMap::new(), &ready, &ip_vrfs);
         for op in &plan.ops {
-            record_l3_success(&mut owned, op, &ip_vrfs);
+            record_l3_success(&mut owned, op);
         }
         assert_eq!(
             owned.kernel_neighbors.get(&(42, nh)).copied(),
-            Some(receipt(101, 201, rmac)),
+            Some(receipt(101, rmac)),
             "a successful neighbor write records its VRF with the row"
         );
         assert_eq!(
             owned.kernel_fdb.get(&(42, rmac)).copied(),
-            Some(receipt(101, 201, nh)),
+            Some(receipt(101, nh)),
             "a successful FDB write records its VRF with the row"
         );
 
@@ -1417,7 +1395,7 @@ mod tests {
             if matches!(op, DataplaneOp::AddRemoteIpRoute { .. }) {
                 continue; // simulate route apply failure
             }
-            record_l3_success(&mut owned, op, &ip_vrfs);
+            record_l3_success(&mut owned, op);
         }
         assert!(owned.installs.is_empty(), "route never installed");
         assert!(owned.kernel_neighbors.contains_key(&(42, nh)));
@@ -1463,10 +1441,8 @@ mod tests {
         // Simulate post-route-remove state: route gone, kernel
         // resolution rows still present.
         let mut owned = L3OwnedState::default();
-        owned
-            .kernel_neighbors
-            .insert((42, nh), receipt(101, 201, rmac));
-        owned.kernel_fdb.insert((42, rmac), receipt(101, 201, nh));
+        owned.kernel_neighbors.insert((42, nh), receipt(101, rmac));
+        owned.kernel_fdb.insert((42, rmac), receipt(101, nh));
 
         let empty_intent = RemoteIpPrefixTable::new();
         let ready = BTreeMap::from([(vrf_id, 42_u32)]);
@@ -1505,10 +1481,8 @@ mod tests {
         let replacement = IpVrfId::new(202).unwrap();
         let ip_vrfs = one_vrf_table(202, 202, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
         let mut owned = L3OwnedState::default();
-        owned
-            .kernel_neighbors
-            .insert((42, nh), receipt(101, 201, rmac));
-        owned.kernel_fdb.insert((42, rmac), receipt(101, 201, nh));
+        owned.kernel_neighbors.insert((42, nh), receipt(101, rmac));
+        owned.kernel_fdb.insert((42, rmac), receipt(101, nh));
 
         let ready = BTreeMap::from([(original, 42_u32), (replacement, 42_u32)]);
         let plan = compute_l3_diff(
@@ -1551,10 +1525,8 @@ mod tests {
         let intent = intent_with(&ip_vrfs, vec![t5(prefix, nh, 202, rmac)]);
         let ready = BTreeMap::from([(new_owner, 42_u32)]);
         let mut owned = L3OwnedState::default();
-        owned
-            .kernel_neighbors
-            .insert((42, nh), receipt(101, 201, rmac));
-        owned.kernel_fdb.insert((42, rmac), receipt(101, 201, nh));
+        owned.kernel_neighbors.insert((42, nh), receipt(101, rmac));
+        owned.kernel_fdb.insert((42, rmac), receipt(101, nh));
 
         let plan = compute_l3_diff(&intent, &owned, &L3FdbNhgOwnedMap::new(), &ready, &ip_vrfs);
         let resolution_adds: Vec<_> = plan
@@ -1573,15 +1545,15 @@ mod tests {
         );
 
         for op in &plan.ops {
-            record_l3_success(&mut owned, op, &ip_vrfs);
+            record_l3_success(&mut owned, op);
         }
         assert_eq!(
             owned.kernel_neighbors.get(&(42, nh)).copied(),
-            Some(receipt(202, 202, rmac))
+            Some(receipt(202, rmac))
         );
         assert_eq!(
             owned.kernel_fdb.get(&(42, rmac)).copied(),
-            Some(receipt(202, 202, nh))
+            Some(receipt(202, nh))
         );
     }
 
@@ -1872,10 +1844,8 @@ mod tests {
         );
         owned
             .kernel_neighbors
-            .insert((42, old_vtep), receipt(101, 201, rmac));
-        owned
-            .kernel_fdb
-            .insert((42, rmac), receipt(101, 201, old_vtep));
+            .insert((42, old_vtep), receipt(101, rmac));
+        owned.kernel_fdb.insert((42, rmac), receipt(101, old_vtep));
 
         let intent = intent_with(&ip_vrfs, vec![t5(prefix, new_vtep, 101, rmac)]);
         let ready = BTreeMap::from([(vrf_id, 42_u32)]);
@@ -1932,10 +1902,8 @@ mod tests {
         );
         owned
             .kernel_neighbors
-            .insert((42, nh), receipt(101, 201, old_rmac));
-        owned
-            .kernel_fdb
-            .insert((42, old_rmac), receipt(101, 201, nh));
+            .insert((42, nh), receipt(101, old_rmac));
+        owned.kernel_fdb.insert((42, old_rmac), receipt(101, nh));
 
         let intent = intent_with(&ip_vrfs, vec![t5(prefix, nh, 101, new_rmac)]);
         let ready = BTreeMap::from([(vrf_id, 42_u32)]);
@@ -1987,10 +1955,8 @@ mod tests {
                 vrf_id,
             },
         );
-        owned
-            .kernel_neighbors
-            .insert((42, nh), receipt(101, 201, rmac));
-        owned.kernel_fdb.insert((42, rmac), receipt(101, 201, nh));
+        owned.kernel_neighbors.insert((42, nh), receipt(101, rmac));
+        owned.kernel_fdb.insert((42, rmac), receipt(101, nh));
 
         // Both intent tables empty — simulates "operator removed
         // every [[evpn_ip_vrfs]] entry and reloaded".

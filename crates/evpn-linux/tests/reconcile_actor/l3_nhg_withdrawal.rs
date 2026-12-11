@@ -428,8 +428,7 @@ async fn removed_vrf_failed_nhg_row_delete_eventually_settles() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn probe_router_mac_move_with_failed_route_delete_retires_old_fdb_row() {
+async fn begin_router_mac_move_after_failed_delete() -> (Harness, u32) {
     let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
     let hops = ["10.0.0.2", "10.0.0.3"];
     let (old, _) = install_all_active(&mut h, l3_router_mac(), &hops).await;
@@ -442,7 +441,53 @@ async fn probe_router_mac_move_with_failed_route_delete_retires_old_fdb_row() {
             next_hops: hops.map(ipa).to_vec(),
         }));
     let vrfs = l3_ip_vrfs();
-    for generation in 2..=5 {
+    publish_l3(
+        &mut h,
+        2,
+        &vrfs,
+        all_active_prefixes(other_router_mac(), &hops),
+    )
+    .await;
+    (h, old)
+}
+
+#[tokio::test(start_paused = true)]
+async fn displaced_fdb_row_survives_while_installed_route_uses_it() {
+    let (mut h, old) = begin_router_mac_move_after_failed_delete().await;
+    let moved = |h: &Harness| {
+        h.handle.l3_op_log().iter().any(|op| match op {
+            DataplaneOp::AddRemoteIpRouteEcmp { router_mac, .. } => {
+                *router_mac == other_router_mac()
+            }
+            DataplaneOp::RemoveRemoteIpRouteEcmp { .. } => true,
+            _ => false,
+        })
+    };
+    assert!(!moved(&h), "the original route must still be installed");
+    for _ in 0..40 {
+        tokio::time::advance(Duration::from_millis(5)).await;
+        h.handle.push_event(KernelEvent::KernelStateChanged).await;
+        tokio::task::yield_now().await;
+        let _ = h.try_drain_reports().await;
+        if moved(&h) {
+            break;
+        }
+        assert_eq!(
+            h.handle
+                .kernel_l3_vxlan_fdb_nh_id(L3_IFINDEX, l3_router_mac()),
+            Some(old),
+            "deleting the displaced FDB row would strand the installed route"
+        );
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn router_mac_move_retires_old_fdb_group_after_route_delete_retry() {
+    let (mut h, old) = begin_router_mac_move_after_failed_delete().await;
+    let hops = ["10.0.0.2", "10.0.0.3"];
+    let vrfs = l3_ip_vrfs();
+    for generation in 3..=5 {
         publish_l3(
             &mut h,
             generation,
