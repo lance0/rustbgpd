@@ -3,7 +3,13 @@
 This changelog covers the independently published `rustbgpd-wire` crate. Daemon
 and workspace changes remain in the repository-level `CHANGELOG.md`.
 
-## Unreleased
+## 0.29.0 - 2026-12-11
+
+- FlowSpec DSCP and IPv4 fragment operands must be one octet. Decoding
+  rejects wider operands; encoding and decoding clear reserved bits.
+- VPNv6 `MP_REACH_NLRI` now rejects a 12-octet RD + IPv4 next hop.
+  VPNv4 still accepts it.
+- Pair wire 0.29 with FSM 0.16 and RPKI 0.11 when exchanging wire types.
 
 - Encoding a Long-Lived Graceful Restart family whose `stale_time` exceeds
   the 24-bit field (`0xFF_FFFF`) now returns

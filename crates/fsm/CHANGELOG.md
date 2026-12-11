@@ -3,7 +3,10 @@
 This changelog covers the independently published `rustbgpd-fsm` crate. Daemon
 and workspace changes remain in the repository-level `CHANGELOG.md`.
 
-**[Unreleased]**
+## 0.16.0 - 2026-12-11
+
+- **Breaking:** `Event` and `Action` now carry wire 0.29 messages. Upgrade
+  direct `rustbgpd-wire` dependencies to 0.29 to keep those types compatible.
 
 - `validate_open` no longer negotiates implicit IPv4 unicast when the peer
   advertises Multiprotocol only for unsupported families. It returns OPEN
