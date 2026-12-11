@@ -113,6 +113,7 @@ async fn open_from(mgr: &mut PeerManager, asn: u32) -> PeerId {
         peer_addr: MEMBER,
         remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
         peer_asn: asn,
+        graceful_restart: false,
     })
     .await;
     peer
@@ -1906,6 +1907,7 @@ async fn primary_handoff_releases_losing_candidate(primary_asn: u32) {
         peer_addr: MEMBER,
         remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
         peer_asn: primary_asn,
+        graceful_restart: false,
     })
     .await;
 

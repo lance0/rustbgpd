@@ -934,6 +934,9 @@ struct PendingInbound {
     handle: PeerHandle,
     session_id: u64,
     recovery_reset: Option<recovery::SessionRecoveryReset>,
+    /// Accepted while the primary was an Established Graceful Restart
+    /// session: RFC 4724 §4.2 lets this connection's OPEN end that session.
+    restart_reconnect: bool,
 }
 
 #[cfg(test)]

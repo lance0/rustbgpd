@@ -933,6 +933,7 @@ async fn open_collision_is_resolved_at_a_seam() {
             peer_addr: addr,
             remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
             peer_asn: 65002,
+            graceful_restart: false,
         })
         .unwrap();
     serve_one_seam(&mut mgr).await;

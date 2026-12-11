@@ -1672,6 +1672,7 @@ async fn an_external_peers_identity_series_shows_the_open_asn() {
         peer_addr: addr,
         remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
         peer_asn: 65002,
+        graceful_restart: false,
     })
     .await;
 

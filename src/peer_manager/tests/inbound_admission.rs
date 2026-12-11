@@ -1327,6 +1327,7 @@ async fn escalated_notification_backoff_drops_pending_candidate() {
                 peer_addr,
                 remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
                 peer_asn: 65002,
+                graceful_restart: false,
             }
         };
         mgr.handle_session_notification(notification).await;
@@ -1377,6 +1378,7 @@ async fn promoted_candidate_inherits_the_primary_notification_streak() {
                 peer_addr,
                 remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
                 peer_asn: 65002,
+                graceful_restart: false,
             }
         };
         mgr.handle_session_notification(notification).await;

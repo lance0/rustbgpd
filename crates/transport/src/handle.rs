@@ -318,6 +318,9 @@ pub enum SessionNotification {
         remote_router_id: Ipv4Addr,
         /// Peer ASN from OPEN negotiation, including a four-octet capability.
         peer_asn: u32,
+        /// Whether the OPEN carried the Graceful Restart capability (RFC 4724
+        /// §3), whatever its Restart State bit and families.
+        graceful_restart: bool,
     },
     /// Session fell back to Idle.
     BackToIdle {
@@ -966,6 +969,23 @@ pub enum PeerCommand {
     /// admission is held, a dump is refused before it happens.
     CollisionDumpUnlessEstablished {
         /// Whether the session was dumped, or why retirement was refused.
+        reply: oneshot::Sender<Result<bool, PeerCommandError>>,
+        /// Withdrawn by a caller whose wait ended: the command is then a
+        /// no-op.
+        ticket: CommandTicket,
+    },
+    /// RFC 4724 §4.2: the peer opened a new connection while this session
+    /// is still Established, which marks the old connection as terminated.
+    /// When the session is Established and the peer negotiated Graceful
+    /// Restart for at least one family, it closes the connection without a
+    /// NOTIFICATION and runs the TCP failure, so the RIB retains the peer's
+    /// routes stale exactly as for a lost connection; it then ends as
+    /// [`Self::ShutdownUnlessEstablished`] does and replies `Ok(true)`.
+    /// Otherwise it replies `Ok(false)` and keeps running. Decided in one
+    /// actor turn. While RIB admission is held, a close is refused before it
+    /// happens.
+    CloseForGracefulRestart {
+        /// Whether the connection was closed, or why retirement was refused.
         reply: oneshot::Sender<Result<bool, PeerCommandError>>,
         /// Withdrawn by a caller whose wait ended: the command is then a
         /// no-op.
@@ -3369,6 +3389,26 @@ impl PeerHandle {
         .await
     }
 
+    /// Close an Established Graceful Restart session whose peer reconnected
+    /// ([`PeerCommand::CloseForGracefulRestart`]). Outcomes as for
+    /// [`Self::shutdown_unless_established_timeout`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the session is unreachable, drops the reply, or
+    /// does not answer within `deadline`.
+    pub async fn close_for_graceful_restart_timeout(
+        &self,
+        deadline: Duration,
+    ) -> Result<bool, PeerCommandError> {
+        self.conditional_shutdown(
+            |reply, ticket| PeerCommand::CloseForGracefulRestart { reply, ticket },
+            "close_for_graceful_restart",
+            deadline,
+        )
+        .await
+    }
+
     /// Reserve an inbound collision candidate for promotion.
     ///
     /// `Ok(false)` means the candidate has already fallen to Idle. Any error
@@ -4824,6 +4864,7 @@ mod tests {
                 peer_addr,
                 remote_router_id: Ipv4Addr::new(198, 51, 100, 1),
                 peer_asn: 65_000,
+                graceful_restart: false,
             },
             1 => SessionNotification::BackToIdle {
                 session_id: producer,

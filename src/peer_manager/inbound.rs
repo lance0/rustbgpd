@@ -31,6 +31,29 @@ pub(super) fn notification_backoff_holds_inbound(state: &PeerSessionState) -> bo
         && state.notification_idle_failures >= INBOUND_HOLD_NOTIFICATION_STREAK
 }
 
+/// The Established session negotiated Graceful Restart for at least one
+/// family and the local helper is on. RFC 4724 §5 then treats a new
+/// connection from the peer as the end of this one.
+fn graceful_restart_negotiated(state: &PeerSessionState) -> bool {
+    state
+        .negotiated_session
+        .as_ref()
+        .and_then(|negotiated| negotiated.graceful_restart.as_ref())
+        .is_some_and(|gr| gr.effective_retention_time.is_some())
+}
+
+/// How a claimed candidate's primary ends before the candidate replaces it.
+#[derive(Clone, Copy)]
+enum PrimaryRetirement {
+    /// The primary has no connection past TCP: shut it down quietly.
+    Shutdown,
+    /// The primary lost a collision: Cease/7 (RFC 4271 §6.8).
+    CollisionDump,
+    /// The peer restarted: close the Graceful Restart session as a
+    /// transport failure (RFC 4724 §4.2).
+    GracefulRestart,
+}
+
 fn accepted_selected_owner(
     managed: &ManagedPeerState,
 ) -> rustbgpd_transport::listener::TcpAoSelectedOwner {
@@ -198,6 +221,7 @@ impl PeerManager {
         stream: TcpStream,
         tcp_ao_info: Option<TcpAoInfoSnapshot>,
         tcp_ao_generation: TcpAoRotationGeneration,
+        restart_reconnect: bool,
     ) -> bool {
         let peer_addr = peer_key.address;
         if self
@@ -288,6 +312,7 @@ impl PeerManager {
         }
         managed.pending_inbound = Some(PendingInbound {
             recovery_reset: None,
+            restart_reconnect,
             handle,
             session_id,
         });
@@ -927,6 +952,25 @@ impl PeerManager {
                 )
                 .await;
             }
+            SessionState::Established
+                if current_state
+                    .as_ref()
+                    .is_some_and(graceful_restart_negotiated) =>
+            {
+                // RFC 4724 §4.2: a restarting peer may reconnect before this
+                // side sees the old connection fail. The candidate reads the
+                // OPEN off this actor; its verdict decides whether the old
+                // session is closed as a graceful-restart loss.
+                info!(peer = %peer_addr, "inbound connection for established graceful-restart peer, reading its OPEN");
+                self.spawn_pending_inbound(
+                    peer_key.clone(),
+                    stream,
+                    tcp_ao_info,
+                    accepted_generation,
+                    true,
+                )
+                .await;
+            }
             SessionState::Established => {
                 // Already established — drop inbound (no collision)
                 info!(peer = %peer_addr, "inbound connection for established peer, dropping");
@@ -941,6 +985,7 @@ impl PeerManager {
                     stream,
                     tcp_ao_info,
                     accepted_generation,
+                    false,
                 )
                 .await;
             }
@@ -956,11 +1001,13 @@ impl PeerManager {
                         stream,
                         tcp_ao_info,
                         accepted_generation,
+                        false,
                     )
                     .await;
                 if let Some((router_id, peer_asn)) = remote_identity {
                     if started {
-                        self.resolve_collision(peer_key, router_id, peer_asn).await;
+                        self.resolve_collision(peer_key, router_id, peer_asn, false)
+                            .await;
                     }
                 } else {
                     // Shouldn't happen; the live candidate can still notify
@@ -980,15 +1027,24 @@ impl PeerManager {
     /// identifier comparison therefore applies only while the primary is in
     /// `OpenSent` or `OpenConfirm`. The primary's state is read here, when the
     /// OPEN arrives, because it can change after the inbound was accepted.
+    ///
+    /// RFC 4724 §4.2 makes one exception: when the primary negotiated
+    /// Graceful Restart and `graceful_restart` says the OPEN carries the
+    /// capability and is the candidate's own, from a connection accepted
+    /// while the primary was already Established, the primary is closed as a
+    /// transport failure and the candidate retained. A candidate accepted
+    /// before the primary established keeps the rule above, as in FRR.
     pub(super) async fn resolve_collision(
         &mut self,
         peer_key: PeerKey,
         remote_router_id: Ipv4Addr,
         peer_asn: u32,
+        graceful_restart: bool,
     ) {
         let peer_addr = peer_key.address;
-        let Some((primary_state, primary_notification_failures)) =
-            self.resolve_by_primary_state(&peer_key).await
+        let Some((primary_state, primary_notification_failures)) = self
+            .resolve_by_primary_state(&peer_key, graceful_restart)
+            .await
         else {
             return;
         };
@@ -1033,7 +1089,10 @@ impl PeerManager {
                     rule = "identifier_comparison",
                     "collision: remote wins, replacing with inbound"
                 );
-                if let Some(promoted) = self.claim_pending_inbound(&peer_key, true).await {
+                if let Some(promoted) = self
+                    .claim_pending_inbound(&peer_key, PrimaryRetirement::CollisionDump)
+                    .await
+                {
                     self.finish_inbound_promotion(
                         &peer_key,
                         promoted,
@@ -1068,6 +1127,7 @@ impl PeerManager {
     async fn resolve_by_primary_state(
         &mut self,
         peer_key: &PeerKey,
+        graceful_restart: bool,
     ) -> Option<(SessionState, u32)> {
         let peer_addr = peer_key.address;
         let managed = self.peers.get(peer_key)?;
@@ -1127,6 +1187,34 @@ impl PeerManager {
                     );
                     self.drop_collision_candidate(peer_key, "held-peer collision candidate")
                         .await;
+                }
+                None
+            }
+            SessionState::Established
+                if graceful_restart
+                    && primary.as_ref().is_some_and(graceful_restart_negotiated)
+                    && self.peers.get(peer_key).is_some_and(|m| m.enabled)
+                    && !self.bfd_withholding(&peer_addr) =>
+            {
+                info!(
+                    peer = %peer_addr,
+                    primary_state = primary_state.as_str(),
+                    rule = "graceful_restart_reconnect",
+                    "collision: graceful-restart peer reconnected, closing the established primary"
+                );
+                if let Some(promoted) = self
+                    .claim_pending_inbound(peer_key, PrimaryRetirement::GracefulRestart)
+                    .await
+                {
+                    self.finish_inbound_promotion(
+                        peer_key,
+                        promoted,
+                        "graceful-restart reconnect old primary",
+                        primary
+                            .as_ref()
+                            .map_or(0, |state| state.notification_idle_failures),
+                    )
+                    .await;
                 }
                 None
             }
@@ -1270,7 +1358,7 @@ impl PeerManager {
     async fn claim_pending_inbound(
         &mut self,
         peer_key: &PeerKey,
-        collision_dump: bool,
+        retirement: PrimaryRetirement,
     ) -> Option<(PeerHandle, u64, u64)> {
         self.drain_before_candidate_promotion(peer_key).await;
         let claim = match self.sync_promotion_candidate(peer_key).await {
@@ -1291,7 +1379,7 @@ impl PeerManager {
         let collision_dump = match claim {
             Ok(true)
                 if self
-                    .retire_primary_for_promotion(peer_key, collision_dump)
+                    .retire_primary_for_promotion(peer_key, retirement)
                     .await =>
             {
                 let promoted = self.promote_pending_inbound_handle(peer_key)?;
@@ -1328,8 +1416,10 @@ impl PeerManager {
     /// End the primary before its claimed candidate replaces it, unless it is
     /// Established: the primary's state was read when the candidate's OPEN
     /// arrived, and its peer's KEEPALIVE can land during the claim. The
-    /// session decides in one actor turn, sending Cease/7 when
-    /// `collision_dump`, so an Established primary is never dumped. `true`
+    /// session decides in one actor turn, sending Cease/7 for a
+    /// [`PrimaryRetirement::CollisionDump`], so an Established primary is
+    /// never dumped. [`PrimaryRetirement::GracefulRestart`] inverts the
+    /// check: only an Established Graceful Restart primary is closed. `true`
     /// when the primary is gone; `false` keeps it, including when it did not
     /// answer, since a wedged primary may be Established. A timed-out command
     /// is withdrawn ([`rustbgpd_transport::CommandTicket`]), so a primary that
@@ -1337,7 +1427,7 @@ impl PeerManager {
     async fn retire_primary_for_promotion(
         &mut self,
         peer_key: &PeerKey,
-        collision_dump: bool,
+        retirement: PrimaryRetirement,
     ) -> bool {
         let Some(session_id) = self
             .peers
@@ -1356,14 +1446,22 @@ impl PeerManager {
         else {
             return false;
         };
-        let retired = if collision_dump {
-            handle
-                .collision_dump_unless_established_timeout(PEER_LIFECYCLE_COMMAND_TIMEOUT)
-                .await
-        } else {
-            handle
-                .shutdown_unless_established_timeout(PEER_LIFECYCLE_COMMAND_TIMEOUT)
-                .await
+        let retired = match retirement {
+            PrimaryRetirement::Shutdown => {
+                handle
+                    .shutdown_unless_established_timeout(PEER_LIFECYCLE_COMMAND_TIMEOUT)
+                    .await
+            }
+            PrimaryRetirement::CollisionDump => {
+                handle
+                    .collision_dump_unless_established_timeout(PEER_LIFECYCLE_COMMAND_TIMEOUT)
+                    .await
+            }
+            PrimaryRetirement::GracefulRestart => {
+                handle
+                    .close_for_graceful_restart_timeout(PEER_LIFECYCLE_COMMAND_TIMEOUT)
+                    .await
+            }
         };
         match retired {
             Ok(true)
@@ -1371,6 +1469,15 @@ impl PeerManager {
                 rustbgpd_transport::PeerCommandError::SessionExited
                 | rustbgpd_transport::PeerCommandError::ReplyDropped,
             ) => true,
+            Ok(false) if matches!(retirement, PrimaryRetirement::GracefulRestart) => {
+                info!(
+                    peer = %peer_key.address,
+                    rule = "graceful_restart_reconnect",
+                    "collision: primary no longer an established graceful-restart session, dropping inbound"
+                );
+                self.retiring_sessions.remove(&session_id);
+                false
+            }
             Ok(false) => {
                 info!(
                     peer = %peer_key.address,
@@ -1451,7 +1558,10 @@ impl PeerManager {
         peer_key: &PeerKey,
         primary_notification_failures: u32,
     ) -> bool {
-        let Some(promoted) = self.claim_pending_inbound(peer_key, false).await else {
+        let Some(promoted) = self
+            .claim_pending_inbound(peer_key, PrimaryRetirement::Shutdown)
+            .await
+        else {
             return false;
         };
         self.finish_inbound_promotion(
