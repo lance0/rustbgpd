@@ -23,6 +23,15 @@ use super::{
     PeerManager, PeerShutdownOutcome,
 };
 
+#[derive(Clone, Copy, Debug)]
+enum LinkLocalScopeAdmission {
+    /// Require the configured interface to resolve now (reload, runtime API).
+    Strict,
+    /// Allow a missing link-local interface at startup so the session defers
+    /// and follows the interface by name once it appears.
+    DeferMissing,
+}
+
 pub(super) enum RuntimeCreatePeerFailureEffect {
     NoEffect,
     FullyCompensated,
@@ -1019,7 +1028,19 @@ impl PeerManager {
         }
         let mut result = Ok(());
         for (index, config) in configs.into_iter().enumerate() {
-            if let Err(error) = self.add_peer(config, false).await {
+            let enabled = config
+                .restore_admin_enabled
+                .unwrap_or(config.admin_down.is_none());
+            if let Err(error) = self
+                .add_peer_with_scope_admission(
+                    config,
+                    false,
+                    enabled,
+                    true,
+                    LinkLocalScopeAdmission::DeferMissing,
+                )
+                .await
+            {
                 result = Err((index, error));
                 break;
             }
@@ -1231,16 +1252,34 @@ impl PeerManager {
             .await
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "peer add wires transport, policy, BFD desired state, persistence, and events"
-    )]
     pub(super) async fn add_peer_impl(
         &mut self,
         config: PeerManagerNeighborConfig,
         sync_config_snapshot: bool,
         enabled: bool,
         emit_presence: bool,
+    ) -> Result<(), PeerLifecycleError> {
+        self.add_peer_with_scope_admission(
+            config,
+            sync_config_snapshot,
+            enabled,
+            emit_presence,
+            LinkLocalScopeAdmission::Strict,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "peer add wires transport, policy, BFD desired state, persistence, and events"
+    )]
+    async fn add_peer_with_scope_admission(
+        &mut self,
+        config: PeerManagerNeighborConfig,
+        sync_config_snapshot: bool,
+        enabled: bool,
+        emit_presence: bool,
+        scope_admission: LinkLocalScopeAdmission,
     ) -> Result<(), PeerLifecycleError> {
         let peer_key = PeerKey::new(config.address, config.interface.clone());
         // A reconfigure replaces the peer; no latch is lifted by it. The
@@ -1303,7 +1342,8 @@ impl PeerManager {
             }
             _ => false,
         };
-        if let Some(interface) = &config.interface
+        if matches!(scope_admission, LinkLocalScopeAdmission::Strict)
+            && let Some(interface) = &config.interface
             && config.scope_id.is_none()
             && let Err(error) = nix::net::if_::if_nametoindex(interface.as_str())
         {

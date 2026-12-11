@@ -5297,7 +5297,7 @@ async fn run<T>(
     // session starts. RFC 4724 restarting-speaker deferral must freeze this
     // roster up front; discovering peers incrementally after the first EoR
     // can release selection prematurely in a multi-peer topology.
-    let mut peer_configs = config.resolved_neighbors().unwrap_or_else(|e| {
+    let mut peer_configs = config.resolved_neighbors_for_startup().unwrap_or_else(|e| {
         error!(error = %e, "invalid policy configuration");
         process::exit(1);
     });
@@ -14020,6 +14020,51 @@ peer_group = "slow"
         .unwrap();
         assert!(config.resolved_neighbors().is_err());
         assert_eq!(max_gr_restart_time_secs(&config), Some(300));
+    }
+
+    /// Startup resolution defers a missing link-local interface (`peer_scope_id
+    /// = None`, scope 0 on `remote_addr`) so numbered peers still come up,
+    /// while strict `resolved_neighbors()` continues to reject it.
+    #[test]
+    fn resolved_neighbors_for_startup_defers_missing_link_local_interface() {
+        let config: Config = toml::from_str(
+            r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+[global.telemetry]
+log_format = "json"
+[[neighbors]]
+address = "127.0.0.2"
+remote_asn = 65002
+[[neighbors]]
+address = "fe80::1"
+interface = "rbgp-definitely-missing0"
+remote_asn = 65003
+link_local_next_hop = true
+"#,
+        )
+        .unwrap();
+        assert!(config.resolved_neighbors().is_err());
+        let startup = config
+            .resolved_neighbors_for_startup()
+            .expect("startup resolution must defer missing link-local interface");
+        assert_eq!(startup.len(), 2);
+        assert_eq!(
+            startup[0].transport_config.remote_addr,
+            "127.0.0.2:179".parse().unwrap()
+        );
+        assert_eq!(
+            startup[1].transport_config.peer_interface.as_deref(),
+            Some("rbgp-definitely-missing0")
+        );
+        assert_eq!(startup[1].transport_config.peer_scope_id, None);
+        assert_eq!(
+            startup[1].transport_config.remote_addr,
+            "[fe80::1]:179".parse().unwrap()
+        );
+        assert!(startup[1].transport_config.peer.link_local_next_hop);
     }
 
     /// The IPv6 listener sends Hop Limit 255 from startup exactly when an

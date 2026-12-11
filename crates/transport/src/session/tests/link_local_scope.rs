@@ -166,3 +166,73 @@ async fn same_address_sessions_label_their_series_by_interface() {
     assert_eq!(metrics.peer_message_totals(&eth0.peer_label), (1, 0));
     assert_eq!(metrics.peer_message_totals(&eth1.peer_label), (0, 1));
 }
+
+/// A deferred startup peer starts with `peer_scope_id = None` and scope 0 on
+/// `remote_addr`. It must keep its opt-in Capability 77 (`link_local_next_hop`)
+/// enabled, retry with `NotFound` while the interface is absent, and populate
+/// both `link_local_next_hop_scope` and the export encoder profile once the
+/// interface appears.
+#[tokio::test]
+async fn deferred_startup_scope_preserves_cap77_and_activates_scope_on_appear() {
+    let mut peer_config = PeerConfig::new(65001, 65002, Ipv4Addr::new(10, 0, 0, 1));
+    peer_config.families = vec![(Afi::Ipv6, Safi::Unicast)];
+    peer_config.link_local_next_hop = true;
+    let mut config = TransportConfig::new(
+        peer_config,
+        SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::2".parse().unwrap(),
+            179,
+            0,
+            0,
+        )),
+    );
+    config.peer_interface = Some(MISSING.to_owned());
+    config.peer_scope_id = None;
+    let (links_tx, links_rx) = watch::channel(Arc::new(snapshot_with("eth1", 4)));
+    config.link_state = LinkStateFeed::new(links_rx, true);
+
+    let mut session = scoped_session(config);
+    assert!(
+        session.config.peer.link_local_next_hop,
+        "deferred link-local peer must keep Capability 77 opt-in"
+    );
+    assert!(session.link_local_next_hop_scope.is_none());
+
+    // While the interface is absent, connect attempts fail NotFound without
+    // setting a scope, so the retry timer keeps trying.
+    session.start_connect_attempt();
+    let task = session.connect_task.take().expect("attempt recorded");
+    let error = task
+        .await
+        .unwrap()
+        .expect_err("cannot dial missing interface");
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(session.config.peer_scope_id, None);
+    assert!(session.link_local_next_hop_scope.is_none());
+
+    // Once the interface appears, dialing adopts the live index, builds
+    // `link_local_next_hop_scope`, and republishes the export encoder profile.
+    links_tx.send_replace(Arc::new(snapshot_with(MISSING, 9)));
+    session.start_connect_attempt();
+    assert_eq!(scope_of(&session.config), Some(9));
+    assert_eq!(session.config.peer_scope_id, Some(9));
+    let nh_scope = session
+        .link_local_next_hop_scope
+        .as_ref()
+        .expect("next-hop scope must be built when deferred interface appears");
+    assert_eq!(nh_scope.interface.as_ref(), MISSING);
+    assert_eq!(nh_scope.ifindex, 9);
+    let export = session.export_encoder.snapshot();
+    assert!(
+        export.is_scoped_link_local_peer(),
+        "export encoder profile must refresh when deferred interface appears"
+    );
+    assert_eq!(
+        export.next_hop_scope().map(|scope| scope.ifindex),
+        Some(9),
+        "export encoder next-hop scope must carry the new ifindex"
+    );
+    if let Some(task) = session.connect_task.take() {
+        task.abort();
+    }
+}

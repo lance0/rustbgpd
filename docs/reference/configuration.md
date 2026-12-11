@@ -1339,15 +1339,19 @@ surfaces keep the two together:
 The interface is followed by name, not by the index it had when the
 configuration was loaded. Every outbound connection attempt and every inbound
 match resolves `interface` to its current index, from the link monitor's
-snapshot when it has a complete one and from the kernel otherwise. An
-interface that is deleted and recreated under the same name is therefore
-dialed and accepted at its new index without a reload, and a configured BFD
-session moves to the new index when the link monitor sees the change. Until
-the BFD runtime confirms that move, a strict-BFD neighbor is held, and the move
-is retried. While no
-interface has that name, connection attempts fail as unreachable and are
-retried on the normal timer, and inbound connections for the neighbor are not
-matched.
+snapshot when it has a complete one and from the kernel otherwise. At startup,
+a static link-local neighbor whose interface is not present yet is deferred
+with a warning rather than failing daemon startup, so other configured peers
+come up while that neighbor keeps retrying until the interface appears
+(link-local neighbors with BFD enabled still require their interface to exist
+at startup; SIGHUP and `AddNeighbor` still require a resolvable interface for
+new or replaced sessions). An interface that is deleted and recreated under
+the same name is therefore dialed and accepted at its new index without a
+reload, and a configured BFD session moves to the new index when the link
+monitor sees the change. Until the BFD runtime confirms that move, a
+strict-BFD neighbor is held, and the move is retried. While no interface has
+that name, connection attempts fail as unreachable and are retried on the
+normal timer, and inbound connections for the neighbor are not matched.
 
 RFC 4007 §11.6 permits a default zone for an unscoped link-local address;
 rustbgpd does not assume one, so a selector keeps its meaning when another

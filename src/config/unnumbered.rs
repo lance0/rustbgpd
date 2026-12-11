@@ -770,7 +770,12 @@ impl Config {
     ) -> Result<ResolvedNeighbor, ConfigError> {
         let mut bound = neighbor.clone();
         bound.address = LINK_LOCAL_PLACEHOLDER.to_string();
-        let mut resolved = self.resolve_neighbor_pinned_with_store(&bound, false, None, Some(0))?;
+        let mut resolved = self.resolve_neighbor_pinned_with_store(
+            &bound,
+            false,
+            None,
+            super::resolution::LinkLocalScopeMode::Retain(Some(0)),
+        )?;
         resolved.transport_config.fast_external_failover = true;
         Ok(resolved)
     }
@@ -806,7 +811,7 @@ impl Config {
             &bound,
             false,
             Some(&mut SetStore::new()),
-            Some(ifindex),
+            super::resolution::LinkLocalScopeMode::Retain(Some(ifindex)),
         )?;
         resolved.transport_config.fast_external_failover = true;
         resolved.transport_config.interface_only = true;

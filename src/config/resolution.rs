@@ -66,6 +66,22 @@ fn chain_budget_only(error: Option<ConfigError>) -> Result<(), ConfigError> {
     }
 }
 
+/// How IPv6 link-local interface scope resolution behaves for a static
+/// neighbor.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum LinkLocalScopeMode {
+    /// Resolve live via `if_nametoindex`; fail if the interface is absent.
+    /// Used by reload, runtime API peer creation, and config transactions.
+    Strict,
+    /// Resolve live via `if_nametoindex`; if absent, leave `peer_scope_id`
+    /// as `None` and `remote_addr` scope as `0`, logging a warning so startup
+    /// can defer the peer and follow the interface by name.
+    DeferMissing,
+    /// Retain an already-accepted peer's scope (including `None` while still
+    /// deferred, or `Some(0)` for scope-independent comparison inventories).
+    Retain(Option<u32>),
+}
+
 impl Config {
     fn interface_index(interface: &str) -> Result<u32, String> {
         nix::net::if_::if_nametoindex(interface)
@@ -967,7 +983,12 @@ impl Config {
         external_pinned: bool,
     ) -> Result<ResolvedNeighbor, ConfigError> {
         let mut store = SetStore::new();
-        self.resolve_neighbor_pinned_with_store(neighbor, external_pinned, Some(&mut store), None)
+        self.resolve_neighbor_pinned_with_store(
+            neighbor,
+            external_pinned,
+            Some(&mut store),
+            LinkLocalScopeMode::Strict,
+        )
     }
 
     /// Configuration comparison only: the placeholder scope must never be
@@ -977,7 +998,12 @@ impl Config {
         neighbor: &Neighbor,
         store: &mut SetStore,
     ) -> Result<ResolvedNeighbor, ConfigError> {
-        self.resolve_neighbor_pinned_with_store(neighbor, false, Some(store), Some(0))
+        self.resolve_neighbor_pinned_with_store(
+            neighbor,
+            false,
+            Some(store),
+            LinkLocalScopeMode::Retain(Some(0)),
+        )
     }
 
     /// Project fields for a `HotUpdatePeer` payload only. A hot update never
@@ -991,8 +1017,10 @@ impl Config {
         Ok(resolved)
     }
 
-    /// Hot updates retain the existing transport's accepted interface scope;
-    /// additions and replacements must use the normal, checked resolver.
+    /// Hot updates retain the existing transport's accepted interface scope
+    /// (including `None` when a startup-deferred link-local interface is still
+    /// absent); additions and replacements must use the normal, checked
+    /// resolver.
     pub(crate) fn resolve_neighbor_for_hot_update(
         &self,
         neighbor: &Neighbor,
@@ -1011,7 +1039,7 @@ impl Config {
             neighbor,
             false,
             Some(&mut SetStore::new()),
-            accepted.peer_scope_id,
+            LinkLocalScopeMode::Retain(accepted.peer_scope_id),
         )
     }
 
@@ -1027,7 +1055,7 @@ impl Config {
         neighbor: &Neighbor,
         external_pinned: bool,
         store: Option<&mut SetStore>,
-        scope_override: Option<u32>,
+        scope_mode: LinkLocalScopeMode,
     ) -> Result<ResolvedNeighbor, ConfigError> {
         let router_id: Ipv4Addr = self
             .global
@@ -1095,26 +1123,54 @@ impl Config {
             .or_else(|| group.and_then(|g| g.link_local_next_hop))
             .unwrap_or(false);
 
-        let (remote_addr, peer_interface, peer_scope_id) =
-            if let (IpAddr::V6(v6), Some(interface)) = (peer_addr, neighbor.interface.as_ref()) {
-                let scope_id = match scope_override.filter(|_| v6.is_unicast_link_local()) {
-                    Some(scope) => scope,
-                    None => Self::interface_index(interface).map_err(|err| {
-                        ConfigError::InvalidNeighborConfig {
-                            address: neighbor.label(),
-                            field: "interface".to_string(),
-                            reason: err,
+        let (remote_addr, peer_interface, peer_scope_id) = if let (
+            IpAddr::V6(v6),
+            Some(interface),
+        ) =
+            (peer_addr, neighbor.interface.as_ref())
+        {
+            let scope_id = if v6.is_unicast_link_local() {
+                match scope_mode {
+                    LinkLocalScopeMode::Retain(scope) => scope,
+                    LinkLocalScopeMode::Strict => {
+                        Some(Self::interface_index(interface).map_err(|err| {
+                            ConfigError::InvalidNeighborConfig {
+                                address: neighbor.label(),
+                                field: "interface".to_string(),
+                                reason: err,
+                            }
+                        })?)
+                    }
+                    LinkLocalScopeMode::DeferMissing => match Self::interface_index(interface) {
+                        Ok(scope) => Some(scope),
+                        Err(err) => {
+                            tracing::warn!(
+                                peer = %neighbor.label(),
+                                interface = %interface,
+                                error = %err,
+                                "link-local neighbor interface is not present at startup; deferring until it appears"
+                            );
+                            None
                         }
-                    })?,
-                };
-                (
-                    SocketAddr::V6(SocketAddrV6::new(v6, BGP_PORT, 0, scope_id)),
-                    Some(interface.clone()),
-                    Some(scope_id),
-                )
+                    },
+                }
             } else {
-                (SocketAddr::new(peer_addr, BGP_PORT), None, None)
+                Some(Self::interface_index(interface).map_err(|err| {
+                    ConfigError::InvalidNeighborConfig {
+                        address: neighbor.label(),
+                        field: "interface".to_string(),
+                        reason: err,
+                    }
+                })?)
             };
+            (
+                SocketAddr::V6(SocketAddrV6::new(v6, BGP_PORT, 0, scope_id.unwrap_or(0))),
+                Some(interface.clone()),
+                scope_id,
+            )
+        } else {
+            (SocketAddr::new(peer_addr, BGP_PORT), None, None)
+        };
         let mut transport = TransportConfig::new(peer, remote_addr);
         transport.local_forwarding_state =
             Some(rustbgpd_transport::ForwardingStateSource::Configured(
@@ -1485,20 +1541,32 @@ impl Config {
         self.resolve_neighbor_pinned(&neighbor, external_pinned)
     }
 
+    #[allow(
+        dead_code,
+        reason = "strict full-roster projection used by library and integration tests; daemon startup uses resolved_neighbors_for_startup"
+    )]
     pub fn resolved_neighbors(&self) -> Result<Vec<ResolvedNeighbor>, ConfigError> {
-        self.resolved_neighbors_with_scope(None)
+        self.resolved_neighbors_with_scope(LinkLocalScopeMode::Strict)
+    }
+
+    /// Startup projection: static link-local neighbors whose interface is not
+    /// present yet are deferred (`peer_scope_id = None`, scope 0 on
+    /// `remote_addr`) so other peers come up and the session follows the
+    /// interface by name once it appears.
+    pub fn resolved_neighbors_for_startup(&self) -> Result<Vec<ResolvedNeighbor>, ConfigError> {
+        self.resolved_neighbors_with_scope(LinkLocalScopeMode::DeferMissing)
     }
 
     /// Scope-independent projection for configuration inventories only.
     pub(crate) fn resolved_neighbors_for_comparison(
         &self,
     ) -> Result<Vec<ResolvedNeighbor>, ConfigError> {
-        self.resolved_neighbors_with_scope(Some(0))
+        self.resolved_neighbors_with_scope(LinkLocalScopeMode::Retain(Some(0)))
     }
 
     fn resolved_neighbors_with_scope(
         &self,
-        scope_override: Option<u32>,
+        scope_mode: LinkLocalScopeMode,
     ) -> Result<Vec<ResolvedNeighbor>, ConfigError> {
         let mut resolved = Vec::with_capacity(self.neighbors.len());
         for chunk in self
@@ -1511,7 +1579,7 @@ impl Config {
                     neighbor,
                     false,
                     Some(&mut store),
-                    scope_override,
+                    scope_mode,
                 )?);
             }
         }
