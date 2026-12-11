@@ -56,7 +56,7 @@ use crate::config::{
     TRANSACTION_NEIGHBOR_MODIFY_SECTION, TRANSACTION_PEER_GROUP_CATALOG_SECTION,
     TRANSACTION_POLICY_DEFINITIONS_SECTION, TRANSACTION_POLICY_GLOBAL_CHAINS_SECTION,
     TRANSACTION_POLICY_LIVE_IMPACT_SECTION, TRANSACTION_POLICY_NEIGHBOR_SETS_SECTION,
-    TRANSACTION_SESSION_RESHAPE_SECTION, diff_config, diff_neighbors,
+    TRANSACTION_SESSION_RESHAPE_SECTION, diff_config_with, diff_neighbors,
     normalized_discard_path_attributes,
 };
 use crate::fib_table_control::{
@@ -3896,7 +3896,11 @@ fn resolve_peer_session_reshape_targets(
     previous: &Config,
     candidate: &Config,
 ) -> Result<PeerSessionReshapeTargets, ConfigTransactionApplyError> {
-    let diff = diff_config(previous, candidate);
+    let diff = diff_config_with(
+        previous,
+        candidate,
+        crate::reload::tcp_ao_live_rotation_candidate,
+    );
     let neighbor_diff = diff_neighbors(&previous.neighbors, &candidate.neighbors);
     if !neighbor_diff.added.is_empty() || !neighbor_diff.removed.is_empty() {
         return Err(ConfigTransactionApplyError::Internal(

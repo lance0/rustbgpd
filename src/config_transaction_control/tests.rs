@@ -6949,7 +6949,7 @@ import_policy_chain = ["f"]
 fn live_policy_targets_retain_missing_interface_member() {
     let previous = missing_interface_policy_config("permit", 90);
     let candidate = missing_interface_policy_config("deny", 90);
-    let diff = diff_config(&previous, &candidate);
+    let diff = crate::config::diff_config(&previous, &candidate);
     assert_eq!(diff.effective_neighbor_impact.len(), 2);
     assert!(diff.effective_neighbor_impact.iter().all(|impact| {
         impact.kind == EffectiveNeighborImpactKind::PolicyChain && !impact.is_dynamic_range
@@ -6978,7 +6978,7 @@ fn live_policy_targets_retain_missing_interface_member() {
 fn session_reshape_targets_require_missing_interface_resolution() {
     let previous = missing_interface_policy_config("permit", 90);
     let candidate = missing_interface_policy_config("permit", 180);
-    let diff = diff_config(&previous, &candidate);
+    let diff = crate::config::diff_config(&previous, &candidate);
     assert_eq!(diff.effective_neighbor_impact.len(), 1);
     assert_eq!(diff.effective_neighbor_impact[0].address, "fe80::5");
     assert_eq!(
