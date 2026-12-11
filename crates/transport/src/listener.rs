@@ -1141,10 +1141,11 @@ impl BgpListener {
                         // GTSM before any byte of this connection is handed
                         // to the peer manager. The shared listener socket
                         // cannot carry per-peer IP_MINTTL, so the accepted
-                        // child gets it here; segments the kernel queued
-                        // between the handshake and this setsockopt are not
-                        // re-filtered, but every later segment (including any
-                        // KEEPALIVE required to reach Established) is.
+                        // child gets it here. Segments queued between the
+                        // handshake and this setsockopt are held unread by
+                        // `PeerSession`'s inbound GTSM OPEN-ACK gate until
+                        // Linux `TCP_INFO.tcpi_bytes_acked` proves the peer
+                        // acknowledged our outbound OPEN through this filter.
                         if let Some(hops) = resolve_learned_ttl_security(&self.learned_ttl_security, peer_addr)
                             .or_else(|| resolve_ttl_security(&self.ttl_security, peer_ip))
                             && let Err(err) = crate::socket_opts::set_gtsm(

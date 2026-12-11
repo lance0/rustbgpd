@@ -2322,3 +2322,117 @@ async fn last_error_is_stamped_when_recorded() {
     assert_eq!(session.last_error, "connection reset");
     assert!((before..=after).contains(&session.last_error_unix_ms));
 }
+
+/// Regression: when the existing `OpenSent` Hold timer expires while an
+/// inbound GTSM connection is still awaiting a hop-count-verified ACK for our
+/// outbound `OPEN`, `handle_hold_timer_expiry` must tear down immediately
+/// without probing or admitting the unread pipelined `OPEN + KEEPALIVE` sitting
+/// in the kernel receive buffer.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn gtsm_open_ack_gate_hold_expiry_tears_down_without_reading_pipelined_open() {
+    use socket2::{Domain, Protocol, Socket, Type};
+    use std::io::Write;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    // Low-TTL client writes OPEN + KEEPALIVE before accept() so the entire
+    // first flight sits in the child socket's receive queue.
+    let open = Message::Open(rustbgpd_wire::OpenMessage {
+        version: 4,
+        my_as: 65002,
+        hold_time: 90,
+        bgp_identifier: Ipv4Addr::new(10, 0, 0, 2),
+        capabilities: vec![
+            Capability::MultiProtocol {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+            },
+            Capability::FourOctetAs { asn: 65002 },
+        ],
+    });
+    let mut flight = rustbgpd_wire::encode_message(&open).unwrap().to_vec();
+    flight.extend_from_slice(&rustbgpd_wire::encode_message(&Message::Keepalive).unwrap());
+
+    let client = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+    client.set_ttl_v4(254).unwrap();
+    client.connect(&addr.into()).unwrap();
+    let mut client: std::net::TcpStream = client.into();
+    client.write_all(&flight).unwrap();
+    client.flush().unwrap();
+
+    let (server, peer_addr) = listener.accept().unwrap();
+    server.set_nonblocking(true).unwrap();
+    let server = tokio::net::TcpStream::from_std(server).unwrap();
+
+    let mut peer = rustbgpd_fsm::PeerConfig::new(65001, 65002, Ipv4Addr::new(10, 0, 0, 1));
+    peer.families = vec![(Afi::Ipv4, Safi::Unicast)];
+    let mut config = TransportConfig::new(peer, peer_addr);
+    config.ttl_security_hops = Some(std::num::NonZeroU8::MIN);
+    let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+    let (rib_tx, mut rib_rx) = mpsc::channel(32);
+    let mut session = PeerSession::new_inbound_with_identity_and_lifecycle(
+        config,
+        BgpMetrics::new(),
+        cmd_rx,
+        rib_tx,
+        None,
+        None,
+        server,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        SessionIdentity::primary(1),
+        None,
+        None,
+        crate::TcpAoRotationGeneration::new(1).unwrap(),
+    );
+
+    session.drive_fsm(Event::ManualStart).await;
+    assert_eq!(session.fsm.state(), SessionState::OpenSent);
+    assert!(
+        session.gtsm_read_gated(),
+        "inbound GTSM session must arm the OPEN-ACK gate on SendOpen"
+    );
+    assert!(
+        session.timers.hold.is_some(),
+        "existing OpenSent Hold timer must bound the gated wait"
+    );
+    assert!(
+        session.read_buf.buf.is_empty(),
+        "no pipelined bytes may be read while gated"
+    );
+
+    // Expire the existing OpenSent Hold timer: must tear down to Idle without
+    // reading the pipelined OPEN sitting in the socket receive buffer.
+    session.timers.hold = None;
+    session.handle_hold_timer_expiry().await;
+
+    assert_eq!(
+        session.fsm.state(),
+        SessionState::Idle,
+        "hold expiry while GTSM-gated must tear down to Idle, not parse pipelined OPEN"
+    );
+    assert!(session.read_half.is_none(), "TCP socket must be closed");
+    assert!(
+        !session.gtsm_read_gated() && !session.inbound_gtsm_gate_pending,
+        "teardown must clear GTSM gate state so later active reconnects are unaffected"
+    );
+    assert!(
+        session.negotiated.is_none(),
+        "pipelined OPEN must never be parsed"
+    );
+    assert!(
+        session.read_buf.buf.is_empty(),
+        "pipelined bytes must never enter read_buf"
+    );
+    assert!(
+        rib_rx.try_recv().is_err(),
+        "no RIB updates may be emitted on gated teardown"
+    );
+    drop(client);
+}

@@ -726,6 +726,7 @@ impl PeerSession {
         self.tcp_ao_selected_owner = None;
         self.tcp_ao_successor_pkt_good_baseline = None;
         self.tcp_ao_selection_observed = false;
+        self.clear_gtsm_open_ack_gate();
         self.clear_bmp_stream_repair();
         self.reset_slow_peer_state();
         self.evpn_discard_warned.fill(false);
@@ -782,6 +783,7 @@ impl PeerSession {
         self.tcp_ao_selected_owner = None;
         self.tcp_ao_successor_pkt_good_baseline = None;
         self.tcp_ao_selection_observed = false;
+        self.clear_gtsm_open_ack_gate();
         self.clear_bmp_stream_repair();
         self.reset_slow_peer_state();
         self.evpn_discard_warned.fill(false);

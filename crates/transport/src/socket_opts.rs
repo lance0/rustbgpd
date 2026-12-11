@@ -3305,6 +3305,99 @@ pub fn set_gtsm(_socket: &Socket, _remote: SocketAddr, _hops: NonZeroU8) -> io::
     ))
 }
 
+/// Snapshot of Linux `TCP_INFO` acknowledgement progress for an active TCP
+/// socket, used to confirm that an inbound GTSM peer's ACK for our outbound
+/// `OPEN` passed `IP_MINTTL` / `IPV6_MINHOPCOUNT` before any pipelined first
+/// flight is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TcpAckSnapshot {
+    /// Cumulative outbound application bytes acknowledged by the peer
+    /// (`tcpi_bytes_acked`, Linux >= 4.2, RFC 4898).
+    pub bytes_acked: u64,
+    /// Whether the kernel TCP state can still deliver a peer ACK while waiting
+    /// (`TCP_ESTABLISHED`, or `TCP_SYN_RECV` under server-side TCP Fast Open).
+    pub awaiting_ack: bool,
+}
+
+/// Prefix of Linux `<linux/tcp.h>` `struct tcp_info` through `tcpi_bytes_acked`
+/// (added in Linux 4.2). Checking the returned `optlen` against this prefix
+/// size guarantees the kernel populated `tcpi_bytes_acked`.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct LinuxTcpInfoPrefix {
+    tcpi_state: u8,
+    _prefix_bytes: [u8; 7],
+    _u32_metrics: [u32; 24],
+    tcpi_pacing_rate: u64,
+    tcpi_max_pacing_rate: u64,
+    tcpi_bytes_acked: u64,
+}
+
+/// Linux `TCP_ESTABLISHED` socket state (`<netinet/tcp.h>`).
+#[cfg(target_os = "linux")]
+const LINUX_TCP_ESTABLISHED: u8 = 1;
+/// Linux `TCP_SYN_RECV` socket state (`<netinet/tcp.h>`). An accepted child
+/// can enter `PeerSession` in `TCP_SYN_RECV` when host-wide server-side TCP
+/// Fast Open (`net.ipv4.tcp_fastopen` bit `0x400`) is enabled.
+#[cfg(target_os = "linux")]
+const LINUX_TCP_SYN_RECV: u8 = 3;
+
+/// Whether a Linux `tcpi_state` value represents an accepted connection that
+/// is still open and awaiting an ACK for our outbound `OPEN`.
+#[cfg(target_os = "linux")]
+pub(crate) const fn tcp_state_awaiting_ack(tcpi_state: u8) -> bool {
+    matches!(tcpi_state, LINUX_TCP_ESTABLISHED | LINUX_TCP_SYN_RECV)
+}
+
+/// Query `TCP_INFO` on a Linux TCP socket for its `tcpi_bytes_acked` counter
+/// and whether the kernel state is still awaiting an ACK.
+///
+/// # Errors
+///
+/// Returns an error if `getsockopt(TCP_INFO)` fails or if the running kernel
+/// returns a `tcp_info` shorter than the Linux 4.2 `tcpi_bytes_acked` prefix.
+#[cfg(target_os = "linux")]
+#[allow(
+    unsafe_code,
+    clippy::cast_possible_truncation,
+    reason = "TCP_INFO inspection uses the raw Linux getsockopt ABI"
+)]
+pub(crate) fn tcp_ack_snapshot(socket: &impl AsRawFd) -> io::Result<TcpAckSnapshot> {
+    let mut info: LinuxTcpInfoPrefix = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<LinuxTcpInfoPrefix>() as libc::socklen_t;
+
+    let ret = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            (&raw mut info).cast(),
+            &raw mut len,
+        )
+    };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (len as usize) < std::mem::size_of::<LinuxTcpInfoPrefix>() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "kernel TCP_INFO did not populate tcpi_bytes_acked (requires Linux >= 4.2)",
+        ));
+    }
+    Ok(TcpAckSnapshot {
+        bytes_acked: info.tcpi_bytes_acked,
+        awaiting_ack: tcp_state_awaiting_ack(info.tcpi_state),
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn tcp_ack_snapshot(_socket: &impl std::any::Any) -> io::Result<TcpAckSnapshot> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "TCP_INFO tcpi_bytes_acked inspection requires Linux >= 4.2",
+    ))
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
@@ -3344,6 +3437,94 @@ mod tests {
         assert_eq!(gtsm_min_ttl(NonZeroU8::new(2).unwrap()), 254);
         assert_eq!(gtsm_min_ttl(NonZeroU8::new(9).unwrap()), 247);
         assert_eq!(gtsm_min_ttl(NonZeroU8::new(255).unwrap()), 1);
+    }
+
+    #[test]
+    fn linux_tcp_info_prefix_layout_matches_uapi() {
+        assert_eq!(mem::size_of::<LinuxTcpInfoPrefix>(), 128);
+        assert_eq!(mem::align_of::<LinuxTcpInfoPrefix>(), 8);
+        assert_eq!(mem::offset_of!(LinuxTcpInfoPrefix, tcpi_state), 0);
+        assert_eq!(mem::offset_of!(LinuxTcpInfoPrefix, tcpi_pacing_rate), 104);
+        assert_eq!(
+            mem::offset_of!(LinuxTcpInfoPrefix, tcpi_max_pacing_rate),
+            112
+        );
+        assert_eq!(mem::offset_of!(LinuxTcpInfoPrefix, tcpi_bytes_acked), 120);
+    }
+
+    #[test]
+    fn tcp_state_awaiting_ack_allows_established_and_tfo_syn_recv() {
+        assert!(tcp_state_awaiting_ack(LINUX_TCP_ESTABLISHED));
+        assert!(tcp_state_awaiting_ack(LINUX_TCP_SYN_RECV));
+        for closed_or_other in [2_u8, 4, 5, 6, 7, 8, 9, 10, 11] {
+            assert!(
+                !tcp_state_awaiting_ack(closed_or_other),
+                "tcpi_state {closed_or_other} must not stay pending"
+            );
+        }
+    }
+
+    #[test]
+    fn tcp_ack_snapshot_tracks_gtsm_filtered_acks() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Low-TTL peer (TTL 254 against 1-hop min-TTL 255): its ACK for our
+        // outbound payload is dropped by IP_MINTTL, so bytes_acked stays 0.
+        let low_client = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        low_client.set_ttl_v4(254).unwrap();
+        low_client.connect(&addr.into()).unwrap();
+        let (mut low_server, peer_addr) = listener.accept().unwrap();
+        set_gtsm(
+            &socket2::SockRef::from(&low_server),
+            peer_addr,
+            NonZeroU8::MIN,
+        )
+        .unwrap();
+        let before = tcp_ack_snapshot(&low_server).unwrap();
+        assert!(before.awaiting_ack);
+        assert_eq!(before.bytes_acked, 0);
+        low_server.write_all(b"0123456789abcdef").unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        let after = tcp_ack_snapshot(&low_server).unwrap();
+        assert_eq!(
+            after.bytes_acked, 0,
+            "dropped TTL-254 ACK must not advance tcpi_bytes_acked"
+        );
+        drop(low_client);
+
+        // Compliant TTL-255 peer: its ACK passes IP_MINTTL and advances
+        // bytes_acked across our payload.
+        let ok_client = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        ok_client.set_ttl_v4(255).unwrap();
+        ok_client.connect(&addr.into()).unwrap();
+        let (mut ok_server, peer_addr) = listener.accept().unwrap();
+        set_gtsm(
+            &socket2::SockRef::from(&ok_server),
+            peer_addr,
+            NonZeroU8::MIN,
+        )
+        .unwrap();
+        let payload = b"0123456789abcdef";
+        ok_server.write_all(payload).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut acked = 0;
+        while Instant::now() < deadline {
+            acked = tcp_ack_snapshot(&ok_server).unwrap().bytes_acked;
+            if acked >= payload.len() as u64 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            acked >= payload.len() as u64,
+            "compliant TTL-255 ACK must advance tcpi_bytes_acked (got {acked})"
+        );
+        drop(ok_client);
     }
 
     fn base_key() -> TcpAoKey<'static> {
