@@ -39,15 +39,16 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 
-use futures::stream::TryStreamExt;
+use netlink_packet_route::RouteNetlinkMessage;
 use netlink_packet_route::link::{
     InfoData, InfoKind, InfoVrf, InfoVxlan, LinkAttribute, LinkFlags, LinkInfo, LinkMessage,
 };
-use rtnetlink::Handle;
+use tokio::time::Instant;
 
 use rustbgpd_evpn::MacAddress;
 use rustbgpd_evpn::ip_vrf::{IpVrfKernelSnapshot, L3VxlanObservation, VrfObservation};
 
+use super::request::FdbRequest;
 use crate::error::DataplaneError;
 
 /// All VRF / L3 VXLAN devices observed in one netlink link dump,
@@ -101,21 +102,27 @@ impl IpVrfObservations {
 ///
 /// # Errors
 ///
-/// Returns [`DataplaneError::Other`] if the underlying rtnetlink
-/// `link().get()` stream yields an error. The reconciler treats this
-/// as "do not advance readiness state" and retries on the next pass.
+/// A missing, silent, or incomplete link dump is not a device inventory:
+/// it surfaces as [`DataplaneError::Unconfirmed`] and publishes nothing.
 pub(crate) async fn dump_ip_vrf_observations(
-    handle: &Handle,
+    request: &mut FdbRequest,
+    deadline: Instant,
 ) -> Result<IpVrfObservations, DataplaneError> {
     let mut out = IpVrfObservations::default();
-    let mut stream = handle.link().get().execute();
-    while let Some(msg) = stream
-        .try_next()
-        .await
-        .map_err(|e| DataplaneError::Other(format!("ip-vrf link dump: {e}")))?
-    {
-        ingest_link_message(&msg, &mut out);
-    }
+    request
+        .dump(
+            "IP-VRF links",
+            RouteNetlinkMessage::GetLink(LinkMessage::default()).into(),
+            |row| matches!(row, RouteNetlinkMessage::NewLink(_)),
+            deadline,
+            &mut out,
+            |row, out| {
+                if let RouteNetlinkMessage::NewLink(link) = row {
+                    ingest_link_message(link, out);
+                }
+            },
+        )
+        .await?;
     Ok(out)
 }
 
@@ -541,5 +548,68 @@ mod tests {
         assert_eq!(snap.l3vxlan.unwrap().master_ifindex, Some(21));
         // The probe (not this layer) will surface L3VxlanNotInVrf
         // because master=21 != configured vrf_ifindex=11.
+    }
+}
+
+/// LAN-3905 slice 3: the L3 read path is bounded and never publishes an
+/// incomplete link inventory.
+#[cfg(test)]
+mod read_deadline_controls {
+    use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::Poll;
+    use tokio::time::{Duration, timeout};
+
+    const READ_DEADLINE: Duration = Duration::from_secs(30);
+
+    /// Poll `future` once so its request is admitted, then leave it pending.
+    async fn poll_once<F: Future + ?Sized>(mut future: Pin<&mut F>) {
+        std::future::poll_fn(|cx| match future.as_mut().poll(cx) {
+            Poll::Pending => Poll::Ready(()),
+            Poll::Ready(_) => panic!("read completed before the connection was lost"),
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_link_dump_is_bounded_and_publishes_nothing() {
+        let Ok((connection, handle, _messages)) = rtnetlink::new_connection() else {
+            return;
+        };
+        let mut request = FdbRequest::from_handle(handle);
+        let outcome = timeout(
+            READ_DEADLINE * 2,
+            dump_ip_vrf_observations(&mut request, Instant::now() + READ_DEADLINE),
+        )
+        .await
+        .expect("silent IP-VRF link dump outlived its deadline");
+        assert!(
+            matches!(outcome, Err(DataplaneError::Unconfirmed(_))),
+            "silent link dump: {outcome:?}"
+        );
+        drop(connection);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnected_link_dump_does_not_publish_an_inventory() {
+        let Ok((connection, handle, _messages)) = rtnetlink::new_connection() else {
+            return;
+        };
+        let mut request = FdbRequest::from_handle(handle);
+        let mut read = Box::pin(dump_ip_vrf_observations(
+            &mut request,
+            Instant::now() + READ_DEADLINE,
+        ));
+        poll_once(read.as_mut()).await;
+        drop(connection);
+        let outcome = read.await;
+        assert!(
+            matches!(
+                outcome,
+                Err(DataplaneError::Unconfirmed(_) | DataplaneError::Io(_))
+            ),
+            "disconnected link dump published an inventory: {outcome:?}"
+        );
     }
 }

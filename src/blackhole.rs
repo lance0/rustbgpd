@@ -2110,11 +2110,11 @@ async fn dump_main_table_routes(
     let mut entries = Vec::new();
     for (label, query) in [
         (
-            "IPv4",
+            "IPv4 route",
             RouteMessageBuilder::<std::net::Ipv4Addr>::new().build(),
         ),
         (
-            "IPv6",
+            "IPv6 route",
             RouteMessageBuilder::<std::net::Ipv6Addr>::new().build(),
         ),
     ] {

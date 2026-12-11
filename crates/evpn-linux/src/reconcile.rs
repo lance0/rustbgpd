@@ -51,7 +51,7 @@ use tokio_util::sync::CancellationToken;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rustbgpd_evpn::ip_vrf::IpVrfStatus;
+use rustbgpd_evpn::ip_vrf::{IpVrfStatus, IpVrfTable};
 use rustbgpd_evpn::{EvpnInstanceId, EvpnIpPrefixValue, IpVrfId, MacAddress};
 
 use crate::backoff::RetrySchedule;
@@ -834,6 +834,8 @@ struct ActorState {
     /// of the intent (operator removed the `[[evpn_ip_vrfs]]` entry)
     /// is removed from this map on the next pass.
     last_ip_vrf_status: BTreeMap<IpVrfId, IpVrfStatus>,
+    /// Last intent table against which cached probe verdicts were validated.
+    last_ip_vrf_definitions: Option<Arc<IpVrfTable>>,
     /// L3 owned set: installed routes, refcounted neighbor entries,
     /// refcounted L3VXLAN FDB entries (Gate 9 slice 6c). Updated
     /// only on successful kernel apply; a failed op leaves the
@@ -1031,6 +1033,7 @@ impl ActorState {
             last_bum_plan: BTreeMap::new(),
             last_bum_port_names: BTreeMap::new(),
             last_ip_vrf_status: BTreeMap::new(),
+            last_ip_vrf_definitions: None,
             l3_owned: crate::l3_diff::L3OwnedState::default(),
             last_l3_drop_counts: std::collections::BTreeMap::new(),
             l3_permanent_failures: BTreeMap::new(),
@@ -1262,10 +1265,27 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // `[[evpn_ip_vrfs]]`), so L2-only and RR-only deployments
         // never pay the netlink dump cost. Transitions are logged at
         // info / warn; steady-state is silent.
+        //
+        // `None` means the link inventory failed or was incomplete,
+        // not that every configured device disappeared. Keep the two
+        // apart: only a complete inventory may drive L3 planning or
+        // withdrawal, and only it advances `last_ip_vrf_status`.
+        // A cached verdict is only valid for the definition that
+        // produced it. Drop same-ID edits and removals before the
+        // probe: a failed inventory must never republish the previous
+        // definition's Ready under the new one. Unchanged definitions
+        // (the common case) take the Arc fast path and keep their row.
+        self.invalidate_changed_ip_vrf_status(&intent.ip_vrfs);
         let ip_vrf_status_map = self.dataplane.probe_ip_vrfs(&intent.ip_vrfs).await;
         self.state.progress.checkpoint();
-        Self::log_ip_vrf_transitions(&mut self.state.last_ip_vrf_status, &ip_vrf_status_map);
-        let ip_vrf_status = build_ip_vrf_status(&intent.ip_vrfs, &ip_vrf_status_map);
+        if let Some(statuses) = &ip_vrf_status_map {
+            Self::log_ip_vrf_transitions(&mut self.state.last_ip_vrf_status, statuses);
+        }
+        // Report observed verdicts only. A failed inventory leaves the
+        // last observed rows in place; a never-observed VRF stays
+        // absent so downstream renders readiness-unknown instead of an
+        // invented missing device.
+        let ip_vrf_status = build_ip_vrf_status(&intent.ip_vrfs, &self.state.last_ip_vrf_status);
 
         // Gate 9 slice 6a: dump kernel routes per IP-VRF's `table_id`
         // and emit per-VRF observations on the report. Short-circuits
@@ -2047,32 +2067,48 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // leave the owned state unchanged so the next reconcile
         // pass retries with the same shape.
         //
-        // Skip the whole loop only when **both** the intent and
-        // the owned state are empty — the zero-cost RR-only
-        // deployment path. If config reload (or SIGHUP-driven
-        // removal of every `[[evpn_ip_vrfs]]` entry) leaves
-        // `intent.ip_vrfs` empty but `l3_owned` non-empty, the
+        // With a complete probe, skip the loop when both the VRF table and
+        // the owned state are empty. If a reload removes every IP-VRF but
+        // `l3_owned` is non-empty, the
         // diff still has work to do: it must drain every owned
         // route / neighbor / FDB row, otherwise the kernel keeps
         // forwarding through L3VXLAN devices whose IP-VRF
         // configuration is gone. The diff handles empty intent
         // naturally — `desired_*` sets evaluate empty and Phase D
         // removals fire for every kernel row.
-        let ready_l3vxlan_ifindex: std::collections::BTreeMap<IpVrfId, u32> = ip_vrf_status_map
-            .iter()
-            .filter_map(|(id, status)| match status {
-                rustbgpd_evpn::ip_vrf::IpVrfStatus::Ready {
-                    l3vxlan_ifindex, ..
-                } => Some((*id, *l3vxlan_ifindex)),
-                rustbgpd_evpn::ip_vrf::IpVrfStatus::NotReady { .. } => None,
-            })
-            .collect();
-        self.prune_stale_l3_permanent_failures(
-            intent.remote_ip_prefixes.as_ref(),
-            &ready_l3vxlan_ifindex,
-        );
-
-        if !intent.ip_vrfs.is_empty() || !self.state.l3_owned.is_empty() {
+        //
+        // A failed probe cannot justify either a withdrawal or a write using
+        // the last observed ifindex. Only a complete inventory can establish
+        // that a device is genuinely missing.
+        if ip_vrf_status_map.is_none() {
+            tracing::warn!(
+                vrfs = intent.ip_vrfs.len(),
+                "IP-VRF link inventory unavailable; preserving owned L3 state and \
+                 skipping L3 planning, reaping and programming this pass"
+            );
+            // The skipped apply never spends a due retry, so defer it
+            // to its next backoff window: leaving the past-due deadline
+            // in place would make the actor's retry timer resolve
+            // immediately and busy-loop passes that cannot program L3.
+            // Future deadlines and ownership are untouched; a readable
+            // inventory resumes the retry on its timer.
+            self.state.l3_retry.defer_due(self.state.now_ms());
+        } else if let Some(statuses) = &ip_vrf_status_map
+            && (!intent.ip_vrfs.is_empty() || !self.state.l3_owned.is_empty())
+        {
+            let ready_l3vxlan_ifindex: std::collections::BTreeMap<IpVrfId, u32> = statuses
+                .iter()
+                .filter_map(|(id, status)| match status {
+                    rustbgpd_evpn::ip_vrf::IpVrfStatus::Ready {
+                        l3vxlan_ifindex, ..
+                    } => Some((*id, *l3vxlan_ifindex)),
+                    rustbgpd_evpn::ip_vrf::IpVrfStatus::NotReady { .. } => None,
+                })
+                .collect();
+            self.prune_stale_l3_permanent_failures(
+                intent.remote_ip_prefixes.as_ref(),
+                &ready_l3vxlan_ifindex,
+            );
             // ADR-0079 L3 sweep: one-shot adoption pass over kernel
             // rows carrying our L3 ownership markers — `proto bgp` +
             // onlink routes in configured `[[evpn_ip_vrfs]]` tables,
@@ -2263,8 +2299,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             let l3_ops_to_apply: &[crate::dataplane::DataplaneOp] = if l3_guard_failed {
                 // Fail closed: an unknown ownership view must not be
                 // mutated. Marking the pass failed also blocks the
-                // ADR-0079 reap below.
+                // ADR-0079 reap below. The skipped apply cannot spend a
+                // due retry, so defer it to its next backoff window
+                // rather than leaving the retry timer past due.
                 l3_pass_had_failures = true;
+                self.state.l3_retry.defer_due(l3_now_ms);
                 &[]
             } else {
                 &l3_plan.ops
@@ -2572,6 +2611,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             self.drain_pending_deletes().await;
         } else {
             self.state.last_l3_drop_counts.clear();
+            self.state.l3_permanent_failures.clear();
             // No L3 intent — clear any leftover retry entries so a
             // removed VRF's stale deadlines cannot keep waking the
             // actor.
@@ -5423,6 +5463,21 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
     }
 
+    /// A failed probe may reuse a verdict only for the same VRF definition.
+    fn invalidate_changed_ip_vrf_status(&mut self, current: &Arc<IpVrfTable>) {
+        if let Some(previous) = &self.state.last_ip_vrf_definitions {
+            if Arc::ptr_eq(previous, current) {
+                return;
+            }
+            for old in previous.iter() {
+                if current.get(&old.name) != Some(old) {
+                    self.state.last_ip_vrf_status.remove(&old.id);
+                }
+            }
+        }
+        self.state.last_ip_vrf_definitions = Some(Arc::clone(current));
+    }
+
     /// Diff `current` IP-VRF readiness against `last` and emit one
     /// log line per VRF whose status changed. `last` is updated in
     /// place to reflect the new state. Steady-state is silent — this
@@ -8165,32 +8220,31 @@ fn safe_orphan_vlan_upper_stamp_for_owner(
 
 /// Build the per-IP-VRF status block for a [`DataplaneReport`] (Gate 9).
 ///
-/// Joins the operator-facing handle from the [`rustbgpd_evpn::ip_vrf::IpVrfTable`] with the
-/// live [`IpVrfStatus`] verdict from the reconcile actor's per-pass
-/// `probe_ip_vrfs` call. Empty when no IP-VRFs are configured —
-/// `probe_ip_vrfs` short-circuits without a netlink dump in that case.
+/// Joins the operator-facing handle from the [`rustbgpd_evpn::ip_vrf::IpVrfTable`]
+/// with the last observed [`IpVrfStatus`] per VRF. Only observed VRFs
+/// are emitted; a failed inventory leaves the previous rows in place
+/// and a never-observed VRF is omitted (downstream reports
+/// readiness-unknown). Empty when no IP-VRFs are configured.
 fn build_ip_vrf_status(
-    ip_vrfs: &rustbgpd_evpn::IpVrfTable,
-    statuses: &std::collections::HashMap<IpVrfId, IpVrfStatus>,
+    ip_vrfs: &rustbgpd_evpn::ip_vrf::IpVrfTable,
+    observed: &BTreeMap<IpVrfId, IpVrfStatus>,
 ) -> Vec<rustbgpd_evpn::IpVrfDataplaneStatus> {
+    // Only observed verdicts are reported. A never-observed VRF is
+    // omitted rather than reported as `NotReady{VrfDeviceMissing}`:
+    // downstream renders an absent row as readiness-unknown (and the
+    // L3 originator treats it as not-ready), which keeps "we could not
+    // look" distinct from "the device is gone". Kernel mutations never
+    // read this row — they are gated by the pass's complete inventory.
     let mut rows: Vec<rustbgpd_evpn::IpVrfDataplaneStatus> = ip_vrfs
         .iter()
-        .map(|vrf| {
-            // If the probe didn't return a status for this VRF (e.g.,
-            // the netlink dump failed before this row was populated),
-            // synthesize `NotReady{VrfDeviceMissing}` so subscribers
-            // see a deterministic verdict on every report.
-            let status = statuses
+        .filter_map(|vrf| {
+            observed
                 .get(&vrf.id)
-                .cloned()
-                .unwrap_or_else(|| IpVrfStatus::NotReady {
-                    reasons: vec![rustbgpd_evpn::ip_vrf::IpVrfNotReady::VrfDeviceMissing],
-                });
-            rustbgpd_evpn::IpVrfDataplaneStatus {
-                vrf_id: vrf.id,
-                vrf_name: vrf.name.clone(),
-                status,
-            }
+                .map(|status| rustbgpd_evpn::IpVrfDataplaneStatus {
+                    vrf_id: vrf.id,
+                    vrf_name: vrf.name.clone(),
+                    status: status.clone(),
+                })
         })
         .collect();
     rows.sort_by_key(|r| r.vrf_id);

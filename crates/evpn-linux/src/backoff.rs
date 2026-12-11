@@ -58,7 +58,7 @@ pub struct RetrySchedule<K: Ord + Copy> {
     jitter_enabled: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct RetryState {
     /// Number of consecutive failures recorded for this key.
     consecutive_failures: u32,
@@ -95,20 +95,9 @@ impl<K: Ord + Copy> RetrySchedule<K> {
     /// Record a failure for `key` at `now_ms`. Returns the scheduled
     /// next-attempt timestamp (also stored internally).
     pub fn record_failure(&mut self, key: K, now_ms: u64) -> u64 {
-        let consecutive = self
-            .entries
-            .get(&key)
-            .map_or(1, |s| s.consecutive_failures.saturating_add(1));
-        let backoff_ms = self.compute_backoff_ms(consecutive);
-        let next_due_ms = now_ms.saturating_add(backoff_ms);
-        self.entries.insert(
-            key,
-            RetryState {
-                consecutive_failures: consecutive,
-                next_due_ms,
-            },
-        );
-        next_due_ms
+        let state = self.entries.entry(key).or_default();
+        Self::reschedule(state, now_ms, self.jitter_enabled, &mut self.rng_state);
+        state.next_due_ms
     }
 
     /// Drop the retry tracking for `key` — called after a successful
@@ -152,6 +141,16 @@ impl<K: Ord + Copy> RetrySchedule<K> {
         self.entries.retain(|k, _| keep(k));
     }
 
+    /// Reschedule only expired retries when a failed inventory prevents an
+    /// apply attempt. Keep future deadlines and use the normal failure backoff.
+    pub fn defer_due(&mut self, now_ms: u64) {
+        for state in self.entries.values_mut() {
+            if state.next_due_ms <= now_ms {
+                Self::reschedule(state, now_ms, self.jitter_enabled, &mut self.rng_state);
+            }
+        }
+    }
+
     /// Number of tracked failed keys (for metrics / diagnostics).
     #[must_use]
     pub fn pending_count(&self) -> usize {
@@ -164,9 +163,13 @@ impl<K: Ord + Copy> RetrySchedule<K> {
         self.entries.is_empty()
     }
 
-    /// Compute the backoff for `consecutive` failures (>= 1) in
-    /// milliseconds. Pure function so unit tests can assert windows.
-    fn compute_backoff_ms(&mut self, consecutive: u32) -> u64 {
+    fn reschedule(state: &mut RetryState, now_ms: u64, jitter_enabled: bool, rng_state: &mut u64) {
+        state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+        let delay = Self::compute_backoff_ms(state.consecutive_failures, jitter_enabled, rng_state);
+        state.next_due_ms = now_ms.saturating_add(delay);
+    }
+
+    fn compute_backoff_ms(consecutive: u32, jitter_enabled: bool, rng_state: &mut u64) -> u64 {
         // Geometric growth: initial * factor^(consecutive-1), capped.
         // 2^20 ms ≈ 17 min, far past the cap, so clamp the exponent.
         let exp = consecutive.saturating_sub(1).min(20);
@@ -174,7 +177,7 @@ impl<K: Ord + Copy> RetrySchedule<K> {
             BACKOFF_INITIAL_MS.saturating_mul(u64::from(BACKOFF_FACTOR.saturating_pow(exp)));
         let capped_ms = raw_ms.min(BACKOFF_CAP_MS);
 
-        if !self.jitter_enabled {
+        if !jitter_enabled {
             return capped_ms;
         }
 
@@ -182,11 +185,10 @@ impl<K: Ord + Copy> RetrySchedule<K> {
         // when seeded. Stays in u64 throughout: pct in 0..=50, so
         // delta = capped * pct / 100 fits, and we add or subtract
         // depending on whether pct > 25.
-        self.rng_state = self
-            .rng_state
+        *rng_state = rng_state
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
-        let jitter_pct = (self.rng_state >> 48) % 51; // 0..=50
+        let jitter_pct = (*rng_state >> 48) % 51; // 0..=50
         if jitter_pct >= 25 {
             let bonus_pct = jitter_pct - 25;
             capped_ms.saturating_add(capped_ms.saturating_mul(bonus_pct) / 100)
@@ -286,6 +288,25 @@ mod tests {
         s.record_failure(k(100, 1), 1000); // due at 1100
         s.record_failure(k(200, 2), 0); // due at 100
         assert_eq!(s.earliest_due(), Some(100));
+    }
+
+    #[test]
+    fn defer_due_pushes_only_past_due_keys_and_keeps_failure_history() {
+        let mut s: FdbRetrySchedule = RetrySchedule::new().with_jitter(false);
+        s.record_failure(k(100, 1), 0); // due at 100
+        s.record_failure(k(200, 2), 1_000); // due at 1_100
+
+        // Only the past-due key is rescheduled; the future one is
+        // untouched. The due key's second consecutive failure doubles
+        // the window (100 → 200 ms) and its key is preserved.
+        s.defer_due(200);
+        assert_eq!(s.next_due_for(k(100, 1)), Some(400));
+        assert_eq!(s.next_due_for(k(200, 2)), Some(1_100));
+        assert_eq!(s.pending_count(), 2);
+
+        // A later deferral past the new deadline escalates again.
+        s.defer_due(400);
+        assert_eq!(s.next_due_for(k(100, 1)), Some(800));
     }
 
     #[test]

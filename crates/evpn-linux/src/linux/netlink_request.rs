@@ -264,7 +264,7 @@ pub fn request_dump_message(
     let mut handle = handle.clone();
     handle.request(message).map_err(|error| {
         DumpError::NotSent(format!(
-            "kernel {label} route dump request could not be sent: {error}"
+            "kernel {label} dump request could not be sent: {error}"
         ))
     })
 }
@@ -327,31 +327,31 @@ pub fn dump_terminal_rows(
 
     if message.header.flags & NLM_F_DUMP_INTR != 0 {
         return Some(Err(DumpError::Incomplete(format!(
-            "kernel {label} route dump was interrupted (NLM_F_DUMP_INTR)"
+            "kernel {label} dump was interrupted (NLM_F_DUMP_INTR)"
         ))));
     }
     match &message.payload {
         NetlinkPayload::Done(done) if done.code == 0 => Some(Ok(())),
         NetlinkPayload::Done(done) => Some(Err(DumpError::Incomplete(format!(
-            "kernel {label} route dump ended with status {}",
+            "kernel {label} dump ended with status {}",
             done.code
         )))),
         NetlinkPayload::Error(error) if error.code.is_none() => Some(Err(DumpError::Incomplete(
-            format!("kernel {label} route dump: acknowledged without NLMSG_DONE"),
+            format!("kernel {label} dump: acknowledged without NLMSG_DONE"),
         ))),
         NetlinkPayload::Error(error) => Some(Err(DumpError::Kernel(format!(
-            "kernel {label} route dump: {error}"
+            "kernel {label} dump: {error}"
         )))),
         NetlinkPayload::InnerMessage(row) if is_row(row) => None,
         NetlinkPayload::Noop => None,
         NetlinkPayload::Overrun(_) => Some(Err(DumpError::Incomplete(format!(
-            "kernel {label} route dump overran; one or more messages were lost"
+            "kernel {label} dump overran; one or more messages were lost"
         )))),
         NetlinkPayload::InnerMessage(_) => Some(Err(DumpError::Kernel(format!(
-            "kernel {label} route dump returned an unexpected message"
+            "kernel {label} dump returned an unexpected message"
         )))),
         _ => Some(Err(DumpError::Kernel(format!(
-            "kernel {label} route dump returned an unexpected netlink response"
+            "kernel {label} dump returned an unexpected netlink response"
         )))),
     }
 }
@@ -359,9 +359,7 @@ pub fn dump_terminal_rows(
 /// The dump reply stream ended before its `NLMSG_DONE`.
 #[must_use]
 pub fn dump_ended(label: &str) -> DumpError {
-    DumpError::Incomplete(format!(
-        "kernel {label} route dump ended without NLMSG_DONE"
-    ))
+    DumpError::Incomplete(format!("kernel {label} dump ended without NLMSG_DONE"))
 }
 
 #[cfg(test)]
@@ -502,7 +500,7 @@ mod tests {
         row.header.flags = NLM_F_DUMP_INTR;
         assert!(matches!(
             dump_terminal_rows(&row, "FDB", is_neighbour),
-            Some(Err(DumpError::Incomplete(_)))
+            Some(Err(DumpError::Incomplete(detail))) if detail.contains("FDB dump was interrupted")
         ));
     }
 }

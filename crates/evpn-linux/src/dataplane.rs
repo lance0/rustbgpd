@@ -687,15 +687,24 @@ pub trait Dataplane: Send {
     /// lives with the rest of the reconcile-actor wiring (intent
     /// plumbing slice).
     ///
-    /// Default returns an empty map — implementations that don't
+    /// `Some` is one complete, all-or-nothing inventory: it carries a
+    /// verdict for every configured VRF (`NotReady{VrfDeviceMissing}`
+    /// when the device is genuinely absent), and is `Some(empty)` when
+    /// no IP-VRFs are configured. `None` means the link inventory
+    /// failed or was incomplete — the actor must not plan, withdraw,
+    /// reap or program L3 state from it, and must not reuse a
+    /// previously observed ifindex to do so. Same `Option` contract as
+    /// [`Self::dump_ip_vrf_routes`].
+    ///
+    /// Default returns `Some(empty)` — implementations that don't
     /// support Gate 9 (`InMemoryDataplane`, future non-Linux impls)
     /// silently no-op for IP-VRFs. The trait extension stays
     /// non-breaking because of this default.
     fn probe_ip_vrfs(
         &mut self,
         _ip_vrfs: &IpVrfTable,
-    ) -> impl Future<Output = HashMap<IpVrfId, IpVrfStatus>> + Send {
-        async { HashMap::new() }
+    ) -> impl Future<Output = Option<HashMap<IpVrfId, IpVrfStatus>>> + Send {
+        async { Some(HashMap::new()) }
     }
 
     /// Dump every kernel route in each configured IP-VRF's

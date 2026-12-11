@@ -3397,11 +3397,11 @@ async fn dump_configured_routes(
         RouteDumpPlan::GlobalFamilies => {
             for (family, query) in [
                 (
-                    "IPv4",
+                    "IPv4 route",
                     RouteMessageBuilder::<std::net::Ipv4Addr>::new().build(),
                 ),
                 (
-                    "IPv6",
+                    "IPv6 route",
                     RouteMessageBuilder::<std::net::Ipv6Addr>::new().build(),
                 ),
             ] {
@@ -3413,7 +3413,7 @@ async fn dump_configured_routes(
                 let query = kernel_table_filtered_route_query(table_id);
                 dump_route_query(
                     handle,
-                    &format!("table {table_id}"),
+                    &format!("table {table_id} route"),
                     query,
                     tables,
                     &mut snapshot,
@@ -3458,7 +3458,7 @@ async fn dump_route_query(
     match tokio::time::timeout(NETLINK_DUMP_REQUEST_TIMEOUT, dump).await {
         Ok(result) => result,
         Err(_) => Err(DumpError::Incomplete(format!(
-            "kernel {label} route dump did not finish within {NETLINK_DUMP_REQUEST_TIMEOUT:?}"
+            "kernel {label} dump did not finish within {NETLINK_DUMP_REQUEST_TIMEOUT:?}"
         ))),
     }
 }

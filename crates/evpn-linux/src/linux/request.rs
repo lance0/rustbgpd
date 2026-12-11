@@ -1,11 +1,9 @@
-//! Bounded, replaceable FDB transport over the shared `NETLINK_ROUTE`
+//! Bounded, replaceable netlink transport over the shared `NETLINK_ROUTE`
 //! request socket.
 //!
-//! FDB writes, dumps and target preflight reads run on their own connection,
-//! separate from the observer connection that carries the multicast
-//! neighbour, route and link feeds. Retiring this connection after an unknown
-//! outcome therefore never disturbs those feeds, and the next request
-//! reconnects without replacing the observer.
+//! FDB writes, FDB preflight reads, and FDB/L3 dumps use this socket.
+//! Replacing it does not interrupt the multicast neighbour, route or link
+//! feeds on the observer connection. L3 writes still use the observer handle.
 //!
 //! Reply accounting lives in [`super::netlink_request`]: a write succeeds
 //! only on a positive ACK, and a dump only on a clean `NLMSG_DONE`; every
@@ -65,6 +63,16 @@ impl FdbRequest {
         let handle = socket.handle().clone();
         self.socket = Some(socket);
         Ok(handle)
+    }
+
+    /// Test-only: wrap an externally driven handle. The placeholder driver
+    /// never polls the connection the test owns.
+    #[cfg(test)]
+    pub(super) fn from_handle(handle: Handle) -> Self {
+        let driver = tokio::spawn(std::future::pending::<()>());
+        Self {
+            socket: Some(RequestSocket::from_parts(handle, driver)),
+        }
     }
 
     /// Close this connection and await its driver. The observer connection
@@ -155,16 +163,22 @@ impl FdbRequest {
         }
     }
 
-    /// Run one multipart dump, staging rows into `out` through `ingest`.
-    /// `Ok(())` means `NLMSG_DONE` with code 0. On `Err`, `out` holds rows
-    /// from an incomplete dump and must not be published.
+    /// Run one bounded multipart dump, staging the rows `is_row` accepts
+    /// into `out` through `ingest`. `Ok(())` means `NLMSG_DONE` with code 0.
+    /// On `Err`, `out` holds rows from an incomplete dump and must not be
+    /// published.
+    ///
+    /// `label` names the surface in diagnostics; the caller owns the
+    /// per-dump deadline so one settlement pass can share a budget.
     ///
     /// # Errors
     /// [`DataplaneError::Io`] before the send, or
     /// [`DataplaneError::Unconfirmed`] when the dump did not complete.
     pub(crate) async fn dump<T>(
         &mut self,
+        label: &str,
         message: NetlinkMessage<RouteNetlinkMessage>,
+        is_row: fn(&RouteNetlinkMessage) -> bool,
         deadline: Instant,
         out: &mut T,
         ingest: impl FnMut(&RouteNetlinkMessage, &mut T),
@@ -172,21 +186,14 @@ impl FdbRequest {
         let handle = self.current()?;
         let Ok(result) = timeout_at(
             deadline,
-            netlink_request::collect_dump_message(
-                &handle,
-                "FDB",
-                message,
-                |row| matches!(row, RouteNetlinkMessage::NewNeighbour(_)),
-                out,
-                ingest,
-            ),
+            netlink_request::collect_dump_message(&handle, label, message, is_row, out, ingest),
         )
         .await
         else {
             self.retire().await;
-            return Err(DataplaneError::Unconfirmed(
-                "no NLMSG_DONE before the dump deadline".to_owned(),
-            ));
+            return Err(DataplaneError::Unconfirmed(format!(
+                "no NLMSG_DONE for the {label} dump before its deadline"
+            )));
         };
         match result {
             Ok(()) => Ok(()),

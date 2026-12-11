@@ -109,9 +109,13 @@ struct State {
     l3_vxlan_fdb: BTreeMap<(u32, MacAddress), InMemoryL3VxlanFdb>,
     /// Per-IP-VRF readiness verdicts returned by `probe_ip_vrfs`,
     /// staged by tests via [`InMemoryHandle::set_ip_vrf_status`].
-    /// VRFs without an entry are simply absent from the probe result
-    /// (the actor synthesizes `NotReady` for them).
+    /// VRFs without an entry are absent from the probe result; the
+    /// actor omits them from the report (readiness unknown) and treats
+    /// them as not-ready for planning.
     ip_vrf_statuses: HashMap<IpVrfId, IpVrfStatus>,
+    /// When set, `probe_ip_vrfs` models a failed kernel link
+    /// inventory by returning `None`.
+    ip_vrf_probe_unknown: bool,
     /// `vrf_id → l3vxlan_ifindex` "the device exists" map consulted
     /// by `dump_l3_adoption_candidates` — the fake's stand-in for the
     /// real impl's link-dump name resolution. Deliberately separate
@@ -257,6 +261,7 @@ impl InMemoryDataplane {
                 l3_neighbors: BTreeMap::new(),
                 l3_vxlan_fdb: BTreeMap::new(),
                 ip_vrf_statuses: HashMap::new(),
+                ip_vrf_probe_unknown: false,
                 l3vxlan_ifindexes: BTreeMap::new(),
                 l3_adoption_dump_failures: 0,
                 del_nexthop_failures: Vec::new(),
@@ -376,21 +381,29 @@ impl Dataplane for InMemoryDataplane {
     fn probe_ip_vrfs(
         &mut self,
         ip_vrfs: &IpVrfTable,
-    ) -> impl Future<Output = HashMap<IpVrfId, IpVrfStatus>> + Send {
+    ) -> impl Future<Output = Option<HashMap<IpVrfId, IpVrfStatus>>> + Send {
         // Return test-staged verdicts for configured VRFs only — a
         // status recorded for a VRF the intent no longer carries must
         // not leak into the probe result, matching the real impl's
-        // per-configured-VRF probe loop.
+        // per-configured-VRF probe loop. An injected inventory
+        // failure returns `None`, modeling a failed or incomplete
+        // kernel link dump.
         let state = self.state.lock().expect("poisoned");
-        let out: HashMap<IpVrfId, IpVrfStatus> = ip_vrfs
-            .iter()
-            .filter_map(|vrf| {
-                state
-                    .ip_vrf_statuses
-                    .get(&vrf.id)
-                    .map(|status| (vrf.id, status.clone()))
-            })
-            .collect();
+        let out: Option<HashMap<IpVrfId, IpVrfStatus>> = if state.ip_vrf_probe_unknown {
+            None
+        } else {
+            Some(
+                ip_vrfs
+                    .iter()
+                    .filter_map(|vrf| {
+                        state
+                            .ip_vrf_statuses
+                            .get(&vrf.id)
+                            .map(|status| (vrf.id, status.clone()))
+                    })
+                    .collect(),
+            )
+        };
         drop(state);
         async move { out }
     }
@@ -1273,6 +1286,19 @@ impl InMemoryDataplane {
             .collect();
 
         let mut out = L3AdoptionDump::default();
+        for vrf in ip_vrfs.iter() {
+            if let Some(IpVrfStatus::Ready {
+                table_id,
+                l3vxlan_ifindex,
+                ..
+            }) = state.ip_vrf_statuses.get(&vrf.id)
+                && *table_id == vrf.table_id
+                && managed.get(l3vxlan_ifindex) == Some(&vrf.id)
+            {
+                out.verified_scopes
+                    .insert(vrf.id, (*table_id, *l3vxlan_ifindex));
+            }
+        }
         for (&(table_id, prefix), row) in &state.l3_routes {
             let Some(vrf_id) = tables.get(&table_id).copied() else {
                 continue;
@@ -1917,6 +1943,12 @@ impl InMemoryHandle {
             .expect("poisoned")
             .ip_vrf_statuses
             .insert(vrf_id, status);
+    }
+
+    /// Model a failed IP-VRF link inventory: `probe_ip_vrfs` returns
+    /// `None` instead of the staged verdicts.
+    pub fn set_ip_vrf_probe_unknown(&self, unknown: bool) {
+        self.state.lock().expect("poisoned").ip_vrf_probe_unknown = unknown;
     }
 
     /// Record that an IP-VRF's L3VXLAN device "exists" at `ifindex`,
