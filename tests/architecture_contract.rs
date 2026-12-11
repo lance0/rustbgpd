@@ -54,6 +54,27 @@ fn regular_internal_dependencies(manifest: &toml::Value) -> BTreeSet<String> {
     dependencies
 }
 
+fn test_only_internal_dependencies(manifest: &toml::Value) -> BTreeSet<String> {
+    let regular = regular_internal_dependencies(manifest);
+    let mut dev = internal_dependencies(
+        manifest
+            .get("dev-dependencies")
+            .and_then(toml::Value::as_table),
+    );
+
+    if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+        for target in targets.values().filter_map(toml::Value::as_table) {
+            dev.extend(internal_dependencies(
+                target
+                    .get("dev-dependencies")
+                    .and_then(toml::Value::as_table),
+            ));
+        }
+    }
+
+    dev.difference(&regular).cloned().collect()
+}
+
 fn crate_manifests() -> BTreeMap<String, toml::Value> {
     let crates_dir = repository_root().join("crates");
     let mut manifests = BTreeMap::new();
@@ -87,7 +108,7 @@ fn crate_manifests() -> BTreeMap<String, toml::Value> {
     manifests
 }
 
-fn architecture_graph() -> (DependencyGraph, BTreeSet<String>) {
+fn architecture_graph() -> (DependencyGraph, DependencyGraph) {
     let architecture =
         fs::read_to_string(repository_root().join("docs/explanation/architecture.md"))
             .expect("docs/explanation/architecture.md must be readable");
@@ -104,7 +125,7 @@ fn architecture_graph() -> (DependencyGraph, BTreeSet<String>) {
         .0;
 
     let mut rows = BTreeMap::new();
-    let mut cli_dev_dependencies = None;
+    let mut dev_rows = BTreeMap::new();
     for line in graph.lines().filter(|line| !line.trim().is_empty()) {
         let line = line.trim();
         let (name, dependencies) = if let Some((name, rest)) = line.split_once("──►") {
@@ -114,19 +135,25 @@ fn architecture_graph() -> (DependencyGraph, BTreeSet<String>) {
                 |(regular, dev)| {
                     (
                         regular,
-                        Some(
-                            dev.strip_suffix(')')
-                                .expect("CLI dev-dependency annotation must close"),
-                        ),
+                        Some(dev.strip_suffix(')').unwrap_or_else(|| {
+                            panic!("dev-dependency annotation must close for {name}")
+                        })),
                     )
                 },
             );
             if let Some(dev) = dev {
-                assert_eq!(name, "cli", "only cli may annotate dev dependencies");
-                cli_dev_dependencies = Some(
-                    dev.split(',')
-                        .map(|dependency| dependency.trim().to_owned())
-                        .collect(),
+                let annotated: BTreeSet<String> = dev
+                    .split(',')
+                    .map(|dependency| dependency.trim().to_owned())
+                    .filter(|dependency| !dependency.is_empty())
+                    .collect();
+                assert!(
+                    !annotated.is_empty(),
+                    "dev-dependency annotation for {name} must name at least one crate"
+                );
+                assert!(
+                    dev_rows.insert(name.to_owned(), annotated).is_none(),
+                    "duplicate dev-dependency annotation for {name}"
                 );
             }
             (
@@ -149,15 +176,16 @@ fn architecture_graph() -> (DependencyGraph, BTreeSet<String>) {
         );
     }
 
-    (
-        rows,
-        cli_dev_dependencies.expect("cli graph row must list its test-only dependencies"),
-    )
+    assert!(
+        dev_rows.contains_key("cli"),
+        "cli graph row must list its test-only dependencies"
+    );
+    (rows, dev_rows)
 }
 
 #[test]
 fn architecture_graph_matches_every_crate_manifest_exactly() {
-    let (graph, documented_cli_dev_dependencies) = architecture_graph();
+    let (graph, documented_dev_dependencies) = architecture_graph();
     let manifests = crate_manifests();
 
     assert_eq!(
@@ -173,12 +201,16 @@ fn architecture_graph_matches_every_crate_manifest_exactly() {
         );
     }
 
-    let cli = manifests.get("cli").expect("CLI manifest must exist");
-    assert_eq!(
-        documented_cli_dev_dependencies,
-        internal_dependencies(cli.get("dev-dependencies").and_then(toml::Value::as_table),),
-        "CLI test-only internal dependencies drifted"
-    );
+    for (name, documented) in &documented_dev_dependencies {
+        let manifest = manifests
+            .get(name)
+            .unwrap_or_else(|| panic!("dev-annotated crate {name} has no manifest"));
+        assert_eq!(
+            documented,
+            &test_only_internal_dependencies(manifest),
+            "test-only internal dependencies drifted for {name}"
+        );
+    }
 }
 
 #[test]
