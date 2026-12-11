@@ -12618,6 +12618,56 @@ hold_time = 90
         );
     }
 
+    /// SIGHUP also refuses EVPN `set_next_hop` (`self` or IP) and RTC/BGP-LS
+    /// `set_next_hop = "self"` at candidate load, leaving the running snapshot
+    /// untouched.
+    #[test]
+    fn reload_refuses_evpn_and_rtc_export_set_next_hop_at_candidate_load() {
+        for (family, next_hop) in [
+            ("l2vpn_evpn", "self"),
+            ("l2vpn_evpn", "192.0.2.9"),
+            ("rtc", "self"),
+            ("linkstate", "self"),
+        ] {
+            let initial = baseline_toml().replace(
+                "hold_time = 90",
+                &format!(
+                    "hold_time = 90\nfamilies = [\"ipv4_unicast\", \"{family}\"]\n\
+                     export_policy_chain = [\"shared\"]"
+                ),
+            ) + "\n[policy.definitions.shared]\ndefault_action = \"permit\"\n";
+            let current = load_config_from_toml(&format!("reload-{family}-nh-live"), &initial);
+            let path = unique_temp_path(&format!("reload-{family}-nh-desired"));
+            write_tier_test_config(
+                &path,
+                &format!(
+                    "{initial}\n[[policy.definitions.shared.statements]]\naction = \"permit\"\n\
+                     match_as_path_length_ge = 0\nset_next_hop = \"{next_hop}\"\n"
+                ),
+            );
+            let accepted = AcceptedConfigSnapshot::from_config_for_test(current.clone());
+            let Err(error) = AcceptedConfigSnapshot::load_for_reload(
+                &path,
+                &accepted,
+                &current.policy.dataset_bindings,
+            ) else {
+                panic!("{family} export set_next_hop = {next_hop} must be refused");
+            };
+            std::fs::remove_file(&path).ok();
+            assert!(error.contains(family), "{family} {next_hop}: {error}");
+            assert!(
+                error.contains("export policy \"shared\""),
+                "{family} {next_hop}: {error}"
+            );
+            assert!(
+                accepted.config_ref().policy.definitions["shared"]
+                    .statements
+                    .is_empty(),
+                "the running snapshot keeps its policy"
+            );
+        }
+    }
+
     /// A SIGHUP that sets an unspecified next hop fails the candidate load and
     /// names the value; the running snapshot keeps its policy.
     #[test]

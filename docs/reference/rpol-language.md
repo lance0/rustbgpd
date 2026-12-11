@@ -1515,7 +1515,7 @@ to the loop term, like any loop body.
 | `accept` / `reject` | terminal verdict (see evaluation order) |
 | `set local-pref <u32 \| value-expr>` | override `LOCAL_PREF`, e.g. `set local-pref min(route.local-pref * 2, 400)` |
 | `set med <u32 \| value-expr>` | override `MED`, e.g. `set med route.med + 50` |
-| `set next-hop <ip>` / `set next-hop self` | override `NEXT_HOP` (an unspecified or multicast address is a compile error); an IPv4 address does not apply to an IPv6 unicast route, and no next hop applies to a labeled-unicast or VPN route, where an export binding that can reach one is rejected ([details](configuration.md#route-modifications-set-actions)) |
+| `set next-hop <ip>` / `set next-hop self` | override `NEXT_HOP` (an unspecified or multicast address is a compile error); an IPv4 address does not apply to an IPv6 unicast route, no next hop applies to labeled-unicast, L3VPN or EVPN routes (export bindings reaching them are rejected), `self` is rejected on export for RTC and BGP-LS while `<ip>` still applies, and FlowSpec ignores `set next-hop` ([details](configuration.md#route-modifications-set-actions)) |
 | `add community 65001:999` / `remove community ...` | standard communities |
 | `add large-community 65000:1:2` / `remove ...` | large communities |
 | `remove large-community 65000:*:*` | every arrived large community with global administrator 65000 |

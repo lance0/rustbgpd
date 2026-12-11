@@ -608,18 +608,19 @@ impl RibManager {
                 trace.push("export_policy", code, verdict, detail);
             }
 
-            // Apply export modifications (community add/remove, RT add/remove,
-            // next-hop). Skip the deep attribute clone when nothing changes.
+            // Apply export modifications (community add/remove, RT add/remove).
+            // Skip the deep attribute clone when nothing changes.
             // Interning the result lets every receiver's row share it.
             let mut modified = best.clone();
             if !result.modifications.is_empty() {
                 checkpoint();
                 let (attrs, nh) = memo.apply_attrs(&best.attributes, &result.modifications);
+                // Evaluation applies no next-hop action to an EVPN route: its
+                // VNI/label is bound at the advertising PE/VTEP (RFC 7432 §7,
+                // RFC 8365 §5.1.3), which is therefore kept.
+                debug_assert!(nh.is_none(), "next-hop action reached an EVPN export");
                 checkpoint();
                 modified.attributes = attrs;
-                if let Some(rustbgpd_policy::NextHopAction::Specific(addr)) = nh {
-                    modified.next_hop = addr;
-                }
             }
 
             // Export policy may scope an otherwise eligible route by adding

@@ -4553,11 +4553,12 @@ admitted baseline, unicast export explain and `ListAdvertisedRoutes` both
 return `FAILED_PRECONDITION` until recovery finishes. Neither reports the
 desired action as already advertised.
 
-`set_next_hop` never applies to a labeled-unicast or VPN route
+`set_next_hop` never applies to a labeled-unicast, L3VPN or EVPN route
 (`ipv4_labeled_unicast`, `ipv6_labeled_unicast`, `l3vpn_ipv4_unicast`,
-`l3vpn_ipv6_unicast`). Such a route keeps its received labels, which are valid
-only at the received next hop (RFC 8277 §3.2.2), and rustbgpd allocates no
-labels ([ADR-0077](../adr/0077-mpls-vpn-bgpls-address-family-boundary.md)
+`l3vpn_ipv6_unicast`, `l2vpn_evpn`). Such a route keeps its received labels or
+VNIs, which are valid only at the received next hop (RFC 8277 §3.2.2,
+RFC 7432 §7, RFC 8365 §5.1.3), and rustbgpd allocates no labels
+([ADR-0077](../adr/0077-mpls-vpn-bgpls-address-family-boundary.md)
 Decision 6). Config validation therefore rejects an export policy whose
 `set_next_hop`, `"self"` or an address, can reach one of those families on the
 neighbor, peer group or dynamic range it is bound to. The check runs at
@@ -4566,8 +4567,23 @@ family, the policy and the binding. A TOML statement has no family match, so
 bind a policy that sets the next hop only to unicast peers. In `.rpol`, a term
 whose guard excludes those families, such as `route.family == ipv4-unicast`,
 stays legal on a peer that also carries them; a guard the check cannot prove
-exclusive, such as a prefix match alone, is rejected. On import the action
-leaves a labeled or VPN route's next hop unchanged, as before.
+exclusive, such as a prefix match alone (or an EVPN route-type guard on an EVPN
+peer), is rejected. On import the action leaves a labeled, L3VPN or EVPN
+route's next hop unchanged, and policy evaluation and explain omit it.
+
+For RTC and BGP-LS (`rtc`, `linkstate`, `linkstate_vpn`),
+`set_next_hop = "self"` is not resolved on export: config validation rejects an
+export policy whose `set_next_hop = "self"` can reach one of those families at
+startup, SIGHUP or API commit, and policy evaluation and explain omit `"self"`
+on those routes. An explicit IP address (`set_next_hop = "<ip>"`) remains
+accepted and applied on RTC and BGP-LS export because those families carry no
+label binding; in `.rpol`, a `set next-hop self` term guarded with
+`route.family == ipv4-unicast` or `route.family == ipv6-unicast` stays legal on
+a peer that also carries RTC or BGP-LS.
+
+`set_next_hop` is intentionally ignored for FlowSpec (`ipv4_flowspec`,
+`ipv6_flowspec`, `l3vpn_ipv4_flowspec`, `l3vpn_ipv6_flowspec`), whose
+`MP_REACH_NLRI` carries next-hop length 0 ([ADR-0035](../adr/0035-flowspec.md)).
 
 A VPNv6 `MP_REACH_NLRI` carrying a 12-octet RD + IPv4 next hop is rejected as
 malformed at decode (RFC 4659 §3.2.1 requires 24 or 48 octets; an IPv4 core

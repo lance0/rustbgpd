@@ -186,6 +186,10 @@ impl RibManager {
                     &result.modifications,
                 );
                 checkpoint();
+                debug_assert!(
+                    !matches!(nh, Some(rustbgpd_policy::NextHopAction::Self_)),
+                    "next-hop self reached a BGP-LS export"
+                );
                 if let Some(rustbgpd_policy::NextHopAction::Specific(addr)) = nh {
                     modified.next_hop = addr;
                 }

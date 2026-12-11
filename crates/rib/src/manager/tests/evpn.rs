@@ -4632,3 +4632,82 @@ fn evpn_refresh_answer_settles_the_owed_withdrawal() {
         .collect();
     assert_eq!(held.keys().copied().collect::<BTreeSet<_>>(), expected);
 }
+
+/// Even if an export policy carrying `set_next_hop` bypassed config validation,
+/// EVPN evaluation drops the action so the advertising PE/VTEP next hop is
+/// preserved rather than rewritten to an address with no VNI/label binding.
+#[tokio::test]
+async fn evpn_export_policy_never_rewrites_next_hop() {
+    let (tx, rx) = mpsc::channel(64);
+    let cluster_id = Some(Ipv4Addr::new(10, 0, 0, 100));
+    let manager = RibManager::new(rx, dummy_query_rx(), None, cluster_id, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+
+    let source = Ipv4Addr::new(10, 0, 0, 1);
+    let _source_rx = evpn_rr_client_up(&tx, source).await;
+
+    let rewrite_policy = rustbgpd_policy::PolicyChain::new(vec![rustbgpd_policy::Policy {
+        entries: vec![rustbgpd_policy::PolicyStatement {
+            prefix: None,
+            ge: None,
+            le: None,
+            action: rustbgpd_policy::PolicyAction::Permit,
+            match_community: vec![],
+            match_as_path: None,
+            match_neighbor_set: None,
+            match_route_type: None,
+            match_evpn_route_type: None,
+            match_rpki_validation: None,
+            match_aspa_validation: None,
+            match_as_path_length_ge: None,
+            match_as_path_length_le: None,
+            match_local_pref_ge: None,
+            match_local_pref_le: None,
+            match_med_ge: None,
+            match_med_le: None,
+            match_next_hop: None,
+            modifications: rustbgpd_policy::RouteModifications {
+                set_next_hop: Some(rustbgpd_policy::NextHopAction::Specific(IpAddr::V4(
+                    Ipv4Addr::new(192, 0, 2, 9),
+                ))),
+                ..rustbgpd_policy::RouteModifications::default()
+            },
+        }],
+        default_action: rustbgpd_policy::PolicyAction::Permit,
+    }]);
+
+    let client = Ipv4Addr::new(10, 0, 0, 2);
+    let (client_tx, mut client_rx) = mpsc::channel(16);
+    tx.send(RibUpdate::PeerUp {
+        supersedes: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        session_id: 0,
+        peer: peer_v4(client),
+        peer_asn: 65001,
+        peer_router_id: client,
+        outbound_tx: client_tx,
+        export_policy: Some(rewrite_policy),
+        sendable_families: evpn_sendable(),
+        is_ebgp: false,
+        route_reflector_client: true,
+        orr_vantage: None,
+        add_path_send_families: vec![],
+        add_path_send_max: 0,
+        negotiated_orf_recv: Vec::new(),
+        negotiated_llgr_families: Vec::new(),
+    })
+    .await
+    .unwrap();
+    drain_eor(&mut client_rx).await;
+
+    let route = make_evpn_macip(source, [0xAA, 0xBB, 0xCC, 0x00, 0x00, 0x42], None, false);
+    evpn_routes_received(&tx, source, route).await;
+    assert_eq!(
+        next_evpn_announce_next_hop(&mut client_rx, "EVPN route keeps received next hop").await,
+        IpAddr::V4(source)
+    );
+
+    drop(tx);
+    handle.await.unwrap();
+}

@@ -505,3 +505,28 @@ and before any SIGHUP or API change commits. A `.rpol` term whose
 term counts as reachable. Policy evaluation also applies no next-hop action
 to a labeled-unicast or VPN route, so a binding that bypassed validation
 cannot rewrite either.
+
+## Amendment (2026-12-11): export `set_next_hop` on EVPN, RTC and BGP-LS
+
+EVPN (`l2vpn_evpn`) carries MPLS labels or VXLAN VNIs bound to the advertising
+PE or VTEP (RFC 7432 §7, RFC 8365 §5.1.3), the same binding invariant as
+labeled-unicast and L3VPN routes. Previously, `set_next_hop = "self"` was
+accepted on EVPN, RTC and BGP-LS and reported by explain, then silently dropped
+during RIB distribution, while an explicit IP address rewrote EVPN next hops to
+an address without the route's label or VNI binding.
+
+- **EVPN (`l2vpn_evpn`)** joins the labeled-unicast and L3VPN refusal: both
+  `self` and explicit IP addresses are rejected at startup, SIGHUP reload and
+  API commit when reachable for `l2vpn_evpn`, and are skipped by policy
+  evaluation and explain.
+- **RTC (`rtc`) and BGP-LS (`linkstate`, `linkstate_vpn`)** refuse
+  `set_next_hop = "self"` at startup, reload and API commit and skip it in
+  evaluation and explain. Explicit IP overrides (`set_next_hop = "<ip>"`) stay
+  supported and applied on RTC and BGP-LS export, as those families carry no
+  label binding.
+- **FlowSpec** remains intentionally ignored per
+  [ADR-0035](0035-flowspec.md) (`MP_REACH_NLRI` carries next-hop length 0).
+
+Config validation, policy evaluation and explain share one per-family
+classification (`RouteFamily::export_next_hop_support`) so load-time checks and
+runtime attribution cannot diverge.
