@@ -27,6 +27,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
+use rustbgpd_evpn::ip_vrf::{IpVrf, IpVrfKernelSnapshot};
 use rustbgpd_evpn::{EvpnIpPrefixValue, IpVrfId, MacAddress};
 
 /// One adopted crash-leftover VRF route — everything the eventual
@@ -106,9 +107,18 @@ pub enum PriorTableRoute {
 /// the identity needed for removal.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct L3AdoptionDump {
-    /// `(table_id, L3VXLAN ifindex)` for each IP-VRF whose configured
-    /// topology was ready in this dump's link inventory. A missing scope
-    /// cannot establish that its route or neighbor was absent.
+    /// Cleanup-authorization scope: `(table_id, L3VXLAN ifindex)` for
+    /// each IP-VRF whose configured device identity the link inventory
+    /// verified. A missing scope cannot establish that its route or
+    /// neighbor was absent.
+    ///
+    /// This is deliberately not the readiness verdict: it checks only
+    /// the facts a symmetric delete needs (device kind, VRF table,
+    /// VNI, master association) and ignores forwarding values such as
+    /// the router MAC or local VTEP, which an operator may edit while
+    /// the kernel devices still carry the previous ones. Readiness
+    /// stays current-config-only in
+    /// [`crate::Dataplane::probe_ip_vrfs`].
     pub verified_scopes: BTreeMap<IpVrfId, (u32, u32)>,
     /// `(vrf_id, prefix)` → everything `RemoveRemoteIpRoute` needs.
     pub routes: BTreeMap<(IpVrfId, EvpnIpPrefixValue), AdoptedL3Route>,
@@ -126,6 +136,15 @@ pub struct L3AdoptionDump {
     /// same prefix on the old and current tables cannot collide with
     /// `routes`.
     pub prior_table_routes: BTreeMap<(u32, EvpnIpPrefixValue), PriorTableRoute>,
+    /// Every interface index the census's link dump observed, across
+    /// all link kinds (not just VRF / VXLAN), or `None` when this
+    /// census carries no link inventory. `Some` is proof the dump was
+    /// complete: only a successful link dump publishes it, and a
+    /// failed or truncated dump fails the whole census instead.
+    /// Absence from a `Some` set therefore means no device exists at
+    /// that ifindex; a link that exists but is unmanaged or
+    /// unverified still appears here.
+    pub complete_link_ifindexes: Option<BTreeSet<u32>>,
     /// `(l3vxlan_ifindex, next_hop)` → observed neighbor.
     pub neighbors: BTreeMap<(u32, IpAddr), AdoptedL3Neighbor>,
     /// `(l3vxlan_ifindex, router_mac)` → adopted FDB row identity.
@@ -158,12 +177,26 @@ impl L3AdoptionDump {
         self.routes.is_empty() && self.neighbors.is_empty() && self.l3vxlan_fdb.is_empty()
     }
 
+    /// True only when this census's complete link inventory proves no
+    /// device exists at `ifindex`.
+    ///
+    /// `None` (the zero-scope short-circuit, or any caller that never
+    /// populated the inventory) proves nothing: a receipt whose
+    /// device is merely unverified must not be treated as gone.
+    #[must_use]
+    pub fn ifindex_absent(&self, ifindex: u32) -> bool {
+        self.complete_link_ifindexes
+            .as_ref()
+            .is_some_and(|links| !links.contains(&ifindex))
+    }
+
     /// Admit same-VRF prior route tables for this census.
     ///
     /// A table is admitted only when no current IP-VRF definition and
     /// no observed kernel VRF device claims it, and the VRF's current
-    /// definition already has a verified scope in this dump. The
-    /// predicate closures keep the callers from cloning a table set.
+    /// definition already has a verified cleanup identity in this
+    /// dump. The predicate closures keep the callers from cloning a
+    /// table set.
     /// Call this after building `verified_scopes`; matching rows are
     /// then routed into `prior_table_routes`.
     pub(crate) fn admit_prior_tables(
@@ -185,6 +218,54 @@ impl L3AdoptionDump {
             self.verified_prior_tables.insert(table_id, vrf_id);
         }
     }
+}
+
+/// True when `table_id` is a usable Linux table id (non-zero) and any
+/// observed VRF binding names it.
+///
+/// Shared by the kernel-observation census and the in-memory fake so
+/// prior-table admission cannot drift between them.
+pub(crate) fn prior_table_bound(table_id: u32, mut bindings: impl Iterator<Item = u32>) -> bool {
+    table_id != 0 && bindings.any(|bound| bound == table_id)
+}
+
+/// Cleanup-authorization scope for one IP-VRF: the `(table_id,
+/// L3VXLAN ifindex)` an exact symmetric delete may target.
+///
+/// Drive this from the physical identity a delete needs, not from the
+/// readiness predicate. Readiness also compares the kernel L3VXLAN's
+/// router MAC and local VTEP with configuration; those are forwarding
+/// values an operator may edit before reprogramming the kernel. Such
+/// a same-ID edit must not strand cleanup of rows this daemon
+/// installed, so the cleanup identity is:
+///
+/// - the observed VRF device's `IFLA_VRF_TABLE` equals the configured
+///   `table_id` (a table bound to anything else would misattribute
+///   the delete);
+/// - the observed L3VXLAN's VNI equals the configured L3VNI (another
+///   tenant's device is never verified);
+/// - that L3VXLAN is enslaved to exactly this VRF device (a missing or
+///   different master is a misbound device, not a cleanup target);
+/// - both devices are administratively up, preserving the census's
+///   device-presence guard. Only the forwarding-value comparisons are
+///   omitted, because an operator edit can precede the kernel
+///   reprogramming without changing the device identity.
+///
+/// Callers still require a matching marker row of our exact value
+/// before removing anything.
+#[must_use]
+pub(crate) fn cleanup_scope(vrf: &IpVrf, snapshot: &IpVrfKernelSnapshot) -> Option<(u32, u32)> {
+    let vrf_obs = snapshot.vrf?;
+    let l3_obs = snapshot.l3vxlan?;
+    if !vrf_obs.up
+        || !l3_obs.up
+        || vrf_obs.table_id != vrf.table_id
+        || l3_obs.vni != vrf.id.as_u32()
+        || l3_obs.master_ifindex != Some(vrf_obs.ifindex)
+    {
+        return None;
+    }
+    Some((vrf_obs.table_id, l3_obs.ifindex))
 }
 
 #[cfg(test)]
@@ -246,5 +327,110 @@ mod tests {
             |_| panic!("empty prior set must not scan kernel VRFs"),
         );
         assert!(dump.verified_prior_tables.is_empty());
+    }
+
+    #[test]
+    fn ifindex_absence_needs_a_complete_link_inventory() {
+        let mut dump = L3AdoptionDump::default();
+        assert!(
+            !dump.ifindex_absent(42),
+            "no inventory proves nothing; an unverified device is not absent"
+        );
+        dump.complete_link_ifindexes = Some(BTreeSet::from([41, 43]));
+        assert!(dump.ifindex_absent(42));
+        assert!(!dump.ifindex_absent(43), "a live link is never absent");
+    }
+
+    #[test]
+    fn prior_table_binding_ignores_table_zero_and_matches_any_owner() {
+        assert!(!prior_table_bound(0, [0].into_iter()));
+        assert!(prior_table_bound(201, [201, 301].into_iter()));
+        assert!(!prior_table_bound(201, [301].into_iter()));
+    }
+
+    fn cleanup_vrf() -> IpVrf {
+        IpVrf::new(
+            "tenant-blue".to_string(),
+            vrf(5000),
+            "65000:5000".parse().unwrap(),
+            vec!["65000:5000".parse().unwrap()],
+            "10.0.0.1".parse().unwrap(),
+            MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]),
+            "vrf-blue".to_string(),
+            "vni5000".to_string(),
+            5000,
+        )
+        .unwrap()
+    }
+
+    fn cleanup_snapshot() -> IpVrfKernelSnapshot {
+        IpVrfKernelSnapshot {
+            vrf: Some(rustbgpd_evpn::ip_vrf::VrfObservation {
+                ifindex: 11,
+                up: true,
+                table_id: 5000,
+            }),
+            l3vxlan: Some(rustbgpd_evpn::ip_vrf::L3VxlanObservation {
+                ifindex: 12,
+                up: true,
+                vni: 5000,
+                local_vtep_ip: Some("10.0.0.1".parse().unwrap()),
+                master_ifindex: Some(11),
+                mac: Some(MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x01])),
+            }),
+        }
+    }
+
+    #[test]
+    fn cleanup_scope_ignores_router_mac_and_local_vtep() {
+        let mut snapshot = cleanup_snapshot();
+        let l3 = snapshot.l3vxlan.as_mut().unwrap();
+        l3.mac = Some(MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x99]));
+        l3.local_vtep_ip = Some("10.0.0.99".parse().unwrap());
+        assert_eq!(cleanup_scope(&cleanup_vrf(), &snapshot), Some((5000, 12)));
+    }
+
+    #[test]
+    fn cleanup_scope_requires_both_devices_up() {
+        let mut down_vrf = cleanup_snapshot();
+        down_vrf.vrf.as_mut().unwrap().up = false;
+        assert_eq!(cleanup_scope(&cleanup_vrf(), &down_vrf), None);
+
+        let mut down_l3 = cleanup_snapshot();
+        down_l3.l3vxlan.as_mut().unwrap().up = false;
+        assert_eq!(cleanup_scope(&cleanup_vrf(), &down_l3), None);
+    }
+
+    #[test]
+    fn cleanup_scope_rejects_a_wrong_table() {
+        let mut snapshot = cleanup_snapshot();
+        snapshot.vrf.as_mut().unwrap().table_id = 5001;
+        assert_eq!(cleanup_scope(&cleanup_vrf(), &snapshot), None);
+    }
+
+    #[test]
+    fn cleanup_scope_rejects_a_wrong_vni() {
+        let mut snapshot = cleanup_snapshot();
+        snapshot.l3vxlan.as_mut().unwrap().vni = 5001;
+        assert_eq!(cleanup_scope(&cleanup_vrf(), &snapshot), None);
+    }
+
+    #[test]
+    fn cleanup_scope_rejects_missing_or_misbound_devices() {
+        let mut missing_vrf = cleanup_snapshot();
+        missing_vrf.vrf = None;
+        assert_eq!(cleanup_scope(&cleanup_vrf(), &missing_vrf), None);
+
+        let mut missing_l3 = cleanup_snapshot();
+        missing_l3.l3vxlan = None;
+        assert_eq!(cleanup_scope(&cleanup_vrf(), &missing_l3), None);
+
+        let mut unmastered = cleanup_snapshot();
+        unmastered.l3vxlan.as_mut().unwrap().master_ifindex = None;
+        assert_eq!(cleanup_scope(&cleanup_vrf(), &unmastered), None);
+
+        let mut other_master = cleanup_snapshot();
+        other_master.l3vxlan.as_mut().unwrap().master_ifindex = Some(13);
+        assert_eq!(cleanup_scope(&cleanup_vrf(), &other_master), None);
     }
 }

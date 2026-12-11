@@ -124,6 +124,8 @@ struct State {
     /// (so its neighbor/FDB rows are dump-visible) while the VRF as a
     /// whole is still `NotReady`, exactly like the kernel.
     l3vxlan_ifindexes: BTreeMap<IpVrfId, u32>,
+    /// Staged L3 devices outlive their VRF bindings until explicitly destroyed.
+    l3_devices: BTreeSet<u32>,
     /// Pending `dump_l3_adoption_candidates` failures — each call
     /// consumes one and returns `None`, mirroring the apply-side
     /// FIFO injection. Tests use this to validate the "failed dump
@@ -264,6 +266,7 @@ impl InMemoryDataplane {
                 ip_vrf_statuses: HashMap::new(),
                 ip_vrf_probe_unknown: false,
                 l3vxlan_ifindexes: BTreeMap::new(),
+                l3_devices: BTreeSet::new(),
                 l3_adoption_dump_failures: 0,
                 del_nexthop_failures: Vec::new(),
                 self_lost_replies: VecDeque::new(),
@@ -741,7 +744,9 @@ impl InMemoryDataplane {
                 ownership_stamp,
             } => match state.kernel.links.get(name) {
                 Some(link) if managed_bridge_has_exact_stamp(link, name, ownership_stamp) => {
+                    let ifindex = link.ifindex;
                     state.kernel.remove_link(name);
+                    destroy_netdev(state, ifindex);
                 }
                 Some(_) => {
                     return Err(crate::error::DataplaneError::InvalidArgument(format!(
@@ -812,7 +817,9 @@ impl InMemoryDataplane {
                 ownership_stamp,
             } => match state.kernel.vxlans.get(name) {
                 Some(link) if managed_vxlan_has_exact_stamp(link, name, ownership_stamp) => {
+                    let ifindex = link.ifindex;
                     state.kernel.remove_vxlan(name);
+                    destroy_netdev(state, ifindex);
                 }
                 Some(_) => {
                     return Err(crate::error::DataplaneError::InvalidArgument(format!(
@@ -911,6 +918,7 @@ impl InMemoryDataplane {
                             !(row.ifindex == ifindex || row.name.as_deref() == Some(name))
                         });
                     }
+                    destroy_netdev(state, ifindex);
                 }
                 Some(_) => {
                     return Err(crate::error::DataplaneError::InvalidArgument(format!(
@@ -979,7 +987,9 @@ impl InMemoryDataplane {
                             "managed VRF {name} cannot be removed while slave link(s) remain attached: {slaves:?}"
                         )));
                     }
+                    let ifindex = link.ifindex;
                     state.kernel.remove_vrf(name);
+                    destroy_netdev(state, ifindex);
                 }
                 Some(_) => {
                     return Err(crate::error::DataplaneError::InvalidArgument(format!(
@@ -1051,7 +1061,9 @@ impl InMemoryDataplane {
                 ownership_stamp,
             } => match state.kernel.vxlans.get(name) {
                 Some(link) if managed_vxlan_has_exact_stamp(link, name, ownership_stamp) => {
+                    let ifindex = link.ifindex;
                     state.kernel.remove_vxlan(name);
+                    destroy_netdev(state, ifindex);
                 }
                 Some(_) => {
                     return Err(crate::error::DataplaneError::InvalidArgument(format!(
@@ -1123,7 +1135,9 @@ impl InMemoryDataplane {
                 ownership_stamp,
             } => match state.kernel.vlan_uppers.get(name) {
                 Some(link) if managed_vlan_upper_has_exact_stamp(link, name, ownership_stamp) => {
+                    let ifindex = link.ifindex;
                     state.kernel.remove_vlan_upper(name);
+                    destroy_netdev(state, ifindex);
                 }
                 Some(_) => {
                     return Err(crate::error::DataplaneError::InvalidArgument(format!(
@@ -1305,15 +1319,26 @@ impl InMemoryDataplane {
             prior_tables,
             |table| ip_vrfs.get_by_table_id(table).is_some(),
             |table| {
-                table != 0
-                    && state.ip_vrf_statuses.values().any(|status| {
-                        matches!(
-                            status,
-                            IpVrfStatus::Ready { table_id, .. } if *table_id == table
-                        )
-                    })
+                crate::l3_adoption::prior_table_bound(
+                    table,
+                    state
+                        .ip_vrf_statuses
+                        .values()
+                        .filter_map(|status| match status {
+                            IpVrfStatus::Ready { table_id, .. } => Some(*table_id),
+                            IpVrfStatus::NotReady { .. } => None,
+                        }),
+                )
             },
         );
+        // Losing a VRF binding is not a device deletion.
+        let mut links = state.l3_devices.clone();
+        links.extend(state.kernel.links.values().map(|link| link.ifindex));
+        links.extend(state.kernel.vxlans.values().map(|link| link.ifindex));
+        links.extend(state.kernel.vrfs.values().map(|link| link.ifindex));
+        links.extend(state.kernel.vlan_uppers.values().map(|link| link.ifindex));
+        links.extend(state.kernel.bridge_ports.values().map(|port| port.ifindex));
+        out.complete_link_ifindexes = Some(links);
         collect_l3_routes(&state, ip_vrfs, &mut out);
         for (&(ifindex, next_hop), row) in &state.l3_neighbors {
             let Some(vrf_id) = managed.get(&ifindex).copied() else {
@@ -1354,6 +1379,24 @@ impl InMemoryDataplane {
         }
         Some(out)
     }
+}
+
+/// Model the kernel destroying the netdev at `ifindex`: every route,
+/// neighbor and FDB row attached to the link is flushed with it, and
+/// any staged L3VXLAN resolution naming it is dropped.
+///
+/// Clearing a resolution binding alone must not call this: a device
+/// that still exists keeps its rows.
+fn destroy_netdev(state: &mut State, ifindex: u32) {
+    state.l3_devices.remove(&ifindex);
+    state
+        .l3vxlan_ifindexes
+        .retain(|_, staged| *staged != ifindex);
+    state
+        .l3_routes
+        .retain(|_, row| row.l3vxlan_ifindex != ifindex);
+    state.l3_neighbors.retain(|&(dev, _), _| dev != ifindex);
+    state.l3_vxlan_fdb.retain(|&(dev, _), _| dev != ifindex);
 }
 
 fn collect_l3_routes(state: &State, ip_vrfs: &IpVrfTable, out: &mut L3AdoptionDump) {
@@ -1973,27 +2016,37 @@ impl InMemoryHandle {
     }
 
     /// Record that an IP-VRF's L3VXLAN device "exists" at `ifindex`,
-    /// making the device's neighbor / FDB rows visible to
+    /// making the device part of the census's complete link inventory
+    /// and its neighbor / FDB rows visible to
     /// `dump_l3_adoption_candidates`. Separate from
     /// [`Self::set_ip_vrf_status`] on purpose: a resolvable device
     /// with a `NotReady` VRF is a legitimate kernel shape the ADR-0079
     /// tests need to stage.
     pub fn set_l3vxlan_ifindex(&self, vrf_id: IpVrfId, ifindex: u32) {
-        self.state
-            .lock()
-            .expect("poisoned")
-            .l3vxlan_ifindexes
-            .insert(vrf_id, ifindex);
+        let mut state = self.state.lock().expect("poisoned");
+        state.l3_devices.insert(ifindex);
+        state.l3vxlan_ifindexes.insert(vrf_id, ifindex);
     }
 
-    /// Model a complete dump whose link inventory does not resolve the
-    /// VRF's L3VXLAN device: its rows and verified scope are omitted.
+    /// Drop the VRF's L3VXLAN resolution binding without claiming the
+    /// device is gone: an ifindex still represented by any kernel link
+    /// in the fake's inventory stays live. Use
+    /// [`Self::destroy_l3vxlan_link`] when the device really was
+    /// destroyed.
     pub fn clear_l3vxlan_ifindex(&self, vrf_id: IpVrfId) {
         self.state
             .lock()
             .expect("poisoned")
             .l3vxlan_ifindexes
             .remove(&vrf_id);
+    }
+
+    /// Model the kernel destroying the netdev at `ifindex`: it leaves
+    /// the link inventory and the kernel flushes every route, neighbor
+    /// and FDB row attached to it. The census then proves the device
+    /// absent instead of leaving receipts inconclusive.
+    pub fn destroy_l3vxlan_link(&self, ifindex: u32) {
+        destroy_netdev(&mut self.state.lock().expect("poisoned"), ifindex);
     }
 
     /// Pre-load a kernel route row — `marked: true` for the ADR-0079

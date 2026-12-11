@@ -143,14 +143,16 @@ fn q_state(h: &InMemoryHandle) -> (bool, bool, bool) {
     )
 }
 
-/// Ready the VRF on a recreated device at ifindex 43 and install `Q`
-/// with its resolution rows there.
+/// Recreate the device at ifindex 43 and install `Q` with its
+/// resolution rows there. The original netdev is destroyed first: the
+/// kernel flushes every route, neighbor and FDB row attached to it.
 async fn install_q_on_recreated_device(
     h: &mut Harness,
     generation: u64,
     vrfs: &IpVrfTable,
     what: &str,
 ) {
+    h.handle.destroy_l3vxlan_link(IFINDEX_A);
     stage_ready(h, IFINDEX_B, TABLE_201);
     let q = desired_one(vrfs, prefix_q(), hop());
     assert_eq!(q.len(), 1, "{what}: Q must project into VRF 101");
@@ -179,7 +181,8 @@ async fn local_vtep_ip_edit_still_withdraws_the_installed_route() {
 }
 
 /// RD-only edit then recreated device: Q's verified receipt must be
-/// withdrawable; P's vanished-ifindex receipt must not be deleted.
+/// withdrawable; the destroyed device's row is flushed by the kernel,
+/// and P's vanished-ifindex receipt must retire without a delete.
 #[tokio::test]
 async fn rd_only_edit_then_recreated_device_withdraws_the_new_route() {
     let mut h = install_p().await;
@@ -202,16 +205,21 @@ async fn rd_only_edit_then_recreated_device_withdraws_the_new_route() {
         route_removes(&h.handle, prefix_q())
     );
     assert!(
-        h.handle.kernel_has_l3_route(TABLE_201, l3_prefix()),
-        "P's old row names ifindex 42, which the recreated device no \
-         longer proves; deleting it would be a blind delete"
+        !h.handle.kernel_has_l3_route(TABLE_201, l3_prefix()),
+        "destroying the original device flushed P's row; re-adding or blind-deleting \
+         it would both be wrong; applied removes: {:?}",
+        route_removes(&h.handle, l3_prefix())
+    );
+    assert!(
+        !route_removes(&h.handle, l3_prefix()).contains(&(TABLE_201, IFINDEX_A)),
+        "the vanished original device's receipt must retire without a kernel delete"
     );
     h.shutdown().await;
 }
 
-/// Refused neighbor delete leaves an orphan on 42; re-add the identical
-/// definition Ready on 43 with Q. The new device must clean up; the
-/// orphan must not be deleted blindly.
+/// Refused neighbor delete leaves an orphan on 42; recreate the
+/// identical definition Ready on 43 with Q. Destroying the original
+/// device flushes the orphan; its receipt must not delete blindly.
 #[tokio::test]
 async fn removed_vrf_readded_on_recreated_device_withdraws_new_rows() {
     let mut h = install_p().await;
@@ -242,8 +250,16 @@ async fn removed_vrf_readded_on_recreated_device_withdraws_new_rows() {
         route_removes(&h.handle, prefix_q())
     );
     assert!(
-        h.handle.kernel_has_l3_neighbor(IFINDEX_A, hop()),
-        "the unreprovable old-device orphan must not be deleted blindly"
+        !h.handle.kernel_has_l3_neighbor(IFINDEX_A, hop()),
+        "destroying the original device flushed the orphaned neighbor row"
+    );
+    assert!(
+        !h.handle.l3_op_log().iter().any(|op| matches!(
+            op,
+            DataplaneOp::RemoveL3Neighbor { l3vxlan_ifindex, .. }
+                if *l3vxlan_ifindex == IFINDEX_A
+        )),
+        "the flushed orphan's receipt must retire without a kernel delete"
     );
     h.shutdown().await;
 }
@@ -287,8 +303,7 @@ async fn edit_while_not_ready_withdraws_once_readiness_returns() {
     h.shutdown().await;
 }
 
-/// Migration 201→301: replacement installs in 301; a surviving 201 row
-/// keeps its original value; a later withdrawal leaves neither row.
+/// A migration with a verifiable old row leaves only the new table forwarding.
 #[tokio::test]
 async fn table_migration_does_not_forget_the_original_row() {
     let mut h = install_p().await;
@@ -303,14 +318,7 @@ async fn table_migration_does_not_forget_the_original_row() {
         h.handle.kernel_has_l3_route(TABLE_301, l3_prefix()),
         "the replacement must install in table 301"
     );
-    if let Some(original) = h.handle.l3_routes().get(&(TABLE_201, l3_prefix())) {
-        assert_eq!(
-            original.next_hop,
-            hop(),
-            "a surviving table-201 row must keep its original value"
-        );
-        assert_eq!(original.l3vxlan_ifindex, IFINDEX_A);
-    }
+    assert!(!h.handle.kernel_has_l3_route(TABLE_201, l3_prefix()));
 
     withdraw(&mut h, 3, migrated).await;
     assert!(
@@ -351,11 +359,9 @@ async fn table_migration_refused_old_delete_retries_after_refusal_clears() {
         h.handle.kernel_has_l3_route(TABLE_201, l3_prefix()),
         "the refused old-table delete must leave the original row"
     );
-    if let Some(row) = h.handle.l3_routes().get(&(TABLE_301, l3_prefix())) {
-        assert_eq!(row.next_hop, hop(), "any new-table row is the replacement");
-        assert_eq!(row.l3vxlan_ifindex, IFINDEX_A);
-    }
-
+    let routes = h.handle.l3_routes();
+    let row = &routes[&(TABLE_301, l3_prefix())];
+    assert_eq!((row.next_hop, row.l3vxlan_ifindex), (hop(), IFINDEX_A));
     // Advance past the failed write's backoff before expecting a retry.
     tokio::time::advance(Duration::from_secs(5)).await;
     h.handle.push_event(KernelEvent::KernelStateChanged).await;
@@ -428,4 +434,252 @@ async fn table_migration_foreign_301_row_does_not_suppress_old_table_cleanup() {
         route_removes(&h.handle, l3_prefix())
     );
     h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn migration_with_old_vrf_device_still_bound_installs_new_route() {
+    let mut h = install_p().await;
+    let migrated = edited_vrfs(|v| v.table_id = TABLE_301);
+    stage_ready(&h, IFINDEX_A, TABLE_301);
+    // An unconfigured kernel VRF device still bound to the old table.
+    h.handle.set_ip_vrf_status(
+        IpVrfId::new(999).unwrap(),
+        IpVrfStatus::Ready {
+            vrf_ifindex: 77,
+            l3vxlan_ifindex: 78,
+            table_id: TABLE_201,
+            router_mac: l3_local_mac(),
+        },
+    );
+    let replacement = desired_one(&migrated, l3_prefix(), hop());
+    send_intent(&mut h, 2, migrated.clone(), replacement).await;
+    for _ in 0..3 {
+        tokio::time::advance(Duration::from_secs(30)).await;
+        h.handle.push_event(KernelEvent::KernelStateChanged).await;
+        let _ = h.next_report().await;
+    }
+    assert!(
+        h.handle.kernel_has_l3_route(TABLE_301, l3_prefix()),
+        "the old table binding must not block forwarding in the new table"
+    );
+    assert!(h.handle.kernel_has_l3_route(TABLE_201, l3_prefix()));
+    h.handle.set_ip_vrf_status(
+        IpVrfId::new(999).unwrap(),
+        IpVrfStatus::NotReady {
+            reasons: vec![IpVrfNotReady::VrfDeviceMissing],
+        },
+    );
+    h.handle.push_event(KernelEvent::KernelStateChanged).await;
+    h.next_report().await;
+    assert!(!h.handle.kernel_has_l3_route(TABLE_201, l3_prefix()));
+    assert!(h.handle.kernel_has_l3_route(TABLE_301, l3_prefix()));
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn migration_with_recreated_device_installs_new_route() {
+    let mut h = install_p().await;
+    let migrated = edited_vrfs(|v| v.table_id = TABLE_301);
+    stage_ready(&h, IFINDEX_B, TABLE_301);
+    let replacement = desired_one(&migrated, l3_prefix(), hop());
+    send_intent(&mut h, 2, migrated.clone(), replacement).await;
+    for _ in 0..3 {
+        tokio::time::advance(Duration::from_secs(30)).await;
+        h.handle.push_event(KernelEvent::KernelStateChanged).await;
+        let _ = h.next_report().await;
+    }
+    assert!(
+        h.handle.kernel_has_l3_route(TABLE_301, l3_prefix()),
+        "a new device must not wait for the old route receipt"
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn permanent_old_table_delete_failure_spares_new_table_forwarding() {
+    let mut h = install_p().await;
+    h.handle
+        .inject_failure_kernel_too_old(Some(DataplaneOp::RemoveRemoteIpRoute {
+            vrf_id: l3_vrf_id(),
+            prefix: l3_prefix(),
+            table_id: TABLE_201,
+            l3vxlan_ifindex: IFINDEX_A,
+            next_hop: hop(),
+        }));
+    let migrated = edited_vrfs(|v| v.table_id = TABLE_301);
+    stage_ready(&h, IFINDEX_A, TABLE_301);
+    let replacement = desired_one(&migrated, l3_prefix(), hop());
+    send_intent(&mut h, 2, migrated.clone(), replacement).await;
+    assert!(h.handle.kernel_has_l3_route(TABLE_201, l3_prefix()));
+    assert!(h.handle.kernel_has_l3_route(TABLE_301, l3_prefix()));
+    withdraw(&mut h, 3, migrated).await;
+    assert!(!h.handle.kernel_has_l3_route(TABLE_301, l3_prefix()));
+    h.shutdown().await;
+}
+
+const WITNESS_TABLE: u32 = 202;
+const WITNESS_IFINDEX: u32 = 44;
+
+fn witness_vrf_id() -> IpVrfId {
+    IpVrfId::new(202).unwrap()
+}
+
+/// VRF 101 (the receipt that goes stale) plus VRF 202 on a device that
+/// stays live, where a crash-leftover neighbor waits for the reap.
+fn witness_vrfs() -> IpVrfTable {
+    let mut table = l3_ip_vrfs();
+    table
+        .insert(
+            IpVrf::new(
+                "vrf202".to_string(),
+                witness_vrf_id(),
+                "65000:202".parse().unwrap(),
+                vec!["65000:202".parse().unwrap()],
+                ipa("10.0.0.1"),
+                l3_local_mac(),
+                "vrf202".to_string(),
+                "l3vxlan202".to_string(),
+                WITNESS_TABLE,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    table
+}
+
+fn witness_ready_status() -> IpVrfStatus {
+    IpVrfStatus::Ready {
+        vrf_ifindex: 45,
+        l3vxlan_ifindex: WITNESS_IFINDEX,
+        table_id: WITNESS_TABLE,
+        router_mac: l3_local_mac(),
+    }
+}
+
+/// Drive one blocked-receipt scenario and return the pass's report.
+///
+/// The receipt is a neighbor delete on ifindex 42 that a transient
+/// failure left owned while the desired prefix was withdrawn. In
+/// `destroyed` the device is really gone; in `live_reused_ifindex` an
+/// unrelated link still holds the ifindex; in `failed_census` the
+/// census cannot run. Only the first may settle as absent and let the
+/// deferred adoption reap of the VRF-202 leftover run.
+async fn blocked_receipt_pass(mode: &str) -> (Harness, rustbgpd_evpn::DataplaneReport) {
+    let mut h = Harness::spawn(ReconcileActorConfig {
+        l3_adoption_reap_deferral: Duration::ZERO,
+        ..ReconcileActorConfig::for_tests()
+    });
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), IFINDEX_A);
+    h.handle
+        .set_ip_vrf_status(witness_vrf_id(), witness_ready_status());
+    h.handle
+        .set_l3vxlan_ifindex(witness_vrf_id(), WITNESS_IFINDEX);
+    let leftover_hop = ipa("10.0.0.9");
+    h.handle
+        .pre_load_l3_neighbor(WITNESS_IFINDEX, leftover_hop, l3_router_mac(), true);
+
+    // Generation 1 adopts the leftover and installs P, but its route
+    // add fails, so the zero deferral cannot reap yet.
+    h.handle
+        .inject_failure_io(Some(DataplaneOp::AddRemoteIpRoute {
+            vrf_id: l3_vrf_id(),
+            prefix: l3_prefix(),
+            table_id: TABLE_201,
+            l3vxlan_ifindex: IFINDEX_A,
+            next_hop: hop(),
+            router_mac: l3_router_mac(),
+        }));
+    let vrfs = witness_vrfs();
+    let first = l3_desired_prefixes(&vrfs);
+    h.intent_tx.send(l3_intent(1, vrfs.clone(), first)).unwrap();
+    let report = wait_for_generation(&mut h, 1).await;
+    assert_eq!(
+        report.l3_adoption_counters.neighbors_adopted, 1,
+        "{mode}: the crash-leftover neighbor must be adopted before the blockage"
+    );
+    assert!(
+        h.handle
+            .kernel_has_l3_neighbor(WITNESS_IFINDEX, leftover_hop)
+    );
+
+    // Generation 2 withdraws P and the refused neighbor delete leaves
+    // the receipt under the original ifindex.
+    h.handle
+        .inject_failure_io(Some(DataplaneOp::RemoveL3Neighbor {
+            vrf_id: l3_vrf_id(),
+            l3vxlan_ifindex: IFINDEX_A,
+            next_hop: hop(),
+        }));
+    h.intent_tx
+        .send(l3_intent(2, vrfs, RemoteIpPrefixTable::new()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 2).await;
+    let _ = h.try_drain_reports().await;
+    assert!(
+        h.handle.kernel_has_l3_neighbor(IFINDEX_A, hop()),
+        "{mode}: the refused delete must leave the receipt"
+    );
+
+    match mode {
+        "destroyed" => h.handle.destroy_l3vxlan_link(IFINDEX_A),
+        "live_reused_ifindex" => {
+            h.handle.clear_l3vxlan_ifindex(l3_vrf_id());
+            // An unrelated netdev now holds the old ifindex.
+            h.handle.set_bridge_port("eth-old", IFINDEX_A, None);
+        }
+        "failed_census" => {
+            h.handle.destroy_l3vxlan_link(IFINDEX_A);
+            h.handle.inject_l3_adoption_dump_failure();
+        }
+        _ => unreachable!(),
+    }
+    h.handle.push_event(KernelEvent::KernelStateChanged).await;
+    let report = h.next_report().await;
+    (h, report)
+}
+
+#[tokio::test(start_paused = true)]
+async fn absent_receipt_device_settles_and_unblocks_adoption_reap() {
+    let (h, report) = blocked_receipt_pass("destroyed").await;
+    assert_eq!(
+        report.l3_adoption_counters.neighbors_reaped, 1,
+        "an absent receipt device must not fail the pass and block the reap"
+    );
+    assert!(
+        !h.handle
+            .kernel_has_l3_neighbor(WITNESS_IFINDEX, ipa("10.0.0.9")),
+        "the unclaimed leftover must be reaped once the pass converges"
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_reused_ifindex_or_failed_census_never_claims_absence() {
+    for mode in ["live_reused_ifindex", "failed_census"] {
+        let (h, report) = blocked_receipt_pass(mode).await;
+        assert_eq!(
+            report.l3_adoption_counters.neighbors_reaped, 0,
+            "{mode}: no complete inventory proved the device absent"
+        );
+        assert!(
+            h.handle
+                .kernel_has_l3_neighbor(WITNESS_IFINDEX, ipa("10.0.0.9")),
+            "{mode}: the reap must stay blocked while the receipt is unproven"
+        );
+        h.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_drains_applied_rows_with_vrf_removal_pending() {
+    let h = install_p().await;
+    // No yield between publication and cancellation. Both select branches
+    // are ready when this current-thread runtime next polls the actor.
+    h.intent_tx
+        .send(l3_intent(2, IpVrfTable::new(), RemoteIpPrefixTable::new()))
+        .unwrap();
+    h.shutdown.cancel();
+    h.actor_join.await.unwrap();
+    assert_eq!(l3_kernel_rows(&h.handle), (false, false, false));
 }

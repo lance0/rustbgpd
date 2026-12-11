@@ -51,7 +51,7 @@ use netlink_packet_route::route::{
 use rtnetlink::IpVersion;
 use tokio::time::Instant;
 
-use rustbgpd_evpn::ip_vrf::{IpVrfId, IpVrfStatus, IpVrfTable, probe};
+use rustbgpd_evpn::ip_vrf::{IpVrfId, IpVrfTable};
 use rustbgpd_evpn::{EvpnIpPrefixValue, MacAddress};
 
 use crate::error::DataplaneError;
@@ -432,7 +432,7 @@ pub(crate) async fn dump_l3_adoption_candidates(
     // simply contributes no managed ifindex — its neighbor / FDB rows
     // are invisible this pass and a later pass (or the reap's
     // re-dump) picks them up once the device returns.
-    let observations = match ip_vrf::dump_ip_vrf_observations(request, deadline).await {
+    let mut observations = match ip_vrf::dump_ip_vrf_observations(request, deadline).await {
         Ok(o) => o,
         Err(e) => {
             tracing::warn!(error = %e, "L3 adoption: ip-vrf link dump failed");
@@ -448,31 +448,34 @@ pub(crate) async fn dump_l3_adoption_candidates(
         .collect();
 
     let mut out = L3AdoptionDump::default();
-    // Record only a topology this link dump proved: table id, named
-    // L3VXLAN ifindex, VRF master, VNI, local VTEP and router MAC all
-    // match configuration. `probe` is the same readiness predicate
-    // the reconcile pass uses.
+    // Record only an identity this link dump proved: the named VRF
+    // device is bound to the configured table, the named L3VXLAN
+    // carries the configured VNI and is enslaved to that VRF, giving
+    // the ifindex a delete can address. Forwarding values (router MAC,
+    // local VTEP) are deliberately excluded: an operator may edit them
+    // while the kernel still carries the previous ones, and that must
+    // not unverify cleanup of the rows this daemon installed.
+    // Readiness remains `probe` under the current definition.
     for vrf in ip_vrfs.iter() {
         let scope = observations.snapshot_for(&vrf.vrf_device, &vrf.l3vxlan_device);
-        if let IpVrfStatus::Ready {
-            table_id,
-            l3vxlan_ifindex,
-            ..
-        } = probe(vrf, &scope)
-        {
-            out.verified_scopes
-                .insert(vrf.id, (table_id, l3vxlan_ifindex));
+        if let Some(identity) = crate::l3_adoption::cleanup_scope(vrf, &scope) {
+            out.verified_scopes.insert(vrf.id, identity);
         }
     }
     // Same-VRF table migration: a prior table is read only when no
     // current definition or observed kernel VRF device claims it and
-    // the VRF's current definition is Ready in this dump. No extra
-    // netlink read — these rows ride the same route-family dumps.
+    // the VRF's current definition has a verified cleanup identity in
+    // this dump. No extra netlink read — these rows ride the same
+    // route-family dumps.
     out.admit_prior_tables(
         prior_tables,
         |table| ip_vrfs.get_by_table_id(table).is_some(),
         |table| observations.binds_table(table),
     );
+    // The link dump returned successfully, so its ifindex set is a
+    // complete inventory. Move it rather than copying: the census
+    // uses it to prove a receipt device no longer exists at all.
+    out.complete_link_ifindexes = Some(std::mem::take(&mut observations.link_ifindexes));
     for version in [IpVersion::V4, IpVersion::V6] {
         if let Err(e) =
             super::routes::dump_route_family(request, version, deadline, &mut out, |row, out| {

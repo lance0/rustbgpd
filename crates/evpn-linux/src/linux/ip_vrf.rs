@@ -36,7 +36,7 @@
 //! `IFF_UP` flag from the link header instead of `IFLA_OPERSTATE` —
 //! same convention `ip link` itself uses for the UP/DOWN column.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 
 use netlink_packet_route::RouteNetlinkMessage;
@@ -61,6 +61,12 @@ use crate::error::DataplaneError;
 pub(crate) struct IpVrfObservations {
     vrfs: HashMap<String, VrfObservation>,
     vxlans: HashMap<String, L3VxlanObservation>,
+    /// Every interface index the link dump reported, of any link kind.
+    /// The L3 adoption census publishes this as authoritative proof of
+    /// which devices exist; a failed or truncated dump returns an
+    /// error instead of an `IpVrfObservations`, so this set is only
+    /// ever read from a complete inventory.
+    pub(crate) link_ifindexes: BTreeSet<u32>,
 }
 
 impl IpVrfObservations {
@@ -98,7 +104,7 @@ impl IpVrfObservations {
     /// kernel VRF device still owns; an unset (`0`) attribute is not a
     /// binding.
     pub(crate) fn binds_table(&self, table_id: u32) -> bool {
-        table_id != 0 && self.vrfs.values().any(|vrf| vrf.table_id == table_id)
+        crate::l3_adoption::prior_table_bound(table_id, self.vrfs.values().map(|vrf| vrf.table_id))
     }
 }
 
@@ -139,6 +145,10 @@ pub(crate) async fn dump_ip_vrf_observations(
 /// the appropriate observation. Public-in-crate so the test module
 /// can drive it against synthesized messages without a kernel.
 pub(crate) fn ingest_link_message(msg: &LinkMessage, out: &mut IpVrfObservations) {
+    // The census's absence proof needs every link, not just VRF /
+    // VXLAN kinds: an ifindex reused by an unrelated device is still
+    // a live device, so it must never read as absent.
+    out.link_ifindexes.insert(msg.header.index);
     let Parsed {
         name,
         kind,
@@ -469,8 +479,8 @@ mod tests {
 
     #[test]
     fn unrelated_link_kinds_are_ignored() {
-        // A bridge or dummy link must not appear in either map. Only
-        // VRF and VXLAN kinds are captured by this dump.
+        // A bridge or dummy link must not appear in either map, but
+        // its ifindex is still part of the complete link inventory.
         let mut msg = LinkMessage::default();
         msg.header.index = 99;
         msg.attributes
@@ -483,6 +493,7 @@ mod tests {
         ingest_link_message(&msg, &mut out);
         assert_eq!(out.vrfs.len(), 0);
         assert_eq!(out.vxlans.len(), 0);
+        assert_eq!(out.link_ifindexes, BTreeSet::from([99]));
     }
 
     #[test]

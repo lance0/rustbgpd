@@ -20,8 +20,8 @@
 //! [`L3OwnedState`] tracks the two layers separately so a partial-
 //! success window doesn't leak kernel state:
 //!
-//! - [`L3OwnedState::installs`] — per-`(vrf, prefix)` rows. Each
-//!   tracks `route_installed: bool` plus the cached identity needed
+//! - [`L3OwnedState::installs`] — one receipt per kernel `(table, prefix)`.
+//!   Each tracks `route_installed` plus the cached identity needed
 //!   to emit the symmetric remove op.
 //! - [`L3OwnedState::kernel_neighbors`] — `(l3vxlan_ifindex,
 //!   next_hop) → L3ResolutionReceipt<MacAddress>` map for every L3
@@ -129,7 +129,7 @@ pub struct L3OwnedState {
     /// has succeeded). The cached identity stays present for the
     /// withdraw path even if the IP-VRF's `l3vxlan_device` /
     /// `table_id` change at runtime.
-    pub installs: BTreeMap<(IpVrfId, EvpnIpPrefixValue), InstallState>,
+    pub installs: BTreeMap<(u32, EvpnIpPrefixValue), InstallState>,
     /// Per-VRF cache of how many entries in `installs` have
     /// `route_installed == true`. Kept in lock-step with `installs`
     /// through `record_install` / `record_remove` so
@@ -173,8 +173,8 @@ pub struct InstallState {
     pub router_mac: MacAddress,
     /// L3 VXLAN ifindex at the time of install.
     pub l3vxlan_ifindex: u32,
-    /// Kernel VRF route table id.
-    pub table_id: u32,
+    /// IP-VRF whose write programmed this physical route slot.
+    pub vrf_id: IpVrfId,
 }
 
 /// L3 route target shape tracked by the evpn-linux diff model.
@@ -239,20 +239,19 @@ impl L3OwnedState {
     /// `installed_route_counts` cache in lock-step. Every install
     /// site in this crate that previously did `installs.insert(...)`
     /// must route through here.
-    pub(crate) fn record_install(
-        &mut self,
-        key: (IpVrfId, EvpnIpPrefixValue),
-        install: InstallState,
-    ) {
-        let is_installed = install.route_installed;
-        let prev = self.installs.insert(key, install);
-        let was_installed = prev.is_some_and(|p| p.route_installed);
-        match (was_installed, is_installed) {
-            (false, true) => {
-                *self.installed_route_counts.entry(key.0).or_insert(0) += 1;
+    pub(crate) fn record_install(&mut self, key: (u32, EvpnIpPrefixValue), install: InstallState) {
+        let owner = install.route_installed.then_some(install.vrf_id);
+        let previous = self
+            .installs
+            .insert(key, install)
+            .and_then(|row| row.route_installed.then_some(row.vrf_id));
+        if owner != previous {
+            if let Some(id) = previous {
+                self.decrement_count(id);
             }
-            (true, false) => self.decrement_count(key.0),
-            _ => {}
+            if let Some(id) = owner {
+                *self.installed_route_counts.entry(id).or_default() += 1;
+            }
         }
     }
 
@@ -260,13 +259,10 @@ impl L3OwnedState {
     /// `installed_route_counts` cache in lock-step. Returns the
     /// removed `InstallState` if one was present (parity with
     /// `BTreeMap::remove`).
-    pub(crate) fn record_remove(
-        &mut self,
-        key: &(IpVrfId, EvpnIpPrefixValue),
-    ) -> Option<InstallState> {
+    pub(crate) fn record_remove(&mut self, key: &(u32, EvpnIpPrefixValue)) -> Option<InstallState> {
         let removed = self.installs.remove(key);
-        if removed.as_ref().is_some_and(|r| r.route_installed) {
-            self.decrement_count(key.0);
+        if let Some(row) = removed.as_ref().filter(|row| row.route_installed) {
+            self.decrement_count(row.vrf_id);
         }
         removed
     }
@@ -401,7 +397,6 @@ impl Target {
         self.targets == install.targets
             && self.router_mac == install.router_mac
             && self.l3vxlan_ifindex == install.l3vxlan_ifindex
-            && self.table_id == install.table_id
     }
 
     fn next_hops(&self) -> &[IpAddr] {
@@ -477,6 +472,11 @@ pub fn compute_l3_diff(
     let mut desired_fdb: BTreeMap<(u32, MacAddress), (IpVrfId, IpAddr)> = BTreeMap::new();
     let mut desired_l3_groups: BTreeMap<(IpVrfId, EvpnIpPrefixValue), (L3NhgKey, Vec<IpAddr>)> =
         BTreeMap::new();
+    // Physical `(table, prefix)` → group. A table migration can leave
+    // the old table's receipt alive for the same `(vrf, prefix)`; its
+    // group ref is released only when that physical receipt leaves
+    // `want`, never because the logical route moved tables.
+    let mut desired_physical_groups: BTreeMap<(u32, EvpnIpPrefixValue), L3NhgKey> = BTreeMap::new();
     for ((vrf_id, prefix), target) in &want {
         for next_hop in target.next_hops() {
             desired_neighbors
@@ -490,10 +490,9 @@ pub fn compute_l3_diff(
                     .or_insert((*vrf_id, *next_hop));
             }
             L3RouteTargetSet::AllActive { next_hops } => {
-                desired_l3_groups.insert(
-                    (*vrf_id, *prefix),
-                    (target.l3_nhg_key(*vrf_id), next_hops.clone()),
-                );
+                let group_key = target.l3_nhg_key(*vrf_id);
+                desired_l3_groups.insert((*vrf_id, *prefix), (group_key, next_hops.clone()));
+                desired_physical_groups.insert((target.table_id, *prefix), group_key);
             }
         }
     }
@@ -504,20 +503,19 @@ pub fn compute_l3_diff(
     // whose prefix dropped from `want` entirely) has its route
     // torn down first. Resolution-row removal happens in Phase D
     // once we've torn down every dependent route.
-    let mut shape_changed: BTreeSet<(IpVrfId, EvpnIpPrefixValue)> = BTreeSet::new();
-    for ((vrf_id, prefix), install) in &owned.installs {
-        let want_entry = want.get(&(*vrf_id, *prefix));
-        let shape_ok = want_entry.is_some_and(|t| t.shape_matches(install));
-        if shape_ok {
+    for (&(table_id, prefix), install) in &owned.installs {
+        // A successor VRF wanting this physical slot replaces the route
+        // in Phase C. Keep forwarding and keep the old receipt until ACK.
+        let wanted = ip_vrfs
+            .get_by_table_id(table_id)
+            .and_then(|vrf| want.get(&(vrf.id, prefix)).map(|target| (vrf.id, target)));
+        if wanted
+            .is_some_and(|(owner, target)| owner != install.vrf_id || target.shape_matches(install))
+        {
             continue;
         }
         if install.route_installed {
-            push_remove_route(&mut plan.ops, *vrf_id, *prefix, install);
-        }
-        if want_entry.is_some() {
-            // Shape change — the prefix is still in `want`, but the
-            // identity differs. Phase C re-installs from scratch.
-            shape_changed.insert((*vrf_id, *prefix));
+            push_remove_route(&mut plan.ops, table_id, prefix, install);
         }
     }
 
@@ -528,15 +526,13 @@ pub fn compute_l3_diff(
     // new InstallL3FdbNhg records the route against a replacement
     // group.
     for (route, group_key) in l3_groups.iter_route_refs() {
-        if desired_l3_groups
-            .get(route)
-            .is_some_and(|(desired_key, _)| desired_key == group_key)
-        {
+        if desired_physical_groups.get(route) == Some(group_key) {
             continue;
         }
-        let (vrf_id, prefix) = *route;
+        let (table_id, prefix) = *route;
         plan.ops.push(DataplaneOp::RemoveL3FdbNhg {
-            vrf_id,
+            vrf_id: group_key.vrf_id,
+            table_id,
             prefix,
             group_key: *group_key,
             router_mac: group_key.router_mac,
@@ -578,19 +574,20 @@ pub fn compute_l3_diff(
         }
     }
     for ((vrf_id, prefix), (group_key, members)) in &desired_l3_groups {
+        let target = want
+            .get(&(*vrf_id, *prefix))
+            .expect("desired_l3_groups keys come from want");
         let needs_install = match l3_groups.group(group_key) {
             None => true,
             Some(group) => {
                 group.members.iter().copied().collect::<Vec<_>>() != *members
-                    || l3_groups.route_group(&(*vrf_id, *prefix)) != Some(*group_key)
+                    || l3_groups.route_group(&(target.table_id, *prefix)) != Some(*group_key)
             }
         };
         if needs_install {
-            let target = want
-                .get(&(*vrf_id, *prefix))
-                .expect("desired_l3_groups keys come from want");
             plan.ops.push(DataplaneOp::InstallL3FdbNhg {
                 vrf_id: *vrf_id,
+                table_id: target.table_id,
                 prefix: *prefix,
                 group_key: *group_key,
                 router_mac: target.router_mac,
@@ -609,9 +606,9 @@ pub fn compute_l3_diff(
     // apply path executes them in order, so the kernel sees
     // remove then add for shape transitions.
     for ((vrf_id, prefix), target) in &want {
-        let needs_route = match owned.installs.get(&(*vrf_id, *prefix)) {
+        let needs_route = match owned.installs.get(&(target.table_id, *prefix)) {
             None => true,
-            Some(install) if !target.shape_matches(install) => true,
+            Some(install) if install.vrf_id != *vrf_id || !target.shape_matches(install) => true,
             Some(install) => !install.route_installed,
         };
         if needs_route {
@@ -824,25 +821,25 @@ fn admit_candidate(
 
 fn push_remove_route(
     ops: &mut Vec<DataplaneOp>,
-    vrf_id: IpVrfId,
+    table_id: u32,
     prefix: EvpnIpPrefixValue,
     install: &InstallState,
 ) {
     match &install.targets {
         L3RouteTargetSet::Single { next_hop } => {
             ops.push(DataplaneOp::RemoveRemoteIpRoute {
-                vrf_id,
+                vrf_id: install.vrf_id,
                 prefix,
-                table_id: install.table_id,
+                table_id,
                 l3vxlan_ifindex: install.l3vxlan_ifindex,
                 next_hop: *next_hop,
             });
         }
         L3RouteTargetSet::AllActive { next_hops } => {
             ops.push(DataplaneOp::RemoveRemoteIpRouteEcmp {
-                vrf_id,
+                vrf_id: install.vrf_id,
                 prefix,
-                table_id: install.table_id,
+                table_id,
                 l3vxlan_ifindex: install.l3vxlan_ifindex,
                 next_hops: next_hops.clone(),
             });
@@ -873,14 +870,14 @@ fn record_route_install_success(
             }
         };
         owned.record_install(
-            (vrf_id, prefix),
+            (vrf.table_id, prefix),
             InstallState {
                 route_installed: true,
                 next_hop: targets.first(),
                 targets,
                 router_mac: entry.router_mac,
                 l3vxlan_ifindex: ifindex,
-                table_id: vrf.table_id,
+                vrf_id,
             },
         );
     }
@@ -902,7 +899,8 @@ pub fn record_l3_success(
     intent: &RemoteIpPrefixTable,
 ) {
     match op {
-        DataplaneOp::AddRemoteIpRoute { vrf_id, prefix, .. } => {
+        DataplaneOp::AddRemoteIpRoute { vrf_id, prefix, .. }
+        | DataplaneOp::AddRemoteIpRouteEcmp { vrf_id, prefix, .. } => {
             record_route_install_success(
                 owned,
                 *vrf_id,
@@ -910,23 +908,16 @@ pub fn record_l3_success(
                 ready_l3vxlan_ifindex,
                 ip_vrfs,
                 intent,
-                false,
+                matches!(op, DataplaneOp::AddRemoteIpRouteEcmp { .. }),
             );
         }
-        DataplaneOp::AddRemoteIpRouteEcmp { vrf_id, prefix, .. } => {
-            record_route_install_success(
-                owned,
-                *vrf_id,
-                *prefix,
-                ready_l3vxlan_ifindex,
-                ip_vrfs,
-                intent,
-                true,
-            );
+        DataplaneOp::RemoveRemoteIpRoute {
+            table_id, prefix, ..
         }
-        DataplaneOp::RemoveRemoteIpRoute { vrf_id, prefix, .. }
-        | DataplaneOp::RemoveRemoteIpRouteEcmp { vrf_id, prefix, .. } => {
-            owned.record_remove(&(*vrf_id, *prefix));
+        | DataplaneOp::RemoveRemoteIpRouteEcmp {
+            table_id, prefix, ..
+        } => {
+            owned.record_remove(&(*table_id, *prefix));
         }
         DataplaneOp::AddL3Neighbor {
             vrf_id,
@@ -1159,14 +1150,14 @@ mod tests {
         // Simulate "first install already complete".
         let mut owned = L3OwnedState::default();
         owned.record_install(
-            (vrf_id, prefix_a),
+            (201, prefix_a),
             InstallState {
                 route_installed: true,
                 next_hop: nh,
                 targets: L3RouteTargetSet::Single { next_hop: nh },
                 router_mac: rmac,
                 l3vxlan_ifindex: 42,
-                table_id: 201,
+                vrf_id,
             },
         );
         owned.kernel_neighbors.insert((42, nh), receipt(101, rmac));
@@ -1209,14 +1200,14 @@ mod tests {
         let mut owned = L3OwnedState::default();
         for p in [prefix_a, prefix_b] {
             owned.record_install(
-                (vrf_id, p),
+                (201, p),
                 InstallState {
                     route_installed: true,
                     next_hop: nh,
                     targets: L3RouteTargetSet::Single { next_hop: nh },
                     router_mac: rmac,
                     l3vxlan_ifindex: 42,
-                    table_id: 201,
+                    vrf_id,
                 },
             );
         }
@@ -1259,14 +1250,14 @@ mod tests {
 
         let mut owned = L3OwnedState::default();
         owned.record_install(
-            (vrf_id, prefix),
+            (201, prefix),
             InstallState {
                 route_installed: true,
                 next_hop: nh,
                 targets: L3RouteTargetSet::Single { next_hop: nh },
                 router_mac: rmac,
                 l3vxlan_ifindex: 42,
-                table_id: 201,
+                vrf_id,
             },
         );
         owned.kernel_neighbors.insert((42, nh), receipt(101, rmac));
@@ -1302,14 +1293,14 @@ mod tests {
 
         let mut owned = L3OwnedState::default();
         owned.record_install(
-            (vrf_id, prefix),
+            (201, prefix),
             InstallState {
                 route_installed: true,
                 next_hop: nh,
                 targets: L3RouteTargetSet::Single { next_hop: nh },
                 router_mac: rmac,
                 l3vxlan_ifindex: 42,
-                table_id: 201,
+                vrf_id,
             },
         );
         owned.kernel_neighbors.insert((42, nh), receipt(101, rmac));
@@ -1819,14 +1810,14 @@ mod tests {
         // intent now carries new_vtep for the same (idx, router_mac).
         let mut owned = L3OwnedState::default();
         owned.record_install(
-            (vrf_id, prefix),
+            (201, prefix),
             InstallState {
                 route_installed: true,
                 next_hop: old_vtep,
                 targets: L3RouteTargetSet::Single { next_hop: old_vtep },
                 router_mac: rmac,
                 l3vxlan_ifindex: 42,
-                table_id: 201,
+                vrf_id,
             },
         );
         owned
@@ -1877,14 +1868,14 @@ mod tests {
 
         let mut owned = L3OwnedState::default();
         owned.record_install(
-            (vrf_id, prefix),
+            (201, prefix),
             InstallState {
                 route_installed: true,
                 next_hop: nh,
                 targets: L3RouteTargetSet::Single { next_hop: nh },
                 router_mac: old_rmac,
                 l3vxlan_ifindex: 42,
-                table_id: 201,
+                vrf_id,
             },
         );
         owned
@@ -1932,14 +1923,14 @@ mod tests {
 
         let mut owned = L3OwnedState::default();
         owned.record_install(
-            (vrf_id, prefix),
+            (201, prefix),
             InstallState {
                 route_installed: true,
                 next_hop: nh,
                 targets: L3RouteTargetSet::Single { next_hop: nh },
                 router_mac: rmac,
                 l3vxlan_ifindex: 42,
-                table_id: 201,
+                vrf_id,
             },
         );
         owned.kernel_neighbors.insert((42, nh), receipt(101, rmac));

@@ -8940,3 +8940,6 @@ mod l3_removed_vrf_cleanup {
 mod edited_vrf;
 #[path = "reconcile_actor/rekey_vrf.rs"]
 mod rekey_vrf;
+
+#[path = "reconcile_actor/l3_nhg_withdrawal.rs"]
+mod l3_nhg_withdrawal;

@@ -449,6 +449,9 @@ pub enum DataplaneOp {
     InstallL3FdbNhg {
         /// IP-VRF the group serves.
         vrf_id: IpVrfId,
+        /// Kernel VRF table of the physical route receipt that
+        /// references this group.
+        table_id: u32,
         /// Route whose all-active target set references this group.
         prefix: rustbgpd_evpn::EvpnIpPrefixValue,
         /// Dataplane-owned group identity.
@@ -466,6 +469,9 @@ pub enum DataplaneOp {
     RemoveL3FdbNhg {
         /// IP-VRF the group served.
         vrf_id: IpVrfId,
+        /// Kernel VRF table of the physical route receipt whose
+        /// reference is being released.
+        table_id: u32,
         /// Route whose all-active target set referenced this group.
         prefix: rustbgpd_evpn::EvpnIpPrefixValue,
         /// Dataplane-owned group identity.
