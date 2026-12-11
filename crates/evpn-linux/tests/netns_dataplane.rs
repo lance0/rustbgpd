@@ -592,6 +592,40 @@ async fn linux_dataplane_programs_remote_mac_with_extern_learn() {
             "reap left {removed}"
         );
     }
+    // Change only the VXLAN destination after the final dump. A delete
+    // without NDA_DST would silently remove the replacement.
+    let add_self = |verb, addr| {
+        run(
+            "bridge",
+            &[
+                "fdb",
+                verb,
+                &mac_str(self_only),
+                "dev",
+                vxlan,
+                "self",
+                "dst",
+                addr,
+                "extern_learn",
+                "permanent",
+            ],
+        );
+    };
+    add_self("add", "127.0.0.30");
+    dp.reap_remote_fdb(vni(), None, self_only, Some(self_dst), || {
+        add_self("replace", "127.0.0.99");
+        true
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        dp.dump_snapshot()
+            .await
+            .unwrap()
+            .find_fdb(vni(), self_only)
+            .and_then(|row| row.dst),
+        Some(other)
+    );
     dp.apply(&DataplaneOp::AddRemoteFdb {
         vni: vni(),
         mac: test_mac,

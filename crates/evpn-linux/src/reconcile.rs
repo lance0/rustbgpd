@@ -5429,9 +5429,31 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         group_key,
                     },
                 };
-                let res = match &op {
-                    DataplaneOp::RemoveFdbNhg { .. } => {
+                let res = match (&op, &kind) {
+                    (DataplaneOp::RemoveFdbNhg { .. }, _) => {
                         apply_nhg_op(&mut self.dataplane, &mut self.state, &op).await
+                    }
+                    // Revalidate the exact destination at submission: the pass
+                    // snapshot can be stale, and drain is post-cancellation, so
+                    // ignoring the intent channel must not defer the delete.
+                    (_, OwnedEntryKind::SingleDst { dst, .. }) => {
+                        match self
+                            .dataplane
+                            .reap_remote_fdb(vni, vlan, mac, Some(*dst), || true)
+                            .await
+                        {
+                            Ok(crate::ReapOutcome::Removed) => Ok(()),
+                            Ok(crate::ReapOutcome::Replaced) => {
+                                self.state.owned.record_withdrawn(vni, mac);
+                                self.state.foreign_since_report.deletes_skipped += 1;
+                                continue;
+                            }
+                            Ok(crate::ReapOutcome::Deferred) => {
+                                fdb_drain_stopped = true;
+                                break;
+                            }
+                            Err(e) => Err(e),
+                        }
                     }
                     _ => self.dataplane.apply(&op).await,
                 };

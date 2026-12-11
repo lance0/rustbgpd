@@ -43,7 +43,7 @@ use tokio::time::Instant;
 
 use crate::dataplane::DataplaneOp;
 use crate::error::DataplaneError;
-use crate::snapshot::{ForeignFdbEntries, KernelFdbEntry, KernelFdbFlags};
+use crate::snapshot::{KernelFdbEntry, KernelFdbFlags};
 
 use super::links::{LinkCache, matching_svd_vxlan_ports, unique_fdb_vxlan_target_for_vni};
 use super::request::{self, DUMP_TIMEOUT, FdbRequest, FdbWrite};
@@ -213,12 +213,17 @@ fn check_foreign(
     vlan: Option<u16>,
 ) -> Result<(), DataplaneError> {
     // shortcut: AF_BRIDGE has no atomic owner comparison, revisit when the kernel supports it.
-    let foreign = ForeignFdbEntries::new(
+    let foreign = if vlan.is_some() {
+        dump.unicast
+            .get(&(vni, vlan, mac))
+            .is_some_and(|row| !row.is_extern_learned())
+    } else {
+        // Omitting NDA_VLAN also visits the port's VLAN memberships.
         dump.unicast
             .iter()
-            .map(|(&(vni, _, mac), row)| ((vni, mac), row)),
-    );
-    if foreign.contains(vni, mac, vlan) {
+            .any(|(&(v, _, m), row)| v == vni && m == mac && !row.is_extern_learned())
+    };
+    if foreign {
         return Err(DataplaneError::LocalMacConflict { vni, mac });
     }
     Ok(())
@@ -350,7 +355,15 @@ fn parse_fdb_entry(msg: &NeighbourMessage, cache: &LinkCache) -> Option<FdbSnaps
         *vni
     } else if cache.svd_vxlan_ifindexes.contains(&port_ifindex) {
         from_svd = true;
-        explicit_vni?
+        match explicit_vni {
+            Some(vni) => vni,
+            // Linux dumps the bridge-master leg of an SVD remote entry
+            // without `NDA_SRC_VNI`: the shared ifindex names no VNI, and
+            // only the bridge port's VLAN binding does. A VXLAN-self row
+            // still requires the explicit attribute.
+            None if flags.master && !flags.self_flag => svd_master_vni(cache, port_ifindex, vlan?)?,
+            None => return None,
+        }
     } else if flags.master {
         // A local interface MAC or operator static row is foreign to
         // our programmer even when a remote Type 2 names the same MAC.
@@ -406,6 +419,39 @@ pub(super) fn neighbour_address_ip(addr: &NeighbourAddress) -> Option<IpAddr> {
         },
         _ => None,
     }
+}
+
+/// VNI of an SVD bridge-master row that the kernel dumps without
+/// `NDA_SRC_VNI`. The row names the VXLAN port and its bridge VLAN, so a
+/// configured `(bridge, VLAN) -> VNI` binding attributes it only when its
+/// VLAN tunnel inventory places this exact port in that VLAN. A missing
+/// VLAN, an unbound VLAN, or competing bindings fail closed: a foreign or
+/// ambiguous master row must never reach the repair path.
+fn svd_master_vni(cache: &LinkCache, port_ifindex: u32, vlan: u16) -> Option<u32> {
+    let mut found = None;
+    for ((bridge_name, bridge_vlan), bound_vni) in &cache.local_mac_vlan_bindings {
+        if *bridge_vlan != vlan {
+            continue;
+        }
+        let Some(vni) = *bound_vni else {
+            continue;
+        };
+        let Some(bridge) = cache.bridges.get(bridge_name) else {
+            continue;
+        };
+        if !matching_svd_vxlan_ports(bridge, *bridge_vlan, vni)
+            .iter()
+            .any(|svd| svd.ifindex == port_ifindex)
+        {
+            continue;
+        }
+        match found {
+            None => found = Some(vni),
+            Some(existing) if existing == vni => {}
+            Some(_) => return None,
+        }
+    }
+    found
 }
 
 fn infer_svd_bridge_vlan(cache: &LinkCache, ifindex: u32, vni: u32) -> Option<u16> {
@@ -797,7 +843,15 @@ pub(crate) async fn reap_remote_fdb(
         return Ok(ReapOutcome::Replaced);
     };
     check_foreign(&dump, vni, mac, vlan)?;
-    let mut msg = build_remove_fdb_message(target.ifindex, mac, vlan, target.source_vni);
+    // A `dst`-less row is the bridge-master-only leg: the kernel keys it
+    // by port and VLAN and cannot match it with `NDA_SRC_VNI`, which
+    // scopes VXLAN-self rows.
+    let source_vni = if dst.is_some() {
+        target.source_vni
+    } else {
+        None
+    };
+    let mut msg = build_remove_fdb_message(target.ifindex, mac, vlan, source_vni);
     msg.header.flags = match (dst.is_some(), row.flags.master) {
         (true, true) => NeighbourFlags::Own | NeighbourFlags::Controller,
         (true, false) => NeighbourFlags::Own,
@@ -1737,6 +1791,46 @@ mod tests {
         assert!(
             parse_fdb_entry(&msg, &cache).is_none(),
             "SVD ifindexes must not be attributed without explicit VNI metadata"
+        );
+    }
+
+    /// The bridge-master leg Linux dumps for an SVD remote entry: same
+    /// VXLAN ifindex, VLAN, no `NDA_SRC_VNI`, no `NDA_DST`.
+    fn svd_master_message(vlan: u16) -> NeighbourMessage {
+        let mut msg = NeighbourMessage::default();
+        msg.header.family = AddressFamily::Bridge;
+        msg.header.ifindex = 11;
+        msg.header.state = NeighbourState::Other(NUD_NOARP_PERMANENT);
+        msg.header.flags = NeighbourFlags::Controller | NeighbourFlags::ExtLearned;
+        msg.header.kind = RouteType::Unspec;
+        msg.attributes
+            .push(NeighbourAttribute::LinkLayerAddress(vec![1, 2, 3, 4, 5, 6]));
+        msg.attributes.push(NeighbourAttribute::Vlan(vlan));
+        msg
+    }
+
+    #[test]
+    fn parse_fdb_entry_attributes_svd_master_row_and_fails_closed_on_ambiguity() {
+        let cache = svd_cache_with_binding(200, 10);
+        let (key, entry) = parse_fdb_entry(&svd_master_message(10), &cache)
+            .expect("bridge-master leg must be attributed");
+        assert_eq!(key.0, EvpnInstanceId::new(200).unwrap());
+        assert_eq!(key.1, Some(10));
+        assert_eq!(entry.dst, None);
+        assert!(entry.flags.master && !entry.flags.self_flag && entry.is_extern_learned());
+
+        let mut cache = svd_cache_with_binding(200, 10);
+        let mut other = cache.bridges["br100"].clone();
+        other.ifindex = 12;
+        other.port_vlan_inventory[0].vlan_tunnels[0].tunnel_id = Some(100);
+        cache.bridges.insert("br200".to_string(), other);
+        cache
+            .local_mac_vlan_bindings
+            .insert(("br200".to_string(), 10), Some(100));
+
+        assert!(
+            parse_fdb_entry(&svd_master_message(10), &cache).is_none(),
+            "two bindings naming different VNIs for one port/VLAN must fail closed"
         );
     }
 

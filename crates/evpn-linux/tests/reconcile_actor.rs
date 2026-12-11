@@ -7939,6 +7939,51 @@ mod fdb_request_recovery {
         h.shutdown().await;
     }
 
+    // A replacement carrying a different VTEP can land after the drain
+    // snapshot but before the delete. Shutdown must revalidate the exact
+    // destination against a fresh read at delete time, not the pass-entry
+    // snapshot, or it deletes a marked row that no longer belongs to it.
+    // The intent sender is already gone here: a closed channel must not
+    // defer every remaining delete.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_scalar_drain_spares_vtep_replaced_after_snapshot() {
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+        h.intent_tx
+            .send(intent(
+                1,
+                instances,
+                desired(&[(1, "10.0.0.2"), (2, "10.0.0.3")]),
+            ))
+            .unwrap();
+        wait_for_generation(&mut h, 1).await;
+        assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+        assert!(h.handle.kernel_has_fdb(vni(100), mac(2)));
+
+        let handle = h.handle.clone();
+        let (started, release) = handle.gate_next_snapshot();
+        drop(h.intent_tx);
+        started.await.unwrap();
+        handle.pre_load_fdb(vni(100), extern_learn_row(mac(1), "10.0.0.9"));
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), h.actor_join)
+            .await
+            .unwrap()
+            .unwrap();
+        let snap = handle.kernel_snapshot();
+        assert_eq!(
+            snap.find_fdb(vni(100), mac(1)).and_then(|row| row.dst),
+            Some(ipa("10.0.0.9")),
+            "shutdown deleted a marked replacement VTEP instead of revalidating"
+        );
+        assert_eq!(
+            snap.find_fdb(vni(100), mac(2)),
+            None,
+            "a closed intent sender must not defer removal of an unchanged owned row"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn shutdown_settles_applied_write_and_spares_foreign_replacement() {
         let mut other_vlan = extern_learn_row(mac(1), "10.0.0.2");
