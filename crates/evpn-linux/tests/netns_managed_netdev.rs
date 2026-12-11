@@ -938,7 +938,10 @@ async fn managed_vrf_and_l3vxlan_make_ip_vrf_ready_round_trip_inner() {
         .await
         .expect("netlink connect inside netns");
 
-    let before = dp.probe_ip_vrfs(&ip_vrfs).await;
+    let before = dp
+        .probe_ip_vrfs(&ip_vrfs)
+        .await
+        .expect("complete link inventory");
     assert!(
         matches!(
             before.get(&l3vni),
@@ -996,7 +999,10 @@ async fn managed_vrf_and_l3vxlan_make_ip_vrf_ready_round_trip_inner() {
     );
     let l3vxlan_ifindex = l3vxlan.ifindex;
 
-    let after = dp.probe_ip_vrfs(&ip_vrfs).await;
+    let after = dp
+        .probe_ip_vrfs(&ip_vrfs)
+        .await
+        .expect("complete link inventory");
     assert!(
         matches!(
             after.get(&l3vni),
@@ -1035,7 +1041,10 @@ async fn managed_vrf_and_l3vxlan_make_ip_vrf_ready_round_trip_inner() {
     // the owned link.
     for (link, create) in [("l3vxlan5000", &create_l3vxlan), ("vrf5000", &create_vrf)] {
         run("ip", &["link", "set", "dev", link, "down"]);
-        let down = restarted.probe_ip_vrfs(&ip_vrfs).await;
+        let down = restarted
+            .probe_ip_vrfs(&ip_vrfs)
+            .await
+            .expect("complete link inventory");
         assert!(
             matches!(down.get(&l3vni), Some(IpVrfStatus::NotReady { .. })),
             "{link} down must make the IP-VRF NotReady: {:?}",
@@ -1045,7 +1054,10 @@ async fn managed_vrf_and_l3vxlan_make_ip_vrf_ready_round_trip_inner() {
             .apply(create)
             .await
             .expect("adopt raises the owned link");
-        let raised = restarted.probe_ip_vrfs(&ip_vrfs).await;
+        let raised = restarted
+            .probe_ip_vrfs(&ip_vrfs)
+            .await
+            .expect("complete link inventory");
         assert!(
             matches!(raised.get(&l3vni), Some(IpVrfStatus::Ready { .. })),
             "{link} must be raised back to Ready: {:?}",

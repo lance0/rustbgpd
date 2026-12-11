@@ -45,9 +45,7 @@ use netlink_packet_core::NetlinkPayload;
 use netlink_packet_route::RouteNetlinkMessage;
 use netlink_sys::AsyncSocket;
 use rtnetlink::Handle;
-use rustbgpd_evpn::ip_vrf::{
-    IpVrfNotReady, IpVrfRouteDump, IpVrfStatus, IpVrfTable, probe as probe_ip_vrf,
-};
+use rustbgpd_evpn::ip_vrf::{IpVrfRouteDump, IpVrfStatus, IpVrfTable, probe as probe_ip_vrf};
 use rustbgpd_evpn::{EvpnInstanceId, EvpnInstanceTable, IpVrfId, LocalMacObservation, MacAddress};
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::Instant;
@@ -668,19 +666,23 @@ impl Dataplane for LinuxDataplane {
         l3_adoption::dump_l3_adoption_candidates(&mut self.fdb_request, ip_vrfs).await
     }
 
-    async fn probe_ip_vrfs(&mut self, ip_vrfs: &IpVrfTable) -> HashMap<IpVrfId, IpVrfStatus> {
+    async fn probe_ip_vrfs(
+        &mut self,
+        ip_vrfs: &IpVrfTable,
+    ) -> Option<HashMap<IpVrfId, IpVrfStatus>> {
         // Empty config — skip the netlink dump entirely. Gate 9 is
         // opt-in, so the vast majority of deployments never reach
         // this branch with a non-empty table.
         if ip_vrfs.is_empty() {
-            return HashMap::new();
+            return Some(HashMap::new());
         }
         // Run one rtnetlink link dump per reconcile pass; per-VRF the
         // probe is pure and fast (in-memory map lookup + 7 predicate
-        // checks). A dump failure means we cannot evaluate readiness;
-        // synthesize a NotReady-with-dump-failed verdict for every
-        // configured VRF so the operator-visible state reflects the
-        // outage rather than going silent.
+        // checks). A dump failure means the inventory is unknown, not
+        // that every configured device disappeared: return `None` so
+        // the actor preserves its L3 state and keeps L2 moving
+        // instead of draining routes/neighbors/FDB rows off a verdict
+        // it cannot justify.
         let observations = match ip_vrf::dump_ip_vrf_observations(
             &mut self.fdb_request,
             Instant::now() + request::DUMP_TIMEOUT,
@@ -689,26 +691,11 @@ impl Dataplane for LinuxDataplane {
         {
             Ok(o) => o,
             Err(e) => {
-                tracing::warn!(error = %e, "ip-vrf link dump failed");
-                let mut out: HashMap<IpVrfId, IpVrfStatus> = HashMap::with_capacity(ip_vrfs.len());
-                for vrf in ip_vrfs.iter() {
-                    out.insert(
-                        vrf.id,
-                        IpVrfStatus::NotReady {
-                            reasons: vec![
-                                // Reuse VrfDeviceMissing as the "we don't
-                                // know" signal. A future variant
-                                // (KernelDumpFailed) would be cleaner
-                                // but would expand the surface for
-                                // little gain — the operator-visible
-                                // log line says "ip-vrf link dump
-                                // failed" with the error.
-                                IpVrfNotReady::VrfDeviceMissing,
-                            ],
-                        },
-                    );
-                }
-                return out;
+                tracing::warn!(
+                    error = %e,
+                    "ip-vrf link dump failed; IP-VRF state unknown for this pass"
+                );
+                return None;
             }
         };
         let mut out: HashMap<IpVrfId, IpVrfStatus> = HashMap::with_capacity(ip_vrfs.len());
@@ -716,7 +703,7 @@ impl Dataplane for LinuxDataplane {
             let snap = observations.snapshot_for(&vrf.vrf_device, &vrf.l3vxlan_device);
             out.insert(vrf.id, probe_ip_vrf(vrf, &snap));
         }
-        out
+        Some(out)
     }
 
     async fn apply_remote_self(

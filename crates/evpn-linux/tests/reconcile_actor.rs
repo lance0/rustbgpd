@@ -16,8 +16,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rustbgpd_evpn::ip_vrf::{
-    IpVrf, IpVrfId, IpVrfStatus, IpVrfTable, ProjectedIpPrefixRoute, RemoteIpPrefixEntry,
-    RemoteIpPrefixTable, project_ip_prefix_routes,
+    IpVrf, IpVrfId, IpVrfNotReady, IpVrfStatus, IpVrfTable, ProjectedIpPrefixRoute,
+    RemoteIpPrefixEntry, RemoteIpPrefixTable, project_ip_prefix_routes,
 };
 use rustbgpd_evpn::{
     BridgeVlan, BumEnforcementReadiness, BumEnforcementTable, DataplaneIntent, DfRole,
@@ -4717,6 +4717,111 @@ async fn l3_dump_failure_leaves_latch_unset_then_later_pass_adopts() {
     assert_eq!(counters.l3vxlan_fdb_reaped, 1);
     assert_eq!(l3_kernel_rows(&h.handle), (false, false, false));
 
+    h.shutdown().await;
+}
+
+// (i) A failed link inventory is not an authoritative missing
+//     device: owned L3 rows survive, no withdrawal is planned, and
+//     the report keeps the last observed verdict. A genuine
+//     missing-device verdict on the next readable pass still drains.
+#[tokio::test]
+async fn l3_failed_link_inventory_preserves_owned_rows() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+
+    let ip_vrfs = l3_ip_vrfs();
+    h.intent_tx
+        .send(l3_intent(1, ip_vrfs.clone(), l3_desired_prefixes(&ip_vrfs)))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    assert_eq!(l3_kernel_rows(&h.handle), (true, true, true));
+    let settled_ops = h.handle.l3_op_log().len();
+    let _ = h.try_drain_reports().await;
+
+    // Failed inventory. The old Linux probe reported every VRF as an
+    // authoritative missing device; the actor must not read that as a
+    // withdrawal signal.
+    h.handle.set_ip_vrf_probe_unknown(true);
+    h.handle.push_event(KernelEvent::KernelStateChanged).await;
+    let report = h.next_report().await;
+    assert_eq!(
+        l3_kernel_rows(&h.handle),
+        (true, true, true),
+        "a failed inventory must not withdraw owned L3 rows"
+    );
+    assert_eq!(
+        h.handle.l3_op_log().len(),
+        settled_ops,
+        "a failed inventory must not plan or apply L3 ops"
+    );
+    let row = report
+        .ip_vrf_status
+        .iter()
+        .find(|row| row.vrf_id == l3_vrf_id())
+        .expect("configured VRF reported");
+    assert_eq!(
+        row.status,
+        l3_ready_status(),
+        "the report keeps the last observed verdict during a failed inventory"
+    );
+
+    // The next readable pass changes nothing: preserved ownership
+    // still matches the desired intent, so no op is re-planned.
+    h.handle.set_ip_vrf_probe_unknown(false);
+    h.handle.push_event(KernelEvent::KernelStateChanged).await;
+    let _ = h.next_report().await;
+    assert_eq!(l3_kernel_rows(&h.handle), (true, true, true));
+    assert_eq!(
+        h.handle.l3_op_log().len(),
+        settled_ops,
+        "recovery with unchanged intent must not re-plan L3 ops"
+    );
+
+    // A genuine missing-device verdict on a readable pass still
+    // drains every owned row.
+    h.handle.set_ip_vrf_probe_unknown(false);
+    h.handle.set_ip_vrf_status(
+        l3_vrf_id(),
+        IpVrfStatus::NotReady {
+            reasons: vec![IpVrfNotReady::VrfDeviceMissing],
+        },
+    );
+    h.handle.push_event(KernelEvent::KernelStateChanged).await;
+    for _ in 0..10 {
+        if l3_kernel_rows(&h.handle) == (false, false, false) {
+            break;
+        }
+        tokio::task::yield_now().await;
+        let _ = h.try_drain_reports().await;
+        h.handle.push_event(KernelEvent::KernelStateChanged).await;
+    }
+    assert_eq!(
+        l3_kernel_rows(&h.handle),
+        (false, false, false),
+        "a genuine missing-device verdict must still drain owned rows"
+    );
+
+    h.shutdown().await;
+}
+
+// (j) A never-observed VRF is omitted from the report instead of
+//     being reported as an authoritative missing device. The API
+//     renders an absent row as readiness-unknown, and the L3
+//     originator already treats an absent row as not-ready.
+#[tokio::test]
+async fn l3_unobserved_vrf_is_not_reported_as_missing_device() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    let ip_vrfs = l3_ip_vrfs();
+    h.intent_tx
+        .send(l3_intent(1, ip_vrfs, RemoteIpPrefixTable::new()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 1).await;
+    assert!(
+        report.ip_vrf_status.is_empty(),
+        "never-probed VRF must not invent VrfDeviceMissing: {:?}",
+        report.ip_vrf_status
+    );
     h.shutdown().await;
 }
 

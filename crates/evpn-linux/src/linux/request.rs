@@ -1,11 +1,9 @@
 //! Bounded, replaceable netlink transport over the shared `NETLINK_ROUTE`
 //! request socket.
 //!
-//! FDB and L3 writes, their dumps and preflight reads run on their own
-//! connection, separate from the observer connection that carries the
-//! multicast neighbour, route and link feeds. Retiring this connection after
-//! an unknown outcome therefore never disturbs those feeds, and the next
-//! request reconnects without replacing the observer.
+//! FDB writes, FDB preflight reads, and FDB/L3 dumps use this socket.
+//! Replacing it does not interrupt the multicast neighbour, route or link
+//! feeds on the observer connection. L3 writes still use the observer handle.
 //!
 //! Reply accounting lives in [`super::netlink_request`]: a write succeeds
 //! only on a positive ACK, and a dump only on a clean `NLMSG_DONE`; every
