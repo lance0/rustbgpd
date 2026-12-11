@@ -3630,11 +3630,18 @@ impl ConfigDiff {
     /// transaction on a reflecting daemon is not a mode change; an explicit
     /// `[global].cluster_id` edit keeps its own entry.
     pub fn normalize_running_cluster_id(&mut self, running_cluster_id: Option<Ipv4Addr>) {
-        if running_cluster_id.is_some()
-            && self
-                .global_changes
-                .iter()
-                .any(|change| change.field == DERIVED_CLUSTER_ID_FIELD)
+        if running_cluster_id.is_some() {
+            self.clear_derived_cluster_id_entry();
+        }
+    }
+
+    /// Drop the synthetic derived-cluster-id restart entry. A commit-confirm
+    /// rollback restores a prior snapshot and is never a mode change.
+    pub fn clear_derived_cluster_id_entry(&mut self) {
+        if self
+            .global_changes
+            .iter()
+            .any(|change| change.field == DERIVED_CLUSTER_ID_FIELD)
         {
             self.global_changes
                 .retain(|change| change.field != DERIVED_CLUSTER_ID_FIELD);
@@ -5150,6 +5157,7 @@ pub(crate) fn materialize_rfc8212_transaction_candidate(
     live: &Config,
     candidate: &mut Config,
     external_inputs: ExternalInputsIdentity,
+    running_cluster_id: Option<Ipv4Addr>,
 ) -> Option<ConfigDiff> {
     let live_posture = live.rfc8212_posture();
     let candidate_posture = candidate.rfc8212_posture();
@@ -5181,6 +5189,10 @@ pub(crate) fn materialize_rfc8212_transaction_candidate(
     candidate.global.ebgp_requires_policy = live_raw.1;
     let mut operational_diff = diff_config(live, candidate);
     operational_diff.policy.external_inputs_identity = external_inputs;
+    // Normalize the derived RR-mode entry against the running mode before
+    // classifying: on a reflecting daemon, a client re-add is not a mode
+    // change, and this helper must not reject the candidate for it.
+    operational_diff.normalize_running_cluster_id(running_cluster_id);
     let mutation = classify_config_transaction_v1(&operational_diff);
     candidate.config_epoch = candidate_raw.0;
     candidate.global.ebgp_requires_policy = candidate_raw.1;
@@ -7442,6 +7454,16 @@ fn attribute_rpol_term_changes(
 ///
 /// The prefix's network address is a faithful stand-in for resolution (it only
 /// picks the address family, which does not affect policy chains).
+/// A copy of `transport` without the startup-fixed cluster id, for
+/// comparisons that must not report a reflection-mode change.
+fn transport_ignoring_cluster_id(
+    transport: &rustbgpd_transport::TransportConfig,
+) -> rustbgpd_transport::TransportConfig {
+    let mut transport = transport.clone();
+    transport.cluster_id = None;
+    transport
+}
+
 fn dynamic_range_effective_impact(
     old: &Config,
     new: &Config,
@@ -7502,7 +7524,10 @@ fn dynamic_range_effective_impact(
         prior_transport
             .local_forwarding_state
             .clone_from(&new_resolved.transport_config.local_forwarding_state);
-        let transport_changed = prior_transport != new_resolved.transport_config;
+        // The cluster id is the startup-fixed reflection mode, not an
+        // inheritable session setting this comparison reports.
+        let transport_changed = transport_ignoring_cluster_id(&prior_transport)
+            != transport_ignoring_cluster_id(&new_resolved.transport_config);
 
         let mut reasons: Vec<String> = Vec::new();
         if import_moved {

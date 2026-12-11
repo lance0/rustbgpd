@@ -3298,3 +3298,57 @@ tcp_ao = { key = "candidate", send_id = 1, recv_id = 1, algorithm = "hmac(sha256
     let effective = neighbor.tcp_mss.or_else(|| new.peer_groups["a"].tcp_mss);
     assert_eq!(effective, Some(1000), "the running clamp must be kept");
 }
+
+/// Adding the first derived RR client must not mark an unrelated eBGP
+/// neighbor's session Replace: the reflection mode is a startup constant,
+/// not part of a resolved session comparison.
+#[test]
+fn adding_the_first_rr_client_replaces_only_that_neighbor() {
+    let old_toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+hold_time = 90
+"#;
+    let new_toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+hold_time = 90
+
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65001
+route_reflector_client = true
+hold_time = 90
+"#;
+    let old = parse(old_toml).unwrap();
+    let new = parse(new_toml).unwrap();
+    let actions = super::plan_reload_peer_actions(&old, &new).unwrap();
+    assert_eq!(
+        actions.len(),
+        1,
+        "only the added client has a session action: {actions:?}"
+    );
+    assert_eq!(
+        actions[0].key.address,
+        "10.0.0.3".parse::<std::net::IpAddr>().unwrap()
+    );
+    assert_eq!(actions[0].kind, super::ReloadPeerActionKind::Add);
+}

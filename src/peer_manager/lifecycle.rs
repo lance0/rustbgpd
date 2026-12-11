@@ -1416,8 +1416,13 @@ impl PeerManager {
                 let resolved = next_config
                     .resolve_neighbor(neighbor)
                     .map_err(|e| PeerLifecycleError::Invalid(e.to_string()))?;
+                // The RIB fixes the reflection mode at startup; a config's
+                // derived id must not start a new session reflecting on one
+                // half. The manager's running value is the session's.
+                let mut transport = resolved.transport_config;
+                transport.cluster_id = self.cluster_id;
                 (
-                    resolved.transport_config,
+                    transport,
                     resolved.label,
                     resolved.peer_group,
                     resolved.import_policy,

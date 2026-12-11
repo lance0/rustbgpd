@@ -308,6 +308,7 @@ impl PeerManager {
             &self.current_config,
             candidate,
             external_inputs,
+            self.cluster_id,
         );
         self.finish_config_transaction_plan(
             candidate,
@@ -316,6 +317,7 @@ impl PeerManager {
             live_snapshot,
             live_snapshot_identity,
             runtime_snapshot_token,
+            false,
         )
     }
 
@@ -323,6 +325,7 @@ impl PeerManager {
         &mut self,
         candidate: &mut Config,
         expected_runtime_snapshot_token: Option<&str>,
+        restore: bool,
     ) -> Result<RuntimeConfigTransactionPlan, RuntimeConfigTransactionPlanError> {
         let (live_snapshot, live_snapshot_identity, runtime_snapshot_token) = self
             .config_transaction_plan_context(expected_runtime_snapshot_token)
@@ -342,6 +345,7 @@ impl PeerManager {
             &self.current_config,
             candidate,
             external_inputs,
+            self.cluster_id,
         );
         self.finish_config_transaction_plan(
             candidate,
@@ -350,6 +354,7 @@ impl PeerManager {
             live_snapshot,
             live_snapshot_identity,
             runtime_snapshot_token,
+            restore,
         )
     }
 
@@ -446,13 +451,20 @@ impl PeerManager {
         candidate: &Config,
         external_inputs: crate::config::ExternalInputsIdentity,
         materialization: Option<crate::config::ConfigDiff>,
+        restore: bool,
     ) -> (crate::config::ConfigDiff, Option<crate::config::ConfigDiff>) {
         let mut committed = self.live_rotation_diff(candidate);
         committed.policy.external_inputs_identity = external_inputs;
         committed.normalize_running_cluster_id(self.cluster_id);
+        if restore {
+            committed.clear_derived_cluster_id_entry();
+        }
         let mut materialization = materialization;
         if let Some(materialization) = &mut materialization {
             materialization.normalize_running_cluster_id(self.cluster_id);
+            if restore {
+                materialization.clear_derived_cluster_id_entry();
+            }
         }
         (committed, materialization)
     }
@@ -479,6 +491,11 @@ impl PeerManager {
         classification
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "one plan assembly keeps the committed and materialized diffs together with the restore classification"
+    )]
     fn finish_config_transaction_plan(
         &mut self,
         candidate: &mut Config,
@@ -487,9 +504,10 @@ impl PeerManager {
         live_snapshot: rustbgpd_rib::UpdateGroupSnapshot,
         live_snapshot_identity: [u8; 8],
         runtime_snapshot_token: String,
+        restore: bool,
     ) -> Result<RuntimeConfigTransactionPlan, RuntimeConfigTransactionPlanError> {
         let (committed_diff, materialization) =
-            self.normalized_transaction_diffs(candidate, external_inputs, materialization);
+            self.normalized_transaction_diffs(candidate, external_inputs, materialization, restore);
         let operational_diff = materialization.as_ref().unwrap_or(&committed_diff);
         // Transaction executors rebuild raw member edits and static reshape
         // impacts. Preserve their fresh-interface preflight while comparison
@@ -537,7 +555,12 @@ impl PeerManager {
                     RuntimeConfigTransactionPlanError::Internal(message)
                 }
             })?;
-        let classification = self.classify_transaction_with_rr_guard(operational_diff, candidate);
+        let classification = if restore {
+            // A rollback restores a prior snapshot; it never enables a mode.
+            self.classify_config_transaction(operational_diff, candidate)
+        } else {
+            self.classify_transaction_with_rr_guard(operational_diff, candidate)
+        };
         let status = if classification.is_noop() {
             RuntimeConfigTransactionStatus::Noop
         } else if classification.is_committable() {

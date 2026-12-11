@@ -2335,6 +2335,7 @@ async fn reload_config_recorded(
         fib_cmd_tx,
         evpn_runtime_apply,
         trace,
+        None,
     )
     .await
 }
@@ -2356,6 +2357,7 @@ async fn reload_config_recorded_with_internal(
     fib_cmd_tx: Option<&mpsc::Sender<FibRuntimeCommand>>,
     evpn_runtime_apply: Option<&EvpnRuntimeReloadApply>,
     trace: Option<SighupReloadTraceHandle>,
+    running_cluster_id: Option<std::net::Ipv4Addr>,
 ) -> SighupReloadOutcome {
     let config_path = std::path::Path::new(config_path);
     let source = std::fs::read_to_string(config_path).unwrap();
@@ -2373,7 +2375,7 @@ async fn reload_config_recorded_with_internal(
             baseline_runtime: current.clone(),
             desired,
             honor_redrive: HonorRedrive::default(),
-            running_cluster_id: None,
+            running_cluster_id,
         },
         live_grpc_tcp,
         live_grpc_uds,
@@ -11272,15 +11274,25 @@ import_policy_chain = ["origin-guard"]
         drive_reloads_traced(initial_toml, new_toml, reloads, None).await
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the driver loop mirrors the production reload sequence and options"
-    )]
     async fn drive_reloads_traced(
         initial_toml: &str,
         new_toml: &str,
         reloads: usize,
         trace: Option<SighupReloadTraceHandle>,
+    ) -> (Vec<SighupReloadOutcome>, Vec<String>) {
+        drive_reloads_traced_with_running(initial_toml, new_toml, reloads, trace, None).await
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the driver loop mirrors the production reload sequence and options"
+    )]
+    async fn drive_reloads_traced_with_running(
+        initial_toml: &str,
+        new_toml: &str,
+        reloads: usize,
+        trace: Option<SighupReloadTraceHandle>,
+        running_cluster_id: Option<std::net::Ipv4Addr>,
     ) -> (Vec<SighupReloadOutcome>, Vec<String>) {
         let path = unique_temp_path("reload-driver");
         write_tier_test_config(&path, initial_toml);
@@ -11370,6 +11382,7 @@ import_policy_chain = ["origin-guard"]
                 None,
                 None,
                 trace.clone(),
+                running_cluster_id,
             )
             .await;
             if let Some(config) = returned.as_ref() {
@@ -13278,14 +13291,10 @@ md5_password = "k3"
         }
     }
 
-    /// Daemon-wide identity and subsystem owners are created once at startup.
-    /// A reload must retain that runtime identity while preserving the edited
-    /// desired snapshot, including on a repeated identical SIGHUP. The
-    /// runtime-added-neighbor assertion exercises the later consumer that made
-    /// an unpinned ASN/router ID a live split-brain rather than mere metadata.
     /// Adding the first route-reflector client through SIGHUP derives a new
-    /// `cluster_id`, but the RIB cannot start reflecting until a restart: every
-    /// identical SIGHUP keeps the running value and reports the restart entry.
+    /// `cluster_id`, but the RIB cannot start reflecting until a restart. The
+    /// report uses the daemon's startup mode, not the TOML-rebuilt baseline,
+    /// so every SIGHUP reports the restart entry until one happens.
     #[tokio::test]
     async fn reload_keeps_the_running_cluster_id_and_reports_every_sighup() {
         let initial = baseline_toml();
@@ -13295,34 +13304,104 @@ md5_password = "k3"
                 "hold_time = 90",
                 "hold_time = 90\nroute_reflector_client = true",
             );
-        let trace = Arc::new(Mutex::new(SighupReloadTrace::default()));
-        let (outcomes, _tags) =
-            drive_reloads_traced(initial, &desired, 2, Some(Arc::clone(&trace))).await;
-        assert_eq!(outcomes.len(), 2);
-        for outcome in outcomes {
-            let runtime = outcome
-                .expect("the RR client applies while the reported restart stays pending")
-                .runtime;
-            // The snapshot is unpinned by design: the RIB and transport mode is
-            // the peer manager's startup constant, so the applied flag must not
-            // be mistaken for a live reflection mode. The trace entry below is
-            // what tells the operator a restart is still required.
-            assert!(runtime.neighbors.iter().any(|neighbor| {
+        let first_trace: SighupReloadTraceHandle =
+            Arc::new(Mutex::new(SighupReloadTrace::default()));
+        let (mut outcomes, _tags) =
+            drive_reloads_traced(initial, &desired, 1, Some(Arc::clone(&first_trace))).await;
+        let first = outcomes
+            .pop()
+            .expect("one reload")
+            .expect("the RR client applies while the reported restart stays pending")
+            .runtime;
+        assert!(
+            first.neighbors.iter().any(|neighbor| {
                 neighbor.address == "10.0.0.2" && neighbor.route_reflector_client == Some(true)
-            }));
-        }
-        let fields = trace
-            .lock()
-            .unwrap()
-            .pending_restart_required_fields
-            .clone();
+            }),
+            "the client flag applies"
+        );
         assert_eq!(
-            fields,
+            first_trace
+                .lock()
+                .unwrap()
+                .pending_restart_required_fields
+                .clone(),
+            BTreeSet::from(["[global].cluster_id (derived)".to_string()])
+        );
+
+        // Production rebuilds the SIGHUP baseline from the peer manager's
+        // runtime TOML. A fresh trace per reload proves the second SIGHUP
+        // reports as well: with one shared insert-only trace the assertion
+        // would pass even if only the first reload reported.
+        let rebuilt = toml::to_string_pretty(&first).unwrap();
+        let second_trace: SighupReloadTraceHandle =
+            Arc::new(Mutex::new(SighupReloadTrace::default()));
+        let (mut outcomes, _tags) =
+            drive_reloads_traced(&rebuilt, &desired, 1, Some(Arc::clone(&second_trace))).await;
+        let second = outcomes
+            .pop()
+            .expect("one reload")
+            .expect("the identical SIGHUP applies")
+            .runtime;
+        assert!(second.neighbors.iter().any(|neighbor| {
+            neighbor.address == "10.0.0.2" && neighbor.route_reflector_client == Some(true)
+        }));
+        assert_eq!(
+            second_trace
+                .lock()
+                .unwrap()
+                .pending_restart_required_fields
+                .clone(),
             BTreeSet::from(["[global].cluster_id (derived)".to_string()]),
-            "every SIGHUP reports the derived RR mode it cannot enable"
+            "the second SIGHUP must report against the startup mode, not the rebuilt baseline"
         );
     }
 
+    /// A daemon that started in RR mode already runs the candidate's mode; the
+    /// enabling file is not a pending restart.
+    #[tokio::test]
+    async fn reload_with_a_running_cluster_id_does_not_report_a_derived_change() {
+        let initial = baseline_toml();
+        let desired = initial
+            .replace("remote_asn = 65002", "remote_asn = 65001")
+            .replace(
+                "hold_time = 90",
+                "hold_time = 90\nroute_reflector_client = true",
+            );
+        let trace: SighupReloadTraceHandle = Arc::new(Mutex::new(SighupReloadTrace::default()));
+        let (mut outcomes, _tags) = drive_reloads_traced_with_running(
+            initial,
+            &desired,
+            1,
+            Some(Arc::clone(&trace)),
+            Some(std::net::Ipv4Addr::new(10, 0, 0, 1)),
+        )
+        .await;
+        let runtime = outcomes
+            .pop()
+            .expect("one reload")
+            .expect("the client applies")
+            .runtime;
+        assert!(
+            runtime
+                .neighbors
+                .iter()
+                .any(|neighbor| neighbor.route_reflector_client == Some(true))
+        );
+        assert!(
+            !trace
+                .lock()
+                .unwrap()
+                .pending_restart_required_fields
+                .contains("[global].cluster_id (derived)"),
+            "the running mode already reflects"
+        );
+    }
+
+    /// Daemon-wide identity and subsystem owners are created once at startup.
+    /// A reload must retain that runtime identity while preserving the edited
+    /// desired snapshot, including on a repeated identical SIGHUP. The
+    /// runtime-added-neighbor assertion exercises the later consumer that made
+    /// an unpinned ASN/router ID a live split-brain rather than mere metadata.
     #[tokio::test]
     #[expect(
         clippy::too_many_lines,
