@@ -50,7 +50,7 @@ WORKFLOWS = tuple(
 MIN_ROOT_COMMANDS = {
     (WORKFLOWS[0], "core"): Counter(check=6, clippy=3, test=1),
     (WORKFLOWS[0], "bench_smoke"): Counter(test=3),
-    (WORKFLOWS[0], "core_tests"): Counter(doc=2, test=4),
+    (WORKFLOWS[0], "core_tests"): Counter(doc=2, test=3),
     (WORKFLOWS[0], "msrv"): Counter(check=1),
     (WORKFLOWS[1], None): Counter(test=1),
     (WORKFLOWS[2], None): Counter(test=6),
@@ -85,16 +85,17 @@ BENCH_SMOKE_COMMANDS = (
     "cargo test --locked -p rustbgpd-mrt --bench snapshot_allocation -- timing --candidate --smoke",
     "cargo test --locked -p rustbgpd-mrt --features snapshot-allocation-diagnostics --bench snapshot_allocation -- diagnostic --candidate --smoke",
 )
-# Every shard builds the full workspace test set, proves the shard partition
-# against it, and runs its own selectors; doc tests run once.
+# Every shard builds the full workspace test set and runs its own nextest
+# count partition; the steps nextest cannot run (the harness=false allocation
+# binary, doc tests and the wire codec tests) and both rustdoc builds run once.
 CORE_TESTS_COMMANDS = (
-    "cargo test --locked --workspace --no-run --message-format=json-render-diagnostics",
-    'python3 scripts/check_ci_test_shards.py check "$RUNNER_TEMP/workspace-tests.jsonl"',
-    'cargo test --locked --workspace "${selectors[@]}"',
-    'filters=$(python3 scripts/check_ci_test_shards.py libtest-args "$SHARD")',
-    'cargo test --locked --workspace --lib -- "${filters[@]}"',
+    "cargo nextest run --locked --workspace --no-run",
+    "cargo nextest run --locked --workspace --profile ci --partition count:${{ matrix.shard }}/2",
+    "cargo test --locked -p rustbgpd-transport --bin rejected-route-store-allocation",
     "cargo test --locked --workspace --doc",
+    "cargo test --locked -p rustbgpd-wire --features tokio-codec",
     "cargo doc --locked --workspace --lib --bin rustbgpd --bin rbgp --no-deps --document-private-items",
+    "cargo doc --locked -p rustbgpd-wire --lib --no-deps --features tokio-codec",
 )
 SCALE_PROFILE = {
     "inherits": "release",
