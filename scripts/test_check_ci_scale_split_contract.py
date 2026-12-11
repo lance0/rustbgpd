@@ -527,8 +527,9 @@ class ScaleSplitContractTests(unittest.TestCase):
             ),
             (
                 WORKFLOW,
-                "cargo build --locked -p rs-config-render",
-                "true",
+                # The scale_receipts build; the core_tests prebuild extends this prefix.
+                "cargo build --locked -p rs-config-render\n          cargo test --locked --test reloadstall_scenario_emitted_check",
+                "true\n          cargo test --locked --test reloadstall_scenario_emitted_check",
             ),
             (
                 WORKFLOW,
@@ -628,6 +629,13 @@ class ScaleSplitContractTests(unittest.TestCase):
             ("- run: cargo test --locked --workspace --doc", "- run: true"),
             ("cargo nextest run --locked --workspace --no-run", "true"),
             ("cargo nextest run --locked --workspace --no-run", 'cargo nextest run --locked --workspace --no-run\n          cargo nextest run --locked --workspace --no-run'),
+            ("cargo build --locked -p birdwatcher-adapter --bin birdwatcher-adapter", "true"),
+            (
+                "cargo build --locked -p rustbgpctl --bin rbgp\n"
+                "          cargo build --locked -p birdwatcher-adapter --bin birdwatcher-adapter\n"
+                "          cargo build --locked -p rs-config-render --bin rs-config-render",
+                "cargo build --locked -p rustbgpctl -p birdwatcher-adapter -p rs-config-render",
+            ),
             ("--profile ci --partition count:${{ matrix.shard }}/2", "--partition count:${{ matrix.shard }}/2"),
             ("--profile ci --partition count:${{ matrix.shard }}/2", '--profile ci --partition count:1/2'),
             ("cargo test --locked -p rustbgpd-transport --bin rejected-route-store-allocation", "true"),
