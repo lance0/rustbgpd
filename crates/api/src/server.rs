@@ -103,6 +103,15 @@ const FULLY_COMPENSATED_STATUS_PREFIX: &str =
     "runtime effects were fully compensated; retry may repeat transient runtime changes:";
 const RUNTIME_CONFIG_OUTCOME_METADATA: &str = "rustbgpd-runtime-config-outcome";
 
+/// The stable log spelling of a negotiated key-exchange group, from the
+/// crypto provider's group back through the protocol enum's IANA names.
+/// A group outside the implemented set logs `unknown`.
+fn key_exchange_group_name(
+    group: &dyn tokio_rustls::rustls::crypto::SupportedKxGroup,
+) -> &'static str {
+    group.name().as_str().unwrap_or("unknown")
+}
+
 fn log_tls_client_expiry(
     stream: &tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     warning_seconds: u32,
@@ -116,6 +125,12 @@ fn log_tls_client_expiry(
         event = "grpc_tls_client_certificate",
         client = tcp.peer_addr().ok().map(tracing::field::display),
         certificate_not_after_seconds,
+        // Log fields are a compatibility surface: the negotiated group is
+        // recorded as one fixed string (X25519MLKEM768, secp384r1, the
+        // IANA name for any other group), never a Debug form.
+        key_exchange_group = session
+            .negotiated_key_exchange_group()
+            .map(key_exchange_group_name),
         "accepted gRPC mTLS client certificate"
     );
     if certificate_not_after_seconds.is_some_and(|not_after| {
@@ -4182,7 +4197,7 @@ mod tests {
             reason = "One live listener and authenticated connection span the rejection matrix and timeout"
         )]
         async fn live_rejections_are_counted_before_rpc_authorization() {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
             let (ca_cert, issuer) = ca("trusted CA");
             let tls = server_config(&ca_cert, &issuer);
             let valid = leaf(&issuer, ExtendedKeyUsagePurpose::ClientAuth, None);
@@ -4242,18 +4257,18 @@ mod tests {
                     .await
                     .unwrap();
             });
-            // Real TLS 1.2 and 1.3 handshakes, using the production staged server defaults.
-            for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
-                let mut client = connect(addr, client_config(roots.clone(), Some(&valid), version))
-                    .await
-                    .unwrap();
-                assert_eq!(client.get_ref().1.protocol_version(), Some(version.version));
-                let mut byte = [0];
-                tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut byte))
-                    .await
-                    .unwrap()
-                    .unwrap();
-            }
+            // A real TLS 1.3 handshake, using the production staged server defaults.
+            let version = &rustls::version::TLS13;
+            let mut client = connect(addr, client_config(roots.clone(), Some(&valid), version))
+                .await
+                .unwrap();
+            assert_eq!(client.get_ref().1.protocol_version(), Some(version.version));
+            let mut byte = [0];
+            tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut byte))
+                .await
+                .unwrap()
+                .unwrap();
+            drop(client);
             let channel = tonic::transport::Endpoint::from_shared(format!("https://{addr}"))
                 .unwrap()
                 .tls_config(
@@ -4313,6 +4328,23 @@ mod tests {
                 assert_eq!(failure_count(&metrics, reason), 1);
                 assert_eq!(authz_count(&metrics), 1);
             }
+            // A TLS 1.2-only client with a valid certificate is refused during
+            // the handshake and counted, before any RPC authorization.
+            let config = client_config(roots.clone(), Some(&valid), &rustls::version::TLS12);
+            let error = connect(addr, config).await.unwrap_err();
+            assert!(
+                matches!(
+                    error
+                        .get_ref()
+                        .and_then(|error| error.downcast_ref::<rustls::Error>()),
+                    Some(rustls::Error::AlertReceived(
+                        rustls::AlertDescription::ProtocolVersion
+                    ))
+                ),
+                "{error:?}"
+            );
+            assert_eq!(failure_count(&metrics, "tls_error"), 1);
+            assert_eq!(authz_count(&metrics), 1);
             let stalled = TcpStream::connect(addr).await.unwrap();
             tokio::time::timeout(GRPC_TLS_HANDSHAKE_TIMEOUT + Duration::from_secs(2), async {
                 while failure_count(&metrics, "timeout") == 0 {

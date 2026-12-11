@@ -119,7 +119,7 @@ jobs:
           rustup target add aarch64-unknown-linux-gnu
           # libc6-dev-arm64-cross is a Recommends of the cross gcc, so
           # --no-install-recommends drops it — without the aarch64 libc
-          # headers every C dependency (ring, jemalloc) fails at
+          # headers every C dependency (aws-lc-sys, jemalloc) fails at
           # bits/libc-header-start.h. The toolchain is tens of MB from the
           # container's single Debian source, so it gets a longer budget.
           APT_INSTALL_BUDGET_SECONDS=600 .github/scripts/apt-install.sh \

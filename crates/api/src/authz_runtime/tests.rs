@@ -185,7 +185,7 @@ async fn tonic_tls_connect_info_with_client_cert(
     client_cert: Certificate,
     client_key: KeyPair,
 ) -> TlsConnectInfo<TcpConnectInfo> {
-    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (server_cert, server_key) = signed_leaf(
         issuer,
         "localhost",
@@ -236,7 +236,7 @@ async fn rustbgpd_tls_connect_info_with_client_cert(
     client_cert: Certificate,
     client_key: KeyPair,
 ) -> TlsConnectInfo<RustbgpdTcpConnectInfo> {
-    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (server_cert, server_key) = signed_leaf(
         issuer,
         "localhost",
