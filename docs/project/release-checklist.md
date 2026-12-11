@@ -1107,7 +1107,11 @@ temporary local registry, so FSM and RPKI can resolve the new wire version
 without uploading it. A version that is already on crates.io produces only a
 warning in a dry run. Actual publication still follows wire, then FSM and RPKI;
 an individual dependent-only package or dry-run needs the new wire version in
-the registry. Run these checks from the final committed source.
+the registry. For the first 3 days after the wire publish, prefix each
+individual FSM or RPKI `cargo publish` command, dry run included, with
+`CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow`; otherwise the publish-age
+window in `.cargo/config.toml` refuses the new wire version.
+Run these checks from the final committed source.
 
 ### rustbgpd-wire crate release
 
