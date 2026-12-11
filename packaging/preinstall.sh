@@ -1,6 +1,7 @@
 #!/bin/sh
 # Create the rustbgpd service user before payload extraction so the
-# packaged file ownership (root:rustbgpd on /etc/rustbgpd) resolves.
+# packaged file ownership (rustbgpd:rustbgpd on /etc/rustbgpd and
+# root:rustbgpd on /etc/rustbgpd/config.toml) resolves.
 set -e
 
 getent group rustbgpd >/dev/null 2>&1 || groupadd --system rustbgpd

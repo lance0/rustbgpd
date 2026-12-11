@@ -57,7 +57,13 @@ SYSTEMD_DIRECTIVES = {
     ("Service", "TimeoutStopSec"): "32min",
 }
 TEMPLATE_DIRECTIVES = {
-    ("Service", "ExecStart"): "/usr/local/bin/rustbgpd /var/lib/rustbgpd/%i/activation/current/config.toml",
+    ("Service", "ExecStart"): (
+        "/usr/local/bin/rustbgpd --runtime-state-dir /var/lib/rustbgpd/%i "
+        "/var/lib/rustbgpd/%i/activation/current/config.toml"
+    ),
+    ("Service", "ExecStopPost"): (
+        "-/usr/local/bin/rustbgpd --release-core-isolation --runtime-state-dir /var/lib/rustbgpd/%i"
+    ),
     ("Service", "StateDirectory"): "rustbgpd/%i rustbgpd/%i/activation",
     ("Service", "StateDirectoryMode"): "0700",
     ("Service", "RuntimeDirectory"): "rustbgpd/%i",
@@ -276,14 +282,15 @@ def check_systemd_core_isolation(
     errors: list[str], text: str, *, packaged: bool = False
 ) -> None:
     """ADR-0140: the shipped unit passes one runtime-state directory to the
-    daemon and to the stop-hook release helper."""
+    daemon and to the `-`-prefixed stop-hook release helper so a helper failure
+    is recorded without restarting a cleanly stopped daemon."""
     binary = "/usr/bin/rustbgpd" if packaged else "/usr/local/bin/rustbgpd"
     expected = {
         ("Service", "ExecStart"): (
             f"{binary} --runtime-state-dir /var/lib/rustbgpd /etc/rustbgpd/config.toml"
         ),
         ("Service", "ExecStopPost"): (
-            f"{binary} --release-core-isolation --runtime-state-dir /var/lib/rustbgpd"
+            f"-{binary} --release-core-isolation --runtime-state-dir /var/lib/rustbgpd"
         ),
     }
     assignments = systemd_assignments(text)
@@ -318,13 +325,19 @@ def check_systemd_template(
     errors: list[str], text: str, *, packaged: bool = False
 ) -> None:
     assignments = systemd_assignments(text)
-    expected_directives = TEMPLATE_DIRECTIVES | {
-        ("Service", "ExecStart"): (
-            "/usr/bin/rustbgpd /var/lib/rustbgpd/%i/activation/current/config.toml"
-            if packaged
-            else TEMPLATE_DIRECTIVES[("Service", "ExecStart")]
-        )
-    }
+    expected_directives = TEMPLATE_DIRECTIVES | (
+        {
+            ("Service", "ExecStart"): (
+                "/usr/bin/rustbgpd --runtime-state-dir /var/lib/rustbgpd/%i "
+                "/var/lib/rustbgpd/%i/activation/current/config.toml"
+            ),
+            ("Service", "ExecStopPost"): (
+                "-/usr/bin/rustbgpd --release-core-isolation --runtime-state-dir /var/lib/rustbgpd/%i"
+            ),
+        }
+        if packaged
+        else {}
+    )
     for (section, key), expected in expected_directives.items():
         actual = [
             value
@@ -562,9 +575,11 @@ def check(root: Path) -> list[str]:
             build_packages,
             (
                 exact("for unit in rustbgpd.service 'rustbgpd@.service'; do"),
+                r"^\s+grep -q '\^ExecStopPost=-/usr/local/bin/rustbgpd ' \"\$source\" \|\| \{$",
                 r"^\s+sed -e 's\|\^ExecStart=/usr/local/bin/rustbgpd \|ExecStart=/usr/bin/rustbgpd \|' \\$",
-                r"^\s+-e 's\|\^ExecStopPost=/usr/local/bin/rustbgpd \|ExecStopPost=/usr/bin/rustbgpd \|' \\$",
-                r"^grep -qxF 'ExecStart=/usr/bin/rustbgpd /var/lib/rustbgpd/%i/activation/current/config\.toml' \\$",
+                r"^\s+-e 's\|\^ExecStopPost=-/usr/local/bin/rustbgpd \|ExecStopPost=-/usr/bin/rustbgpd \|' \\$",
+                r"^grep -qxF 'ExecStart=/usr/bin/rustbgpd --runtime-state-dir /var/lib/rustbgpd/%i /var/lib/rustbgpd/%i/activation/current/config\.toml' \\$",
+                r"^grep -qxF 'ExecStopPost=-/usr/bin/rustbgpd --release-core-isolation --runtime-state-dir /var/lib/rustbgpd/%i' \\$",
             ),
         )
         package_tar = (
@@ -650,6 +665,18 @@ def check(root: Path) -> list[str]:
         )
         if template_mapping not in mappings:
             errors.append(f"native systemd template mapping missing {template_mapping!r}")
+        if not re.search(
+            r"(?m)^  - dst: /etc/rustbgpd\n"
+            r"    type: dir\n"
+            r"    file_info:\n"
+            r"      mode: 0750\n"
+            r"      owner: rustbgpd\n"
+            r"      group: rustbgpd$",
+            nfpm,
+        ):
+            errors.append(
+                "native config directory: /etc/rustbgpd must be packaged as type dir 0750 rustbgpd:rustbgpd"
+            )
 
         select_script(
             workflow,
@@ -681,13 +708,18 @@ def check(root: Path) -> list[str]:
                 r"^for directive in Type=notify NotifyAccess=main WatchdogSec=5min TimeoutAbortSec=2min TimeoutStartSec=10min StartLimitIntervalSec=10min StartLimitBurst=5 Restart=on-failure RestartSec=5 TimeoutStopSec=32min; do$",
                 r'^grep -qxF "\$directive" "\$unit"$',
                 r'^template="\$tree/lib/systemd/system/rustbgpd@\.service"$',
-                exact("grep -qxF 'ExecStart=/usr/bin/rustbgpd /var/lib/rustbgpd/%i/activation/current/config.toml' \"$template\""),
+                exact("grep -qxF 'ExecStart=/usr/bin/rustbgpd --runtime-state-dir /var/lib/rustbgpd/%i /var/lib/rustbgpd/%i/activation/current/config.toml' \"$template\""),
+                exact("grep -qxF 'ExecStopPost=-/usr/bin/rustbgpd --release-core-isolation --runtime-state-dir /var/lib/rustbgpd/%i' \"$template\""),
                 exact("grep -qxF 'StateDirectory=rustbgpd/%i rustbgpd/%i/activation' \"$template\""),
                 exact("grep -qxF 'ReadWritePaths=/var/lib/rustbgpd/%i' \"$template\""),
-                r"^from scripts\.check_release_install_contract import check_systemd_template, systemd_assignments, systemd_status_is_70$",
-                r"^for _, key, value in systemd_assignments\(Path\(sys\.argv\[1\]\)\.read_text\(\)\):$",
+                r"^from scripts\.check_release_install_contract import check_systemd_core_isolation, check_systemd_template, systemd_assignments, systemd_status_is_70$",
+                r"^unit_text = Path\(sys\.argv\[1\]\)\.read_text\(\)$",
+                r"^for _, key, value in systemd_assignments\(unit_text\):$",
                 r'^if key in \{"SuccessExitStatus", "RestartPreventExitStatus"\} and any\($',
                 r"^systemd_status_is_70\(token\) for token in value\.split\(\)$",
+                r'^unit_errors = \[\]$',
+                r'^check_systemd_core_isolation\(unit_errors, unit_text, packaged=True\)$',
+                r'^if unit_errors: raise SystemExit\("; "\.join\(unit_errors\)\)$',
                 r'^template_errors = \[\]$',
                 r'^check_systemd_template\(template_errors, Path\(sys\.argv\[2\]\)\.read_text\(\), packaged=True\)$',
                 r'^if template_errors: raise SystemExit\("; "\.join\(template_errors\)\)$',
