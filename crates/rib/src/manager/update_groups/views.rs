@@ -43,7 +43,7 @@ impl GroupRibOut {
             ExactExportKey::Vpn(key) => self
                 .table
                 .get_vpn(key)
-                .filter(|route| route.peer != peer && rt_passes(filter, route))
+                .filter(|route| route.peer != peer && rt_passes(filter, self.vpn_rt_ecs(route)))
                 .map(|_| Self::vpn_count_slot(&key.nlri_key)),
             _ => None,
         }
@@ -383,7 +383,7 @@ impl RibManager {
         }
         for route in group.table.iter_vpn() {
             checkpoint(false);
-            if route.peer == member || !rt_passes(filter, route) {
+            if route.peer == member || !rt_passes(filter, group.vpn_rt_ecs(route)) {
                 continue;
             }
             if !is_force
@@ -403,7 +403,9 @@ impl RibManager {
                     nlri_key: *key,
                     path_id: 0,
                 })
-                .is_some_and(|route| route.peer != member && rt_passes(filter, route))
+                .is_some_and(|route| {
+                    route.peer != member && rt_passes(filter, group.vpn_rt_ecs(route))
+                })
         };
         let mut keys: FastSet<VpnRouteKey> = FastSet::default();
         if let Some(base) = baseline {
@@ -734,7 +736,7 @@ impl RibManager {
                 self.replacement_checkpoint(false);
                 if route.peer == peer
                     || !in_vpn_family(&route.nlri.key())
-                    || !rt_passes(vpn_filter.as_ref(), route)
+                    || !rt_passes(vpn_filter.as_ref(), group.vpn_rt_ecs(route))
                 {
                     continue;
                 }
@@ -831,7 +833,10 @@ impl RibManager {
             route.peer != peer
                 && initial
                     .is_none_or(|admitted| admitted.contains(&ExactExportKey::Vpn(route.key())))
-                && (!rtc || filter.is_some_and(|filter| super::rt_passes(Some(filter), route)))
+                && (!rtc
+                    || filter.is_some_and(|filter| {
+                        super::rt_passes(Some(filter), group.vpn_rt_ecs(route))
+                    }))
                 && !rejected.is_some_and(|keys| keys.contains(&ExactExportKey::Vpn(route.key())))
         }))
     }

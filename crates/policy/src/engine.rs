@@ -1987,6 +1987,37 @@ impl PolicyChain {
             .any(|term| term.any_term(&modifies))
     }
 
+    /// Whether this chain can change extended communities (including Route
+    /// Targets consumed by RFC 4684 RT-Constrain).
+    ///
+    /// The classification walks compiled IR so TOML and `.rpol` chains share
+    /// one conservative answer, including actions nested in bounded loops.
+    #[must_use]
+    pub fn modifies_extended_communities(&self) -> bool {
+        let modifies = |term: &crate::ir::Term| match &term.action {
+            TermAction::Permit(mods) | TermAction::Continue(mods) => {
+                !mods.extended_communities_add.is_empty()
+                    || !mods.extended_communities_remove.is_empty()
+            }
+            TermAction::RemoveAllCommunities { attributes } => attributes.extended,
+            TermAction::RemoveCommunitiesInSet { attribute, .. } => {
+                *attribute == crate::ir::CommunityAttribute::Extended
+            }
+            TermAction::Deny
+            | TermAction::Bind { .. }
+            | TermAction::ForEach(_)
+            | TermAction::Break
+            | TermAction::ContinueLoop
+            | TermAction::CommunityVar { .. }
+            | TermAction::RemoveLargeCommunityAdmin { .. } => false,
+        };
+        self.compiled()
+            .policies
+            .iter()
+            .flat_map(|policy| &policy.terms)
+            .any(|term| term.any_term(&modifies))
+    }
+
     /// Evaluate a route against this chain of policies. Hit counters
     /// still bump; unlike
     /// [`evaluate_with_attribution`](Self::evaluate_with_attribution)

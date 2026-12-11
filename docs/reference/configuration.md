@@ -2082,6 +2082,8 @@ the peer via MP-BGP capabilities. Supported values:
 - `"rtc"` — Route Target Constrain (AFI 1, SAFI 132, RFC 4684). Strict
   per-peer VPN and EVPN reflection filtering: a negotiated peer with empty
   RTC interest receives nothing, with RFC-faithful 96-bit prefix matching.
+  The gate reads each route's received Route Targets before export policy
+  for grouped and private peers alike.
   EVPN routes are filtered by their Route Targets (RFC 7432 §7.10), and
   Type 4 Ethernet Segment routes by their ES-Import RT (§7.6).
 - `"l3vpn_ipv4_flowspec"` — IPv4 VPN FlowSpec (AFI 1, SAFI 134, RFC 8955 §8)

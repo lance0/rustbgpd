@@ -3021,3 +3021,583 @@ async fn rtc_eor_hold_later_cap_waits_for_its_own_turn() {
         "its RT-Constrain End-of-RIB releases it"
     );
 }
+
+fn vpn_rt_edit_policy(
+    add: Vec<rustbgpd_wire::ExtendedCommunity>,
+    remove: Vec<rustbgpd_wire::ExtendedCommunity>,
+) -> rustbgpd_policy::PolicyChain {
+    rustbgpd_policy::PolicyChain::new(vec![rustbgpd_policy::Policy {
+        entries: vec![rustbgpd_policy::PolicyStatement {
+            prefix: None,
+            ge: None,
+            le: None,
+            action: rustbgpd_policy::PolicyAction::Permit,
+            match_community: vec![],
+            match_as_path: None,
+            match_neighbor_set: None,
+            match_route_type: None,
+            match_evpn_route_type: None,
+            match_rpki_validation: None,
+            match_aspa_validation: None,
+            match_as_path_length_ge: None,
+            match_as_path_length_le: None,
+            match_local_pref_ge: None,
+            match_local_pref_le: None,
+            match_med_ge: None,
+            match_med_le: None,
+            match_next_hop: None,
+            modifications: rustbgpd_policy::RouteModifications {
+                extended_communities_add: add,
+                extended_communities_remove: remove,
+                ..rustbgpd_policy::RouteModifications::default()
+            },
+        }],
+        default_action: rustbgpd_policy::PolicyAction::Permit,
+    }])
+}
+
+async fn vpn_rr_client_up(
+    tx: &mpsc::Sender<RibUpdate>,
+    peer: PeerId,
+    export_policy: rustbgpd_policy::PolicyChain,
+    rtc: bool,
+    add_path_send: bool,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
+    let (out_tx, out_rx) = mpsc::channel(64);
+    let mut up = super::lifecycle::test_peer_up(peer, 0, out_tx);
+    if let RibUpdate::PeerUp {
+        route_reflector_client,
+        sendable_families,
+        add_path_send_max,
+        add_path_send_families,
+        export_policy: peer_export,
+        ..
+    } = &mut up
+    {
+        *route_reflector_client = true;
+        *sendable_families = if rtc {
+            vpn_rtc_sendable()
+        } else {
+            VPN_FAMILIES.to_vec()
+        };
+        if add_path_send {
+            // Negotiating Add-Path send on IPv4 unicast disqualifies the peer
+            // from update-group membership while keeping VPNv4 on the private
+            // single-best export and explain ladder.
+            *add_path_send_max = 4;
+            *add_path_send_families = vec![((Afi::Ipv4, Safi::Unicast), 4)];
+        }
+        *peer_export = Some(export_policy);
+    }
+    tx.send(up).await.unwrap();
+    out_rx
+}
+
+async fn vpn_rtc_rr_client_up(
+    tx: &mpsc::Sender<RibUpdate>,
+    peer: PeerId,
+    export_policy: rustbgpd_policy::PolicyChain,
+    add_path_send: bool,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
+    vpn_rr_client_up(tx, peer, export_policy, true, add_path_send).await
+}
+
+async fn send_rtc_interest_and_eor(
+    tx: &mpsc::Sender<RibUpdate>,
+    peer_ip: Ipv4Addr,
+    local_admins: &[u16],
+) {
+    send_rtc_interest(tx, peer_ip, local_admins).await;
+    tx.send(RibUpdate::EndOfRib {
+        session_id: 0,
+        peer: peer_v4(peer_ip),
+        afi: Afi::Ipv4,
+        safi: Safi::RtConstrain,
+    })
+    .await
+    .unwrap();
+}
+
+async fn request_vpnv4_route_refresh(
+    tx: &mpsc::Sender<RibUpdate>,
+    peer: PeerId,
+    rx: &mut mpsc::Receiver<OutboundRouteUpdate>,
+) -> Vec<VpnRibRoute> {
+    tx.send(RibUpdate::RouteRefreshRequest {
+        queued: Arc::default(),
+        peer,
+        session_id: 0,
+        afi: Afi::Ipv4,
+        safi: Safi::MplsVpn,
+    })
+    .await
+    .unwrap();
+    let mut replayed = Vec::new();
+    loop {
+        let update = fixture_update(rx.recv()).await;
+        replayed.extend(update.vpn_announce.iter().cloned());
+        if update.end_of_rib.contains(&(Afi::Ipv4, Safi::MplsVpn)) {
+            return replayed;
+        }
+    }
+}
+
+async fn query_peer_group_label(tx: &mpsc::Sender<RibUpdate>, peer: PeerId) -> String {
+    let (reply, rx) = oneshot::channel();
+    tx.send(RibUpdate::QueryPeerUpdateGroup { peer, reply })
+        .await
+        .unwrap();
+    rx.await.unwrap()
+}
+
+async fn query_vpn_advertised_for(
+    tx: &mpsc::Sender<RibUpdate>,
+    peer: PeerId,
+) -> Vec<(String, PeerId)> {
+    let (reply, rx) = oneshot::channel();
+    tx.send(RibUpdate::TestQueryVpnAdvertised { peer, reply })
+        .await
+        .unwrap();
+    rx.await.unwrap()
+}
+
+/// Parity test: an export policy that adds RT200 to a route received with only
+/// RT100 must NOT cause a grouped RTC peer (membership RT200) to receive the
+/// route; both grouped and private (Add-Path send) peers withhold it and
+/// explain reports `rt_membership_miss` for both.
+#[tokio::test]
+async fn rtc_grouped_and_private_parity_when_export_policy_adds_rt() {
+    let (tx, rx) = mpsc::channel(64);
+    let cluster_id = Some(Ipv4Addr::new(10, 0, 0, 100));
+    let manager = RibManager::new(rx, dummy_query_rx(), None, cluster_id, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+
+    let src_ip = Ipv4Addr::new(10, 0, 0, 1);
+    let grouped_ip = Ipv4Addr::new(10, 0, 0, 2);
+    let private_ip = Ipv4Addr::new(10, 0, 0, 3);
+    let src = peer_v4(src_ip);
+    let grouped = peer_v4(grouped_ip);
+    let private = peer_v4(private_ip);
+
+    // Source RR client.
+    let _src_rx = vpn_rtc_rr_client_up(&tx, src, vpn_rt_edit_policy(vec![], vec![]), false).await;
+    let add_rt200 = vpn_rt_edit_policy(vec![rt(200)], vec![]);
+    let mut grouped_rx = vpn_rtc_rr_client_up(&tx, grouped, add_rt200.clone(), false).await;
+    let mut private_rx = vpn_rtc_rr_client_up(&tx, private, add_rt200, true).await;
+    drain_strict_vpn_rtc_initial_dump(&mut grouped_rx).await;
+    drain_strict_vpn_rtc_initial_dump(&mut private_rx).await;
+
+    assert!(
+        query_peer_group_label(&tx, grouped)
+            .await
+            .starts_with("group:"),
+        "peer A must be grouped"
+    );
+    assert!(
+        !query_peer_group_label(&tx, private)
+            .await
+            .starts_with("group:"),
+        "peer B (Add-Path send) must be private"
+    );
+
+    send_rtc_interest_and_eor(&tx, grouped_ip, &[200]).await;
+    send_rtc_interest_and_eor(&tx, private_ip, &[200]).await;
+    drain_outbound(&tx, &mut grouped_rx).await;
+    drain_outbound(&tx, &mut private_rx).await;
+
+    let route = make_vpn_rib_route_with_rts(src_ip, 10, vec![rt(100)]);
+    let rd = route.nlri.route_distinguisher;
+    let inner = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 10, 0), 24));
+    let route_key = route.key();
+    tx.send(RibUpdate::VpnRoutesReceived {
+        session_id: 0,
+        peer: src,
+        announced: vec![route],
+        withdrawn: vec![],
+    })
+    .await
+    .unwrap();
+
+    // Sync via explain queries: both peers must withhold and report rt_membership_miss.
+    for (label, peer) in [("grouped", grouped), ("private", private)] {
+        let exp = query_explain_advertised_vpn_route(&tx, peer, inner, rd).await;
+        assert_eq!(
+            exp.decision,
+            crate::update::ExplainDecision::Deny,
+            "{label}"
+        );
+        assert_eq!(
+            exp.reasons.first().map(|r| r.code),
+            Some("rt_membership_miss"),
+            "{label}"
+        );
+        assert!(
+            query_vpn_advertised_for(&tx, peer).await.is_empty(),
+            "{label}"
+        );
+    }
+    assert!(grouped_rx.try_recv().is_err(), "grouped: no wire announce");
+    assert!(private_rx.try_recv().is_err(), "private: no wire announce");
+
+    // ROUTE-REFRESH must also respect pre-policy RTs and withhold the route
+    // for both grouped and private peers.
+    assert!(
+        request_vpnv4_route_refresh(&tx, grouped, &mut grouped_rx)
+            .await
+            .is_empty(),
+        "grouped ROUTE-REFRESH must withhold route"
+    );
+    assert!(
+        request_vpnv4_route_refresh(&tx, private, &mut private_rx)
+            .await
+            .is_empty(),
+        "private ROUTE-REFRESH must withhold route"
+    );
+
+    // Adding RT100 interest admits the route for both peers, carrying the
+    // policy-added RT200 on the wire.
+    send_rtc_interest(&tx, grouped_ip, &[100]).await;
+    let g_up = fixture_update(grouped_rx.recv()).await;
+    assert_eq!(g_up.vpn_announce.len(), 1);
+    assert_eq!(g_up.vpn_announce[0].nlri.key(), route_key.nlri_key);
+    assert!(
+        g_up.vpn_announce[0]
+            .extended_communities()
+            .contains(&rt(200))
+    );
+    // Drain the RR-reflected RTC route from `grouped` on `private_rx` first.
+    let reflected_rtc = fixture_update(private_rx.recv()).await;
+    assert_eq!(reflected_rtc.rtc_announce.len(), 1);
+    assert!(reflected_rtc.vpn_announce.is_empty());
+
+    send_rtc_interest(&tx, private_ip, &[100]).await;
+    let p_up = fixture_update(private_rx.recv()).await;
+    assert_eq!(p_up.vpn_announce.len(), 1);
+    assert_eq!(p_up.vpn_announce[0].nlri.key(), route_key.nlri_key);
+    assert!(
+        p_up.vpn_announce[0]
+            .extended_communities()
+            .contains(&rt(200))
+    );
+
+    drop(tx);
+    handle.await.unwrap();
+}
+
+/// Mirror test: an export policy that strips RT200 from a route received with
+/// RT200 must still deliver the route to both grouped and private RTC peers
+/// whose membership covers RT200.
+#[tokio::test]
+async fn rtc_grouped_and_private_parity_when_export_policy_strips_rt() {
+    let (tx, rx) = mpsc::channel(64);
+    let cluster_id = Some(Ipv4Addr::new(10, 0, 0, 100));
+    let manager = RibManager::new(rx, dummy_query_rx(), None, cluster_id, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+
+    let src_ip = Ipv4Addr::new(10, 0, 0, 1);
+    let grouped_ip = Ipv4Addr::new(10, 0, 0, 2);
+    let private_ip = Ipv4Addr::new(10, 0, 0, 3);
+    let src = peer_v4(src_ip);
+    let grouped = peer_v4(grouped_ip);
+    let private = peer_v4(private_ip);
+
+    let _src_rx = vpn_rtc_rr_client_up(&tx, src, vpn_rt_edit_policy(vec![], vec![]), false).await;
+    let strip_rt200 = vpn_rt_edit_policy(vec![], vec![rt(200)]);
+    let mut grouped_rx = vpn_rtc_rr_client_up(&tx, grouped, strip_rt200.clone(), false).await;
+    let mut private_rx = vpn_rtc_rr_client_up(&tx, private, strip_rt200, true).await;
+    drain_strict_vpn_rtc_initial_dump(&mut grouped_rx).await;
+    drain_strict_vpn_rtc_initial_dump(&mut private_rx).await;
+
+    assert!(
+        query_peer_group_label(&tx, grouped)
+            .await
+            .starts_with("group:")
+    );
+    assert!(
+        !query_peer_group_label(&tx, private)
+            .await
+            .starts_with("group:")
+    );
+
+    send_rtc_interest_and_eor(&tx, grouped_ip, &[200]).await;
+    send_rtc_interest_and_eor(&tx, private_ip, &[200]).await;
+    drain_outbound(&tx, &mut grouped_rx).await;
+    drain_outbound(&tx, &mut private_rx).await;
+
+    let route = make_vpn_rib_route_with_rts(src_ip, 11, vec![rt(200)]);
+    let rd = route.nlri.route_distinguisher;
+    let inner = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 11, 0), 24));
+    let route_key = route.key();
+    tx.send(RibUpdate::VpnRoutesReceived {
+        session_id: 0,
+        peer: src,
+        announced: vec![route],
+        withdrawn: vec![],
+    })
+    .await
+    .unwrap();
+
+    let g_up = fixture_update(grouped_rx.recv()).await;
+    let p_up = fixture_update(private_rx.recv()).await;
+    assert_eq!(g_up.vpn_announce.len(), 1);
+    assert_eq!(g_up.vpn_announce[0].nlri.key(), route_key.nlri_key);
+    assert_eq!(g_up.vpn_announce[0].extended_communities(), []);
+    assert_eq!(p_up.vpn_announce.len(), 1);
+    assert_eq!(p_up.vpn_announce[0].nlri.key(), route_key.nlri_key);
+    assert_eq!(p_up.vpn_announce[0].extended_communities(), []);
+
+    assert_eq!(query_vpn_advertised_for(&tx, grouped).await.len(), 1);
+    assert_eq!(query_vpn_advertised_for(&tx, private).await.len(), 1);
+    let exp_grouped = query_explain_advertised_vpn_route(&tx, grouped, inner, rd).await;
+    let exp_private = query_explain_advertised_vpn_route(&tx, private, inner, rd).await;
+    for (label, exp) in [("grouped", &exp_grouped), ("private", &exp_private)] {
+        assert_eq!(
+            exp.decision,
+            crate::update::ExplainDecision::Advertise,
+            "{label}: explain must report Advertise"
+        );
+        assert!(
+            exp.gates
+                .iter()
+                .any(|step| step.gate == "adj_rib_out" && step.code == "already_advertised"),
+            "{label}: explain advertised view must see the stripped-RT route as already_advertised: {:?}",
+            exp.gates
+        );
+    }
+
+    // ROUTE-REFRESH must replay the stripped-RT route for both grouped and private peers.
+    for (label, peer, peer_rx) in [
+        ("grouped", grouped, &mut grouped_rx),
+        ("private", private, &mut private_rx),
+    ] {
+        let replayed = request_vpnv4_route_refresh(&tx, peer, peer_rx).await;
+        assert_eq!(replayed.len(), 1, "{label}: refresh must replay route");
+        assert_eq!(replayed[0].nlri.key(), route_key.nlri_key);
+        assert_eq!(replayed[0].extended_communities(), []);
+    }
+
+    drop(tx);
+    handle.await.unwrap();
+}
+
+/// Regroup invariance: moving an RTC peer between grouped and private via
+/// slow-peer isolation (under both RT-adding and RT-stripping policies) must
+/// not change its advertised set or produce spurious wire churn.
+#[tokio::test]
+async fn rtc_regroup_slow_peer_isolation_keeps_advertised_set_invariant() {
+    for (case, policy, route_rt, expect_advertised) in [
+        (
+            "add_rt200",
+            vpn_rt_edit_policy(vec![rt(200)], vec![]),
+            rt(100),
+            false,
+        ),
+        (
+            "strip_rt200",
+            vpn_rt_edit_policy(vec![], vec![rt(200)]),
+            rt(200),
+            true,
+        ),
+    ] {
+        let (tx, rx) = mpsc::channel(64);
+        let cluster_id = Some(Ipv4Addr::new(10, 0, 0, 100));
+        let manager = RibManager::new(rx, dummy_query_rx(), None, cluster_id, BgpMetrics::new());
+        let handle = tokio::spawn(manager.run());
+
+        let src_ip = Ipv4Addr::new(10, 0, 0, 1);
+        let peer_ip = Ipv4Addr::new(10, 0, 0, 2);
+        let src = peer_v4(src_ip);
+        let peer = peer_v4(peer_ip);
+
+        let _src_rx =
+            vpn_rtc_rr_client_up(&tx, src, vpn_rt_edit_policy(vec![], vec![]), false).await;
+        let mut peer_rx = vpn_rtc_rr_client_up(&tx, peer, policy, false).await;
+        drain_strict_vpn_rtc_initial_dump(&mut peer_rx).await;
+        assert!(
+            query_peer_group_label(&tx, peer)
+                .await
+                .starts_with("group:")
+        );
+
+        send_rtc_interest(&tx, peer_ip, &[200]).await;
+        drain_outbound(&tx, &mut peer_rx).await;
+
+        let route = make_vpn_rib_route_with_rts(src_ip, 12, vec![route_rt]);
+        tx.send(RibUpdate::VpnRoutesReceived {
+            session_id: 0,
+            peer: src,
+            announced: vec![route],
+            withdrawn: vec![],
+        })
+        .await
+        .unwrap();
+        let before = query_vpn_advertised_for(&tx, peer).await;
+        assert_eq!(
+            before.len(),
+            usize::from(expect_advertised),
+            "{case}: initial"
+        );
+        drain_outbound(&tx, &mut peer_rx).await;
+
+        // Isolate as slow peer (grouped -> private).
+        tx.send(RibUpdate::PeerSlowState {
+            peer,
+            session_id: 0,
+            slow: true,
+        })
+        .await
+        .unwrap();
+        assert_eq!(query_peer_group_label(&tx, peer).await, "slow_peer");
+        let isolated = query_vpn_advertised_for(&tx, peer).await;
+        assert_eq!(
+            isolated, before,
+            "{case}: slow-peer isolation must preserve advertised set"
+        );
+        assert!(
+            peer_rx.try_recv().is_err(),
+            "{case}: slow-peer isolation must emit no spurious VPN churn"
+        );
+
+        // Regroup back (private -> grouped).
+        tx.send(RibUpdate::PeerSlowState {
+            peer,
+            session_id: 0,
+            slow: false,
+        })
+        .await
+        .unwrap();
+        assert!(
+            query_peer_group_label(&tx, peer)
+                .await
+                .starts_with("group:")
+        );
+        let regrouped = query_vpn_advertised_for(&tx, peer).await;
+        assert_eq!(
+            regrouped, before,
+            "{case}: regrouping must preserve advertised set"
+        );
+        assert!(
+            peer_rx.try_recv().is_err(),
+            "{case}: regrouping must emit no spurious VPN churn"
+        );
+
+        drop(tx);
+        handle.await.unwrap();
+    }
+}
+
+/// Live pre-policy RT change under a stripping policy (equality-skip edge
+/// case): export policy strips both RT100 and RT200 so the post-policy route is
+/// identical before and after the received RT changes. Grouped RTC members
+/// whose interest flips must still receive the announce and withdrawal, while
+/// members whose visibility did not change receive no duplicate wire update.
+#[tokio::test]
+async fn rtc_prepolicy_rt_change_under_stripping_policy_reaches_grouped_members() {
+    let (tx, rx) = mpsc::channel(64);
+    let cluster_id = Some(Ipv4Addr::new(10, 0, 0, 100));
+    let manager = RibManager::new(rx, dummy_query_rx(), None, cluster_id, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+
+    let (src_ip, g200_ip, gboth_ip, p200_ip, non_rtc_ip) = (
+        Ipv4Addr::new(10, 0, 0, 1),
+        Ipv4Addr::new(10, 0, 0, 2),
+        Ipv4Addr::new(10, 0, 0, 3),
+        Ipv4Addr::new(10, 0, 0, 4),
+        Ipv4Addr::new(10, 0, 0, 5),
+    );
+    let (src, g200, gboth, p200, non_rtc) = (
+        peer_v4(src_ip),
+        peer_v4(g200_ip),
+        peer_v4(gboth_ip),
+        peer_v4(p200_ip),
+        peer_v4(non_rtc_ip),
+    );
+    let _src_rx = vpn_rtc_rr_client_up(&tx, src, vpn_rt_edit_policy(vec![], vec![]), false).await;
+    let strip_both = vpn_rt_edit_policy(vec![], vec![rt(100), rt(200)]);
+    let mut g200_rx = vpn_rtc_rr_client_up(&tx, g200, strip_both.clone(), false).await;
+    let mut gboth_rx = vpn_rtc_rr_client_up(&tx, gboth, strip_both.clone(), false).await;
+    let mut p200_rx = vpn_rtc_rr_client_up(&tx, p200, strip_both.clone(), true).await;
+    let mut non_rtc_rx = vpn_rr_client_up(&tx, non_rtc, strip_both, false, false).await;
+    drain_strict_vpn_rtc_initial_dump(&mut g200_rx).await;
+    drain_strict_vpn_rtc_initial_dump(&mut gboth_rx).await;
+    drain_strict_vpn_rtc_initial_dump(&mut p200_rx).await;
+    drain_outbound(&tx, &mut non_rtc_rx).await;
+
+    let gid = query_peer_group_label(&tx, g200).await;
+    assert!(gid.starts_with("group:"));
+    assert_eq!(query_peer_group_label(&tx, gboth).await, gid);
+    assert!(
+        !query_peer_group_label(&tx, p200)
+            .await
+            .starts_with("group:")
+    );
+    assert!(
+        query_peer_group_label(&tx, non_rtc)
+            .await
+            .starts_with("group:")
+    );
+
+    send_rtc_interest(&tx, g200_ip, &[200]).await;
+    send_rtc_interest(&tx, gboth_ip, &[100, 200]).await;
+    send_rtc_interest(&tx, p200_ip, &[200]).await;
+    drain_outbound(&tx, &mut g200_rx).await;
+    drain_outbound(&tx, &mut gboth_rx).await;
+    drain_outbound(&tx, &mut p200_rx).await;
+
+    let inject = |route: VpnRibRoute| {
+        let tx = tx.clone();
+        async move {
+            tx.send(RibUpdate::VpnRoutesReceived {
+                session_id: 0,
+                peer: src,
+                announced: vec![route],
+                withdrawn: vec![],
+            })
+            .await
+            .unwrap();
+        }
+    };
+
+    // 1. Inject with RT100: gboth and non_rtc receive it; g200/p200 withhold.
+    let route_100 = make_vpn_rib_route_with_rts(src_ip, 13, vec![rt(100)]);
+    let key = route_100.key();
+    inject(route_100.clone()).await;
+    for rx in [&mut gboth_rx, &mut non_rtc_rx] {
+        let init = fixture_update(rx.recv()).await;
+        assert_eq!(init.vpn_announce.len(), 1);
+        assert_eq!(init.vpn_announce[0].extended_communities(), []);
+    }
+    assert_eq!(query_vpn_advertised_for(&tx, g200).await.len(), 0);
+    assert_eq!(query_vpn_advertised_for(&tx, p200).await.len(), 0);
+    assert!(g200_rx.try_recv().is_err() && p200_rx.try_recv().is_err());
+
+    // 2. Replace with RT200 (post-policy route is identical: empty ECs).
+    inject(make_vpn_rib_route_with_rts(src_ip, 13, vec![rt(200)])).await;
+    for rx in [&mut g200_rx, &mut p200_rx] {
+        let ann = fixture_update(rx.recv()).await;
+        assert_eq!(ann.vpn_announce.len(), 1);
+        assert_eq!(ann.vpn_announce[0].nlri.key(), key.nlri_key);
+    }
+    assert_eq!(query_vpn_advertised_for(&tx, g200).await.len(), 1);
+    assert_eq!(query_vpn_advertised_for(&tx, gboth).await.len(), 1);
+    assert_eq!(query_vpn_advertised_for(&tx, non_rtc).await.len(), 1);
+    assert!(gboth_rx.try_recv().is_err() && non_rtc_rx.try_recv().is_err());
+
+    // 3. Replace back with RT100 (post-policy still identical: empty ECs).
+    inject(route_100).await;
+    let (g_wd, p_wd) = (
+        fixture_update(g200_rx.recv()).await,
+        fixture_update(p200_rx.recv()).await,
+    );
+    assert!(g_wd.vpn_announce.is_empty() && p_wd.vpn_announce.is_empty());
+    assert_eq!(g_wd.vpn_withdraw, vec![key.clone()]);
+    assert_eq!(p_wd.vpn_withdraw.len(), 1);
+    assert_eq!(p_wd.vpn_withdraw[0].nlri_key, key.nlri_key);
+    assert_eq!(query_vpn_advertised_for(&tx, g200).await.len(), 0);
+    assert_eq!(query_vpn_advertised_for(&tx, gboth).await.len(), 1);
+    assert_eq!(query_vpn_advertised_for(&tx, non_rtc).await.len(), 1);
+    assert!(gboth_rx.try_recv().is_err() && non_rtc_rx.try_recv().is_err());
+
+    drop(tx);
+    handle.await.unwrap();
+}

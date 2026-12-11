@@ -1662,7 +1662,10 @@ impl RibManager {
                     }) {
                         if route.peer == peer
                             || route.afi_safi() != family
-                            || !super::update_groups::rt_passes(rtc_filter.as_ref(), route)
+                            || !super::update_groups::rt_passes(
+                                rtc_filter.as_ref(),
+                                group.vpn_rt_ecs(route),
+                            )
                         {
                             continue;
                         }
@@ -2504,7 +2507,10 @@ impl RibManager {
                     .filter_map(|route| {
                         let key = crate::update::ExactExportKey::Vpn(route.key());
                         (route.peer != peer
-                            && crate::manager::update_groups::rt_passes(filter.as_ref(), route)
+                            && crate::manager::update_groups::rt_passes(
+                                filter.as_ref(),
+                                group.vpn_rt_ecs(route),
+                            )
                             && !rejected.is_some_and(|keys| keys.contains(&key)))
                         .then_some(key)
                     }),

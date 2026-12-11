@@ -899,6 +899,79 @@ policy bogon-filter {
         assert!(chain.modifies_source_control_communities());
     }
 
+    #[test]
+    fn extended_community_mutation_classifier_covers_toml_and_rpol_forms() {
+        let classifies = |modifications| {
+            let mut named = toml_deny_policy();
+            let statement = &mut named.policy.entries[0];
+            statement.prefix = None;
+            statement.action = PolicyAction::Permit;
+            statement.modifications = modifications;
+            PolicyChain::from_named(vec![named]).modifies_extended_communities()
+        };
+        let large = LargeCommunity::new(65_000, 1, 2);
+        for modifications in [
+            RouteModifications {
+                extended_communities_add: vec![ExtendedCommunity::new(1)],
+                ..RouteModifications::default()
+            },
+            RouteModifications {
+                extended_communities_remove: vec![ExtendedCommunity::new(2)],
+                ..RouteModifications::default()
+            },
+        ] {
+            assert!(classifies(modifications));
+        }
+        assert!(!classifies(RouteModifications::default()));
+        assert!(!classifies(RouteModifications {
+            communities_add: vec![1],
+            communities_remove: vec![2],
+            large_communities_add: vec![large],
+            large_communities_remove: vec![large],
+            ..RouteModifications::default()
+        }));
+
+        for (source, expected) in [
+            (
+                "policy p { term t { remove ext-community *; accept } }",
+                true,
+            ),
+            (
+                "community-set s { RT:65001:100 }
+                 policy p { term t { remove ext-community in s; accept } }",
+                true,
+            ),
+            (
+                "asn-set one { 1 }
+                 policy p { term t {
+                     for ignored in one { add ext-community RT:65001:200 }
+                     accept
+                 } }",
+                true,
+            ),
+            (
+                "policy p { term t { remove community *; remove large-community *:*:*; accept } }",
+                false,
+            ),
+            (
+                "community-set s { 65001:100 }
+                 policy p { term t { remove community in s; accept } }",
+                false,
+            ),
+        ] {
+            let file = RpolFile::parse(source).expect("clean rpol program");
+            let mut store = SetStore::new();
+            let compiled = file
+                .compile_policy("p", &[], &mut store)
+                .expect("policy exists");
+            let chain = PolicyChain::from_named(vec![NamedPolicy::from_rpol(
+                "p".to_string(),
+                Arc::new(compiled),
+            )]);
+            assert_eq!(chain.modifies_extended_communities(), expected, "{source}");
+        }
+    }
+
     /// An rpol member's placeholder `policy` never reaches evaluation:
     /// a Deny-defaulted placeholder must not leak a deny.
     #[test]

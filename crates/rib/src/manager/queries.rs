@@ -3782,7 +3782,7 @@ impl RibManager {
                 let key = ExactExportKey::Vpn(route.key());
                 route.peer != peer
                     && initial.is_none_or(|admitted| admitted.contains(&key))
-                    && update_groups::rt_passes(rtc_filter.as_ref(), route)
+                    && update_groups::rt_passes(rtc_filter.as_ref(), group.vpn_rt_ecs(route))
                     && !rejected.is_some_and(|keys| keys.contains(&key))
             }) {
                 view.insert_vpn(route.clone());
