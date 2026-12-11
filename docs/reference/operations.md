@@ -3530,7 +3530,7 @@ Alert on recent planning aborts without assuming the status RPC was refreshed:
 increase(bgp_dataplane_reconcile_planning_failures_total[10m]) > 0
 ```
 
-The example `BgpFibPlanningStalled` alert fires when Prometheus observes three
+The shipped `BgpFibPlanningStalled` alert fires when Prometheus observes three
 consecutive planning failures. A prefix withdrawn from the RIB may still be in
 the kernel. Compare `rbgp rib fib --json` with `ip route show table TABLE`;
 clearing the alert does not prove that a particular route was removed.

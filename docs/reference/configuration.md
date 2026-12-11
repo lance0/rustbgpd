@@ -215,6 +215,9 @@ each family it serves. Do not mix a wildcard-mode daemon with an exact-mode
 daemon on the same TCP port. Exact addresses must already exist locally at
 startup; there is no freebind or wildcard fallback.
 
+This is an excerpt; a complete file also needs
+[`[global.telemetry]`](#globaltelemetry):
+
 ```toml
 [global]
 asn = 65001

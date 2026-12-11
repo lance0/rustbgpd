@@ -27,9 +27,9 @@ prefixes per RFC 1918, RFC 5735, RFC 6598, and ASNs in the AS_PATH per
 RFC 5398, RFC 6793, RFC 6996, RFC 7300, RFC 7607.
 
 This page maps each element to the config that implements it and the
-surface that proves it. Every fragment below is drawn from a complete
-configuration that passes `rustbgpd --check --strict` (the
-[full example](#copyable-example) is at the end).
+surface that proves it. The TOML fragments below are excerpts and do not
+load on their own. The [full example](#copyable-example) at the end is a
+complete configuration that passes `rustbgpd --check --strict`.
 
 ## Requirement map
 
@@ -137,7 +137,8 @@ explicit policy — `--strict` turns those warnings into a failing exit. See
 Contain a member that de-aggregates or leaks past its registered
 ceiling. Limits are per family, enforced on accepted routes, and latch
 the session off on breach until explicit re-enable (optionally with
-one timed restart attempt):
+one timed restart attempt). The IPv6 bound below is for a dual-stack
+member; the full example is IPv4-only:
 
 ```toml
 [[neighbors]]

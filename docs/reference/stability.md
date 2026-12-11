@@ -102,7 +102,7 @@ In particular:
   document root.
 
 For operational boundaries and non-goals, see
-[`LIMITATIONS.md`](limitations.md).
+[Limitations](limitations.md).
 
 ## EVPN Linux kernel requirements
 

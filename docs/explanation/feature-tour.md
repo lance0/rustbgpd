@@ -61,7 +61,9 @@ procedure-by-procedure status: [ASPA conformance](../reference/aspa-conformance.
 TCP-AO (RFC 5925) on Linux with ordered static and dynamic-prefix keyrings
 and reload-driven key rollover, alongside TCP MD5 and GTSM. BFD (RFC 5880 /
 5881 / 5883) single-hop and multihop asynchronous sessions for static
-neighbors tear BGP down on a BFD Down. Scope and follow-up work:
+neighbors, and IPv4 and IPv6 global single-hop non-strict sessions for
+`[[dynamic_neighbors]]` ranges, tear BGP down on a BFD Down. Scope and
+follow-up work:
 [transport and session limitations](../reference/limitations.md#transport-and-session-features).
 
 ## BGP unnumbered

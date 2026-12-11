@@ -48,6 +48,10 @@ ip -6 route show table 1000
 curl -s localhost:9179/metrics | grep '^bgp_fib_'
 ```
 
+A nonzero `bgp_fib_consecutive_planning_failures` means the latest planning
+attempt failed; the shipped `BgpFibPlanningStalled` alert fires at three. See
+[View general FIB route status](../../docs/reference/operations.md#view-general-fib-route-status).
+
 `max_routes` is a guardrail, not a selection policy. When the eligible count
 exceeds the cap, rustbgpd freezes the table for that pass: existing owned rows
 stay in place and new growth is rejected as `route_limit_exceeded`.
