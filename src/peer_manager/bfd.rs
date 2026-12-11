@@ -126,10 +126,16 @@ impl PeerManager {
         opened
             .sessions
             .dedup_by_key(|params| (params.peer.is_ipv6(), params.multihop));
+        let next_revision = configured
+            .values()
+            .map(|params| params.revision)
+            .max()
+            .map_or(1, |rev| rev.saturating_add(1))
+            .max(1);
         self.bfd_coupling = Some(BfdCoupling {
             reload_tx: None,
             opened,
-            next_revision: 1,
+            next_revision,
             reloading: false,
             registering: false,
             #[cfg(test)]
@@ -919,10 +925,27 @@ impl PeerManager {
         let Some(coupling) = self.bfd_coupling.as_mut() else {
             return Ok(());
         };
-        let configured = coupling
+        let mut configured = coupling
             .pending
             .take()
             .ok_or("missing staged BFD membership")?;
+        let previously_disabled = std::mem::take(&mut coupling.disabled);
+        let disabled = disabled_from_peers(&self.peers, &configured, previously_disabled.clone());
+        // A peer returning from disabled across a reload needs a fresh
+        // revision just as an ordinary enable does, so a prior disable's
+        // AdminDown cannot be preserved by the actor or hold the new session.
+        for peer in &previously_disabled {
+            if !disabled.contains(peer)
+                && let Some(params) = configured.get_mut(peer)
+                && coupling
+                    .configured
+                    .get(peer)
+                    .is_some_and(|old| old.revision == params.revision)
+            {
+                params.revision = coupling.next_revision;
+                coupling.next_revision = coupling.next_revision.saturating_add(1);
+            }
+        }
         let changed = coupling.configured != configured;
         let newly_strict: HashSet<_> = configured
             .values()
@@ -949,9 +972,7 @@ impl PeerManager {
         if let Some(bound) = coupling.pending_bound.take() {
             coupling.bound = bound;
         }
-        let previously_disabled = std::mem::take(&mut coupling.disabled);
-        coupling.disabled =
-            disabled_from_peers(&self.peers, &coupling.configured, previously_disabled);
+        coupling.disabled = disabled;
         coupling.reloading = false;
         coupling.rollback_lookup = false;
         let desired = BfdRuntimeConfig {
@@ -1116,6 +1137,17 @@ impl PeerManager {
             } else {
                 c.disabled.remove(&peer)
             };
+            // Re-enabling starts a fresh session identity so a prior disable's
+            // AdminDown (or stale Up) is filtered out and superseded by the new
+            // reconcile ack instead of holding or releasing the re-enabled peer.
+            if !disabled && changed {
+                let params = c
+                    .configured
+                    .get_mut(&peer)
+                    .expect("configured membership checked above");
+                params.revision = c.next_revision;
+                c.next_revision = c.next_revision.saturating_add(1);
+            }
             // Actual admin transitions must reach the actor immediately, even
             // during registration. Outside that operation an unchanged enable
             // still needs a fresh reconcile ack to release a new strict hold.
