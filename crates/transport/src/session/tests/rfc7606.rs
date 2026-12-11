@@ -3265,11 +3265,14 @@ async fn ipv4_body_nlri_installs_for_capabilityless_legacy_peer() {
 #[tokio::test]
 async fn scoped_link_local_rfc8950_session_still_accepts_classic_ipv4_eor() {
     let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
-    session.peer_ip = "fe80::2".parse().unwrap();
+    configure_scoped_link_local_peer(&mut session);
     session.config.remote_addr = std::net::SocketAddr::new(session.peer_ip, 179);
-    session.config.peer_interface = Some("eth0".to_string());
     session.config.peer.families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
     session.fsm = rustbgpd_fsm::Session::new(session.config.peer.clone());
+    assert!(
+        session.is_scoped_link_local_peer(),
+        "test fixture must exercise the scoped link-local path"
+    );
     let (client, _server) = connected_stream_pair().await;
     session.test_install_stream(client);
     establish_session_with_open_caps(
@@ -3314,6 +3317,98 @@ async fn scoped_link_local_rfc8950_session_still_accepts_classic_ipv4_eor() {
         }
         _ => panic!("expected EndOfRib"),
     }
+}
+
+/// Regression: on an IPv6-only session under strict next-hop ownership, a
+/// mixed UPDATE carrying negotiated `MP_REACH_NLRI` IPv6 (with the peer's own
+/// IPv6 next hop) plus unnegotiated classic IPv4 body NLRI (with a foreign
+/// `NEXT_HOP`) must still install the IPv6 route and ignore the IPv4 body.
+#[tokio::test]
+async fn ipv6_only_mixed_update_with_foreign_body_next_hop_installs_ipv6_route() {
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    let peer_v6: std::net::Ipv6Addr = "2001:db8::2".parse().unwrap();
+    session.peer_ip = IpAddr::V6(peer_v6);
+    session.config.remote_addr = std::net::SocketAddr::new(session.peer_ip, 179);
+    session.config.next_hop_ownership_strict_peer = true;
+    session.config.peer.families = vec![(Afi::Ipv6, Safi::Unicast)];
+    session.fsm = rustbgpd_fsm::Session::new(session.config.peer.clone());
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_session_with_open_caps(
+        &mut session,
+        65002,
+        vec![
+            Capability::MultiProtocol {
+                afi: Afi::Ipv6,
+                safi: Safi::Unicast,
+            },
+            Capability::FourOctetAs { asn: 65002 },
+        ],
+    )
+    .await;
+    rfc7606_drain(&mut rib_rx);
+
+    let v6_prefix = rustbgpd_wire::Ipv6Prefix::new("2001:db8:1::".parse().unwrap(), 64);
+    let v4_prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let mixed = UpdateMessage::build(
+        &[Ipv4NlriEntry {
+            path_id: 0,
+            prefix: v4_prefix,
+        }],
+        &[],
+        &[
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![65002])],
+            }),
+            // Foreign IPv4 NEXT_HOP (not peer_v6): must be ignored because
+            // classic IPv4 body NLRI is unnegotiated on this IPv6-only session.
+            PathAttribute::NextHop(Ipv4Addr::new(198, 51, 100, 99)),
+            PathAttribute::MpReachNlri(Box::new(rustbgpd_wire::MpReachNlri {
+                afi: Afi::Ipv6,
+                safi: Safi::Unicast,
+                next_hop: IpAddr::V6(peer_v6),
+                link_local_next_hop: None,
+                announced: vec![rustbgpd_wire::NlriEntry {
+                    path_id: 0,
+                    prefix: Prefix::V6(v6_prefix),
+                }],
+                flowspec_announced: Vec::new(),
+                evpn_announced: Vec::new(),
+                bgpls_announced: Vec::new(),
+                vpn_announced: Vec::new(),
+                labeled_announced: Vec::new(),
+                rtc_announced: Vec::new(),
+                vpn_flowspec_announced: Vec::new(),
+            })),
+        ],
+        true,
+        false,
+        Ipv4UnicastMode::Body,
+    );
+
+    session.process_update(mixed).await;
+
+    match rib_rx
+        .try_recv()
+        .expect("expected RoutesReceived for IPv6 route")
+    {
+        RibUpdate::RoutesReceived { announced, .. } => {
+            assert_eq!(
+                announced.len(),
+                1,
+                "only the negotiated IPv6 route must install"
+            );
+            assert_eq!(announced[0].prefix, Prefix::V6(v6_prefix));
+        }
+        _ => panic!("expected RoutesReceived"),
+    }
+    assert_eq!(
+        session.known_prefix_count(),
+        1,
+        "only the negotiated IPv6 prefix must be tracked (IPv4 body ignored)"
+    );
+    assert_eq!(session.fsm.state(), SessionState::Established);
 }
 
 /// RFC 7606 §6: the malformed-UPDATE debug dump must capture the ENTIRE

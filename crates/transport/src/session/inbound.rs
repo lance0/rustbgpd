@@ -3133,8 +3133,9 @@ impl PeerSession {
             }
         });
         if as_path_loop {
-            // Count every discarded announcement: body NLRI plus all
-            // MP_REACH_NLRI families.
+            // Count every discarded announcement: eligible body NLRI plus
+            // negotiated MP_REACH_NLRI families.
+            let negotiated = self.negotiated_families();
             let rejected_count = if self.ipv4_body_eligible() {
                 parsed.announced.len()
             } else {
@@ -3143,7 +3144,9 @@ impl PeerSession {
                 .attributes
                 .iter()
                 .filter_map(|a| match a {
-                    PathAttribute::MpReachNlri(mp) => Some(mp_reach_announced_count(mp)),
+                    PathAttribute::MpReachNlri(mp) if negotiated.contains(&(mp.afi, mp.safi)) => {
+                        Some(mp_reach_announced_count(mp))
+                    }
                     _ => None,
                 })
                 .sum::<usize>();

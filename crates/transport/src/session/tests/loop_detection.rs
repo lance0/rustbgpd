@@ -1142,3 +1142,59 @@ async fn as_path_loop_counter_counts_labeled_rtc_and_bgpls_announcements() {
         );
     }
 }
+
+/// An `AS_PATH`-loop UPDATE must count only negotiated-family `MP_REACH_NLRI`
+/// announcements (consistent with the unnegotiated IPv4 body gate).
+#[tokio::test]
+async fn as_path_loop_counter_ignores_unnegotiated_mp_reach_announcements() {
+    let (mut session, _rib_rx) = nonunicast_safety_session(
+        (Afi::Ipv6, Safi::Unicast),
+        false,
+        NonUnicastSafetyLoop::AsPath,
+    );
+    let attrs = nonunicast_safety_attrs(&session, NonUnicastSafetyLoop::AsPath);
+
+    let mut unnegotiated_v4 = empty_nonunicast_reach(
+        Afi::Ipv4,
+        Safi::Unicast,
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+    );
+    unnegotiated_v4.announced = vec![rustbgpd_wire::NlriEntry {
+        path_id: 0,
+        prefix: Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24)),
+    }];
+    session
+        .process_update(nonunicast_update(
+            attrs.clone(),
+            unnegotiated_v4,
+            None,
+            false,
+        ))
+        .await;
+    assert_eq!(
+        as_path_loop_detected_count(&session),
+        0,
+        "unnegotiated MP_REACH announcements must not increment bgp_as_path_loop_detected_total"
+    );
+
+    let mut negotiated_v6 = empty_nonunicast_reach(
+        Afi::Ipv6,
+        Safi::Unicast,
+        IpAddr::V6("2001:db8::2".parse().unwrap()),
+    );
+    negotiated_v6.announced = vec![rustbgpd_wire::NlriEntry {
+        path_id: 0,
+        prefix: Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(
+            "2001:db8:1::".parse().unwrap(),
+            64,
+        )),
+    }];
+    session
+        .process_update(nonunicast_update(attrs, negotiated_v6, None, false))
+        .await;
+    assert_eq!(
+        as_path_loop_detected_count(&session),
+        1,
+        "negotiated MP_REACH announcement must still increment bgp_as_path_loop_detected_total"
+    );
+}
