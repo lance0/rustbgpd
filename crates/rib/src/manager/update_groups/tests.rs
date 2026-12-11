@@ -8150,31 +8150,26 @@ fn optional_group_retirement_releases_source_attributes_with_each_live_slot() {
     }
 }
 
-fn vpn_rtc_group_for_test(export_chain: Option<PolicyChain>) -> GroupRibOut {
+fn vpn_group_for_test(export_chain: Option<PolicyChain>, rtc: bool) -> GroupRibOut {
+    let mut sendable = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv4, Safi::MplsVpn)];
+    if rtc {
+        sendable.push((Afi::Ipv4, Safi::RtConstrain));
+    }
     GroupRibOut::new(
         export_chain,
         false,
         false,
         true,
         None,
-        vec![
-            (Afi::Ipv4, Safi::Unicast),
-            (Afi::Ipv4, Safi::MplsVpn),
-            (Afi::Ipv4, Safi::RtConstrain),
-        ],
+        sendable,
         vec![],
         false,
         0,
     )
 }
 
-#[test]
-fn vpn_source_attrs_is_sparse_passthrough_zero_and_retires_cleanly() {
-    let passthrough = vpn_rtc_group_for_test(None);
-    assert!(passthrough.vpn_rt_passthrough);
-    assert!(passthrough.vpn_source_attrs.is_empty());
-
-    let ext_chain = PolicyChain::new(vec![rustbgpd_policy::Policy {
+fn rt_remove_policy_chain(rt_val: u64) -> PolicyChain {
+    PolicyChain::new(vec![rustbgpd_policy::Policy {
         entries: vec![rustbgpd_policy::PolicyStatement {
             prefix: None,
             ge: None,
@@ -8195,13 +8190,44 @@ fn vpn_source_attrs_is_sparse_passthrough_zero_and_retires_cleanly() {
             match_med_le: None,
             match_next_hop: None,
             modifications: rustbgpd_policy::RouteModifications {
-                extended_communities_remove: vec![rustbgpd_wire::ExtendedCommunity::new(rt(1))],
+                extended_communities_remove: vec![rustbgpd_wire::ExtendedCommunity::new(rt_val)],
                 ..rustbgpd_policy::RouteModifications::default()
             },
         }],
         default_action: PolicyAction::Permit,
-    }]);
-    let mut group = vpn_rtc_group_for_test(Some(ext_chain));
+    }])
+}
+
+#[test]
+fn vpn_source_attrs_non_rtc_group_stays_passthrough() {
+    let mut non_rtc = vpn_group_for_test(Some(rt_remove_policy_chain(rt(1))), false);
+    assert!(non_rtc.vpn_rt_passthrough);
+    let stripped = vpn_route_with_rts(9, OTHER1, &[]);
+    let src = AttrSet::new(vec![PathAttribute::ExtendedCommunities(vec![
+        rustbgpd_wire::ExtendedCommunity::new(rt(1)),
+    ])]);
+    non_rtc.apply_vpn_delta(&VpnGroupDelta {
+        key: stripped.nlri.key(),
+        new: Some(stripped),
+        new_source_attrs: Some(src),
+        old: None,
+        old_source_attrs: None,
+        post_policy_unchanged: false,
+        policy_label: non_rtc.permit_policy_label.clone(),
+    });
+    assert!(
+        non_rtc.vpn_source_attrs.is_empty(),
+        "non-RTC groups must never populate vpn_source_attrs"
+    );
+}
+
+#[test]
+fn vpn_source_attrs_is_sparse_passthrough_zero_and_retires_cleanly() {
+    let passthrough = vpn_group_for_test(None, true);
+    assert!(passthrough.vpn_rt_passthrough);
+    assert!(passthrough.vpn_source_attrs.is_empty());
+
+    let mut group = vpn_group_for_test(Some(rt_remove_policy_chain(rt(1))), true);
     assert!(!group.vpn_rt_passthrough);
     assert!(group.vpn_source_attrs.is_empty());
 

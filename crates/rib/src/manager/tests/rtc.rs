@@ -3056,10 +3056,11 @@ fn vpn_rt_edit_policy(
     }])
 }
 
-async fn vpn_rtc_rr_client_up(
+async fn vpn_rr_client_up(
     tx: &mpsc::Sender<RibUpdate>,
     peer: PeerId,
     export_policy: rustbgpd_policy::PolicyChain,
+    rtc: bool,
     add_path_send: bool,
 ) -> mpsc::Receiver<OutboundRouteUpdate> {
     let (out_tx, out_rx) = mpsc::channel(64);
@@ -3074,7 +3075,11 @@ async fn vpn_rtc_rr_client_up(
     } = &mut up
     {
         *route_reflector_client = true;
-        *sendable_families = vpn_rtc_sendable();
+        *sendable_families = if rtc {
+            vpn_rtc_sendable()
+        } else {
+            VPN_FAMILIES.to_vec()
+        };
         if add_path_send {
             // Negotiating Add-Path send on IPv4 unicast disqualifies the peer
             // from update-group membership while keeping VPNv4 on the private
@@ -3086,6 +3091,55 @@ async fn vpn_rtc_rr_client_up(
     }
     tx.send(up).await.unwrap();
     out_rx
+}
+
+async fn vpn_rtc_rr_client_up(
+    tx: &mpsc::Sender<RibUpdate>,
+    peer: PeerId,
+    export_policy: rustbgpd_policy::PolicyChain,
+    add_path_send: bool,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
+    vpn_rr_client_up(tx, peer, export_policy, true, add_path_send).await
+}
+
+async fn send_rtc_interest_and_eor(
+    tx: &mpsc::Sender<RibUpdate>,
+    peer_ip: Ipv4Addr,
+    local_admins: &[u16],
+) {
+    send_rtc_interest(tx, peer_ip, local_admins).await;
+    tx.send(RibUpdate::EndOfRib {
+        session_id: 0,
+        peer: peer_v4(peer_ip),
+        afi: Afi::Ipv4,
+        safi: Safi::RtConstrain,
+    })
+    .await
+    .unwrap();
+}
+
+async fn request_vpnv4_route_refresh(
+    tx: &mpsc::Sender<RibUpdate>,
+    peer: PeerId,
+    rx: &mut mpsc::Receiver<OutboundRouteUpdate>,
+) -> Vec<VpnRibRoute> {
+    tx.send(RibUpdate::RouteRefreshRequest {
+        queued: Arc::default(),
+        peer,
+        session_id: 0,
+        afi: Afi::Ipv4,
+        safi: Safi::MplsVpn,
+    })
+    .await
+    .unwrap();
+    let mut replayed = Vec::new();
+    loop {
+        let update = fixture_update(rx.recv()).await;
+        replayed.extend(update.vpn_announce.iter().cloned());
+        if update.end_of_rib.contains(&(Afi::Ipv4, Safi::MplsVpn)) {
+            return replayed;
+        }
+    }
 }
 
 async fn query_peer_group_label(tx: &mpsc::Sender<RibUpdate>, peer: PeerId) -> String {
@@ -3146,8 +3200,8 @@ async fn rtc_grouped_and_private_parity_when_export_policy_adds_rt() {
         "peer B (Add-Path send) must be private"
     );
 
-    send_rtc_interest(&tx, grouped_ip, &[200]).await;
-    send_rtc_interest(&tx, private_ip, &[200]).await;
+    send_rtc_interest_and_eor(&tx, grouped_ip, &[200]).await;
+    send_rtc_interest_and_eor(&tx, private_ip, &[200]).await;
     drain_outbound(&tx, &mut grouped_rx).await;
     drain_outbound(&tx, &mut private_rx).await;
 
@@ -3165,39 +3219,43 @@ async fn rtc_grouped_and_private_parity_when_export_policy_adds_rt() {
     .unwrap();
 
     // Sync via explain queries: both peers must withhold and report rt_membership_miss.
-    let exp_grouped = query_explain_advertised_vpn_route(&tx, grouped, inner, rd).await;
-    let exp_private = query_explain_advertised_vpn_route(&tx, private, inner, rd).await;
-    for (label, exp) in [("grouped", &exp_grouped), ("private", &exp_private)] {
+    for (label, peer) in [("grouped", grouped), ("private", private)] {
+        let exp = query_explain_advertised_vpn_route(&tx, peer, inner, rd).await;
         assert_eq!(
             exp.decision,
             crate::update::ExplainDecision::Deny,
-            "{label}: explain must report Deny"
+            "{label}"
         );
         assert_eq!(
             exp.reasons.first().map(|r| r.code),
             Some("rt_membership_miss"),
-            "{label}: explain must report rt_membership_miss"
+            "{label}"
+        );
+        assert!(
+            query_vpn_advertised_for(&tx, peer).await.is_empty(),
+            "{label}"
         );
     }
+    assert!(grouped_rx.try_recv().is_err(), "grouped: no wire announce");
+    assert!(private_rx.try_recv().is_err(), "private: no wire announce");
+
+    // ROUTE-REFRESH must also respect pre-policy RTs and withhold the route
+    // for both grouped and private peers.
     assert!(
-        query_vpn_advertised_for(&tx, grouped).await.is_empty(),
-        "grouped peer must not advertise a route whose pre-policy RTs miss membership"
+        request_vpnv4_route_refresh(&tx, grouped, &mut grouped_rx)
+            .await
+            .is_empty(),
+        "grouped ROUTE-REFRESH must withhold route"
     );
     assert!(
-        query_vpn_advertised_for(&tx, private).await.is_empty(),
-        "private peer must not advertise a route whose pre-policy RTs miss membership"
-    );
-    assert!(
-        grouped_rx.try_recv().is_err(),
-        "grouped peer must receive no wire announce"
-    );
-    assert!(
-        private_rx.try_recv().is_err(),
-        "private peer must receive no wire announce"
+        request_vpnv4_route_refresh(&tx, private, &mut private_rx)
+            .await
+            .is_empty(),
+        "private ROUTE-REFRESH must withhold route"
     );
 
     // Adding RT100 interest admits the route for both peers, carrying the
-    // policy-added RT200 on the wire. Wait past any reflected RTC route first.
+    // policy-added RT200 on the wire.
     send_rtc_interest(&tx, grouped_ip, &[100]).await;
     let g_up = fixture_update(grouped_rx.recv()).await;
     assert_eq!(g_up.vpn_announce.len(), 1);
@@ -3207,8 +3265,7 @@ async fn rtc_grouped_and_private_parity_when_export_policy_adds_rt() {
             .extended_communities()
             .contains(&rt(200))
     );
-    // Drain the RR-reflected RTC route from `grouped` on `private_rx` before
-    // sending `private`'s own RT100 interest.
+    // Drain the RR-reflected RTC route from `grouped` on `private_rx` first.
     let reflected_rtc = fixture_update(private_rx.recv()).await;
     assert_eq!(reflected_rtc.rtc_announce.len(), 1);
     assert!(reflected_rtc.vpn_announce.is_empty());
@@ -3262,8 +3319,8 @@ async fn rtc_grouped_and_private_parity_when_export_policy_strips_rt() {
             .starts_with("group:")
     );
 
-    send_rtc_interest(&tx, grouped_ip, &[200]).await;
-    send_rtc_interest(&tx, private_ip, &[200]).await;
+    send_rtc_interest_and_eor(&tx, grouped_ip, &[200]).await;
+    send_rtc_interest_and_eor(&tx, private_ip, &[200]).await;
     drain_outbound(&tx, &mut grouped_rx).await;
     drain_outbound(&tx, &mut private_rx).await;
 
@@ -3293,14 +3350,31 @@ async fn rtc_grouped_and_private_parity_when_export_policy_strips_rt() {
     assert_eq!(query_vpn_advertised_for(&tx, private).await.len(), 1);
     let exp_grouped = query_explain_advertised_vpn_route(&tx, grouped, inner, rd).await;
     let exp_private = query_explain_advertised_vpn_route(&tx, private, inner, rd).await;
-    assert_eq!(
-        exp_grouped.decision,
-        crate::update::ExplainDecision::Advertise
-    );
-    assert_eq!(
-        exp_private.decision,
-        crate::update::ExplainDecision::Advertise
-    );
+    for (label, exp) in [("grouped", &exp_grouped), ("private", &exp_private)] {
+        assert_eq!(
+            exp.decision,
+            crate::update::ExplainDecision::Advertise,
+            "{label}: explain must report Advertise"
+        );
+        assert!(
+            exp.gates
+                .iter()
+                .any(|step| step.gate == "adj_rib_out" && step.code == "already_advertised"),
+            "{label}: explain advertised view must see the stripped-RT route as already_advertised: {:?}",
+            exp.gates
+        );
+    }
+
+    // ROUTE-REFRESH must replay the stripped-RT route for both grouped and private peers.
+    for (label, peer, peer_rx) in [
+        ("grouped", grouped, &mut grouped_rx),
+        ("private", private, &mut private_rx),
+    ] {
+        let replayed = request_vpnv4_route_refresh(&tx, peer, peer_rx).await;
+        assert_eq!(replayed.len(), 1, "{label}: refresh must replay route");
+        assert_eq!(replayed[0].nlri.key(), route_key.nlri_key);
+        assert_eq!(replayed[0].extended_communities(), []);
+    }
 
     drop(tx);
     handle.await.unwrap();
@@ -3424,32 +3498,41 @@ async fn rtc_prepolicy_rt_change_under_stripping_policy_reaches_grouped_members(
     let manager = RibManager::new(rx, dummy_query_rx(), None, cluster_id, BgpMetrics::new());
     let handle = tokio::spawn(manager.run());
 
-    let (src_ip, g200_ip, gboth_ip, p200_ip) = (
+    let (src_ip, g200_ip, gboth_ip, p200_ip, non_rtc_ip) = (
         Ipv4Addr::new(10, 0, 0, 1),
         Ipv4Addr::new(10, 0, 0, 2),
         Ipv4Addr::new(10, 0, 0, 3),
         Ipv4Addr::new(10, 0, 0, 4),
+        Ipv4Addr::new(10, 0, 0, 5),
     );
-    let (src, g200, gboth, p200) = (
+    let (src, g200, gboth, p200, non_rtc) = (
         peer_v4(src_ip),
         peer_v4(g200_ip),
         peer_v4(gboth_ip),
         peer_v4(p200_ip),
+        peer_v4(non_rtc_ip),
     );
     let _src_rx = vpn_rtc_rr_client_up(&tx, src, vpn_rt_edit_policy(vec![], vec![]), false).await;
     let strip_both = vpn_rt_edit_policy(vec![], vec![rt(100), rt(200)]);
     let mut g200_rx = vpn_rtc_rr_client_up(&tx, g200, strip_both.clone(), false).await;
     let mut gboth_rx = vpn_rtc_rr_client_up(&tx, gboth, strip_both.clone(), false).await;
-    let mut p200_rx = vpn_rtc_rr_client_up(&tx, p200, strip_both, true).await;
+    let mut p200_rx = vpn_rtc_rr_client_up(&tx, p200, strip_both.clone(), true).await;
+    let mut non_rtc_rx = vpn_rr_client_up(&tx, non_rtc, strip_both, false, false).await;
     drain_strict_vpn_rtc_initial_dump(&mut g200_rx).await;
     drain_strict_vpn_rtc_initial_dump(&mut gboth_rx).await;
     drain_strict_vpn_rtc_initial_dump(&mut p200_rx).await;
+    drain_outbound(&tx, &mut non_rtc_rx).await;
 
     let gid = query_peer_group_label(&tx, g200).await;
     assert!(gid.starts_with("group:"));
     assert_eq!(query_peer_group_label(&tx, gboth).await, gid);
     assert!(
         !query_peer_group_label(&tx, p200)
+            .await
+            .starts_with("group:")
+    );
+    assert!(
+        query_peer_group_label(&tx, non_rtc)
             .await
             .starts_with("group:")
     );
@@ -3475,30 +3558,30 @@ async fn rtc_prepolicy_rt_change_under_stripping_policy_reaches_grouped_members(
         }
     };
 
-    // 1. Inject with RT100: only gboth receives it.
+    // 1. Inject with RT100: gboth and non_rtc receive it; g200/p200 withhold.
     let route_100 = make_vpn_rib_route_with_rts(src_ip, 13, vec![rt(100)]);
     let key = route_100.key();
     inject(route_100.clone()).await;
-    let both_init = fixture_update(gboth_rx.recv()).await;
-    assert_eq!(both_init.vpn_announce.len(), 1);
-    assert_eq!(both_init.vpn_announce[0].extended_communities(), []);
+    for rx in [&mut gboth_rx, &mut non_rtc_rx] {
+        let init = fixture_update(rx.recv()).await;
+        assert_eq!(init.vpn_announce.len(), 1);
+        assert_eq!(init.vpn_announce[0].extended_communities(), []);
+    }
     assert_eq!(query_vpn_advertised_for(&tx, g200).await.len(), 0);
     assert_eq!(query_vpn_advertised_for(&tx, p200).await.len(), 0);
     assert!(g200_rx.try_recv().is_err() && p200_rx.try_recv().is_err());
 
     // 2. Replace with RT200 (post-policy route is identical: empty ECs).
     inject(make_vpn_rib_route_with_rts(src_ip, 13, vec![rt(200)])).await;
-    let (g_ann, p_ann) = (
-        fixture_update(g200_rx.recv()).await,
-        fixture_update(p200_rx.recv()).await,
-    );
-    assert_eq!(g_ann.vpn_announce.len(), 1);
-    assert_eq!(g_ann.vpn_announce[0].nlri.key(), key.nlri_key);
-    assert_eq!(p_ann.vpn_announce.len(), 1);
-    assert_eq!(p_ann.vpn_announce[0].nlri.key(), key.nlri_key);
+    for rx in [&mut g200_rx, &mut p200_rx] {
+        let ann = fixture_update(rx.recv()).await;
+        assert_eq!(ann.vpn_announce.len(), 1);
+        assert_eq!(ann.vpn_announce[0].nlri.key(), key.nlri_key);
+    }
     assert_eq!(query_vpn_advertised_for(&tx, g200).await.len(), 1);
     assert_eq!(query_vpn_advertised_for(&tx, gboth).await.len(), 1);
-    assert!(gboth_rx.try_recv().is_err(), "no duplicate wire announce");
+    assert_eq!(query_vpn_advertised_for(&tx, non_rtc).await.len(), 1);
+    assert!(gboth_rx.try_recv().is_err() && non_rtc_rx.try_recv().is_err());
 
     // 3. Replace back with RT100 (post-policy still identical: empty ECs).
     inject(route_100).await;
@@ -3512,7 +3595,8 @@ async fn rtc_prepolicy_rt_change_under_stripping_policy_reaches_grouped_members(
     assert_eq!(p_wd.vpn_withdraw[0].nlri_key, key.nlri_key);
     assert_eq!(query_vpn_advertised_for(&tx, g200).await.len(), 0);
     assert_eq!(query_vpn_advertised_for(&tx, gboth).await.len(), 1);
-    assert!(gboth_rx.try_recv().is_err(), "no spurious wire churn");
+    assert_eq!(query_vpn_advertised_for(&tx, non_rtc).await.len(), 1);
+    assert!(gboth_rx.try_recv().is_err() && non_rtc_rx.try_recv().is_err());
 
     drop(tx);
     handle.await.unwrap();

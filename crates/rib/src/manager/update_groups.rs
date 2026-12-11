@@ -711,9 +711,10 @@ pub(in crate::manager) struct GroupRibOut {
     /// extended communities equal its received extended communities, sharing
     /// the Loc-RIB `Arc<AttrSet>`.
     vpn_source_attrs: ShardedMap<VpnRouteKey, Arc<AttrSet>>,
-    /// Group-uniform proof that export policy preserves extended communities,
-    /// so every staged VPN route carries its received Route Targets and
-    /// `vpn_source_attrs` stays empty.
+    /// Group-uniform proof that `vpn_source_attrs` is unneeded: either the
+    /// group did not negotiate RT-Constrain (every member passes `filter = None`)
+    /// or its export policy preserves extended communities. Such groups leave
+    /// `vpn_source_attrs` empty and emit no source-RT-only deltas.
     vpn_rt_passthrough: bool,
     /// Staged-entry count per source peer — O(1) per-member advertised
     /// count synthesis (`len − own`), one slot per staged family
@@ -1018,9 +1019,10 @@ impl GroupRibOut {
         let source_control_passthrough = export_chain
             .as_ref()
             .is_none_or(|chain| !chain.modifies_source_control_communities());
-        let vpn_rt_passthrough = export_chain
-            .as_ref()
-            .is_none_or(|chain| !chain.modifies_extended_communities());
+        let vpn_rt_passthrough = !sendable.contains(&(Afi::Ipv4, Safi::RtConstrain))
+            || export_chain
+                .as_ref()
+                .is_none_or(|chain| !chain.modifies_extended_communities());
         let permit_policy_label = export_chain
             .as_ref()
             .filter(|chain| !chain.policies.is_empty())
