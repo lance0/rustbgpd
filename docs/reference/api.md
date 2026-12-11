@@ -1218,7 +1218,7 @@ added at runtime.
 
 | RPC | Description |
 |-----|-------------|
-| `AddNeighbor` | Add a peer dynamically through the presence-aware intent (starts session immediately); waits for the atomic config-file update and leaves no runtime change on persistence failure |
+| `AddNeighbor` | Add a peer dynamically through the presence-aware intent (starts session immediately); waits for the atomic config-file update and leaves no runtime change on persistence failure. Refused with `FAILED_PRECONDITION` naming the covering range when the address falls in a `[[dynamic_neighbors]]` range whose peer group applies `md5_password` or `ttl_security` on the startup-pinned BGP listener (add via the config file and SIGHUP instead) |
 | `DeleteNeighbor` | Remove a peer and tear down its session (Cease / Administrative Shutdown, inside a Cease / Hard Reset when the peer negotiated RFC 8538 Notification GR); waits for the atomic config-file update and rolls runtime back on persistence failure |
 | `ListNeighbors` | List peers with session state and counters; supports optional keyset pagination via `page_size` (0 = full list; values above 1000 clamp, and responses trim to ~3 MiB while keeping at least one row) and signed `page_token` / `next_page_token` + `total_count` in canonical IP/interface order (`page_token` with `page_size = 0`, malformed, or foreign tokens return `INVALID_ARGUMENT`). Keyset paging has no snapshot generation or `ABORTED` path: stable keys appear once, while a row whose key changes mid-walk (such as an unnumbered neighbor that binds) can be missed |
 | `GetNeighborState` | Get detailed state for a single peer |

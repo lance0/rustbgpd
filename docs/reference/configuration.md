@@ -2424,6 +2424,18 @@ Validation rules:
   TCP-AO/MD5 overlaps are rejected; and its peer group must not configure MD5
 - static and dynamic TCP-AO keyrings may contain at most 4,096 listener MKTs
   per address family in aggregate
+- IPv4-mapped IPv6 prefixes (for example `::ffff:192.0.2.0/120`, whose masked
+  effective prefix has length >= 96 in `::ffff:0:0/96`) are rejected because
+  the IPv6 listener is `V6ONLY` and range matching is family-exact; write the
+  IPv4 form instead (the same rule rejects IPv4-mapped IPv6 static neighbor
+  addresses)
+- a host-length (`/32` or `/128`) range equal to a static neighbor's address
+  is rejected because the range can never accept it and its MD5 kernel key
+  would shadow the neighbor's; remove the range or widen its prefix
+- an MD5 or TCP-AO range that intersects `fe80::/10` is rejected while any
+  interface-only neighbor is configured, because interface-only sessions
+  arrive unsigned from `fe80::/10` and their inbound SYNs would be dropped by
+  the range's kernel key without a log; move the range off link-local
 
 ### Dynamic-range BFD
 
@@ -2532,6 +2544,10 @@ rbgp dynamic-neighbor delete 10.0.0.0/24
   `10.0.0.0/24` range.
 - Protected ranges cannot be added or deleted through runtime CRUD. Adds that
   overlap a protected range are also rejected; edit TOML and restart instead.
+- A runtime `AddNeighbor` whose address falls in a `[[dynamic_neighbors]]`
+  range whose peer group applies `md5_password` or `ttl_security` on the
+  startup-pinned BGP listener is refused with `FAILED_PRECONDITION` naming the
+  covering range; add the neighbor through the config file and SIGHUP instead.
 
 Operational note:
 
@@ -6750,6 +6766,9 @@ quoting it:
 | `listen_addresses`, when present, must be non-empty, carry at most one address per family, and list only usable unicast endpoints (unspecified, multicast, IPv4 broadcast, IPv4-mapped IPv6, and IPv6 link-local are rejected) | `invalid global.listen_addresses` |
 | With explicit `listen_addresses`, every `[[neighbors]]` address and `[[dynamic_neighbors]]` prefix must use a listed family, and scoped IPv6 link-local peers and ranges are not supported | `invalid global.listen_addresses` |
 | Each `address` in `[[neighbors]]` must be a valid IP address (IPv4 or IPv6) | `invalid neighbor address` |
+| IPv4-mapped IPv6 `[[neighbors]]` addresses and `[[dynamic_neighbors]]` effective prefixes (prefix length >= 96 in `::ffff:0:0/96`) are rejected; write the IPv4 form instead | `IPv4-mapped IPv6 address ... is not usable as a neighbor; use the IPv4 form` / `IPv4-mapped IPv6 prefix ... is not usable; use the IPv4 form` |
+| A host-length (`/32` or `/128`) `[[dynamic_neighbors]]` range must not equal a static `[[neighbors]]` address (its kernel key would shadow the neighbor) | `is a host address already owned by static neighbor` |
+| A `[[dynamic_neighbors]]` range carrying TCP-AO or peer-group MD5 must not intersect `fe80::/10` while any interface-only neighbor is configured | `carries TCP-AO and intersects fe80::/10` / `requires MD5 via peer_group ... intersects fe80::/10` |
 | IPv6 link-local `[[neighbors]]` must set `interface`; numbered neighbors must not | `invalid neighbor config` |
 | `[[neighbors]]` identity must be unique by address for numbered peers and by `(address, interface)` for IPv6 link-local peers | `duplicate neighbor address/interface` |
 | Neighbors that share one IPv6 link-local address on different interfaces may not be combined with a `[bmp]` collector, and may not use BFD, `md5_password`, `tcp_ao`, or differing `log_level` values; the error names both neighbors | `invalid neighbor config` |

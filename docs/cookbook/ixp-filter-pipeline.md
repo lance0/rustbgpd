@@ -247,14 +247,15 @@ SIGHUP reload route: generation (one owned runtime generation; a late failure re
 Plan: 1 to add · no session resets expected
 ```
 
-Exit code `2` means changes are present, `0` none, and `1` an error. A
+Exit code `1` means changes are present, `0` none, and `2` an error
+(unreadable candidate, invalid config, or connection/daemon failure). A
 mistyped flag or missing argument exits `64`, so it is never read as changes.
 
 The rendered configuration names its `.rpol` and dataset files relative to
 its own directory. `rbgp config diff` resolves those paths from the candidate
 file's directory before sending the TOML, and the daemon then reads the files
 itself, so run it on the route-server host where the daemon can read the
-candidate tree; a file the daemon cannot read fails the diff with exit `1`.
+candidate tree; a file the daemon cannot read fails the diff with exit `2`.
 Because the candidate sits in a different directory from the installed copy,
 the diff also reports the `.rpol` and dataset path lines as changed on every
 run; read the `Neighbors:` section and the route line.
