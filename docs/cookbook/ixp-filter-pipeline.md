@@ -78,13 +78,14 @@ An absent effective action disables max-prefix enforcement even when
 ARouteServer leaves resolved limit values in the context; a zero family
 limit is likewise treated as unset, and a restart timer is emitted only with a
 positive family limit. `count_rejected_routes` selects the counting model:
-ARouteServer 1.23.2 defaults it to `true`, which renders the pre-policy
+ARouteServer defaults it to `true`, which renders the pre-policy
 `max_prefixes_received_ipv4_unicast`/`_ipv6_unicast` bounds (every unicast prefix the member
 announces counts, accepted or rejected); `false` renders the accepted-route
 `max_prefixes_ipv4_unicast`/`_ipv6_unicast` bounds.
 
-The command's output format is arouteserver's, not ours: 1.23.2 emits
-a *sectioned report* (per-key heading plus a YAML fragment). The
+The command's output format is arouteserver's, not ours: 1.23.2 through
+1.27.0, the [supported versions](../../tools/rs-config-render/README.md#input-formats),
+emit a *sectioned report* (per-key heading plus a YAML fragment). The
 renderer auto-detects and ingests that form directly, alongside the
 single-document YAML equivalent its fixtures use — no conversion step.
 This exact pipeline runs for real against the pinned official

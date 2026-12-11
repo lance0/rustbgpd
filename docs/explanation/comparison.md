@@ -34,7 +34,8 @@ rustbgpd-vs-GoBGP comparison, which records the primary-source verification.
     claim was verified against. Route-server config generation is tested
     against a pinned
     [arouteserver 1.23.2](https://github.com/pierky/arouteserver/releases/tag/v1.23.2)
-    (2025-01-05). The latest release is
+    (2025-01-05), and the renderer also accepts contexts from the latest
+    release,
     [1.27.0](https://github.com/pierky/arouteserver/releases/tag/v1.27.0)
     (2026-10-06), whose
     [supported speakers](https://arouteserver.readthedocs.io/en/latest/SUPPORTED_SPEAKERS.html)

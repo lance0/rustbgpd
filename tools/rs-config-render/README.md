@@ -434,11 +434,25 @@ Alice-LG looking glass — is
 
 ## Input formats
 
+Supported arouteserver versions are 1.23.2 and 1.24.0 through 1.27.0. Each
+was run against the M90 lab site with its published image, and its default
+context renders the same configuration. Earlier versions are untested. What
+the renderer does with the options those releases added:
+
+| Option | Since | Rendered as |
+|---|---|---|
+| `filtering.allow_as_set` | 1.24 | `False` (the default) is what the daemon always does: a route with an AS_SET in its AS_PATH is treated as withdrawn. `True` is refused, general or per client |
+| `filtering.rpki_aspa_verification` | 1.25 | refused when `enabled` is true, general or per client; see [ASPA verification](#aspa-verification) |
+| `communities.rpki_aspa_verification_valid`, `_unknown`, `_invalid` | 1.25 | scrubbed on entry, as arouteserver does even with verification off |
+| `communities.rpki_aspa_verification_not_performed` | 1.25 | refused when configured |
+| `communities.reject_cause_map` entry `16` | 1.25 | refused when configured and a client uses `tag_and_reject` (the cause is ASPA-invalid, which a rendered policy never reports) |
+| `blackhole_filtering.client_community` | 1.27 | rendered in each client's blackhole export policy; see [Client RTBH community](#client-rtbh-community) |
+
 The renderer auto-detects and ingests both on-disk forms of
 `template-context` output:
 
 - **The sectioned report** — what `arouteserver template-context`
-  actually emits (pinned against 1.23.2): one section per context key,
+  actually emits (pinned against 1.23.2 and 1.27.0): one section per context key,
   each a heading line plus a dash underline followed by a YAML
   fragment. Ingestion normalizes the report's quirks into the internal
   model: the `*_whois_db_records` section names, `irrdb_info` as a
@@ -459,7 +473,7 @@ and against a live run of the pinned arouteserver image by
 | File | Contents |
 |---|---|
 | `config.toml` | RS globals, RPKI cache servers, one `[[neighbors]]` per client: transparent `route_server_client` session, `role = "route_server"` (plus `strict_role = true` when the client's effective `roles.strict_mode` is on), `md5_password` from the client's `password`, strict next-hop ownership, an explicit `rs_control_communities` (on only when the site configures exactly the daemon's control matrix, see below), both unicast families on an RFC 8950 session, per-family max-prefix ceilings and OpenBGPD-style timed restart, per-client import policy chain, `per_client_best` (or Add-Path when the context enables it); plus `ebgp_requires_policy = true` and explicit transparent or blackhole-aware export chains |
-| `policy/rs-hygiene.rpol` | Shared import hygiene: scrub every configured `*_validated_*` tag (`route_validated_via_white_list`, `prefix_validated_via_rpki_roas`, `prefix_validated_via_arin_whois_db_dump`, `prefix_validated_via_registrobr_whois_db_dump`) whether or not the renderer sets it, and every configured internal `rpki_bgp_origin_validation_valid`/`unknown`/`invalid` or `reject_cause_map_*` community and every `custom_communities` entry (the renderer sets none of these); reject invalid/private/reserved ASNs in the path, transit-free ASNs (only when `transit_free.action` is `reject`; a null or absent action disables the filter, as in arouteserver) and never-via-route-servers ASNs, AS_PATH length cap, bogon and black-list prefixes, prefix-length windows, and RPKI origin validation. RPKI-invalid routes are rejected when `rpki_bgp_origin_validation.reject_invalid` is true (the default). With `reject_invalid: false` they are accepted and kept in the Adj-RIB-In, visible to `rbgp rib received` and the explain surfaces, and ordinary RPKI-invalid routes are never announced: the file then also defines `rs-rpki-invalid-export`, which leads every client's export chain, ahead of site hooks and blackhole policy, and rejects them. The exception is an authorized blackhole request (accepted by client import and tagged BLACKHOLE, in a family with an active blackhole policy): as in arouteserver and per [RFC 7999 §3.3](https://www.rfc-editor.org/rfc/rfc7999.html#section-3.3), it is not origin-validated and follows each client's blackhole export policy, including `announce_to_client`. No RFC 8097 validation-state tag is added, because route-server-client export would pass it to every member |
+| `policy/rs-hygiene.rpol` | Shared import hygiene: scrub every configured `*_validated_*` tag (`route_validated_via_white_list`, `prefix_validated_via_rpki_roas`, `prefix_validated_via_arin_whois_db_dump`, `prefix_validated_via_registrobr_whois_db_dump`) whether or not the renderer sets it, and every configured internal `rpki_bgp_origin_validation_valid`/`unknown`/`invalid`, `rpki_aspa_verification_valid`/`unknown`/`invalid`, or `reject_cause_map_*` community and every `custom_communities` entry (the renderer sets none of these); reject invalid/private/reserved ASNs in the path, transit-free ASNs (only when `transit_free.action` is `reject`; a null or absent action disables the filter, as in arouteserver) and never-via-route-servers ASNs, AS_PATH length cap, bogon and black-list prefixes, prefix-length windows, and RPKI origin validation. RPKI-invalid routes are rejected when `rpki_bgp_origin_validation.reject_invalid` is true (the default). With `reject_invalid: false` they are accepted and kept in the Adj-RIB-In, visible to `rbgp rib received` and the explain surfaces, and ordinary RPKI-invalid routes are never announced: the file then also defines `rs-rpki-invalid-export`, which leads every client's export chain, ahead of site hooks and blackhole policy, and rejects them. The exception is an authorized blackhole request (accepted by client import and tagged BLACKHOLE, in a family with an active blackhole policy): as in arouteserver and per [RFC 7999 §3.3](https://www.rfc-editor.org/rfc/rfc7999.html#section-3.3), it is not origin-validated and follows each client's blackhole export policy, including `announce_to_client`. No RFC 8097 validation-state tag is added, because route-server-client export would pass it to every member |
 | `policy/client-<id>.rpol` | Dataset declarations for the client's IRR prefix/origin filters, an RPKI-valid accept term bound to the origin dataset when `irrdb.use_rpki_roas_as_route_objects` is enabled, one ordered accept term per `white_list_route` entry (optionally bound to `route.origin-as`, tagged when the site configures `route_validated_via_white_list` and `tag_as_set`), one accept term (`route.origin-as in … && route.prefix in …`), and an unconditional reject tail |
 | `datasets/client-<id>-origins.list` | Sorted, deduplicated origin ASNs (IRR members plus `white_list_asn`), one canonical entry per line |
 | `datasets/client-<id>-prefixes.list` | Sorted, deduplicated ordinary IRR prefix members plus `white_list_pref` entries (subtree unless bounded, as arouteserver reads them), one canonical entry per line |
@@ -476,8 +490,11 @@ term because no received AS_SET route reaches import policy: the daemon
 treats an UPDATE whose AS_PATH or AS4_PATH carries an AS_SET or
 AS_CONFED_SET as withdrawn when it decodes it (RFC 9774), so per-client
 origin enforcement never sees an AS_SET-terminated aggregate. Such a route
-gets no policy decision and no reject-cause community (arouteserver 1.23.2
-has no AS_SET reject reason either): `rbgp rib received <member> --rejected`
+gets no policy decision and no reject-cause community (arouteserver
+has no AS_SET reject reason either). arouteserver 1.24 and later render the
+same behavior for BIRD 2.0.8 and later by default (`allow_as_set: False` becomes
+`allow as sets off`, which withdraws the route at decode); 1.23.2 left it to
+the BIRD release's own default. `rbgp rib received <member> --rejected`
 lists it with reason `treat_as_withdraw`, and it is counted in
 `bgp_update_malformed_causes_total{reason="as_set_prohibited"}`.
 
@@ -555,17 +572,26 @@ Refused knobs: RTT-based communities and `rtt_thresholds` (ARouteServer
 expands policy at build time from each client's `rtt` value, which its
 `rtt_getter_path` program can populate; the renderer does not consume or
 expand that input; permanent), configured
-`communities.rpki_bgp_origin_validation_not_performed` tagging (the renderer
+`communities.rpki_bgp_origin_validation_not_performed` or
+`communities.rpki_aspa_verification_not_performed` tagging (the renderer
 cannot reproduce its tagging and inbound anti-spoof scrubbing), `next_hop.policy` other
 than `strict`
 (`same-as` needs the deferred fleet-inventory mode), `reject_policy`
 `tag` (it accepts invalid routes into the master table), `prepend_rs_as`,
 `perform_graceful_shutdown`,
+ `filtering.allow_as_set: True` and an enabled
+ `filtering.rpki_aspa_verification`, general or per client,
+ `rfc1997_wellknown_communities.policy: rfc1997` (the rendered sessions pass
+ NO_EXPORT through to members, as the default `pass` does),
+ a nonzero `graceful_shutdown.local_pref` while graceful shutdown is enabled
+ (the daemon always applies LOCAL_PREF 0),
+ any configured entry of `communities` the renderer does not know,
  per-client `black_list_pref` (dropping a black list would fail open),
  per-client `attach_custom_communities` (the attached communities are not
  rendered),
  an `ext` form or a malformed value of any community shared hygiene scrubs
  (the `*_validated_*` tags, `rpki_bgp_origin_validation_valid`/`unknown`/`invalid`,
+ `rpki_aspa_verification_valid`/`unknown`/`invalid`,
  `reject_cause_map_*`, and `custom_communities` entries),
  enabled `irrdb.use_arin_bulk_whois_data` or `irrdb.use_registrobr_bulk_whois_data`
  (registry whois-dump prefixes are not rendered; dropping them would reject
@@ -659,13 +685,14 @@ origin is still accepted and the generated self-check for that case expects
 state. A blackhole request still needs the IRR blackhole cover, since the
 blackhole terms run first.
 
-The general `irrdb` section is parsed strictly. An unknown key there, or under
-one of its three `use_*` options, fails the render with exit 1 naming the key,
-because each of those options changes which routes arouteserver accepts. The
-same holds for every client's `cfg` mapping, its `filtering` map, and the
-`irrdb`, `max_prefix`, `roles`, and `rpki_bgp_origin_validation` maps under it,
-so a new client option at those levels fails the render instead of being
-dropped.
+The whole `cfg` section and every `clients` entry are parsed strictly: an
+unknown key at any level the renderer reads fails the render with exit 1 naming
+the key, so an option a later arouteserver adds is not dropped. Settings that
+only say where arouteserver fetches its data are accepted and not looked into,
+because the context already holds the result: `cfg.rpki_roas`,
+`cfg.rpki_aspas`, `filtering.never_via_route_servers`, the `peering_db` maps
+under `max_prefix`, and a client's `as_sets`. Extra keys on an `irrdb_info`
+bundle are ignored too; arouteserver puts only labels there.
 
 ARouteServer resolves every client option over the general one before the
 dump, so per-client values are read client-first:
@@ -700,6 +727,48 @@ dump, so per-client values are read client-first:
 The M106 differential covers the password and strict-role rows against
 arouteserver-rendered BIRD.
 
+### ASPA verification
+
+`filtering.rpki_aspa_verification.enabled: True` is refused. arouteserver's
+JSON source and reject cause 16 have no counterpart in the rendered files, so
+the renderer does not claim to reproduce the option. The daemon does verify
+ASPA itself, from RTR caches that speak version 2. To reject ASPA-invalid
+routes, leave the option off in arouteserver and add a
+[site-local](#local-customization) import policy:
+
+```text
+policy site-aspa {
+    term reject-aspa-invalid {
+        if route.aspa == invalid && !(route.communities has BLACKHOLE) { reject }
+    }
+}
+```
+
+with `import_chain = ["site-aspa"]` in the merge file. arouteserver does not
+verify blackhole requests; if the site configures `communities.blackholing`,
+exempt those values as well. The renderer writes the `[rpki]` caches only when
+origin validation or `use_rpki_roas_as_route_objects` is enabled; without
+either, every route reads `unknown` and the term rejects nothing.
+
+### Client RTBH community
+
+With an active blackhole policy, arouteserver 1.27 adds a client's own
+remote-blackholing community (`client_community.std` and `lrg`) to the
+blackhole routes it announces to that client. The values come from
+`clients.yml` or, by default, from PeeringDB; the context carries the result.
+The renderer adds them in that client's blackhole export policy, after it
+removes the site's own markers. `action: add` keeps `BLACKHOLE`;
+`action: replace` removes it, unless the client's own community is
+`65535:666`. Nothing is added for a client with `announce_to_client: False` or
+no community of its own.
+
+A malformed value is refused. So is one in the route server's control range
+(`0:*`, `rs_as:*`, `rs_as:{0,1,101,102,103}:*`) while control communities
+render on: the daemon removes that range after export policy, so the client
+would never receive the community. Configure another value for that client, or
+set its `client_community.peering_db` to `False` if the value came from
+PeeringDB.
+
 The renderer also refuses effective nonzero multihop. An effective
 `rfc8950: true` on an IPv6 session renders the uniform-fleet shape only:
 the session carries both unicast families (`families = ["ipv4_unicast",
@@ -721,6 +790,7 @@ ordinary maximum-length and RPKI rejection only after shared AS-path, bogon,
 and blacklist hygiene. Export policy normalizes standard, large, and extended
 local markers to `BLACKHOLE`, scrubs only those configured local markers,
 honors client-over-general `announce_to_client`, optionally adds `NO_EXPORT`,
+adds the client's own RTBH community,
 and applies the family-specific rewrite. The emitted global setting is
 `honor_blackhole = false`; the renderer never relies on its implicit
 `NO_ADVERTISE` behavior. Unknown policies, malformed markers, and missing or
@@ -737,7 +807,8 @@ the top-level structure — document keys for the single-document form,
 section names for the sectioned report — and refuses on drift, naming
 the added and missing entries; `--allow-shape-drift` proceeds after
 review. The supported shapes are pinned in `EXPECTED_TOP_LEVEL_KEYS`
-and `EXPECTED_SECTION_NAMES` (`src/lib.rs`).
+and `EXPECTED_SECTION_NAMES` (`src/lib.rs`), plus the `rpki_aspas` entries
+arouteserver 1.25 added (`ASPA_TOP_LEVEL_KEYS` and `ASPA_SECTION_NAMES`).
 
 ## Options
 

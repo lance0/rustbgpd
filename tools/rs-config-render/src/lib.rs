@@ -77,10 +77,14 @@ pub const EXPECTED_TOP_LEVEL_KEYS: &[&str] = &[
     "rtt_based_functions_are_used",
 ];
 
+/// Top-level keys arouteserver 1.25 added. A context carries all of them or
+/// none of them.
+pub const ASPA_TOP_LEVEL_KEYS: &[&str] = &["aspa_supported_by_target", "rpki_aspas"];
+
 /// Section names of the supported *sectioned* `template-context`
 /// report, sorted.
 ///
-/// `arouteserver template-context` (pinned against 1.23.2) does not
+/// `arouteserver template-context` (pinned against 1.23.2 and 1.27.0) does not
 /// emit one YAML document: it emits a report of sections, each a
 /// heading line plus a dash underline followed by a YAML fragment.
 /// The section roster is this format's shape, gated exactly like the
@@ -98,6 +102,9 @@ pub const EXPECTED_SECTION_NAMES: &[&str] = &[
     "registrobr_whois_db_records",
     "rpki_roas",
 ];
+
+/// Sections arouteserver 1.25 added to the report.
+pub const ASPA_SECTION_NAMES: &[&str] = &["rpki_aspas"];
 
 /// Members of the invalid-ASN set: 0, AS_TRANS (23456), the 16-bit
 /// documentation / private / reserved block (64496-65551), and the
@@ -344,9 +351,12 @@ struct ValidatedSite {
 }
 
 // ---------------------------------------------------------------------------
-// Context model — only the fields the renderer consumes. Parsing is
-// permissive about extra fields (the fingerprint gate owns shape
-// drift detection at the top level).
+// Context model. Everything under `cfg` and `clients` rejects an unknown key,
+// so an option a later arouteserver adds fails the parse instead of being
+// dropped. A field with a leading underscore is a known option that needs no
+// rendering; its comment says why. Two structs stay permissive: `Context`
+// (the fingerprint gate owns the top-level keys) and `IrrdbBundle` (extra
+// keys there are labels, not options).
 // ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
@@ -366,6 +376,7 @@ struct Context {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Cfg {
     rs_as: u32,
     router_id: RouterId,
@@ -384,9 +395,17 @@ struct Cfg {
     #[serde(default)]
     rfc8950: bool,
     #[serde(default)]
-    graceful_shutdown: Toggle,
+    graceful_shutdown: GracefulShutdown,
     #[serde(default)]
     blackhole_filtering: BlackholeFiltering,
+    #[serde(default)]
+    rfc1997_wellknown_communities: Rfc1997Communities,
+    /// Where arouteserver fetches ROAs; the daemon reads `--rtr-cache`.
+    #[serde(default, rename = "rpki_roas")]
+    _rpki_roas: Option<serde_yaml::Value>,
+    /// Where arouteserver fetches ASPAs; enabled ASPA verification is refused.
+    #[serde(default, rename = "rpki_aspas")]
+    _rpki_aspas: Option<serde_yaml::Value>,
     #[serde(default)]
     rtt_thresholds: Option<serde_yaml::Value>,
     #[serde(default)]
@@ -404,12 +423,30 @@ enum RouterId {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct Toggle {
     #[serde(default)]
     enabled: bool,
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct GracefulShutdown {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    local_pref: u32,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Rfc1997Communities {
+    policy: Option<String>,
+}
+
+/// `blackhole_filtering`, general or per client.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct BlackholeFiltering {
     policy_ipv4: Option<String>,
     policy_ipv6: Option<String>,
@@ -417,14 +454,45 @@ struct BlackholeFiltering {
     rewrite_next_hop_ipv6: Option<String>,
     announce_to_client: Option<bool>,
     add_noexport: Option<bool>,
+    #[serde(default)]
+    client_community: ClientCommunity,
 }
+
+/// The community a client uses to trigger remote blackholing in its own
+/// network. `std` and `lrg` are client-only in arouteserver.
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ClientCommunity {
+    /// PeeringDB lookup switch; arouteserver resolved it into `std`/`lrg`.
+    #[serde(rename = "peering_db")]
+    _peering_db: Option<bool>,
+    action: Option<ClientCommunityAction>,
+    std: Option<String>,
+    lrg: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum ClientCommunityAction {
+    Add,
+    Replace,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct CommunityValues {
     std: Option<String>,
     lrg: Option<String>,
     ext: Option<String>,
+    /// arouteserver's own schema notes about the community.
+    #[serde(rename = "peer_as")]
+    _peer_as: Option<bool>,
+    #[serde(rename = "type")]
+    _type: Option<String>,
 }
+
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Filtering {
     #[serde(default)]
     next_hop: NextHop,
@@ -438,12 +506,21 @@ struct Filtering {
     max_as_path_len: u32,
     #[serde(default = "default_true")]
     reject_invalid_as_in_as_path: bool,
+    /// arouteserver 1.24+. `false`, the default, is what the daemon does.
+    #[serde(default)]
+    allow_as_set: bool,
     #[serde(default)]
     transit_free: Option<TransitFree>,
+    /// Resolved into the top-level `never_via_route_servers_asns`.
+    #[serde(default, rename = "never_via_route_servers")]
+    _never_via_route_servers: Option<serde_yaml::Value>,
     #[serde(default)]
     irrdb: Irrdb,
     #[serde(default)]
     rpki_bgp_origin_validation: RpkiOv,
+    /// arouteserver 1.25+.
+    #[serde(default)]
+    rpki_aspa_verification: AspaVerification,
     #[serde(default)]
     max_prefix: Option<MaxPrefixCfg>,
     #[serde(default)]
@@ -468,26 +545,33 @@ struct Roles {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct NextHop {
     #[serde(default = "default_strict")]
     policy: String,
+    /// Valid only with the `authorized_addresses` policy, which is refused.
+    #[serde(default, rename = "authorized_addresses_list")]
+    _authorized_addresses_list: Option<serde_yaml::Value>,
 }
 
 impl Default for NextHop {
     fn default() -> Self {
         Self {
             policy: default_strict(),
+            _authorized_addresses_list: None,
         }
     }
 }
 
 #[derive(Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 struct PrefLen {
     min: u8,
     max: u8,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TransitFree {
     #[serde(default)]
     action: Option<String>,
@@ -495,9 +579,6 @@ struct TransitFree {
     asns: Option<Vec<u32>>,
 }
 
-/// Unlike the permissive structs around it, an unknown key here fails the
-/// parse: every sibling option changes which routes arouteserver accepts, so a
-/// new one must not be dropped silently.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Irrdb {
@@ -547,6 +628,7 @@ struct IrrdbAlternateSource {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct RpkiOv {
     #[serde(default)]
     enabled: bool,
@@ -554,8 +636,27 @@ struct RpkiOv {
     reject_invalid: bool,
 }
 
+/// `rpki_aspa_verification`, general or per client. `enabled` is refused.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct AspaVerification {
+    #[serde(default)]
+    enabled: Option<bool>,
+    /// Has no effect while verification is off.
+    #[serde(default, rename = "reject_invalid")]
+    _reject_invalid: Option<bool>,
+}
+
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MaxPrefixCfg {
+    /// Limit inputs; arouteserver resolved them into each client's limits.
+    #[serde(default, rename = "peering_db")]
+    _peering_db: Option<serde_yaml::Value>,
+    #[serde(default, rename = "general_limit_ipv4")]
+    _general_limit_ipv4: Option<u32>,
+    #[serde(default, rename = "general_limit_ipv6")]
+    _general_limit_ipv6: Option<u32>,
     #[serde(default)]
     action: Option<String>,
     #[serde(default)]
@@ -565,6 +666,7 @@ struct MaxPrefixCfg {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RejectPolicy {
     #[serde(default = "default_reject")]
     policy: String,
@@ -579,6 +681,7 @@ impl Default for RejectPolicy {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Client {
     id: String,
     asn: u32,
@@ -592,12 +695,16 @@ struct Client {
     /// control communities; refused while those are enforced.
     #[serde(default, rename = "16bit_mapped_asn")]
     mapped_16bit_asn: Option<u32>,
+    /// Measured round-trip time; every RTT-based function is refused.
+    #[serde(default, rename = "rtt")]
+    _rtt: Option<serde_yaml::Value>,
+    /// AS-SET acquisition input; arouteserver resolved it into the bundles.
+    #[serde(default, rename = "as_sets_from_pdb")]
+    _as_sets_from_pdb: Option<serde_yaml::Value>,
     #[serde(default)]
     cfg: ClientCfg,
 }
 
-/// Every ARouteServer client option is modeled, so an unknown key fails the
-/// parse instead of being dropped.
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct ClientCfg {
@@ -626,8 +733,6 @@ struct ClientCfg {
     graceful_shutdown: Option<Toggle>,
 }
 
-/// Like [`Irrdb`], an unknown key fails the parse: a new per-client
-/// filtering option must not be dropped silently.
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct ClientFiltering {
@@ -644,7 +749,11 @@ struct ClientFiltering {
     #[serde(default)]
     reject_invalid_as_in_as_path: Option<bool>,
     #[serde(default)]
+    allow_as_set: Option<bool>,
+    #[serde(default)]
     rpki_bgp_origin_validation: Option<ClientRpkiOv>,
+    #[serde(default)]
+    rpki_aspa_verification: AspaVerification,
     #[serde(default)]
     roles: Option<Roles>,
     #[serde(default)]
@@ -741,6 +850,7 @@ impl AsnLit {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PrefixEntry {
     prefix: String,
     length: u8,
@@ -851,14 +961,21 @@ pub fn expected_fingerprint() -> String {
 }
 
 /// Gate a found key/section roster against a pinned one; on drift,
-/// refuse (or warn under `--allow-shape-drift`). Returns the found
-/// fingerprint.
+/// refuse (or warn under `--allow-shape-drift`). A roster naming any of
+/// `aspa_keys` is held to the arouteserver 1.25+ shape, which has them all.
+/// Returns the found fingerprint.
 fn gate_shape(
     found_keys: &[String],
-    expected_keys: &[&str],
+    base_keys: &[&str],
+    aspa_keys: &[&str],
     opts: &Options,
     warnings: &mut Vec<String>,
 ) -> Result<String, RenderError> {
+    let mut expected_keys = base_keys.to_vec();
+    if found_keys.iter().any(|k| aspa_keys.contains(&k.as_str())) {
+        expected_keys.extend_from_slice(aspa_keys);
+        expected_keys.sort_unstable();
+    }
     let expected_list: Vec<String> = expected_keys.iter().map(|k| (*k).to_owned()).collect();
     let expected = shape_fingerprint(&expected_list);
     let found_fingerprint = shape_fingerprint(found_keys);
@@ -915,7 +1032,13 @@ fn ingest_single_document(
         .collect::<Result<_, _>>()?;
     found_keys.sort();
 
-    let fingerprint = gate_shape(&found_keys, EXPECTED_TOP_LEVEL_KEYS, opts, warnings)?;
+    let fingerprint = gate_shape(
+        &found_keys,
+        EXPECTED_TOP_LEVEL_KEYS,
+        ASPA_TOP_LEVEL_KEYS,
+        opts,
+        warnings,
+    )?;
     Ok((value, fingerprint))
 }
 
@@ -1054,7 +1177,13 @@ fn ingest_sectioned(
     let sections = split_sections(input)?;
     let mut names: Vec<String> = sections.iter().map(|(name, _)| name.clone()).collect();
     names.sort();
-    let fingerprint = gate_shape(&names, EXPECTED_SECTION_NAMES, opts, warnings)?;
+    let fingerprint = gate_shape(
+        &names,
+        EXPECTED_SECTION_NAMES,
+        ASPA_SECTION_NAMES,
+        opts,
+        warnings,
+    )?;
 
     let mut root = serde_yaml::Mapping::new();
     for (name, body) in sections {
@@ -1145,6 +1274,10 @@ struct ResolvedBlackhole {
     announce: bool,
     add_noexport: bool,
     markers: Vec<(CommunityKind, String)>,
+    /// The client's own RTBH communities, added to announced blackhole routes.
+    client_communities: Vec<(CommunityKind, String)>,
+    /// `client_community.action: replace`: announce without BLACKHOLE.
+    replace_blackhole: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CommunityKind {
@@ -1652,22 +1785,22 @@ fn check_refusals(ctx: &Context, opts: &Options) -> Result<(), RenderError> {
             ));
         }
     }
-    const RPKI_NOT_PERFORMED: &str = "rpki_bgp_origin_validation_not_performed";
-    if cfg
-        .communities
-        .get(RPKI_NOT_PERFORMED)
-        .is_some_and(community_configured)
-    {
-        refusals.push(format!(
-            "communities.{RPKI_NOT_PERFORMED} is configured; unsupported tagging/scrubbing cannot be rendered"
-        ));
+    for name in NOT_PERFORMED_COMMUNITIES {
+        if cfg.communities.get(name).is_some_and(community_configured) {
+            refusals.push(format!(
+                "communities.{name} is configured; unsupported tagging/scrubbing cannot be rendered"
+            ));
+        }
     }
-    for name in [
-        "origin_present_in_as_set",
-        "origin_not_present_in_as_set",
-        "prefix_present_in_as_set",
-        "prefix_not_present_in_as_set",
-    ] {
+    for (name, value) in &cfg.communities {
+        if community_configured(value) && !known_community(name) {
+            refusals.push(format!(
+                "communities.{name} is configured, but this renderer does not know that \
+                 community; unset it"
+            ));
+        }
+    }
+    for name in IRR_RESULT_COMMUNITIES {
         if cfg.communities.get(name).is_some_and(community_configured) {
             refusals.push(format!(
                 "communities.{name} is configured; unsupported IRR result tagging cannot be rendered"
@@ -1716,7 +1849,45 @@ fn check_refusals(ctx: &Context, opts: &Options) -> Result<(), RenderError> {
         );
     }
 
+    if cfg.graceful_shutdown.enabled && cfg.graceful_shutdown.local_pref != 0 {
+        refusals.push(format!(
+            "graceful_shutdown.local_pref={} is not rendered; the daemon always applies \
+             LOCAL_PREF 0 to GRACEFUL_SHUTDOWN routes; set it to 0",
+            cfg.graceful_shutdown.local_pref
+        ));
+    }
+    if let Some(policy) = cfg.rfc1997_wellknown_communities.policy.as_deref()
+        && policy != "pass"
+    {
+        refusals.push(format!(
+            "rfc1997_wellknown_communities.policy `{policy}` is not rendered; the rendered \
+             sessions pass NO_EXPORT through to members; set it to `pass`"
+        ));
+    }
+    if filtering.allow_as_set {
+        refusals.push(
+            "filtering.allow_as_set=true is not rendered; the daemon treats every route with \
+             an AS_SET in its AS_PATH as withdrawn (RFC 9774); set it to False"
+                .to_owned(),
+        );
+    }
+    if filtering.rpki_aspa_verification.enabled == Some(true) {
+        refusals.push(
+            "filtering.rpki_aspa_verification is enabled, but ASPA verification is not \
+             rendered; set enabled to False and reject ASPA-invalid routes with a \
+             site-local import policy instead (see \"ASPA verification\" in the README)"
+                .to_owned(),
+        );
+    }
+
     let blackhole = &cfg.blackhole_filtering;
+    if blackhole.client_community.std.is_some() || blackhole.client_community.lrg.is_some() {
+        refusals.push(
+            "general: blackhole_filtering.client_community.std and lrg can be set only on a \
+             client"
+                .to_owned(),
+        );
+    }
     for (name, policy) in [
         ("policy_ipv4", &blackhole.policy_ipv4),
         ("policy_ipv6", &blackhole.policy_ipv6),
@@ -1845,8 +2016,12 @@ fn check_refusals(ctx: &Context, opts: &Options) -> Result<(), RenderError> {
             || client.cfg.blackhole_filtering.add_noexport.is_some()
         {
             refusals.push(format!(
-                "{scope}: only blackhole_filtering.announce_to_client may be overridden"
+                "{scope}: only blackhole_filtering.announce_to_client and client_community may \
+                 be overridden"
             ));
+        }
+        if let Some(resolved) = resolve_blackhole(ctx, client, ipv6) {
+            check_client_community(cfg, &resolved, &scope, &mut refusals);
         }
         if let Some(next_hop) = &client.cfg.filtering.next_hop {
             check_next_hop_policy(
@@ -1959,6 +2134,22 @@ fn check_client_overrides(ctx: &Context, client: &Client, scope: &str, refusals:
     {
         refusals.push(shared("reject_invalid_as_in_as_path"));
     }
+    // General `allow_as_set` and ASPA verification are refused once, at the
+    // general level.
+    if filtering.allow_as_set == Some(true) && !general.allow_as_set {
+        refusals.push(format!(
+            "{scope}: allow_as_set=true is not rendered; the daemon treats every route with \
+             an AS_SET in its AS_PATH as withdrawn (RFC 9774); set it to False"
+        ));
+    }
+    if filtering.rpki_aspa_verification.enabled == Some(true)
+        && general.rpki_aspa_verification.enabled != Some(true)
+    {
+        refusals.push(format!(
+            "{scope}: rpki_aspa_verification is enabled, but ASPA verification is not \
+             rendered; set enabled to False"
+        ));
+    }
     let rpki = &general.rpki_bgp_origin_validation;
     if rpki.enabled
         && filtering
@@ -2042,13 +2233,45 @@ const VALIDATION_TAGS: [(&str, &str, &str); 4] = [
     ),
 ];
 
-/// arouteserver's internal RPKI origin-validation communities as
+/// "Validation not performed" tags arouteserver adds to every route while the
+/// validation is off, and to blackhole requests while it is on.
+const NOT_PERFORMED_COMMUNITIES: [&str; 2] = [
+    "rpki_bgp_origin_validation_not_performed",
+    "rpki_aspa_verification_not_performed",
+];
+
+const IRR_RESULT_COMMUNITIES: [&str; 4] = [
+    "origin_present_in_as_set",
+    "origin_not_present_in_as_set",
+    "prefix_present_in_as_set",
+    "prefix_not_present_in_as_set",
+];
+
+/// True for a built-in community this renderer renders, scrubs, or refuses
+/// under its own message. Anything else is refused when configured, so a
+/// community a later arouteserver adds is not dropped.
+fn known_community(name: &str) -> bool {
+    name.contains("rtt")
+        || name.starts_with("reject_cause_map_")
+        || matches!(
+            name,
+            "blackholing" | "reject_cause" | "rejected_route_announced_by"
+        )
+        || NOT_PERFORMED_COMMUNITIES.contains(&name)
+        || IRR_RESULT_COMMUNITIES.contains(&name)
+        || UNSUPPORTED_CONTROL_COMMUNITIES.contains(&name)
+        || VALIDATION_TAGS.iter().any(|(tag, _, _)| *tag == name)
+        || RPKI_STATE_COMMUNITIES.iter().any(|(tag, _)| *tag == name)
+        || control_matrix(0).iter().any(|(tag, _, _)| *tag == name)
+}
+
+/// arouteserver's internal RPKI origin-validation and ASPA communities as
 /// `(key, scrub term)`. The renderer never sets them, and it adds no RFC 8097
 /// validation-state extended community either: route-server-client export
 /// keeps extended communities, so any tag would reach every member.
 /// `scrub_communities_in()` removes them on receipt, so a member-sent copy
 /// must not reach other clients.
-const RPKI_OV_COMMUNITIES: [(&str, &str); 3] = [
+const RPKI_STATE_COMMUNITIES: [(&str, &str); 6] = [
     ("rpki_bgp_origin_validation_valid", "scrub-rpki-ov-valid"),
     (
         "rpki_bgp_origin_validation_unknown",
@@ -2058,11 +2281,14 @@ const RPKI_OV_COMMUNITIES: [(&str, &str); 3] = [
         "rpki_bgp_origin_validation_invalid",
         "scrub-rpki-ov-invalid",
     ),
+    ("rpki_aspa_verification_valid", "scrub-rpki-aspa-valid"),
+    ("rpki_aspa_verification_unknown", "scrub-rpki-aspa-unknown"),
+    ("rpki_aspa_verification_invalid", "scrub-rpki-aspa-invalid"),
 ];
 
 /// Every configured community `scrub_communities_in()` removes on receipt that
 /// shared hygiene scrubs, as `(section, key, values)`: the outbound
-/// `*_validated_*` tags, the internal RPKI origin-validation and
+/// `*_validated_*` tags, the internal RPKI origin-validation, ASPA and
 /// `reject_cause_map_*` communities, and every `custom_communities` entry.
 /// `reject_cause` is internal too, but its `dyn_val` form has no rpol
 /// removal pattern.
@@ -2070,7 +2296,7 @@ fn scrubbed_communities(cfg: &Cfg) -> Vec<(&'static str, &str, &CommunityValues)
     let fixed = VALIDATION_TAGS
         .iter()
         .map(|(name, _, _)| *name)
-        .chain(RPKI_OV_COMMUNITIES.iter().map(|(name, _)| *name))
+        .chain(RPKI_STATE_COMMUNITIES.iter().map(|(name, _)| *name))
         .filter_map(|name| Some((name, cfg.communities.get(name)?)));
     let reject_cause_map = cfg
         .communities
@@ -2349,18 +2575,18 @@ fn render_reject_communities(
             refusals.push("communities.reject_cause must place dyn_val exactly last".to_owned());
         }
     }
-    for (name, values) in ctx
-        .cfg
-        .communities
-        .iter()
-        .filter(|(name, _)| name.starts_with("reject_cause_map_"))
-    {
+    for (name, values) in ctx.cfg.communities.iter().filter(|(name, values)| {
+        name.starts_with("reject_cause_map_") && community_configured(values)
+    }) {
         if name[17..]
             .parse::<u8>()
             .ok()
             .is_none_or(|code| !(1..=15).contains(&code))
         {
-            refusals.push(format!("communities.{name} has a cause outside 1..15"));
+            refusals.push(format!(
+                "communities.{name} has a cause outside 1..15, which a rendered policy never \
+                 reports; unset it"
+            ));
         }
         if values.ext.is_some() {
             refusals.push(format!("communities.{name}.ext is unsupported"));
@@ -2719,19 +2945,74 @@ fn resolve_blackhole(ctx: &Context, client: &Client, ipv6: bool) -> Option<Resol
     } else {
         &cfg.rewrite_next_hop_ipv4
     };
+    let announce = client
+        .cfg
+        .blackhole_filtering
+        .announce_to_client
+        .unwrap_or(cfg.announce_to_client.unwrap_or(true));
+    let community = &client.cfg.blackhole_filtering.client_community;
+    let client_communities: Vec<_> = [
+        (CommunityKind::Standard, &community.std),
+        (CommunityKind::Large, &community.lrg),
+    ]
+    .into_iter()
+    .filter_map(|(kind, value)| value.clone().map(|value| (kind, value)))
+    .filter(|_| announce)
+    .collect();
+    let action = community.action.or(cfg.client_community.action);
     Some(ResolvedBlackhole {
         ipv6,
         rewrite_next_hop: (policy == "rewrite-next-hop")
             .then(|| rewrite.clone())
             .flatten(),
-        announce: client
-            .cfg
-            .blackhole_filtering
-            .announce_to_client
-            .unwrap_or(cfg.announce_to_client.unwrap_or(true)),
+        announce,
         add_noexport: cfg.add_noexport.unwrap_or(false),
         markers,
+        // As upstream, a client whose own community is BLACKHOLE keeps it.
+        replace_blackhole: action == Some(ClientCommunityAction::Replace)
+            && !client_communities.is_empty()
+            && community.std.as_deref() != Some("65535:666"),
+        client_communities,
     })
+}
+
+/// A client RTBH community renders only if the daemon would deliver it. The
+/// control-community scrub runs after export policy and would remove one in
+/// the control range; arouteserver adds it after its own scrub.
+fn check_client_community(
+    cfg: &Cfg,
+    blackhole: &ResolvedBlackhole,
+    scope: &str,
+    refusals: &mut Vec<String>,
+) {
+    let rs_as = u64::from(cfg.rs_as);
+    for (kind, value) in &blackhole.client_communities {
+        let (key, parts, max) = if *kind == CommunityKind::Standard {
+            ("std", 2, u64::from(u16::MAX))
+        } else {
+            ("lrg", 3, u64::from(u32::MAX))
+        };
+        if !valid_reject_community(value, parts, max, false) {
+            refusals.push(format!(
+                "{scope}: blackhole_filtering.client_community.{key} `{value}` is malformed"
+            ));
+            continue;
+        }
+        let fields: Vec<u64> = value.split(':').filter_map(|v| v.parse().ok()).collect();
+        let scrubbed = if *kind == CommunityKind::Standard {
+            fields[0] != 65535 && (fields[0] == 0 || fields[0] == rs_as)
+        } else {
+            fields[0] == rs_as && matches!(fields[1], 0 | 1 | 101..=103)
+        };
+        if scrubbed && control_communities_enabled(cfg) {
+            refusals.push(format!(
+                "{scope}: blackhole_filtering.client_community.{key} `{value}` is one of the \
+                 route server's control communities, which the daemon removes from every \
+                 announcement; use a community outside that range, or set \
+                 client_community.peering_db to False if PeeringDB supplied it"
+            ));
+        }
+    }
 }
 
 fn collect_warnings(ctx: &Context, warnings: &mut Vec<String>) {
@@ -3024,33 +3305,43 @@ fn site_chains(
 }
 
 fn blackhole_export_key(b: &ResolvedBlackhole) -> String {
-    let markers = b
-        .markers
-        .iter()
-        .map(|(k, v)| {
-            let v = if matches!(k, CommunityKind::Large) && !v.starts_with("LC:") {
-                format!("LC:{v}")
-            } else {
-                v.clone()
-            };
-            format!(
-                "{}:{v}",
-                match k {
-                    CommunityKind::Standard => "s",
-                    CommunityKind::Large => "l",
-                    CommunityKind::Extended => "e",
-                }
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    format!(
+    let spell = |communities: &[(CommunityKind, String)]| {
+        communities
+            .iter()
+            .map(|(k, v)| {
+                let v = if matches!(k, CommunityKind::Large) && !v.starts_with("LC:") {
+                    format!("LC:{v}")
+                } else {
+                    v.clone()
+                };
+                format!(
+                    "{}:{v}",
+                    match k {
+                        CommunityKind::Standard => "s",
+                        CommunityKind::Large => "l",
+                        CommunityKind::Extended => "e",
+                    }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let mut key = format!(
         "{}|{}|{}|{}",
         b.announce,
         b.add_noexport,
         b.rewrite_next_hop.as_deref().unwrap_or(""),
-        markers
-    )
+        spell(&b.markers)
+    );
+    if !b.client_communities.is_empty() {
+        let _ = write!(
+            key,
+            "|{}|{}",
+            spell(&b.client_communities),
+            b.replace_blackhole
+        );
+    }
+    key
 }
 
 fn export_policy_names(
@@ -3073,18 +3364,27 @@ fn export_policy_names(
 }
 
 fn render_blackhole_export_toml(out: &mut String, name: &str, key: &str) {
-    let mut parts = key.splitn(4, '|');
+    let mut parts = key.split('|');
     let announce = parts.next() == Some("true");
     let noexport = parts.next() == Some("true");
     let next_hop = parts.next().unwrap_or_default();
-    let marker_blob = parts.next().unwrap_or_default();
-    let markers: Vec<&str> = marker_blob
-        .split(',')
-        .filter_map(|m| m.split_once(':').map(|(_, v)| v))
-        .collect();
+    fn values(blob: Option<&str>) -> Vec<&str> {
+        blob.unwrap_or_default()
+            .split(',')
+            .filter_map(|m| m.split_once(':').map(|(_, v)| v))
+            .collect()
+    }
+    let markers = values(parts.next());
+    let client_communities = values(parts.next());
+    let replace_blackhole = parts.next() == Some("true");
     let mut matches = vec!["BLACKHOLE"];
     matches.extend(markers.iter().copied());
+    // Removal runs before addition, so a client community that is also a
+    // local marker is still announced.
     let mut removes = markers.clone();
+    if replace_blackhole {
+        removes.push("BLACKHOLE");
+    }
     removes.sort_unstable();
     removes.dedup();
     let _ = writeln!(
@@ -3099,10 +3399,14 @@ fn render_blackhole_export_toml(out: &mut String, name: &str, key: &str) {
             if announce { "permit" } else { "deny" }
         );
         if announce {
-            let mut adds = vec!["BLACKHOLE"];
+            let mut adds = Vec::new();
+            if !replace_blackhole {
+                adds.push("BLACKHOLE");
+            }
             if noexport {
                 adds.push("NO_EXPORT");
             }
+            adds.extend(client_communities.iter().copied());
             let _ = writeln!(
                 out,
                 "set_community_add = [{}]",
@@ -3180,7 +3484,7 @@ fn render_hygiene(ctx: &Context, fingerprint: &str) -> String {
             );
         }
     }
-    for (name, term) in RPKI_OV_COMMUNITIES {
+    for (name, term) in RPKI_STATE_COMMUNITIES {
         let tag = configured_tag(ctx, name);
         if !tag.is_empty() {
             scrubbed.extend(tag.iter().cloned());

@@ -386,3 +386,36 @@ fn cli_flag_and_fail_stale_matrix() {
         assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1, "{name}");
     }
 }
+
+#[test]
+/// The README's replacement for the refused `rpki_aspa_verification` option.
+fn readme_aspa_policy_renders_and_rejects_invalid_paths() {
+    let readme = include_str!("../README.md");
+    let start = readme.find("policy site-aspa {").expect("README policy");
+    let policy = &readme[start..start + readme[start..].find("```").unwrap()];
+    let rendered = render_site_local(
+        &healthy_context(),
+        &opts(),
+        &input(
+            "[policy]\nimport_chain = [\"site-aspa\"]",
+            &[("aspa.rpol", policy)],
+        ),
+    )
+    .expect("the README policy is accepted");
+    let config = &rendered.files["config.toml"];
+    assert!(config.contains("\"rs-hygiene\", \"site-aspa\", \"client-as4242-1\""));
+    assert!(config.contains("[[rpki.cache_servers]]"));
+    let report = rustbgpd_policy::rpol::check_rpol(&format!(
+        "{policy}
+test invalid {{ route {{ prefix 203.0.113.0/24; aspa invalid }} expect site-aspa == reject }}
+test unknown {{ route {{ prefix 203.0.113.0/24; aspa unknown }} expect site-aspa == accept }}
+test blackhole {{ route {{ prefix 203.0.113.1/32; aspa invalid; communities [BLACKHOLE] }} expect site-aspa == accept }}
+"
+    ));
+    assert!(
+        report.is_ok(),
+        "{:?} {:?}",
+        report.diagnostics,
+        report.tests
+    );
+}
