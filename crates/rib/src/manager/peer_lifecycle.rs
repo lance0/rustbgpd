@@ -4156,7 +4156,10 @@ impl RibManager {
                     checkpoint_at("initial_group_replay");
                     if route.peer == peer
                         || self.selection_deferred(route.afi_safi())
-                        || !super::update_groups::rt_passes(rtc_filter.as_ref(), route)
+                        || !super::update_groups::rt_passes(
+                            rtc_filter.as_ref(),
+                            group.vpn_rt_ecs(route),
+                        )
                     {
                         continue;
                     }
@@ -4726,7 +4729,10 @@ impl RibManager {
                         self.selection_deferred(route.afi_safi())
                             && route.peer != peer
                             && (!group.rtc_negotiated()
-                                || super::update_groups::rt_passes(filter.as_ref(), route))
+                                || super::update_groups::rt_passes(
+                                    filter.as_ref(),
+                                    group.vpn_rt_ecs(route),
+                                ))
                     })
             });
         let selection_initial_pending = late_release_join || omitted_unicast || omitted_vpn;
