@@ -97,6 +97,9 @@ pub mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::LinuxDataplane;
 
+#[cfg(all(target_os = "linux", debug_assertions))]
+pub use linux::FdbRequestCounts;
+
 #[cfg(target_os = "linux")]
 pub use linux::admin_link::{AdminLinkState, AdminLinks};
 

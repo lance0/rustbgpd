@@ -59,6 +59,7 @@ use rustbgpd_evpn::{EvpnInstanceId, MacAddress};
 use crate::error::DataplaneError;
 
 use super::links::{FdbVxlanTarget, LinkCache, unique_fdb_vxlan_target_for_vni};
+use super::request::FdbRequest;
 
 /// `NDA_NH_ID` (kind = 13). Not exposed as a typed variant by
 /// `netlink-packet-route 0.32.1`; emit via the `Other(DefaultNla)`
@@ -82,6 +83,7 @@ const NUD_NOARP_PERMANENT: u16 = 0x40 | 0x80;
 ///   classification on netlink failure.
 pub(crate) async fn apply_install_fdb_nhg_row(
     handle: &Handle,
+    fdb_request: &mut FdbRequest,
     cache: &LinkCache,
     vni: EvpnInstanceId,
     mac: MacAddress,
@@ -90,7 +92,7 @@ pub(crate) async fn apply_install_fdb_nhg_row(
 ) -> Result<(), DataplaneError> {
     let target = check_cve_guard_and_get_target(cache, vni)?;
     super::links::confirm_fdb_vxlan_target(handle, target, vni).await?;
-    super::fdb::guard_foreign_fdb(handle, cache, vni, mac, vlan).await?;
+    super::fdb::guard_foreign_fdb(fdb_request, cache, &target, vni, mac, vlan).await?;
 
     // `add_bridge` only supplies the transport; the full message
     // shape comes from the pure builder so it unit-tests without a
@@ -162,6 +164,7 @@ fn build_fdb_nhg_message(
 /// - Kernel-classified errors per [`super::fdb::classify_apply_error`].
 pub(crate) async fn apply_remove_fdb_nhg_row(
     handle: &Handle,
+    fdb_request: &mut FdbRequest,
     cache: &LinkCache,
     vni: EvpnInstanceId,
     mac: MacAddress,
@@ -169,7 +172,7 @@ pub(crate) async fn apply_remove_fdb_nhg_row(
 ) -> Result<(), DataplaneError> {
     let target = unique_fdb_vxlan_target_for_vni(cache, vni)?;
     super::links::confirm_fdb_vxlan_target(handle, target, vni).await?;
-    super::fdb::guard_foreign_fdb(handle, cache, vni, mac, vlan).await?;
+    super::fdb::guard_foreign_fdb(fdb_request, cache, &target, vni, mac, vlan).await?;
 
     let mut msg = NeighbourMessage::default();
     msg.header.family = AddressFamily::Bridge;
