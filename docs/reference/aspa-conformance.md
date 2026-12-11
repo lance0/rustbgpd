@@ -8,6 +8,11 @@ with the RTR transport rows against draft-ietf-sidrops-8210bis. Every
 row cites the code, test, or interop receipt that backs its status, and
 a "Partial" row says exactly what is and is not implemented.
 
+rustbgpd is listed in the Implementation Status section of
+[draft-ietf-sidrops-aspa-verification-33](https://datatracker.ietf.org/doc/html/draft-ietf-sidrops-aspa-verification-33#section-9).
+That section is removed when the draft becomes an RFC, so the link is to
+this revision; the rows below still target draft-31.
+
 The one-line summary: rustbgpd implements the draft-31 verification
 procedures with role-aware direction selection and detailed
 diagnostics, keeps AS 0 in a merged provider set where §5.3 now
