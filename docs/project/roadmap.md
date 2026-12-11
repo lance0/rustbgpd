@@ -300,6 +300,20 @@ cap from sending an early VPN End-of-RIB during selection deferral. It
 updates `serde_json` for two advisories, publishes no library crate and keeps
 wire 0.28.0, FSM 0.15.1 and RPKI 0.10.1. It ships on its per-change
 regression tests and main CI; no flagship receipt covers it.
+v0.87.0 (2026-12-11) is a minor release that moves native gRPC mTLS and
+`rbgp` to TLS 1.3 with `X25519MLKEM768` (P-384 fallback), gates inbound GTSM
+reads until the peer acknowledges `OPEN`, restricts `DiffRuntimeConfig` and
+`PlanConfigTransaction` to `operator_only`, and adds keyset pagination for
+neighbor, dynamic-neighbor, peer-group, and rejected-route listings alongside
+a 3 MiB page budget for EVPN events and a 1 MiB queued-output budget for gNMI
+`Subscribe`. It defers static link-local neighbors whose interface is missing
+at startup, improves reload wait pacing and BMP statistics scalability,
+validates iBGP and locally injected empty-`AS_PATH` origins against the local
+ASN, tightens FlowSpec, VPNv6, and export `set_next_hop` validation, and
+fixes graceful-restart reconnect, BFD, and Linux EVPN dataplane edge cases.
+It publishes `rustbgpd-wire` 0.29.0, `rustbgpd-fsm` 0.16.0, and
+`rustbgpd-rpki` 0.11.0. It ships on its per-change regression tests and main
+CI; no flagship receipt covers it.
 Under the [release checklist](release-checklist.md#flagship-operating-proof), a
 qualifying 24-hour management-load soak on the selected candidate is what a
 flagship operating claim requires; a release may ship without one when this
