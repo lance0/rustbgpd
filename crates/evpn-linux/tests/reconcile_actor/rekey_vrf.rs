@@ -265,3 +265,96 @@ async fn rekey_with_a_changed_route_value_preserves_the_replacement() {
     );
     h.shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn migration_then_rekey_withdraws_resolution_rows() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    let base = l3_ip_vrfs();
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+    publish_l3(&mut h, 1, &base, l3_desired_prefixes(&base)).await;
+    assert_eq!(l3_kernel_rows(&h.handle), (true, true, true));
+
+    let migrated = l3_vrf_with_vni(101, "vrf101", 301, "l3vxlan101");
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_on(301));
+    publish_l3(&mut h, 2, &migrated, l3_desired_prefixes(&migrated)).await;
+    assert!(h.handle.kernel_has_l3_route(301, l3_prefix()));
+    assert_eq!(l3_kernel_rows(&h.handle), (false, true, true));
+
+    let successor = IpVrfId::new(202).unwrap();
+    h.handle.set_ip_vrf_status(successor, l3_ready_on(301));
+    h.handle.set_l3vxlan_ifindex(successor, L3_IFINDEX);
+    let rekeyed = l3_vrf_with_vni(202, "vrf101", 301, "l3vxlan101");
+    publish_l3(&mut h, 3, &rekeyed, RemoteIpPrefixTable::new()).await;
+    assert!(!h.handle.kernel_has_l3_route(301, l3_prefix()));
+    assert_eq!(l3_kernel_rows(&h.handle), (false, false, false));
+    h.shutdown().await;
+}
+
+async fn adopt_rows(vrfs: &IpVrfTable) -> Harness {
+    let mut h = Harness::spawn(ReconcileActorConfig {
+        l3_adoption_reap_deferral: Duration::from_secs(60),
+        ..ReconcileActorConfig::for_tests()
+    });
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+    pre_load_l3_marker_rows(&h.handle);
+    publish_l3(&mut h, 1, vrfs, RemoteIpPrefixTable::new()).await;
+    assert_eq!(l3_kernel_rows(&h.handle), (true, true, true));
+    h
+}
+
+#[tokio::test(start_paused = true)]
+async fn removed_vrf_adoption_reaps_once_and_stops_redumping() {
+    let remaining = l3_vrf_with_vni(102, "vrf102", 202, "l3vxlan102");
+    let mut both = l3_ip_vrfs();
+    both.insert(remaining.iter().next().unwrap().clone())
+        .unwrap();
+    let mut h = adopt_rows(&both).await;
+    publish_l3(&mut h, 2, &remaining, RemoteIpPrefixTable::new()).await;
+    h.handle
+        .inject_failure_io(Some(DataplaneOp::RemoveRemoteIpRoute {
+            vrf_id: l3_vrf_id(),
+            prefix: l3_prefix(),
+            table_id: L3_TABLE_ID,
+            l3vxlan_ifindex: L3_IFINDEX,
+            next_hop: ipa("10.0.0.2"),
+        }));
+    let before_reap = h.handle.apply_count();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    h.next_report().await;
+    assert_eq!(l3_kernel_rows(&h.handle), (true, true, true));
+    assert_eq!(h.handle.apply_count(), before_reap + 1);
+    publish_l3(&mut h, 3, &remaining, RemoteIpPrefixTable::new()).await;
+    assert_eq!(l3_kernel_rows(&h.handle), (false, false, false));
+    let before = h.handle.l3_adoption_dump_calls();
+    for generation in 4..14 {
+        publish_l3(&mut h, generation, &remaining, RemoteIpPrefixTable::new()).await;
+    }
+    assert!(
+        h.handle.l3_adoption_dump_calls() - before <= 10,
+        "settled receipts must not force a second census per generation"
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn adopted_route_replaced_before_reap_is_spared() {
+    let vrfs = l3_ip_vrfs();
+    let mut h = adopt_rows(&vrfs).await;
+    let replacement = ipa("10.0.0.9");
+    h.handle
+        .pre_load_l3_route(L3_TABLE_ID, l3_prefix(), L3_IFINDEX, replacement, true);
+    tokio::time::advance(Duration::from_secs(61)).await;
+    publish_l3(&mut h, 2, &vrfs, RemoteIpPrefixTable::new()).await;
+    assert_eq!(
+        l3_kernel_rows(&h.handle),
+        (true, false, false),
+        "the reap ran"
+    );
+    assert_eq!(
+        h.handle.l3_routes()[&(L3_TABLE_ID, l3_prefix())].next_hop,
+        replacement
+    );
+    h.shutdown().await;
+}

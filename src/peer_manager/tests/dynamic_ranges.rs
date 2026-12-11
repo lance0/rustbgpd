@@ -1144,3 +1144,100 @@ async fn enable_refuses_a_dynamic_peer_no_range_admits() {
     }
     panic!("the released member's RIB state is deleted");
 }
+
+async fn create_inside_range(
+    name: &str,
+    group: crate::config::PeerGroupConfig,
+) -> Result<(), rustbgpd_api::peer_types::PeerLifecycleError> {
+    let mut mgr = dynamic_test_manager();
+    mgr.current_config
+        .peer_groups
+        .insert(name.to_string(), group);
+    mgr.current_config
+        .dynamic_neighbors
+        .push(crate::config::DynamicNeighborConfig {
+            prefix: "10.0.0.0/24".to_string(),
+            peer_group: name.to_string(),
+            remote_asn: 0,
+            description: None,
+            tcp_ao: None,
+            bfd: None,
+        });
+    let before = mgr.current_config.neighbors.clone();
+    let outcome = mgr
+        .runtime_create_peer(Box::new(
+            rustbgpd_api::peer_types::PresenceAwareNeighborCreate {
+                address: Some("10.0.0.9".parse().unwrap()),
+                interface: None,
+                remote_asn: 65009,
+                remote_asn_mode: rustbgpd_api::peer_types::RemoteAsnMode::Numeric,
+                description: None,
+                peer_group: None,
+                hold_time: None,
+                min_hold_time: None,
+                send_hold_time: None,
+                max_prefixes: None,
+                max_prefix_restart_seconds: None,
+                remove_private_as: None,
+                discard_path_attributes: None,
+                local_role: None,
+                families: None,
+                required_families: None,
+                route_server_client: None,
+                per_client_best: None,
+                strict_role: None,
+                add_path: None,
+            },
+        ))
+        .await;
+    assert_eq!(
+        mgr.current_config.neighbors, before,
+        "rejected create must not advance the config snapshot"
+    );
+    // The persisted snapshot still loads: the range and group are the
+    // original file's, with no neighbor the next SIGHUP would reject.
+    let rendered = toml::to_string(&mgr.current_config).unwrap();
+    let reparsed: crate::config::Config = toml::from_str(&rendered).unwrap();
+    reparsed.validate().unwrap();
+    outcome
+}
+
+fn assert_restart_required(outcome: Result<(), rustbgpd_api::peer_types::PeerLifecycleError>) {
+    let err = outcome.expect_err("a create inside an MD5/GTSM range must be refused");
+    assert!(
+        matches!(
+            &err,
+            rustbgpd_api::peer_types::PeerLifecycleError::RestartRequired(reason)
+                if reason.contains("dynamic range")
+        ),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn runtime_neighbor_inside_md5_range_is_restart_required() {
+    assert_restart_required(
+        Box::pin(create_inside_range(
+            "md5-members",
+            crate::config::PeerGroupConfig {
+                md5_password: Some("secret".to_string()),
+                ..Default::default()
+            },
+        ))
+        .await,
+    );
+}
+
+#[tokio::test]
+async fn runtime_neighbor_inside_gtsm_range_is_restart_required() {
+    assert_restart_required(
+        Box::pin(create_inside_range(
+            "gtsm-members",
+            crate::config::PeerGroupConfig {
+                ttl_security: Some(true),
+                ..Default::default()
+            },
+        ))
+        .await,
+    );
+}

@@ -158,6 +158,15 @@ pub struct L3ResolutionReceipt<T> {
     pub value: T,
 }
 
+impl<T> L3ResolutionReceipt<T> {
+    pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> L3ResolutionReceipt<U> {
+        L3ResolutionReceipt {
+            vrf_id: self.vrf_id,
+            value: f(self.value),
+        }
+    }
+}
+
 /// Per-prefix install bookkeeping.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallState {
@@ -525,7 +534,7 @@ pub fn compute_l3_diff(
     // so it is now safe to tear down stale L3 FDB-NHG refs before a
     // new InstallL3FdbNhg records the route against a replacement
     // group.
-    for (route, group_key) in l3_groups.iter_route_refs() {
+    for (route, group_key) in l3_groups.iter_cleanup_refs() {
         if desired_physical_groups.get(route) == Some(group_key) {
             continue;
         }
@@ -850,65 +859,78 @@ fn push_remove_route(
 fn record_route_install_success(
     owned: &mut L3OwnedState,
     vrf_id: IpVrfId,
+    table_id: u32,
     prefix: EvpnIpPrefixValue,
-    ready_l3vxlan_ifindex: &BTreeMap<IpVrfId, u32>,
-    ip_vrfs: &IpVrfTable,
-    intent: &RemoteIpPrefixTable,
-    ecmp: bool,
+    l3vxlan_ifindex: u32,
+    router_mac: MacAddress,
+    targets: L3RouteTargetSet,
 ) {
-    let entry = intent
-        .iter()
-        .find_map(|((id, p), e)| (*id == vrf_id && *p == prefix).then_some(e));
-    let vrf = ip_vrfs.iter().find(|v| v.id == vrf_id);
-    let ifindex = ready_l3vxlan_ifindex.get(&vrf_id).copied();
-    if let (Some(entry), Some(vrf), Some(ifindex)) = (entry, vrf, ifindex) {
-        let targets = if ecmp {
-            L3RouteTargetSet::from_entry(entry)
-        } else {
-            L3RouteTargetSet::Single {
-                next_hop: entry.next_hop,
-            }
-        };
-        owned.record_install(
-            (vrf.table_id, prefix),
-            InstallState {
-                route_installed: true,
-                next_hop: targets.first(),
-                targets,
-                router_mac: entry.router_mac,
-                l3vxlan_ifindex: ifindex,
-                vrf_id,
-            },
-        );
-    }
+    owned.record_install(
+        (table_id, prefix),
+        InstallState {
+            route_installed: true,
+            next_hop: targets.first(),
+            targets,
+            router_mac,
+            l3vxlan_ifindex,
+            vrf_id,
+        },
+    );
 }
 
 /// Apply a successful op to the owned state. Called once per
 /// `Ok(())` from `Dataplane::apply`. Failed ops leave the state
 /// unchanged so the next reconcile pass retries.
 ///
-/// For `AddRemoteIpRoute` the actor needs the matching
-/// `RemoteIpPrefixEntry` and IP-VRF table to recover the install's
-/// cached identity. Pass them through; on a non-matching op variant
-/// the parameters are ignored.
-pub fn record_l3_success(
-    owned: &mut L3OwnedState,
-    op: &DataplaneOp,
-    ready_l3vxlan_ifindex: &BTreeMap<IpVrfId, u32>,
-    ip_vrfs: &IpVrfTable,
-    intent: &RemoteIpPrefixTable,
-) {
+/// Every receipt is formed from the acknowledged op itself, never by
+/// searching the intent or the current Ready map: the op names the
+/// physical identity the kernel was asked to program, so a plan
+/// applied after a config reload still records what was actually
+/// written.
+#[allow(
+    clippy::too_many_lines,
+    reason = "exhaustive dispatch requires each new dataplane op to declare whether it records an L3 receipt"
+)]
+pub fn record_l3_success(owned: &mut L3OwnedState, op: &DataplaneOp) {
     match op {
-        DataplaneOp::AddRemoteIpRoute { vrf_id, prefix, .. }
-        | DataplaneOp::AddRemoteIpRouteEcmp { vrf_id, prefix, .. } => {
+        DataplaneOp::AddRemoteIpRoute {
+            vrf_id,
+            prefix,
+            table_id,
+            l3vxlan_ifindex,
+            next_hop,
+            router_mac,
+        } => {
             record_route_install_success(
                 owned,
                 *vrf_id,
+                *table_id,
                 *prefix,
-                ready_l3vxlan_ifindex,
-                ip_vrfs,
-                intent,
-                matches!(op, DataplaneOp::AddRemoteIpRouteEcmp { .. }),
+                *l3vxlan_ifindex,
+                *router_mac,
+                L3RouteTargetSet::Single {
+                    next_hop: *next_hop,
+                },
+            );
+        }
+        DataplaneOp::AddRemoteIpRouteEcmp {
+            vrf_id,
+            prefix,
+            table_id,
+            l3vxlan_ifindex,
+            next_hops,
+            router_mac,
+        } => {
+            record_route_install_success(
+                owned,
+                *vrf_id,
+                *table_id,
+                *prefix,
+                *l3vxlan_ifindex,
+                *router_mac,
+                L3RouteTargetSet::AllActive {
+                    next_hops: next_hops.clone(),
+                },
             );
         }
         DataplaneOp::RemoveRemoteIpRoute {
@@ -1331,7 +1353,7 @@ mod tests {
         let mut owned = L3OwnedState::default();
         let plan = compute_l3_diff(&intent, &owned, &L3FdbNhgOwnedMap::new(), &ready, &ip_vrfs);
         for op in &plan.ops {
-            record_l3_success(&mut owned, op, &ready, &ip_vrfs, &intent);
+            record_l3_success(&mut owned, op);
         }
         assert_eq!(
             owned.kernel_neighbors.get(&(42, nh)).copied(),
@@ -1373,7 +1395,7 @@ mod tests {
             if matches!(op, DataplaneOp::AddRemoteIpRoute { .. }) {
                 continue; // simulate route apply failure
             }
-            record_l3_success(&mut owned, op, &ready, &ip_vrfs, &intent);
+            record_l3_success(&mut owned, op);
         }
         assert!(owned.installs.is_empty(), "route never installed");
         assert!(owned.kernel_neighbors.contains_key(&(42, nh)));
@@ -1523,7 +1545,7 @@ mod tests {
         );
 
         for op in &plan.ops {
-            record_l3_success(&mut owned, op, &ready, &ip_vrfs, &intent);
+            record_l3_success(&mut owned, op);
         }
         assert_eq!(
             owned.kernel_neighbors.get(&(42, nh)).copied(),
