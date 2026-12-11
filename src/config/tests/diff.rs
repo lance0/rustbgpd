@@ -657,7 +657,7 @@ fn diff_config_flags_inbound_admission_as_restart_required() {
 }
 
 #[test]
-fn diff_config_pins_entire_neighbor_when_tcp_ao_changes() {
+fn diff_config_reports_hot_neighbor_fields_with_a_pinned_tcp_ao_edit() {
     let mut old = parse(valid_toml()).unwrap();
     old.neighbors[0].hold_time = Some(90);
     old.neighbors[0].tcp_ao = Some(
@@ -687,9 +687,13 @@ fn diff_config_pins_entire_neighbor_when_tcp_ao_changes() {
 
     let diff = super::diff_config(&old, &new);
 
+    // The keyring edit needs a restart, but the co-edited hold time is hot: the
+    // pin keeps only the authentication boundary, so `--diff` reports the
+    // applied field instead of hiding it with the whole neighbor.
     assert!(diff.neighbor_tcp_ao_changed);
-    assert!(diff.neighbors.changed.is_empty());
-    assert!(!diff.has_reload_applied_changes());
+    assert_eq!(diff.neighbors.changed.len(), 1);
+    assert_eq!(diff.neighbors.changed[0].address, "10.0.0.2");
+    assert!(diff.has_reload_applied_changes());
     assert!(diff.has_restart_required_changes());
 }
 
@@ -879,7 +883,7 @@ log_format = "json"
 }
 
 #[test]
-fn tcp_ao_pinning_keeps_global_asn_with_removed_rr_neighbor() {
+fn reload_pins_global_asn_before_tcp_ao_pin_with_removed_rr_neighbor() {
     let old_toml = r#"
 [global]
 asn = 65001
@@ -907,6 +911,8 @@ log_format = "json"
     let old = parse(old_toml).unwrap();
     let mut runtime = parse(new_toml).unwrap();
 
+    // The reload pins startup-owned globals in their own step first.
+    super::pin_unreconciled_daemon_runtime_fields(&mut runtime, &old);
     let pinned = super::pin_tcp_ao_startup_only_runtime(&mut runtime, &old);
 
     assert_eq!(pinned, 1);
@@ -921,7 +927,7 @@ log_format = "json"
 }
 
 #[test]
-fn tcp_ao_pinning_keeps_global_asn_with_rotated_rr_neighbor() {
+fn reload_pins_global_asn_and_rejects_ebgp_rr_under_a_pinned_tcp_ao_edit() {
     let old_toml = r#"
 [global]
 asn = 65001
@@ -955,23 +961,23 @@ tcp_ao = { key = "new-secret", send_id = 2, recv_id = 2, algorithm = "hmac(sha25
     let old = parse(old_toml).unwrap();
     let mut runtime = parse(new_toml).unwrap();
 
+    // The reload pins startup-owned globals in their own step first.
+    super::pin_unreconciled_daemon_runtime_fields(&mut runtime, &old);
     let pinned = super::pin_tcp_ao_startup_only_runtime(&mut runtime, &old);
 
     assert_eq!(pinned, 1);
     assert_eq!(runtime.global.asn, 65001);
-    assert!(runtime.validate().is_ok());
-    let neighbor = runtime
-        .neighbors
-        .iter()
-        .find(|neighbor| neighbor.address == "10.0.0.2")
-        .expect("pinned neighbor restored");
-    assert_eq!(neighbor.remote_asn, crate::config::RemoteAsn::Asn(65001));
-    assert_eq!(
-        neighbor
-            .tcp_ao
-            .as_ref()
-            .map(|tcp_ao| tcp_ao.0[0].key.as_str()),
-        Some("old-secret")
+    // The neighbor keeps its co-edited remote ASN, so the pinned global ASN
+    // makes the route-reflector client an eBGP session: the reload rejects it
+    // loudly instead of silently restoring the whole neighbor record.
+    let error = runtime
+        .validate()
+        .expect_err("an eBGP RR client under a pinned ASN must be refused");
+    assert!(
+        error
+            .to_string()
+            .contains("route_reflector_client requires iBGP"),
+        "{error}"
     );
 }
 
@@ -1264,6 +1270,115 @@ fn tcp_ao_pinning_keeps_new_unprotected_neighbor_peer_group_valid() {
     );
 }
 
+#[test]
+fn tcp_ao_neighbor_pin_keeps_hot_coedited_fields() {
+    let live = parse(&valid_toml().replace(
+        "hold_time = 90",
+        "hold_time = 90\ntcp_ao = { key = \"prior-key\", send_id = 1, recv_id = 1, algorithm = \"hmac(sha256)\" }",
+    ))
+    .unwrap();
+    let mut candidate = parse(
+        &valid_toml()
+            .replace("description = \"peer-1\"", "description = \"edited\"")
+            .replace(
+                "hold_time = 90",
+                "hold_time = 90\nadmin_down = true\nmax_prefixes = 5\n\
+                 tcp_ao = { key = \"edited-key\", send_id = 7, recv_id = 9, algorithm = \"hmac(sha256)\" }",
+            ),
+    )
+    .unwrap();
+    let pinned = super::pin_tcp_ao_startup_only_runtime(&mut candidate, &live);
+    assert_eq!(pinned, 1);
+    let neighbor = &candidate.neighbors[0];
+    // The authentication boundary is pinned...
+    let keyring = neighbor.tcp_ao.as_ref().expect("AO stays pinned");
+    assert_eq!((keyring.0[0].send_id, keyring.0[0].recv_id), (1, 1));
+    // ...and every hot co-edit stays with the reload.
+    assert_eq!(neighbor.admin_down, Some(true));
+    assert_eq!(neighbor.description.as_deref(), Some("edited"));
+    assert_eq!(neighbor.max_prefixes, Some(5));
+    assert!(candidate.validate().is_ok());
+}
+
+#[test]
+fn dynamic_tcp_ao_pin_keeps_hot_range_fields() {
+    let live = parse(&format!(
+        "{}\n[peer_groups.ix-members]\nhold_time = 90\n\n[[dynamic_neighbors]]\n\
+         prefix = \"192.0.2.0/24\"\npeer_group = \"ix-members\"\n\
+         description = \"live\"\ntcp_ao = {{ key = \"prior-key\", send_id = 1, recv_id = 1, algorithm = \"hmac(sha256)\" }}\n",
+        valid_toml()
+    ))
+    .unwrap();
+    let mut candidate = live.clone();
+    let index = candidate
+        .dynamic_neighbors
+        .iter()
+        .position(|range| range.prefix == "192.0.2.0/24")
+        .unwrap();
+    let range = &mut candidate.dynamic_neighbors[index];
+    range.description = Some("edited".to_string());
+    let keyring = range.tcp_ao.as_mut().expect("the live range has AO");
+    keyring.0[0].key = "edited-key".to_string();
+    keyring.0[0].send_id = 7;
+    keyring.0[0].recv_id = 9;
+    let pinned = super::pin_dynamic_tcp_ao_startup_only(&mut candidate, &live);
+    assert_eq!(pinned, 1);
+    let range = candidate
+        .dynamic_neighbors
+        .iter()
+        .find(|range| range.prefix == "192.0.2.0/24")
+        .unwrap();
+    let keyring = range.tcp_ao.as_ref().expect("AO stays pinned");
+    assert_eq!((keyring.0[0].send_id, keyring.0[0].recv_id), (1, 1));
+    assert_eq!(range.description.as_deref(), Some("edited"));
+}
+
+#[test]
+fn tcp_ao_global_pin_census_has_a_decision_for_every_field() {
+    // The TCP-AO dependency pin leaves `[global]` alone. Every field is either
+    // hot-applied (the reload's own step applies the candidate value) or
+    // restart-required and pinned by an earlier or later step. Destructure the
+    // whole struct so a new field fails to compile here until it is classified.
+    let live = parse(valid_toml()).unwrap();
+    let global = &live.global;
+    let crate::config::Global {
+        // Pinned before the TCP-AO pin by pin_unreconciled_daemon_runtime_fields.
+        asn: _,
+        router_id: _,
+        listen_port: _,
+        listen_addresses: _,
+        cluster_id: _,
+        worker_threads: _,
+        multipath_relax: _,
+        link_bandwidth_weighted: _,
+        fast_external_failover: _,
+        warm_cache_checkpoint_on_shutdown: _,
+        max_as_path_length: _,
+        gr_eor_replay_owners: _,
+        runtime_state_dir: _,
+        unnumbered: _,
+        telemetry: _,
+        // Pinned after validation by the RFC 8212 posture pin.
+        ebgp_requires_policy: _,
+        // Pinned after validation by the BLACKHOLE FIB discard block.
+        install_blackhole_discard: _,
+        allow_blackhole_broad_prefixes: _,
+        blackhole_discard_max_active: _,
+        blackhole_discard_install_rate_per_minute: _,
+        blackhole_discard_install_burst: _,
+        // Hot-applied: the reload's own step owns the candidate value.
+        honor_graceful_shutdown: _,
+        honor_blackhole: _,
+        dynamic_neighbor_limit: _,
+    } = global;
+    let crate::config::TelemetryConfig {
+        prometheus_addr: _,
+        dataplane_readiness: _,
+        log_format: _,
+        grpc_tcp: _,
+        grpc_uds: _,
+    } = &global.telemetry;
+}
 #[test]
 fn diff_config_does_not_mark_tcp_ao_neighbor_add_as_reload_applied() {
     let old = parse(valid_toml()).unwrap();
@@ -2725,4 +2840,499 @@ fn listener_credential_paths_are_redacted_on_add_edit_and_removal() {
                 .contains("private-marker")
         );
     }
+}
+
+// ---- #4257 round-2 probes and regressions ----
+
+fn secure_toml(neighbor_extra: &str, groups: &str) -> String {
+    format!(
+        r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[peer_groups.plain]
+hold_time = 90
+{groups}
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+{neighbor_extra}
+"#
+    )
+}
+
+/// AO -> MD5-via-group migration on one SIGHUP: the held AO add must keep the
+/// live group, or the pinned candidate would inherit MD5 next to AO.
+#[test]
+fn tcp_ao_pin_keeps_peer_group_for_group_md5_migration() {
+    let live = parse(&secure_toml(
+        "peer_group = \"plain\"\ntcp_ao = { key = \"prior-key\", send_id = 1, recv_id = 1, algorithm = \"hmac(sha256)\" }",
+        "",
+    ))
+    .unwrap();
+    let mut candidate = parse(&secure_toml(
+        "peer_group = \"md5group\"\ndescription = \"edited\"",
+        "[peer_groups.md5group]\nhold_time = 90\nmd5_password = \"group-md5\"\n",
+    ))
+    .unwrap();
+    assert_eq!(
+        super::pin_tcp_ao_startup_only_runtime(&mut candidate, &live),
+        1
+    );
+    let neighbor = &candidate.neighbors[0];
+    assert_eq!(neighbor.peer_group.as_deref(), Some("plain"));
+    assert!(neighbor.tcp_ao.is_some());
+    assert_eq!(neighbor.description.as_deref(), Some("edited"));
+    candidate
+        .validate()
+        .expect("the pinned AO neighbor stays in its live non-MD5 group");
+}
+
+/// AO -> direct MD5 migration: the pin keeps AO, so it must keep the live
+/// (absent) `md5_password`.
+#[test]
+fn tcp_ao_pin_keeps_md5_absent_for_direct_md5_migration() {
+    let live = parse(&secure_toml(
+        "tcp_ao = { key = \"prior-key\", send_id = 1, recv_id = 1, algorithm = \"hmac(sha256)\" }",
+        "",
+    ))
+    .unwrap();
+    let mut candidate = parse(&secure_toml("md5_password = \"direct-md5\"", "")).unwrap();
+    assert_eq!(
+        super::pin_tcp_ao_startup_only_runtime(&mut candidate, &live),
+        1
+    );
+    assert!(candidate.neighbors[0].md5_password.is_none());
+    candidate
+        .validate()
+        .expect("AO stays pinned without a co-installed MD5 password");
+}
+
+/// MD5 -> AO migration (direct): the held AO add must keep the live MD5.
+#[test]
+fn tcp_ao_pin_keeps_direct_md5_for_md5_to_ao_migration() {
+    let live = parse(&secure_toml("md5_password = \"live-md5\"", "")).unwrap();
+    let mut candidate = parse(&secure_toml(
+        "tcp_ao = { key = \"next-key\", send_id = 1, recv_id = 1, algorithm = \"hmac(sha256)\" }",
+        "",
+    ))
+    .unwrap();
+    assert_eq!(
+        super::pin_tcp_ao_startup_only_runtime(&mut candidate, &live),
+        1
+    );
+    let neighbor = &candidate.neighbors[0];
+    assert!(neighbor.tcp_ao.is_none());
+    assert_eq!(neighbor.md5_password.as_deref(), Some("live-md5"));
+}
+
+/// MD5-via-group -> AO migration: the held AO add must keep the live group.
+#[test]
+fn tcp_ao_pin_keeps_md5_group_for_group_md5_to_ao_migration() {
+    let groups = "[peer_groups.md5group]\nhold_time = 90\nmd5_password = \"group-md5\"\n";
+    let live = parse(&secure_toml("peer_group = \"md5group\"", groups)).unwrap();
+    let mut candidate = parse(&secure_toml(
+        "peer_group = \"plain\"\ntcp_ao = { key = \"next-key\", send_id = 1, recv_id = 1, algorithm = \"hmac(sha256)\" }",
+        groups,
+    ))
+    .unwrap();
+    assert_eq!(
+        super::pin_tcp_ao_startup_only_runtime(&mut candidate, &live),
+        1
+    );
+    let neighbor = &candidate.neighbors[0];
+    assert!(neighbor.tcp_ao.is_none());
+    assert_eq!(neighbor.peer_group.as_deref(), Some("md5group"));
+    assert!(candidate.peer_groups["md5group"].md5_password.is_some());
+}
+
+/// A protected range whose keyring is unchanged but whose description changes:
+/// nothing is held, so no pending TCP-AO restart is reported.
+#[test]
+fn protected_range_description_edit_is_not_reported_as_pinned() {
+    let live = parse(&format!(
+        "{}\n[peer_groups.ix-members]\nhold_time = 90\n\n[[dynamic_neighbors]]\n\
+         prefix = \"192.0.2.0/24\"\npeer_group = \"ix-members\"\n\
+         description = \"live\"\ntcp_ao = {{ key = \"prior-key\", send_id = 1, recv_id = 1, algorithm = \"hmac(sha256)\" }}\n",
+        valid_toml()
+    ))
+    .unwrap();
+    let mut desired = live.clone();
+    let index = desired
+        .dynamic_neighbors
+        .iter()
+        .position(|range| range.prefix == "192.0.2.0/24")
+        .unwrap();
+    desired.dynamic_neighbors[index].description = Some("edited".to_string());
+    let mut candidate = desired.clone();
+    let reported = super::pin_dynamic_tcp_ao_startup_only(&mut candidate, &live);
+    assert_eq!(candidate.dynamic_neighbors, desired.dynamic_neighbors);
+    let diff = super::diff_config(&live, &desired);
+    assert!(diff.dynamic_neighbors_reload_applied_changed);
+    assert_eq!(
+        (reported, diff.dynamic_neighbor_tcp_ao_changed),
+        (0, false),
+        "a description-only edit holds nothing and must not report a restart"
+    );
+}
+
+/// Removing `tcp_ao` from an existing protected range while co-editing a hot
+/// field pins the keyring back and keeps the hot field.
+#[test]
+fn protected_range_keyring_removal_keeps_coedited_fields() {
+    let live = parse(&format!(
+        "{}\n[peer_groups.ix-members]\nhold_time = 90\n\n[[dynamic_neighbors]]\n\
+         prefix = \"192.0.2.0/24\"\npeer_group = \"ix-members\"\n\
+         description = \"live\"\ntcp_ao = {{ key = \"prior-key\", send_id = 1, recv_id = 1, algorithm = \"hmac(sha256)\" }}\n",
+        valid_toml()
+    ))
+    .unwrap();
+    let mut candidate = live.clone();
+    let index = candidate
+        .dynamic_neighbors
+        .iter()
+        .position(|range| range.prefix == "192.0.2.0/24")
+        .unwrap();
+    candidate.dynamic_neighbors[index].tcp_ao = None;
+    candidate.dynamic_neighbors[index].description = Some("edited".to_string());
+    let pinned = super::pin_dynamic_tcp_ao_startup_only(&mut candidate, &live);
+    assert_eq!(pinned, 1);
+    let range = candidate
+        .dynamic_neighbors
+        .iter()
+        .find(|range| range.prefix == "192.0.2.0/24")
+        .unwrap();
+    assert!(range.tcp_ao.is_some(), "the keyring removal is held");
+    assert_eq!(range.description.as_deref(), Some("edited"));
+}
+
+/// `--diff` routes and validates from the same post-pin candidate SIGHUP
+/// executes: a pinned TCP-AO key edit is not a live rotation.
+#[test]
+fn diff_config_routes_a_pinned_tcp_ao_edit_as_generation() {
+    let old = parse(&valid_toml().replace(
+        "hold_time = 90",
+        "hold_time = 90\ntcp_ao = { key = \"old-key\", send_id = 1, recv_id = 1, algorithm = \"hmac(sha256)\" }",
+    ))
+    .unwrap();
+    let new = parse(&valid_toml().replace(
+        "hold_time = 90",
+        "hold_time = 120\ntcp_ao = { key = \"new-key\", send_id = 1, recv_id = 1, algorithm = \"hmac(sha256)\" }",
+    ))
+    .unwrap();
+    let diff = super::diff_config(&old, &new);
+    assert!(diff.neighbor_tcp_ao_pinned);
+    assert_eq!(diff.sighup_route, super::SighupReloadRoute::Generation);
+}
+
+/// The post-pin candidate is what `--diff` reports: a restart-only global edit
+/// (ASN) cannot make a neighbor's effective session shape move, and an
+/// incompatible co-edit under a pinned AO key is refused, not applied.
+#[test]
+fn diff_config_reflects_the_pinned_candidate() {
+    let old = parse(valid_toml()).unwrap();
+    let mut new = old.clone();
+    new.global.asn = 65002;
+    new.neighbors[0].remote_asn = 65002.into();
+    new.neighbors[0].tcp_ao = Some(
+        TcpAoConfig {
+            key: "new-key".into(),
+            send_id: 9,
+            recv_id: 9,
+            algorithm: "hmac(sha256)".into(),
+            preferred: false,
+            deprecated: false,
+        }
+        .into(),
+    );
+    let diff = super::diff_config(&old, &new);
+    assert!(
+        diff.effective_neighbor_impact.is_empty(),
+        "the pinned global ASN keeps the neighbor eBGP: {:?}",
+        diff.effective_neighbor_impact
+    );
+    assert_eq!(
+        diff.sighup_route,
+        super::SighupReloadRoute::Sequential {
+            reasons: Vec::new()
+        },
+        "only pinned and restart-required fields changed, so nothing applies"
+    );
+}
+
+/// An incompatible co-edit under a pinned AO key is refused by the reload; the
+/// diff must say so and must not list the change as applied.
+#[test]
+fn diff_config_reports_a_refused_pinned_candidate() {
+    let old = parse(&valid_toml().replace(
+        "hold_time = 90",
+        "hold_time = 90\ntcp_ao = { key = \"old-key\", send_id = 1, recv_id = 1, algorithm = \"hmac(sha256)\" }",
+    ))
+    .unwrap();
+    let mut new = old.clone();
+    new.global.asn = 65002;
+    new.neighbors[0].remote_asn = 65002.into();
+    new.neighbors[0].route_reflector_client = Some(true);
+    new.neighbors[0].description = Some("edited".to_string());
+    new.neighbors[0].tcp_ao = Some(
+        TcpAoConfig {
+            key: "new-key".into(),
+            send_id: 9,
+            recv_id: 9,
+            algorithm: "hmac(sha256)".into(),
+            preferred: false,
+            deprecated: false,
+        }
+        .into(),
+    );
+    let diff = super::diff_config(&old, &new);
+    assert!(diff.reload_validation_error.is_some());
+    assert!(matches!(
+        diff.sighup_route,
+        super::SighupReloadRoute::Rejected { .. }
+    ));
+    let rendered = super::format_config_diff(&diff);
+    assert!(
+        !rendered.contains("Reload-applied changes:"),
+        "a refused candidate must not show applied changes: {rendered}"
+    );
+    assert!(rendered.contains("reload.validate"), "{rendered}");
+}
+
+/// `--diff` validates the same post-pin candidate SIGHUP does: removing a
+/// protected dynamic range while adding a plaintext static peer inside it
+/// restores the range, so the candidate must fail validation here too.
+#[test]
+fn diff_config_validates_the_dynamic_ao_pin_before_reporting_applied_edits() {
+    let old_toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[peer_groups.dyn]
+hold_time = 90
+
+[[dynamic_neighbors]]
+prefix = "10.0.0.0/24"
+peer_group = "dyn"
+remote_asn = 65002
+tcp_ao = { key = "dyn-secret", send_id = 1, recv_id = 2, algorithm = "hmac(sha256)" }
+"#;
+    let new_toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[peer_groups.dyn]
+hold_time = 90
+
+[[neighbors]]
+address = "10.0.0.9"
+remote_asn = 65002
+"#;
+    let old = parse(old_toml).unwrap();
+    let new = parse(new_toml).unwrap();
+    assert!(
+        new.validate().is_ok(),
+        "the raw candidate must be valid on its own"
+    );
+
+    let diff = super::diff_config(&old, &new);
+    assert!(
+        diff.reload_validation_error.is_some(),
+        "the restored protected range must fail validation"
+    );
+    assert!(!diff.has_reload_applied_changes());
+    assert!(matches!(
+        &diff.sighup_route,
+        super::SighupReloadRoute::Rejected { reasons }
+            if reasons.iter().any(|reason| reason.starts_with("reload.validate:"))
+    ));
+}
+
+/// A supported append-only nonpreferred successor is an ordered live rotation;
+/// SIGHUP does not pin it, so `--diff` must route it sequentially, not report a
+/// generation-class restart pin.
+#[test]
+fn diff_config_routes_a_live_ao_rotation_sequentially() {
+    let old_toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+hold_time = 90
+tcp_ao = { key = "old", send_id = 1, recv_id = 11, algorithm = "hmac(sha256)" }
+"#;
+    let new_toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+hold_time = 120
+tcp_ao = [
+  { key = "old", send_id = 1, recv_id = 11, algorithm = "hmac(sha256)" },
+  { key = "successor", send_id = 2, recv_id = 12, algorithm = "hmac(sha256)" },
+]
+"#;
+    let old = parse(old_toml).unwrap();
+    let new = parse(new_toml).unwrap();
+
+    let diff = super::diff_config(&old, &new);
+    assert!(diff.neighbor_tcp_ao_changed);
+    assert!(
+        !diff.neighbor_tcp_ao_pinned,
+        "a supported live rotation must not be reported as pinned"
+    );
+    assert_eq!(
+        diff.sighup_route,
+        super::SighupReloadRoute::Sequential {
+            reasons: vec!["TCP-AO keyring rotation".to_string()]
+        }
+    );
+    assert!(diff.has_reload_applied_changes(), "hold_time applies");
+}
+
+/// A refused candidate reports no applied edits or counts in the shared JSON
+/// projection, only the rejection reason.
+#[test]
+fn diff_config_json_suppresses_a_refused_candidates_applied_edits() {
+    let old_toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[peer_groups.dyn]
+hold_time = 90
+
+[[dynamic_neighbors]]
+prefix = "10.0.0.0/24"
+peer_group = "dyn"
+remote_asn = 65002
+tcp_ao = { key = "dyn-secret", send_id = 1, recv_id = 2, algorithm = "hmac(sha256)" }
+"#;
+    let new_toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[peer_groups.dyn]
+hold_time = 90
+
+[[neighbors]]
+address = "10.0.0.9"
+remote_asn = 65002
+"#;
+    let old = parse(old_toml).unwrap();
+    let new = parse(new_toml).unwrap();
+    let diff = super::diff_config(&old, &new);
+    assert!(diff.reload_validation_error.is_some());
+
+    let json = super::config_diff_json_value(&diff);
+    assert_eq!(json["reload_applied"], serde_json::json!({}));
+    assert_eq!(json["summary"]["neighbors_added"], 0);
+    assert_eq!(json["summary"]["neighbors_changed"], 0);
+    assert_eq!(json["summary"]["neighbors_removed"], 0);
+    assert_eq!(json["summary"]["sessions_will_reset"], 0);
+    assert_eq!(json["sighup_reload"]["route"], "rejected");
+    assert!(
+        json["sighup_reload"]["reasons"][0]
+            .as_str()
+            .is_some_and(|reason| reason.starts_with("reload.validate:")),
+        "{json}"
+    );
+}
+
+/// Restoring the live peer group with the AO pin also keeps the live explicit
+/// `tcp_mss`, so a moved member's effective clamp cannot rise with its group.
+#[test]
+fn tcp_ao_pin_keeps_the_live_explicit_tcp_mss_with_the_restored_group() {
+    let old_toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[peer_groups.a]
+tcp_mss = 1200
+
+[peer_groups.b]
+tcp_mss = 1000
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+peer_group = "a"
+tcp_mss = 1000
+tcp_ao = { key = "live", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)" }
+"#;
+    let new_toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[peer_groups.a]
+tcp_mss = 1200
+
+[peer_groups.b]
+tcp_mss = 1000
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+peer_group = "b"
+tcp_ao = { key = "candidate", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)" }
+"#;
+    let old = parse(old_toml).unwrap();
+    let mut new = parse(new_toml).unwrap();
+    // SIGHUP pins MSS first, then the AO boundary; both passes run here.
+    super::pin_reload_tcp_mss(&mut new, &old);
+    assert_eq!(super::pin_tcp_ao_startup_only_runtime(&mut new, &old), 1);
+
+    let neighbor = &new.neighbors[0];
+    assert_eq!(neighbor.peer_group.as_deref(), Some("a"));
+    assert_eq!(neighbor.tcp_mss, Some(1000));
+    let effective = neighbor.tcp_mss.or_else(|| new.peer_groups["a"].tcp_mss);
+    assert_eq!(effective, Some(1000), "the running clamp must be kept");
 }

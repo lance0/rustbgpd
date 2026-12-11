@@ -1208,6 +1208,17 @@ fn prepare_tcp_ao_rotation_plan(
     }))
 }
 
+/// Whether a candidate's TCP-AO edits compile to an ordered live rotation
+/// with no retained listener generation. That is the shape SIGHUP commits
+/// without pinning either the static or the dynamic pass; `--diff` shares the
+/// check so both report the edit instead of a restart pin.
+pub(crate) fn tcp_ao_live_rotation_candidate(current: &Config, desired: &Config) -> bool {
+    matches!(
+        prepare_tcp_ao_rotation_plan(current, desired, &TcpAoRotationStatus::default()),
+        Ok(TcpAoReloadPlan::Rotation(_))
+    )
+}
+
 async fn send_tcp_ao_preflight(
     peer_mgr_tx: &mpsc::Sender<PeerManagerCommand>,
     plan: &TcpAoRotationPlan,
@@ -2602,10 +2613,12 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             neighbors = tcp_ao_pinned_neighbors,
             "[[neighbors]].tcp_ao is outside the live ordered rotation shapes: \
              restart rustbgpd to add/remove owners or edit/reorder keys. Only deprecated, \
-             unselected keys can be deleted live, and add/select/delete cannot be combined. Peer-group and policy dependencies \
-             referenced by pinned TCP-AO neighbors, plus restart-required global fields \
-             that affect neighbor validation, are also kept at their live startup values \
-             for this reload."
+             unselected keys can be deleted live, and add/select/delete cannot be combined. \
+             Kept at the live startup value: the neighbor's tcp_ao and its \
+             md5_password/peer_group authentication boundary, and the peer-group and \
+             policy dependencies it references. Every other co-edited neighbor field \
+             (admin state, description, prefix limits, GTSM, ...) still applies on this \
+             reload, and restart-required [global] fields keep their own reports."
         );
     }
 
@@ -2622,7 +2635,9 @@ async fn reload_config_with_tcp_ao_recorded_inner(
              protected range CRUD and overlapping replacements remain pinned to the live \
              snapshot. Restart rustbgpd to add, remove, move, edit, or reorder \
              dynamic TCP-AO keys; only deprecated, unselected keys can be deleted live, \
-             and add/select/delete cannot be combined."
+             and add/select/delete cannot be combined. Only tcp_ao stays at the live \
+             value; every other co-edited range field (description, peer group, remote \
+             ASN, bfd, ...) still applies on this reload."
         );
     }
 
@@ -5424,10 +5439,13 @@ log_format = "json"
             // +2: the static TCP-AO pin test writes its prior and candidate.
             // +1: the EVPN/RTC export set_next_hop reload test writes its
             // candidate.
-            (concat!("write_tier", "_test_config("), 52),
+            // +2: the pinned-TCP-AO hot-global test writes its prior and
+            // candidate.
+            (concat!("write_tier", "_test_config("), 54),
             // +2: the two honor partial fan-out tests load their prior.
             // +1: the static TCP-AO pin test loads its prior.
-            (concat!("load_tier", "_test_config("), 40),
+            // +1: the pinned-TCP-AO hot-global test loads its prior.
+            (concat!("load_tier", "_test_config("), 41),
             // +4: the two config-bridge advisory tests load their prior and
             // candidate.
             (concat!("load_tier", "_test_toml("), 13),
@@ -14301,6 +14319,89 @@ remote_asn = 65002
                 expected
             );
         }
+    }
+
+    /// A pinned TCP-AO edit must not hide unrelated hot-applied `[global]`
+    /// intent: the dynamic admission cap still applies on the same SIGHUP.
+    #[tokio::test]
+    async fn tcp_ao_pin_keeps_hot_global_changes_applied() {
+        let initial = baseline_toml().replace(
+            "hold_time = 90",
+            "hold_time = 90\ntcp_ao = { key = \"prior-key\", send_id = 1, recv_id = 1, algorithm = \"hmac(sha256)\" }",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.toml");
+        write_tier_test_config(&path, &initial);
+        let current = load_tier_test_config(&path);
+        let changed = initial.replace("prior-key", "edited-key").replace(
+            "listen_port = 179",
+            "listen_port = 179\ndynamic_neighbor_limit = 7",
+        );
+        write_tier_test_config(&path, &changed);
+        let (peer_mgr_tx, mut peer_mgr_rx) = mpsc::channel(1);
+        let trace: SighupReloadTraceHandle = Arc::new(Mutex::new(SighupReloadTrace::default()));
+        let settled = reload_config_recorded(
+            path.to_str().unwrap(),
+            &current,
+            current.global.telemetry.grpc_tcp.as_ref(),
+            current.global.telemetry.grpc_uds.as_ref(),
+            &peer_mgr_tx,
+            None,
+            None,
+            Some(Arc::clone(&trace)),
+        )
+        .await
+        .expect("the pinned TCP-AO edit still applies hot globals");
+        assert_eq!(
+            settled.runtime.global.dynamic_neighbor_limit,
+            Some(7),
+            "the TCP-AO dependency pin must not revert the hot limit change"
+        );
+        assert_eq!(settled.runtime.effective_dynamic_neighbor_limit(), 7);
+        assert!(peer_mgr_rx.try_recv().is_err());
+        assert!(
+            trace
+                .lock()
+                .unwrap()
+                .pending_restart_required_fields
+                .contains("[[neighbors]].tcp_ao")
+        );
+    }
+
+    /// The same pin keeps every hot co-edited neighbor field and restores only
+    /// the startup-owned authentication boundary.
+    #[tokio::test]
+    async fn tcp_ao_pin_keeps_hot_coedited_neighbor_fields() {
+        let initial = baseline_toml().replace(
+            "hold_time = 90",
+            "hold_time = 90\ntcp_ao = { key = \"prior-key\", send_id = 1, recv_id = 1, algorithm = \"hmac(sha256)\" }",
+        );
+        let changed = initial.replace("prior-key", "edited-key").replace(
+            "hold_time = 90",
+            "hold_time = 90\nadmin_down = true\ndescription = \"edited\"\nmax_prefixes = 5",
+        );
+        let (outcome, tags) = drive_reload(&initial, &changed).await;
+        let runtime = outcome
+            .expect("hot co-edits apply with the pinned keys")
+            .runtime;
+        let neighbor = runtime
+            .neighbors
+            .iter()
+            .find(|neighbor| neighbor.address == "10.0.0.2")
+            .expect("the pinned neighbor stays live");
+        assert_eq!(
+            neighbor.tcp_ao.as_ref().unwrap().0[0].key,
+            "prior-key",
+            "the startup keyring stays pinned"
+        );
+        assert_eq!(neighbor.admin_down, Some(true));
+        assert_eq!(neighbor.description.as_deref(), Some("edited"));
+        assert_eq!(neighbor.max_prefixes, Some(5));
+        assert!(
+            tags.iter()
+                .any(|tag| tag.starts_with("ApplyReloadGeneration")),
+            "the hot co-edits reach live reconciliation: {tags:?}"
+        );
     }
 
     #[tokio::test]

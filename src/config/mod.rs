@@ -3184,6 +3184,15 @@ pub struct ConfigDiff {
     /// One entry per restart-required `[global]` field edit, with its old and
     /// new value. The SIGHUP reload ERROR uses the same comparator.
     pub global_changes: Vec<FieldChange>,
+    /// The raw candidate's `tcp_ao` change is held by the startup pin; only an
+    /// unpinned change is a live rotation. Set by `diff_config` from the same
+    /// pin SIGHUP applies.
+    pub neighbor_tcp_ao_pinned: bool,
+    /// As [`Self::neighbor_tcp_ao_pinned`], for protected dynamic ranges.
+    pub dynamic_tcp_ao_pinned: bool,
+    /// The post-pin candidate SIGHUP would validate failed; the reload refuses
+    /// it with this message, so `--diff` must not report the edit as applied.
+    pub reload_validation_error: Option<String>,
     /// Root epoch raw/effective/source tuple changed.
     pub config_epoch_changed: bool,
     pub config_epoch: Option<Rfc8212EpochChange>,
@@ -3582,6 +3591,11 @@ impl ConfigDiff {
     /// add/remove/modify, plus policy / peer-group / neighbor-set /
     /// global-chain edits that flow down through inheritance.
     pub fn has_reload_applied_changes(&self) -> bool {
+        // SIGHUP refuses the post-pin candidate before any effect; a refused
+        // diff must not report its edits as applied.
+        if self.reload_validation_error.is_some() {
+            return false;
+        }
         !self.neighbors.added.is_empty()
             || !self.neighbors.removed.is_empty()
             || !self.neighbors.changed.is_empty()
@@ -4536,7 +4550,8 @@ impl SighupReloadFamilies {
                 || diff.evpn_core_isolation_changed,
             fib_tables: diff.fib_tables_changed,
             honor_knobs: diff.honor_graceful_shutdown_changed || diff.honor_blackhole_changed,
-            tcp_ao: diff.neighbor_tcp_ao_changed || diff.dynamic_neighbor_tcp_ao_changed,
+            tcp_ao: (diff.neighbor_tcp_ao_changed && !diff.neighbor_tcp_ao_pinned)
+                || (diff.dynamic_neighbor_tcp_ao_changed && !diff.dynamic_tcp_ao_pinned),
             listener_auth: diff.listener_inbound_auth_changed,
             dynamic_range_bfd: diff.dynamic_range_bfd_changed,
         }
@@ -5261,23 +5276,23 @@ fn push_transaction_external_policy_inputs_reason(
 /// config-diff API. The schema mirrors the human diff buckets:
 /// reload-applied, restart-required, and informational.
 pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
-    let mut document = serde_json::json!({
-        "has_actionable_changes": diff.has_actionable_changes(),
-        "has_informational_changes": diff.has_informational_changes(),
-        "has_any_changes": diff.has_any_changes(),
-        "evpn_runtime_change_class": diff.evpn_runtime_change_class,
-        "config_epoch": &diff.config_epoch,
-        "ebgp_requires_policy": &diff.ebgp_requires_policy,
-        "global_changes": &diff.global_changes,
-        "summary": {
-            "neighbors_added": diff.neighbors.added.len(),
-            "neighbors_changed": diff.neighbors.changed.len(),
-            "neighbors_removed": diff.neighbors.removed.len(),
-            "sessions_will_reset": diff.session_reset_entries(),
-            "restart_required": diff.has_restart_required_changes(),
-            "declared_datasets_count": diff.policy.declared_datasets_count,
-        },
-        "reload_applied": {
+    // A refused candidate applies nothing: keep the rejection reason but
+    // report no applied neighbors/policy or their counts.
+    let suppressed = diff.reload_validation_error.is_some();
+    let applied_counts = if suppressed {
+        (0, 0, 0, 0)
+    } else {
+        (
+            diff.neighbors.added.len(),
+            diff.neighbors.changed.len(),
+            diff.neighbors.removed.len(),
+            diff.session_reset_entries(),
+        )
+    };
+    let reload_applied = if suppressed {
+        serde_json::json!({})
+    } else {
+        serde_json::json!({
             "neighbors": &diff.neighbors,
             "peer_groups": &diff.peer_groups,
             "peer_group_details": &diff.peer_group_details,
@@ -5308,7 +5323,25 @@ pub fn config_diff_json_value(diff: &ConfigDiff) -> serde_json::Value {
             "ethernet_segments_changed": diff.evpn_runtime_change_class.is_reload_applied() && diff.ethernet_segments_changed,
             "evpn_core_isolation_changed": diff.evpn_runtime_change_class.is_reload_applied() && diff.evpn_core_isolation_changed,
             "effective_neighbor_impact": &diff.effective_neighbor_impact,
+        })
+    };
+    let mut document = serde_json::json!({
+        "has_actionable_changes": diff.has_actionable_changes(),
+        "has_informational_changes": diff.has_informational_changes(),
+        "has_any_changes": diff.has_any_changes(),
+        "evpn_runtime_change_class": diff.evpn_runtime_change_class,
+        "config_epoch": &diff.config_epoch,
+        "ebgp_requires_policy": &diff.ebgp_requires_policy,
+        "global_changes": &diff.global_changes,
+        "summary": {
+            "neighbors_added": applied_counts.0,
+            "neighbors_changed": applied_counts.1,
+            "neighbors_removed": applied_counts.2,
+            "sessions_will_reset": applied_counts.3,
+            "restart_required": diff.has_restart_required_changes(),
+            "declared_datasets_count": diff.policy.declared_datasets_count,
         },
+        "reload_applied": reload_applied,
         "restart_required": {
             "global_changed": diff.global_changed,
             "config_epoch_changed": diff.config_epoch_changed,
@@ -5409,7 +5442,7 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
         || p.rpol_changed
         || p.datasets_changed;
 
-    if diff.has_reload_applied_changes() {
+    if diff.has_reload_applied_changes() && diff.reload_validation_error.is_none() {
         let _ = writeln!(out, "{}\n", style.reload_header);
         let raw_neighbor_changes = !diff.neighbors.added.is_empty()
             || !diff.neighbors.removed.is_empty()
@@ -5722,7 +5755,7 @@ pub fn format_config_diff_with_style(diff: &ConfigDiff, style: &ConfigDiffTextSt
         out.push('\n');
     }
 
-    if diff.has_reload_applied_changes() {
+    if diff.has_reload_applied_changes() || diff.reload_validation_error.is_some() {
         let _ = writeln!(
             out,
             "SIGHUP reload route: {}\n",
@@ -5844,20 +5877,46 @@ pub fn diff_config(old: &Config, new: &Config) -> ConfigDiff {
     let neighbor_tcp_ao_changed = neighbor_tcp_ao_restart_required_changed(old, new);
     let dynamic_neighbor_tcp_ao_changed =
         dynamic_neighbor_tcp_ao_restart_required_changed(old, new);
+    // Build the post-pin candidate SIGHUP executes, in the reload's pin order.
+    // The raw candidate stays the source for restart-required reporting. A
+    // successfully committed ordered live rotation is the one TCP-AO shape
+    // SIGHUP does not pin; share that eligibility check so `--diff` routes and
+    // reports the edit instead of a startup pin.
+    let tcp_ao_live_rotation = crate::reload::tcp_ao_live_rotation_candidate(old, new);
     let mut dynamic_reload_new = new.clone();
-    pin_dynamic_tcp_ao_startup_only(&mut dynamic_reload_new, old);
+    let dynamic_tcp_ao_pinned = if tcp_ao_live_rotation {
+        false
+    } else {
+        pin_dynamic_tcp_ao_startup_only(&mut dynamic_reload_new, old) > 0
+    };
     let dynamic_neighbors_reload_applied_changed =
         dynamic_ranges_changed_apart_from_bfd(old, &dynamic_reload_new);
     let tcp_mss_changed = tcp_mss_restart_required_changed(old, new);
     let bfd_changed = !bfd_profiles_equal(&old.bfd_profiles, &new.bfd_profiles);
     let bfd_members_changed = bfd_member_attachments_changed(old, new);
     let mut reload_new = new.clone();
-    pin_tcp_ao_startup_only_runtime(&mut reload_new, old);
-    // The same tcp_mss pins as SIGHUP, so the route and the reset summary
-    // follow execution; `tcp_mss_changed` keeps the raw difference.
+    pin_unreconciled_daemon_runtime_fields(&mut reload_new, old);
+    // The same tcp_mss pins as SIGHUP, before the TCP-AO passes, so the route
+    // and the reset summary follow execution; `tcp_mss_changed` keeps the raw
+    // difference.
     pin_reload_tcp_mss(&mut reload_new, old);
+    let neighbor_tcp_ao_pinned = if tcp_ao_live_rotation {
+        false
+    } else {
+        pin_tcp_ao_startup_only_runtime(&mut reload_new, old) > 0
+    };
+    // The dynamic pass also applies to the validated candidate: SIGHUP pins it
+    // before validation, so a removed protected range cannot make a new
+    // plaintext neighbor inside it validate here but fail on reload.
+    if !tcp_ao_live_rotation {
+        pin_dynamic_tcp_ao_startup_only(&mut reload_new, old);
+    }
     // Profiles stay startup-owned; member attachments remain reload-applied.
     pin_bfd_startup_only_runtime(&mut reload_new, old);
+    // SIGHUP validates before the RFC 8212 posture pin; mirror that order so
+    // `--diff` refuses exactly what the reload refuses.
+    let reload_validation_error = reload_new.validate().err().map(|error| error.to_string());
+    pin_rfc8212_posture_startup_only(&mut reload_new, old);
     let neighbor_diff = diff_neighbors(&old.neighbors, &reload_new.neighbors);
 
     let old_map: HashMap<(&str, Option<&str>), &Neighbor> =
@@ -5926,19 +5985,15 @@ pub fn diff_config(old: &Config, new: &Config) -> ConfigDiff {
 
     let listener_inbound_auth_changed = match (
         listener_inbound_auth_inventory(old),
-        listener_inbound_auth_inventory(new),
+        listener_inbound_auth_inventory(&reload_new),
     ) {
         (Ok(old_inventory), Ok(new_inventory)) => {
             listener_inbound_auth_edited(&old_inventory, &new_inventory)
         }
         _ => false,
     };
-    // Interface-only reporting follows SIGHUP's daemon-global pins as well:
-    // a restart-only global edit (`asn`, `router_id`, the RFC 8212 tuple)
-    // rebinds nothing until restart.
-    let mut interface_new = reload_new.clone();
-    pin_unreconciled_daemon_runtime_fields(&mut interface_new, old);
-    pin_rfc8212_posture_startup_only(&mut interface_new, old);
+    // Interface-only reporting follows the same post-pin candidate.
+    let interface_new = reload_new.clone();
     let global_changes = global_restart_required_changes(&old.global, &new.global);
     let rpki_changes = rpki_restart_required_changes(old.rpki.as_ref(), new.rpki.as_ref());
     let bmp_changes = bmp_restart_required_changes(old.bmp.as_ref(), new.bmp.as_ref());
@@ -5955,6 +6010,9 @@ pub fn diff_config(old: &Config, new: &Config) -> ConfigDiff {
             && !blackhole_fib_discard_changed,
         global_changed: !global_changes.is_empty(),
         global_changes,
+        neighbor_tcp_ao_pinned,
+        dynamic_tcp_ao_pinned,
+        reload_validation_error,
         config_epoch_changed: config_epoch.is_some(),
         config_epoch,
         ebgp_requires_policy_changed: ebgp_requires_policy.is_some(),
@@ -5997,11 +6055,16 @@ pub fn diff_config(old: &Config, new: &Config) -> ConfigDiff {
         listener_inbound_auth_changed,
         sighup_route: SighupReloadRoute::Generation,
     };
-    diff.sighup_route = reject_unappliable_sequential_reload(
-        classify_sighup_reload(SighupReloadFamilies::from_diff(&diff)),
-        old,
-        new,
-    );
+    diff.sighup_route = match &diff.reload_validation_error {
+        Some(error) => SighupReloadRoute::Rejected {
+            reasons: vec![format!("reload.validate: {error}")],
+        },
+        None => reject_unappliable_sequential_reload(
+            classify_sighup_reload(SighupReloadFamilies::from_diff(&diff)),
+            old,
+            new,
+        ),
+    };
     diff
 }
 
@@ -6443,6 +6506,10 @@ fn protected_dynamic_ranges_equal(old: &Config, new: &Config) -> bool {
             .all(|(old, new)| protected_dynamic_range_cmp(old, new).is_eq())
 }
 
+/// Order protected ranges by the startup-owned identity only: the effective
+/// prefix and the keyring. Every other range field (description, peer group,
+/// remote ASN, bfd) applies through its own reload path, so an edit to one is
+/// not a held TCP-AO change.
 fn protected_dynamic_range_cmp(
     left: &DynamicNeighborConfig,
     right: &DynamicNeighborConfig,
@@ -6451,9 +6518,6 @@ fn protected_dynamic_range_cmp(
     let right_ao = right.tcp_ao.as_ref().expect("protected range");
     effective_prefix_str(&left.prefix)
         .cmp(&effective_prefix_str(&right.prefix))
-        .then_with(|| left.peer_group.cmp(&right.peer_group))
-        .then_with(|| left.remote_asn.cmp(&right.remote_asn))
-        .then_with(|| left.description.cmp(&right.description))
         .then_with(|| left_ao.cmp(right_ao))
 }
 
@@ -6493,7 +6557,15 @@ pub(crate) fn pin_dynamic_tcp_ao_startup_only(new_config: &mut Config, current: 
         .chain(new_by_prefix.keys())
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .filter(|prefix| current_by_prefix.get(prefix) != new_by_prefix.get(prefix))
+        .filter(|prefix| {
+            let current = current_by_prefix
+                .get(*prefix)
+                .and_then(|range| range.tcp_ao.as_ref());
+            let new = new_by_prefix
+                .get(*prefix)
+                .and_then(|range| range.tcp_ao.as_ref());
+            current != new
+        })
         .count();
 
     let current_prefixes: Vec<_> = current_protected
@@ -6505,6 +6577,23 @@ pub(crate) fn pin_dynamic_tcp_ao_startup_only(new_config: &mut Config, current: 
         let Some(prefix) = effective_prefix_str(&range.prefix) else {
             return true;
         };
+        if range.tcp_ao.is_none() {
+            // A keyring removal on an existing protected prefix is held too:
+            // pin the keyring back but keep every co-edited range field.
+            if let Some((index, startup_range)) =
+                current_protected
+                    .iter()
+                    .enumerate()
+                    .find(|(index, startup_range)| {
+                        !restored[*index]
+                            && effective_prefix_str(&startup_range.prefix) == Some(prefix)
+                    })
+            {
+                range.tcp_ao.clone_from(&startup_range.tcp_ao);
+                restored[index] = true;
+                return true;
+            }
+        }
         if range.tcp_ao.is_some() {
             if let Some((index, startup_range)) =
                 current_protected
@@ -6515,7 +6604,10 @@ pub(crate) fn pin_dynamic_tcp_ao_startup_only(new_config: &mut Config, current: 
                             && effective_prefix_str(&startup_range.prefix) == Some(prefix)
                     })
             {
-                *range = startup_range.clone();
+                // Keep every co-edited range field (description, limits, a
+                // `bfd` attachment, ...) and pin only the startup-owned
+                // keyring.
+                range.tcp_ao.clone_from(&startup_range.tcp_ao);
                 restored[index] = true;
                 return true;
             }
@@ -6557,12 +6649,12 @@ pub(crate) fn dynamic_prefixes_intersect(left: (IpAddr, u8), right: (IpAddr, u8)
 /// dependencies can synthesize an invalid runtime shape, for example old
 /// TCP-AO plus newly-inherited TCP MD5, or an old route-reflector client under
 /// a newly edited local ASN. When any TCP-AO neighbor is pinned, pin the
-/// restart-required global fields and the peer-group/policy dependency graph
-/// with it.
+/// neighbor's authentication boundary and the peer-group/policy dependency
+/// graph with it. Restart-required `[global]` fields are pinned by the reload's
+/// own earlier and later steps; hot-applied fields keep the candidate value.
 pub(crate) fn pin_tcp_ao_startup_only_runtime(new_config: &mut Config, current: &Config) -> usize {
     let result = pin_tcp_ao_startup_only_neighbors(&mut new_config.neighbors, &current.neighbors);
     if result.pinned > 0 {
-        pin_tcp_ao_restart_required_globals(new_config, current);
         pin_tcp_ao_dependency_graph(
             new_config,
             current,
@@ -6575,24 +6667,14 @@ pub(crate) fn pin_tcp_ao_startup_only_runtime(new_config: &mut Config, current: 
     result.pinned
 }
 
-fn pin_tcp_ao_restart_required_globals(new_config: &mut Config, current: &Config) {
-    let honor_graceful_shutdown = new_config.global.honor_graceful_shutdown;
-    let honor_blackhole = new_config.global.honor_blackhole;
-    let install_blackhole_discard = new_config.global.install_blackhole_discard;
-    let allow_blackhole_broad_prefixes = new_config.global.allow_blackhole_broad_prefixes;
-
-    new_config.global.clone_from(&current.global);
-
-    // These knobs have explicit reload paths or are pinned before TCP-AO
-    // pinning when their startup-gated actor is live. Preserve the already
-    // shaped value so TCP-AO dependency pinning does not hide unrelated
-    // hot-apply intent.
-    new_config.global.honor_graceful_shutdown = honor_graceful_shutdown;
-    new_config.global.honor_blackhole = honor_blackhole;
-    new_config.global.install_blackhole_discard = install_blackhole_discard;
-    new_config.global.allow_blackhole_broad_prefixes = allow_blackhole_broad_prefixes;
-}
-
+// The TCP-AO dependency pin pins neighbor records and their dependency graph
+// only. `pin_unreconciled_daemon_runtime_fields`, the blackhole-limit pin and
+// the RFC 8212 posture pin already keep every restart-required `[global]`
+// field at its live value before or after it, so this pin leaves `[global]`
+// alone and an unrelated hot-applied field (for example
+// `dynamic_neighbor_limit`) still applies on the same SIGHUP. The `[global]`
+// census in the config tests fails when a field is added without classifying
+// it as hot-applied or pinned elsewhere.
 struct TcpAoPinResult {
     pinned: usize,
     /// `(address, interface)` of each live neighbor kept by the pin.
@@ -6614,7 +6696,19 @@ fn pin_tcp_ao_startup_only_neighbors(
     for neighbor in new_neighbors.iter_mut() {
         match current_by_key.get(&owned_key(neighbor)) {
             Some(current_neighbor) if current_neighbor.tcp_ao != neighbor.tcp_ao => {
-                *neighbor = (*current_neighbor).clone();
+                // Pin only the startup-owned authentication boundary. Every
+                // other co-edited field (admin state, description, prefix
+                // limits, GTSM, ...) keeps the candidate value and applies
+                // through its own reload path.
+                neighbor.tcp_ao.clone_from(&current_neighbor.tcp_ao);
+                neighbor
+                    .md5_password
+                    .clone_from(&current_neighbor.md5_password);
+                neighbor.peer_group.clone_from(&current_neighbor.peer_group);
+                // The restored group changes the inherited clamp; keep the live
+                // explicit tcp_mss too, so the effective MSS cannot rise with
+                // the group (SIGHUP pins MSS before this pass).
+                neighbor.tcp_mss = current_neighbor.tcp_mss;
                 pinned += 1;
                 pinned_current_neighbors.push(owned_key(current_neighbor));
             }
