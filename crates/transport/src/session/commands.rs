@@ -1609,13 +1609,18 @@ impl PeerSession {
     /// untouched.
     pub(super) fn answer_list_rejected_routes(
         &mut self,
+        after: Option<&crate::ImportDecisionKey>,
+        page_size: Option<usize>,
         reply: tokio::sync::oneshot::Sender<super::rejected_routes::RejectedRoutesReply>,
     ) {
+        let (entries, has_more, total_count) = self.rejected_routes.snapshot_page(after, page_size);
         let _ = reply.send(super::rejected_routes::RejectedRoutesReply {
             enabled: self.reject_retention_enabled,
             capacity: self.rejected_routes.capacity(),
             evictions_since_reset: self.rejected_routes.evictions_since_reset(),
-            entries: self.rejected_routes.snapshot(),
+            entries,
+            has_more,
+            total_count,
         });
     }
 
@@ -2077,8 +2082,12 @@ impl PeerSession {
                 self.answer_explain_import_policy(afi, safi, prefix, path_id, reply);
                 ControlFlow::Continue(())
             }
-            PeerCommand::ListRejectedRoutes { reply } => {
-                self.answer_list_rejected_routes(reply);
+            PeerCommand::ListRejectedRoutes {
+                after,
+                page_size,
+                reply,
+            } => {
+                self.answer_list_rejected_routes(after.as_ref(), page_size, reply);
                 ControlFlow::Continue(())
             }
             PeerCommand::QueryImportPolicyTermHits { reply } => {

@@ -803,14 +803,31 @@ async fn status(State(state): State<AppState>) -> Result<Json<Value>, HttpError>
 async fn list_neighbors(state: &AppState) -> Result<Vec<proto::NeighborState>, HttpError> {
     let mut client =
         proto::neighbor_service_client::NeighborServiceClient::new(state.upstream.clone());
-    Ok(birdwatcher_neighbors(
-        client
-            .list_neighbors(proto::ListNeighborsRequest {})
+    let mut all = Vec::new();
+    let mut seen_tokens = std::collections::HashSet::new();
+    let mut page_token = String::new();
+    loop {
+        let page = client
+            .list_neighbors(proto::ListNeighborsRequest {
+                page_size: 1000,
+                page_token,
+            })
             .await
             .map_err(|e| bad_gateway("ListNeighbors", &e))?
-            .into_inner()
-            .neighbors,
-    ))
+            .into_inner();
+        if !page.next_page_token.is_empty() && !seen_tokens.insert(page.next_page_token.clone()) {
+            return Err(json_error(
+                StatusCode::BAD_GATEWAY,
+                "ListNeighbors returned a repeated page token",
+            ));
+        }
+        all.extend(page.neighbors);
+        if page.next_page_token.is_empty() {
+            break;
+        }
+        page_token = page.next_page_token;
+    }
+    Ok(birdwatcher_neighbors(all))
 }
 
 /// The daemon's rows as Birdwatcher's addressed protocols. An interface-only
@@ -2096,26 +2113,51 @@ async fn routes_filtered(
     let peer_addr = state.identities.resolve(&id)?;
 
     let mut client = proto::policy_service_client::PolicyServiceClient::new(state.upstream.clone());
-    let resp = match client
-        .list_rejected_routes(proto::ListRejectedRoutesRequest {
-            peer_address: peer_selector(&state, peer_addr).await?,
-        })
-        .await
-    {
-        Ok(r) => r.into_inner(),
-        // No live session: the session-local retention store is gone.
-        // An empty filtered view is the correct answer, not an error.
-        Err(s) if s.code() == tonic::Code::NotFound => {
-            info!(peer = %peer_addr, "no live session; serving empty filtered view");
-            return Ok(Json(serde_json::json!({
-                "api": api_block(state.max_routes),
-                "routes": [],
-                "retention": retention_metadata(None),
-            })));
+    let selector = peer_selector(&state, peer_addr).await?;
+    let mut scan = RouteScan::default();
+    let mut seen_tokens = std::collections::HashSet::new();
+    let mut page_token = String::new();
+    let mut combined: Option<proto::ListRejectedRoutesResponse> = None;
+    loop {
+        let page = match client
+            .list_rejected_routes(proto::ListRejectedRoutesRequest {
+                peer_address: selector.clone(),
+                page_size: 1000,
+                page_token,
+            })
+            .await
+        {
+            Ok(r) => r.into_inner(),
+            // No live session: the session-local retention store is gone.
+            // An empty filtered view is the correct answer, not an error.
+            Err(s) if s.code() == tonic::Code::NotFound => {
+                info!(peer = %peer_addr, "no live session; serving empty filtered view");
+                return Ok(Json(serde_json::json!({
+                    "api": api_block(state.max_routes),
+                    "routes": [],
+                    "retention": retention_metadata(None),
+                })));
+            }
+            Err(e) => return Err(bad_gateway("ListRejectedRoutes", &e)),
+        };
+        if !page.next_page_token.is_empty() && !seen_tokens.insert(page.next_page_token.clone()) {
+            return Err(json_error(
+                StatusCode::BAD_GATEWAY,
+                "ListRejectedRoutes returned a repeated page token",
+            ));
         }
-        Err(e) => return Err(bad_gateway("ListRejectedRoutes", &e)),
-    };
-    RouteScan::default().observe_rows(resp.routes.len() as u64, state.max_scan_routes)?;
+        scan.observe_rows(page.routes.len() as u64, state.max_scan_routes)?;
+        let next = page.next_page_token.clone();
+        match &mut combined {
+            None => combined = Some(page),
+            Some(acc) => merge_rejected_routes_page(acc, page),
+        }
+        if next.is_empty() {
+            break;
+        }
+        page_token = next;
+    }
+    let resp = combined.unwrap_or_default();
     Ok(Json(filtered_routes_body(
         &resp,
         peer_addr,
@@ -2131,6 +2173,21 @@ async fn routes_filtered(
 //      PolicyService.ListRejectedRoutes per peer, then a second
 //      ListNeighbors snapshot for an inventory-stability retry
 // ---------------------------------------------------------------------------
+
+fn merge_rejected_routes_page(
+    acc: &mut proto::ListRejectedRoutesResponse,
+    page: proto::ListRejectedRoutesResponse,
+) {
+    acc.retention_enabled = page.retention_enabled;
+    acc.capacity = page.capacity;
+    acc.total_count = page.total_count;
+    acc.evictions_since_reset = match (acc.evictions_since_reset, page.evictions_since_reset) {
+        (Some(prev), Some(next)) => Some(prev.max(next)),
+        _ => None,
+    };
+    acc.routes.extend(page.routes);
+    acc.next_page_token.clear();
+}
 
 /// The per-table neighbor facts checked by the inventory-stability retry:
 /// membership, session state, staleness, and the actor-authoritative retained count.
@@ -2169,21 +2226,47 @@ async fn routes_table_filtered(
         let mut stores = Vec::with_capacity(inventory.len());
         let mut scan = RouteScan::default();
         for (peer, ..) in &inventory {
-            let response = match policy
-                .list_rejected_routes(proto::ListRejectedRoutesRequest {
-                    peer_address: scoped_selector(&neighbors, *peer),
-                })
-                .await
-            {
-                Ok(response) => Some(response.into_inner()),
-                // No live session: nothing is retained, nothing is served.
-                Err(status) if status.code() == tonic::Code::NotFound => None,
-                Err(error) => return Err(bad_gateway("ListRejectedRoutes", &error)),
-            };
-            if let Some(response) = &response {
-                scan.observe_rows(response.routes.len() as u64, state.max_scan_routes)?;
+            let selector = scoped_selector(&neighbors, *peer);
+            let mut seen_tokens = std::collections::HashSet::new();
+            let mut page_token = String::new();
+            let mut combined: Option<proto::ListRejectedRoutesResponse> = None;
+            loop {
+                let page = match policy
+                    .list_rejected_routes(proto::ListRejectedRoutesRequest {
+                        peer_address: selector.clone(),
+                        page_size: 1000,
+                        page_token,
+                    })
+                    .await
+                {
+                    Ok(response) => response.into_inner(),
+                    // No live session: nothing is retained, nothing is served.
+                    Err(status) if status.code() == tonic::Code::NotFound => {
+                        combined = None;
+                        break;
+                    }
+                    Err(error) => return Err(bad_gateway("ListRejectedRoutes", &error)),
+                };
+                if !page.next_page_token.is_empty()
+                    && !seen_tokens.insert(page.next_page_token.clone())
+                {
+                    return Err(json_error(
+                        StatusCode::BAD_GATEWAY,
+                        "ListRejectedRoutes returned a repeated page token",
+                    ));
+                }
+                scan.observe_rows(page.routes.len() as u64, state.max_scan_routes)?;
+                let next = page.next_page_token.clone();
+                match &mut combined {
+                    None => combined = Some(page),
+                    Some(acc) => merge_rejected_routes_page(acc, page),
+                }
+                if next.is_empty() {
+                    break;
+                }
+                page_token = next;
             }
-            stores.push((*peer, response));
+            stores.push((*peer, combined));
         }
         // The session-local reject stores carry no version. Retry when the
         // surrounding inventory changes; this is not a store-content fence.
@@ -2294,19 +2377,44 @@ async fn routes_protocol_large_community_wild_xy(
         return serve_routes_for_peer(&state, peer, Some((x, y))).await;
     }
     let mut policy = proto::policy_service_client::PolicyServiceClient::new(state.upstream.clone());
-    let response = match policy
-        .list_rejected_routes(proto::ListRejectedRoutesRequest {
-            peer_address: peer_selector(&state, peer).await?,
-        })
-        .await
-    {
-        Ok(response) => response.into_inner(),
-        Err(status) if status.code() == tonic::Code::NotFound => {
-            return Ok(Json(empty_filtered_routes_body(state.max_routes)));
+    let selector = peer_selector(&state, peer).await?;
+    let mut scan = RouteScan::default();
+    let mut seen_tokens = std::collections::HashSet::new();
+    let mut page_token = String::new();
+    let mut combined: Option<proto::ListRejectedRoutesResponse> = None;
+    loop {
+        let page = match policy
+            .list_rejected_routes(proto::ListRejectedRoutesRequest {
+                peer_address: selector.clone(),
+                page_size: 1000,
+                page_token,
+            })
+            .await
+        {
+            Ok(response) => response.into_inner(),
+            Err(status) if status.code() == tonic::Code::NotFound => {
+                return Ok(Json(empty_filtered_routes_body(state.max_routes)));
+            }
+            Err(error) => return Err(bad_gateway("ListRejectedRoutes", &error)),
+        };
+        if !page.next_page_token.is_empty() && !seen_tokens.insert(page.next_page_token.clone()) {
+            return Err(json_error(
+                StatusCode::BAD_GATEWAY,
+                "ListRejectedRoutes returned a repeated page token",
+            ));
         }
-        Err(error) => return Err(bad_gateway("ListRejectedRoutes", &error)),
-    };
-    RouteScan::default().observe_rows(response.routes.len() as u64, state.max_scan_routes)?;
+        scan.observe_rows(page.routes.len() as u64, state.max_scan_routes)?;
+        let next = page.next_page_token.clone();
+        match &mut combined {
+            None => combined = Some(page),
+            Some(acc) => merge_rejected_routes_page(acc, page),
+        }
+        if next.is_empty() {
+            break;
+        }
+        page_token = next;
+    }
+    let response = combined.unwrap_or_default();
     let routes = response
         .routes
         .iter()
@@ -4213,6 +4321,7 @@ mod tests {
                     vec![proto::RejectedRoute::default()]
                 },
                 evictions_since_reset: Some(0),
+                ..Default::default()
             };
             let body = filtered_routes_body(&resp, peer, &IdentityResolver::default(), None);
             assert!(body["api"].is_object(), "{body}");
@@ -4241,6 +4350,75 @@ mod tests {
                 .unwrap()
                 .values()
                 .all(Value::is_null)
+        );
+    }
+
+    #[test]
+    fn merge_rejected_routes_page_refreshes_evictions_and_metadata() {
+        let mut combined = proto::ListRejectedRoutesResponse {
+            retention_enabled: true,
+            capacity: 1024,
+            evictions_since_reset: Some(0),
+            total_count: 2,
+            routes: vec![proto::RejectedRoute {
+                prefix: "203.0.113.1".into(),
+                ..Default::default()
+            }],
+            next_page_token: "tok".into(),
+            ..Default::default()
+        };
+        merge_rejected_routes_page(
+            &mut combined,
+            proto::ListRejectedRoutesResponse {
+                retention_enabled: true,
+                capacity: 2048,
+                evictions_since_reset: Some(1),
+                total_count: 3,
+                routes: vec![proto::RejectedRoute {
+                    prefix: "203.0.113.2".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        assert_eq!(combined.evictions_since_reset, Some(1));
+        assert_eq!(combined.capacity, 2048);
+        assert_eq!(combined.total_count, 3);
+        assert_eq!(combined.routes.len(), 2);
+        assert_eq!(combined.next_page_token, "");
+        assert_eq!(
+            retention_metadata(Some(&combined))["may_be_incomplete"],
+            true
+        );
+
+        // Session reset mid-walk keeps the observed eviction warning.
+        merge_rejected_routes_page(
+            &mut combined,
+            proto::ListRejectedRoutesResponse {
+                retention_enabled: true,
+                capacity: 2048,
+                evictions_since_reset: Some(0),
+                total_count: 3,
+                ..Default::default()
+            },
+        );
+        assert_eq!(combined.evictions_since_reset, Some(1));
+
+        // Unknown eviction count on a later page keeps completeness unknown.
+        merge_rejected_routes_page(
+            &mut combined,
+            proto::ListRejectedRoutesResponse {
+                retention_enabled: true,
+                capacity: 2048,
+                evictions_since_reset: None,
+                total_count: 3,
+                ..Default::default()
+            },
+        );
+        assert_eq!(combined.evictions_since_reset, None);
+        assert_eq!(
+            retention_metadata(Some(&combined))["may_be_incomplete"],
+            Value::Null
         );
     }
 

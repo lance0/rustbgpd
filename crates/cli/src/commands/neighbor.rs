@@ -226,28 +226,37 @@ async fn neighbor_list_view(
 ) -> Result<NeighborListView, CliError> {
     let mut client =
         NeighborServiceClient::with_interceptor(connection.channel(), connection.interceptor());
-    let resp = read_rpc(
-        "ListNeighbors",
-        client.list_neighbors(ListNeighborsRequest {}),
-    )
-    .await?
-    .into_inner();
+    let mut neighbors = Vec::new();
+    let mut seen_tokens = std::collections::HashSet::new();
+    let mut page_token = String::new();
+    loop {
+        let page = read_rpc(
+            "ListNeighbors",
+            client.list_neighbors(ListNeighborsRequest {
+                page_size: crate::commands::rib::ROUTE_PAGE_SIZE,
+                page_token,
+            }),
+        )
+        .await?
+        .into_inner();
+        crate::commands::rib::check_page_token(&mut seen_tokens, &page.next_page_token)?;
+        neighbors.extend(page.neighbors);
+        if page.next_page_token.is_empty() {
+            break;
+        }
+        page_token = page.next_page_token;
+    }
 
     if json {
-        let out: Vec<JsonNeighbor> = resp.neighbors.iter().map(json_neighbor).collect();
+        let out: Vec<JsonNeighbor> = neighbors.iter().map(json_neighbor).collect();
         Ok(NeighborListView::Json(out))
-    } else if resp.neighbors.is_empty() {
+    } else if neighbors.is_empty() {
         // The range count only refines the empty-state line, so its failure
         // degrades the line instead of failing the read; `-j` exits 0 here
         // too. `ListDynamicNeighbors` uses the ordinary peer-manager queue,
         // not the operator lane that served `ListNeighbors`.
-        let message = match read_rpc(
-            "ListDynamicNeighbors",
-            client.list_dynamic_neighbors(ListDynamicNeighborsRequest {}),
-        )
-        .await
-        {
-            Ok(response) => empty_neighbor_list_message(response.into_inner().ranges.len()),
+        let message = match fetch_dynamic_neighbor_ranges(&mut client).await {
+            Ok(ranges) => empty_neighbor_list_message(ranges.len()),
             Err(status) => format!(
                 "no active neighbors; dynamic-neighbor range count unavailable: {}",
                 status.message()
@@ -255,8 +264,43 @@ async fn neighbor_list_view(
         };
         Ok(NeighborListView::Empty(message))
     } else {
-        Ok(NeighborListView::Table(resp.neighbors))
+        Ok(NeighborListView::Table(neighbors))
     }
+}
+
+async fn fetch_dynamic_neighbor_ranges(
+    client: &mut NeighborServiceClient<
+        tonic::service::interceptor::InterceptedService<
+            tonic::transport::Channel,
+            crate::connection::AuthInterceptor,
+        >,
+    >,
+) -> Result<Vec<crate::proto::DynamicNeighborRange>, tonic::Status> {
+    let mut ranges = Vec::new();
+    let mut seen_tokens = std::collections::HashSet::new();
+    let mut page_token = String::new();
+    loop {
+        let page = read_rpc(
+            "ListDynamicNeighbors",
+            client.list_dynamic_neighbors(ListDynamicNeighborsRequest {
+                page_size: crate::commands::rib::ROUTE_PAGE_SIZE,
+                page_token,
+            }),
+        )
+        .await?
+        .into_inner();
+        if !page.next_page_token.is_empty() && !seen_tokens.insert(page.next_page_token.clone()) {
+            return Err(tonic::Status::internal(
+                "daemon repeated a ListDynamicNeighbors page token",
+            ));
+        }
+        ranges.extend(page.ranges);
+        if page.next_page_token.is_empty() {
+            break;
+        }
+        page_token = page.next_page_token;
+    }
+    Ok(ranges)
 }
 
 pub async fn list(connection: Connection, json: bool, wide: bool) -> Result<(), CliError> {
@@ -2528,6 +2572,7 @@ mod tests {
     fn neighbor_json_projection_covers_curated_state() {
         let response = crate::proto::ListNeighborsResponse {
             neighbors: vec![neighbor_projection_fixture()],
+            ..Default::default()
         };
         let state = response.neighbors.into_iter().next().unwrap();
         let expected: serde_json::Value =

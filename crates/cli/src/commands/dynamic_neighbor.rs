@@ -36,17 +36,31 @@ fn json_dynamic_range(r: &DynamicNeighborRange) -> JsonDynamicRange {
 pub async fn list(connection: Connection, json: bool) -> Result<(), CliError> {
     let mut client =
         NeighborServiceClient::with_interceptor(connection.channel(), connection.interceptor());
-    let resp = read_rpc(
-        "ListDynamicNeighbors",
-        client.list_dynamic_neighbors(ListDynamicNeighborsRequest {}),
-    )
-    .await?
-    .into_inner();
+    let mut ranges = Vec::new();
+    let mut seen_tokens = std::collections::HashSet::new();
+    let mut page_token = String::new();
+    loop {
+        let page = read_rpc(
+            "ListDynamicNeighbors",
+            client.list_dynamic_neighbors(ListDynamicNeighborsRequest {
+                page_size: crate::commands::rib::ROUTE_PAGE_SIZE,
+                page_token,
+            }),
+        )
+        .await?
+        .into_inner();
+        crate::commands::rib::check_page_token(&mut seen_tokens, &page.next_page_token)?;
+        ranges.extend(page.ranges);
+        if page.next_page_token.is_empty() {
+            break;
+        }
+        page_token = page.next_page_token;
+    }
 
     if json {
-        let out: Vec<JsonDynamicRange> = resp.ranges.iter().map(json_dynamic_range).collect();
+        let out: Vec<JsonDynamicRange> = ranges.iter().map(json_dynamic_range).collect();
         output::print_json_pretty(&out)?;
-    } else if resp.ranges.is_empty() {
+    } else if ranges.is_empty() {
         outln!("No dynamic neighbor ranges configured")?;
     } else {
         outln!(
@@ -55,7 +69,7 @@ pub async fn list(connection: Connection, json: bool) -> Result<(), CliError> {
             "PEER_GROUP",
             "REMOTE_ASN"
         )?;
-        for r in &resp.ranges {
+        for r in &ranges {
             let asn = if r.remote_asn == 0 {
                 "any".to_string()
             } else {
@@ -141,6 +155,7 @@ mod tests {
         };
         let response = crate::proto::ListDynamicNeighborsResponse {
             ranges: vec![range],
+            ..Default::default()
         };
         assert_eq!(
             serde_json::to_value(json_dynamic_range(&response.ranges[0])).unwrap(),
