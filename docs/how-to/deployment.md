@@ -346,12 +346,17 @@ The kernel-dataplane capability drop-in ships as documentation at
 `/usr/share/doc/rustbgpd/examples/rustbgpd-dataplane.conf`; copy it
 into `/etc/systemd/system/rustbgpd.service.d/` only for deployments
 that program the kernel (see below). `/etc/rustbgpd` is packaged as
-`0770 root:rustbgpd` (group-writable without a sticky bit), so
-config-mutating RPCs (`rbgp neighbor add`, gNMI `Set`) can stage and
-atomically rename `config.toml` out of the box without `chown`, and
-package upgrades (`dnf upgrade`, `apt-get upgrade`) preserve that
-ability. For SIGHUP-only deployments that should keep `/etc/rustbgpd`
-read-only to the daemon across upgrades, add a systemd drop-in with
+`0750 rustbgpd:rustbgpd` (owned by the service user, with no group or
+other write) because the commit-confirmed v3 journal requires a private
+daemon-owned parent directory (`uid == euid`, `mode & 0o022 == 0`), and
+it also lets config-mutating RPCs (`rbgp neighbor add`, `rbgp config
+apply --confirm`, gNMI `Set`) stage and atomically rename `config.toml`
+out of the box without manual `chown`. The packaged skeleton
+`/etc/rustbgpd/config.toml` starts as `0640 root:rustbgpd`
+(`config|noreplace`); once the daemon persists a mutation, the atomic
+rename replaces the inode with a `0600 rustbgpd:rustbgpd` file. For
+SIGHUP-only deployments that should keep `/etc/rustbgpd` read-only to
+the daemon across upgrades, add a systemd drop-in with
 `ReadOnlyPaths=/etc/rustbgpd`.
 
 Removing the package (`apt-get remove`/`purge`, `dnf remove`) stops and

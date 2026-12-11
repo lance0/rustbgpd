@@ -669,13 +669,13 @@ def check(root: Path) -> list[str]:
             r"(?m)^  - dst: /etc/rustbgpd\n"
             r"    type: dir\n"
             r"    file_info:\n"
-            r"      mode: 0770\n"
-            r"      owner: root\n"
+            r"      mode: 0750\n"
+            r"      owner: rustbgpd\n"
             r"      group: rustbgpd$",
             nfpm,
         ):
             errors.append(
-                "native config directory: /etc/rustbgpd must be packaged as type dir 0770 root:rustbgpd"
+                "native config directory: /etc/rustbgpd must be packaged as type dir 0750 rustbgpd:rustbgpd"
             )
 
         select_script(

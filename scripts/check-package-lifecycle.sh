@@ -50,7 +50,7 @@ out=$(pkg_install "$old" 2>&1) || { echo "$out"; fail "install failed"; }
 echo "$out"
 grep -q 'rustbgpd installed' <<<"$out" || fail "fresh install printed no install notice"
 
-[ "$(stat -c '%a %U:%G' /etc/rustbgpd)" = "770 root:rustbgpd" ] \
+[ "$(stat -c '%a %U:%G' /etc/rustbgpd)" = "750 rustbgpd:rustbgpd" ] \
     || fail "/etc/rustbgpd permissions after install: $(stat -c '%a %U:%G' /etc/rustbgpd)"
 
 # Debug lines give the priority check a level that journald would otherwise
@@ -88,7 +88,7 @@ grep -qx '    systemctl restart rustbgpd.service' <<<"$out" \
 systemctl is-active --quiet rustbgpd.service || fail "upgrade stopped rustbgpd"
 [ "$(systemctl show -P MainPID rustbgpd.service)" = "$pid" ] \
     || fail "upgrade restarted rustbgpd"
-[ "$(stat -c '%a %U:%G' /etc/rustbgpd)" = "770 root:rustbgpd" ] \
+[ "$(stat -c '%a %U:%G' /etc/rustbgpd)" = "750 rustbgpd:rustbgpd" ] \
     || fail "/etc/rustbgpd permissions after upgrade: $(stat -c '%a %U:%G' /etc/rustbgpd)"
 
 echo "== remove"

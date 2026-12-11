@@ -6,6 +6,18 @@ if [ -d /run/systemd/system ]; then
     systemctl daemon-reload || true
 fi
 
+# dpkg does not update ownership or mode of an existing directory on upgrade;
+# bring an un-overridden /etc/rustbgpd from earlier releases (0750 root:rustbgpd)
+# to 0750 rustbgpd:rustbgpd so runtime mutations and commit-confirmed journals
+# work after apt/dpkg upgrade, matching RPM. Respect dpkg-statoverride if set.
+if [ "$1" = "configure" ] && [ -d /etc/rustbgpd ]; then
+    if ! command -v dpkg-statoverride >/dev/null 2>&1 || \
+       ! dpkg-statoverride --list /etc/rustbgpd >/dev/null 2>&1; then
+        chown rustbgpd:rustbgpd /etc/rustbgpd
+        chmod 0750 /etc/rustbgpd
+    fi
+fi
+
 # deb: `configure <old-version>` on upgrade; rpm: $1 counts installed
 # versions, 2 or more on upgrade.
 case "$1" in

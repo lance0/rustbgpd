@@ -100,14 +100,14 @@ MUTATIONS = (
     ),
     (
         "packaging/nfpm.yaml",
-        "      mode: 0770\n      owner: root\n      group: rustbgpd",
+        "      mode: 0750\n      owner: rustbgpd\n      group: rustbgpd",
         "      mode: 0750\n      owner: root\n      group: rustbgpd",
         "native config directory",
     ),
     (
         "packaging/nfpm.yaml",
-        "      mode: 0770\n      owner: root\n      group: rustbgpd",
-        "      mode: 1770\n      owner: root\n      group: rustbgpd",
+        "      mode: 0750\n      owner: rustbgpd\n      group: rustbgpd",
+        "      mode: 0770\n      owner: rustbgpd\n      group: rustbgpd",
         "native config directory",
     ),
     (
