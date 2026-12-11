@@ -1215,6 +1215,61 @@ fn assert_restart_required(outcome: Result<(), rustbgpd_api::peer_types::PeerLif
     );
 }
 
+/// A runtime-added neighbor that would derive a new RR mode needs a restart:
+/// the RIB cannot start reflecting or stamp `CLUSTER_LIST` until then.
+#[tokio::test]
+async fn runtime_rr_client_add_with_a_derived_cluster_id_is_restart_required() {
+    let mut mgr = dynamic_test_manager();
+    mgr.current_config.peer_groups.insert(
+        "rr-clients".to_string(),
+        crate::config::PeerGroupConfig {
+            route_reflector_client: Some(true),
+            ..Default::default()
+        },
+    );
+    let err = mgr
+        .runtime_create_peer(Box::new(
+            rustbgpd_api::peer_types::PresenceAwareNeighborCreate {
+                address: Some("10.0.0.9".parse().unwrap()),
+                interface: None,
+                remote_asn: 65001,
+                remote_asn_mode: rustbgpd_api::peer_types::RemoteAsnMode::Numeric,
+                description: None,
+                peer_group: Some("rr-clients".to_string()),
+                hold_time: None,
+                min_hold_time: None,
+                send_hold_time: None,
+                max_prefixes: None,
+                max_prefix_restart_seconds: None,
+                remove_private_as: None,
+                discard_path_attributes: None,
+                local_role: None,
+                families: None,
+                required_families: None,
+                route_server_client: None,
+                per_client_best: None,
+                strict_role: None,
+                add_path: None,
+            },
+        ))
+        .await
+        .expect_err("deriving an RR mode at runtime needs a restart");
+    assert!(
+        matches!(
+            &err,
+            rustbgpd_api::peer_types::PeerLifecycleError::RestartRequired(reason)
+                if reason.contains("cluster_id")
+        ),
+        "{err}"
+    );
+    assert!(
+        !mgr.current_config
+            .neighbors
+            .iter()
+            .any(|neighbor| neighbor.address == "10.0.0.9")
+    );
+}
+
 #[tokio::test]
 async fn runtime_neighbor_inside_md5_range_is_restart_required() {
     assert_restart_required(
@@ -1240,5 +1295,31 @@ async fn runtime_neighbor_inside_gtsm_range_is_restart_required() {
             },
         ))
         .await,
+    );
+}
+
+/// A dynamic range whose group makes accepted members RR clients derives a
+/// cluster id the RIB never started with; refuse the range.
+#[tokio::test]
+async fn dynamic_rr_client_range_is_refused() {
+    let mut mgr = dynamic_test_manager();
+    mgr.current_config.peer_groups.insert(
+        "rrdyn".to_string(),
+        crate::config::PeerGroupConfig {
+            route_reflector_client: Some(true),
+            families: vec!["ipv4_unicast".to_string()],
+            ..Default::default()
+        },
+    );
+    assert_eq!(mgr.current_config.cluster_id(), None);
+    let err = mgr
+        .add_dynamic_range("192.0.2.0/24".to_string(), "rrdyn".to_string(), 65001, None)
+        .expect_err("deriving RR mode through a dynamic range needs a restart");
+    assert!(err.to_string().contains("route reflection"), "{err}");
+    assert!(
+        !mgr.current_config
+            .dynamic_neighbors
+            .iter()
+            .any(|range| range.prefix == "192.0.2.0/24")
     );
 }

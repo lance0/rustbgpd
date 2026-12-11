@@ -3316,6 +3316,7 @@ async fn assert_owned_sighup_lifetimes(compensate: bool) {
         Arc::downgrade(&candidate.config_ref().policy.rpol.policies["members-out"].file);
     assert!(!Weak::ptr_eq(&prior_file, &candidate_file));
     let plan = SighupReloadPlan {
+        running_cluster_id: None,
         baseline_runtime: current.clone(),
         desired: candidate,
         honor_redrive: crate::reload::HonorRedrive::default(),
@@ -3916,6 +3917,7 @@ async fn reload_with_listener(
     let (internal_tx, mut internal_rx) = mpsc::channel(16);
     let reload = reload_config_with_tcp_ao(
         SighupReloadPlan {
+            running_cluster_id: None,
             baseline_runtime: current,
             desired,
             honor_redrive: crate::reload::HonorRedrive::default(),

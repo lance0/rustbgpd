@@ -270,7 +270,8 @@ impl PeerManager {
         candidate: &Result<Config, crate::config::CandidateLoadError>,
     ) -> Result<RuntimeConfigDiff, RuntimeConfigDiffError> {
         let candidate = candidate.as_ref().map_err(Clone::clone)?;
-        let diff = self.live_rotation_diff(candidate);
+        let mut diff = self.live_rotation_diff(candidate);
+        diff.normalize_running_cluster_id(self.cluster_id);
         runtime_config_diff_from_config_diff(&diff, None).map_err(RuntimeConfigDiffError::Internal)
     }
 
@@ -310,7 +311,7 @@ impl PeerManager {
         );
         self.finish_config_transaction_plan(
             candidate,
-            materialization.as_ref(),
+            materialization,
             external_inputs,
             live_snapshot,
             live_snapshot_identity,
@@ -344,7 +345,7 @@ impl PeerManager {
         );
         self.finish_config_transaction_plan(
             candidate,
-            materialization.as_ref(),
+            materialization,
             external_inputs,
             live_snapshot,
             live_snapshot_identity,
@@ -425,6 +426,47 @@ impl PeerManager {
     /// interface-only neighbor needs `CAP_NET_RAW`, and neighbors that would
     /// share a link-local address must be able to. A refusal is an
     /// unsupported section, so the plan is rejected before any effect.
+    /// RFC 4456: a transaction that itself enables a derived RR mode is
+    /// rejected, as the same edit would be over gRPC. An unchanged pending
+    /// SIGHUP candidate (the snapshot already derives the mode) is allowed.
+    fn apply_rr_enable_preflight(
+        &self,
+        candidate: &Config,
+        classification: &mut crate::config::ConfigTransactionSectionClassification,
+    ) {
+        if let Some(message) = self.refuse_derived_rr_enable(candidate) {
+            classification.unsupported_sections.push(message);
+        }
+    }
+
+    /// The committed and RFC 8212-materialized transaction diffs, with the
+    /// derived-cluster-id entry normalized against the running RR mode.
+    fn normalized_transaction_diffs(
+        &self,
+        candidate: &Config,
+        external_inputs: crate::config::ExternalInputsIdentity,
+        materialization: Option<crate::config::ConfigDiff>,
+    ) -> (crate::config::ConfigDiff, Option<crate::config::ConfigDiff>) {
+        let mut committed = self.live_rotation_diff(candidate);
+        committed.policy.external_inputs_identity = external_inputs;
+        committed.normalize_running_cluster_id(self.cluster_id);
+        let mut materialization = materialization;
+        if let Some(materialization) = &mut materialization {
+            materialization.normalize_running_cluster_id(self.cluster_id);
+        }
+        (committed, materialization)
+    }
+
+    fn classify_transaction_with_rr_guard(
+        &self,
+        diff: &crate::config::ConfigDiff,
+        candidate: &Config,
+    ) -> crate::config::ConfigTransactionSectionClassification {
+        let mut classification = self.classify_config_transaction(diff, candidate);
+        self.apply_rr_enable_preflight(candidate, &mut classification);
+        classification
+    }
+
     fn classify_config_transaction(
         &self,
         diff: &crate::config::ConfigDiff,
@@ -440,15 +482,15 @@ impl PeerManager {
     fn finish_config_transaction_plan(
         &mut self,
         candidate: &mut Config,
-        materialization: Option<&crate::config::ConfigDiff>,
+        materialization: Option<crate::config::ConfigDiff>,
         external_inputs: crate::config::ExternalInputsIdentity,
         live_snapshot: rustbgpd_rib::UpdateGroupSnapshot,
         live_snapshot_identity: [u8; 8],
         runtime_snapshot_token: String,
     ) -> Result<RuntimeConfigTransactionPlan, RuntimeConfigTransactionPlanError> {
-        let mut committed_diff = self.live_rotation_diff(candidate);
-        committed_diff.policy.external_inputs_identity = external_inputs;
-        let operational_diff = materialization.unwrap_or(&committed_diff);
+        let (committed_diff, materialization) =
+            self.normalized_transaction_diffs(candidate, external_inputs, materialization);
+        let operational_diff = materialization.as_ref().unwrap_or(&committed_diff);
         // Transaction executors rebuild raw member edits and static reshape
         // impacts. Preserve their fresh-interface preflight while comparison
         // inventories retain accepted peers whose interface is absent.
@@ -495,7 +537,7 @@ impl PeerManager {
                     RuntimeConfigTransactionPlanError::Internal(message)
                 }
             })?;
-        let classification = self.classify_config_transaction(operational_diff, candidate);
+        let classification = self.classify_transaction_with_rr_guard(operational_diff, candidate);
         let status = if classification.is_noop() {
             RuntimeConfigTransactionStatus::Noop
         } else if classification.is_committable() {
@@ -505,7 +547,7 @@ impl PeerManager {
         };
         let diff = runtime_config_diff_from_config_diff(
             operational_diff,
-            materialization.map(|_| &committed_diff),
+            materialization.as_ref().map(|_| &committed_diff),
         )
         .map_err(RuntimeConfigTransactionPlanError::Internal)?;
         let mut human_text = format_transaction_plan_text(

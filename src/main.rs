@@ -8012,6 +8012,7 @@ async fn run<T>(
                     };
                     let outcome = reload_config_with_tcp_ao_recorded(
                         SighupReloadPlan {
+                            running_cluster_id: cluster_id,
                             baseline_runtime: snapshot,
                             desired,
                             honor_redrive,

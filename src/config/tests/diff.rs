@@ -657,6 +657,26 @@ fn diff_config_flags_inbound_admission_as_restart_required() {
 }
 
 #[test]
+fn diff_config_reports_a_derived_cluster_id_enable_as_restart_required() {
+    let old = parse(valid_toml()).unwrap();
+    let mut new = old.clone();
+    new.neighbors[0].remote_asn = 65001.into();
+    new.neighbors[0].route_reflector_client = Some(true);
+    assert_eq!(old.cluster_id(), None);
+    assert_eq!(new.cluster_id(), Some("10.0.0.1".parse().unwrap()));
+
+    let diff = super::diff_config(&old, &new);
+    assert!(
+        diff.global_changes
+            .iter()
+            .any(|change| change.field == "cluster_id (derived)"),
+        "{:?}",
+        diff.global_changes
+    );
+    assert!(diff.global_changed);
+}
+
+#[test]
 fn diff_config_reports_hot_neighbor_fields_with_a_pinned_tcp_ao_edit() {
     let mut old = parse(valid_toml()).unwrap();
     old.neighbors[0].hold_time = Some(90);

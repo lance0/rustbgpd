@@ -2456,6 +2456,26 @@ impl PeerManager {
             .filter(|deadline| roster && config.graceful_restart && *deadline > Instant::now())
     }
 
+    /// RFC 4456: the RIB's reflection mode is fixed at startup. Refuse an edit
+    /// that would enable a derived RR mode from a non-reflecting start. A
+    /// snapshot that already derives the mode (an unmet SIGHUP, reported on
+    /// every reload), or a running RR mode (a re-add after a delete), is not
+    /// refused: only a candidate that newly enables it.
+    pub(super) fn refuse_derived_rr_enable(&self, candidate: &Config) -> Option<String> {
+        if self.cluster_id.is_none()
+            && self.current_config.cluster_id().is_none()
+            && candidate.global.cluster_id.is_none()
+            && candidate.cluster_id().is_some()
+        {
+            return Some(
+                "this edit would enable RFC 4456 route reflection; restart rustbgpd to enable \
+                 it, or set [global].cluster_id explicitly and restart"
+                    .to_string(),
+            );
+        }
+        None
+    }
+
     fn build_transport_config(&self, config: &PeerManagerNeighborConfig) -> TransportConfig {
         let families = if config.families.is_empty() {
             vec![(Afi::Ipv4, Safi::Unicast)]

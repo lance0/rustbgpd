@@ -1919,3 +1919,276 @@ async fn sequential_group_md5_change_reshapes_live_static_members() {
         OwnedCatalogMutationOutcome::RejectedNoEffect(_)
     ));
 }
+
+const RR_GROUP_TOML: &str = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+prometheus_addr = "0.0.0.0:9179"
+log_format = "json"
+
+[peer_groups.edge]
+hold_time = 90
+
+[peer_groups.rrclients]
+route_reflector_client = true
+families = ["ipv4_unicast"]
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65001
+peer_group = "edge"
+"#;
+
+fn rr_peer_manager(config: Config) -> PeerManager {
+    let (_tx, rx) = mpsc::channel(16);
+    let (rib_tx, rib_rx) = mpsc::channel::<RibUpdate>(64);
+    Box::leak(Box::new(rib_rx));
+    PeerManager::new_with_config(
+        rx,
+        mpsc::channel(1).1,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx,
+        None,
+        None,
+        config,
+    )
+}
+
+fn assert_rr_refused(outcome: OwnedCatalogMutationOutcome) {
+    let OwnedCatalogMutationOutcome::RejectedNoEffect(error) = outcome else {
+        panic!("an edit that enables derived route reflection must be refused: {outcome:?}");
+    };
+    assert!(error.to_string().contains("route reflection"), "{error}");
+}
+
+/// A group edit that makes its members RR clients would derive a cluster id
+/// the RIB never started with; refuse it like the `AddNeighbor` path.
+#[tokio::test]
+async fn set_peer_group_enabling_derived_rr_mode_is_refused() {
+    let mut mgr = rr_peer_manager(load_test_config(RR_GROUP_TOML));
+    assert_eq!(mgr.current_config.cluster_id(), None);
+    let mut definition = edge_group_definition(Some(90));
+    definition.route_reflector_client = Some(true);
+    let outcome = mgr
+        .apply_peer_group_change_owned(
+            rustbgpd_api::peer_types::ConfigEvent::SetPeerGroup {
+                name: "edge".to_string(),
+                definition,
+                ack: None,
+            },
+            Vec::new(),
+        )
+        .await;
+    assert_rr_refused(outcome);
+    assert_eq!(mgr.current_config.cluster_id(), None);
+}
+
+/// Assigning a neighbor to an RR-client group is the same derivation.
+#[tokio::test]
+async fn set_neighbor_peer_group_enabling_derived_rr_mode_is_refused() {
+    let mut mgr = rr_peer_manager(load_test_config(RR_GROUP_TOML));
+    let address: IpAddr = "10.0.0.2".parse().unwrap();
+    let outcome = mgr
+        .apply_peer_group_change_owned(
+            rustbgpd_api::peer_types::ConfigEvent::SetNeighborPeerGroup {
+                address,
+                interface: None,
+                peer_group: "rrclients".to_string(),
+                ack: None,
+            },
+            vec![key(address)],
+        )
+        .await;
+    assert_rr_refused(outcome);
+    assert_eq!(mgr.current_config.cluster_id(), None);
+}
+
+/// An interface-only create through an RR-client group is the same derivation.
+#[tokio::test]
+async fn interface_only_add_enabling_derived_rr_mode_is_refused() {
+    let mut mgr = rr_peer_manager(load_test_config(RR_GROUP_TOML));
+    let mut create = Box::new(rustbgpd_api::peer_types::PresenceAwareNeighborCreate {
+        address: None,
+        interface: Some("eth0".into()),
+        remote_asn: 65001,
+        remote_asn_mode: rustbgpd_api::peer_types::RemoteAsnMode::Internal,
+        description: None,
+        peer_group: Some("rrclients".to_string()),
+        hold_time: None,
+        min_hold_time: None,
+        send_hold_time: None,
+        max_prefixes: None,
+        max_prefix_restart_seconds: None,
+        remove_private_as: None,
+        discard_path_attributes: None,
+        local_role: None,
+        families: Some(vec![(
+            rustbgpd_wire::Afi::Ipv4,
+            rustbgpd_wire::Safi::Unicast,
+        )]),
+        required_families: None,
+        route_server_client: None,
+        per_client_best: None,
+        strict_role: None,
+        add_path: None,
+    });
+    create.peer_group = Some("rrclients".to_string());
+    let err = mgr
+        .runtime_create_peer(create)
+        .await
+        .expect_err("deriving RR mode through an interface-only add needs a restart");
+    assert!(
+        matches!(
+            &err,
+            rustbgpd_api::peer_types::PeerLifecycleError::RestartRequired(reason)
+                if reason.contains("route reflection")
+        ),
+        "{err}"
+    );
+}
+
+/// The same edit on the reload route (listener already converged, the reload
+/// reports the pending restart) applies, so a SIGHUP is not blocked.
+#[tokio::test]
+async fn sequential_group_enabling_derived_rr_mode_is_applied() {
+    let mut mgr = rr_peer_manager(load_test_config(RR_GROUP_TOML));
+    let mut definition = edge_group_definition(Some(90));
+    definition.route_reflector_client = Some(true);
+    let address: IpAddr = "10.0.0.2".parse().unwrap();
+    let event = rustbgpd_api::peer_types::ConfigEvent::SetNeighborPeerGroup {
+        address,
+        interface: None,
+        peer_group: "rrclients".to_string(),
+        ack: None,
+    };
+    let outcome = mgr
+        .apply_peer_group_change_owned_with(event, vec![key(address)], true)
+        .await;
+    assert!(
+        matches!(outcome, OwnedCatalogMutationOutcome::Success),
+        "the reload route reports rather than refuses: {outcome:?}"
+    );
+    assert!(mgr.current_config.cluster_id().is_some());
+    // Keep the definition used so the fixture documents the group form too.
+    let _ = definition;
+}
+
+/// Startup had an RR client (the RIB reflects). Delete it at runtime, then add
+/// another RR client: the running mode is already on, so the add is allowed.
+#[tokio::test]
+async fn readd_rr_client_after_runtime_delete_is_allowed() {
+    let config = load_test_config(&RR_GROUP_TOML.replace(
+        "hold_time = 90",
+        "hold_time = 90\nroute_reflector_client = true",
+    ));
+    let startup_cluster = config.cluster_id();
+    assert_eq!(startup_cluster, Some(Ipv4Addr::new(10, 0, 0, 1)));
+    let (_tx, rx) = mpsc::channel(16);
+    let (rib_tx, rib_rx) = mpsc::channel::<RibUpdate>(64);
+    Box::leak(Box::new(rib_rx));
+    let mut mgr = PeerManager::new_with_config(
+        rx,
+        mpsc::channel(1).1,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        startup_cluster,
+        None,
+        BgpMetrics::new(),
+        rib_tx,
+        None,
+        None,
+        config.clone(),
+    );
+    for resolved in config.resolved_neighbors().unwrap() {
+        mgr.add_peer(
+            PeerManager::peer_manager_config_from_resolved(resolved, false),
+            false,
+        )
+        .await
+        .unwrap();
+    }
+    mgr.delete_peer_runtime(key("10.0.0.2".parse().unwrap()), true)
+        .await
+        .unwrap();
+    let result = mgr
+        .runtime_create_peer(Box::new(
+            rustbgpd_api::peer_types::PresenceAwareNeighborCreate {
+                address: Some("10.0.0.9".parse().unwrap()),
+                interface: None,
+                remote_asn: 65001,
+                remote_asn_mode: rustbgpd_api::peer_types::RemoteAsnMode::Numeric,
+                description: None,
+                peer_group: Some("edge".to_string()),
+                hold_time: None,
+                min_hold_time: None,
+                send_hold_time: None,
+                max_prefixes: None,
+                max_prefix_restart_seconds: None,
+                remove_private_as: None,
+                discard_path_attributes: None,
+                local_role: None,
+                families: None,
+                required_families: None,
+                route_server_client: None,
+                per_client_best: None,
+                strict_role: None,
+                add_path: None,
+            },
+        ))
+        .await;
+    assert!(result.is_ok(), "the RIB still reflects: {result:?}");
+}
+
+/// After a SIGHUP added the first RR client, the snapshot already derives the
+/// mode. An unrelated eBGP add must not be refused by the pending restart.
+#[tokio::test]
+async fn unrelated_ebgp_add_after_a_pending_sighup_is_allowed() {
+    let config = load_test_config(&RR_GROUP_TOML.replace(
+        "hold_time = 90",
+        "hold_time = 90\nroute_reflector_client = true",
+    ));
+    // The peer manager started without RR mode, as before the SIGHUP.
+    let mut mgr = rr_peer_manager(config);
+    assert_eq!(
+        mgr.current_config.cluster_id(),
+        Some(Ipv4Addr::new(10, 0, 0, 1))
+    );
+    let result = mgr
+        .runtime_create_peer(Box::new(
+            rustbgpd_api::peer_types::PresenceAwareNeighborCreate {
+                address: Some("10.0.0.9".parse().unwrap()),
+                interface: None,
+                remote_asn: 65002,
+                remote_asn_mode: rustbgpd_api::peer_types::RemoteAsnMode::Numeric,
+                description: None,
+                peer_group: None,
+                hold_time: None,
+                min_hold_time: None,
+                send_hold_time: None,
+                max_prefixes: None,
+                max_prefix_restart_seconds: None,
+                remove_private_as: None,
+                discard_path_attributes: None,
+                local_role: None,
+                families: None,
+                required_families: None,
+                route_server_client: None,
+                per_client_best: None,
+                strict_role: None,
+                add_path: None,
+            },
+        ))
+        .await;
+    assert!(
+        result.is_ok(),
+        "unrelated add after a pending SIGHUP: {result:?}"
+    );
+}

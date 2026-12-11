@@ -6501,6 +6501,10 @@ async fn sighup_bfd_edits_on_a_bound_interface_only_neighbor_keep_its_session() 
 /// (`bfd_members = true`) into the live `PeerManager` generation path,
 /// starting the bound BFD session on add and stopping it on remove.
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ordered end-to-end BFD bind/reload scenario"
+)]
 async fn sighup_reload_config_starts_and_stops_bound_interface_only_bfd_end_to_end() {
     let profiles = "[[bfd_profiles]]\nname = \"fast\"\n";
     let (mut h, mut bfd) = attach_bfd(
@@ -6545,6 +6549,7 @@ async fn sighup_reload_config_starts_and_stops_bound_interface_only_bfd_end_to_e
     );
     let after_add = match crate::reload::reload_config_with_tcp_ao(
         crate::reload::SighupReloadPlan {
+            running_cluster_id: None,
             baseline_runtime: baseline.clone(),
             desired: crate::config::AcceptedConfigSnapshot::from_config_for_test(desired_add),
             honor_redrive: crate::reload::HonorRedrive::default(),
@@ -6580,6 +6585,7 @@ async fn sighup_reload_config_starts_and_stops_bound_interface_only_bfd_end_to_e
     let crate::reload::SighupReloadOutcome::Acknowledged(_) =
         crate::reload::reload_config_with_tcp_ao(
             crate::reload::SighupReloadPlan {
+                running_cluster_id: None,
                 baseline_runtime: after_add.runtime,
                 desired: crate::config::AcceptedConfigSnapshot::from_config_for_test(
                     desired_remove,

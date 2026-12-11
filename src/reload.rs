@@ -347,6 +347,10 @@ pub(crate) struct SighupReloadPlan {
     pub(crate) desired: Arc<AcceptedConfigSnapshot>,
     /// Honor-knob steps an earlier SIGHUP left known-partial.
     pub(crate) honor_redrive: HonorRedrive,
+    /// The RFC 4456 cluster id the daemon started with (the RIB's reflection
+    /// mode), passed in like the live listener settings because the baseline
+    /// is rebuilt from TOML and cannot carry it.
+    pub(crate) running_cluster_id: Option<std::net::Ipv4Addr>,
 }
 
 const HONOR_GRACEFUL_SHUTDOWN_BUCKET: &str = "honor_graceful_shutdown.apply";
@@ -2321,6 +2325,38 @@ async fn reload_config_recorded(
     evpn_runtime_apply: Option<&EvpnRuntimeReloadApply>,
     trace: Option<SighupReloadTraceHandle>,
 ) -> SighupReloadOutcome {
+    reload_config_recorded_with_internal(
+        config_path,
+        current,
+        live_grpc_tcp,
+        live_grpc_uds,
+        peer_mgr_tx,
+        None,
+        fib_cmd_tx,
+        evpn_runtime_apply,
+        trace,
+    )
+    .await
+}
+
+/// [`reload_config_recorded`] carrying the peer manager's internal channel so
+/// a generation step can run, as production does.
+#[cfg(test)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper mirrors the recorded reload's optional channel set"
+)]
+async fn reload_config_recorded_with_internal(
+    config_path: &str,
+    current: &Config,
+    live_grpc_tcp: Option<&config::GrpcTcpListenerConfig>,
+    live_grpc_uds: Option<&config::GrpcUdsListenerConfig>,
+    peer_mgr_tx: &mpsc::Sender<PeerManagerCommand>,
+    peer_mgr_internal_tx: Option<&mpsc::Sender<InternalCommand>>,
+    fib_cmd_tx: Option<&mpsc::Sender<FibRuntimeCommand>>,
+    evpn_runtime_apply: Option<&EvpnRuntimeReloadApply>,
+    trace: Option<SighupReloadTraceHandle>,
+) -> SighupReloadOutcome {
     let config_path = std::path::Path::new(config_path);
     let source = std::fs::read_to_string(config_path).unwrap();
     write_tier_test_config(config_path, &source);
@@ -2337,11 +2373,12 @@ async fn reload_config_recorded(
             baseline_runtime: current.clone(),
             desired,
             honor_redrive: HonorRedrive::default(),
+            running_cluster_id: None,
         },
         live_grpc_tcp,
         live_grpc_uds,
         peer_mgr_tx,
-        None,
+        peer_mgr_internal_tx,
         None,
         fib_cmd_tx,
         evpn_runtime_apply,
@@ -2351,7 +2388,6 @@ async fn reload_config_recorded(
     ))
     .await
 }
-
 #[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
@@ -2469,10 +2505,20 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         if live_global.telemetry.grpc_uds.as_ref() != live_grpc_uds {
             live_global.to_mut().telemetry.grpc_uds = live_grpc_uds.cloned();
         }
-        progress.report_restart_changes(
-            "[global]",
-            &config::global_restart_required_changes(&live_global, &new_config.global),
-        );
+        let mut global_changes =
+            config::global_restart_required_changes(&live_global, &new_config.global);
+        // RFC 4456: the RIB's reflection mode is fixed at startup. Report a
+        // candidate that would enable it through a derived id on every SIGHUP
+        // until a restart, using the startup constant rather than the
+        // TOML-rebuilt baseline.
+        if new_config.global.cluster_id.is_none()
+            && live_global.cluster_id.is_none()
+            && plan.running_cluster_id.is_none()
+            && new_config.cluster_id().is_some()
+        {
+            global_changes.push(config::derived_cluster_id_change());
+        }
+        progress.report_restart_changes("[global]", &global_changes);
     }
     progress.report_restart_changes(
         "[rpki]",
@@ -8064,6 +8110,7 @@ hold_time = 90
                     Arc::new(Mutex::new(SighupReloadTrace::default()));
                 let outcome = reload_config_with_tcp_ao_recorded(
                     SighupReloadPlan {
+                        running_cluster_id: None,
                         baseline_runtime: runtime.clone(),
                         desired: AcceptedConfigSnapshot::from_config_for_test(desired.clone()),
                         honor_redrive: redrive,
@@ -8199,6 +8246,7 @@ hold_time = 90
         });
         let outcome = reload_config_with_tcp_ao(
             SighupReloadPlan {
+                running_cluster_id: None,
                 baseline_runtime: current,
                 desired: AcceptedConfigSnapshot::from_config_for_test(desired),
                 honor_redrive: HonorRedrive::default(),
@@ -9079,6 +9127,7 @@ hold_time = 90
         );
         reload_config_with_tcp_ao(
             SighupReloadPlan {
+                running_cluster_id: None,
                 baseline_runtime: current.clone(),
                 desired,
                 honor_redrive: HonorRedrive::default(),
@@ -9248,6 +9297,7 @@ hold_time = 90
             std::time::Duration::from_secs(2),
             reload_config_with_tcp_ao(
                 SighupReloadPlan {
+                    running_cluster_id: None,
                     baseline_runtime: current,
                     desired: AcceptedConfigSnapshot::from_config_for_test(desired),
                     honor_redrive: HonorRedrive::default(),
@@ -9330,6 +9380,7 @@ hold_time = 90
                     std::time::Duration::from_secs(2),
                     reload_config_with_tcp_ao(
                         SighupReloadPlan {
+                            running_cluster_id: None,
                             baseline_runtime: current,
                             desired: AcceptedConfigSnapshot::from_config_for_test(desired),
                             honor_redrive: HonorRedrive::default(),
@@ -9528,6 +9579,7 @@ hold_time = 90
         let trace: SighupReloadTraceHandle = Arc::new(Mutex::new(SighupReloadTrace::default()));
         let outcome = reload_config_with_tcp_ao_recorded(
             SighupReloadPlan {
+                running_cluster_id: None,
                 baseline_runtime: initial,
                 desired: AcceptedConfigSnapshot::from_config_for_test(desired),
                 honor_redrive: HonorRedrive::default(),
@@ -10014,6 +10066,7 @@ import_policy_chain = ["origin-guard"]
             );
             let outcome = reload_config_with_tcp_ao(
                 SighupReloadPlan {
+                    running_cluster_id: None,
                     baseline_runtime: initial.clone(),
                     desired,
                     honor_redrive: HonorRedrive::default(),
@@ -10835,6 +10888,7 @@ import_policy_chain = ["origin-guard"]
             let trace: SighupReloadTraceHandle = Arc::new(Mutex::new(SighupReloadTrace::default()));
             let outcome = reload_config_with_tcp_ao_recorded(
                 SighupReloadPlan {
+                    running_cluster_id: None,
                     baseline_runtime: initial.clone(),
                     desired,
                     honor_redrive: HonorRedrive::default(),
@@ -10966,6 +11020,7 @@ import_policy_chain = ["origin-guard"]
         let trace: SighupReloadTraceHandle = Arc::new(Mutex::new(SighupReloadTrace::default()));
         let outcome = reload_config_with_tcp_ao_recorded(
             SighupReloadPlan {
+                running_cluster_id: None,
                 baseline_runtime: initial.clone(),
                 desired,
                 honor_redrive: HonorRedrive::default(),
@@ -11056,6 +11111,7 @@ import_policy_chain = ["origin-guard"]
                 std::time::Duration::from_secs(2),
                 reload_config_with_tcp_ao_recorded(
                     SighupReloadPlan {
+                        running_cluster_id: None,
                         baseline_runtime: current,
                         desired: AcceptedConfigSnapshot::from_config_for_test(desired),
                         honor_redrive: HonorRedrive::default(),
@@ -11213,6 +11269,19 @@ import_policy_chain = ["origin-guard"]
         new_toml: &str,
         reloads: usize,
     ) -> (Vec<SighupReloadOutcome>, Vec<String>) {
+        drive_reloads_traced(initial_toml, new_toml, reloads, None).await
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the driver loop mirrors the production reload sequence and options"
+    )]
+    async fn drive_reloads_traced(
+        initial_toml: &str,
+        new_toml: &str,
+        reloads: usize,
+        trace: Option<SighupReloadTraceHandle>,
+    ) -> (Vec<SighupReloadOutcome>, Vec<String>) {
         let path = unique_temp_path("reload-driver");
         write_tier_test_config(&path, initial_toml);
         let mut current = Config::load_with_diagnostics(path.to_str().unwrap()).unwrap();
@@ -11291,15 +11360,16 @@ import_policy_chain = ["origin-guard"]
 
         let mut outcomes = Vec::with_capacity(reloads);
         for _ in 0..reloads {
-            let returned = reload_config_generation(
+            let returned = reload_config_recorded_with_internal(
                 path.to_str().unwrap(),
                 &current,
                 live_grpc_tcp.as_ref(),
                 live_grpc_uds.as_ref(),
                 &peer_mgr_tx,
-                &internal_tx,
+                Some(&internal_tx),
                 None,
                 None,
+                trace.clone(),
             )
             .await;
             if let Some(config) = returned.as_ref() {
@@ -12403,6 +12473,10 @@ tcp_ao = [
     /// The sequential route owns the listener replacement, so its group step
     /// must not reach the RPC guard that refuses `md5_password` changes.
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one ordered sequential group MD5 scenario"
+    )]
     async fn reload_sequential_group_md5_change_is_applied() {
         let initial = baseline_toml()
             .replace("hold_time = 90", "peer_group = \"edge\"\nhold_time = 90")
@@ -12465,6 +12539,7 @@ tcp_ao = [
         let trace: SighupReloadTraceHandle = Arc::new(Mutex::new(SighupReloadTrace::default()));
         let outcome = reload_config_with_tcp_ao_recorded(
             SighupReloadPlan {
+                running_cluster_id: None,
                 baseline_runtime: current,
                 desired: AcceptedConfigSnapshot::from_config_for_test(candidate),
                 honor_redrive: HonorRedrive::default(),
@@ -12560,6 +12635,7 @@ tcp_ao = [
         let trace: SighupReloadTraceHandle = Arc::new(Mutex::new(SighupReloadTrace::default()));
         let outcome = reload_config_with_tcp_ao_recorded(
             SighupReloadPlan {
+                running_cluster_id: None,
                 baseline_runtime: current.clone(),
                 desired: AcceptedConfigSnapshot::from_config_for_test(candidate.clone()),
                 honor_redrive: HonorRedrive::default(),
@@ -12644,6 +12720,7 @@ tcp_ao = [
             Arc::new(Mutex::new(SighupReloadTrace::default()));
         let revert = reload_config_with_tcp_ao_recorded(
             SighupReloadPlan {
+                running_cluster_id: None,
                 baseline_runtime: authority.runtime.clone(),
                 desired: AcceptedConfigSnapshot::from_config_for_test(current),
                 honor_redrive: HonorRedrive::default(),
@@ -12809,6 +12886,7 @@ tcp_ao = [
         let trace: SighupReloadTraceHandle = Arc::new(Mutex::new(SighupReloadTrace::default()));
         let outcome = reload_config_with_tcp_ao_recorded(
             SighupReloadPlan {
+                running_cluster_id: None,
                 baseline_runtime: current.clone(),
                 desired: AcceptedConfigSnapshot::from_config_for_test(candidate.clone()),
                 honor_redrive: HonorRedrive::default(),
@@ -12859,6 +12937,7 @@ tcp_ao = [
             Arc::new(Mutex::new(SighupReloadTrace::default()));
         let retry = reload_config_with_tcp_ao_recorded(
             SighupReloadPlan {
+                running_cluster_id: None,
                 baseline_runtime: authority.runtime.clone(),
                 desired: AcceptedConfigSnapshot::from_config_for_test(fixed),
                 honor_redrive: HonorRedrive::default(),
@@ -12891,6 +12970,7 @@ tcp_ao = [
             Arc::new(Mutex::new(SighupReloadTrace::default()));
         let revert = reload_config_with_tcp_ao_recorded(
             SighupReloadPlan {
+                running_cluster_id: None,
                 baseline_runtime: authority.runtime.clone(),
                 desired: AcceptedConfigSnapshot::from_config_for_test(current),
                 honor_redrive: HonorRedrive::default(),
@@ -13087,6 +13167,7 @@ md5_password = "k3"
         let trace: SighupReloadTraceHandle = Arc::new(Mutex::new(SighupReloadTrace::default()));
         let outcome = reload_config_with_tcp_ao_recorded(
             SighupReloadPlan {
+                running_cluster_id: None,
                 baseline_runtime: current.clone(),
                 desired,
                 honor_redrive: HonorRedrive::default(),
@@ -13202,6 +13283,46 @@ md5_password = "k3"
     /// desired snapshot, including on a repeated identical SIGHUP. The
     /// runtime-added-neighbor assertion exercises the later consumer that made
     /// an unpinned ASN/router ID a live split-brain rather than mere metadata.
+    /// Adding the first route-reflector client through SIGHUP derives a new
+    /// `cluster_id`, but the RIB cannot start reflecting until a restart: every
+    /// identical SIGHUP keeps the running value and reports the restart entry.
+    #[tokio::test]
+    async fn reload_keeps_the_running_cluster_id_and_reports_every_sighup() {
+        let initial = baseline_toml();
+        let desired = initial
+            .replace("remote_asn = 65002", "remote_asn = 65001")
+            .replace(
+                "hold_time = 90",
+                "hold_time = 90\nroute_reflector_client = true",
+            );
+        let trace = Arc::new(Mutex::new(SighupReloadTrace::default()));
+        let (outcomes, _tags) =
+            drive_reloads_traced(initial, &desired, 2, Some(Arc::clone(&trace))).await;
+        assert_eq!(outcomes.len(), 2);
+        for outcome in outcomes {
+            let runtime = outcome
+                .expect("the RR client applies while the reported restart stays pending")
+                .runtime;
+            // The snapshot is unpinned by design: the RIB and transport mode is
+            // the peer manager's startup constant, so the applied flag must not
+            // be mistaken for a live reflection mode. The trace entry below is
+            // what tells the operator a restart is still required.
+            assert!(runtime.neighbors.iter().any(|neighbor| {
+                neighbor.address == "10.0.0.2" && neighbor.route_reflector_client == Some(true)
+            }));
+        }
+        let fields = trace
+            .lock()
+            .unwrap()
+            .pending_restart_required_fields
+            .clone();
+        assert_eq!(
+            fields,
+            BTreeSet::from(["[global].cluster_id (derived)".to_string()]),
+            "every SIGHUP reports the derived RR mode it cannot enable"
+        );
+    }
+
     #[tokio::test]
     #[expect(
         clippy::too_many_lines,

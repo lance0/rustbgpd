@@ -619,6 +619,7 @@ fn dynamic_range_error_status(error: DynamicRangeError) -> Status {
         DynamicRangeError::AlreadyExists(message) => Status::already_exists(message),
         DynamicRangeError::NotFound(message) => Status::not_found(message),
         DynamicRangeError::Invalid(message) => Status::invalid_argument(message),
+        DynamicRangeError::RestartRequired(message) => Status::failed_precondition(message),
     }
 }
 
@@ -4136,6 +4137,54 @@ mod tests {
         .await;
         let err = call.await.unwrap().unwrap_err();
         assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn add_dynamic_neighbor_restart_required_maps_failed_precondition() {
+        let (peer_mgr_tx, mut peer_mgr_rx) = mpsc::channel(16);
+        let (rib_tx, _rib_rx) = mpsc::channel(16);
+        let svc = NeighborService::new(65001, AuthTier::OperatorOnly, peer_mgr_tx, rib_tx, None);
+
+        let call = tokio::spawn(async move {
+            svc.add_dynamic_neighbor(Request::new(proto::AddDynamicNeighborRequest {
+                range: Some(proto::DynamicNeighborRange {
+                    prefix: "192.0.2.0/24".to_string(),
+                    peer_group: "rrdyn".to_string(),
+                    remote_asn: 65001,
+                    description: String::new(),
+                }),
+            }))
+            .await
+        });
+
+        acknowledge_owner_publication(&mut peer_mgr_rx, ConfiguredOwnerPublicationOperation::Begin)
+            .await;
+        match peer_mgr_rx.recv().await.unwrap() {
+            PeerManagerCommand::OwnedNeighborMutation {
+                mutation: OwnedNeighborMutation::DynamicAdd { .. },
+                reply,
+            } => {
+                reply
+                    .send(OwnedNeighborMutationOutcome::RejectedNoEffect(
+                        OwnedNeighborMutationError::Dynamic(DynamicRangeError::RestartRequired(
+                            "this edit would enable RFC 4456 route reflection; restart".into(),
+                        )),
+                    ))
+                    .unwrap();
+            }
+            _ => panic!("expected owned dynamic add"),
+        }
+
+        acknowledge_owner_publication(
+            &mut peer_mgr_rx,
+            ConfiguredOwnerPublicationOperation::Discard(
+                crate::peer_types::ConfiguredOwnerPublicationReceipt(1),
+            ),
+        )
+        .await;
+        let err = call.await.unwrap().unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains("route reflection"), "{err:?}");
     }
 
     #[tokio::test]

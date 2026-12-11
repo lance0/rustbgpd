@@ -227,6 +227,23 @@ impl PeerManager {
             )));
         }
 
+        // RFC 4456: a range whose group makes its members RR clients cannot
+        // start reflecting without a restart.
+        let mut probe = self.current_config.clone();
+        probe
+            .dynamic_neighbors
+            .push(crate::config::DynamicNeighborConfig {
+                prefix: prefix.clone(),
+                peer_group: peer_group.clone(),
+                remote_asn,
+                description: description.clone(),
+                tcp_ao: None,
+                bfd: None,
+            });
+        if let Some(message) = self.refuse_derived_rr_enable(&probe) {
+            return Err(DynamicRangeError::RestartRequired(message));
+        }
+
         let key = crate::config::effective_prefix(addr, prefix_len);
         if self.current_config.dynamic_neighbors.iter().any(|range| {
             range.tcp_ao.is_some()

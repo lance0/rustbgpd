@@ -3625,6 +3625,23 @@ impl ConfigDiff {
             || self.interface_only_neighbors_changed
     }
 
+    /// Drop the synthetic derived-cluster-id restart entry when the daemon
+    /// already runs route reflection. Reflection is fixed at startup, so a
+    /// transaction on a reflecting daemon is not a mode change; an explicit
+    /// `[global].cluster_id` edit keeps its own entry.
+    pub fn normalize_running_cluster_id(&mut self, running_cluster_id: Option<Ipv4Addr>) {
+        if running_cluster_id.is_some()
+            && self
+                .global_changes
+                .iter()
+                .any(|change| change.field == DERIVED_CLUSTER_ID_FIELD)
+        {
+            self.global_changes
+                .retain(|change| change.field != DERIVED_CLUSTER_ID_FIELD);
+            self.global_changed = !self.global_changes.is_empty();
+        }
+    }
+
     /// Changes that require a full daemon restart.
     pub fn has_restart_required_changes(&self) -> bool {
         self.global_changed
@@ -6005,9 +6022,24 @@ pub fn diff_config_with(
         }
         _ => false,
     };
-    // Interface-only reporting follows the same post-pin candidate.
-    let interface_new = reload_new.clone();
-    let global_changes = global_restart_required_changes(&old.global, &new.global);
+    // Interface-only reporting follows SIGHUP's daemon-global pins as well:
+    // a restart-only global edit (`asn`, `router_id`, the RFC 8212 tuple)
+    // rebinds nothing until restart.
+    let mut interface_new = reload_new.clone();
+    pin_unreconciled_daemon_runtime_fields(&mut interface_new, old);
+    pin_rfc8212_posture_startup_only(&mut interface_new, old);
+    let mut global_changes = global_restart_required_changes(&old.global, &new.global);
+    // RFC 4456: with no explicit `cluster_id`, enabling the first RR client
+    // derives a new identity, but the RIB's reflection mode is fixed at
+    // startup. Name only the enabling direction; removing clients is not a
+    // restart event.
+    if old.global.cluster_id.is_none()
+        && new.global.cluster_id.is_none()
+        && old.cluster_id().is_none()
+        && new.cluster_id().is_some()
+    {
+        global_changes.push(derived_cluster_id_change());
+    }
     let rpki_changes = rpki_restart_required_changes(old.rpki.as_ref(), new.rpki.as_ref());
     let bmp_changes = bmp_restart_required_changes(old.bmp.as_ref(), new.bmp.as_ref());
     let mrt_changes = mrt_restart_required_changes(old.mrt.as_ref(), new.mrt.as_ref());
@@ -6963,6 +6995,15 @@ pub(crate) fn global_restart_required_changes(old: &Global, new: &Global) -> Vec
         return Vec::new();
     }
     global_leaf_changes(&json_config_value(old), &json_config_value(&new))
+}
+
+/// Field name of the restart-required entry for a derived RFC 4456
+/// cluster-id change.
+pub const DERIVED_CLUSTER_ID_FIELD: &str = "cluster_id (derived)";
+
+/// The restart-required entry for a derived RFC 4456 cluster-id change.
+pub(crate) fn derived_cluster_id_change() -> FieldChange {
+    FieldChange::withheld_restart_field(DERIVED_CLUSTER_ID_FIELD)
 }
 
 /// Field changes for two serialized `[global]` values whose structs differ.

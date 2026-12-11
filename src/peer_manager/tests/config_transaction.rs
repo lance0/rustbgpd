@@ -1855,3 +1855,193 @@ log_format = "json"
     );
     responder.await.unwrap();
 }
+
+const RR_TRANSACTION_TOML: &str = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+prometheus_addr = "0.0.0.0:9179"
+log_format = "json"
+
+[policy.definitions.f]
+default_action = "permit"
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65001
+route_reflector_client = true
+import_policy_chain = ["f"]
+"#;
+
+fn rr_transaction_manager(enable: bool) -> PeerManager {
+    let mut config = load_test_config(RR_TRANSACTION_TOML);
+    if !enable {
+        config.neighbors[0].route_reflector_client = None;
+    }
+    let (_tx, rx) = mpsc::channel(16);
+    let (rib_tx, _rib_rx) = mpsc::channel::<RibUpdate>(64);
+    let mut mgr = PeerManager::new_with_config(
+        rx,
+        mpsc::channel(1).1,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx,
+        None,
+        None,
+        config,
+    );
+    let mut rib_rx = {
+        let (tx, rx) = mpsc::channel(4);
+        mgr.rib_tx = tx;
+        rx
+    };
+    tokio::spawn(async move {
+        while let Some(RibUpdate::QueryUpdateGroupSnapshot { reply }) = rib_rx.recv().await {
+            let _ = reply.send(rustbgpd_rib::UpdateGroupSnapshot::default());
+        }
+    });
+    mgr
+}
+
+/// After a SIGHUP adds the first RR client, the published snapshot already
+/// derives the mode; an unchanged or policy-only transaction is not rejected.
+#[tokio::test]
+async fn transaction_after_a_pending_sighup_is_not_rejected() {
+    let mgr = rr_transaction_manager(true);
+    let mut mgr = mgr;
+    let initial = toml::to_string_pretty(&mgr.current_config).unwrap();
+    let candidate = initial.replace("default_action = \"permit\"", "default_action = \"deny\"");
+    for (name, text) in [("unchanged", &initial), ("policy-only", &candidate)] {
+        let plan = mgr.plan_config_transaction(text, None, true).await.unwrap();
+        assert_ne!(
+            plan.status,
+            rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Rejected,
+            "{name} candidate from the running config was rejected"
+        );
+    }
+}
+
+/// A transaction that itself enables derived RR mode is rejected, like the
+/// same edit over gRPC.
+#[tokio::test]
+async fn transaction_enabling_derived_rr_mode_is_rejected() {
+    let mut mgr = rr_transaction_manager(false);
+    let initial = toml::to_string_pretty(&mgr.current_config).unwrap();
+    let candidate = initial.replace(
+        "remote_asn = 65001\n",
+        "remote_asn = 65001\nroute_reflector_client = true\n",
+    );
+    assert_ne!(initial, candidate, "the fixture must add the RR flag");
+    let plan = mgr
+        .plan_config_transaction(&candidate, None, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        plan.status,
+        rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Rejected
+    );
+    assert!(
+        plan.unsupported_sections
+            .iter()
+            .any(|section| section.contains("route reflection")),
+        "{:?}",
+        plan.unsupported_sections
+    );
+}
+
+fn derived_rr_transaction_manager() -> PeerManager {
+    derived_rr_transaction_manager_with(load_test_config(RR_TRANSACTION_TOML))
+}
+
+fn derived_rr_transaction_manager_with(config: Config) -> PeerManager {
+    let (_tx, rx) = mpsc::channel(16);
+    let (rib_tx, _rib_rx) = mpsc::channel::<RibUpdate>(64);
+    let mut mgr = PeerManager::new_with_config(
+        rx,
+        mpsc::channel(1).1,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        Some(Ipv4Addr::new(10, 0, 0, 1)),
+        None,
+        BgpMetrics::new(),
+        rib_tx,
+        None,
+        None,
+        config,
+    );
+    let mut rib_rx = {
+        let (tx, rx) = mpsc::channel(4);
+        mgr.rib_tx = tx;
+        rx
+    };
+    tokio::spawn(async move {
+        while let Some(RibUpdate::QueryUpdateGroupSnapshot { reply }) = rib_rx.recv().await {
+            let _ = reply.send(rustbgpd_rib::UpdateGroupSnapshot::default());
+        }
+    });
+    mgr
+}
+
+/// A daemon started in derived RR mode keeps reflecting after a transaction
+/// deletes its last client; re-adding one is not a new mode and must not be
+/// reported as a restart-required derived change.
+#[tokio::test]
+async fn transaction_readd_after_deleting_the_last_rr_client_is_not_rejected() {
+    let baseline = load_test_config(RR_TRANSACTION_TOML);
+    let mut without_client = baseline.clone();
+    without_client
+        .neighbors
+        .retain(|neighbor| neighbor.address != "10.0.0.2");
+    let mut mgr = derived_rr_transaction_manager_with(without_client);
+    let candidate = toml::to_string_pretty(&baseline).unwrap();
+
+    let plan = mgr
+        .plan_config_transaction(&candidate, None, true)
+        .await
+        .unwrap();
+    assert_ne!(
+        plan.status,
+        rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Rejected,
+        "the running RIB still reflects; the re-add is not a mode change: unsupported={:?} restart={:?}",
+        plan.unsupported_sections,
+        plan.restart_required_sections
+    );
+    assert!(
+        !plan
+            .restart_required_sections
+            .contains(&"[global]".to_string()),
+        "{:?}",
+        plan.restart_required_sections
+    );
+}
+
+/// A genuine explicit `[global].cluster_id` edit stays restart-required.
+#[tokio::test]
+async fn transaction_explicit_cluster_id_change_is_still_restart_required() {
+    let mut mgr = derived_rr_transaction_manager();
+    let initial = toml::to_string_pretty(&mgr.current_config).unwrap();
+    let candidate = initial.replace(
+        "router_id = \"10.0.0.1\"",
+        "router_id = \"10.0.0.1\"\ncluster_id = \"10.0.0.8\"",
+    );
+    let plan = mgr
+        .plan_config_transaction(&candidate, None, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        plan.status,
+        rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Rejected
+    );
+    assert!(
+        plan.restart_required_sections
+            .contains(&"[global]".to_string()),
+        "{:?}",
+        plan.restart_required_sections
+    );
+}
