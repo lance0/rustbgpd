@@ -1557,6 +1557,7 @@ mod tests {
                 "{case}"
             );
 
+            drop(rib_rx);
             handle.shutdown().await;
             drop(obs_tx);
             drop(status_tx);

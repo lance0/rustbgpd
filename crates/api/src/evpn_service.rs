@@ -1201,7 +1201,9 @@ fn snapshot_index(snapshot: &[IpVrfDataplaneStatus]) -> HashMap<IpVrfId, &IpVrfD
 
 /// Join the config-time `IpVrf` shape with a snapshot row (if any)
 /// into the wire `IpVrfState` message. Mirrored layout: cold-start
-/// rows where no snapshot row exists yet surface as
+/// rows where no snapshot row exists yet, and rows whose cached `Ready`
+/// verdict belongs to a prior definition after a live `router_mac` or
+/// `local_vtep_ip` redefine (until the dataplane re-probes), surface as
 /// `IP_VRF_READINESS_UNKNOWN` with all readiness fields empty.
 fn ip_vrf_to_proto(
     vrf: &rustbgpd_evpn::ip_vrf::IpVrf,
