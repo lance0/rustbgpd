@@ -64,6 +64,14 @@ jobs:
             "$RUNNER_TEMP/metadata.json" .github/workflows/semver-checks.yml \
             | tee -a "$GITHUB_OUTPUT"
       - uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d # v2.10
+        env:
+          # The baseline is our latest release, which the 3-day publish-age
+          # window in `.cargo/config.toml` refuses just after we publish it.
+          # Cargo has no per-package exemption, so this step alone may also
+          # resolve third-party baseline dependencies younger than 3 days and
+          # run their build scripts. The job uses no repository secrets, and
+          # its automatic token is limited to `contents: read`.
+          CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE: allow
         with:
           package: ${{ steps.publishable.outputs.packages }}
           # The action installs the latest stable toolchain itself (its
