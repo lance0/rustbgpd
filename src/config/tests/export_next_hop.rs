@@ -287,3 +287,113 @@ export_policy_chain = ["nh"]
         assert!(error.contains(needle), "missing {needle:?} in {error}");
     }
 }
+
+/// EVPN joins the labeled/VPN refusal: both `self` and an explicit IP address
+/// are rejected when export `set_next_hop` can reach `l2vpn_evpn`, while a
+/// `.rpol` guard that excludes EVPN stays legal.
+#[test]
+fn set_next_hop_refused_for_evpn_and_allowed_when_guarded() {
+    for next_hop in ["self", "192.0.2.9", "2001:db8::9"] {
+        let body = format!(
+            r#"{}
+[[neighbors]]
+address = "192.0.2.1"
+remote_asn = 65002
+families = ["ipv4_unicast", "l2vpn_evpn"]
+export_policy_chain = ["nh"]
+"#,
+            toml_set_next_hop(next_hop)
+        );
+        let error =
+            load(UNUSED_RPOL, &body).expect_err("EVPN export set_next_hop must fail validation");
+        for needle in ["l2vpn_evpn", "export policy \"nh\"", "neighbor 192.0.2.1"] {
+            assert!(
+                error.contains(needle),
+                "l2vpn_evpn {next_hop}: missing {needle:?} in {error}"
+            );
+        }
+    }
+
+    let evpn_neighbor = r#"
+[[neighbors]]
+address = "192.0.2.1"
+remote_asn = 65002
+families = ["ipv4_unicast", "l2vpn_evpn"]
+export_policy_chain = ["evpn_pol"]
+"#;
+    let unguarded =
+        "policy evpn_pol { term t { if route.evpn-route-type == 2 { set next-hop self } accept } }";
+    let error = load(unguarded, evpn_neighbor).expect_err("EVPN route-type guard reaches EVPN");
+    assert!(error.contains("l2vpn_evpn"), "{error}");
+
+    let guarded = "policy evpn_pol { term t { if route.family == ipv4-unicast { set next-hop self } accept } }";
+    load(guarded, evpn_neighbor).expect("unicast-guarded next-hop stays legal with l2vpn_evpn");
+}
+
+/// RTC and BGP-LS refuse `set_next_hop = "self"` (which is never resolved on
+/// export for those families) while keeping explicit IP overrides legal.
+#[test]
+fn set_next_hop_self_refused_for_rtc_and_bgpls_while_explicit_ip_loads() {
+    for family in ["rtc", "linkstate", "linkstate_vpn"] {
+        let self_body = format!(
+            r#"{}
+[[neighbors]]
+address = "192.0.2.1"
+remote_asn = 65002
+families = ["ipv4_unicast", "{family}"]
+export_policy_chain = ["nh"]
+"#,
+            toml_set_next_hop("self")
+        );
+        let error = load(UNUSED_RPOL, &self_body)
+            .expect_err("RTC/BGP-LS export set_next_hop = self must fail validation");
+        for needle in [family, "export policy \"nh\"", "neighbor 192.0.2.1"] {
+            assert!(
+                error.contains(needle),
+                "{family} self: missing {needle:?} in {error}"
+            );
+        }
+
+        // An explicit IP override followed by an unguarded `self` term in
+        // `.rpol` must still catch the second term.
+        let rpol_neighbor = format!(
+            r#"
+[[neighbors]]
+address = "192.0.2.1"
+remote_asn = 65002
+families = ["ipv4_unicast", "{family}"]
+export_policy_chain = ["mixed"]
+"#
+        );
+        let mixed = "policy mixed { \
+            term ip { set next-hop 192.0.2.9 } \
+            term bad { set next-hop self; accept } \
+        }";
+        let error = load(mixed, &rpol_neighbor)
+            .expect_err("second-term self must fail validation on RTC/BGP-LS");
+        assert!(error.contains(family), "{error}");
+        assert!(error.contains("bad"), "{error}");
+
+        let guarded = "policy mixed { \
+            term ip { set next-hop 192.0.2.9 } \
+            term ok { if route.family == ipv4-unicast { set next-hop self } accept } \
+        }";
+        load(guarded, &rpol_neighbor)
+            .unwrap_or_else(|err| panic!("{family} guarded self should load: {err}"));
+
+        for explicit_ip in ["192.0.2.9", "2001:db8::9"] {
+            let ip_body = format!(
+                r#"{}
+[[neighbors]]
+address = "192.0.2.1"
+remote_asn = 65002
+families = ["ipv4_unicast", "{family}"]
+export_policy_chain = ["nh"]
+"#,
+                toml_set_next_hop(explicit_ip)
+            );
+            load(UNUSED_RPOL, &ip_body)
+                .unwrap_or_else(|err| panic!("{family} {explicit_ip} should load: {err}"));
+        }
+    }
+}

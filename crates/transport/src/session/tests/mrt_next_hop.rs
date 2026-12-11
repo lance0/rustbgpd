@@ -475,7 +475,9 @@ async fn bmp_loc_rib_vpn_announce_skips_a_stored_next_hop() {
 }
 
 /// An MRT EVPN RIB entry carries its next hop in the MRT-reduced
-/// `MP_REACH_NLRI` only.
+/// `MP_REACH_NLRI` only. Import applies no next-hop action to an EVPN route,
+/// so the imported route stores no `NEXT_HOP`; one stored by any other
+/// source must still stay out of the MRT dump.
 #[tokio::test]
 async fn mrt_dump_of_an_evpn_route_skips_an_import_stored_next_hop() {
     let mp_next_hop = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
@@ -488,17 +490,21 @@ async fn mrt_dump_of_an_evpn_route_skips_an_import_stored_next_hop() {
     let RibUpdate::RoutesReceived { evpn_announced, .. } = import_mp_update(mp_reach).await else {
         panic!("expected RoutesReceived");
     };
-    assert_eq!(next_hop_attributes(&evpn_announced[0].attributes), 1);
+    assert_eq!(next_hop_attributes(&evpn_announced[0].attributes), 0);
+    let mut route = evpn_announced[0].clone();
+    AttrSet::edit(&mut route.attributes, |attrs| {
+        attrs.push(PathAttribute::NextHop(IMPORT_NEXT_HOP));
+    });
 
     let snapshot = rustbgpd_mrt::codec::encode_snapshot(
         Ipv4Addr::new(10, 0, 0, 1),
         &peers(),
         &[],
-        &evpn_announced,
+        std::slice::from_ref(&route),
         1_800_000_000,
     )
     .unwrap();
     assert_eq!(decoded_next_hops(&snapshot), [(Some(mp_next_hop), 0)]);
-    let synthesized = rustbgpd_mrt::codec::synthesize_evpn_attributes(&evpn_announced[0]);
+    let synthesized = rustbgpd_mrt::codec::synthesize_evpn_attributes(&route);
     assert_eq!(next_hop_attributes(&synthesized), 0);
 }

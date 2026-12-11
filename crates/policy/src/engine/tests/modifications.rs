@@ -810,6 +810,22 @@ fn set_next_hop_applies_by_family() {
         (v4_route, RouteFamily::Vpnv4, &ipv4, false),
         (v4_route, RouteFamily::Vpnv4, &ipv6, false),
         (v4_route, RouteFamily::Vpnv4, &self_, false),
+        // EVPN routes carry VNI/MPLS labels bound to the advertising PE/VTEP
+        // (RFC 7432 §7, RFC 8365 §5.1.3), so no next-hop action applies.
+        (v4_route, RouteFamily::Evpn, &ipv4, false),
+        (v4_route, RouteFamily::Evpn, &ipv6, false),
+        (v4_route, RouteFamily::Evpn, &self_, false),
+        // RTC and BGP-LS honor explicit next-hop overrides but do not resolve
+        // next-hop self on export.
+        (v4_route, RouteFamily::RtConstrain, &ipv4, true),
+        (v4_route, RouteFamily::RtConstrain, &ipv6, true),
+        (v4_route, RouteFamily::RtConstrain, &self_, false),
+        (v4_route, RouteFamily::BgpLs, &ipv4, true),
+        (v4_route, RouteFamily::BgpLs, &ipv6, true),
+        (v4_route, RouteFamily::BgpLs, &self_, false),
+        (v4_route, RouteFamily::BgpLsVpn, &ipv4, true),
+        (v4_route, RouteFamily::BgpLsVpn, &ipv6, true),
+        (v4_route, RouteFamily::BgpLsVpn, &self_, false),
     ] {
         let mut statement = stmt(None, PolicyAction::Permit, vec![]);
         statement.modifications.set_next_hop = Some(action.clone());
@@ -819,6 +835,11 @@ fn set_next_hop_applies_by_family() {
         };
         let mut route = ctx(prefix, &[], &[], &[], "", 0, RpkiValidation::NotFound);
         route.family = Some(family);
+        assert_eq!(
+            action.applies_to(&route),
+            applies,
+            "applies_to {family:?} {action:?}"
+        );
         let expected = applies.then(|| action.clone());
         let chain = PolicyChain::new(vec![policy.clone()]);
         assert_eq!(

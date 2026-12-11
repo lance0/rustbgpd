@@ -502,11 +502,13 @@ impl Config {
 
     /// [`Self::validate_effective_policy_chain_nodes`], plus, with
     /// `export_families`, the family-aware export check: an effective export
-    /// chain whose `set_next_hop` can reach a labeled-unicast or VPN family
-    /// the binding carries is refused. The rewrite would keep the received
-    /// labels, which are valid only at the received next hop (RFC 8277
-    /// §3.2.2), and rustbgpd allocates none. `Config::validate` runs this
-    /// form, so startup, SIGHUP and API-driven commits all refuse it.
+    /// chain whose `set_next_hop` can reach a labeled-unicast, L3VPN or EVPN
+    /// family the binding carries is refused (the rewrite would keep received
+    /// labels or VNIs valid only at the received next hop per RFC 8277 §3.2.2,
+    /// RFC 7432 §7 and RFC 8365 §5.1.3), and `set_next_hop = "self"` is
+    /// refused where it can reach RTC or BGP-LS (which resolve only explicit IP
+    /// overrides on export). `Config::validate` runs this form, so startup,
+    /// SIGHUP and API-driven commits all refuse it.
     pub(crate) fn validate_effective_policy_chains(
         &self,
         export_families: bool,
@@ -568,29 +570,50 @@ impl Config {
         };
         let group = self.peer_group_for_neighbor(neighbor)?;
         for (afi, safi) in Self::resolved_families(neighbor, group, peer_addr)? {
-            let Some(family) = rustbgpd_policy::RouteFamily::from_afi_safi(afi, safi)
-                .filter(|family| family.carries_labels())
-            else {
+            let Some(family) = rustbgpd_policy::RouteFamily::from_afi_safi(afi, safi) else {
                 continue;
             };
-            if let Some((policy, term)) = export.set_next_hop_reaching(family) {
+            let support = family.export_next_hop_support();
+            let hit = match support {
+                rustbgpd_policy::ExportNextHopSupport::Allowed => None,
+                rustbgpd_policy::ExportNextHopSupport::Refused => {
+                    export.set_next_hop_reaching(family)
+                }
+                rustbgpd_policy::ExportNextHopSupport::ExplicitOnly => {
+                    export.set_next_hop_self_reaching(family)
+                }
+            };
+            if let Some((policy, term)) = hit {
                 let policy = policy.map_or_else(
                     || "inline export_policy".to_string(),
                     |name| format!("export policy {name:?}"),
                 );
-                return Err(ConfigError::InvalidPolicyEntry {
-                    reason: format!(
-                        "{}: {policy} ({term}) can apply set_next_hop to {} routes; a \
-                         labeled-unicast or VPN route keeps its received labels, which are \
-                         valid only at the received next hop (RFC 8277 §3.2.2), so \
-                         set_next_hop is refused for ipv4_labeled_unicast, \
-                         ipv6_labeled_unicast, l3vpn_ipv4_unicast and l3vpn_ipv6_unicast. \
-                         Bind the policy only to unicast peers, or in .rpol guard the action \
-                         with `route.family == ipv4-unicast` or `route.family == ipv6-unicast`",
+                let family_label =
+                    rustbgpd_wire::family_label(afi, safi).unwrap_or(family.as_str());
+                let reason = match support {
+                    rustbgpd_policy::ExportNextHopSupport::Refused => format!(
+                        "{}: {policy} ({term}) can apply set_next_hop to {family_label} routes; a \
+                         labeled-unicast, L3VPN or EVPN route keeps its received labels or VNIs, \
+                         which are valid only at the received next hop (RFC 8277 §3.2.2, \
+                         RFC 7432 §7, RFC 8365 §5.1.3), so set_next_hop is refused for \
+                         ipv4_labeled_unicast, ipv6_labeled_unicast, l3vpn_ipv4_unicast, \
+                         l3vpn_ipv6_unicast and l2vpn_evpn. Bind the policy only to unicast \
+                         peers, or in .rpol guard the action with `route.family == ipv4-unicast` \
+                         or `route.family == ipv6-unicast`",
                         binding(),
-                        rustbgpd_wire::family_label(afi, safi).unwrap_or(family.as_str()),
                     ),
-                });
+                    rustbgpd_policy::ExportNextHopSupport::ExplicitOnly => format!(
+                        "{}: {policy} ({term}) can apply set_next_hop = \"self\" to {family_label} \
+                         routes; next-hop self is not resolved on export for rtc, linkstate or \
+                         linkstate_vpn (use an explicit IP address if you intend to override the \
+                         next hop). Bind the policy only to unicast peers, or in .rpol guard the \
+                         action with `route.family == ipv4-unicast` or \
+                         `route.family == ipv6-unicast`",
+                        binding(),
+                    ),
+                    rustbgpd_policy::ExportNextHopSupport::Allowed => unreachable!(),
+                };
+                return Err(ConfigError::InvalidPolicyEntry { reason });
             }
         }
         Ok(())

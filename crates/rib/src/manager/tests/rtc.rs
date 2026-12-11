@@ -3601,3 +3601,117 @@ async fn rtc_prepolicy_rt_change_under_stripping_policy_reaches_grouped_members(
     drop(tx);
     handle.await.unwrap();
 }
+
+fn rtc_next_hop_policy(action: rustbgpd_policy::NextHopAction) -> rustbgpd_policy::PolicyChain {
+    rustbgpd_policy::PolicyChain::new(vec![rustbgpd_policy::Policy {
+        entries: vec![rustbgpd_policy::PolicyStatement {
+            prefix: None,
+            ge: None,
+            le: None,
+            action: rustbgpd_policy::PolicyAction::Permit,
+            match_community: vec![],
+            match_as_path: None,
+            match_neighbor_set: None,
+            match_route_type: None,
+            match_evpn_route_type: None,
+            match_rpki_validation: None,
+            match_aspa_validation: None,
+            match_as_path_length_ge: None,
+            match_as_path_length_le: None,
+            match_local_pref_ge: None,
+            match_local_pref_le: None,
+            match_med_ge: None,
+            match_med_le: None,
+            match_next_hop: None,
+            modifications: rustbgpd_policy::RouteModifications {
+                set_next_hop: Some(action),
+                ..rustbgpd_policy::RouteModifications::default()
+            },
+        }],
+        default_action: rustbgpd_policy::PolicyAction::Permit,
+    }])
+}
+
+async fn rtc_rr_client_up_with_export(
+    tx: &mpsc::Sender<RibUpdate>,
+    addr: Ipv4Addr,
+    export_policy: rustbgpd_policy::PolicyChain,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
+    let (out_tx, mut out_rx) = mpsc::channel(16);
+    tx.send(RibUpdate::PeerUp {
+        supersedes: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        session_id: 0,
+        peer: peer_v4(addr),
+        peer_asn: 65001,
+        peer_router_id: addr,
+        outbound_tx: out_tx,
+        export_policy: Some(export_policy),
+        sendable_families: rtc_sendable(),
+        is_ebgp: false,
+        route_reflector_client: true,
+        orr_vantage: None,
+        add_path_send_families: vec![],
+        add_path_send_max: 0,
+        negotiated_orf_recv: Vec::new(),
+        negotiated_llgr_families: Vec::new(),
+    })
+    .await
+    .unwrap();
+    drain_rtc_initial_dump(&mut out_rx).await;
+    out_rx
+}
+
+/// On RTC export, an explicit `set_next_hop = <ip>` still rewrites the
+/// advertised route's next hop, while `set_next_hop = self` is ignored by the
+/// shared `applies_to` predicate and leaves the original next hop intact.
+#[tokio::test]
+async fn rtc_export_policy_applies_explicit_next_hop_and_ignores_self() {
+    let (tx, rx) = mpsc::channel(64);
+    let cluster_id = Some(Ipv4Addr::new(10, 0, 0, 100));
+    let manager = RibManager::new(rx, dummy_query_rx(), None, cluster_id, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+
+    let source = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
+    let mut source_rx = rtc_peer_up(&tx, source, false, true).await;
+    drain_rtc_initial_dump(&mut source_rx).await;
+
+    let override_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9));
+    let mut explicit_rx = rtc_rr_client_up_with_export(
+        &tx,
+        Ipv4Addr::new(10, 0, 0, 2),
+        rtc_next_hop_policy(rustbgpd_policy::NextHopAction::Specific(override_ip)),
+    )
+    .await;
+    let mut self_rx = rtc_rr_client_up_with_export(
+        &tx,
+        Ipv4Addr::new(10, 0, 0, 3),
+        rtc_next_hop_policy(rustbgpd_policy::NextHopAction::Self_),
+    )
+    .await;
+
+    let route = make_rtc_rib_route(Ipv4Addr::new(10, 0, 0, 1), 100, 100);
+    tx.send(RibUpdate::RtcRoutesReceived {
+        session_id: 0,
+        peer: source,
+        announced: vec![route],
+        withdrawn: vec![],
+    })
+    .await
+    .unwrap();
+
+    let explicit_update = explicit_rx.recv().await.map(delivered).unwrap();
+    assert_eq!(explicit_update.rtc_announce.len(), 1);
+    assert_eq!(explicit_update.rtc_announce[0].next_hop, override_ip);
+
+    let self_update = self_rx.recv().await.map(delivered).unwrap();
+    assert_eq!(self_update.rtc_announce.len(), 1);
+    assert_eq!(
+        self_update.rtc_announce[0].next_hop,
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))
+    );
+
+    drop(tx);
+    handle.await.unwrap();
+}

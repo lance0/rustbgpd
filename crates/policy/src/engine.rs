@@ -193,14 +193,31 @@ impl RouteFamily {
         }
     }
 
-    /// Labeled unicast (RFC 8277) and VPN (RFC 4364/4659) families: their
-    /// NLRI carry labels bound at the advertised next hop.
+    /// Labeled unicast (RFC 8277), L3VPN (RFC 4364/4659) and EVPN
+    /// (RFC 7432 §7, RFC 8365 §5.1.3) families: their NLRI carry labels or
+    /// VNIs bound at the advertising next hop.
     #[must_use]
     pub fn carries_labels(self) -> bool {
         matches!(
             self,
-            Self::Ipv4LabeledUnicast | Self::Ipv6LabeledUnicast | Self::Vpnv4 | Self::Vpnv6
+            Self::Ipv4LabeledUnicast
+                | Self::Ipv6LabeledUnicast
+                | Self::Vpnv4
+                | Self::Vpnv6
+                | Self::Evpn
         )
+    }
+
+    /// How export `set_next_hop` behaves for this family, shared between
+    /// policy evaluation/explain (`NextHopAction::applies_to`) and config
+    /// validation.
+    #[must_use]
+    pub fn export_next_hop_support(self) -> ExportNextHopSupport {
+        match self {
+            family if family.carries_labels() => ExportNextHopSupport::Refused,
+            Self::RtConstrain | Self::BgpLs | Self::BgpLsVpn => ExportNextHopSupport::ExplicitOnly,
+            _ => ExportNextHopSupport::Allowed,
+        }
     }
 
     /// Map a wire AFI/SAFI pair to the policy family. `None` for pairs
@@ -536,27 +553,54 @@ pub struct RouteModifications {
     pub set_med_computed: Option<Arc<crate::ir::ValueExpr>>,
 }
 
+/// Whether export `set_next_hop` is allowed, restricted to explicit IP
+/// addresses, or refused for a [`RouteFamily`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportNextHopSupport {
+    /// Both `"self"` and an explicit IP address are accepted at config load
+    /// (unicast applies them; `FlowSpec` carries no wire next hop and ignores
+    /// `set_next_hop` per ADR-0035).
+    Allowed,
+    /// An explicit IP address is honored, while `"self"` is not resolved on
+    /// export and is refused (`rtc`, `linkstate`, `linkstate_vpn`).
+    ExplicitOnly,
+    /// Neither `"self"` nor an explicit IP address is allowed because the
+    /// family's labels or VNIs are bound to the advertising next hop
+    /// (labeled unicast, L3VPN, EVPN).
+    Refused,
+}
+
 impl NextHopAction {
     /// Whether this action applies to the evaluated route. Evaluation, its
     /// merges and explain all use this one rule; an inapplicable action is
     /// skipped as if absent.
     ///
-    /// No action applies to a labeled-unicast or VPN route: its received
-    /// labels are valid only at the received next hop (RFC 8277 §3.2.2), and
-    /// rustbgpd allocates no labels. Config validation refuses such an export
-    /// binding ([`set_next_hop_reaching`]); this keeps a binding that bypassed
+    /// No action applies to a labeled-unicast, L3VPN or EVPN route: its
+    /// received labels or VNIs are valid only at the received next hop
+    /// (RFC 8277 §3.2.2, RFC 7432 §7, RFC 8365 §5.1.3), and rustbgpd allocates
+    /// no labels. Config validation refuses such an export binding
+    /// ([`set_next_hop_reaching`]); this keeps a binding that bypassed
     /// validation from rewriting either.
+    ///
+    /// `self` does not apply to RTC or BGP-LS routes, whose export path
+    /// resolves only explicit IP overrides (`Specific`). Config validation
+    /// refuses `set_next_hop = "self"` on those families
+    /// ([`set_next_hop_self_reaching`]).
     ///
     /// An IPv4 address does not apply to an IPv6 unicast route, whose
     /// `MP_REACH_NLRI` next hop must be IPv6 (RFC 2545 §3), as with FRR's
     /// `set ip next-hop`. An IPv6 address on an IPv4 route applies (RFC 8950).
     ///
     /// [`set_next_hop_reaching`]: PolicyChain::set_next_hop_reaching
+    /// [`set_next_hop_self_reaching`]: PolicyChain::set_next_hop_self_reaching
     pub(crate) fn applies_to(&self, ctx: &RouteContext<'_>) -> bool {
-        match ctx.family {
-            Some(family) if family.carries_labels() => false,
-            Some(RouteFamily::Ipv6Unicast) => !matches!(self, Self::Specific(IpAddr::V4(_))),
-            _ => true,
+        match ctx.family.map(RouteFamily::export_next_hop_support) {
+            Some(ExportNextHopSupport::Refused) => false,
+            Some(ExportNextHopSupport::ExplicitOnly) => !matches!(self, Self::Self_),
+            _ => match ctx.family {
+                Some(RouteFamily::Ipv6Unicast) => !matches!(self, Self::Specific(IpAddr::V4(_))),
+                _ => true,
+            },
         }
     }
 }
@@ -1704,17 +1748,40 @@ impl PolicyChain {
     /// family match, so only an EVPN route-type match excludes one.
     #[must_use]
     pub fn set_next_hop_reaching(&self, family: RouteFamily) -> Option<(Option<&str>, String)> {
+        self.set_next_hop_reaching_matching(family, |_| true)
+    }
+
+    /// Like [`Self::set_next_hop_reaching`], restricted to
+    /// [`NextHopAction::Self_`] (for families such as RTC and BGP-LS that
+    /// honor explicit IP overrides but do not resolve `self`).
+    #[must_use]
+    pub fn set_next_hop_self_reaching(
+        &self,
+        family: RouteFamily,
+    ) -> Option<(Option<&str>, String)> {
+        self.set_next_hop_reaching_matching(family, |action| matches!(action, NextHopAction::Self_))
+    }
+
+    fn set_next_hop_reaching_matching(
+        &self,
+        family: RouteFamily,
+        matches_action: impl Fn(&NextHopAction) -> bool,
+    ) -> Option<(Option<&str>, String)> {
         self.policies.iter().find_map(|named| {
             let term = if let Some(compiled) = named.rpol.as_deref() {
                 compiled
-                    .set_next_hop_reaching(family)
+                    .set_next_hop_reaching_matching(family, &matches_action)
                     .map(|(_, term)| term.unwrap_or("<unnamed>").to_string())
             } else {
                 named
                     .entries
                     .iter()
                     .position(|statement| {
-                        statement.modifications.set_next_hop.is_some()
+                        statement
+                            .modifications
+                            .set_next_hop
+                            .as_ref()
+                            .is_some_and(&matches_action)
                             && (statement.match_evpn_route_type.is_none()
                                 || family == RouteFamily::Evpn)
                     })

@@ -209,6 +209,10 @@ impl RibManager {
                     &result.modifications,
                 );
                 checkpoint();
+                debug_assert!(
+                    !matches!(nh, Some(rustbgpd_policy::NextHopAction::Self_)),
+                    "next-hop self reached an RTC export"
+                );
                 if let Some(rustbgpd_policy::NextHopAction::Specific(addr)) = nh {
                     modified.next_hop = addr;
                 }

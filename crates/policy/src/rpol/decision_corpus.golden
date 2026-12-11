@@ -1234,7 +1234,7 @@ crates/policy/tests/decision_corpus/actions.rpol | next-hop-rewrite | m05-intern
 crates/policy/tests/decision_corpus/actions.rpol | next-hop-rewrite | m06-local-as-set => permit with set next-hop 198.51.100.254
 crates/policy/tests/decision_corpus/actions.rpol | next-hop-rewrite | m07-default => permit with set next-hop 198.51.100.254
 crates/policy/tests/decision_corpus/actions.rpol | next-hop-rewrite | m08-host-routes => permit with set next-hop 198.51.100.254
-crates/policy/tests/decision_corpus/actions.rpol | next-hop-rewrite | m09-evpn => permit with set next-hop self
+crates/policy/tests/decision_corpus/actions.rpol | next-hop-rewrite | m09-evpn => permit
 crates/policy/tests/decision_corpus/actions.rpol | next-hop-rewrite | m10-v6-bogon => permit
 crates/policy/tests/decision_corpus/actions.rpol | computed-prepend | m01-v4-transit => permit with prepend as 64500 2
 crates/policy/tests/decision_corpus/actions.rpol | computed-prepend | m02-v4-invalid-long => permit with prepend as 64496 2
@@ -1702,7 +1702,7 @@ crates/policy/tests/decision_corpus/surface.rpol | forward | m05-internal => per
 crates/policy/tests/decision_corpus/surface.rpol | forward | m06-local-as-set => permit with set next-hop 192.0.2.9; add community 65000:7
 crates/policy/tests/decision_corpus/surface.rpol | forward | m07-default => permit with set next-hop 192.0.2.9; add community 65000:7
 crates/policy/tests/decision_corpus/surface.rpol | forward | m08-host-routes => permit with set next-hop 192.0.2.9; add community 65000:7
-crates/policy/tests/decision_corpus/surface.rpol | forward | m09-evpn => permit with set next-hop 192.0.2.9; add community 65000:7
+crates/policy/tests/decision_corpus/surface.rpol | forward | m09-evpn => permit with add community 65000:7
 crates/policy/tests/decision_corpus/surface.rpol | forward | m10-v6-bogon => permit with add community 65000:7; remove community 65000:666
 crates/policy/tests/decision_corpus/term-names.rpol | test high-med | if-else => permit with set med 3
 crates/policy/tests/decision_corpus/term-names.rpol | test high-med | staged => permit with set med 4

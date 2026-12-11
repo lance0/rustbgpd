@@ -1402,6 +1402,78 @@ remote_asn = 65002
         assert!(error.contains("export policy \"shared\""), "{error}");
     }
 
+    /// API policy edits refuse `set_next_hop` (`self` or IP) on EVPN peers and
+    /// `set_next_hop = "self"` on RTC/BGP-LS peers, while allowing explicit IP
+    /// next-hop overrides on RTC.
+    #[test]
+    fn set_policy_event_refuses_evpn_and_rtc_self_set_next_hop() {
+        let statement = |next_hop: &str| PolicyStatementDefinition {
+            action: "permit".to_string(),
+            prefix: None,
+            ge: None,
+            le: None,
+            match_community: Vec::new(),
+            match_as_path: None,
+            match_neighbor_set: None,
+            match_route_type: None,
+            match_evpn_route_type: None,
+            match_as_path_length_ge: Some(0),
+            match_as_path_length_le: None,
+            match_local_pref_ge: None,
+            match_local_pref_le: None,
+            match_med_ge: None,
+            match_med_le: None,
+            match_next_hop: None,
+            match_rpki_validation: None,
+            match_aspa_validation: None,
+            set_local_pref: None,
+            set_med: None,
+            set_next_hop: Some(next_hop.to_string()),
+            set_community_add: Vec::new(),
+            set_community_remove: Vec::new(),
+            set_as_path_prepend: None,
+        };
+        for (family, next_hop, should_err) in [
+            ("l2vpn_evpn", "self", true),
+            ("l2vpn_evpn", "192.0.2.9", true),
+            ("rtc", "self", true),
+            ("linkstate", "self", true),
+            ("rtc", "192.0.2.9", false),
+        ] {
+            let mut config = minimal_config();
+            config.neighbors[0].families = vec!["ipv4_unicast".to_string(), family.to_string()];
+            config.neighbors[0].export_policy_chain = vec!["shared".to_string()];
+            config.policy.definitions.insert(
+                "shared".to_string(),
+                crate::config::NamedPolicyConfig {
+                    default_action: "permit".to_string(),
+                    statements: Vec::new(),
+                },
+            );
+            config.validate().expect("a permit-all policy is legal");
+
+            let mut definition = config_definition_to_api(&config.policy.definitions["shared"]);
+            definition.statements.push(statement(next_hop));
+            let res = apply_config_event(
+                &mut config.clone(),
+                &ConfigEvent::SetPolicy {
+                    name: "shared".to_string(),
+                    definition,
+                    ack: None,
+                },
+            );
+            if should_err {
+                let error = res
+                    .expect_err(&format!("{family} {next_hop} must fail API validation"))
+                    .to_string();
+                assert!(error.contains(family), "{error}");
+                assert!(error.contains("export policy \"shared\""), "{error}");
+            } else {
+                res.unwrap_or_else(|err| panic!("{family} {next_hop} should succeed: {err}"));
+            }
+        }
+    }
+
     /// An API policy edit with an unspecified next hop fails the candidate's
     /// validation and names the value; a normal address still applies.
     #[test]

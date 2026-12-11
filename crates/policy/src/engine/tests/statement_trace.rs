@@ -1659,3 +1659,106 @@ fn inapplicable_ipv4_next_hop_does_not_override_an_ipv6_one_live_or_in_explain()
         }
     }
 }
+
+/// Explain and live evaluation omit every next-hop action on EVPN routes, and
+/// omit `self` on RTC and BGP-LS routes while preserving an explicit IP
+/// override (including when a later inapplicable `self` follows it).
+#[test]
+fn inapplicable_next_hop_omitted_for_evpn_rtc_and_bgpls_in_explain() {
+    let make_toml = |actions: &[NextHopAction]| {
+        PolicyChain::from_named(
+            actions
+                .iter()
+                .enumerate()
+                .map(|(idx, action)| {
+                    let mut statement = stmt(None, PolicyAction::Permit, vec![]);
+                    statement.modifications.set_next_hop = Some(action.clone());
+                    named(
+                        &format!("p{idx}"),
+                        policy(vec![statement], PolicyAction::Deny),
+                    )
+                })
+                .collect(),
+        )
+    };
+    let make_rpol = |src: &str| {
+        let file = crate::rpol::RpolFile::parse(src).expect("clean rpol");
+        let mut store = crate::sets::SetStore::new();
+        let compiled = file.compile_policy("nh", &[], &mut store).expect("policy");
+        PolicyChain::from_named(vec![NamedPolicy::from_rpol(
+            "nh".to_string(),
+            std::sync::Arc::new(compiled),
+        )])
+    };
+    let explain_nh = |chain: &PolicyChain, ctx: &RouteContext<'_>| -> Vec<String> {
+        explain_chain_statements(Some(chain), ctx)
+            .steps
+            .iter()
+            .flat_map(|step| step.modifications.iter())
+            .filter(|line| line.starts_with("next_hop"))
+            .cloned()
+            .collect()
+    };
+
+    let specific = NextHopAction::Specific("192.0.2.9".parse().unwrap());
+    let both_chains = [
+        (
+            "toml_both",
+            make_toml(&[specific.clone(), NextHopAction::Self_]),
+        ),
+        (
+            "rpol_both",
+            make_rpol(
+                "policy nh { term a { set next-hop 192.0.2.9 } term b { set next-hop self; accept } }",
+            ),
+        ),
+    ];
+    let self_chains = [
+        ("toml_self", make_toml(&[NextHopAction::Self_])),
+        (
+            "rpol_self",
+            make_rpol("policy nh { term a { set next-hop self; accept } }"),
+        ),
+    ];
+
+    for (family, expected) in [
+        (RouteFamily::Evpn, None),
+        (RouteFamily::RtConstrain, Some("192.0.2.9")),
+        (RouteFamily::BgpLs, Some("192.0.2.9")),
+        (RouteFamily::BgpLsVpn, Some("192.0.2.9")),
+    ] {
+        let mut ctx = plain_ctx(v4_prefix([10, 0, 0, 0], 8));
+        ctx.family = Some(family);
+        for (name, chain) in &both_chains {
+            assert_eq!(
+                chain.evaluate(&ctx).modifications.set_next_hop,
+                expected.map(|_| specific.clone()),
+                "live {name} {family:?}"
+            );
+            let rendered = explain_nh(chain, &ctx);
+            assert_eq!(
+                rendered.last(),
+                expected
+                    .map(|addr| format!("next_hop none -> {addr}"))
+                    .as_ref(),
+                "explain {name} {family:?}: {rendered:?}"
+            );
+            assert!(
+                rendered.iter().all(|line| !line.contains("self")),
+                "explain {name} {family:?} must omit self: {rendered:?}"
+            );
+        }
+        for (name, chain) in &self_chains {
+            assert_eq!(
+                chain.evaluate(&ctx).modifications.set_next_hop,
+                None,
+                "live {name} {family:?}"
+            );
+            let rendered = explain_nh(chain, &ctx);
+            assert!(
+                rendered.is_empty(),
+                "explain {name} {family:?}: {rendered:?}"
+            );
+        }
+    }
+}

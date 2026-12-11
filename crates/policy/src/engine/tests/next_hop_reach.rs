@@ -191,3 +191,77 @@ fn evpn_route_type_guards_exclude_every_labeled_family() {
         }
     }
 }
+
+/// EVPN route-type guards do not exclude EVPN itself, while explicit family
+/// guards do; `set_next_hop_self_reaching` ignores explicit-IP terms and still
+/// catches a later `self` term for RTC and BGP-LS.
+#[test]
+fn evpn_and_self_only_reach_analysis() {
+    use MatchExpr::{EvpnRouteTypeIs, EvpnRouteTypeNe, FamilyIs, FamilyNe, True};
+
+    for guard in [True, EvpnRouteTypeIs(2), EvpnRouteTypeNe(2)] {
+        assert!(
+            chain(guard.clone())
+                .set_next_hop_reaching(RouteFamily::Evpn)
+                .is_some(),
+            "EVPN must be reached by {guard:?}"
+        );
+    }
+    for guard in [
+        FamilyIs(RouteFamily::Ipv4Unicast),
+        FamilyNe(RouteFamily::Evpn),
+    ] {
+        assert!(
+            chain(guard.clone())
+                .set_next_hop_reaching(RouteFamily::Evpn)
+                .is_none(),
+            "EVPN must be excluded by {guard:?}"
+        );
+    }
+
+    let make_term = |name: &str, action: NextHopAction| Term {
+        name: Some(name.to_string()),
+        guard: True,
+        action: TermAction::Continue(RouteModifications {
+            set_next_hop: Some(action),
+            ..RouteModifications::default()
+        }),
+    };
+    let explicit_only = CompiledChain {
+        policies: vec![CompiledPolicy {
+            name: Some(Arc::from("p")),
+            terms: vec![make_term(
+                "ip",
+                NextHopAction::Specific("192.0.2.9".parse().unwrap()),
+            )],
+            default_action: PolicyAction::Permit,
+            source: PolicySource::Rpol,
+            prepend_bound: 0,
+        }],
+        ..CompiledChain::empty()
+    };
+    let mixed = CompiledChain {
+        policies: vec![CompiledPolicy {
+            name: Some(Arc::from("p")),
+            terms: vec![
+                make_term("ip", NextHopAction::Specific("192.0.2.9".parse().unwrap())),
+                make_term("bad_self", NextHopAction::Self_),
+            ],
+            default_action: PolicyAction::Permit,
+            source: PolicySource::Rpol,
+            prepend_bound: 0,
+        }],
+        ..CompiledChain::empty()
+    };
+    for family in [
+        RouteFamily::RtConstrain,
+        RouteFamily::BgpLs,
+        RouteFamily::BgpLsVpn,
+    ] {
+        assert!(explicit_only.set_next_hop_self_reaching(family).is_none());
+        assert_eq!(
+            mixed.set_next_hop_self_reaching(family),
+            Some((Some("p"), Some("bad_self")))
+        );
+    }
+}

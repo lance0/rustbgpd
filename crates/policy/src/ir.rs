@@ -1499,15 +1499,41 @@ impl CompiledChain {
         &self,
         family: RouteFamily,
     ) -> Option<(Option<&str>, Option<&str>)> {
-        fn reaches(term: &Term, family: RouteFamily) -> bool {
+        self.set_next_hop_reaching_matching(family, |_| true)
+    }
+
+    /// Like [`Self::set_next_hop_reaching`], restricted to `set next-hop self`.
+    #[must_use]
+    pub fn set_next_hop_self_reaching(
+        &self,
+        family: RouteFamily,
+    ) -> Option<(Option<&str>, Option<&str>)> {
+        self.set_next_hop_reaching_matching(family, |action| {
+            matches!(action, crate::engine::NextHopAction::Self_)
+        })
+    }
+
+    pub(crate) fn set_next_hop_reaching_matching(
+        &self,
+        family: RouteFamily,
+        matches_action: impl Fn(&crate::engine::NextHopAction) -> bool,
+    ) -> Option<(Option<&str>, Option<&str>)> {
+        fn reaches(
+            term: &Term,
+            family: RouteFamily,
+            matches_action: &impl Fn(&crate::engine::NextHopAction) -> bool,
+        ) -> bool {
             if guard_excludes_family(&term.guard, family) {
                 return false;
             }
             match &term.action {
                 TermAction::Permit(mods) | TermAction::Continue(mods) => {
-                    mods.set_next_hop.is_some()
+                    mods.set_next_hop.as_ref().is_some_and(matches_action)
                 }
-                TermAction::ForEach(node) => node.body.iter().any(|body| reaches(body, family)),
+                TermAction::ForEach(node) => node
+                    .body
+                    .iter()
+                    .any(|body| reaches(body, family, matches_action)),
                 _ => false,
             }
         }
@@ -1515,7 +1541,7 @@ impl CompiledChain {
             policy
                 .terms
                 .iter()
-                .find(|term| reaches(term, family))
+                .find(|term| reaches(term, family, &matches_action))
                 .map(|term| (policy.name.as_deref(), term.name.as_deref()))
         })
     }

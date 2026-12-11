@@ -23,10 +23,10 @@ mod eval;
 pub use engine::evaluate_chain_with_reject_term;
 pub use engine::explain::{ChainStatementTrace, StatementAttribution, explain_chain_statements};
 pub use engine::{
-    AsPathPrepend, AsPathRegex, CHAIN_DEFAULT_PERMIT_ATTRIBUTION, CommunityMatch, MAX_PREPEND_ASNS,
-    NamedPolicy, NeighborSetMatch, NextHopAction, Policy, PolicyAction, PolicyChain,
-    PolicyEvaluation, PolicyResult, PolicyStatement, PrependAs, PrependAsn,
-    RFC8212_MISSING_EXPORT_POLICY, RFC8212_MISSING_IMPORT_POLICY, RouteContext,
+    AsPathPrepend, AsPathRegex, CHAIN_DEFAULT_PERMIT_ATTRIBUTION, CommunityMatch,
+    ExportNextHopSupport, MAX_PREPEND_ASNS, NamedPolicy, NeighborSetMatch, NextHopAction, Policy,
+    PolicyAction, PolicyChain, PolicyEvaluation, PolicyResult, PolicyStatement, PrependAs,
+    PrependAsn, RFC8212_MISSING_EXPORT_POLICY, RFC8212_MISSING_IMPORT_POLICY, RouteContext,
     RouteExtendedCommunityAdmin, RouteExtendedCommunityKind, RouteFamily, RouteModifications,
     RouteType, TermHitRow, apply_modifications, chain_default_permit_label,
     encode_route_extended_community, evaluate_chain, evaluate_chain_with_attribution,
