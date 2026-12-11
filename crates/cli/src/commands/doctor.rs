@@ -3072,11 +3072,17 @@ fn bind_check_from_result(addr: std::net::SocketAddr, result: std::io::Result<()
     }
 }
 
+/// Widen a `statvfs` field: nix returns libc's platform alias, which is
+/// `u64` on Linux and a `u32` block count on macOS.
+fn statvfs_u64(value: impl TryInto<u64>) -> Option<u64> {
+    value.try_into().ok()
+}
+
 /// Free bytes available to unprivileged writers on the filesystem
 /// holding `path`.
 fn disk_free_bytes(path: &Path) -> Option<u64> {
     let vfs = nix::sys::statvfs::statvfs(path).ok()?;
-    Some(vfs.blocks_available().saturating_mul(vfs.fragment_size()))
+    Some(statvfs_u64(vfs.blocks_available())?.saturating_mul(statvfs_u64(vfs.fragment_size())?))
 }
 
 fn dir_writable(path: &Path) -> bool {
