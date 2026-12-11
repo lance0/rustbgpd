@@ -5568,9 +5568,9 @@ management.
 current transport connectivity, and the latest atomically accepted End of Data
 epoch. `accepted` is present for an accepted empty table and absent before the
 first accepted epoch or after expiry/fatal flush. Protocol version, session ID,
-and serial are optional for compatibility with legacy embedded update
-producers. Counts are derived from the retained per-cache contribution, and
-`age_seconds` is monotonic whole seconds. Results are capped at 256 rows with
+and serial are set on every accepted epoch; the message keeps them `optional`
+for wire compatibility. Counts are derived from the retained per-cache
+contribution, and `age_seconds` is monotonic whole seconds. Results are capped at 256 rows with
 exact `complete`/`omitted`; an unconfigured daemon returns a complete empty
 list. A closed actor returns `UNAVAILABLE`, while the two-second whole-query
 budget returns `DEADLINE_EXCEEDED`.
