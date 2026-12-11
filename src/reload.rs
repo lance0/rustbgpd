@@ -1208,6 +1208,17 @@ fn prepare_tcp_ao_rotation_plan(
     }))
 }
 
+/// Whether a candidate's TCP-AO edits compile to an ordered live rotation
+/// with no retained listener generation. That is the shape SIGHUP commits
+/// without pinning either the static or the dynamic pass; `--diff` shares the
+/// check so both report the edit instead of a restart pin.
+pub(crate) fn tcp_ao_live_rotation_candidate(current: &Config, desired: &Config) -> bool {
+    matches!(
+        prepare_tcp_ao_rotation_plan(current, desired, &TcpAoRotationStatus::default()),
+        Ok(TcpAoReloadPlan::Rotation(_))
+    )
+}
+
 async fn send_tcp_ao_preflight(
     peer_mgr_tx: &mpsc::Sender<PeerManagerCommand>,
     plan: &TcpAoRotationPlan,

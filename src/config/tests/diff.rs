@@ -3103,3 +3103,236 @@ fn diff_config_reports_a_refused_pinned_candidate() {
     );
     assert!(rendered.contains("reload.validate"), "{rendered}");
 }
+
+/// `--diff` validates the same post-pin candidate SIGHUP does: removing a
+/// protected dynamic range while adding a plaintext static peer inside it
+/// restores the range, so the candidate must fail validation here too.
+#[test]
+fn diff_config_validates_the_dynamic_ao_pin_before_reporting_applied_edits() {
+    let old_toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[peer_groups.dyn]
+hold_time = 90
+
+[[dynamic_neighbors]]
+prefix = "10.0.0.0/24"
+peer_group = "dyn"
+remote_asn = 65002
+tcp_ao = { key = "dyn-secret", send_id = 1, recv_id = 2, algorithm = "hmac(sha256)" }
+"#;
+    let new_toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[peer_groups.dyn]
+hold_time = 90
+
+[[neighbors]]
+address = "10.0.0.9"
+remote_asn = 65002
+"#;
+    let old = parse(old_toml).unwrap();
+    let new = parse(new_toml).unwrap();
+    assert!(
+        new.validate().is_ok(),
+        "the raw candidate must be valid on its own"
+    );
+
+    let diff = super::diff_config(&old, &new);
+    assert!(
+        diff.reload_validation_error.is_some(),
+        "the restored protected range must fail validation"
+    );
+    assert!(!diff.has_reload_applied_changes());
+    assert!(matches!(
+        &diff.sighup_route,
+        super::SighupReloadRoute::Rejected { reasons }
+            if reasons.iter().any(|reason| reason.starts_with("reload.validate:"))
+    ));
+}
+
+/// A supported append-only nonpreferred successor is an ordered live rotation;
+/// SIGHUP does not pin it, so `--diff` must route it sequentially, not report a
+/// generation-class restart pin.
+#[test]
+fn diff_config_routes_a_live_ao_rotation_sequentially() {
+    let old_toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+hold_time = 90
+tcp_ao = { key = "old", send_id = 1, recv_id = 11, algorithm = "hmac(sha256)" }
+"#;
+    let new_toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+hold_time = 120
+tcp_ao = [
+  { key = "old", send_id = 1, recv_id = 11, algorithm = "hmac(sha256)" },
+  { key = "successor", send_id = 2, recv_id = 12, algorithm = "hmac(sha256)" },
+]
+"#;
+    let old = parse(old_toml).unwrap();
+    let new = parse(new_toml).unwrap();
+
+    let diff = super::diff_config(&old, &new);
+    assert!(diff.neighbor_tcp_ao_changed);
+    assert!(
+        !diff.neighbor_tcp_ao_pinned,
+        "a supported live rotation must not be reported as pinned"
+    );
+    assert_eq!(
+        diff.sighup_route,
+        super::SighupReloadRoute::Sequential {
+            reasons: vec!["TCP-AO keyring rotation".to_string()]
+        }
+    );
+    assert!(diff.has_reload_applied_changes(), "hold_time applies");
+}
+
+/// A refused candidate reports no applied edits or counts in the shared JSON
+/// projection, only the rejection reason.
+#[test]
+fn diff_config_json_suppresses_a_refused_candidates_applied_edits() {
+    let old_toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[peer_groups.dyn]
+hold_time = 90
+
+[[dynamic_neighbors]]
+prefix = "10.0.0.0/24"
+peer_group = "dyn"
+remote_asn = 65002
+tcp_ao = { key = "dyn-secret", send_id = 1, recv_id = 2, algorithm = "hmac(sha256)" }
+"#;
+    let new_toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[peer_groups.dyn]
+hold_time = 90
+
+[[neighbors]]
+address = "10.0.0.9"
+remote_asn = 65002
+"#;
+    let old = parse(old_toml).unwrap();
+    let new = parse(new_toml).unwrap();
+    let diff = super::diff_config(&old, &new);
+    assert!(diff.reload_validation_error.is_some());
+
+    let json = super::config_diff_json_value(&diff);
+    assert_eq!(json["reload_applied"], serde_json::json!({}));
+    assert_eq!(json["summary"]["neighbors_added"], 0);
+    assert_eq!(json["summary"]["neighbors_changed"], 0);
+    assert_eq!(json["summary"]["neighbors_removed"], 0);
+    assert_eq!(json["summary"]["sessions_will_reset"], 0);
+    assert_eq!(json["sighup_reload"]["route"], "rejected");
+    assert!(
+        json["sighup_reload"]["reasons"][0]
+            .as_str()
+            .is_some_and(|reason| reason.starts_with("reload.validate:")),
+        "{json}"
+    );
+}
+
+/// Restoring the live peer group with the AO pin also keeps the live explicit
+/// `tcp_mss`, so a moved member's effective clamp cannot rise with its group.
+#[test]
+fn tcp_ao_pin_keeps_the_live_explicit_tcp_mss_with_the_restored_group() {
+    let old_toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[peer_groups.a]
+tcp_mss = 1200
+
+[peer_groups.b]
+tcp_mss = 1000
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+peer_group = "a"
+tcp_mss = 1000
+tcp_ao = { key = "live", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)" }
+"#;
+    let new_toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[peer_groups.a]
+tcp_mss = 1200
+
+[peer_groups.b]
+tcp_mss = 1000
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+peer_group = "b"
+tcp_ao = { key = "candidate", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)" }
+"#;
+    let old = parse(old_toml).unwrap();
+    let mut new = parse(new_toml).unwrap();
+    // SIGHUP pins MSS first, then the AO boundary; both passes run here.
+    super::pin_reload_tcp_mss(&mut new, &old);
+    assert_eq!(super::pin_tcp_ao_startup_only_runtime(&mut new, &old), 1);
+
+    let neighbor = &new.neighbors[0];
+    assert_eq!(neighbor.peer_group.as_deref(), Some("a"));
+    assert_eq!(neighbor.tcp_mss, Some(1000));
+    let effective = neighbor.tcp_mss.or_else(|| new.peer_groups["a"].tcp_mss);
+    assert_eq!(effective, Some(1000), "the running clamp must be kept");
+}
