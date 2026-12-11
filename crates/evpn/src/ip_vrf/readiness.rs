@@ -99,6 +99,7 @@ pub enum IpVrfStatus {
         vrf_ifindex: u32,
         l3vxlan_ifindex: u32,
         table_id: u32,
+        local_vtep_ip: IpAddr,
         router_mac: MacAddress,
     },
     /// At least one predicate failed. Every failing predicate is
@@ -112,6 +113,26 @@ impl IpVrfStatus {
     #[must_use]
     pub fn is_ready(&self) -> bool {
         matches!(self, Self::Ready { .. })
+    }
+
+    /// `true` when the status is `Ready` **and** its probed dataplane fields
+    /// match `vrf`. Prevents a stale `Ready` computed for a prior definition
+    /// of the same L3VNI from authorizing Type 5 origination or reporting
+    /// ready after a live `router_mac` or `local_vtep_ip` redefinition, while
+    /// allowing RD/RT-only redefinitions to keep replaying immediately.
+    #[must_use]
+    pub fn is_ready_for(&self, vrf: &IpVrf) -> bool {
+        matches!(
+            self,
+            Self::Ready {
+                table_id,
+                local_vtep_ip,
+                router_mac,
+                ..
+            } if *table_id == vrf.table_id
+                && *local_vtep_ip == vrf.local_vtep_ip
+                && *router_mac == vrf.router_mac
+        )
     }
 
     /// Iterate the failing predicates, or an empty slice when ready.
@@ -245,6 +266,7 @@ pub fn probe(vrf: &IpVrf, snapshot: &IpVrfKernelSnapshot) -> IpVrfStatus {
             vrf_ifindex: v.ifindex,
             l3vxlan_ifindex: l.ifindex,
             table_id: v.table_id,
+            local_vtep_ip: vrf.local_vtep_ip,
             router_mac: vrf.router_mac,
         }
     } else {
@@ -297,12 +319,15 @@ mod tests {
 
     #[test]
     fn ready_when_all_predicates_hold() {
-        let status = probe(&vrf(), &happy_snapshot());
+        let configured = vrf();
+        let status = probe(&configured, &happy_snapshot());
         assert!(status.is_ready());
+        assert!(status.is_ready_for(&configured));
         let IpVrfStatus::Ready {
             vrf_ifindex,
             l3vxlan_ifindex,
             table_id,
+            local_vtep_ip,
             router_mac: mac,
         } = status
         else {
@@ -311,7 +336,39 @@ mod tests {
         assert_eq!(vrf_ifindex, 11);
         assert_eq!(l3vxlan_ifindex, 12);
         assert_eq!(table_id, 5000);
+        assert_eq!(local_vtep_ip, configured.local_vtep_ip);
         assert_eq!(mac, router_mac());
+    }
+
+    #[test]
+    fn is_ready_for_validates_dataplane_predicates() {
+        let configured = vrf();
+        let status = probe(&configured, &happy_snapshot());
+        assert!(status.is_ready_for(&configured));
+
+        // RD/RT-only redefinition keeps all dataplane readiness predicates intact.
+        let mut rd_rt_only = configured.clone();
+        rd_rt_only.rd = "65000:5555".parse::<RouteDistinguisher>().unwrap();
+        rd_rt_only.route_targets = vec!["65000:5555".parse().unwrap()];
+        assert!(status.is_ready_for(&rd_rt_only));
+
+        // Changing router_mac, local_vtep_ip, or table_id invalidates the prior Ready.
+        let mut mac_changed = configured.clone();
+        mac_changed.router_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+        assert!(!status.is_ready_for(&mac_changed));
+
+        let mut vtep_changed = configured.clone();
+        vtep_changed.local_vtep_ip = "10.0.0.2".parse().unwrap();
+        assert!(!status.is_ready_for(&vtep_changed));
+
+        let mut table_changed = configured.clone();
+        table_changed.table_id = 5001;
+        assert!(!status.is_ready_for(&table_changed));
+
+        let not_ready = IpVrfStatus::NotReady {
+            reasons: vec![IpVrfNotReady::VrfDeviceMissing],
+        };
+        assert!(!not_ready.is_ready_for(&configured));
     }
 
     #[test]

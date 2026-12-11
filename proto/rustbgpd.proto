@@ -6292,12 +6292,15 @@ message IpVrfState {
 // buf:lint:ignore ENUM_ZERO_VALUE_SUFFIX
 // buf:lint:ignore ENUM_VALUE_PREFIX
 enum IpVrfReadinessState {
-  // No probe verdict is on file yet. The two real cases:
+  // No matching probe verdict is on file yet. The three real cases:
   // (a) cold start — the daemon-side snapshot reader has not yet
   // received its first `DataplaneReport` (e.g., the gRPC handler
-  // ran before the first reconcile pass), or
+  // ran before the first reconcile pass),
   // (b) RR-only / dataplane-disabled deployments where no reconcile
-  // actor is running. Netlink dump failures synthesize
+  // actor is running, or
+  // (c) a `Ready` verdict on file for a previous definition after a
+  // live `router_mac` or `local_vtep_ip` redefine, until the dataplane
+  // re-probes the active definition. Netlink dump failures synthesize
   // `IP_VRF_READINESS_NOT_READY` with a concrete reason, not
   // `UNKNOWN`.
   IP_VRF_READINESS_UNKNOWN = 0;

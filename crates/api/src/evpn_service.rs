@@ -1201,7 +1201,9 @@ fn snapshot_index(snapshot: &[IpVrfDataplaneStatus]) -> HashMap<IpVrfId, &IpVrfD
 
 /// Join the config-time `IpVrf` shape with a snapshot row (if any)
 /// into the wire `IpVrfState` message. Mirrored layout: cold-start
-/// rows where no snapshot row exists yet surface as
+/// rows where no snapshot row exists yet, and rows whose cached `Ready`
+/// verdict belongs to a prior definition after a live `router_mac` or
+/// `local_vtep_ip` redefine (until the dataplane re-probes), surface as
 /// `IP_VRF_READINESS_UNKNOWN` with all readiness fields empty.
 fn ip_vrf_to_proto(
     vrf: &rustbgpd_evpn::ip_vrf::IpVrf,
@@ -1238,11 +1240,12 @@ fn ip_vrf_to_proto(
             vrf_ifindex,
             l3vxlan_ifindex,
             ..
-        } => {
+        } if row.status.is_ready_for(vrf) => {
             state.readiness_state = proto::IpVrfReadinessState::IpVrfReadinessReady as i32;
             state.vrf_ifindex = *vrf_ifindex;
             state.l3vxlan_ifindex = *l3vxlan_ifindex;
         }
+        IpVrfStatus::Ready { .. } => {}
         IpVrfStatus::NotReady { reasons } => {
             state.readiness_state = proto::IpVrfReadinessState::IpVrfReadinessNotReady as i32;
             state.not_ready_reasons = reasons.iter().map(format_not_ready_reason).collect();
@@ -2910,6 +2913,7 @@ mod tests {
                         vrf_ifindex: 11,
                         l3vxlan_ifindex: 12,
                         table_id: 5000,
+                        local_vtep_ip: "10.0.0.1".parse().unwrap(),
                         router_mac: mac([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]),
                     },
                 }]
@@ -2935,6 +2939,61 @@ mod tests {
         assert_eq!(row.vrf_ifindex, 11);
         assert_eq!(row.l3vxlan_ifindex, 12);
         assert_eq!(row.not_ready_reasons.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn list_ip_vrfs_treats_stale_ready_for_redefined_vrf_as_unknown() {
+        for (case, vtep, rmac) in [
+            (
+                "router_mac",
+                "10.0.0.1",
+                [0x02, 0x00, 0x00, 0x00, 0x00, 0x02],
+            ),
+            (
+                "local_vtep_ip",
+                "10.0.0.2",
+                [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+            ),
+        ] {
+            let mut table = IpVrfTable::new();
+            install_vrf(&mut table, "blue", 5000, "65000:5000", vtep, rmac);
+            let svc = EvpnService::with_full_surface(
+                Arc::new(EvpnInstanceTable::new()),
+                Arc::new(table),
+                Arc::new(|_| 0),
+                Arc::new(move || {
+                    vec![IpVrfDataplaneStatus {
+                        vrf_id: IpVrfId::new(5000).unwrap(),
+                        vrf_name: "blue".into(),
+                        status: IpVrfStatus::Ready {
+                            vrf_ifindex: 11,
+                            l3vxlan_ifindex: 12,
+                            table_id: 5000,
+                            local_vtep_ip: "10.0.0.1".parse().unwrap(),
+                            router_mac: mac([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]),
+                        },
+                    }]
+                }),
+                Arc::new(|_| 0),
+                Arc::new(|_| 0),
+                Arc::new(rustbgpd_evpn::FdbNexthopDataplaneStatus::default),
+            );
+
+            let resp = svc
+                .list_ip_vrfs(Request::new(proto::ListIpVrfsRequest {}))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(resp.ip_vrfs.len(), 1, "{case}");
+            let row = &resp.ip_vrfs[0];
+            assert_eq!(
+                row.readiness_state,
+                proto::IpVrfReadinessState::IpVrfReadinessUnknown as i32,
+                "{case}: stale Ready must surface as Unknown"
+            );
+            assert_eq!(row.vrf_ifindex, 0, "{case}");
+            assert_eq!(row.l3vxlan_ifindex, 0, "{case}");
+        }
     }
 
     #[tokio::test]

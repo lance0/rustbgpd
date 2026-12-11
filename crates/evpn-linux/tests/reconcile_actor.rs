@@ -3523,6 +3523,7 @@ fn l3_ready_status() -> IpVrfStatus {
         vrf_ifindex: 41,
         l3vxlan_ifindex: L3_IFINDEX,
         table_id: L3_TABLE_ID,
+        local_vtep_ip: ipa("10.0.0.1"),
         router_mac: l3_local_mac(),
     }
 }
@@ -4969,8 +4970,15 @@ async fn l3_changed_vrf_definition_does_not_reuse_stale_ready_on_failed_inventor
     ];
     for (what, changed) in cases {
         let mut expected = l3_ready_status();
-        if let IpVrfStatus::Ready { router_mac, .. } = &mut expected {
-            *router_mac = changed.get("vrf101").unwrap().router_mac;
+        if let IpVrfStatus::Ready {
+            local_vtep_ip,
+            router_mac,
+            ..
+        } = &mut expected
+        {
+            let vrf = changed.get("vrf101").unwrap();
+            *local_vtep_ip = vrf.local_vtep_ip;
+            *router_mac = vrf.router_mac;
         }
         let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
         h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
@@ -5173,6 +5181,7 @@ async fn l3_config_removal_mid_window_keeps_adoption_tracking() {
             vrf_ifindex: 51,
             l3vxlan_ifindex: VRF2_IFINDEX,
             table_id: VRF2_TABLE_ID,
+            local_vtep_ip: ipa("10.0.0.1"),
             router_mac: l3_local_mac(),
         },
     );
