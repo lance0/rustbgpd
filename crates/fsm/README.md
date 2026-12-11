@@ -41,7 +41,7 @@ the peer-advertised and effective family-local limits.
 
 ## Compatibility
 
-`rustbgpd-fsm` 0.15 pairs with `rustbgpd-wire` 0.28 and `rustbgpd-rpki` 0.10.
+`rustbgpd-fsm` 0.16 pairs with `rustbgpd-wire` 0.29 and `rustbgpd-rpki` 0.11.
 The FSM's public API exposes wire types, so an incompatible wire dependency
 takes the paired `0.x` minor bump; upgrade the three crates together when
 exchanging public wire types. Patch releases carry backward-compatible fixes

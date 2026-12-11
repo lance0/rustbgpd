@@ -3,7 +3,10 @@
 This changelog covers the independently versioned `rustbgpd-rpki` crate.
 Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 
-**[Unreleased]**
+## 0.11.0 - 2026-12-11
+
+- **Breaking:** validation methods use wire 0.29 types, including `Prefix`
+  and `RpkiValidation`. Upgrade direct `rustbgpd-wire` dependencies to 0.29.
 
 - Added `rpki_origin` and `VrpTable::validate_origin` to resolve and validate
   RFC 6811 §2 route origins (including mapping absent/empty `AS_PATH` to an

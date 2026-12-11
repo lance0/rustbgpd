@@ -69,8 +69,8 @@ published wire crate, so depend on the wire version this release pairs with:
 
 ```toml
 [dependencies]
-rustbgpd-rpki = "0.10.1"
-rustbgpd-wire = "0.28.0"
+rustbgpd-rpki = "0.11.0"
+rustbgpd-wire = "0.29.0"
 ```
 
 To build against a source checkout instead, take both crates from the same
@@ -159,7 +159,7 @@ details.
 This is an alpha `0.x` crate. Backward-compatible fixes and additions use patch
 releases within a compatibility line. Breaking public API changes or an
 incompatible public wire-type dependency require the next `0.x` minor version.
-`rustbgpd-rpki` 0.10 pairs with `rustbgpd-wire` 0.28 and `rustbgpd-fsm` 0.15;
+`rustbgpd-rpki` 0.11 pairs with `rustbgpd-wire` 0.29 and `rustbgpd-fsm` 0.16;
 upgrade the three crates together when exchanging public wire types. Each
 release's changes, including the wire line of every earlier version, are in the
 [changelog](CHANGELOG.md).
