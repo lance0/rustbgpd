@@ -36,6 +36,9 @@ jobs:
       - uses: ./.github/actions/install-protobuf
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          # The core test job's cache key, so a spike dispatch reuses the
+          # same build cache instead of starting cold; the spike never saves.
+          shared-key: core_tests
           save-if: false
 
       - name: Resolve pinned cargo-nextest checksum
@@ -75,7 +78,7 @@ jobs:
           scripts/install-nextest.sh \
             --install-archive \
             "$RUNNER_TEMP/nextest-cache/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz" \
-            /usr/local/bin
+            "$HOME/.cargo/bin"
 
       - name: Build every workspace test target
         run: cargo nextest run --locked --workspace --no-run
