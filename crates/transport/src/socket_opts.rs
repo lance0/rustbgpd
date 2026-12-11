@@ -480,10 +480,20 @@ pub(crate) struct TcpAoDeletePreflight;
 #[cfg(not(target_os = "linux"))]
 pub(crate) struct TcpAoRnextPreflight;
 
+/// Counters on the exact successor MKT when selection starts. A socket
+/// created for a pending selection starts at zero, before its first packet.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TcpAoSuccessorBaseline {
+    #[cfg(target_os = "linux")]
+    pub(crate) pkt_good: u64,
+    #[cfg(target_os = "linux")]
+    pub(crate) pkt_bad: u64,
+}
+
 /// Verified result of one nonblocking local `RNext` selection.
 pub(crate) struct TcpAoRnextApplied {
     pub(crate) snapshot: TcpAoInfoSnapshot,
-    pub(crate) successor_pkt_good_baseline: u64,
+    pub(crate) successor_baseline: TcpAoSuccessorBaseline,
 }
 
 /// One-shot peer-convergence observation result.
@@ -1920,11 +1930,10 @@ where
     K: FnMut() -> io::Result<Vec<TcpAoGetSockOpt>>,
 {
     for _ in 0..TCP_AO_KEY_QUERY_ATTEMPTS {
-        // Read the secret-bearing inventory first, then use and
-        // consistency-check only a trailing INFO value. In particular,
-        // authentication errors that arrive during GET_KEYS must not be hidden
-        // by an earlier clean snapshot. A leading INFO read cannot rule out an
-        // ABA transition and would only add a syscall.
+        // Trailing INFO checks selection and supplies newer socket totals.
+        // Rotation uses per-key counters as of GET_KEYS; INFO cannot reveal
+        // a later failure on a particular key. A leading INFO read would
+        // not rule out an ABA transition.
         let keys = key_query()?;
         let info = info_query()?;
         if tcp_ao_inventory_consistent(&info, &keys) {
@@ -2478,14 +2487,6 @@ fn selected_key_state<'a>(
 }
 
 #[cfg(target_os = "linux")]
-fn tcp_ao_auth_counters_are_clean(info: &TcpAoInfoSnapshot) -> bool {
-    info.pkt_bad == 0
-        && info.pkt_key_not_found == 0
-        && info.pkt_ao_required == 0
-        && info.keys.iter().all(|key| key.pkt_bad == 0)
-}
-
-#[cfg(target_os = "linux")]
 fn current_key_is_installed(info: &TcpAoInfoSnapshot) -> bool {
     info.has_current_key
         && info
@@ -2498,19 +2499,37 @@ fn current_key_is_installed(info: &TcpAoInfoSnapshot) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn successor_observation_converged(
+pub(crate) fn check_successor_observation(
     info: &TcpAoInfoSnapshot,
     target_state: &TcpAoKeyState,
     target: &TcpAoConfig,
-    successor_pkt_good_baseline: u64,
-) -> bool {
-    info.has_rnext_key
+    baseline: TcpAoSuccessorBaseline,
+) -> Result<(), TcpAoSuccessorObservationError> {
+    if target_state.pkt_bad != baseline.pkt_bad {
+        return Err(TcpAoSuccessorObservationError::Failed(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "TCP-AO successor authentication failure counter changed during selection",
+        )));
+    }
+    if info.has_rnext_key
         && info.rnext_key == target.recv_id
         && target_state.is_rnext
         && info.has_current_key
         && info.current_key == target.send_id
         && target_state.is_current
-        && target_state.pkt_good > successor_pkt_good_baseline
+        && target_state.pkt_good > baseline.pkt_good
+    {
+        return Ok(());
+    }
+    Err(TcpAoSuccessorObservationError::AwaitingPeer(format!(
+        "TCP-AO successor observation is awaiting peer adoption: target_send_id={}, target_recv_id={}, current_key={}, rnext_key={}, successor_pkt_good={}, baseline={}",
+        target.send_id,
+        target.recv_id,
+        info.current_key,
+        info.rnext_key,
+        target_state.pkt_good,
+        baseline.pkt_good,
+    )))
 }
 
 /// Reconcile the exact unchanged inventory and prove one explicit owner/key
@@ -2565,7 +2584,7 @@ pub(crate) fn preflight_tcp_ao_rnext(
 }
 
 /// Set only `RNext`, then verify the exact inventory, selected target, installed
-/// Current, and clean authentication counters in one trailing snapshot.
+/// Current, and unchanged successor failure count in the trailing snapshot.
 #[cfg(target_os = "linux")]
 pub(crate) fn apply_tcp_ao_rnext(
     socket: &impl AsRawFd,
@@ -2588,31 +2607,31 @@ pub(crate) fn apply_tcp_ao_rnext(
             false,
         ));
     }
-    let baseline = before
-        .keys
-        .iter()
-        .find(|key| {
-            key.peer == selected_owner.peer
-                && key.prefix_len == selected_owner.prefix_len
-                && key.send_id == preflight.target_send_id
-                && key.recv_id == preflight.target_recv_id
-                && key.algorithm == preflight.target_algorithm
-        })
-        .ok_or_else(|| {
-            apply_error(
-                io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "TCP-AO selected successor disappeared before RNext mutation",
-                ),
-                false,
-            )
-        })?
-        .pkt_good;
-    if !current_key_is_installed(&before) || !tcp_ao_auth_counters_are_clean(&before) {
+    let matches_target = |key: &&TcpAoKeyState| {
+        key.peer == selected_owner.peer
+            && key.prefix_len == selected_owner.prefix_len
+            && key.send_id == preflight.target_send_id
+            && key.recv_id == preflight.target_recv_id
+            && key.algorithm == preflight.target_algorithm
+    };
+    let successor = before.keys.iter().find(matches_target).ok_or_else(|| {
+        apply_error(
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "TCP-AO selected successor disappeared before RNext mutation",
+            ),
+            false,
+        )
+    })?;
+    let baseline = TcpAoSuccessorBaseline {
+        pkt_good: successor.pkt_good,
+        pkt_bad: successor.pkt_bad,
+    };
+    if !current_key_is_installed(&before) {
         return Err(apply_error(
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "TCP-AO selection precondition has invalid Current or authentication counters",
+                "TCP-AO selection precondition has invalid Current",
             ),
             false,
         ));
@@ -2621,31 +2640,26 @@ pub(crate) fn apply_tcp_ao_rnext(
     set_tcp_ao_rnext(socket, preflight.target_recv_id).map_err(|error| apply_error(error, true))?;
     let after = get_tcp_ao_info_for_receipt(socket, &preflight.desired, connected_peer)
         .map_err(|error| apply_error(error, true))?;
-    let target_rnext = after.keys.iter().filter(|key| {
-        key.peer == selected_owner.peer
-            && key.prefix_len == selected_owner.prefix_len
-            && key.send_id == preflight.target_send_id
-            && key.recv_id == preflight.target_recv_id
-            && key.algorithm == preflight.target_algorithm
-            && key.is_rnext
-            && after.rnext_key == key.recv_id
-    });
+    let mut targets = after.keys.iter().filter(matches_target);
     if !after.has_rnext_key
-        || target_rnext.take(2).count() != 1
+        || after.rnext_key != preflight.target_recv_id
+        || !targets
+            .next()
+            .is_some_and(|key| key.is_rnext && key.pkt_bad == baseline.pkt_bad)
+        || targets.next().is_some()
         || !current_key_is_installed(&after)
-        || !tcp_ao_auth_counters_are_clean(&after)
     {
         return Err(apply_error(
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "TCP-AO post-selection state lacks exact target RNext, installed Current, or clean counters",
+                "TCP-AO post-selection state lacks exact target RNext, installed Current, or unchanged successor failure count",
             ),
             true,
         ));
     }
     Ok(TcpAoRnextApplied {
         snapshot: after,
-        successor_pkt_good_baseline: baseline,
+        successor_baseline: baseline,
     })
 }
 
@@ -2658,7 +2672,7 @@ pub(crate) fn observe_tcp_ao_successor(
     owners: &[TcpAoMktOwner<'_>],
     selected_owner: crate::listener::TcpAoSelectedOwner,
     connected_peer: IpAddr,
-    successor_pkt_good_baseline: u64,
+    baseline: TcpAoSuccessorBaseline,
 ) -> Result<TcpAoInfoSnapshot, TcpAoSuccessorObservationError> {
     let target = selected_owner_target(owners, selected_owner)
         .map_err(TcpAoSuccessorObservationError::Failed)?;
@@ -2668,44 +2682,49 @@ pub(crate) fn observe_tcp_ao_successor(
         .map_err(TcpAoSuccessorObservationError::Failed)?;
     let target_state = selected_key_state(&info, selected_owner, target)
         .map_err(TcpAoSuccessorObservationError::Failed)?;
-    if !tcp_ao_auth_counters_are_clean(&info) {
-        return Err(TcpAoSuccessorObservationError::Failed(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "TCP-AO successor observation found bad, missing-key, or unsigned packets",
-        )));
-    }
-    let converged =
-        successor_observation_converged(&info, target_state, target, successor_pkt_good_baseline);
-    if !converged {
-        return Err(TcpAoSuccessorObservationError::AwaitingPeer(format!(
-            "TCP-AO successor observation is awaiting peer adoption: target_send_id={}, target_recv_id={}, current_key={}, rnext_key={}, successor_pkt_good={}, baseline={successor_pkt_good_baseline}",
-            target.send_id, target.recv_id, info.current_key, info.rnext_key, target_state.pkt_good,
-        )));
-    }
+    check_successor_observation(&info, target_state, target, baseline)?;
     Ok(info)
 }
 
 /// Select only `RNext` on an accepted child. `Current` is peer-selected by the
 /// authenticated handshake and must never be overwritten by the passive side.
 #[cfg(target_os = "linux")]
-#[allow(
-    unsafe_code,
-    clippy::cast_possible_truncation,
-    reason = "TCP-AO RNext selection uses the raw Linux TCP_AO_INFO ABI"
-)]
 pub(crate) fn set_tcp_ao_rnext(socket: &impl AsRawFd, recv_id: u8) -> io::Result<()> {
     // Linux assigns ao_required and accept_icmps on every TCP_AO_INFO set,
     // even when only SET_RNEXT is requested. Preserve both settings with a
     // deliberate read-modify-write, while constructing a fresh setter so the
     // getter's Current/RNext presence bits can never force Current or counters.
     let current = get_tcp_ao_info_only(socket)?;
-    let info = tcp_ao_rnext_update(recv_id, &current);
+    set_tcp_ao_info(socket, &tcp_ao_rnext_update(recv_id, &current))
+}
+
+// Reproduce socket-wide noise on an established test connection without
+// changing its selection or relying on the timing of a stray segment.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn seed_tcp_ao_noise(socket: &impl AsRawFd, unsigned: u64, unknown: u64) {
+    let current = get_tcp_ao_info_only(socket).unwrap();
+    let mut info = tcp_ao_rnext_update(current.rnext_key, &current);
+    info.flags = (info.flags & !TCP_AO_INFO_SET_RNEXT) | TCP_AO_INFO_SET_COUNTERS;
+    info.rnext = 0;
+    info.pkt_good = current.pkt_good;
+    info.pkt_ao_required = unsigned;
+    info.pkt_key_not_found = unknown;
+    set_tcp_ao_info(socket, &info).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[allow(
+    unsafe_code,
+    clippy::cast_possible_truncation,
+    reason = "TCP-AO RNext selection uses the raw Linux TCP_AO_INFO ABI"
+)]
+fn set_tcp_ao_info(socket: &impl AsRawFd, info: &TcpAoInfoOpt) -> io::Result<()> {
     let ret = unsafe {
         libc::setsockopt(
             socket.as_raw_fd(),
             libc::IPPROTO_TCP,
             TCP_AO_INFO,
-            std::ptr::from_ref(&info).cast(),
+            std::ptr::from_ref(info).cast(),
             std::mem::size_of::<TcpAoInfoOpt>() as libc::socklen_t,
         )
     };
@@ -2895,7 +2914,7 @@ pub(crate) fn observe_tcp_ao_successor<T>(
     owners: &[TcpAoMktOwner<'_>],
     _selected_owner: crate::listener::TcpAoSelectedOwner,
     _connected_peer: std::net::IpAddr,
-    _successor_pkt_good_baseline: u64,
+    _baseline: TcpAoSuccessorBaseline,
 ) -> Result<TcpAoInfoSnapshot, TcpAoSuccessorObservationError> {
     for owner in owners {
         let _ = (owner.owner, owner.peer, owner.prefix_len, owner.keyring);
@@ -4286,27 +4305,62 @@ mod tests {
             pkt_key_not_found: 0,
             pkt_ao_required: 0,
             pkt_dropped_icmp: 0,
-            keys: vec![state.clone()],
+            keys: vec![state],
         };
-        assert!(!successor_observation_converged(&info, &state, &target, 41));
-        assert!(successor_observation_converged(&info, &state, &target, 40));
-        assert!(tcp_ao_auth_counters_are_clean(&info));
-
-        let mut bad_key = info.clone();
-        bad_key.keys[0].pkt_bad = 1;
-        assert!(!tcp_ao_auth_counters_are_clean(&bad_key));
-        let mut missing_key = info.clone();
-        missing_key.pkt_key_not_found = 1;
-        assert!(!tcp_ao_auth_counters_are_clean(&missing_key));
+        let baseline = TcpAoSuccessorBaseline {
+            pkt_good: 40,
+            pkt_bad: 0,
+        };
+        let check = |info: &TcpAoInfoSnapshot, baseline| {
+            check_successor_observation(info, &info.keys[0], &target, baseline)
+        };
+        assert!(matches!(
+            check(
+                &info,
+                TcpAoSuccessorBaseline {
+                    pkt_good: 41,
+                    ..baseline
+                }
+            ),
+            Err(TcpAoSuccessorObservationError::AwaitingPeer(_))
+        ));
+        assert!(check(&info, baseline).is_ok());
 
         let mut wrong_current = info.clone();
         wrong_current.current_key = 1;
-        assert!(!successor_observation_converged(
-            &wrong_current,
-            &state,
-            &target,
-            40
+        assert!(matches!(
+            check(&wrong_current, baseline),
+            Err(TcpAoSuccessorObservationError::AwaitingPeer(_))
         ));
+
+        // Wrong successor material increments that MKT's pkt_bad. Even
+        // successful traffic on it must not mask a new verification failure.
+        let mut bad = info;
+        bad.pkt_bad = 1;
+        bad.keys[0].pkt_bad = 1;
+        assert!(matches!(
+            check(&bad, baseline),
+            Err(TcpAoSuccessorObservationError::Failed(_))
+        ));
+        let prior = TcpAoSuccessorBaseline {
+            pkt_bad: 1,
+            ..baseline
+        };
+        assert!(check(&bad, prior).is_ok());
+        bad.pkt_ao_required += 1;
+        bad.pkt_key_not_found += 1;
+        assert!(check(&bad, prior).is_ok());
+
+        // The socket total can also change because of another MKT.
+        let mut retiring = bad.keys[0].clone();
+        retiring.send_id = 1;
+        retiring.recv_id = 2;
+        retiring.is_current = false;
+        retiring.is_rnext = false;
+        retiring.preferred = false;
+        bad.keys.push(retiring);
+        bad.pkt_bad += 1;
+        assert!(check(&bad, prior).is_ok());
     }
 
     #[test]
