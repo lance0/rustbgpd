@@ -243,7 +243,7 @@ pub(super) fn announce(manager: &mut RibManager, source: PeerId, announced: Vec<
     while manager.process_next_route_chunk() {}
 }
 
-fn withdraw(manager: &mut RibManager, source: PeerId, withdrawn: Vec<(Prefix, u32)>) {
+pub(super) fn withdraw(manager: &mut RibManager, source: PeerId, withdrawn: Vec<(Prefix, u32)>) {
     manager.handle_update(RibUpdate::RoutesReceived {
         peer: source,
         session_id: 0,
@@ -2538,7 +2538,7 @@ fn a_grouped_member_materializes_and_carries_its_admitted_set() {
 
 /// Every outbound permit of `peer`'s writer, so its next send fails until
 /// they are dropped.
-fn fill_writer(
+pub(super) fn fill_writer(
     manager: &RibManager,
     peer: PeerId,
 ) -> Vec<tokio::sync::mpsc::OwnedPermit<OutboundRouteUpdate>> {
@@ -2547,7 +2547,7 @@ fn fill_writer(
 }
 
 /// Fold delivered envelopes into the prefixes the peer holds.
-fn apply_to_wire(
+pub(super) fn apply_to_wire(
     outbound_rx: &mut mpsc::Receiver<OutboundRouteUpdate>,
     wire: &mut HashSet<Prefix>,
 ) {

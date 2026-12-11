@@ -5092,6 +5092,76 @@ async fn confirmed_apply_post_persist_finalize_failure_retains_journal_and_fence
     ack_task.abort();
 }
 
+/// The candidate persisted, then the RIB refused to activate its outbound
+/// prefix maxima because a preflighted session had outgrown them (ADR-0113).
+/// The file and the live limits differ, so the journal must be retained and
+/// mutations fenced until a restart boot-reverts.
+#[tokio::test]
+async fn confirmed_apply_outbound_limit_drift_retains_journal_and_fences_mutations() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal_path = dir.path().join("commit-confirm-journal.json");
+    let previous_toml = base_toml("");
+    let snapshot_toml = Arc::new(Mutex::new(previous_toml.clone()));
+    let peers = Arc::new(Mutex::new(Vec::new()));
+    let (peer_tx, peer_rx) = mpsc::channel(8);
+    tokio::spawn(fake_snapshot_peer_manager(
+        peer_rx,
+        plan(
+            RuntimeConfigTransactionStatus::Committable,
+            vec!["[[dynamic_neighbors]]".to_string()],
+        ),
+        snapshot_toml.clone(),
+        peers,
+    ));
+    let (config_tx, config_rx) = mpsc::channel(8);
+    let ack_task = tokio::spawn(ack_config_transaction_commits(config_rx));
+    let (rib_tx, mut rib_rx) = mpsc::channel(8);
+    let rib_task = tokio::spawn(async move {
+        let Some(rustbgpd_rib::RibUpdate::PrepareOutboundPrefixLimits { reply, .. }) =
+            rib_rx.recv().await
+        else {
+            panic!("expected prefix-limit preparation");
+        };
+        reply.send(Ok(())).unwrap();
+        let Some(rustbgpd_rib::RibUpdate::ApplyOutboundPrefixLimits {
+            activate: true,
+            reply,
+            ..
+        }) = rib_rx.recv().await
+        else {
+            panic!("expected prefix-limit activation");
+        };
+        reply.send(Err("admission drift".to_string())).unwrap();
+    });
+    let controller = with_test_preloaded_plan(
+        with_v3_test_authority(
+            FibTableControlDeps {
+                confirm_journal_path: Some(journal_path.clone()),
+                rib_tx: Some(rib_tx),
+                ..deps_value(None, peer_tx, Some(config_tx), Vec::new())
+            },
+            dir.path(),
+            &previous_toml,
+        ),
+        plan(
+            RuntimeConfigTransactionStatus::Committable,
+            vec!["[[dynamic_neighbors]]".to_string()],
+        ),
+        snapshot_toml.clone(),
+    );
+
+    let err = assert_ambiguous_apply_failure_wedges(&controller, &dir, &previous_toml).await;
+    assert!(
+        matches!(err, ConfigTransactionApplyError::RecoveryRequired {
+            reason: RuntimeConfigFenceReason::KnownDivergence,
+            ref message,
+        } if message.contains("could not be activated") && message.contains("admission drift")),
+        "{err:?}"
+    );
+    rib_task.await.unwrap();
+    ack_task.abort();
+}
+
 /// LAN-277 window (b): the persistence acknowledgement was lost — the
 /// caller never learns whether the config file now holds the candidate.
 /// Even though the runtime snapshot rollback succeeds, the journal must

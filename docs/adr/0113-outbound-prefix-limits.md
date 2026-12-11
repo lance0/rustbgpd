@@ -415,3 +415,43 @@ On large tables, moving one limited client is a full-table step that can
 delay updates for all groups on the daemon. Each paced command moves at
 most one limited client. The ordinary time budget still applies to other
 clients in that command.
+
+### 2026-12-11 amendment — limits resolve at activation
+
+The text above binds a prepared transaction to "the complete live target
+set, each peer generation, and the RIB admission epoch" and rejects the whole
+activation on any drift. The implementation instead skipped a prepared session
+that was gone or replaced, and never saw one that registered after
+preparation. Such a session kept the old limit, or none, until it reconnected,
+while the edit reported success.
+
+Rejecting on session drift is not the fix. Every persisted transaction
+prepares and activates limits, whatever it edits, and some reset sessions
+themselves between the two steps. Activation runs after the candidate is
+persisted, so a rejection there fences the daemon and exits it. An ordinary
+session flap would then drop every session. These rules replace the target-set
+and generation checks:
+
+- Activation resolves the candidate for every session live at that moment, in
+  the same RIB-manager commit that installs the limits. A registration never
+  reads the prepared candidate. It uses the running configuration, and
+  activation then moves it to the candidate.
+- A peer that is down at activation is not visited. It takes the committed
+  limits when it reconnects.
+- A session that was live at preparation, with the same session identity, keeps
+  the lowering precondition. If it has grown past its candidate, the whole
+  activation is rejected as before.
+- A session that registered after preparation never had that preflight. If it
+  already holds more than its candidate, it takes the limit anyway, and the
+  activation succeeds. What it was sent stays advertised, net-new prefixes are
+  withheld, headroom reads zero, and the family reports blocking. One warning
+  names the peer, family, usage, and limit. Withdrawals that bring usage below
+  the limit end the episode through the ordinary recovery resync.
+- The usage precondition covers only a family whose limit the candidate adds or
+  changes. An edit that leaves a limit as it is cannot be rejected for that
+  family's usage.
+
+A limited grouped member's admitted set is therefore bounded by its limit or
+by what it had been sent at activation, whichever is larger, and only shrinks
+while it is above the limit. The epoch and transaction-identity checks are
+unchanged.

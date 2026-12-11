@@ -4,7 +4,8 @@ use std::sync::Mutex;
 
 use super::exportability::MockExactExportEncoder;
 use super::outbound_prefix_limits::{
-    announce, apply, limit_config, prepare, register_peer_with_families,
+    advertised_prefixes, announce, apply, apply_to_wire, fill_writer, limit_config, prepare,
+    register_peer_with_families, withdraw,
 };
 use crate::update::ExactExportKey;
 
@@ -457,56 +458,373 @@ fn outbound_limit_install_empty_inventory_still_services_allocation_and_retireme
     assert_eq!(manager.outbound_limit_recovery_for(peer), [Afi::Ipv4]);
 }
 
-#[test]
-fn outbound_limit_install_skips_replaced_session_and_commits_other_live_target() {
+/// Bring `peer` up on the RIB's real registration path as `session_id`,
+/// replacing `supersedes` when it names a live session. Drop the replaced
+/// session's receiver first, as its ended transport does: an unread initial
+/// table still holds the peer's outbound credit.
+fn session_up(
+    manager: &mut RibManager,
+    peer: PeerId,
+    session_id: u64,
+    supersedes: u64,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
+    session_up_with_paths(manager, peer, session_id, supersedes, 0)
+}
+
+/// [`session_up`] with Add-Path send, which keeps the peer out of every
+/// update group when `add_path_send_max` is above zero.
+fn session_up_with_paths(
+    manager: &mut RibManager,
+    peer: PeerId,
+    session_id: u64,
+    supersedes: u64,
+    add_path_send_max: u32,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
+    let (outbound_tx, outbound_rx) = mpsc::channel(64);
+    manager.handle_update(RibUpdate::PeerUp {
+        peer,
+        session_id,
+        supersedes: std::num::NonZeroU64::new(supersedes),
+        peer_asn: 65_000,
+        peer_router_id: Ipv4Addr::UNSPECIFIED,
+        outbound_tx,
+        export_policy: None,
+        sendable_families: dual_stack_sendable(),
+        is_ebgp: false,
+        route_reflector_client: false,
+        orr_vantage: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        add_path_send_families: if add_path_send_max > 0 {
+            add_path_limits(dual_stack_sendable(), add_path_send_max)
+        } else {
+            vec![]
+        },
+        add_path_send_max,
+        negotiated_orf_recv: vec![],
+        negotiated_llgr_families: vec![],
+    });
+    assert_eq!(manager.outbound_session_ids.get(&peer), Some(&session_id));
+    outbound_rx
+}
+
+/// A manager with four IPv4 routes to export.
+fn window_fixture() -> (RibManager, BTreeSet<Prefix>) {
     let (_tx, rx) = mpsc::channel(1);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
-    let replaced = peer_v4(Ipv4Addr::new(192, 0, 2, 241));
-    let _replaced_output =
-        register_peer_with_families(&mut manager, replaced, &dual_stack_sendable());
-    let live = peer_v4(Ipv4Addr::new(192, 0, 2, 242));
-    let _live_output = register_peer_with_families(&mut manager, live, &dual_stack_sendable());
     let source = peer_v4(Ipv4Addr::new(192, 0, 2, 240));
-    announce(
-        &mut manager,
-        source,
-        (0..4)
-            .map(|index| install_route(Afi::Ipv4, index, source))
-            .collect(),
-    );
-    let expected = manager
-        .grouped_advertised_routes_iter(live)
-        .unwrap()
-        .map(|route| route.prefix)
+    let routes: Vec<_> = (0..4)
+        .map(|index| install_route(Afi::Ipv4, index, source))
         .collect();
+    let expected = routes.iter().map(|route| route.prefix).collect();
+    announce(&mut manager, source, routes);
+    (manager, expected)
+}
+
+fn ipv4_limit(manager: &RibManager, peer: PeerId) -> Option<NonZeroU32> {
+    manager
+        .outbound_prefix_limits
+        .get(&peer)
+        .and_then(|limits| limits.family(Afi::Ipv4))
+        .and_then(|family| family.limit)
+}
+
+/// A peer that first registers after Prepare never resolved against the
+/// candidate there, so an Apply over Prepare's own peer list would leave it
+/// unlimited for its whole session while reporting success.
+#[test]
+fn outbound_limit_apply_covers_a_peer_that_registers_after_prepare() {
+    let (mut manager, expected) = window_fixture();
+    let a = peer_v4(Ipv4Addr::new(192, 0, 2, 241));
+    let b = peer_v4(Ipv4Addr::new(192, 0, 2, 242));
+    let _a_output = session_up(&mut manager, a, 1, 0);
     prepare(
         &mut manager,
         1,
-        limit_config(&[(replaced, Some(64), None), (live, Some(64), None)], &[]),
+        limit_config(&[(a, Some(64), None), (b, Some(64), None)], &[]),
     )
     .unwrap();
-    manager.outbound_session_ids.insert(replaced, 99);
-    let installed = observe_apply(&mut manager, 1);
+    let _b_output = session_up(&mut manager, b, 2, 0);
     assert_eq!(
-        installed["outbound_limit_install_inventory"], 2,
-        "only the surviving target builds a new inventory"
+        ipv4_limit(&manager, b),
+        None,
+        "a registration must not read the prepared configuration"
     );
-    assert!(!manager.outbound_prefix_limits.contains_key(&replaced));
+    apply(&mut manager, 1, true).unwrap();
+    for peer in [a, b] {
+        assert_eq!(ipv4_limit(&manager, peer), NonZeroU32::new(64), "{peer}");
+        assert_inventory(&manager, peer, Afi::Ipv4, &expected);
+    }
+}
+
+/// A session replaced after Prepare takes the candidate too, on a lowering
+/// and on a raise that reopens what the old limit withheld from it.
+#[test]
+fn outbound_limit_apply_covers_a_session_replaced_after_prepare() {
+    for (old, new) in [(None, 64), (Some(2), 64), (Some(64), 8)] {
+        let (mut manager, expected) = window_fixture();
+        let a = peer_v4(Ipv4Addr::new(192, 0, 2, 241));
+        let b = peer_v4(Ipv4Addr::new(192, 0, 2, 242));
+        prepare(&mut manager, 1, selected_config(a, Afi::Ipv4, old)).unwrap();
+        apply(&mut manager, 1, true).unwrap();
+        let a_output = session_up(&mut manager, a, 1, 0);
+        let _b_output = session_up(&mut manager, b, 2, 0);
+        prepare(
+            &mut manager,
+            2,
+            limit_config(&[(a, Some(new), None), (b, Some(new), None)], &[]),
+        )
+        .unwrap();
+        drop(a_output);
+        let mut output = session_up(&mut manager, a, 3, 1);
+        assert_eq!(ipv4_limit(&manager, a), old.and_then(NonZeroU32::new));
+        apply(&mut manager, 2, true).unwrap();
+        let mut wire = BTreeSet::new();
+        replay_wire(&mut output, &mut wire);
+        while manager.drain_outbound_limit_recovery() {}
+        for peer in [a, b] {
+            assert_eq!(ipv4_limit(&manager, peer), NonZeroU32::new(new), "{peer}");
+            assert_inventory(&manager, peer, Afi::Ipv4, &expected);
+        }
+        replay_wire(&mut output, &mut wire);
+        assert_eq!(wire, expected, "limit {old:?} to {new}");
+    }
+}
+
+/// A peer that goes down after Prepare does not fail the edit: it holds no
+/// admission state, and its next session resolves the committed limits.
+#[test]
+fn outbound_limit_apply_ignores_a_peer_that_went_down_after_prepare() {
+    let (mut manager, expected) = window_fixture();
+    let down = peer_v4(Ipv4Addr::new(192, 0, 2, 241));
+    let live = peer_v4(Ipv4Addr::new(192, 0, 2, 242));
+    let down_output = session_up(&mut manager, down, 1, 0);
+    let _live_output = session_up(&mut manager, live, 2, 0);
+    prepare(
+        &mut manager,
+        1,
+        limit_config(&[(down, Some(64), None), (live, Some(64), None)], &[]),
+    )
+    .unwrap();
+    drop(down_output);
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: down,
+        session_id: 1,
+    });
+    apply(&mut manager, 1, true).unwrap();
+    assert!(!manager.outbound_prefix_limits.contains_key(&down));
     assert_inventory(&manager, live, Afi::Ipv4, &expected);
-    manager.install_registration_outbound_limits(replaced);
-    assert_eq!(
-        manager.outbound_prefix_limits[&replaced]
-            .family(Afi::Ipv4)
-            .unwrap()
-            .limit,
-        NonZeroU32::new(64),
-        "the skipped generation's next registration resolves the committed configuration"
+    let _down_output = session_up(&mut manager, down, 3, 0);
+    assert_eq!(ipv4_limit(&manager, down), NonZeroU32::new(64));
+    assert_inventory(&manager, down, Afi::Ipv4, &expected);
+    for peer in [down, live] {
+        assert_eq!(manager.outbound_limit_recovery_for(peer), Vec::<Afi>::new());
+    }
+}
+
+fn replay_wire(output: &mut mpsc::Receiver<OutboundRouteUpdate>, wire: &mut BTreeSet<Prefix>) {
+    while let Ok(update) = output.try_recv() {
+        for &(prefix, _) in update.unicast_withdrawals() {
+            wire.remove(&prefix);
+        }
+        wire.extend(update.announce.iter().map(|route| route.prefix));
+    }
+}
+
+/// A session that registered after Prepare, under no limit, and already
+/// holds more than its new limit takes it without failing the edit, which is
+/// persisted by then: what it was sent stays, net-new prefixes are withheld,
+/// and dropping below the limit recovers them.
+#[test]
+fn outbound_limit_apply_installs_on_a_late_session_above_the_limit() {
+    for add_path_send_max in [0, 2] {
+        let (mut manager, mut expected) = window_fixture();
+        let source = peer_v4(Ipv4Addr::new(192, 0, 2, 240));
+        let a = peer_v4(Ipv4Addr::new(192, 0, 2, 241));
+        let b = peer_v4(Ipv4Addr::new(192, 0, 2, 242));
+        let _a_output = session_up(&mut manager, a, 1, 0);
+        let config = || limit_config(&[(a, Some(64), None), (b, Some(2), None)], &[]);
+        prepare(&mut manager, 1, config()).unwrap();
+        let mut output = session_up_with_paths(&mut manager, b, 2, 0, add_path_send_max);
+        assert_eq!(
+            manager.grouped_member_of(b).is_some(),
+            add_path_send_max == 0
+        );
+        let mut wire = BTreeSet::new();
+        replay_wire(&mut output, &mut wire);
+        assert_eq!(wire, expected);
+
+        apply(&mut manager, 1, true).unwrap();
+        assert_eq!(ipv4_limit(&manager, a), NonZeroU32::new(64));
+        let row = |manager: &RibManager| {
+            let row = manager.outbound_prefix_limit_rows(b).swap_remove(0);
+            (row.usage, row.limit, row.headroom, row.blocking)
+        };
+        assert_eq!(row(&manager), (4, Some(2), Some(0), true));
+        assert_eq!(manager.outbound_limit_recovery_for(b), Vec::<Afi>::new());
+
+        // A later edit that keeps this limit is not refused for the usage.
+        prepare(&mut manager, 2, config()).unwrap();
+        apply(&mut manager, 2, true).unwrap();
+        assert_eq!(row(&manager), (4, Some(2), Some(0), true));
+
+        // A net-new prefix is withheld; an admitted one still updates.
+        let withheld = install_route(Afi::Ipv4, 4, source);
+        let mut changed = install_route(Afi::Ipv4, 0, source);
+        changed.next_hop = Ipv4Addr::new(192, 0, 2, 250).into();
+        announce(&mut manager, source, vec![withheld.clone(), changed]);
+        let mut updated = BTreeSet::new();
+        replay_wire(&mut output, &mut updated);
+        assert_eq!(
+            updated,
+            BTreeSet::from([install_route(Afi::Ipv4, 0, source).prefix])
+        );
+        assert_eq!(row(&manager), (4, Some(2), Some(0), true));
+
+        // Still at the limit after two withdrawals, below it after a third.
+        for (gone, usage) in [(0..2, 2), (2..3, 1)] {
+            let gone: Vec<_> = gone
+                .map(|index| (install_route(Afi::Ipv4, index, source).prefix, 0))
+                .collect();
+            for (prefix, _) in &gone {
+                expected.remove(prefix);
+            }
+            withdraw(&mut manager, source, gone);
+            replay_wire(&mut output, &mut wire);
+            assert_eq!(wire, expected);
+            assert_eq!(row(&manager).0, usage);
+        }
+        assert_eq!(manager.outbound_limit_recovery_for(b), [Afi::Ipv4]);
+        while manager.drain_outbound_limit_recovery() {}
+        expected.insert(withheld.prefix);
+        replay_wire(&mut output, &mut wire);
+        assert_eq!(wire, expected);
+        assert_eq!(row(&manager), (2, Some(2), Some(0), false));
+    }
+}
+
+/// A grouped member above its limit keeps its advertised state in step with
+/// what the peer holds when it answers a route refresh, when its writer falls
+/// behind, and when it leaves its group: every prefix it was sent is
+/// withdrawn once its route goes.
+#[test]
+fn outbound_limit_member_above_its_limit_tracks_its_wire() {
+    for leaves_group in [false, true] {
+        let (mut manager, expected) = window_fixture();
+        let source = peer_v4(Ipv4Addr::new(192, 0, 2, 240));
+        let late = peer_v4(Ipv4Addr::new(192, 0, 2, 241));
+        let config = limit_config(&[(late, Some(2), None)], &[]);
+        prepare(&mut manager, 1, config).unwrap();
+        let mut output = session_up(&mut manager, late, 1, 0);
+        apply(&mut manager, 1, true).unwrap();
+        assert_eq!(ipv4_limit(&manager, late), NonZeroU32::new(2));
+        let mut wire = std::collections::HashSet::new();
+        apply_to_wire(&mut output, &mut wire);
+        assert_eq!(wire.iter().copied().collect::<BTreeSet<_>>(), expected);
+
+        manager.handle_update(RibUpdate::RouteRefreshRequest {
+            peer: late,
+            session_id: 1,
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+            queued: Arc::default(),
+        });
+        let mut refreshed = std::collections::HashSet::new();
+        apply_to_wire(&mut output, &mut refreshed);
+        assert_eq!(refreshed, wire);
+
+        let mut remaining: Vec<u32> = (0..4).collect();
+        if leaves_group {
+            manager.test_force_ungrouped = true;
+            manager.recompute_update_group(late);
+            assert!(manager.grouped_member_of(late).is_none());
+        } else {
+            let held = fill_writer(&manager, late);
+            let gone = install_route(Afi::Ipv4, remaining.remove(0), source).prefix;
+            withdraw(&mut manager, source, vec![(gone, 0)]);
+            let added = install_route(Afi::Ipv4, 4, source);
+            announce(&mut manager, source, vec![added]);
+            remaining.push(4);
+            assert!(manager.dirty_peers.contains(&late));
+            drop(held);
+        }
+        while manager.resync_dirty_peers_bounded() {}
+        while manager.drain_outbound_limit_recovery() {}
+        apply_to_wire(&mut output, &mut wire);
+        assert_eq!(
+            wire,
+            advertised_prefixes(&mut manager, late),
+            "leaves_group={leaves_group}"
+        );
+
+        for index in remaining {
+            let gone = install_route(Afi::Ipv4, index, source).prefix;
+            withdraw(&mut manager, source, vec![(gone, 0)]);
+        }
+        while manager.resync_dirty_peers_bounded() {}
+        while manager.drain_outbound_limit_recovery() {}
+        apply_to_wire(&mut output, &mut wire);
+        assert!(wire.is_empty(), "stale after withdrawal: {wire:?}");
+    }
+}
+
+/// A prepared session that grows past its new limit before Apply still
+/// rejects the whole edit, including for a peer that registered since.
+#[test]
+fn outbound_limit_apply_rejects_a_prepared_session_that_grew_past_the_limit() {
+    let (mut manager, _) = window_fixture();
+    let source = peer_v4(Ipv4Addr::new(192, 0, 2, 240));
+    let a = peer_v4(Ipv4Addr::new(192, 0, 2, 241));
+    let b = peer_v4(Ipv4Addr::new(192, 0, 2, 242));
+    let a_output = session_up(&mut manager, a, 1, 0);
+    prepare(
+        &mut manager,
+        1,
+        limit_config(&[(a, Some(4), None), (b, Some(64), None)], &[]),
+    )
+    .unwrap();
+    let _b_output = session_up(&mut manager, b, 2, 0);
+    announce(
+        &mut manager,
+        source,
+        vec![install_route(Afi::Ipv4, 4, source)],
     );
-    assert_eq!(manager.outbound_limit_recovery_for(live), Vec::<Afi>::new());
-    assert_eq!(
-        manager.outbound_limit_recovery_for(replaced),
-        Vec::<Afi>::new()
-    );
+    let error = apply(&mut manager, 1, true).unwrap_err();
+    assert!(error.contains("192.0.2.241"), "{error}");
+    drop(a_output);
+    let _a_output = session_up(&mut manager, a, 3, 1);
+    for peer in [a, b] {
+        assert_eq!(
+            ipv4_limit(&manager, peer),
+            None,
+            "a rejected edit keeps the running configuration: {peer}"
+        );
+    }
+}
+
+/// Every persisted transaction runs Prepare and Apply, whatever it edits, so
+/// a flap in the window must not fail one that changes no limit.
+#[test]
+fn outbound_limit_apply_accepts_a_flap_when_no_limit_changes() {
+    for cap in [None, Some(4)] {
+        let (mut manager, expected) = window_fixture();
+        let a = peer_v4(Ipv4Addr::new(192, 0, 2, 241));
+        let mut output = session_up(&mut manager, a, 1, 0);
+        for txn in [1, 2] {
+            prepare(&mut manager, txn, selected_config(a, Afi::Ipv4, cap)).unwrap();
+            drop(output);
+            manager.handle_update(RibUpdate::PeerDown {
+                peer: a,
+                session_id: txn,
+            });
+            output = session_up(&mut manager, a, txn + 1, 0);
+            apply(&mut manager, txn, true).unwrap();
+            assert_eq!(ipv4_limit(&manager, a), cap.and_then(NonZeroU32::new));
+            let mut wire = BTreeSet::new();
+            replay_wire(&mut output, &mut wire);
+            assert_eq!(wire, expected);
+        }
+    }
 }
 
 #[test]
