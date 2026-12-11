@@ -10661,7 +10661,7 @@ printf '%s\n' "${COMPREPLY[@]}"
     async fn events_watch_rejects_impossible_filters_before_connect() {
         for tail in [
             "--category session --type added",
-            "--category policy --type stream_lagged",
+            "--category policy --type added",
         ] {
             let args = format!("rbgp --addr http://127.0.0.1:1 events watch {tail}");
             let cli = Cli::try_parse_from(args.split_whitespace()).unwrap();
@@ -10674,15 +10674,15 @@ printf '%s\n' "${COMPREPLY[@]}"
                 "{tail} reached transport"
             );
         }
-        let args = "rbgp --addr http://127.0.0.1:1 events watch \
-                    --category route,session --type added";
-        let err = run(
-            Cli::try_parse_from(args.split_whitespace()).unwrap(),
-            BINARY_NAME,
-        )
-        .await
-        .unwrap_err();
-        assert!(!err.to_string().contains("no possible intersection"));
+        for tail in [
+            "--category route,session --type added",
+            "--category policy --type stream_lagged",
+        ] {
+            let args = format!("rbgp --addr http://127.0.0.1:1 events watch {tail}");
+            let cli = Cli::try_parse_from(args.split_whitespace()).unwrap();
+            let err = run(cli, BINARY_NAME).await.unwrap_err();
+            assert!(matches!(err, CliError::Connect { .. }), "{tail}: {err}");
+        }
     }
 
     #[test]
