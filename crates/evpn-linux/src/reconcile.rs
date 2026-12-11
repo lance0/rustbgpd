@@ -50,7 +50,7 @@ use tokio::time::{Instant, MissedTickBehavior, sleep_until};
 use tokio_util::sync::CancellationToken;
 
 mod l3_census;
-use l3_census::ReceiptSource;
+use l3_census::{ReceiptKey, ReceiptSource};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -4317,67 +4317,51 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// when the census also proves that identity, so unverified
     /// evidence never discards the wrong owner.
     fn relinquish_foreign_l3(&mut self, live: &crate::l3_adoption::L3AdoptionDump) {
-        let mut taken_routes = Vec::new();
-        for (&key, install) in &self.state.l3_owned.installs {
-            let census_key = (install.vrf_id, key.1);
-            if !live.foreign_routes.contains(&census_key) || live.routes.contains_key(&census_key) {
-                continue;
-            }
-            // These foreign keys came from the VRF's current table.
-            // A receipt for its former table needs table-qualified evidence.
-            if live.verified_scopes.get(&install.vrf_id) == Some(&(key.0, install.l3vxlan_ifindex))
-            {
-                taken_routes.push((key, install.vrf_id));
-            }
+        if live.foreign_routes.is_empty()
+            && live.foreign_neighbors.is_empty()
+            && live.foreign_fdb.is_empty()
+        {
+            return;
         }
-        for (key, vrf_id) in taken_routes {
-            self.state.l3_owned.record_remove(&key);
+        let taken: Vec<_> = self
+            .state
+            .l3_owned
+            .l3_receipt_scopes()
+            .filter(|scope| scope.replaced_by_foreign(live))
+            .collect();
+        for scope in taken {
+            match scope.key {
+                ReceiptKey::Route(key) => {
+                    self.state.l3_owned.record_remove(&key);
+                    tracing::warn!(
+                        vrf_id = scope.owner.as_u32(),
+                        prefix = %key.1,
+                        "owned VRF route was replaced by a foreign entry; relinquishing ownership \
+                         (foreign row preserved)"
+                    );
+                }
+                ReceiptKey::Neighbor(key) => {
+                    self.state.l3_owned.kernel_neighbors.remove(&key);
+                    tracing::warn!(
+                        l3vxlan_ifindex = key.0,
+                        next_hop = %key.1,
+                        "owned L3 neighbor was replaced by a foreign entry; relinquishing ownership \
+                         (foreign row preserved)"
+                    );
+                }
+                ReceiptKey::Fdb(key) => {
+                    self.state.l3_owned.kernel_fdb.remove(&key);
+                    tracing::warn!(
+                        l3vxlan_ifindex = key.0,
+                        router_mac = %key.1,
+                        "owned L3VXLAN FDB row was replaced by a foreign entry; relinquishing \
+                         ownership (foreign row preserved)"
+                    );
+                }
+                // Group references are not scalar written rows.
+                ReceiptKey::Group(..) => continue,
+            }
             self.state.foreign_since_report.owned_relinquished += 1;
-            tracing::warn!(
-                vrf_id = vrf_id.as_u32(),
-                prefix = %key.1,
-                "owned VRF route was replaced by a foreign entry; relinquishing ownership \
-                 (foreign row preserved)"
-            );
-        }
-        let mut taken_neighbors: Vec<(u32, IpAddr)> = Vec::new();
-        for (&key, receipt) in &self.state.l3_owned.kernel_neighbors {
-            if !live.foreign_neighbors.contains(&key) || live.neighbors.contains_key(&key) {
-                continue;
-            }
-            // The receipt's original owner, not today's ifindex map.
-            if l3_verified_identity(receipt.vrf_id, None, key.0, live).is_some() {
-                taken_neighbors.push(key);
-            }
-        }
-        for key in taken_neighbors {
-            self.state.l3_owned.kernel_neighbors.remove(&key);
-            self.state.foreign_since_report.owned_relinquished += 1;
-            tracing::warn!(
-                l3vxlan_ifindex = key.0,
-                next_hop = %key.1,
-                "owned L3 neighbor was replaced by a foreign entry; relinquishing ownership \
-                 (foreign row preserved)"
-            );
-        }
-        let mut taken_fdb: Vec<(u32, MacAddress)> = Vec::new();
-        for (&key, receipt) in &self.state.l3_owned.kernel_fdb {
-            if !live.foreign_fdb.contains(&key) || live.l3vxlan_fdb.contains_key(&key) {
-                continue;
-            }
-            if l3_verified_identity(receipt.vrf_id, None, key.0, live).is_some() {
-                taken_fdb.push(key);
-            }
-        }
-        for key in taken_fdb {
-            self.state.l3_owned.kernel_fdb.remove(&key);
-            self.state.foreign_since_report.owned_relinquished += 1;
-            tracing::warn!(
-                l3vxlan_ifindex = key.0,
-                router_mac = %key.1,
-                "owned L3VXLAN FDB row was replaced by a foreign entry; relinquishing \
-                 ownership (foreign row preserved)"
-            );
         }
     }
 
@@ -5679,25 +5663,21 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             return;
         }
 
-        let mut desired_routes = BTreeSet::new();
-        let mut desired_vrfs: BTreeSet<IpVrfId> = BTreeSet::new();
-        let mut desired_neighbors: BTreeSet<(u32, IpAddr)> = BTreeSet::new();
-        let mut desired_fdb: BTreeSet<(u32, MacAddress)> = BTreeSet::new();
-        let mut desired_groups: BTreeSet<(crate::group_state::L3NhgKey, EvpnIpPrefixValue)> =
-            BTreeSet::new();
+        let mut wanted = BTreeSet::new();
+        let mut desired_vrfs = BTreeSet::new();
 
         for ((vrf_id, prefix), entry) in desired.iter() {
             if let Some(vrf) = ip_vrfs.get_by_id(*vrf_id) {
-                desired_routes.insert((vrf.table_id, *prefix));
+                wanted.insert(ReceiptKey::Route((vrf.table_id, *prefix)));
             }
             desired_vrfs.insert(*vrf_id);
             if let Some(ifindex) = ready_l3vxlan_ifindex.get(vrf_id) {
                 for next_hop in entry.targets.next_hops() {
-                    desired_neighbors.insert((*ifindex, *next_hop));
+                    wanted.insert(ReceiptKey::Neighbor((*ifindex, *next_hop)));
                 }
-                desired_fdb.insert((*ifindex, entry.router_mac));
+                wanted.insert(ReceiptKey::Fdb((*ifindex, entry.router_mac)));
                 if entry.targets.next_hops().len() >= 2 {
-                    desired_groups.insert((
+                    wanted.insert(ReceiptKey::Group(
                         crate::group_state::L3NhgKey::new(*vrf_id, *ifindex, entry.router_mac),
                         *prefix,
                     ));
@@ -5705,67 +5685,44 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
         }
 
-        let owned_routes = &self.state.l3_owned.installs;
-        let owned_neighbors = &self.state.l3_owned.kernel_neighbors;
-        let owned_fdb = &self.state.l3_owned.kernel_fdb;
-        let owned_groups: BTreeSet<_> = self
+        // Only withdrawn keys need a receipt scan. Keep scratch space
+        // proportional to outstanding failures, not installed routes.
+        let mut stale: BTreeSet<_> = self
             .state
-            .l3_groups
-            .iter_cleanup_refs()
-            .map(|(&(_, prefix), group_key)| (*group_key, prefix))
+            .l3_permanent_failures
+            .iter()
+            .filter_map(|(&key, op)| {
+                let slot = ReceiptKey::from(key);
+                let waiting_for_device = match slot {
+                    ReceiptKey::Route(_) => false,
+                    ReceiptKey::Neighbor(_) | ReceiptKey::Fdb(_) => {
+                        l3_op_vrf_id(op).is_some_and(|vrf| {
+                            desired_vrfs.contains(&vrf) && !ready_l3vxlan_ifindex.contains_key(&vrf)
+                        })
+                    }
+                    ReceiptKey::Group(group, prefix) => {
+                        !ready_l3vxlan_ifindex.contains_key(&group.vrf_id)
+                            && ip_vrfs.get_by_id(group.vrf_id).is_some_and(|vrf| {
+                                wanted.contains(&ReceiptKey::Route((vrf.table_id, prefix)))
+                            })
+                    }
+                };
+                (!wanted.contains(&slot) && !waiting_for_device).then_some(slot)
+            })
             .collect();
-        let adopted_routes: BTreeSet<_> = self.state.adopted_l3_routes.keys().copied().collect();
-        let adopted_neighbors: BTreeSet<_> =
-            self.state.adopted_l3_neighbors.keys().copied().collect();
-        let adopted_fdb: BTreeSet<_> = self.state.adopted_l3_fdb.keys().copied().collect();
-
+        if stale.is_empty() {
+            return;
+        }
+        for (_, scope) in self.state.l3_receipt_scopes() {
+            stale.remove(&scope.key);
+            if stale.is_empty() {
+                return;
+            }
+        }
         let before = self.state.l3_permanent_failures.len();
         self.state
             .l3_permanent_failures
-            .retain(|key, op| match key {
-                L3OpKey::Route { table_id, prefix } => {
-                    let route = (*table_id, *prefix);
-                    desired_routes.contains(&route)
-                        || owned_routes.contains_key(&route)
-                        || adopted_routes.contains(&route)
-                }
-                L3OpKey::Neighbor {
-                    l3vxlan_ifindex,
-                    next_hop,
-                } => {
-                    let neighbor = (*l3vxlan_ifindex, *next_hop);
-                    desired_neighbors.contains(&neighbor)
-                        || owned_neighbors.contains_key(&neighbor)
-                        || adopted_neighbors.contains(&neighbor)
-                        || l3_op_vrf_id(op).is_some_and(|vrf_id| {
-                            desired_vrfs.contains(&vrf_id)
-                                && !ready_l3vxlan_ifindex.contains_key(&vrf_id)
-                        })
-                }
-                L3OpKey::Fdb {
-                    l3vxlan_ifindex,
-                    router_mac,
-                } => {
-                    let fdb = (*l3vxlan_ifindex, *router_mac);
-                    desired_fdb.contains(&fdb)
-                        || owned_fdb.contains_key(&fdb)
-                        || adopted_fdb.contains(&fdb)
-                        || l3_op_vrf_id(op).is_some_and(|vrf_id| {
-                            desired_vrfs.contains(&vrf_id)
-                                && !ready_l3vxlan_ifindex.contains_key(&vrf_id)
-                        })
-                }
-                L3OpKey::Group {
-                    group_key, prefix, ..
-                } => {
-                    desired_groups.contains(&(*group_key, *prefix))
-                        || owned_groups.contains(&(*group_key, *prefix))
-                        || (ip_vrfs
-                            .get_by_id(group_key.vrf_id)
-                            .is_some_and(|vrf| desired_routes.contains(&(vrf.table_id, *prefix)))
-                            && !ready_l3vxlan_ifindex.contains_key(&group_key.vrf_id))
-                }
-            });
+            .retain(|key, _| !stale.contains(&ReceiptKey::from(*key)));
         let removed = before.saturating_sub(self.state.l3_permanent_failures.len());
         if removed > 0 {
             tracing::debug!(
@@ -12530,6 +12487,102 @@ mod l3_identity_guard_tests {
             router_mac: router_mac(),
         };
         (owned, neighbor, fdb)
+    }
+
+    #[test]
+    fn cleanup_distinguishes_written_adopted_and_group_receipts() {
+        let (_, intent) = watch::channel(Arc::new(DataplaneIntent::empty()));
+        let (report, _) = mpsc::channel(1);
+        let mut actor = ReconcileActor::new(
+            ReconcileActorConfig::for_tests(),
+            crate::in_memory::InMemoryDataplane::new(),
+            intent,
+            report,
+            CancellationToken::new(),
+        );
+        let owner = vrf(101);
+        let (mut written, neighbor, fdb) = resolution_withdrawals();
+        let slot = (TABLE_ID, prefix());
+        let next_table = TABLE_ID + 1;
+        for table in [TABLE_ID, next_table] {
+            written.record_install(
+                (table, prefix()),
+                crate::l3_diff::InstallState {
+                    vrf_id: owner,
+                    l3vxlan_ifindex: IFINDEX,
+                    route_installed: true,
+                    next_hop: hop(),
+                    targets: crate::l3_diff::L3RouteTargetSet::Single { next_hop: hop() },
+                    router_mac: router_mac(),
+                },
+            );
+        }
+        actor.state.l3_owned = written;
+        let adopted_fdb = actor
+            .state
+            .l3_owned
+            .kernel_fdb
+            .remove(&(IFINDEX, router_mac()))
+            .unwrap();
+        actor.state.adopted_l3_fdb.insert(
+            (IFINDEX, router_mac()),
+            adopted_fdb.map(|dst| AdoptedL3VxlanFdbTarget::SingleDst { dst: Some(dst) }),
+        );
+        let group_key = crate::group_state::L3NhgKey::new(owner, IFINDEX, router_mac());
+        actor
+            .state
+            .l3_groups
+            .record_group_install(group_key, 42, BTreeSet::from([hop()]));
+        actor.state.l3_groups.record_route_ref(group_key, slot);
+        let group = DataplaneOp::RemoveL3FdbNhg {
+            vrf_id: owner,
+            table_id: next_table,
+            prefix: prefix(),
+            group_key,
+            router_mac: router_mac(),
+            l3vxlan_ifindex: IFINDEX,
+        };
+        let old_route = route_op(owner, TABLE_ID, IFINDEX);
+        let new_route = route_op(owner, next_table, IFINDEX);
+        let key = |op: &DataplaneOp| l3_op_key(op).unwrap();
+        for op in [&old_route, &new_route, &neighbor, &fdb, &group] {
+            actor
+                .state
+                .l3_permanent_failures
+                .insert(key(op), op.clone());
+        }
+
+        // Foreign-route keys name only the current table. A matching prior
+        // table admission must not authorize relinquishing that route too.
+        let mut live = L3AdoptionDump::default();
+        live.verified_scopes.insert(owner, (next_table, IFINDEX));
+        live.verified_prior_tables.insert(TABLE_ID, owner);
+        live.foreign_routes.insert((owner, prefix()));
+        live.foreign_neighbors.insert((IFINDEX, hop()));
+        live.foreign_fdb.insert((IFINDEX, router_mac()));
+        actor.relinquish_foreign_l3(&live);
+        assert_eq!(actor.state.foreign_since_report.owned_relinquished, 2);
+        assert_eq!(actor.state.l3_owned.route_count_for(owner), 1);
+        assert!(actor.state.l3_owned.installs.contains_key(&slot));
+        assert!(actor.state.l3_owned.kernel_neighbors.is_empty());
+
+        // With no intent the prior-table route, adopted FDB and group
+        // reference still suppress retries. Only the group ignores the
+        // failure's table when matching its (group, prefix) dependency.
+        actor.prune_stale_l3_permanent_failures(
+            &rustbgpd_evpn::ip_vrf::RemoteIpPrefixTable::default(),
+            &IpVrfTable::new(),
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            actor
+                .state
+                .l3_permanent_failures
+                .keys()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([key(&old_route), key(&fdb), key(&group)])
+        );
     }
 
     #[test]
